@@ -1,0 +1,15 @@
+[package]
+name = "my-dbms-connectors"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+my-dbms-domain = { path = "../domain" }
+sqlx = { version = "=0.8.6", default-features = false, features = ["mysql", "runtime-tokio-rustls"] }
+thiserror = "2.0.16"
+tokio = { version = "=1.47.1", features = ["macros", "rt", "time"] }
+
+[lints]
+workspace = true

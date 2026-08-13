@@ -1,0 +1,17 @@
+[package]
+name = "my-dbms-persistence"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+my-dbms-domain = { path = "../domain" }
+rusqlite = { version = "=0.35.0", features = ["bundled"] }
+thiserror = "2.0.16"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

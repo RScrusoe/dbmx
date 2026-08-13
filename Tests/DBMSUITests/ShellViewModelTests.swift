@@ -1,0 +1,705 @@
+@testable import DBMSUI
+import DBMSFFI
+import Foundation
+import XCTest
+
+private struct FakeExplorerClient: ExplorerClient {
+    let savedProfile: ExplorerProfile
+    let database: ExplorerDatabase
+    let table: ExplorerTable
+    let availableTables: [ExplorerTable]
+    let browseRecorder: BrowseRequestRecorder
+    let tableLoadRecorder: BooleanRequestRecorder
+    let recentDatabaseNames: [String]
+    let recentDatabaseRecorder: StringPairRecorder
+    let cachedDatabaseCatalog: ExplorerCatalogResult<ExplorerDatabase>?
+
+    init(
+        savedProfile: ExplorerProfile,
+        database: ExplorerDatabase,
+        table: ExplorerTable,
+        availableTables: [ExplorerTable],
+        browseRecorder: BrowseRequestRecorder,
+        tableLoadRecorder: BooleanRequestRecorder = BooleanRequestRecorder(),
+        recentDatabaseNames: [String] = [],
+        recentDatabaseRecorder: StringPairRecorder = StringPairRecorder(),
+        cachedDatabaseCatalog: ExplorerCatalogResult<ExplorerDatabase>? = nil
+    ) {
+        self.savedProfile = savedProfile
+        self.database = database
+        self.table = table
+        self.availableTables = availableTables
+        self.browseRecorder = browseRecorder
+        self.tableLoadRecorder = tableLoadRecorder
+        self.recentDatabaseNames = recentDatabaseNames
+        self.recentDatabaseRecorder = recentDatabaseRecorder
+        self.cachedDatabaseCatalog = cachedDatabaseCatalog
+    }
+
+    func profiles() async throws -> [ExplorerProfile] { [savedProfile] }
+    func save(profile: ExplorerProfileDraft) async throws -> ExplorerProfile { savedProfile }
+    func delete(profileID: String) async throws {}
+    func test(profile: ExplorerProfileDraft) async throws {}
+    func searchDatabases(
+        profileID: String,
+        query: String,
+        refresh: Bool
+    ) async throws -> ExplorerCatalogResult<ExplorerDatabase> {
+        .init(items: [database], hasMore: false)
+    }
+    func cachedDatabases(
+        profileID: String,
+        query: String
+    ) -> ExplorerCatalogResult<ExplorerDatabase>? {
+        cachedDatabaseCatalog
+    }
+    func resolveDatabase(profileID: String, database: String) async throws -> ExplorerDatabase? { self.database }
+    func recentDatabases(profileID: String) async throws -> [String] { recentDatabaseNames }
+    func recordRecentDatabase(profileID: String, database: String) async throws {
+        recentDatabaseRecorder.append(profileID, database)
+    }
+    func tables(
+        in database: ExplorerDatabase,
+        refresh: Bool
+    ) async throws -> ExplorerCatalogResult<ExplorerTable> {
+        tableLoadRecorder.append(refresh)
+        return .init(items: availableTables, hasMore: false)
+    }
+    func browse(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest,
+        refresh: Bool
+    ) async throws -> ExplorerTableSnapshot {
+        browseRecorder.append(request)
+        return ExplorerTableSnapshot(
+            table: table,
+            columns: [ExplorerColumn(name: "id", type: "BIGINT", isNullable: false)],
+            rows: [[String(request.offset + 1)]],
+            offset: request.offset,
+            hasMore: request.offset == 0
+        )
+    }
+}
+
+private final class BooleanRequestRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Bool] = []
+    func append(_ value: Bool) { lock.withLock { values.append(value) } }
+    var all: [Bool] { lock.withLock { values } }
+}
+
+private final class StringPairRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [(String, String)] = []
+    func append(_ first: String, _ second: String) { lock.withLock { values.append((first, second)) } }
+    var all: [(String, String)] { lock.withLock { values } }
+}
+
+private final class BrowseRequestRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [ExplorerTableBrowseRequest] = []
+
+    func append(_ value: ExplorerTableBrowseRequest) {
+        lock.withLock { values.append(value) }
+    }
+
+    var last: ExplorerTableBrowseRequest? {
+        lock.withLock { values.last }
+    }
+
+    var all: [ExplorerTableBrowseRequest] {
+        lock.withLock { values }
+    }
+}
+
+private final class FailingFirstBrowseClient: ExplorerClient, @unchecked Sendable {
+    let profile: ExplorerProfile
+    let database: ExplorerDatabase
+    let table: ExplorerTable
+    let browseRecorder = BrowseRequestRecorder()
+    private let lock = NSLock()
+    // The test changes several controls after the first failed load. Keep
+    // failing until the explicit retry so each control-driven request remains
+    // observable without a successful snapshot masking the failure.
+    private var remainingFailures = 5
+
+    init() {
+        profile = ExplorerProfile(
+            id: "profile-a", name: "Staging", host: "db.example.test", port: 3306,
+            username: "reader", accessMode: .readOnly, tlsMode: .required
+        )
+        database = ExplorerDatabase(profileID: profile.id, name: "tenant_a")
+        table = ExplorerTable(database: database, name: "users")
+    }
+
+    func profiles() async throws -> [ExplorerProfile] { [profile] }
+    func save(profile: ExplorerProfileDraft) async throws -> ExplorerProfile { self.profile }
+    func delete(profileID: String) async throws {}
+    func test(profile: ExplorerProfileDraft) async throws {}
+    func searchDatabases(
+        profileID: String,
+        query: String,
+        refresh: Bool
+    ) async throws -> ExplorerCatalogResult<ExplorerDatabase> {
+        .init(items: [database], hasMore: false)
+    }
+    func resolveDatabase(profileID: String, database: String) async throws -> ExplorerDatabase? { self.database }
+    func tables(
+        in database: ExplorerDatabase,
+        refresh: Bool
+    ) async throws -> ExplorerCatalogResult<ExplorerTable> {
+        .init(items: [table], hasMore: false)
+    }
+    func browse(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest,
+        refresh: Bool
+    ) async throws -> ExplorerTableSnapshot {
+        browseRecorder.append(request)
+        let failThisAttempt = lock.withLock {
+            guard remainingFailures > 0 else { return false }
+            remainingFailures -= 1
+            return true
+        }
+        if failThisAttempt {
+            throw ExplorerClientError.operation(message: "Temporary tunnel failure")
+        }
+        return ExplorerTableSnapshot(
+            table: table,
+            columns: [ExplorerColumn(name: "id", type: "BIGINT", isNullable: false)],
+            rows: [["1"]],
+            offset: request.offset,
+            hasMore: false
+        )
+    }
+}
+
+private struct DefaultOutsideCatalogClient: ExplorerClient {
+    let profile: ExplorerProfile
+    let defaultDatabase: ExplorerDatabase
+
+    func profiles() async throws -> [ExplorerProfile] { [profile] }
+    func save(profile: ExplorerProfileDraft) async throws -> ExplorerProfile { self.profile }
+    func delete(profileID: String) async throws {}
+    func test(profile: ExplorerProfileDraft) async throws {}
+    func searchDatabases(
+        profileID: String,
+        query: String,
+        refresh: Bool
+    ) async throws -> ExplorerCatalogResult<ExplorerDatabase> {
+        .init(items: [ExplorerDatabase(profileID: profileID, name: "first_result")], hasMore: true)
+    }
+    func resolveDatabase(profileID: String, database: String) async throws -> ExplorerDatabase? {
+        database == defaultDatabase.name ? defaultDatabase : nil
+    }
+    func tables(
+        in database: ExplorerDatabase,
+        refresh: Bool
+    ) async throws -> ExplorerCatalogResult<ExplorerTable> {
+        .init(items: [], hasMore: false)
+    }
+    func browse(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest,
+        refresh: Bool
+    ) async throws -> ExplorerTableSnapshot {
+        fatalError("not used")
+    }
+}
+
+@MainActor
+final class ExplorerViewModelTests: XCTestCase {
+    private func makeClient() -> FakeExplorerClient {
+        let profile = ExplorerProfile(
+            id: "profile-a", name: "Staging", host: "db.example.test", port: 3306,
+            username: "reader", accessMode: .readOnly, tlsMode: .required
+        )
+        let database = ExplorerDatabase(profileID: profile.id, name: "tenant_a")
+        return FakeExplorerClient(
+            savedProfile: profile,
+            database: database,
+            table: ExplorerTable(database: database, name: "users"),
+            availableTables: [
+                ExplorerTable(database: database, name: "tenant_users"),
+                ExplorerTable(database: database, name: "audit_events"),
+                ExplorerTable(database: database, name: "users")
+            ],
+            browseRecorder: BrowseRequestRecorder()
+        )
+    }
+
+    func testInvalidProfileDoesNotCallSave() async {
+        let viewModel = ExplorerViewModel(client: makeClient())
+        viewModel.profileDraft = ExplorerProfileDraft(name: "", host: "", port: "bad")
+
+        await viewModel.saveProfile()
+
+        XCTAssertEqual(viewModel.profileActionState, .failed("Enter a profile name."))
+    }
+
+    func testWarmDatabaseCatalogIsAppliedSynchronously() {
+        let profile = ExplorerProfile(
+            id: "warm-profile", name: "Warm", host: "127.0.0.1", port: 10009,
+            username: "", accessMode: .readOnly, tlsMode: .disabled
+        )
+        let database = ExplorerDatabase(profileID: profile.id, name: "tenant_a")
+        let client = FakeExplorerClient(
+            savedProfile: profile,
+            database: database,
+            table: ExplorerTable(database: database, name: "users"),
+            availableTables: [],
+            browseRecorder: BrowseRequestRecorder(),
+            cachedDatabaseCatalog: .init(items: [database], hasMore: false)
+        )
+        let viewModel = ExplorerViewModel(client: client)
+
+        viewModel.select(profile: profile)
+
+        XCTAssertEqual(viewModel.databasesState, .loaded([database]))
+        XCTAssertFalse(viewModel.databaseCatalogHasMore)
+    }
+
+    func testSavingProfileReloadsAndSelectsProfile() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.profileDraft = ExplorerProfileDraft(
+            name: "Staging", host: "db.example.test", username: "reader", password: "fixture-password"
+        )
+
+        await viewModel.saveProfile()
+
+        XCTAssertEqual(viewModel.selectedProfileID, client.savedProfile.id)
+        XCTAssertEqual(viewModel.profiles, [client.savedProfile])
+        XCTAssertEqual(viewModel.profileActionState, .succeeded("Saved Staging."))
+    }
+
+    func testSavingSelectedProfileClearsBrowseContextBeforeReloadingIt() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.savedProfile)
+        viewModel.select(database: client.database)
+        await settle()
+        viewModel.select(table: client.table)
+        await settle()
+        viewModel.setBrowsePageSize(.fifty)
+        viewModel.setSortColumn("id")
+        viewModel.setFilterColumn("id")
+        viewModel.setFilterValue("42")
+        viewModel.applyFilter()
+        await settle()
+
+        viewModel.profileDraft = ExplorerProfileDraft(profile: client.savedProfile)
+        await viewModel.saveProfile()
+
+        XCTAssertEqual(viewModel.selectedProfileID, client.savedProfile.id)
+        XCTAssertNil(viewModel.selectedTable)
+        XCTAssertEqual(viewModel.tableState, .idle)
+        XCTAssertEqual(viewModel.browsePageSize, .twentyFive)
+
+        XCTAssertEqual(viewModel.sortColumn, "")
+        XCTAssertEqual(viewModel.filterColumn, "")
+        XCTAssertNil(viewModel.activeBrowseRequest.filter)
+    }
+
+    func testDefaultDatabaseOutsideBoundedCatalogIsResolvedButRequiresExplicitChoice() async {
+        let profile = ExplorerProfile(
+            id: "profile-a", name: "Staging", host: "127.0.0.1", port: 3306,
+            username: "", accessMode: .readOnly, tlsMode: .disabled,
+            defaultDatabase: "tenant_beyond_catalog"
+        )
+        let defaultDatabase = ExplorerDatabase(profileID: profile.id, name: "tenant_beyond_catalog")
+        let viewModel = ExplorerViewModel(client: DefaultOutsideCatalogClient(
+            profile: profile,
+            defaultDatabase: defaultDatabase
+        ))
+
+        await viewModel.loadProfiles()
+        viewModel.select(profile: profile)
+        await settle()
+
+        XCTAssertNil(viewModel.selectedDatabase)
+        XCTAssertTrue(viewModel.databaseCatalogHasMore)
+        guard case let .loaded(databases) = viewModel.databasesState else {
+            return XCTFail("Expected a loaded bounded catalog")
+        }
+        XCTAssertTrue(databases.contains(defaultDatabase))
+    }
+
+    func testSelectingTableLoadsBoundedFirstAndNextPage() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+
+        viewModel.select(table: client.table)
+        await settle()
+        XCTAssertEqual(viewModel.loadedSnapshot?.rows, [["1"]])
+        XCTAssertEqual(viewModel.loadedSnapshot?.offset, 0)
+
+        viewModel.nextPage()
+        await settle()
+        XCTAssertEqual(viewModel.loadedSnapshot?.rows, [["26"]])
+        XCTAssertEqual(viewModel.loadedSnapshot?.offset, 25)
+    }
+
+    func testReadWriteDraftCanBeTestedExplicitly() async {
+        let viewModel = ExplorerViewModel(client: makeClient())
+        viewModel.profileDraft = ExplorerProfileDraft(
+            name: "SDM tunnel", host: "127.0.0.1", port: "3306",
+            accessMode: .readWrite
+        )
+
+        await viewModel.testProfile()
+
+        XCTAssertEqual(viewModel.profileActionState, .succeeded("Connection succeeded."))
+    }
+
+    func testSortAndFilterMapToNextBrowseRequestAndResetOffset() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+
+        viewModel.select(table: client.table)
+        await settle()
+        viewModel.nextPage()
+        await settle()
+        XCTAssertEqual(viewModel.loadedSnapshot?.offset, 25)
+
+        viewModel.setSortColumn("id")
+        viewModel.setSortDirection(.descending)
+        await settle()
+        XCTAssertEqual(viewModel.loadedSnapshot?.offset, 0)
+
+        viewModel.setFilterColumn("id")
+        viewModel.setFilterOperator(.equal)
+        viewModel.setFilterValue("42")
+        viewModel.applyFilter()
+        await settle()
+
+        XCTAssertEqual(client.browseRecorder.last, ExplorerTableBrowseRequest(
+            offset: 0,
+            pageSize: .twentyFive,
+            sort: .init(column: "id", direction: .descending),
+            filter: .init(column: "id", operator: .equal, value: "42")
+        ))
+    }
+
+    func testChangingPageSizeReloadsFirstPageWithChosenBound() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+
+        viewModel.select(table: client.table)
+        await settle()
+        viewModel.nextPage()
+        await settle()
+        viewModel.setBrowsePageSize(.fifty)
+        await settle()
+
+        XCTAssertEqual(viewModel.loadedSnapshot?.offset, 0)
+        XCTAssertEqual(client.browseRecorder.last?.pageSize, .fifty)
+    }
+
+    func testRetryRepeatsTheExactFailedBrowseRequest() async {
+        let client = FailingFirstBrowseClient()
+        let viewModel = ExplorerViewModel(client: client)
+
+        viewModel.select(table: client.table)
+        await settle()
+        viewModel.setBrowsePageSize(.fifty)
+        await settle()
+        viewModel.setSortColumn("id")
+        await settle()
+        viewModel.setSortDirection(.descending)
+        await settle()
+        viewModel.setFilterColumn("id")
+        viewModel.setFilterOperator(.equal)
+        viewModel.setFilterValue("42")
+        viewModel.applyFilter()
+        await settle()
+
+        XCTAssertEqual(viewModel.tableState, .failed("Temporary tunnel failure"))
+        let failedRequest = client.browseRecorder.last
+        XCTAssertEqual(failedRequest, ExplorerTableBrowseRequest(
+            offset: 0,
+            pageSize: .fifty,
+            sort: .init(column: "id", direction: .descending),
+            filter: .init(column: "id", operator: .equal, value: "42")
+        ))
+
+        viewModel.retryCurrentLoad()
+        await settle()
+
+        XCTAssertEqual(Array(client.browseRecorder.all.suffix(2)), [failedRequest, failedRequest].compactMap { $0 })
+        XCTAssertEqual(viewModel.loadedSnapshot?.offset, 0)
+    }
+
+    func testTableSearchFiltersLoadedCatalogInMemory() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+
+        viewModel.select(database: client.database)
+        await settle()
+        viewModel.tableSearchText = "user"
+
+        XCTAssertEqual(viewModel.filteredTables.map(\.name), ["tenant_users", "users"])
+        XCTAssertEqual(viewModel.tablesState, .loaded(client.availableTables))
+    }
+
+    func testChangingDatabaseClearsTableFilterBeforeLoadingItsCatalog() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.tableSearchText = "stale"
+
+        viewModel.select(database: client.database)
+
+        XCTAssertEqual(viewModel.tableSearchText, "")
+    }
+
+    func testExplicitTableCatalogRefreshReloadsActiveDatabaseOnce() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(database: client.database)
+        await settle()
+        XCTAssertEqual(client.tableLoadRecorder.all, [false])
+
+        viewModel.loadTables(in: client.database, refresh: true)
+        await settle()
+
+        XCTAssertEqual(client.tableLoadRecorder.all, [false, true])
+        XCTAssertEqual(viewModel.selectedDatabase, client.database)
+    }
+
+    func testNewContextIsBlankAndRequiresConnectionThenDatabase() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.savedProfile)
+        viewModel.select(database: client.database)
+        await settle()
+        viewModel.select(table: client.table)
+        await settle()
+
+        let firstContextID = viewModel.activeContextID
+        viewModel.addContext()
+        XCTAssertEqual(viewModel.contexts.count, 2)
+        XCTAssertNotEqual(viewModel.activeContextID, firstContextID)
+        XCTAssertNil(viewModel.selectedProfileID)
+        XCTAssertNil(viewModel.selectedDatabase)
+        XCTAssertNil(viewModel.selectedTable)
+        XCTAssertEqual(viewModel.tableState, .idle)
+        XCTAssertEqual(viewModel.browsePageSize, .twentyFive)
+
+        viewModel.select(profile: client.savedProfile)
+        await settle()
+        XCTAssertEqual(viewModel.selectedProfileID, client.savedProfile.id)
+        XCTAssertNil(viewModel.selectedDatabase, "Choosing a connection must not choose its default database")
+
+        viewModel.select(database: client.database)
+        await settle()
+        XCTAssertEqual(viewModel.selectedDatabase, client.database)
+        XCTAssertEqual(viewModel.tablesState, .loaded(client.availableTables))
+    }
+
+    func testSwitchingContextsPreservesCatalogNavigationWithoutRefetch() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.savedProfile)
+        viewModel.select(database: client.database)
+        await settle()
+        viewModel.tableSearchText = "user"
+        let firstContextID = viewModel.activeContextID
+        let browseCountBeforeSwitch = client.browseRecorder.all.count
+
+        viewModel.addContext()
+        let secondContextID = viewModel.activeContextID
+        viewModel.select(profile: client.savedProfile)
+        let secondDatabase = ExplorerDatabase(profileID: client.savedProfile.id, name: "tenant_b")
+        viewModel.select(database: secondDatabase)
+        await settle()
+        viewModel.tableSearchText = "audit"
+        viewModel.activateContext(firstContextID)
+
+        XCTAssertEqual(viewModel.tableSearchText, "user")
+        XCTAssertEqual(viewModel.selectedDatabase, client.database)
+        XCTAssertEqual(viewModel.filteredTables.map(\.name), ["tenant_users", "users"])
+        XCTAssertEqual(client.browseRecorder.all.count, browseCountBeforeSwitch)
+
+        viewModel.activateContext(secondContextID)
+        XCTAssertEqual(viewModel.tableSearchText, "audit")
+        XCTAssertEqual(viewModel.selectedDatabase, secondDatabase)
+    }
+
+    func testChoosingAlreadyOpenDatabaseFocusesExistingContext() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.savedProfile)
+        viewModel.select(database: client.database)
+        await settle()
+        let originalContextID = viewModel.activeContextID
+
+        viewModel.addContext()
+        XCTAssertEqual(viewModel.contexts.count, 2)
+        viewModel.select(profile: client.savedProfile)
+        viewModel.select(database: client.database)
+
+        XCTAssertEqual(viewModel.contexts.count, 1)
+        XCTAssertEqual(viewModel.activeContextID, originalContextID)
+        XCTAssertEqual(viewModel.selectedDatabase, client.database)
+    }
+
+    func testClosingLastContextLeavesOneUsableContext() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        let onlyID = viewModel.activeContextID
+
+        viewModel.closeContext(onlyID)
+        await settle()
+
+        XCTAssertEqual(viewModel.contexts.count, 1)
+        XCTAssertNotEqual(viewModel.activeContextID, onlyID)
+        XCTAssertNil(viewModel.selectedProfileID)
+    }
+
+    func testContextCountIsBoundedAtEight() {
+        let viewModel = ExplorerViewModel(client: makeClient())
+
+        for _ in 0..<12 { viewModel.addContext() }
+
+        XCTAssertEqual(viewModel.contexts.count, 8)
+        XCTAssertFalse(viewModel.canAddContext)
+    }
+
+    func testDuplicateContextCopiesNavigationAndSelectedTableButResetsBrowseControls() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.savedProfile)
+        viewModel.select(database: client.database)
+        await settle()
+        viewModel.select(table: client.table)
+        await settle()
+        viewModel.setBrowsePageSize(.fifty)
+        viewModel.setSortColumn("id")
+        viewModel.setSortDirection(.descending)
+        await settle()
+        let originalID = viewModel.activeContextID
+
+        viewModel.duplicateActiveContext()
+        await settle()
+
+        XCTAssertEqual(viewModel.contexts.count, 2)
+        XCTAssertNotEqual(viewModel.activeContextID, originalID)
+        XCTAssertEqual(viewModel.selectedProfileID, client.savedProfile.id)
+        XCTAssertEqual(viewModel.selectedDatabase, client.database)
+        XCTAssertEqual(viewModel.selectedTable, client.table)
+        XCTAssertEqual(viewModel.browsePageSize, .twentyFive)
+        XCTAssertEqual(viewModel.sortColumn, "")
+        XCTAssertEqual(viewModel.loadedSnapshot?.offset, 0)
+
+        let duplicateID = viewModel.activeContextID
+        viewModel.activateContext(originalID)
+        await settle()
+        XCTAssertEqual(viewModel.selectedProfileID, client.savedProfile.id)
+        XCTAssertEqual(viewModel.selectedDatabase, client.database)
+        XCTAssertEqual(viewModel.selectedTable, client.table)
+
+        viewModel.activateContext(duplicateID)
+        await settle()
+        XCTAssertEqual(viewModel.selectedTable, client.table)
+    }
+
+    func testDuplicateRequiresDatabaseAndCapacity() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+
+        XCTAssertFalse(viewModel.canDuplicateContext)
+        viewModel.duplicateActiveContext()
+        XCTAssertEqual(viewModel.contexts.count, 1)
+
+        viewModel.select(profile: client.savedProfile)
+        XCTAssertFalse(viewModel.canDuplicateContext)
+        viewModel.select(database: client.database)
+        await settle()
+        XCTAssertTrue(viewModel.canDuplicateContext)
+
+        for _ in 0..<7 { viewModel.addContext() }
+        XCTAssertEqual(viewModel.contexts.count, 8)
+        XCTAssertFalse(viewModel.canDuplicateContext)
+    }
+
+    func testContextCyclingWrapsAndSingleContextIsNoOp() {
+        let viewModel = ExplorerViewModel(client: makeClient())
+        let first = viewModel.activeContextID
+        viewModel.activateNextContext()
+        viewModel.activatePreviousContext()
+        XCTAssertEqual(viewModel.activeContextID, first)
+        XCTAssertFalse(viewModel.canCycleContexts)
+
+        viewModel.addContext()
+        let second = viewModel.activeContextID
+        viewModel.addContext()
+        let third = viewModel.activeContextID
+        XCTAssertTrue(viewModel.canCycleContexts)
+
+        viewModel.activateNextContext()
+        XCTAssertEqual(viewModel.activeContextID, first)
+        viewModel.activatePreviousContext()
+        XCTAssertEqual(viewModel.activeContextID, third)
+        viewModel.activatePreviousContext()
+        XCTAssertEqual(viewModel.activeContextID, second)
+    }
+
+    func testDatabaseCommitRecordsAndPromotesRecentSelection() async {
+        let base = makeClient()
+        let client = FakeExplorerClient(
+            savedProfile: base.savedProfile,
+            database: base.database,
+            table: base.table,
+            availableTables: base.availableTables,
+            browseRecorder: BrowseRequestRecorder(),
+            recentDatabaseNames: ["older", "oldest"]
+        )
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.savedProfile)
+        await settle()
+        XCTAssertEqual(viewModel.recentDatabases.map(\.name), ["older", "oldest"])
+
+        viewModel.select(database: client.database)
+        await settle()
+
+        XCTAssertEqual(viewModel.recentDatabases.map(\.name), [client.database.name, "older", "oldest"])
+        XCTAssertEqual(client.recentDatabaseRecorder.all.map { "\($0.0):\($0.1)" }, ["profile-a:tenant_a"])
+    }
+
+    func testSavingProfileInvalidatesEveryContextUsingIt() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.savedProfile)
+        viewModel.select(database: client.database)
+        await settle()
+        let firstID = viewModel.activeContextID
+        viewModel.addContext()
+        viewModel.select(profile: client.savedProfile)
+        let secondDatabase = ExplorerDatabase(profileID: client.savedProfile.id, name: "tenant_b")
+        viewModel.select(database: secondDatabase)
+        await settle()
+        let secondID = viewModel.activeContextID
+        XCTAssertEqual(viewModel.contexts.first(where: { $0.id == firstID })?.selectedDatabase, client.database)
+        XCTAssertEqual(viewModel.contexts.first(where: { $0.id == secondID })?.selectedDatabase, secondDatabase)
+
+        viewModel.profileDraft = ExplorerProfileDraft(profile: client.savedProfile)
+        await viewModel.saveProfile()
+
+        XCTAssertNil(viewModel.contexts.first(where: { $0.id == firstID })?.selectedDatabase)
+        XCTAssertNil(viewModel.contexts.first(where: { $0.id == secondID })?.selectedDatabase)
+        XCTAssertTrue(viewModel.contexts.allSatisfy { $0.selectedProfileID == client.savedProfile.id })
+    }
+
+    private func settle() async {
+        for _ in 0..<10 { await Task.yield() }
+    }
+}

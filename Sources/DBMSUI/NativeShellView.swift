@@ -1,0 +1,1065 @@
+import DBMSFFI
+import SwiftUI
+
+public struct ExplorerCommandActions {
+    public let canCreateTab: Bool
+    public let canDuplicateTab: Bool
+    public let createTab: () -> Void
+    public let duplicateTab: () -> Void
+    public let canCycleTabs: Bool
+    public let nextTab: () -> Void
+    public let previousTab: () -> Void
+}
+
+private struct ExplorerCommandActionsKey: FocusedValueKey {
+    typealias Value = ExplorerCommandActions
+}
+
+public extension FocusedValues {
+    var explorerCommandActions: ExplorerCommandActions? {
+        get { self[ExplorerCommandActionsKey.self] }
+        set { self[ExplorerCommandActionsKey.self] = newValue }
+    }
+}
+
+/// The navigation deliberately has only one expandable catalog at a time:
+/// tables in the selected database. A connection can expose thousands of
+/// databases, so presenting that catalog as a nested sidebar tree is both slow
+/// to scan and mismatched to the usual "work in one tenant" workflow.
+@MainActor
+public struct NativeShellView: View {
+    @StateObject private var viewModel: ExplorerViewModel
+    @State private var isDatabaseChooserPresented = false
+    @State private var isFilterPopoverPresented = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(viewModel: @autoclosure @escaping () -> ExplorerViewModel) {
+        _viewModel = StateObject(wrappedValue: viewModel())
+    }
+
+    public var body: some View {
+        NavigationSplitView {
+            sidebar
+        } detail: {
+            VStack(spacing: 0) {
+                contextTabStrip
+                Divider()
+                detail
+            }
+        }
+        .background(detailSurface)
+        .task {
+            guard viewModel.profilesState == .idle else { return }
+            await viewModel.loadProfiles()
+        }
+        .sheet(isPresented: $viewModel.isProfileEditorPresented) {
+            ProfileEditorView(viewModel: viewModel)
+        }
+        .sheet(isPresented: $isDatabaseChooserPresented) {
+            DatabaseChooserView(
+                viewModel: viewModel,
+                isPresented: $isDatabaseChooserPresented
+            )
+        }
+        .onChange(of: viewModel.activeContextID) { _, _ in
+            // A chooser or filter belongs to the context that presented it.
+            // Dismiss on tab switch so a delayed interaction can never mutate
+            // the newly active context.
+            isDatabaseChooserPresented = false
+            isFilterPopoverPresented = false
+        }
+        .focusedSceneValue(\.explorerCommandActions, ExplorerCommandActions(
+            canCreateTab: viewModel.canAddContext,
+            canDuplicateTab: viewModel.canDuplicateContext,
+            createTab: { viewModel.addContext() },
+            duplicateTab: { viewModel.duplicateActiveContext() },
+            canCycleTabs: viewModel.canCycleContexts,
+            nextTab: { viewModel.activateNextContext() },
+            previousTab: { viewModel.activatePreviousContext() }
+        ))
+    }
+
+    private var contextTabStrip: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 4) {
+                ForEach(viewModel.contexts) { context in
+                    HStack(spacing: 6) {
+                        Button {
+                            isDatabaseChooserPresented = false
+                            isFilterPopoverPresented = false
+                            viewModel.activateContext(context.id)
+                        } label: {
+                            Label(context.title(profiles: viewModel.profiles), systemImage: "rectangle.on.rectangle")
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .help(context.title(profiles: viewModel.profiles))
+
+                        Button {
+                            isDatabaseChooserPresented = false
+                            isFilterPopoverPresented = false
+                            viewModel.closeContext(context.id)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Close \(context.title(profiles: viewModel.profiles))")
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        context.id == viewModel.activeContextID ? Color.accentColor.opacity(0.16) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 7)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 7)
+                            .stroke(context.id == viewModel.activeContextID ? Color.accentColor.opacity(0.45) : Color.secondary.opacity(0.18))
+                    }
+                    .accessibilityIdentifier("context-tab-\(context.id.uuidString)")
+                }
+
+                Button {
+                    isDatabaseChooserPresented = false
+                    isFilterPopoverPresented = false
+                    viewModel.addContext()
+                } label: {
+                    Label("New Tab", systemImage: "plus")
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.plain)
+                .disabled(!viewModel.canAddContext)
+                .help(viewModel.canAddContext ? "New context tab" : "Maximum 8 tabs")
+                .padding(6)
+                .accessibilityIdentifier("add-context-tab")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+        }
+        .scrollIndicators(.hidden)
+        .background(.bar)
+        .accessibilityIdentifier("context-tab-strip")
+    }
+
+    private var sidebar: some View {
+        Group {
+            if viewModel.selectedDatabase == nil {
+                connectionSelectionSidebar
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    compactContext
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 12)
+                    Divider()
+                    tablesSection
+                }
+            }
+        }
+        // Keep navigation contextual rather than card-like: the sidebar is a
+        // single app-level surface, with a deliberate straight boundary to
+        // the active tab's detail area.
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(sidebarSurface)
+        .overlay(alignment: .trailing) {
+            Rectangle()
+                .fill(sidebarDivider)
+                .frame(width: 1)
+                .allowsHitTesting(false)
+        }
+        .navigationSplitViewColumnWidth(min: 260, ideal: 320, max: 480)
+        .navigationTitle("MyDBMS")
+        .accessibilityIdentifier("app-sidebar")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    viewModel.startNewProfile()
+                } label: {
+                    Label("Add Connection", systemImage: "plus")
+                }
+                .accessibilityIdentifier("add-profile")
+            }
+        }
+    }
+
+    private var sidebarSurface: Color {
+        colorScheme == .dark
+            ? Color(white: 0.055)
+            : Color(nsColor: .windowBackgroundColor)
+    }
+
+    private var sidebarDivider: Color {
+        colorScheme == .dark
+            ? Color.white.opacity(0.12)
+            : Color.black.opacity(0.16)
+    }
+
+    // Keep the detail column opaque even when the app is launched from an
+    // older bundle or the window compositor is showing a translucent frame.
+    // This is the app surface, not a material/card overlay.
+    private var detailSurface: Color {
+        colorScheme == .dark
+            ? Color(white: 0.11)
+            : Color(white: 0.98)
+    }
+
+    private var connectionSelectionSidebar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Connections")
+                        .font(.headline)
+                    Text("Choose a connection, then a database.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button { viewModel.startNewProfile() } label: {
+                    Label("Add Connection", systemImage: "plus")
+                }
+                .labelStyle(.iconOnly)
+            }
+            .padding(12)
+
+            Divider()
+
+            connectionList
+
+            if let profile = selectedProfile {
+                Divider()
+                HStack {
+                    Label(profile.name, systemImage: "externaldrive.connected.to.line.below")
+                        .lineLimit(1)
+                    Spacer()
+                    Button("Choose Database…") { presentDatabaseChooser() }
+                        .keyboardShortcut(.defaultAction)
+                }
+                .padding(12)
+            }
+        }
+        .accessibilityIdentifier("connection-selection-sidebar")
+    }
+
+    @ViewBuilder
+    private var connectionList: some View {
+        switch viewModel.profilesState {
+        case .idle, .loading:
+            Spacer()
+            ProgressView("Loading connections…")
+            Spacer()
+        case let .failed(message):
+            Spacer()
+            RetryRow(message: message) { Task { await viewModel.loadProfiles() } }
+                .padding(12)
+            Spacer()
+        case .empty:
+            Spacer()
+            ContentUnavailableView {
+                Label("No connections", systemImage: "externaldrive.connected.to.line.below")
+            } description: {
+                Text("Add a connection to begin.")
+            } actions: {
+                Button("Add Connection") { viewModel.startNewProfile() }
+            }
+            Spacer()
+        case .loaded:
+            List(selection: Binding(
+                get: { viewModel.selectedProfileID },
+                set: { id in
+                    guard let id, let profile = viewModel.profiles.first(where: { $0.id == id }) else { return }
+                    viewModel.select(profile: profile)
+                    presentDatabaseChooser()
+                }
+            )) {
+                ForEach(viewModel.profiles) { profile in
+                    HStack(spacing: 8) {
+                        Label(profile.name, systemImage: "externaldrive.connected.to.line.below")
+                            .lineLimit(1)
+                        Spacer()
+                        Text(profile.accessMode.displayName)
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                profile.accessMode == .readOnly ? Color.orange.opacity(0.18) : Color.blue.opacity(0.18),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(profile.accessMode == .readOnly ? .orange : .blue)
+                    }
+                        .tag(profile.id)
+                        .contextMenu {
+                            Button("Edit Connection") { viewModel.edit(profile: profile) }
+                            Button("Delete Connection", role: .destructive) {
+                                Task { await viewModel.delete(profile: profile) }
+                            }
+                        }
+                        .accessibilityIdentifier("connection-\(profile.id)")
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(.clear)
+            .accessibilityIdentifier("connection-list")
+        }
+    }
+
+    private var compactContext: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                if let profile = selectedProfile {
+                    Label(profile.name, systemImage: "externaldrive.connected.to.line.below")
+                        .lineLimit(1)
+                }
+                Spacer()
+                Menu {
+                    Button("Change Connection…") {
+                        resetToConnectionChoice()
+                    }
+                    Button("Change Database…") { presentDatabaseChooser() }
+                    if let database = viewModel.selectedDatabase {
+                        Button("Reload Tables") {
+                            viewModel.loadTables(in: database, refresh: true)
+                        }
+                        .help("Reload the table list for this database")
+                    }
+                    if let profile = selectedProfile {
+                        Divider()
+                        Button("Edit Connection") { viewModel.edit(profile: profile) }
+                        Button("Delete Connection", role: .destructive) {
+                            Task { await viewModel.delete(profile: profile) }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuStyle(.borderlessButton)
+            }
+            if let database = viewModel.selectedDatabase {
+                Label(database.name, systemImage: "cylinder")
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(database.name)
+            }
+        }
+    }
+
+    private func presentDatabaseChooser() {
+        guard viewModel.selectedProfileID != nil else { return }
+        if viewModel.databasesState == .idle {
+            viewModel.startDatabaseSearch(refresh: false)
+        }
+        isDatabaseChooserPresented = true
+    }
+
+    private func resetToConnectionChoice() {
+        viewModel.clearActiveContextSelection()
+    }
+
+    @ViewBuilder
+    private var connectionContext: some View {
+        if case let .failed(message) = viewModel.profilesState {
+            RetryRow(message: message) {
+                Task { await viewModel.loadProfiles() }
+            }
+        } else if viewModel.profiles.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("No connections", systemImage: "externaldrive.connected.to.line.below")
+                    .font(.headline)
+                Text("Add a connection to start browsing databases.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Add Connection") { viewModel.startNewProfile() }
+            }
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Connection")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    connectionPicker
+                }
+                Spacer(minLength: 0)
+                if let profile = selectedProfile {
+                    Menu {
+                        Button("Edit Connection") { viewModel.edit(profile: profile) }
+                        Divider()
+                        Button("Delete Connection", role: .destructive) {
+                            Task { await viewModel.delete(profile: profile) }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .accessibilityLabel("Connection actions")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var connectionPicker: some View {
+        if let selectedProfileID = viewModel.selectedProfileID {
+            Picker("Connection", selection: Binding(
+                get: { selectedProfileID },
+                set: { id in
+                    if let profile = viewModel.profiles.first(where: { $0.id == id }) {
+                        viewModel.select(profile: profile)
+                    }
+                }
+            )) {
+                ForEach(viewModel.profiles) { profile in
+                    Text(profile.name).tag(profile.id)
+                }
+            }
+            .labelsHidden()
+            .accessibilityIdentifier("connection-picker")
+        } else {
+            Menu("Choose connection") {
+                ForEach(viewModel.profiles) { profile in
+                    Button(profile.name) { viewModel.select(profile: profile) }
+                }
+            }
+            .menuStyle(.borderedButton)
+            .accessibilityIdentifier("connection-picker")
+        }
+    }
+
+    private var activeDatabaseContext: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Database")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(viewModel.selectedDatabase == nil ? "Choose…" : "Change…") {
+                    isDatabaseChooserPresented = true
+                    if viewModel.databasesState == .idle {
+                        viewModel.startDatabaseSearch(refresh: false)
+                    }
+                }
+                .disabled(viewModel.selectedProfileID == nil)
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+            }
+
+            if let database = viewModel.selectedDatabase {
+                Label(database.name, systemImage: "cylinder")
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(database.name)
+                    .accessibilityIdentifier("active-database")
+            } else if viewModel.selectedProfileID != nil {
+                Text("Choose a database to see its tables.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Choose a connection first.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var tablesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Tables")
+                    .font(.headline)
+                Spacer()
+                if case let .loaded(tables) = viewModel.tablesState {
+                    Text("\(viewModel.filteredTables.count)/\(tables.count)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+
+            if viewModel.selectedDatabase != nil {
+                TextField("Filter tables", text: $viewModel.tableSearchText)
+                    .textFieldStyle(.roundedBorder)
+                    .padding(.horizontal, 12)
+                    .accessibilityIdentifier("table-search")
+            }
+
+            tableList
+        }
+    }
+
+    @ViewBuilder
+    private var tableList: some View {
+        switch viewModel.tablesState {
+        case .idle:
+            Spacer()
+            ContentUnavailableView(
+                "No database selected",
+                systemImage: "tablecells",
+                description: Text("Tables appear here for the active database.")
+            )
+            Spacer()
+        case .loading:
+            Spacer()
+            ProgressView("Loading tables…")
+            Spacer()
+        case .empty:
+            Spacer()
+            ContentUnavailableView("No tables found", systemImage: "tablecells")
+            Spacer()
+        case let .failed(message):
+            Spacer()
+            RetryRow(message: message) {
+                viewModel.retryCurrentLoad()
+            }
+            .padding(.horizontal, 12)
+            Spacer()
+        case .loaded:
+            if viewModel.filteredTables.isEmpty {
+                Spacer()
+                ContentUnavailableView(
+                    "No matching tables",
+                    systemImage: "magnifyingglass",
+                    description: Text("Try a different table name.")
+                )
+                Spacer()
+            } else {
+                VStack(spacing: 0) {
+                    if viewModel.tableCatalogHasMore {
+                        Label("Showing the first 5,000 tables. Reload tables to check for catalog changes.", systemImage: "magnifyingglass")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                    }
+                    List(selection: selectedTableBinding) {
+                        ForEach(viewModel.filteredTables) { table in
+                            Label(table.name, systemImage: "tablecells")
+                                .tag(table.id)
+                                .accessibilityIdentifier("table-\(table.id)")
+                        }
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .background(.clear)
+                }
+            }
+        }
+    }
+
+    private var selectedTableBinding: Binding<String?> {
+        Binding(
+            get: { viewModel.selectedTable?.id },
+            set: { id in
+                guard
+                    let id,
+                    let table = viewModel.filteredTables.first(where: { $0.id == id }),
+                    table != viewModel.selectedTable
+                else { return }
+                viewModel.select(table: table)
+            }
+        )
+    }
+
+    @ViewBuilder
+    private var detail: some View {
+        VStack(spacing: 0) {
+            detailContextBar
+            Divider()
+            tableDetail
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(detailSurface)
+    }
+
+    private var detailContextBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "externaldrive.connected.to.line.below")
+                .foregroundStyle(.secondary)
+            if let profile = selectedProfile {
+                Text(profile.name)
+                Text(profile.accessMode.displayName)
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(profile.accessMode == .readOnly ? Color.orange.opacity(0.18) : Color.blue.opacity(0.18), in: Capsule())
+                    .foregroundStyle(profile.accessMode == .readOnly ? .orange : .blue)
+            } else {
+                Text("No connection")
+                    .foregroundStyle(.secondary)
+            }
+            if let database = viewModel.selectedDatabase {
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                Text(database.name)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer()
+            Button("Change Database") { isDatabaseChooserPresented = true }
+                .disabled(viewModel.selectedProfileID == nil)
+        }
+        .font(.subheadline)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .accessibilityIdentifier("active-context")
+    }
+
+    @ViewBuilder
+    private var tableDetail: some View {
+        switch viewModel.tableState {
+        case let .loaded(snapshot):
+            if snapshot.columns.isEmpty {
+                // Some servers can report a table name but no visible columns
+                // after a schema change or when metadata privileges differ
+                // from row privileges. Do not construct TableGridSnapshot:
+                // it deliberately rejects an invalid zero-column grid.
+                ContentUnavailableView {
+                    Label("Table is unavailable", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text("This table may have been removed or you may not have permission to view its columns.")
+                } actions: {
+                    Button("Refresh") { viewModel.refreshTable() }
+                }
+                .accessibilityIdentifier("unavailable-table")
+            } else {
+                VStack(spacing: 0) {
+                    tableToolbar(snapshot: snapshot)
+                    TableGridView(snapshot: TableGridSnapshot(snapshot: snapshot))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityIdentifier("live-table-grid")
+                }
+                .navigationTitle(snapshot.table.name)
+            }
+        case .loading:
+            ContentUnavailableView("Loading table…", systemImage: "tablecells")
+        case .empty:
+            ContentUnavailableView("This table has no rows", systemImage: "tablecells")
+        case let .failed(message):
+            ContentUnavailableView {
+                Label("Couldn’t load table", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text(message)
+            } actions: {
+                Button("Retry") { viewModel.retryCurrentLoad() }
+            }
+        case .idle:
+            ContentUnavailableView(
+                viewModel.selectedDatabase == nil ? "Choose a database" : "Choose a table",
+                systemImage: "tablecells",
+                description: Text("The sidebar keeps your active tenant visible while you browse its tables.")
+            )
+        }
+    }
+
+    private func tableToolbar(snapshot: ExplorerTableSnapshot) -> some View {
+        HStack(spacing: 10) {
+            Text(rowRangeLabel(snapshot))
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Menu {
+                Picker("Page size", selection: Binding(
+                    get: { viewModel.browsePageSize },
+                    set: { viewModel.setBrowsePageSize($0) }
+                )) {
+                    ForEach(ExplorerBrowsePageSize.allCases) { size in
+                        Text(size.displayName).tag(size)
+                    }
+                }
+            } label: {
+                Text("\(viewModel.browsePageSize.rowCount)")
+                    .font(.caption.monospacedDigit())
+            }
+            .menuStyle(.borderedButton)
+            .accessibilityLabel("Rows per page")
+            .help("Rows per page")
+            Menu {
+                Picker("Sort column", selection: Binding(
+                    get: { viewModel.sortColumn },
+                    set: { viewModel.setSortColumn($0) }
+                )) {
+                    Text("No sorting").tag("")
+                    ForEach(snapshot.columns) { column in
+                        Text(column.name).tag(column.name)
+                    }
+                }
+                Divider()
+                Picker("Direction", selection: Binding(
+                    get: { viewModel.sortDirection },
+                    set: { viewModel.setSortDirection($0) }
+                )) {
+                    ForEach(ExplorerTableSortDirection.allCases) { direction in
+                        Text(direction.displayName).tag(direction)
+                    }
+                }
+            } label: {
+                Label("Sort", systemImage: viewModel.sortDirection == .ascending ? "arrow.up.arrow.down" : "arrow.down.arrow.up")
+            }
+            .accessibilityIdentifier("table-sort")
+            .help("Sort table")
+            Button {
+                isFilterPopoverPresented.toggle()
+            } label: {
+                Label("Filter", systemImage: "line.3.horizontal.decrease.circle")
+            }
+            .accessibilityIdentifier("table-filter")
+            .help("Filter table")
+            .popover(isPresented: $isFilterPopoverPresented, arrowEdge: .bottom) {
+                TableFilterPopover(viewModel: viewModel, columns: snapshot.columns) {
+                    isFilterPopoverPresented = false
+                }
+            }
+            Button {
+                viewModel.firstPage()
+            } label: {
+                Label("First page", systemImage: "backward.end")
+            }
+            .disabled(snapshot.offset == 0)
+            Button {
+                viewModel.previousPage()
+            } label: {
+                Label("Previous page", systemImage: "chevron.left")
+            }
+            .disabled(snapshot.offset == 0)
+            Button {
+                viewModel.nextPage()
+            } label: {
+                Label("Next page", systemImage: "chevron.right")
+            }
+            .disabled(!snapshot.hasMore)
+            Button {
+                viewModel.refreshTable()
+            } label: {
+                Label("Refresh", systemImage: "arrow.clockwise")
+            }
+        }
+        .labelStyle(.iconOnly)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.bar)
+        .accessibilityIdentifier("table-toolbar")
+    }
+
+    private func rowRangeLabel(_ snapshot: ExplorerTableSnapshot) -> String {
+        guard !snapshot.rows.isEmpty else { return "No matching rows" }
+        return "Rows \(snapshot.offset + 1)–\(snapshot.offset + snapshot.rows.count)"
+    }
+
+    private var selectedProfile: ExplorerProfile? {
+        viewModel.profiles.first { $0.id == viewModel.selectedProfileID }
+    }
+}
+
+@MainActor
+private struct TableFilterPopover: View {
+    @ObservedObject var viewModel: ExplorerViewModel
+    let columns: [ExplorerColumn]
+    let dismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Filter rows")
+                .font(.headline)
+
+            Picker("Column", selection: Binding(
+                get: { viewModel.filterColumn },
+                set: { viewModel.setFilterColumn($0) }
+            )) {
+                Text("Choose column").tag("")
+                ForEach(columns) { column in
+                    Text(column.name).tag(column.name)
+                }
+            }
+
+            Picker("Match", selection: Binding(
+                get: { viewModel.filterOperator },
+                set: { viewModel.setFilterOperator($0) }
+            )) {
+                ForEach(ExplorerTableFilterOperator.allCases) { operation in
+                    Text(operation.displayName).tag(operation)
+                }
+            }
+
+            if viewModel.filterOperator.requiresValue {
+                TextField("Value", text: Binding(
+                    get: { viewModel.filterValue },
+                    set: { viewModel.setFilterValue($0) }
+                ))
+                .textFieldStyle(.roundedBorder)
+            }
+
+            if let message = viewModel.filterValidationMessage {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            HStack {
+                Button("Clear") {
+                    viewModel.clearFilter()
+                    dismiss()
+                }
+                Spacer()
+                Button("Apply") {
+                    viewModel.applyFilter()
+                    if viewModel.filterValidationMessage == nil {
+                        dismiss()
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(16)
+        .frame(width: 300)
+    }
+}
+
+@MainActor
+private struct DatabaseChooserView: View {
+    @ObservedObject var viewModel: ExplorerViewModel
+    @Binding var isPresented: Bool
+    @FocusState private var isSearchFocused: Bool
+    @State private var highlightedDatabaseID: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Choose Database")
+                        .font(.title2.bold())
+                    if let profile = selectedProfile {
+                        Text(profile.name)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Button("Done") { commitHighlightedDatabase() }
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding(20)
+
+            Divider()
+
+            HStack(spacing: 8) {
+                TextField("Search databases", text: $viewModel.databaseSearchText)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($isSearchFocused)
+                    .onChange(of: viewModel.databaseSearchText) { _, _ in
+                        viewModel.startDatabaseSearch(refresh: false, debounce: true)
+                    }
+                    .accessibilityIdentifier("database-search")
+                Button {
+                    viewModel.reloadDatabases()
+                } label: {
+                    Label("Reload database list for this connection", systemImage: "arrow.clockwise")
+                }
+                .labelStyle(.iconOnly)
+                .help("Reload database list for this connection")
+            }
+            .padding(16)
+
+            databaseResults
+        }
+        .frame(minWidth: 520, idealWidth: 640, minHeight: 460, idealHeight: 620)
+        .onAppear {
+            highlightedDatabaseID = viewModel.selectedDatabase?.id
+            isSearchFocused = true
+            if viewModel.databasesState == .idle {
+                viewModel.startDatabaseSearch(refresh: false)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var databaseResults: some View {
+        switch viewModel.databasesState {
+        case .idle, .loading:
+            Spacer()
+            ProgressView("Loading databases…")
+            Spacer()
+        case .empty:
+            if viewModel.recentDatabases.isEmpty {
+                Spacer()
+                ContentUnavailableView("No databases found", systemImage: "cylinder")
+                Spacer()
+            } else {
+                databaseList(normalDatabases: [])
+            }
+        case let .failed(message):
+            Spacer()
+            RetryRow(message: message) { viewModel.startDatabaseSearch(refresh: true) }
+                .padding(.horizontal, 20)
+            Spacer()
+        case let .loaded(databases):
+            VStack(spacing: 0) {
+                if viewModel.databaseCatalogHasMore {
+                    Label("Showing the supported first 5,000 databases. Filter to narrow the list.", systemImage: "magnifyingglass")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                }
+                databaseList(normalDatabases: databases.filter { database in
+                    !viewModel.recentDatabases.contains(database)
+                })
+            }
+        }
+    }
+
+    private func databaseList(normalDatabases: [ExplorerDatabase]) -> some View {
+        List(selection: $highlightedDatabaseID) {
+            if !viewModel.recentDatabases.isEmpty {
+                Section("Recently Used") {
+                    ForEach(viewModel.recentDatabases) { database in
+                        databaseRow(database)
+                    }
+                }
+            }
+            if !normalDatabases.isEmpty {
+                Section("All Databases") {
+                    ForEach(normalDatabases) { database in
+                        databaseRow(database)
+                    }
+                }
+            }
+        }
+        .listStyle(.inset)
+    }
+
+    private func databaseRow(_ database: ExplorerDatabase) -> some View {
+        HStack {
+            Label(database.name, systemImage: "cylinder")
+            Spacer()
+            if database == viewModel.selectedDatabase {
+                Image(systemName: "checkmark")
+                    .foregroundStyle(.tint)
+            }
+        }
+        .contentShape(Rectangle())
+        .tag(database.id)
+        .onTapGesture(count: 2) {
+            highlightedDatabaseID = database.id
+            commit(database)
+        }
+    }
+
+    private func commitHighlightedDatabase() {
+        guard
+            let highlightedDatabaseID,
+            let database = chooserDatabases.first(where: { $0.id == highlightedDatabaseID })
+        else {
+            isPresented = false
+            return
+        }
+        commit(database)
+    }
+
+    private func commit(_ database: ExplorerDatabase) {
+        viewModel.select(database: database)
+        isPresented = false
+    }
+
+    private var loadedDatabases: [ExplorerDatabase] {
+        guard case let .loaded(databases) = viewModel.databasesState else { return [] }
+        return databases
+    }
+
+    private var chooserDatabases: [ExplorerDatabase] {
+        viewModel.recentDatabases + loadedDatabases.filter { !viewModel.recentDatabases.contains($0) }
+    }
+
+    private var selectedProfile: ExplorerProfile? {
+        viewModel.profiles.first { $0.id == viewModel.selectedProfileID }
+    }
+}
+
+@MainActor
+private struct ProfileEditorView: View {
+    @ObservedObject var viewModel: ExplorerViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(viewModel.profileDraft.id == nil ? "New Connection" : "Edit Connection")
+                .font(.title2.bold())
+            Form {
+                TextField("Name", text: $viewModel.profileDraft.name)
+                TextField("Host", text: $viewModel.profileDraft.host)
+                TextField("Port", text: $viewModel.profileDraft.port)
+                TextField("Username (optional)", text: $viewModel.profileDraft.username)
+                HStack {
+                    SecureField(
+                        viewModel.profileDraft.id == nil ? "Password (optional)" : "New password (optional)",
+                        text: Binding(
+                            get: { viewModel.profileDraft.password },
+                            set: {
+                                viewModel.profileDraft.password = $0
+                                viewModel.profileDraft.replaceSavedPassword = true
+                            }
+                        )
+                    )
+                    if viewModel.profileDraft.id != nil {
+                        Button("Clear saved password") {
+                            viewModel.profileDraft.password = ""
+                            viewModel.profileDraft.replaceSavedPassword = true
+                        }
+                        .buttonStyle(.link)
+                    }
+                }
+                if viewModel.profileDraft.id != nil && !viewModel.profileDraft.replaceSavedPassword {
+                    Text("Leave blank to keep the saved password.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Picker("TLS", selection: $viewModel.profileDraft.tlsMode) {
+                    ForEach(ExplorerTLSMode.allCases) { mode in Text(mode.displayName).tag(mode) }
+                }
+                Picker("Access", selection: $viewModel.profileDraft.accessMode) {
+                    ForEach(ExplorerAccessMode.allCases) { mode in Text(mode.displayName).tag(mode) }
+                }
+                TextField("Default database (optional)", text: $viewModel.profileDraft.defaultDatabase)
+            }
+            actionMessage
+            HStack {
+                Button("Cancel") { viewModel.isProfileEditorPresented = false }
+                Spacer()
+                Button("Test Connection") { Task { await viewModel.testProfile() } }
+                Button("Save") { Task { await viewModel.saveProfile() } }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 460)
+    }
+
+    @ViewBuilder
+    private var actionMessage: some View {
+        switch viewModel.profileActionState {
+        case .idle:
+            EmptyView()
+        case .working:
+            HStack { ProgressView(); Text("Working…") }
+        case let .succeeded(message):
+            Label(message, systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+        case let .failed(message):
+            Label(message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
+        }
+    }
+}
+
+private struct RetryRow: View {
+    let message: String
+    let retry: () -> Void
+
+    var body: some View {
+        HStack {
+            Image(systemName: "exclamationmark.triangle").foregroundStyle(.red)
+            Text(message).lineLimit(2)
+            Spacer()
+            Button("Retry", action: retry)
+        }
+    }
+}
