@@ -26,10 +26,21 @@ pub enum SortDirection {
 }
 
 /// The deliberately small set of filters supported by bounded table browsing.
+///
+/// `Contains` always compares against a cast-to-text representation of the
+/// column, since substring search only makes sense on text. Every ordered
+/// comparison operator instead compares the column natively (see
+/// `my_dbms_connectors::build_page_query`) so an index on that column can
+/// still be used.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FilterOperator {
     Contains,
     Equal,
+    NotEqual,
+    GreaterThan,
+    GreaterOrEqual,
+    LessThan,
+    LessOrEqual,
     IsNull,
     IsNotNull,
 }
@@ -50,12 +61,18 @@ pub struct TableFilter {
 }
 
 /// One bounded offset-page request.
+///
+/// `filters` are combined with AND. `sort` is the caller's explicit or
+/// cached-preference sort; when it is `None`, the connector resolves a
+/// default (see `my_dbms_connectors::build_page_query`) and reports what it
+/// chose back on the resulting page.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TableBrowseRequest {
     pub offset: u64,
     pub page_size: u32,
     pub sort: Option<TableSort>,
-    pub filter: Option<TableFilter>,
+    pub filters: Vec<TableFilter>,
+    pub default_sort: Option<TableSort>,
 }
 
 /// Non-secret configuration for a `MySQL` connection.

@@ -1,4 +1,4 @@
-.PHONY: run open check logs metrics
+.PHONY: run open check logs metrics import-sequelace
 
 run:
 	./scripts/run.sh
@@ -16,3 +16,6 @@ logs:
 
 metrics:
 	./scripts/metrics.sh
+
+import-sequelace:
+	./scripts/import-sequelace.sh "$${SEQUELACE_PLIST:-$$HOME/Downloads/SequelAceFavorites.plist}"

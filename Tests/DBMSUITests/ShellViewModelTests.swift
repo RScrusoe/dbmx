@@ -9,6 +9,7 @@ private struct FakeExplorerClient: ExplorerClient {
     let table: ExplorerTable
     let availableTables: [ExplorerTable]
     let browseRecorder: BrowseRequestRecorder
+    let browseRefreshRecorder: BooleanRequestRecorder
     let tableLoadRecorder: BooleanRequestRecorder
     let recentDatabaseNames: [String]
     let recentDatabaseRecorder: StringPairRecorder
@@ -20,6 +21,7 @@ private struct FakeExplorerClient: ExplorerClient {
         table: ExplorerTable,
         availableTables: [ExplorerTable],
         browseRecorder: BrowseRequestRecorder,
+        browseRefreshRecorder: BooleanRequestRecorder = BooleanRequestRecorder(),
         tableLoadRecorder: BooleanRequestRecorder = BooleanRequestRecorder(),
         recentDatabaseNames: [String] = [],
         recentDatabaseRecorder: StringPairRecorder = StringPairRecorder(),
@@ -30,6 +32,7 @@ private struct FakeExplorerClient: ExplorerClient {
         self.table = table
         self.availableTables = availableTables
         self.browseRecorder = browseRecorder
+        self.browseRefreshRecorder = browseRefreshRecorder
         self.tableLoadRecorder = tableLoadRecorder
         self.recentDatabaseNames = recentDatabaseNames
         self.recentDatabaseRecorder = recentDatabaseRecorder
@@ -71,6 +74,7 @@ private struct FakeExplorerClient: ExplorerClient {
         refresh: Bool
     ) async throws -> ExplorerTableSnapshot {
         browseRecorder.append(request)
+        browseRefreshRecorder.append(refresh)
         return ExplorerTableSnapshot(
             table: table,
             columns: [ExplorerColumn(name: "id", type: "BIGINT", isNullable: false)],
@@ -380,6 +384,118 @@ final class ExplorerViewModelTests: XCTestCase {
             sort: .init(column: "id", direction: .descending),
             filter: .init(column: "id", operator: .equal, value: "42")
         ))
+    }
+
+    func testPersistentFilterRowsDefaultToPrimaryKeyAndApplyWithAnd() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+
+        viewModel.select(table: client.table)
+        await settle()
+
+        XCTAssertEqual(viewModel.filterRows.count, 1)
+        XCTAssertEqual(viewModel.filterRows[0].column, "id")
+        XCTAssertFalse(viewModel.filterRows[0].isEnabled)
+
+        let first = viewModel.filterRows[0]
+        viewModel.setFilterRowEnabled(first.id, enabled: true)
+        viewModel.setFilterRowOperator(first.id, operator: .equal)
+        viewModel.setFilterRowValue(first.id, value: "42")
+        viewModel.addFilterRow()
+        let second = try! XCTUnwrap(viewModel.filterRows.last)
+        viewModel.setFilterRowEnabled(second.id, enabled: true)
+        viewModel.setFilterRowColumn(second.id, column: "id")
+        viewModel.setFilterRowOperator(second.id, operator: .greaterThan)
+        viewModel.setFilterRowValue(second.id, value: "10")
+        viewModel.applyFilters()
+        await settle()
+
+        XCTAssertEqual(client.browseRecorder.last?.filters, [
+            .init(column: "id", operator: .equal, value: "42"),
+            .init(column: "id", operator: .greaterThan, value: "10")
+        ])
+    }
+
+    func testFilterEditsSelectAndEnableTheTouchedRow() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+
+        viewModel.addFilterRow()
+        let row = try! XCTUnwrap(viewModel.filterRows.last)
+        XCTAssertEqual(viewModel.selectedFilterRowID, row.id)
+
+        viewModel.setFilterRowValue(row.id, value: "42")
+
+        XCTAssertEqual(viewModel.selectedFilterRowID, row.id)
+        XCTAssertTrue(viewModel.filterRows.last?.isEnabled == true)
+    }
+
+    func testRefreshAppliesLatestDraftFilterAndSortState() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+
+        let row = try! XCTUnwrap(viewModel.filterRows.first)
+        viewModel.setFilterRowValue(row.id, value: "42")
+        viewModel.setSortColumn("id")
+        viewModel.setSortDirection(.descending)
+        await settle()
+
+        // The value edit is still draft state; Cmd-R/refresh must promote it
+        // into the exact request sent to the database.
+        viewModel.refreshTable()
+        await settle()
+
+        XCTAssertEqual(client.browseRefreshRecorder.all.last, true)
+        XCTAssertEqual(client.browseRecorder.last, ExplorerTableBrowseRequest(
+            offset: 0,
+            pageSize: .twentyFive,
+            sort: .init(column: "id", direction: .descending),
+            filter: .init(column: "id", operator: .equal, value: "42")
+        ))
+    }
+
+    func testClearingPersistentFilterRowsReloadsWithoutFilters() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+
+        let row = try! XCTUnwrap(viewModel.filterRows.first)
+        viewModel.setFilterRowEnabled(row.id, enabled: true)
+        viewModel.setFilterRowValue(row.id, value: "42")
+        viewModel.applyFilters()
+        await settle()
+        viewModel.clearFilter()
+        await settle()
+
+        XCTAssertEqual(client.browseRecorder.last?.filters, [])
+        XCTAssertEqual(viewModel.filterRows.count, 1)
+        XCTAssertFalse(viewModel.filterRows[0].isEnabled)
+    }
+
+    func testColumnHeaderSortCyclesAscendingDescendingThenUnsorted() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+
+        viewModel.cycleSort(column: "id")
+        await settle()
+        XCTAssertEqual(client.browseRecorder.last?.sort, .init(column: "id", direction: .ascending))
+
+        viewModel.cycleSort(column: "id")
+        await settle()
+        XCTAssertEqual(client.browseRecorder.last?.sort, .init(column: "id", direction: .descending))
+
+        viewModel.cycleSort(column: "id")
+        await settle()
+        XCTAssertNil(client.browseRecorder.last?.sort)
+        XCTAssertEqual(viewModel.sortColumn, "")
+        XCTAssertEqual(viewModel.sortDirection, .ascending)
     }
 
     func testChangingPageSizeReloadsFirstPageWithChosenBound() async {

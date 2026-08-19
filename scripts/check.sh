@@ -4,6 +4,8 @@ set -eu
 project_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$project_root"
 
+python3 "$project_root/scripts/test-import-sequelace.py"
+
 export CLANG_MODULE_CACHE_PATH="$project_root/.build/clang-module-cache"
 export SWIFTPM_MODULECACHE_OVERRIDE="$CLANG_MODULE_CACHE_PATH"
 

@@ -6,7 +6,7 @@ use std::{
 };
 
 use my_dbms_domain::{
-    ConnectionConfig, FilterOperator, SortDirection, TableBrowseRequest, TlsMode,
+    ConnectionConfig, FilterOperator, SortDirection, TableBrowseRequest, TableSort, TlsMode,
 };
 use sqlx::{
     mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow, MySqlSslMode},
@@ -62,6 +62,10 @@ pub struct TablePage {
     pub page_size: u32,
     pub has_more: bool,
     pub metrics: TableLoadMetrics,
+    /// The sort actually applied: the caller's explicit sort, the caller's
+    /// default-sort-rule fallback, a detected heuristic timestamp sort, or
+    /// `None` when nothing matched and only deterministic tie-breaking applies.
+    pub effective_sort: Option<TableSort>,
 }
 
 /// Content-free timings for one bounded table load.
@@ -357,8 +361,8 @@ impl DatabaseExplorer for MySqlExplorer {
         let query_plan = build_page_query(database, table, &columns, request, &projections)?;
         let query_started = Instant::now();
         let mut query = sqlx::query(&query_plan.sql);
-        if let Some(value) = query_plan.filter_value {
-            query = query.bind(value);
+        for value in &query_plan.filter_values {
+            query = query.bind(*value);
         }
         let fetch_limit = request.page_size.saturating_add(1);
         let mut query_rows = tokio::time::timeout(
@@ -395,6 +399,7 @@ impl DatabaseExplorer for MySqlExplorer {
                 metadata_query_count: 1,
                 data_query_count: 1,
             },
+            effective_sort: query_plan.effective_sort,
         })
     }
 }
@@ -416,19 +421,25 @@ fn validate_bound(kind: &'static str, value: u32, maximum: u32) -> Result<(), Co
 
 fn validate_page_request(request: &TableBrowseRequest) -> Result<(), ConnectorError> {
     validate_bound("page row limit", request.page_size, MAX_PAGE_ROWS)?;
-    if !ALLOWED_PAGE_ROWS.contains(&request.page_size)
-        || request.offset > i64::MAX as u64
-        || request
-            .filter
-            .as_ref()
-            .and_then(|filter| filter.value.as_ref())
-            .is_some_and(|value| value.chars().count() > MAX_FILTER_CHARACTERS)
-    {
+    if !ALLOWED_PAGE_ROWS.contains(&request.page_size) || request.offset > i64::MAX as u64 {
         return Err(ConnectorError::InvalidBrowseRequest);
     }
-    if let Some(filter) = &request.filter {
+    for filter in &request.filters {
+        let value_too_long = filter
+            .value
+            .as_ref()
+            .is_some_and(|value| value.chars().count() > MAX_FILTER_CHARACTERS);
+        if value_too_long {
+            return Err(ConnectorError::InvalidBrowseRequest);
+        }
         let value_shape_is_valid = match filter.operator {
-            FilterOperator::Contains | FilterOperator::Equal => filter.value.is_some(),
+            FilterOperator::Contains
+            | FilterOperator::Equal
+            | FilterOperator::NotEqual
+            | FilterOperator::GreaterThan
+            | FilterOperator::GreaterOrEqual
+            | FilterOperator::LessThan
+            | FilterOperator::LessOrEqual => filter.value.is_some(),
             FilterOperator::IsNull | FilterOperator::IsNotNull => filter.value.is_none(),
         };
         if !value_shape_is_valid {
@@ -436,6 +447,53 @@ fn validate_page_request(request: &TableBrowseRequest) -> Result<(), ConnectorEr
         }
     }
     Ok(())
+}
+
+/// Common timestamp-like column-name patterns, normalized to lowercase
+/// alphanumerics so `time_created`, `created_at`, and `createdAt` all match
+/// the same candidate regardless of underscore or camelCase style. Order sets
+/// priority when a table happens to have more than one candidate column.
+const HEURISTIC_SORT_CANDIDATES: [&str; 5] =
+    ["timecreated", "createdat", "createdtime", "createdon", "ts"];
+
+fn normalize_column_name(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Picks a reverse-chronological default sort so a table never falls back to
+/// the database's arbitrary row order. Only exercised when the caller
+/// supplied no explicit sort and no applicable default-sort-rule column.
+fn heuristic_default_sort(columns: &[ColumnDescription]) -> Option<TableSort> {
+    HEURISTIC_SORT_CANDIDATES.iter().find_map(|candidate| {
+        columns
+            .iter()
+            .find(|column| normalize_column_name(&column.name) == *candidate)
+            .map(|column| TableSort {
+                column: column.name.clone(),
+                direction: SortDirection::Descending,
+            })
+    })
+}
+
+fn resolve_effective_sort(
+    columns: &[ColumnDescription],
+    request: &TableBrowseRequest,
+) -> Option<TableSort> {
+    if let Some(sort) = &request.sort {
+        return Some(sort.clone());
+    }
+    if let Some(default_sort) = &request.default_sort {
+        if columns
+            .iter()
+            .any(|column| column.name == default_sort.column)
+        {
+            return Some(default_sort.clone());
+        }
+    }
+    heuristic_default_sort(columns)
 }
 
 fn validate_visible_columns(columns: &[ColumnDescription]) -> Result<(), ConnectorError> {
@@ -477,7 +535,8 @@ fn preview_projections(columns: &[ColumnDescription]) -> String {
 #[derive(Debug)]
 struct PageQueryPlan<'a> {
     sql: String,
-    filter_value: Option<&'a str>,
+    filter_values: Vec<&'a str>,
+    effective_sort: Option<TableSort>,
 }
 
 fn build_page_query<'a>(
@@ -493,29 +552,57 @@ fn build_page_query<'a>(
         quote_identifier(database),
         quote_identifier(table)
     );
-    let mut filter_value = None;
-    if let Some(filter) = &request.filter {
+    let mut filter_values = Vec::with_capacity(request.filters.len());
+    let mut conditions = Vec::with_capacity(request.filters.len());
+    for filter in &request.filters {
         let column = validated_column(columns, &filter.column)?;
         let quoted = quote_identifier(&column.name);
-        match filter.operator {
+        // Ordered comparisons deliberately compare the column natively
+        // (never `CAST(col AS CHAR)`) so a numeric/date/time column keeps
+        // both its comparison semantics and, when indexed, its index. Only
+        // `Contains` casts, since substring search is inherently textual.
+        let condition = match filter.operator {
             FilterOperator::Contains => {
-                write!(&mut sql, " WHERE LOCATE(?, CAST({quoted} AS CHAR)) > 0")
-                    .expect("writing to a String cannot fail");
-                filter_value = filter.value.as_deref();
+                filter_values.push(filter.value.as_deref().unwrap_or_default());
+                format!("LOCATE(?, CAST({quoted} AS CHAR)) > 0")
             }
             FilterOperator::Equal => {
-                write!(&mut sql, " WHERE CAST({quoted} AS CHAR) = ?")
-                    .expect("writing to a String cannot fail");
-                filter_value = filter.value.as_deref();
+                filter_values.push(filter.value.as_deref().unwrap_or_default());
+                format!("{quoted} = ?")
             }
-            FilterOperator::IsNull => write!(&mut sql, " WHERE {quoted} IS NULL")
-                .expect("writing to a String cannot fail"),
-            FilterOperator::IsNotNull => write!(&mut sql, " WHERE {quoted} IS NOT NULL")
-                .expect("writing to a String cannot fail"),
-        }
+            FilterOperator::NotEqual => {
+                filter_values.push(filter.value.as_deref().unwrap_or_default());
+                format!("{quoted} <> ?")
+            }
+            FilterOperator::GreaterThan => {
+                filter_values.push(filter.value.as_deref().unwrap_or_default());
+                format!("{quoted} > ?")
+            }
+            FilterOperator::GreaterOrEqual => {
+                filter_values.push(filter.value.as_deref().unwrap_or_default());
+                format!("{quoted} >= ?")
+            }
+            FilterOperator::LessThan => {
+                filter_values.push(filter.value.as_deref().unwrap_or_default());
+                format!("{quoted} < ?")
+            }
+            FilterOperator::LessOrEqual => {
+                filter_values.push(filter.value.as_deref().unwrap_or_default());
+                format!("{quoted} <= ?")
+            }
+            FilterOperator::IsNull => format!("{quoted} IS NULL"),
+            FilterOperator::IsNotNull => format!("{quoted} IS NOT NULL"),
+        };
+        conditions.push(condition);
     }
+    if !conditions.is_empty() {
+        write!(&mut sql, " WHERE {}", conditions.join(" AND "))
+            .expect("writing to a String cannot fail");
+    }
+
+    let effective_sort = resolve_effective_sort(columns, request);
     let mut order_terms = Vec::new();
-    if let Some(sort) = &request.sort {
+    if let Some(sort) = &effective_sort {
         let column = validated_column(columns, &sort.column)?;
         let direction = match sort.direction {
             SortDirection::Ascending => "ASC",
@@ -534,8 +621,7 @@ fn build_page_query<'a>(
         primary_key_columns
     };
     for column in deterministic_tie_breakers {
-        if request
-            .sort
+        if effective_sort
             .as_ref()
             .is_some_and(|sort| sort.column == column.name)
         {
@@ -548,7 +634,11 @@ fn build_page_query<'a>(
             .expect("writing to a String cannot fail");
     }
     sql.push_str(" LIMIT ? OFFSET ?");
-    Ok(PageQueryPlan { sql, filter_value })
+    Ok(PageQueryPlan {
+        sql,
+        filter_values,
+        effective_sort,
+    })
 }
 
 fn is_safe_fallback_sort_type(data_type: &str) -> bool {
@@ -667,7 +757,8 @@ mod tests {
             offset: 0,
             page_size,
             sort: None,
-            filter: None,
+            filters: Vec::new(),
+            default_sort: None,
         }
     }
 
@@ -707,11 +798,12 @@ mod tests {
                 column: "display`name".to_owned(),
                 direction: SortDirection::Descending,
             }),
-            filter: Some(TableFilter {
+            filters: vec![TableFilter {
                 column: "display`name".to_owned(),
                 operator: FilterOperator::Contains,
                 value: Some("needle' OR 1=1".to_owned()),
-            }),
+            }],
+            default_sort: None,
         };
         let plan = build_page_query("tenant", "people", &columns(), &request, "`id`")
             .expect("known columns should build");
@@ -720,8 +812,38 @@ mod tests {
             plan.sql,
             "SELECT `id` FROM `tenant`.`people` WHERE LOCATE(?, CAST(`display``name` AS CHAR)) > 0 ORDER BY `display``name` DESC, `id` ASC LIMIT ? OFFSET ?"
         );
-        assert_eq!(plan.filter_value, Some("needle' OR 1=1"));
+        assert_eq!(plan.filter_values, vec!["needle' OR 1=1"]);
         assert!(!plan.sql.contains("needle"));
+    }
+
+    #[test]
+    fn multiple_filters_are_combined_with_and_and_each_bound_in_order() {
+        let request = TableBrowseRequest {
+            offset: 0,
+            page_size: 25,
+            sort: None,
+            filters: vec![
+                TableFilter {
+                    column: "id".to_owned(),
+                    operator: FilterOperator::GreaterThan,
+                    value: Some("10".to_owned()),
+                },
+                TableFilter {
+                    column: "display`name".to_owned(),
+                    operator: FilterOperator::Contains,
+                    value: Some("needle".to_owned()),
+                },
+            ],
+            default_sort: None,
+        };
+        let plan = build_page_query("tenant", "people", &columns(), &request, "`id`")
+            .expect("known columns should build");
+
+        assert_eq!(
+            plan.sql,
+            "SELECT `id` FROM `tenant`.`people` WHERE `id` > ? AND LOCATE(?, CAST(`display``name` AS CHAR)) > 0 ORDER BY `id` ASC LIMIT ? OFFSET ?"
+        );
+        assert_eq!(plan.filter_values, vec!["10", "needle"]);
     }
 
     #[test]
@@ -787,7 +909,14 @@ mod tests {
         .expect("known columns should build");
         assert_eq!(
             plan.sql,
-            "SELECT `name` FROM `tenant`.`events` ORDER BY `name` ASC, `created_at` ASC, `kind` ASC LIMIT ? OFFSET ?"
+            "SELECT `name` FROM `tenant`.`events` ORDER BY `created_at` DESC, `name` ASC, `kind` ASC LIMIT ? OFFSET ?"
+        );
+        assert_eq!(
+            plan.effective_sort,
+            Some(TableSort {
+                column: "created_at".to_owned(),
+                direction: SortDirection::Descending,
+            })
         );
 
         let unsafe_columns = vec![
@@ -836,7 +965,12 @@ mod tests {
     #[test]
     fn all_filter_operators_have_safe_shapes() {
         let cases = [
-            (FilterOperator::Equal, Some("42"), "CAST(`id` AS CHAR) = ?"),
+            (FilterOperator::Equal, Some("42"), "`id` = ?"),
+            (FilterOperator::NotEqual, Some("42"), "`id` <> ?"),
+            (FilterOperator::GreaterThan, Some("42"), "`id` > ?"),
+            (FilterOperator::GreaterOrEqual, Some("42"), "`id` >= ?"),
+            (FilterOperator::LessThan, Some("42"), "`id` < ?"),
+            (FilterOperator::LessOrEqual, Some("42"), "`id` <= ?"),
             (FilterOperator::IsNull, None, "`id` IS NULL"),
             (FilterOperator::IsNotNull, None, "`id` IS NOT NULL"),
         ];
@@ -845,16 +979,17 @@ mod tests {
                 offset: 0,
                 page_size: 50,
                 sort: None,
-                filter: Some(TableFilter {
+                filters: vec![TableFilter {
                     column: "id".to_owned(),
                     operator,
                     value: value.map(ToOwned::to_owned),
-                }),
+                }],
+                default_sort: None,
             };
             let plan = build_page_query("tenant", "people", &columns(), &request, "`id`")
                 .expect("valid filter should build");
             assert!(plan.sql.contains(fragment));
-            assert_eq!(plan.filter_value, value);
+            assert_eq!(plan.filter_values, value.into_iter().collect::<Vec<_>>());
         }
     }
 
@@ -873,20 +1008,134 @@ mod tests {
         for (operator, value) in [
             (FilterOperator::Contains, None),
             (FilterOperator::Equal, None),
+            (FilterOperator::NotEqual, None),
+            (FilterOperator::GreaterThan, None),
+            (FilterOperator::GreaterOrEqual, None),
+            (FilterOperator::LessThan, None),
+            (FilterOperator::LessOrEqual, None),
             (FilterOperator::IsNull, Some("unexpected".to_owned())),
             (FilterOperator::IsNotNull, Some("unexpected".to_owned())),
         ] {
             let mut invalid = request(25);
-            invalid.filter = Some(TableFilter {
+            invalid.filters = vec![TableFilter {
                 column: "id".to_owned(),
                 operator,
                 value,
-            });
+            }];
             assert_eq!(
                 validate_page_request(&invalid),
                 Err(ConnectorError::InvalidBrowseRequest)
             );
         }
+    }
+
+    #[test]
+    fn heuristic_default_sort_matches_known_timestamp_like_columns() {
+        for (column_name, expected_match) in [
+            ("time_created", true),
+            ("timeCreated", true),
+            ("created_at", true),
+            ("createdAt", true),
+            ("created_time", true),
+            ("created_on", true),
+            ("ts", true),
+            ("Ts", true),
+            ("updated_at", false),
+            ("name", false),
+        ] {
+            let candidate = ColumnDescription {
+                name: column_name.to_owned(),
+                data_type: "datetime".to_owned(),
+                nullable: false,
+                column_key: String::new(),
+            };
+            let resolved = super::heuristic_default_sort(std::slice::from_ref(&candidate));
+            assert_eq!(
+                resolved.is_some(),
+                expected_match,
+                "column {column_name} expected match={expected_match}"
+            );
+            if let Some(sort) = resolved {
+                assert_eq!(sort.column, column_name);
+                assert_eq!(sort.direction, SortDirection::Descending);
+            }
+        }
+    }
+
+    #[test]
+    fn effective_sort_priority_prefers_explicit_then_default_then_heuristic() {
+        let table_columns = vec![
+            ColumnDescription {
+                name: "id".to_owned(),
+                data_type: "bigint".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+            },
+            ColumnDescription {
+                name: "name".to_owned(),
+                data_type: "varchar(255)".to_owned(),
+                nullable: false,
+                column_key: String::new(),
+            },
+            ColumnDescription {
+                name: "created_at".to_owned(),
+                data_type: "datetime".to_owned(),
+                nullable: false,
+                column_key: String::new(),
+            },
+        ];
+
+        let heuristic_only = request(25);
+        assert_eq!(
+            super::resolve_effective_sort(&table_columns, &heuristic_only),
+            Some(TableSort {
+                column: "created_at".to_owned(),
+                direction: SortDirection::Descending,
+            })
+        );
+
+        let mut with_default = request(25);
+        with_default.default_sort = Some(TableSort {
+            column: "name".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        assert_eq!(
+            super::resolve_effective_sort(&table_columns, &with_default),
+            Some(TableSort {
+                column: "name".to_owned(),
+                direction: SortDirection::Ascending,
+            })
+        );
+
+        let mut default_for_missing_column = request(25);
+        default_for_missing_column.default_sort = Some(TableSort {
+            column: "does_not_exist".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        assert_eq!(
+            super::resolve_effective_sort(&table_columns, &default_for_missing_column),
+            Some(TableSort {
+                column: "created_at".to_owned(),
+                direction: SortDirection::Descending,
+            })
+        );
+
+        let mut with_explicit = request(25);
+        with_explicit.sort = Some(TableSort {
+            column: "id".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        with_explicit.default_sort = Some(TableSort {
+            column: "name".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        assert_eq!(
+            super::resolve_effective_sort(&table_columns, &with_explicit),
+            Some(TableSort {
+                column: "id".to_owned(),
+                direction: SortDirection::Ascending,
+            })
+        );
     }
 
     #[test]
@@ -918,6 +1167,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires MYSQL_TEST_HOST; optional credentials may be supplied"]
+    #[allow(clippy::too_many_lines)]
     async fn integration_connects_with_explicit_configuration() {
         let port = std::env::var("MYSQL_TEST_PORT")
             .ok()
@@ -989,11 +1239,12 @@ mod tests {
                             column: page.columns[0].name.clone(),
                             direction: SortDirection::Ascending,
                         }),
-                        filter: Some(TableFilter {
+                        filters: vec![TableFilter {
                             column: page.columns[0].name.clone(),
                             operator: FilterOperator::IsNotNull,
                             value: None,
-                        }),
+                        }],
+                        default_sort: None,
                     },
                 )
                 .await
@@ -1011,7 +1262,8 @@ mod tests {
                                 column: page.columns[0].name.clone(),
                                 direction: SortDirection::Ascending,
                             }),
-                            filter: None,
+                            filters: Vec::new(),
+                            default_sort: None,
                         },
                     )
                     .await

@@ -618,7 +618,8 @@ private func connectionProfileInput(_ draft: ExplorerProfileDraft) -> Connection
         replaceSavedPassword: draft.replaceSavedPassword,
         accessMode: profileAccessMode(draft.accessMode),
         tlsMode: profileTLSMode(draft.tlsMode),
-        defaultDatabase: draft.defaultDatabase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draft.defaultDatabase
+        defaultDatabase: draft.defaultDatabase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draft.defaultDatabase,
+        folder: draft.folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draft.folder
     )
 }
 
@@ -631,12 +632,18 @@ private func explorerProfile(_ record: ConnectionProfileRecord) -> ExplorerProfi
         username: record.username,
         accessMode: explorerAccessMode(record.accessMode),
         tlsMode: explorerTLSMode(record.tlsMode),
-        defaultDatabase: record.defaultDatabase
+        defaultDatabase: record.defaultDatabase,
+        folder: record.folder
     )
 }
 
 private func explorerColumn(_ record: TableColumnRecord) -> ExplorerColumn {
-    ExplorerColumn(name: record.name, type: record.dataType, isNullable: record.nullable)
+    ExplorerColumn(
+        name: record.name,
+        type: record.dataType,
+        isNullable: record.nullable,
+        isPrimaryKey: record.columnKey == "PRI"
+    )
 }
 
 private func tableBrowseInput(_ request: ExplorerTableBrowseRequest) -> TableBrowseInput {
@@ -646,13 +653,14 @@ private func tableBrowseInput(_ request: ExplorerTableBrowseRequest) -> TableBro
         sort: request.sort.map {
             TableSortInput(column: $0.column, direction: tableSortDirection($0.direction))
         },
-        filter: request.filter.map {
+        filters: request.filters.map {
             TableFilterInput(
                 column: $0.column,
                 operator: tableFilterOperator($0.operator),
                 value: $0.operator.requiresValue ? $0.value : nil
             )
-        }
+        },
+        defaultSort: nil
     )
 }
 
@@ -676,6 +684,11 @@ private func tableFilterOperator(_ value: ExplorerTableFilterOperator) -> TableF
     switch value {
     case .contains: .contains
     case .equal: .equal
+    case .notEqual: .notEqual
+    case .greaterThan: .greaterThan
+    case .greaterOrEqual: .greaterOrEqual
+    case .lessThan: .lessThan
+    case .lessOrEqual: .lessOrEqual
     case .isNull: .isNull
     case .isNotNull: .isNotNull
     }

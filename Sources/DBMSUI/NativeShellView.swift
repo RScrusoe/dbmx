@@ -1,5 +1,7 @@
 import DBMSFFI
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 public struct ExplorerCommandActions {
     public let canCreateTab: Bool
@@ -9,10 +11,19 @@ public struct ExplorerCommandActions {
     public let canCycleTabs: Bool
     public let nextTab: () -> Void
     public let previousTab: () -> Void
+    public let canRefreshTable: Bool
+    public let refreshTable: () -> Void
 }
 
 private struct ExplorerCommandActionsKey: FocusedValueKey {
     typealias Value = ExplorerCommandActions
+}
+
+private struct ConnectionGroup: Identifiable {
+    let name: String
+    let profiles: [ExplorerProfile]
+
+    var id: String { name }
 }
 
 public extension FocusedValues {
@@ -30,7 +41,7 @@ public extension FocusedValues {
 public struct NativeShellView: View {
     @StateObject private var viewModel: ExplorerViewModel
     @State private var isDatabaseChooserPresented = false
-    @State private var isFilterPopoverPresented = false
+    @State private var selectedRowIndexes = IndexSet()
     @Environment(\.colorScheme) private var colorScheme
 
     public init(viewModel: @autoclosure @escaping () -> ExplorerViewModel) {
@@ -62,11 +73,13 @@ public struct NativeShellView: View {
             )
         }
         .onChange(of: viewModel.activeContextID) { _, _ in
-            // A chooser or filter belongs to the context that presented it.
-            // Dismiss on tab switch so a delayed interaction can never mutate
-            // the newly active context.
+            // A chooser belongs to the context that presented it. Dismiss it
+            // on tab switch so a delayed interaction cannot mutate a new tab.
             isDatabaseChooserPresented = false
-            isFilterPopoverPresented = false
+            selectedRowIndexes.removeAll()
+        }
+        .onChange(of: viewModel.selectedTable) { _, _ in
+            selectedRowIndexes.removeAll()
         }
         .focusedSceneValue(\.explorerCommandActions, ExplorerCommandActions(
             canCreateTab: viewModel.canAddContext,
@@ -75,7 +88,9 @@ public struct NativeShellView: View {
             duplicateTab: { viewModel.duplicateActiveContext() },
             canCycleTabs: viewModel.canCycleContexts,
             nextTab: { viewModel.activateNextContext() },
-            previousTab: { viewModel.activatePreviousContext() }
+            previousTab: { viewModel.activatePreviousContext() },
+            canRefreshTable: viewModel.selectedTable != nil,
+            refreshTable: { viewModel.refreshTable() }
         ))
     }
 
@@ -86,7 +101,6 @@ public struct NativeShellView: View {
                     HStack(spacing: 6) {
                         Button {
                             isDatabaseChooserPresented = false
-                            isFilterPopoverPresented = false
                             viewModel.activateContext(context.id)
                         } label: {
                             Label(context.title(profiles: viewModel.profiles), systemImage: "rectangle.on.rectangle")
@@ -97,7 +111,6 @@ public struct NativeShellView: View {
 
                         Button {
                             isDatabaseChooserPresented = false
-                            isFilterPopoverPresented = false
                             viewModel.closeContext(context.id)
                         } label: {
                             Image(systemName: "xmark")
@@ -121,7 +134,6 @@ public struct NativeShellView: View {
 
                 Button {
                     isDatabaseChooserPresented = false
-                    isFilterPopoverPresented = false
                     viewModel.addContext()
                 } label: {
                     Label("New Tab", systemImage: "plus")
@@ -213,6 +225,13 @@ public struct NativeShellView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button {
+                    chooseSequelAceExport()
+                } label: {
+                    Label("Import Sequel Ace Favorites", systemImage: "arrow.down.doc")
+                }
+                .labelStyle(.iconOnly)
+                .help("Import Sequel Ace favorites")
                 Button { viewModel.startNewProfile() } label: {
                     Label("Add Connection", systemImage: "plus")
                 }
@@ -259,6 +278,7 @@ public struct NativeShellView: View {
                 Text("Add a connection to begin.")
             } actions: {
                 Button("Add Connection") { viewModel.startNewProfile() }
+                Button("Import Sequel Ace Favorites") { chooseSequelAceExport() }
             }
             Spacer()
         case .loaded:
@@ -270,29 +290,33 @@ public struct NativeShellView: View {
                     presentDatabaseChooser()
                 }
             )) {
-                ForEach(viewModel.profiles) { profile in
-                    HStack(spacing: 8) {
-                        Label(profile.name, systemImage: "externaldrive.connected.to.line.below")
-                            .lineLimit(1)
-                        Spacer()
-                        Text(profile.accessMode.displayName)
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                profile.accessMode == .readOnly ? Color.orange.opacity(0.18) : Color.blue.opacity(0.18),
-                                in: Capsule()
-                            )
-                            .foregroundStyle(profile.accessMode == .readOnly ? .orange : .blue)
-                    }
-                        .tag(profile.id)
-                        .contextMenu {
-                            Button("Edit Connection") { viewModel.edit(profile: profile) }
-                            Button("Delete Connection", role: .destructive) {
-                                Task { await viewModel.delete(profile: profile) }
+                ForEach(connectionGroups) { group in
+                    Section(group.name) {
+                        ForEach(group.profiles) { profile in
+                            HStack(spacing: 8) {
+                                Label(profile.name, systemImage: "externaldrive.connected.to.line.below")
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(profile.accessMode.displayName)
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        profile.accessMode == .readOnly ? Color.orange.opacity(0.18) : Color.blue.opacity(0.18),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(profile.accessMode == .readOnly ? .orange : .blue)
                             }
+                            .tag(profile.id)
+                            .contextMenu {
+                                Button("Edit Connection") { viewModel.edit(profile: profile) }
+                                Button("Delete Connection", role: .destructive) {
+                                    Task { await viewModel.delete(profile: profile) }
+                                }
+                            }
+                            .accessibilityIdentifier("connection-\(profile.id)")
                         }
-                        .accessibilityIdentifier("connection-\(profile.id)")
+                    }
                 }
             }
             .listStyle(.plain)
@@ -340,6 +364,34 @@ public struct NativeShellView: View {
                     .truncationMode(.middle)
                     .help(database.name)
             }
+        }
+    }
+
+    private func chooseSequelAceExport() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Sequel Ace Favorites"
+        panel.message = "Choose a SequelAceFavorites.plist export."
+        panel.allowedContentTypes = [.propertyList]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task { await viewModel.importSequelAce(from: url) }
+    }
+
+    private var connectionGroups: [ConnectionGroup] {
+        let grouped = Dictionary(grouping: viewModel.profiles) { profile in
+            let folder = profile.folder?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return folder.isEmpty ? "Connections" : folder
+        }
+        return grouped.keys.sorted { lhs, rhs in
+            if lhs == "Connections" { return true }
+            if rhs == "Connections" { return false }
+            return lhs.localizedStandardCompare(rhs) == .orderedAscending
+        }.compactMap { key in
+            guard let profiles = grouped[key] else { return nil }
+            return ConnectionGroup(
+                name: key,
+                profiles: profiles.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            )
         }
     }
 
@@ -626,7 +678,16 @@ public struct NativeShellView: View {
             } else {
                 VStack(spacing: 0) {
                     tableToolbar(snapshot: snapshot)
-                    TableGridView(snapshot: TableGridSnapshot(snapshot: snapshot))
+                    TableGridView(
+                        snapshot: TableGridSnapshot(snapshot: snapshot),
+                        sortColumn: viewModel.sortColumn,
+                        sortDirection: viewModel.sortDirection,
+                        onHeaderClick: { viewModel.cycleSort(column: $0) },
+                        onSelectionChange: { selectedRowIndexes = $0 },
+                        onContextMenu: { rows in
+                            makeExportContextMenu(snapshot: snapshot, selectedRows: rows)
+                        }
+                    )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .accessibilityIdentifier("live-table-grid")
                 }
@@ -654,90 +715,66 @@ public struct NativeShellView: View {
     }
 
     private func tableToolbar(snapshot: ExplorerTableSnapshot) -> some View {
-        HStack(spacing: 10) {
-            Text(rowRangeLabel(snapshot))
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            Spacer()
-            Menu {
-                Picker("Page size", selection: Binding(
-                    get: { viewModel.browsePageSize },
-                    set: { viewModel.setBrowsePageSize($0) }
-                )) {
-                    ForEach(ExplorerBrowsePageSize.allCases) { size in
-                        Text(size.displayName).tag(size)
+        VStack(spacing: 0) {
+            TableFilterBar(viewModel: viewModel, columns: snapshot.columns)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 8)
+
+            HStack(spacing: 10) {
+                Text(rowRangeLabel(snapshot))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Menu {
+                    Picker("Page size", selection: Binding(
+                        get: { viewModel.browsePageSize },
+                        set: { viewModel.setBrowsePageSize($0) }
+                    )) {
+                        ForEach(ExplorerBrowsePageSize.allCases) { size in
+                            Text(size.displayName).tag(size)
+                        }
                     }
+                } label: {
+                    Text("\(viewModel.browsePageSize.rowCount)")
+                        .font(.caption.monospacedDigit())
                 }
-            } label: {
-                Text("\(viewModel.browsePageSize.rowCount)")
-                    .font(.caption.monospacedDigit())
-            }
-            .menuStyle(.borderedButton)
-            .accessibilityLabel("Rows per page")
-            .help("Rows per page")
-            Menu {
-                Picker("Sort column", selection: Binding(
-                    get: { viewModel.sortColumn },
-                    set: { viewModel.setSortColumn($0) }
-                )) {
-                    Text("No sorting").tag("")
-                    ForEach(snapshot.columns) { column in
-                        Text(column.name).tag(column.name)
-                    }
+                .menuStyle(.borderedButton)
+                .accessibilityLabel("Rows per page")
+                .help("Rows per page")
+                Button {
+                    selectedRowIndexes.removeAll()
+                    viewModel.firstPage()
+                } label: {
+                    Label("First page", systemImage: "backward.end")
                 }
-                Divider()
-                Picker("Direction", selection: Binding(
-                    get: { viewModel.sortDirection },
-                    set: { viewModel.setSortDirection($0) }
-                )) {
-                    ForEach(ExplorerTableSortDirection.allCases) { direction in
-                        Text(direction.displayName).tag(direction)
-                    }
+                .disabled(snapshot.offset == 0)
+                Button {
+                    selectedRowIndexes.removeAll()
+                    viewModel.previousPage()
+                } label: {
+                    Label("Previous page", systemImage: "chevron.left")
                 }
-            } label: {
-                Label("Sort", systemImage: viewModel.sortDirection == .ascending ? "arrow.up.arrow.down" : "arrow.down.arrow.up")
-            }
-            .accessibilityIdentifier("table-sort")
-            .help("Sort table")
-            Button {
-                isFilterPopoverPresented.toggle()
-            } label: {
-                Label("Filter", systemImage: "line.3.horizontal.decrease.circle")
-            }
-            .accessibilityIdentifier("table-filter")
-            .help("Filter table")
-            .popover(isPresented: $isFilterPopoverPresented, arrowEdge: .bottom) {
-                TableFilterPopover(viewModel: viewModel, columns: snapshot.columns) {
-                    isFilterPopoverPresented = false
+                .disabled(snapshot.offset == 0)
+                Button {
+                    selectedRowIndexes.removeAll()
+                    viewModel.nextPage()
+                } label: {
+                    Label("Next page", systemImage: "chevron.right")
                 }
+                .disabled(!snapshot.hasMore)
+                Button {
+                    selectedRowIndexes.removeAll()
+                    viewModel.refreshTable()
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                exportMenu(snapshot: snapshot)
             }
-            Button {
-                viewModel.firstPage()
-            } label: {
-                Label("First page", systemImage: "backward.end")
-            }
-            .disabled(snapshot.offset == 0)
-            Button {
-                viewModel.previousPage()
-            } label: {
-                Label("Previous page", systemImage: "chevron.left")
-            }
-            .disabled(snapshot.offset == 0)
-            Button {
-                viewModel.nextPage()
-            } label: {
-                Label("Next page", systemImage: "chevron.right")
-            }
-            .disabled(!snapshot.hasMore)
-            Button {
-                viewModel.refreshTable()
-            } label: {
-                Label("Refresh", systemImage: "arrow.clockwise")
-            }
+            .labelStyle(.iconOnly)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
         }
-        .labelStyle(.iconOnly)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
         .background(.bar)
         .accessibilityIdentifier("table-toolbar")
     }
@@ -750,44 +787,289 @@ public struct NativeShellView: View {
     private var selectedProfile: ExplorerProfile? {
         viewModel.profiles.first { $0.id == viewModel.selectedProfileID }
     }
+
+    @ViewBuilder
+    private func exportMenu(snapshot: ExplorerTableSnapshot) -> some View {
+        Menu {
+            Section("Copy selected rows") {
+                Button("Copy as JSON") {
+                    performExport(snapshot: snapshot, format: .json, includePrimaryKey: true, saveToFile: false)
+                }
+                Button("Copy as CSV") {
+                    performExport(snapshot: snapshot, format: .csv, includePrimaryKey: true, saveToFile: false)
+                }
+                Button("Copy as INSERT SQL") {
+                    performExport(snapshot: snapshot, format: .insertSQL, includePrimaryKey: true, saveToFile: false)
+                }
+                Button("Copy as INSERT SQL (omit primary-key columns)") {
+                    performExport(snapshot: snapshot, format: .insertSQL, includePrimaryKey: false, saveToFile: false)
+                }
+            }
+            Divider()
+            Section("Save selected rows") {
+                Button("Export JSON…") {
+                    performExport(snapshot: snapshot, format: .json, includePrimaryKey: true, saveToFile: true)
+                }
+                Button("Export CSV…") {
+                    performExport(snapshot: snapshot, format: .csv, includePrimaryKey: true, saveToFile: true)
+                }
+                Button("Export INSERT SQL…") {
+                    performExport(snapshot: snapshot, format: .insertSQL, includePrimaryKey: true, saveToFile: true)
+                }
+                Button("Export INSERT SQL (omit primary-key columns)…") {
+                    performExport(snapshot: snapshot, format: .insertSQL, includePrimaryKey: false, saveToFile: true)
+                }
+            }
+        } label: {
+            Label(
+                selectedRowIndexes.isEmpty ? "Export" : "Export (\(selectedRowIndexes.count))",
+                systemImage: "square.and.arrow.up"
+            )
+        }
+        .menuStyle(.borderedButton)
+        .disabled(selectedRowIndexes.isEmpty)
+        .accessibilityIdentifier("table-export-menu")
+        .help("Export selected rows")
+    }
+
+    @MainActor
+    private func makeExportContextMenu(
+        snapshot: ExplorerTableSnapshot,
+        selectedRows: IndexSet
+    ) -> NSMenu? {
+        guard !selectedRows.isEmpty else { return nil }
+        let menu = NSMenu(title: "Export selected rows")
+        menu.autoenablesItems = false
+        let heading = NSMenuItem(title: "Export \(selectedRows.count) selected row\(selectedRows.count == 1 ? "" : "s")", action: nil, keyEquivalent: "")
+        heading.isEnabled = false
+        menu.addItem(heading)
+        menu.addItem(.separator())
+        addExportMenuItem(to: menu, title: "Copy as JSON") {
+            self.performExport(snapshot: snapshot, selectedRows: selectedRows, format: .json, includePrimaryKey: true, saveToFile: false)
+        }
+        addExportMenuItem(to: menu, title: "Copy as CSV") {
+            self.performExport(snapshot: snapshot, selectedRows: selectedRows, format: .csv, includePrimaryKey: true, saveToFile: false)
+        }
+        addExportMenuItem(to: menu, title: "Copy as INSERT SQL") {
+            self.performExport(snapshot: snapshot, selectedRows: selectedRows, format: .insertSQL, includePrimaryKey: true, saveToFile: false)
+        }
+        addExportMenuItem(to: menu, title: "Copy as INSERT SQL (omit primary-key columns)") {
+            self.performExport(snapshot: snapshot, selectedRows: selectedRows, format: .insertSQL, includePrimaryKey: false, saveToFile: false)
+        }
+        menu.addItem(.separator())
+        addExportMenuItem(to: menu, title: "Export JSON…") {
+            self.performExport(snapshot: snapshot, selectedRows: selectedRows, format: .json, includePrimaryKey: true, saveToFile: true)
+        }
+        addExportMenuItem(to: menu, title: "Export CSV…") {
+            self.performExport(snapshot: snapshot, selectedRows: selectedRows, format: .csv, includePrimaryKey: true, saveToFile: true)
+        }
+        addExportMenuItem(to: menu, title: "Export INSERT SQL…") {
+            self.performExport(snapshot: snapshot, selectedRows: selectedRows, format: .insertSQL, includePrimaryKey: true, saveToFile: true)
+        }
+        addExportMenuItem(to: menu, title: "Export INSERT SQL (omit primary-key columns)…") {
+            self.performExport(snapshot: snapshot, selectedRows: selectedRows, format: .insertSQL, includePrimaryKey: false, saveToFile: true)
+        }
+        return menu
+    }
+
+    @MainActor
+    private func addExportMenuItem(
+        to menu: NSMenu,
+        title: String,
+        action: @escaping @MainActor () -> Void
+    ) {
+        let target = ExportMenuActionTarget(action: action)
+        let item = NSMenuItem(title: title, action: #selector(ExportMenuActionTarget.invoke(_:)), keyEquivalent: "")
+        item.target = target
+        // NSMenuItem does not otherwise retain an arbitrary action target for
+        // the lifetime of a dynamically created menu.
+        item.representedObject = target
+        menu.addItem(item)
+    }
+
+    @MainActor
+    private func performExport(
+        snapshot: ExplorerTableSnapshot,
+        format: TableExportFormat,
+        includePrimaryKey: Bool,
+        saveToFile: Bool
+    ) {
+        performExport(
+            snapshot: snapshot,
+            selectedRows: selectedRowIndexes,
+            format: format,
+            includePrimaryKey: includePrimaryKey,
+            saveToFile: saveToFile
+        )
+    }
+
+    @MainActor
+    private func performExport(
+        snapshot: ExplorerTableSnapshot,
+        selectedRows: IndexSet,
+        format: TableExportFormat,
+        includePrimaryKey: Bool,
+        saveToFile: Bool
+    ) {
+        do {
+            let content = try TableRowExporter.render(
+                snapshot: snapshot,
+                selectedRows: selectedRows,
+                format: format,
+                options: TableExportOptions(includeAutoIncrementPrimaryKey: includePrimaryKey)
+            )
+            if saveToFile {
+                saveExport(content: content, snapshot: snapshot, format: format)
+            } else {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(content, forType: .string)
+            }
+        } catch {
+            let alert = NSAlert(error: error)
+            alert.alertStyle = .warning
+            alert.runModal()
+        }
+    }
+
+    @MainActor
+    private func saveExport(content: String, snapshot: ExplorerTableSnapshot, format: TableExportFormat) {
+        let panel = NSSavePanel()
+        panel.title = "Export selected rows"
+        panel.nameFieldStringValue = "\(snapshot.table.name).\(format.fileExtension)"
+        if let type = UTType(filenameExtension: format.fileExtension) {
+            panel.allowedContentTypes = [type]
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try content.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            let alert = NSAlert(error: error)
+            alert.alertStyle = .warning
+            alert.runModal()
+        }
+    }
 }
 
 @MainActor
-private struct TableFilterPopover: View {
+private final class ExportMenuActionTarget: NSObject {
+    private let action: @MainActor () -> Void
+
+    init(action: @escaping @MainActor () -> Void) {
+        self.action = action
+    }
+
+    @objc func invoke(_ sender: Any?) {
+        action()
+    }
+}
+
+@MainActor
+private struct TableFilterBar: View {
     @ObservedObject var viewModel: ExplorerViewModel
     let columns: [ExplorerColumn]
-    let dismiss: () -> Void
+    @FocusState private var focusedFilterRowID: UUID?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Filter rows")
-                .font(.headline)
-
-            Picker("Column", selection: Binding(
-                get: { viewModel.filterColumn },
-                set: { viewModel.setFilterColumn($0) }
-            )) {
-                Text("Choose column").tag("")
-                ForEach(columns) { column in
-                    Text(column.name).tag(column.name)
-                }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Label("Filters", systemImage: "line.3.horizontal.decrease.circle")
+                    .font(.caption.weight(.semibold))
+                Text("All enabled rows use AND")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Add filter", systemImage: "plus") { viewModel.addFilterRow() }
+                    .accessibilityIdentifier("add-filter-row")
+                Button("Clear filters", systemImage: "xmark.circle") { viewModel.clearFilter() }
+                    .accessibilityIdentifier("clear-filters")
+                Button("Apply filters", systemImage: "checkmark") { viewModel.applyFilters() }
+                    .keyboardShortcut(.defaultAction)
+                    .accessibilityIdentifier("apply-filters")
             }
 
-            Picker("Match", selection: Binding(
-                get: { viewModel.filterOperator },
-                set: { viewModel.setFilterOperator($0) }
-            )) {
-                ForEach(ExplorerTableFilterOperator.allCases) { operation in
-                    Text(operation.displayName).tag(operation)
-                }
-            }
+            ForEach(viewModel.filterRows) { row in
+                HStack(spacing: 8) {
+                    Toggle("Enable filter", isOn: Binding(
+                        get: { row.isEnabled },
+                        set: { viewModel.setFilterRowEnabled(row.id, enabled: $0) }
+                    ))
+                    .labelsHidden()
+                    .accessibilityLabel("Enable filter for \(row.column.isEmpty ? "selected column" : row.column)")
 
-            if viewModel.filterOperator.requiresValue {
-                TextField("Value", text: Binding(
-                    get: { viewModel.filterValue },
-                    set: { viewModel.setFilterValue($0) }
-                ))
-                .textFieldStyle(.roundedBorder)
+                    Picker("Column", selection: Binding(
+                        get: { row.column },
+                        set: { viewModel.setFilterRowColumn(row.id, column: $0) }
+                    )) {
+                        Text("Column").tag("")
+                        ForEach(columns) { column in Text(column.name).tag(column.name) }
+                    }
+                    .frame(minWidth: 130, maxWidth: 200)
+
+                    Picker("Operator", selection: Binding(
+                        get: { row.operator },
+                        set: { viewModel.setFilterRowOperator(row.id, operator: $0) }
+                    )) {
+                        ForEach(operators(for: row)) { operation in
+                            Text(operation.displayName).tag(operation)
+                        }
+                    }
+                    .frame(minWidth: 135, maxWidth: 190)
+
+                    if row.operator.requiresValue {
+                        TextField("Value", text: Binding(
+                            get: { row.value },
+                            set: { viewModel.setFilterRowValue(row.id, value: $0) }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+                        .frame(minWidth: 150, maxWidth: .infinity)
+                        .focused($focusedFilterRowID, equals: row.id)
+                        .onSubmit { viewModel.applyFilters() }
+                    } else {
+                        Text("No value")
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 150, maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    Button {
+                        viewModel.addFilterRow()
+                    } label: {
+                        Image(systemName: "plus.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Add another filter row")
+                    .accessibilityLabel("Add another filter row")
+
+                    Button {
+                        viewModel.removeFilterRow(row.id)
+                    } label: {
+                        Image(systemName: "minus.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Remove this filter row")
+                    .accessibilityLabel("Remove filter row")
+                }
+                .padding(.vertical, 2)
+                .padding(.horizontal, 4)
+                .background(
+                    viewModel.selectedFilterRowID == row.id
+                        ? Color.accentColor.opacity(0.12)
+                        : Color.clear
+                )
+                .overlay {
+                    Rectangle()
+                        .stroke(
+                            viewModel.selectedFilterRowID == row.id
+                                ? Color.accentColor.opacity(0.5)
+                                : Color.clear,
+                            lineWidth: 1
+                        )
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    viewModel.selectFilterRow(row.id)
+                    focusedFilterRowID = row.id
+                }
+                .accessibilityIdentifier("filter-row-\(row.id.uuidString)")
             }
 
             if let message = viewModel.filterValidationMessage {
@@ -795,24 +1077,25 @@ private struct TableFilterPopover: View {
                     .font(.caption)
                     .foregroundStyle(.red)
             }
-
-            HStack {
-                Button("Clear") {
-                    viewModel.clearFilter()
-                    dismiss()
-                }
-                Spacer()
-                Button("Apply") {
-                    viewModel.applyFilter()
-                    if viewModel.filterValidationMessage == nil {
-                        dismiss()
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
-            }
         }
-        .padding(16)
-        .frame(width: 300)
+        .accessibilityIdentifier("table-filter-bar")
+        .onChange(of: viewModel.selectedFilterRowID) { _, id in
+            focusedFilterRowID = id
+        }
+        .onAppear {
+            focusedFilterRowID = viewModel.selectedFilterRowID
+        }
+    }
+
+    private func operators(for row: ExplorerFilterRow) -> [ExplorerTableFilterOperator] {
+        guard let column = columns.first(where: { $0.name == row.column }) else {
+            return ExplorerTableFilterOperator.allCases
+        }
+        let type = column.type.lowercased()
+        let ordered = ["int", "decimal", "numeric", "float", "double", "date", "time", "year"]
+            .contains { type.contains($0) }
+        if ordered { return ExplorerTableFilterOperator.allCases.filter { $0 != .contains } }
+        return [.contains, .equal, .notEqual, .isNull, .isNotNull]
     }
 }
 
@@ -1019,6 +1302,22 @@ private struct ProfileEditorView: View {
                 }
                 Picker("Access", selection: $viewModel.profileDraft.accessMode) {
                     ForEach(ExplorerAccessMode.allCases) { mode in Text(mode.displayName).tag(mode) }
+                }
+                HStack {
+                    TextField("Folder (optional)", text: $viewModel.profileDraft.folder)
+                    if !viewModel.existingFolderNames.isEmpty {
+                        Menu {
+                            ForEach(viewModel.existingFolderNames, id: \.self) { folder in
+                                Button(folder) { viewModel.profileDraft.folder = folder }
+                            }
+                            Divider()
+                            Button("No folder") { viewModel.profileDraft.folder = "" }
+                        } label: {
+                            Image(systemName: "folder")
+                        }
+                        .menuStyle(.borderlessButton)
+                        .help("Choose an existing folder")
+                    }
                 }
                 TextField("Default database (optional)", text: $viewModel.profileDraft.defaultDatabase)
             }

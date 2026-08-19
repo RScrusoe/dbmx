@@ -159,6 +159,8 @@ pub struct ConnectionProfileRecord {
     pub access_mode: ProfileAccessMode,
     pub tls_mode: ProfileTlsMode,
     pub default_database: Option<String>,
+    /// Optional one-level grouping label. Empty groups are not persisted.
+    pub folder: Option<String>,
 }
 
 /// Input used to save a connection profile.
@@ -178,6 +180,8 @@ pub struct ConnectionProfileInput {
     pub access_mode: ProfileAccessMode,
     pub tls_mode: ProfileTlsMode,
     pub default_database: Option<String>,
+    /// Optional one-level grouping label for the saved connection.
+    pub folder: Option<String>,
 }
 
 impl std::fmt::Debug for ConnectionProfileInput {
@@ -194,6 +198,7 @@ impl std::fmt::Debug for ConnectionProfileInput {
             .field("access_mode", &self.access_mode)
             .field("tls_mode", &self.tls_mode)
             .field("default_database", &self.default_database)
+            .field("folder", &self.folder)
             .finish()
     }
 }
@@ -223,23 +228,31 @@ pub enum TableSortDirection {
     Descending,
 }
 
-/// Supported simple table-filter operations.
+/// Supported simple table-filter operations. Ordered comparisons compare the
+/// column natively rather than casting to text (see
+/// `my_dbms_connectors::build_page_query`), preserving index usage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
 pub enum TableFilterOperator {
     Contains,
     Equal,
+    NotEqual,
+    GreaterThan,
+    GreaterOrEqual,
+    LessThan,
+    LessOrEqual,
     IsNull,
     IsNotNull,
 }
 
-/// Optional single-column sort input.
+/// Single-column sort, used both as a request input and as the resolved
+/// `effective_sort` reported back on a page.
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
 pub struct TableSortInput {
     pub column: String,
     pub direction: TableSortDirection,
 }
 
-/// Optional simple filter input. Null operators require no value.
+/// One filter row. Null operators require no value.
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
 pub struct TableFilterInput {
     pub column: String,
@@ -248,12 +261,18 @@ pub struct TableFilterInput {
 }
 
 /// One bounded offset-page request.
+///
+/// `filters` are combined with AND. `default_sort` is the caller's
+/// Settings-configured fallback sort, applied only when `sort` is absent and
+/// `default_sort`'s column exists on the table; see
+/// `my_dbms_connectors::resolve_effective_sort`.
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
 pub struct TableBrowseInput {
     pub offset: u64,
     pub page_size: BrowsePageSize,
     pub sort: Option<TableSortInput>,
-    pub filter: Option<TableFilterInput>,
+    pub filters: Vec<TableFilterInput>,
+    pub default_sort: Option<TableSortInput>,
 }
 
 /// One bounded page for the table grid.
@@ -270,6 +289,9 @@ pub struct TablePageRecord {
     pub pool_reused: bool,
     pub row_count: u32,
     pub column_count: u32,
+    /// The sort actually applied: explicit, `default_sort` fallback, a
+    /// detected heuristic timestamp sort, or `None`.
+    pub effective_sort: Option<TableSortInput>,
 }
 
 /// A bounded database catalog snapshot with explicit truncation metadata.
@@ -758,7 +780,8 @@ impl ExplorerEngine {
             offset: 0,
             page_size: row_limit,
             sort: None,
-            filter: None,
+            filters: Vec::new(),
+            default_sort: None,
         };
         self.runtime.block_on(async {
             explorer
@@ -889,6 +912,10 @@ fn profile_from_input(input: &ConnectionProfileInput) -> Result<ConnectionProfil
         || input.host.len() > 255
         || input.username.len() > 256
         || input
+            .folder
+            .as_ref()
+            .is_some_and(|value| value.trim().is_empty() || value.len() > 128)
+        || input
             .default_database
             .as_ref()
             .is_some_and(|value| value.is_empty() || value.len() > 64)
@@ -896,7 +923,7 @@ fn profile_from_input(input: &ConnectionProfileInput) -> Result<ConnectionProfil
         return Err(ExplorerError::InvalidProfile);
     }
     let access_mode = access_mode_from_ffi(input.access_mode);
-    Ok(ConnectionProfile::new(
+    Ok(ConnectionProfile::new_with_folder(
         ConnectionProfileId::new(&input.id),
         input.name.trim(),
         input.host.trim(),
@@ -907,6 +934,11 @@ fn profile_from_input(input: &ConnectionProfileInput) -> Result<ConnectionProfil
         input
             .default_database
             .clone()
+            .filter(|value| !value.is_empty()),
+        input
+            .folder
+            .clone()
+            .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty()),
     ))
 }
@@ -941,6 +973,7 @@ fn profile_record(profile: &ConnectionProfile) -> ConnectionProfileRecord {
         access_mode: access_mode_to_ffi(profile.access_mode()),
         tls_mode: tls_mode_to_ffi(profile.tls_mode()),
         default_database: profile.default_database().map(ToOwned::to_owned),
+        folder: profile.folder().map(ToOwned::to_owned),
     }
 }
 
@@ -953,6 +986,40 @@ fn column_record(column: ColumnDescription) -> TableColumnRecord {
     }
 }
 
+fn table_sort_from_input(sort: TableSortInput) -> TableSort {
+    TableSort {
+        column: sort.column,
+        direction: match sort.direction {
+            TableSortDirection::Ascending => SortDirection::Ascending,
+            TableSortDirection::Descending => SortDirection::Descending,
+        },
+    }
+}
+
+fn table_sort_record(sort: TableSort) -> TableSortInput {
+    TableSortInput {
+        column: sort.column,
+        direction: match sort.direction {
+            SortDirection::Ascending => TableSortDirection::Ascending,
+            SortDirection::Descending => TableSortDirection::Descending,
+        },
+    }
+}
+
+fn table_filter_operator(operator: TableFilterOperator) -> FilterOperator {
+    match operator {
+        TableFilterOperator::Contains => FilterOperator::Contains,
+        TableFilterOperator::Equal => FilterOperator::Equal,
+        TableFilterOperator::NotEqual => FilterOperator::NotEqual,
+        TableFilterOperator::GreaterThan => FilterOperator::GreaterThan,
+        TableFilterOperator::GreaterOrEqual => FilterOperator::GreaterOrEqual,
+        TableFilterOperator::LessThan => FilterOperator::LessThan,
+        TableFilterOperator::LessOrEqual => FilterOperator::LessOrEqual,
+        TableFilterOperator::IsNull => FilterOperator::IsNull,
+        TableFilterOperator::IsNotNull => FilterOperator::IsNotNull,
+    }
+}
+
 fn browse_request(input: TableBrowseInput) -> TableBrowseRequest {
     TableBrowseRequest {
         offset: input.offset,
@@ -962,23 +1029,17 @@ fn browse_request(input: TableBrowseInput) -> TableBrowseRequest {
             BrowsePageSize::OneHundred => 100,
             BrowsePageSize::TwoHundred => 200,
         },
-        sort: input.sort.map(|sort| TableSort {
-            column: sort.column,
-            direction: match sort.direction {
-                TableSortDirection::Ascending => SortDirection::Ascending,
-                TableSortDirection::Descending => SortDirection::Descending,
-            },
-        }),
-        filter: input.filter.map(|filter| TableFilter {
-            column: filter.column,
-            operator: match filter.operator {
-                TableFilterOperator::Contains => FilterOperator::Contains,
-                TableFilterOperator::Equal => FilterOperator::Equal,
-                TableFilterOperator::IsNull => FilterOperator::IsNull,
-                TableFilterOperator::IsNotNull => FilterOperator::IsNotNull,
-            },
-            value: filter.value,
-        }),
+        sort: input.sort.map(table_sort_from_input),
+        filters: input
+            .filters
+            .into_iter()
+            .map(|filter| TableFilter {
+                column: filter.column,
+                operator: table_filter_operator(filter.operator),
+                value: filter.value,
+            })
+            .collect(),
+        default_sort: input.default_sort.map(table_sort_from_input),
     }
 }
 
@@ -997,6 +1058,7 @@ fn table_page_record(page: TablePage, pool_reused: bool, connection_ms: u64) -> 
         pool_reused,
         row_count,
         column_count,
+        effective_sort: page.effective_sort.map(table_sort_record),
     }
 }
 
@@ -1222,6 +1284,7 @@ mod tests {
             access_mode: ProfileAccessMode::ReadOnly,
             tls_mode: ProfileTlsMode::Required,
             default_database: None,
+            folder: None,
         }
     }
 
@@ -1230,8 +1293,10 @@ mod tests {
         let password = "must-never-appear-in-debug";
         let mut write_input = input(password);
         write_input.access_mode = ProfileAccessMode::ReadWrite;
+        write_input.folder = Some("Stage".to_owned());
         let profile = profile_from_input(&write_input).expect("valid profile");
         assert_eq!(profile.access_mode(), my_dbms_domain::AccessMode::ReadWrite);
+        assert_eq!(profile.folder(), Some("Stage"));
         assert!(!format!("{write_input:?}").contains(password));
     }
 
@@ -1300,11 +1365,12 @@ mod tests {
                 column: "created_at".to_owned(),
                 direction: TableSortDirection::Descending,
             }),
-            filter: Some(TableFilterInput {
+            filters: vec![TableFilterInput {
                 column: "email".to_owned(),
                 operator: TableFilterOperator::Contains,
                 value: Some("example".to_owned()),
-            }),
+            }],
+            default_sort: None,
         });
 
         assert_eq!(request.offset, 50);
@@ -1314,7 +1380,7 @@ mod tests {
             my_dbms_domain::SortDirection::Descending
         );
         assert_eq!(
-            request.filter.expect("filter").operator,
+            request.filters[0].operator,
             my_dbms_domain::FilterOperator::Contains
         );
     }
@@ -1339,11 +1405,12 @@ mod tests {
                         column: first_column.clone(),
                         direction: TableSortDirection::Ascending,
                     }),
-                    filter: Some(TableFilterInput {
+                    filters: vec![TableFilterInput {
                         column: first_column.clone(),
                         operator: TableFilterOperator::IsNotNull,
                         value: None,
-                    }),
+                    }],
+                    default_sort: None,
                 },
             )
             .expect("exported sort and filter should succeed");
@@ -1363,7 +1430,8 @@ mod tests {
                             column: first_column,
                             direction: TableSortDirection::Ascending,
                         }),
-                        filter: None,
+                        filters: Vec::new(),
+                        default_sort: None,
                     },
                 )
                 .expect("exported next page should succeed");
@@ -1454,7 +1522,8 @@ mod tests {
                     offset: 0,
                     page_size: BrowsePageSize::TwentyFive,
                     sort: None,
-                    filter: None,
+                    filters: Vec::new(),
+                    default_sort: None,
                 },
             )
             .expect("second bounded page should succeed");

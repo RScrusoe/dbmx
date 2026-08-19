@@ -1,10 +1,10 @@
 //! Reusable application-state persistence.
 
-use std::path::Path;
+use std::{fmt::Write as _, path::Path};
 #[cfg(unix)]
 use std::{fs, os::unix::fs::PermissionsExt};
 
-use my_dbms_domain::{AccessMode, TlsMode};
+use my_dbms_domain::{AccessMode, FilterOperator, SortDirection, TableFilter, TableSort, TlsMode};
 use rusqlite::{Connection, Transaction};
 use thiserror::Error;
 
@@ -12,9 +12,14 @@ use thiserror::Error;
 pub const COMPONENT_NAME: &str = "persistence";
 
 /// Latest schema owned by this crate.
-pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_SCHEMA_VERSION: u32 = 7;
 pub const MAX_RECENT_DATABASES_PER_PROFILE: usize = 5;
 const MAX_RECENT_DATABASES_PER_PROFILE_SQL: i64 = 5;
+
+/// Page-size presets the table grid allows, mirrored from
+/// `my_dbms_connectors::ALLOWED_PAGE_ROWS` since persistence must not depend
+/// on the connectors crate.
+pub const ALLOWED_DEFAULT_PAGE_SIZES: [u32; 4] = [25, 50, 100, 200];
 
 /// Returns the component this adapter layer builds upon.
 #[must_use]
@@ -37,6 +42,12 @@ pub enum PersistenceError {
     UnsupportedSchema { found: u32, supported: u32 },
     #[error("recent database is invalid")]
     InvalidRecentDatabase,
+    #[error("default page size is invalid")]
+    InvalidDefaultPageSize,
+    #[error("default sort is invalid")]
+    InvalidDefaultSort,
+    #[error("table browse preference is invalid")]
+    InvalidTableBrowsePreference,
 }
 
 impl From<rusqlite::Error> for PersistenceError {
@@ -116,6 +127,25 @@ pub const APP_MIGRATIONS: &[Migration] = &[
               );
               CREATE INDEX recent_databases_profile_recency
                   ON recent_databases(profile_id, recency DESC, database_name ASC);",
+    },
+    Migration {
+        version: 6,
+        name: "create per-table browse preferences",
+        sql: "CREATE TABLE table_browse_preferences (
+                  profile_id TEXT NOT NULL REFERENCES connection_profiles(profile_id) ON DELETE CASCADE,
+                  database_name TEXT NOT NULL CHECK(length(database_name) BETWEEN 1 AND 64),
+                  table_name TEXT NOT NULL CHECK(length(table_name) BETWEEN 1 AND 64),
+                  filters_json TEXT NOT NULL,
+                  sort_column TEXT,
+                  sort_direction TEXT,
+                  PRIMARY KEY(profile_id, database_name, table_name),
+                  CHECK((sort_column IS NULL) = (sort_direction IS NULL))
+              );",
+    },
+    Migration {
+        version: 7,
+        name: "add connection profile folders",
+        sql: "ALTER TABLE connection_profiles ADD COLUMN folder TEXT;",
     },
 ];
 
@@ -253,6 +283,12 @@ impl PersistentStore {
         RecentDatabaseRepository { store: self }
     }
 
+    /// Creates a typed repository for the per-table browse preference snapshot.
+    #[must_use]
+    pub const fn table_browse_preferences(&mut self) -> TableBrowsePreferenceRepository<'_> {
+        TableBrowsePreferenceRepository { store: self }
+    }
+
     #[cfg(test)]
     fn connection(&self) -> &Connection {
         &self.connection
@@ -297,12 +333,73 @@ impl SettingValue {
     }
 }
 
+const DEFAULT_PAGE_SIZE_SETTING_KEY: &str = "browse.default_page_size";
+const DEFAULT_SORT_SETTING_KEY: &str = "browse.default_sort";
+
 /// Typed repository demonstrating reuse of the store without a generic ORM.
 pub struct SettingsRepository<'a> {
     store: &'a mut PersistentStore,
 }
 
 impl SettingsRepository<'_> {
+    /// Reads the durable default page size, if one has been set.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the query fails or the stored value is
+    /// not one of [`ALLOWED_DEFAULT_PAGE_SIZES`].
+    pub fn read_default_page_size(&self) -> Result<Option<u32>, PersistenceError> {
+        let Some(value) = self.read(&SettingKey::new(DEFAULT_PAGE_SIZE_SETTING_KEY))? else {
+            return Ok(None);
+        };
+        let page_size: u32 = value
+            .as_str()
+            .parse()
+            .map_err(|_| PersistenceError::InvalidDefaultPageSize)?;
+        if ALLOWED_DEFAULT_PAGE_SIZES.contains(&page_size) {
+            Ok(Some(page_size))
+        } else {
+            Err(PersistenceError::InvalidDefaultPageSize)
+        }
+    }
+
+    /// Writes the durable default page size.
+    ///
+    /// # Errors
+    /// Returns [`PersistenceError::InvalidDefaultPageSize`] when `page_size`
+    /// is not one of [`ALLOWED_DEFAULT_PAGE_SIZES`], or a redacted error when
+    /// the write fails.
+    pub fn write_default_page_size(&mut self, page_size: u32) -> Result<(), PersistenceError> {
+        if !ALLOWED_DEFAULT_PAGE_SIZES.contains(&page_size) {
+            return Err(PersistenceError::InvalidDefaultPageSize);
+        }
+        self.write(
+            &SettingKey::new(DEFAULT_PAGE_SIZE_SETTING_KEY),
+            &SettingValue::new(page_size.to_string()),
+        )
+    }
+
+    /// Reads the durable default sort rule, if one has been set.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the query fails or the stored value is corrupt.
+    pub fn read_default_sort(&self) -> Result<Option<TableSort>, PersistenceError> {
+        let Some(value) = self.read(&SettingKey::new(DEFAULT_SORT_SETTING_KEY))? else {
+            return Ok(None);
+        };
+        decode_default_sort(value.as_str()).map(Some)
+    }
+
+    /// Writes the durable default sort rule.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the write cannot be completed.
+    pub fn write_default_sort(&mut self, sort: &TableSort) -> Result<(), PersistenceError> {
+        self.write(
+            &SettingKey::new(DEFAULT_SORT_SETTING_KEY),
+            &SettingValue::new(encode_default_sort(sort)),
+        )
+    }
+
     /// Reads a setting through a prepared statement.
     ///
     /// # Errors
@@ -389,6 +486,7 @@ pub struct ConnectionProfile {
     access_mode: AccessMode,
     tls_mode: TlsMode,
     default_database: Option<String>,
+    folder: Option<String>,
 }
 
 impl ConnectionProfile {
@@ -404,6 +502,32 @@ impl ConnectionProfile {
         tls_mode: TlsMode,
         default_database: Option<String>,
     ) -> Self {
+        Self::new_with_folder(
+            id,
+            name,
+            host,
+            port,
+            username,
+            access_mode,
+            tls_mode,
+            default_database,
+            None,
+        )
+    }
+
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_folder(
+        id: ConnectionProfileId,
+        name: impl Into<String>,
+        host: impl Into<String>,
+        port: u16,
+        username: impl Into<String>,
+        access_mode: AccessMode,
+        tls_mode: TlsMode,
+        default_database: Option<String>,
+        folder: Option<String>,
+    ) -> Self {
         Self {
             id,
             name: name.into(),
@@ -413,6 +537,7 @@ impl ConnectionProfile {
             access_mode,
             tls_mode,
             default_database,
+            folder,
         }
     }
 
@@ -448,6 +573,11 @@ impl ConnectionProfile {
     pub fn default_database(&self) -> Option<&str> {
         self.default_database.as_deref()
     }
+
+    #[must_use]
+    pub fn folder(&self) -> Option<&str> {
+        self.folder.as_deref()
+    }
 }
 
 impl std::fmt::Debug for ConnectionProfile {
@@ -462,6 +592,7 @@ impl std::fmt::Debug for ConnectionProfile {
             .field("access_mode", &self.access_mode)
             .field("tls_mode", &self.tls_mode)
             .field("default_database", &self.default_database)
+            .field("folder", &self.folder)
             .finish()
     }
 }
@@ -478,7 +609,7 @@ impl ConnectionProfileRepository<'_> {
     /// Returns a redacted operation error when the query cannot be completed.
     pub fn list(&self) -> Result<Vec<ConnectionProfile>, PersistenceError> {
         let mut statement = self.store.connection.prepare(
-            "SELECT profile_id, name, host, port, username, access_mode, tls_mode, default_database
+            "SELECT profile_id, name, host, port, username, access_mode, tls_mode, default_database, folder
              FROM connection_profiles ORDER BY name COLLATE NOCASE, profile_id",
         ).map_err(PersistenceError::OperationFailed)?;
         let profiles = statement
@@ -498,7 +629,7 @@ impl ConnectionProfileRepository<'_> {
         id: &ConnectionProfileId,
     ) -> Result<Option<ConnectionProfile>, PersistenceError> {
         let mut statement = self.store.connection.prepare(
-            "SELECT profile_id, name, host, port, username, access_mode, tls_mode, default_database
+            "SELECT profile_id, name, host, port, username, access_mode, tls_mode, default_database, folder
              FROM connection_profiles WHERE profile_id = ?1",
         ).map_err(PersistenceError::OperationFailed)?;
         let mut rows = statement
@@ -532,13 +663,14 @@ impl ConnectionProfileRepository<'_> {
         transaction
             .execute(
                 "INSERT INTO connection_profiles(
-                profile_id, name, host, port, username, access_mode, tls_mode, default_database
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                profile_id, name, host, port, username, access_mode, tls_mode, default_database, folder
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(profile_id) DO UPDATE SET
                 name = excluded.name, host = excluded.host, port = excluded.port,
                 username = excluded.username, access_mode = excluded.access_mode,
                 tls_mode = excluded.tls_mode,
-                default_database = excluded.default_database",
+                default_database = excluded.default_database,
+                folder = excluded.folder",
                 (
                     profile.id.as_str(),
                     profile.name(),
@@ -548,6 +680,7 @@ impl ConnectionProfileRepository<'_> {
                     access_mode_to_storage(profile.access_mode()),
                     tls_mode_to_storage(profile.tls_mode()),
                     profile.default_database(),
+                    profile.folder(),
                 ),
             )
             .map_err(PersistenceError::OperationFailed)?;
@@ -694,7 +827,7 @@ fn connection_profile_from_row(
     let port: u16 = row.get(3)?;
     let access_mode: String = row.get(5)?;
     let tls_mode: String = row.get(6)?;
-    Ok(ConnectionProfile::new(
+    Ok(ConnectionProfile::new_with_folder(
         ConnectionProfileId::new(row.get::<_, String>(0)?),
         row.get::<_, String>(1)?,
         row.get::<_, String>(2)?,
@@ -703,6 +836,7 @@ fn connection_profile_from_row(
         access_mode_from_storage(&access_mode)?,
         tls_mode_from_storage(&tls_mode)?,
         row.get(7)?,
+        row.get(8)?,
     ))
 }
 
@@ -965,6 +1099,405 @@ fn stored_credential_from_row(
     ))
 }
 
+/// A table's last-used filters and sort, saved as a single replaced snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TableBrowsePreference {
+    filters: Vec<TableFilter>,
+    sort: Option<TableSort>,
+}
+
+impl TableBrowsePreference {
+    #[must_use]
+    pub fn new(filters: Vec<TableFilter>, sort: Option<TableSort>) -> Self {
+        Self { filters, sort }
+    }
+
+    #[must_use]
+    pub fn filters(&self) -> &[TableFilter] {
+        &self.filters
+    }
+
+    #[must_use]
+    pub fn sort(&self) -> Option<&TableSort> {
+        self.sort.as_ref()
+    }
+}
+
+/// Typed repository for the single last-used filter/sort snapshot per table.
+///
+/// Every save replaces the whole row atomically; this is not an MRU list.
+pub struct TableBrowsePreferenceRepository<'a> {
+    store: &'a mut PersistentStore,
+}
+
+impl TableBrowsePreferenceRepository<'_> {
+    /// Replaces the saved filters and sort for one table.
+    ///
+    /// # Errors
+    /// Returns a redacted error when `database_name` or `table_name` is
+    /// invalid, or when the write cannot be completed.
+    pub fn save(
+        &mut self,
+        profile_id: &ConnectionProfileId,
+        database_name: &str,
+        table_name: &str,
+        filters: &[TableFilter],
+        sort: Option<&TableSort>,
+    ) -> Result<(), PersistenceError> {
+        validate_recent_database_name(database_name)
+            .map_err(|_| PersistenceError::InvalidTableBrowsePreference)?;
+        validate_table_browse_table_name(table_name)?;
+        let filters_json = encode_table_filters(filters);
+        let sort_column = sort.map(|sort| sort.column.as_str());
+        let sort_direction = sort.map(|sort| sort_direction_to_storage(sort.direction));
+        self.store
+            .connection
+            .execute(
+                "INSERT INTO table_browse_preferences(
+                    profile_id, database_name, table_name, filters_json, sort_column, sort_direction
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(profile_id, database_name, table_name) DO UPDATE SET
+                    filters_json = excluded.filters_json,
+                    sort_column = excluded.sort_column,
+                    sort_direction = excluded.sort_direction",
+                (
+                    profile_id.as_str(),
+                    database_name,
+                    table_name,
+                    filters_json,
+                    sort_column,
+                    sort_direction,
+                ),
+            )
+            .map(|_| ())
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Loads the saved filters and sort for one table.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the query fails or the stored row is corrupt.
+    pub fn load(
+        &self,
+        profile_id: &ConnectionProfileId,
+        database_name: &str,
+        table_name: &str,
+    ) -> Result<Option<TableBrowsePreference>, PersistenceError> {
+        let mut statement = self
+            .store
+            .connection
+            .prepare(
+                "SELECT filters_json, sort_column, sort_direction
+                 FROM table_browse_preferences
+                 WHERE profile_id = ?1 AND database_name = ?2 AND table_name = ?3",
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        let mut rows = statement
+            .query((profile_id.as_str(), database_name, table_name))
+            .map_err(PersistenceError::OperationFailed)?;
+        rows.next()
+            .map_err(PersistenceError::OperationFailed)?
+            .map(table_browse_preference_from_row)
+            .transpose()
+    }
+}
+
+fn validate_table_browse_table_name(table_name: &str) -> Result<(), PersistenceError> {
+    if table_name.is_empty()
+        || table_name.len() > 64
+        || table_name.contains('\0')
+        || table_name.trim() != table_name
+    {
+        Err(PersistenceError::InvalidTableBrowsePreference)
+    } else {
+        Ok(())
+    }
+}
+
+fn table_browse_preference_from_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<TableBrowsePreference, PersistenceError> {
+    let filters_json: String = row.get(0).map_err(PersistenceError::OperationFailed)?;
+    let sort_column: Option<String> = row.get(1).map_err(PersistenceError::OperationFailed)?;
+    let sort_direction: Option<String> = row.get(2).map_err(PersistenceError::OperationFailed)?;
+    let filters = decode_table_filters(&filters_json)?;
+    let sort = match (sort_column, sort_direction) {
+        (Some(column), Some(direction)) => Some(TableSort {
+            column,
+            direction: sort_direction_from_storage(&direction)
+                .map_err(|_| PersistenceError::InvalidTableBrowsePreference)?,
+        }),
+        (None, None) => None,
+        _ => return Err(PersistenceError::InvalidTableBrowsePreference),
+    };
+    Ok(TableBrowsePreference::new(filters, sort))
+}
+
+fn sort_direction_to_storage(value: SortDirection) -> &'static str {
+    match value {
+        SortDirection::Ascending => "ascending",
+        SortDirection::Descending => "descending",
+    }
+}
+
+fn sort_direction_from_storage(value: &str) -> Result<SortDirection, rusqlite::Error> {
+    match value {
+        "ascending" => Ok(SortDirection::Ascending),
+        "descending" => Ok(SortDirection::Descending),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
+fn encode_default_sort(sort: &TableSort) -> String {
+    format!(
+        "{}\u{1}{}",
+        sort_direction_to_storage(sort.direction),
+        sort.column
+    )
+}
+
+fn decode_default_sort(value: &str) -> Result<TableSort, PersistenceError> {
+    let (direction, column) = value
+        .split_once('\u{1}')
+        .ok_or(PersistenceError::InvalidDefaultSort)?;
+    Ok(TableSort {
+        column: column.to_owned(),
+        direction: sort_direction_from_storage(direction)
+            .map_err(|_| PersistenceError::InvalidDefaultSort)?,
+    })
+}
+
+fn filter_operator_to_storage(value: FilterOperator) -> &'static str {
+    match value {
+        FilterOperator::Contains => "contains",
+        FilterOperator::Equal => "equal",
+        FilterOperator::NotEqual => "not_equal",
+        FilterOperator::GreaterThan => "greater_than",
+        FilterOperator::GreaterOrEqual => "greater_or_equal",
+        FilterOperator::LessThan => "less_than",
+        FilterOperator::LessOrEqual => "less_or_equal",
+        FilterOperator::IsNull => "is_null",
+        FilterOperator::IsNotNull => "is_not_null",
+    }
+}
+
+fn filter_operator_from_storage(value: &str) -> Option<FilterOperator> {
+    match value {
+        "contains" => Some(FilterOperator::Contains),
+        "equal" => Some(FilterOperator::Equal),
+        "not_equal" => Some(FilterOperator::NotEqual),
+        "greater_than" => Some(FilterOperator::GreaterThan),
+        "greater_or_equal" => Some(FilterOperator::GreaterOrEqual),
+        "less_than" => Some(FilterOperator::LessThan),
+        "less_or_equal" => Some(FilterOperator::LessOrEqual),
+        "is_null" => Some(FilterOperator::IsNull),
+        "is_not_null" => Some(FilterOperator::IsNotNull),
+        _ => None,
+    }
+}
+
+fn encode_table_filters(filters: &[TableFilter]) -> String {
+    let mut json = String::from("[");
+    for (index, filter) in filters.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        json.push_str("{\"column\":");
+        push_json_string(&mut json, &filter.column);
+        json.push_str(",\"operator\":");
+        push_json_string(&mut json, filter_operator_to_storage(filter.operator));
+        json.push_str(",\"value\":");
+        match &filter.value {
+            Some(value) => push_json_string(&mut json, value),
+            None => json.push_str("null"),
+        }
+        json.push('}');
+    }
+    json.push(']');
+    json
+}
+
+fn push_json_string(buffer: &mut String, value: &str) {
+    buffer.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => buffer.push_str("\\\""),
+            '\\' => buffer.push_str("\\\\"),
+            '\n' => buffer.push_str("\\n"),
+            '\r' => buffer.push_str("\\r"),
+            '\t' => buffer.push_str("\\t"),
+            control if u32::from(control) < 0x20 => {
+                let _ = write!(buffer, "\\u{:04x}", u32::from(control));
+            }
+            other => buffer.push(other),
+        }
+    }
+    buffer.push('"');
+}
+
+fn decode_table_filters(json: &str) -> Result<Vec<TableFilter>, PersistenceError> {
+    let mut reader = JsonReader::new(json);
+    reader.expect('[')?;
+    let mut filters = Vec::new();
+    if reader.peek_non_whitespace() == Some(']') {
+        reader.advance();
+        return Ok(filters);
+    }
+    loop {
+        reader.expect('{')?;
+        let mut column = None;
+        let mut operator = None;
+        let mut value = None;
+        loop {
+            let key = reader.read_string()?;
+            reader.expect(':')?;
+            match key.as_str() {
+                "column" => column = Some(reader.read_string()?),
+                "operator" => operator = Some(reader.read_string()?),
+                "value" => value = reader.read_string_or_null()?,
+                _ => return Err(PersistenceError::InvalidTableBrowsePreference),
+            }
+            match reader.peek_non_whitespace() {
+                Some(',') => reader.advance(),
+                Some('}') => break,
+                _ => return Err(PersistenceError::InvalidTableBrowsePreference),
+            }
+        }
+        reader.expect('}')?;
+        let column = column.ok_or(PersistenceError::InvalidTableBrowsePreference)?;
+        let operator = operator.ok_or(PersistenceError::InvalidTableBrowsePreference)?;
+        filters.push(TableFilter {
+            column,
+            operator: filter_operator_from_storage(&operator)
+                .ok_or(PersistenceError::InvalidTableBrowsePreference)?,
+            value,
+        });
+        match reader.peek_non_whitespace() {
+            Some(',') => reader.advance(),
+            Some(']') => {
+                reader.advance();
+                break;
+            }
+            _ => return Err(PersistenceError::InvalidTableBrowsePreference),
+        }
+    }
+    Ok(filters)
+}
+
+struct JsonReader<'a> {
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
+}
+
+impl<'a> JsonReader<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            chars: input.chars().peekable(),
+        }
+    }
+
+    fn advance(&mut self) {
+        self.chars.next();
+    }
+
+    fn skip_whitespace(&mut self) {
+        while matches!(self.chars.peek(), Some(character) if character.is_whitespace()) {
+            self.chars.next();
+        }
+    }
+
+    fn peek_non_whitespace(&mut self) -> Option<char> {
+        self.skip_whitespace();
+        self.chars.peek().copied()
+    }
+
+    fn expect(&mut self, expected: char) -> Result<(), PersistenceError> {
+        self.skip_whitespace();
+        if self.chars.next() == Some(expected) {
+            Ok(())
+        } else {
+            Err(PersistenceError::InvalidTableBrowsePreference)
+        }
+    }
+
+    fn read_string(&mut self) -> Result<String, PersistenceError> {
+        self.expect('"')?;
+        let mut value = String::new();
+        loop {
+            let character = self
+                .chars
+                .next()
+                .ok_or(PersistenceError::InvalidTableBrowsePreference)?;
+            match character {
+                '"' => return Ok(value),
+                '\\' => value.push(self.read_escape()?),
+                other => value.push(other),
+            }
+        }
+    }
+
+    fn read_escape(&mut self) -> Result<char, PersistenceError> {
+        let escaped = self
+            .chars
+            .next()
+            .ok_or(PersistenceError::InvalidTableBrowsePreference)?;
+        match escaped {
+            '"' => Ok('"'),
+            '\\' => Ok('\\'),
+            '/' => Ok('/'),
+            'b' => Ok('\u{8}'),
+            'f' => Ok('\u{c}'),
+            'n' => Ok('\n'),
+            'r' => Ok('\r'),
+            't' => Ok('\t'),
+            'u' => self.read_unicode_escape(),
+            _ => Err(PersistenceError::InvalidTableBrowsePreference),
+        }
+    }
+
+    fn read_hex4(&mut self) -> Result<u32, PersistenceError> {
+        let mut code_point = 0u32;
+        for _ in 0..4 {
+            let digit = self
+                .chars
+                .next()
+                .and_then(|character| character.to_digit(16))
+                .ok_or(PersistenceError::InvalidTableBrowsePreference)?;
+            code_point = code_point * 16 + digit;
+        }
+        Ok(code_point)
+    }
+
+    fn read_unicode_escape(&mut self) -> Result<char, PersistenceError> {
+        let unit = self.read_hex4()?;
+        if (0xD800..=0xDBFF).contains(&unit) {
+            if self.chars.next() != Some('\\') || self.chars.next() != Some('u') {
+                return Err(PersistenceError::InvalidTableBrowsePreference);
+            }
+            let low = self.read_hex4()?;
+            if !(0xDC00..=0xDFFF).contains(&low) {
+                return Err(PersistenceError::InvalidTableBrowsePreference);
+            }
+            let combined = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+            char::from_u32(combined).ok_or(PersistenceError::InvalidTableBrowsePreference)
+        } else {
+            char::from_u32(unit).ok_or(PersistenceError::InvalidTableBrowsePreference)
+        }
+    }
+
+    fn read_string_or_null(&mut self) -> Result<Option<String>, PersistenceError> {
+        if self.peek_non_whitespace() == Some('n') {
+            for expected in ['n', 'u', 'l', 'l'] {
+                if self.chars.next() != Some(expected) {
+                    return Err(PersistenceError::InvalidTableBrowsePreference);
+                }
+            }
+            Ok(None)
+        } else {
+            self.read_string().map(Some)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -996,7 +1529,7 @@ mod tests {
             store.migrate(APP_MIGRATIONS),
             Err(PersistenceError::UnsupportedSchema {
                 found: 9,
-                supported: 5
+                supported: 7
             })
         ));
         Ok(())
@@ -1103,7 +1636,8 @@ mod tests {
                 "app_settings",
                 "connection_profiles",
                 "credentials",
-                "recent_databases"
+                "recent_databases",
+                "table_browse_preferences"
             ]
         );
         Ok(())
@@ -1390,6 +1924,47 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn profile_folder_round_trips_and_is_optional() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let grouped = ConnectionProfile::new_with_folder(
+            ConnectionProfileId::new("grouped"),
+            "Grouped",
+            "127.0.0.1",
+            3306,
+            "",
+            AccessMode::ReadOnly,
+            TlsMode::Disabled,
+            None,
+            Some("Stage".to_owned()),
+        );
+        let ungrouped = ConnectionProfile::new(
+            ConnectionProfileId::new("ungrouped"),
+            "Ungrouped",
+            "127.0.0.1",
+            3307,
+            "",
+            AccessMode::ReadOnly,
+            TlsMode::Disabled,
+            None,
+        );
+        store
+            .connection_profiles()
+            .save(&grouped, &CleartextCredential::new(""))?;
+        store
+            .connection_profiles()
+            .save(&ungrouped, &CleartextCredential::new(""))?;
+        assert_eq!(
+            store.connection_profiles().read(grouped.id())?,
+            Some(grouped)
+        );
+        assert_eq!(
+            store.connection_profiles().read(ungrouped.id())?,
+            Some(ungrouped)
+        );
+        Ok(())
+    }
+
     fn recent_profile(id: &str) -> ConnectionProfile {
         ConnectionProfile::new(
             ConnectionProfileId::new(id),
@@ -1468,6 +2043,233 @@ mod tests {
             .expect_err("whitespace-padded database names must fail");
         assert_eq!(error.to_string(), "recent database is invalid");
         assert!(!format!("{error:?}").contains(unsafe_name));
+        Ok(())
+    }
+
+    #[test]
+    fn default_page_size_setting_round_trips_and_rejects_non_preset() -> Result<(), PersistenceError>
+    {
+        let mut store = PersistentStore::open_in_memory()?;
+        assert_eq!(store.settings().read_default_page_size()?, None);
+        store.settings().write_default_page_size(100)?;
+        assert_eq!(store.settings().read_default_page_size()?, Some(100));
+        store.settings().write_default_page_size(50)?;
+        assert_eq!(store.settings().read_default_page_size()?, Some(50));
+        assert!(matches!(
+            store.settings().write_default_page_size(30),
+            Err(PersistenceError::InvalidDefaultPageSize)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn default_sort_setting_round_trips() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        assert_eq!(store.settings().read_default_sort()?, None);
+        let sort = TableSort {
+            column: "created_at".to_owned(),
+            direction: SortDirection::Descending,
+        };
+        store.settings().write_default_sort(&sort)?;
+        assert_eq!(store.settings().read_default_sort()?, Some(sort));
+        Ok(())
+    }
+
+    fn browse_filter(column: &str, operator: FilterOperator, value: Option<&str>) -> TableFilter {
+        TableFilter {
+            column: column.to_owned(),
+            operator,
+            value: value.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn table_browse_preference_round_trips_filters_and_sort() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+
+        assert_eq!(
+            store
+                .table_browse_preferences()
+                .load(profile.id(), "tenant_a", "orders")?,
+            None
+        );
+
+        let filters = vec![
+            browse_filter("status", FilterOperator::Equal, Some("shipped")),
+            browse_filter("notes", FilterOperator::IsNull, None),
+        ];
+        let sort = TableSort {
+            column: "created_at".to_owned(),
+            direction: SortDirection::Ascending,
+        };
+        store.table_browse_preferences().save(
+            profile.id(),
+            "tenant_a",
+            "orders",
+            &filters,
+            Some(&sort),
+        )?;
+
+        let loaded = store
+            .table_browse_preferences()
+            .load(profile.id(), "tenant_a", "orders")?
+            .expect("preference should be saved");
+        assert_eq!(loaded.filters(), filters.as_slice());
+        assert_eq!(loaded.sort(), Some(&sort));
+        Ok(())
+    }
+
+    #[test]
+    fn table_browse_preference_empty_filters_and_no_sort_round_trip() -> Result<(), PersistenceError>
+    {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+        store
+            .table_browse_preferences()
+            .save(profile.id(), "tenant_a", "orders", &[], None)?;
+        let loaded = store
+            .table_browse_preferences()
+            .load(profile.id(), "tenant_a", "orders")?
+            .expect("preference should be saved");
+        assert!(loaded.filters().is_empty());
+        assert_eq!(loaded.sort(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn table_browse_preference_save_replaces_rather_than_appends() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+
+        let first_filters = vec![browse_filter("status", FilterOperator::Equal, Some("open"))];
+        store.table_browse_preferences().save(
+            profile.id(),
+            "tenant_a",
+            "orders",
+            &first_filters,
+            None,
+        )?;
+
+        let second_filters = vec![
+            browse_filter("region", FilterOperator::Contains, Some("us")),
+            browse_filter("amount", FilterOperator::GreaterThan, Some("100")),
+        ];
+        let second_sort = TableSort {
+            column: "amount".to_owned(),
+            direction: SortDirection::Descending,
+        };
+        store.table_browse_preferences().save(
+            profile.id(),
+            "tenant_a",
+            "orders",
+            &second_filters,
+            Some(&second_sort),
+        )?;
+
+        let loaded = store
+            .table_browse_preferences()
+            .load(profile.id(), "tenant_a", "orders")?
+            .expect("preference should be saved");
+        assert_eq!(loaded.filters(), second_filters.as_slice());
+        assert_eq!(loaded.sort(), Some(&second_sort));
+
+        let count: u32 = store.connection().query_row(
+            "SELECT COUNT(*) FROM table_browse_preferences",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn table_browse_preference_cascades_with_profile_deletion() -> Result<(), PersistenceError> {
+        let directory = tempfile::tempdir().map_err(|_| PersistenceError::InvalidMigrationPlan)?;
+        let path = directory.path().join("state.sqlite");
+        let profile = recent_profile("profile-a");
+        {
+            let mut store = PersistentStore::open_file(&path)?;
+            store
+                .connection_profiles()
+                .save(&profile, &CleartextCredential::new(""))?;
+            store.table_browse_preferences().save(
+                profile.id(),
+                "tenant_a",
+                "orders",
+                &[browse_filter("status", FilterOperator::Equal, Some("open"))],
+                None,
+            )?;
+        }
+
+        let mut reopened = PersistentStore::open_file(&path)?;
+        assert!(reopened
+            .table_browse_preferences()
+            .load(profile.id(), "tenant_a", "orders")?
+            .is_some());
+        assert!(reopened.connection_profiles().delete(profile.id())?);
+        assert!(reopened
+            .table_browse_preferences()
+            .load(profile.id(), "tenant_a", "orders")?
+            .is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn table_browse_preference_filters_round_trip_special_characters(
+    ) -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+
+        let filters = vec![
+            browse_filter(
+                "na\"me\\line\n",
+                FilterOperator::Contains,
+                Some("value with \"quotes\", a backslash \\, a tab\t, and emoji 🎉"),
+            ),
+            browse_filter("empty", FilterOperator::NotEqual, Some("")),
+        ];
+        store.table_browse_preferences().save(
+            profile.id(),
+            "tenant_a",
+            "orders",
+            &filters,
+            None,
+        )?;
+
+        let loaded = store
+            .table_browse_preferences()
+            .load(profile.id(), "tenant_a", "orders")?
+            .expect("preference should be saved");
+        assert_eq!(loaded.filters(), filters.as_slice());
+        assert_eq!(loaded.sort(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn table_browse_preference_rejects_invalid_table_name() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+        let error = store
+            .table_browse_preferences()
+            .save(profile.id(), "tenant_a", "  padded  ", &[], None)
+            .expect_err("whitespace-padded table names must fail");
+        assert_eq!(error.to_string(), "table browse preference is invalid");
         Ok(())
     }
 }

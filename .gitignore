@@ -17,6 +17,7 @@ target/*
 
 # Machine-local secrets and connection bootstrap data
 /.local/
+/SequelAceFavorites.plist
 
 # Xcode / IDE
 *.xcodeproj/

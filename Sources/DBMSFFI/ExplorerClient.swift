@@ -10,6 +10,8 @@ public struct ExplorerProfile: Identifiable, Sendable, Equatable {
     public let accessMode: ExplorerAccessMode
     public let tlsMode: ExplorerTLSMode
     public let defaultDatabase: String?
+    /// Optional one-level grouping label shown in the connection sidebar.
+    public let folder: String?
 
     public init(
         id: String,
@@ -19,7 +21,8 @@ public struct ExplorerProfile: Identifiable, Sendable, Equatable {
         username: String,
         accessMode: ExplorerAccessMode,
         tlsMode: ExplorerTLSMode,
-        defaultDatabase: String? = nil
+        defaultDatabase: String? = nil,
+        folder: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -29,6 +32,7 @@ public struct ExplorerProfile: Identifiable, Sendable, Equatable {
         self.accessMode = accessMode
         self.tlsMode = tlsMode
         self.defaultDatabase = defaultDatabase
+        self.folder = folder
     }
 }
 
@@ -46,6 +50,7 @@ public struct ExplorerProfileDraft: Sendable, Equatable, CustomStringConvertible
     public var accessMode: ExplorerAccessMode
     public var tlsMode: ExplorerTLSMode
     public var defaultDatabase: String
+    public var folder: String
 
     public init(
         id: String? = nil,
@@ -57,7 +62,8 @@ public struct ExplorerProfileDraft: Sendable, Equatable, CustomStringConvertible
         replaceSavedPassword: Bool = true,
         accessMode: ExplorerAccessMode = .readOnly,
         tlsMode: ExplorerTLSMode = .preferred,
-        defaultDatabase: String = ""
+        defaultDatabase: String = "",
+        folder: String = ""
     ) {
         self.id = id
         self.name = name
@@ -69,6 +75,7 @@ public struct ExplorerProfileDraft: Sendable, Equatable, CustomStringConvertible
         self.accessMode = accessMode
         self.tlsMode = tlsMode
         self.defaultDatabase = defaultDatabase
+        self.folder = folder
     }
 
     public init(profile: ExplorerProfile) {
@@ -81,7 +88,8 @@ public struct ExplorerProfileDraft: Sendable, Equatable, CustomStringConvertible
             replaceSavedPassword: false,
             accessMode: profile.accessMode,
             tlsMode: profile.tlsMode,
-            defaultDatabase: profile.defaultDatabase ?? ""
+            defaultDatabase: profile.defaultDatabase ?? "",
+            folder: profile.folder ?? ""
         )
     }
 
@@ -147,11 +155,13 @@ public struct ExplorerColumn: Identifiable, Sendable, Equatable {
     public let name: String
     public let type: String
     public let isNullable: Bool
+    public let isPrimaryKey: Bool
 
-    public init(name: String, type: String, isNullable: Bool) {
+    public init(name: String, type: String, isNullable: Bool, isPrimaryKey: Bool = false) {
         self.name = name
         self.type = type
         self.isNullable = isNullable
+        self.isPrimaryKey = isPrimaryKey
     }
 
     public var id: String { name }
@@ -209,6 +219,11 @@ public enum ExplorerTableSortDirection: String, CaseIterable, Sendable, Equatabl
 public enum ExplorerTableFilterOperator: String, CaseIterable, Sendable, Equatable, Hashable, Identifiable {
     case contains
     case equal
+    case notEqual
+    case greaterThan
+    case greaterOrEqual
+    case lessThan
+    case lessOrEqual
     case isNull
     case isNotNull
 
@@ -217,12 +232,22 @@ public enum ExplorerTableFilterOperator: String, CaseIterable, Sendable, Equatab
         switch self {
         case .contains: "Contains"
         case .equal: "Equals"
+        case .notEqual: "Does not equal"
+        case .greaterThan: "Greater than"
+        case .greaterOrEqual: "Greater than or equal"
+        case .lessThan: "Less than"
+        case .lessOrEqual: "Less than or equal"
         case .isNull: "Is null"
         case .isNotNull: "Is not null"
         }
     }
 
-    public var requiresValue: Bool { self == .contains || self == .equal }
+    public var requiresValue: Bool {
+        switch self {
+        case .isNull, .isNotNull: false
+        case .contains, .equal, .notEqual, .greaterThan, .greaterOrEqual, .lessThan, .lessOrEqual: true
+        }
+    }
 }
 
 public struct ExplorerTableSort: Sendable, Equatable, Hashable {
@@ -253,18 +278,31 @@ public struct ExplorerTableBrowseRequest: Sendable, Equatable, Hashable {
     public let offset: Int
     public let pageSize: ExplorerBrowsePageSize
     public let sort: ExplorerTableSort?
-    public let filter: ExplorerTableFilter?
+    public let filters: [ExplorerTableFilter]
+
+    /// Source-compatible convenience for callers that still display one row.
+    /// New callers should use `filters`; the Rust boundary combines them with AND.
+    public var filter: ExplorerTableFilter? { filters.first }
 
     public init(
         offset: Int = 0,
-        pageSize: ExplorerBrowsePageSize = .oneHundred,
+        pageSize: ExplorerBrowsePageSize = .twentyFive,
         sort: ExplorerTableSort? = nil,
-        filter: ExplorerTableFilter? = nil
+        filters: [ExplorerTableFilter] = []
     ) {
         self.offset = max(0, offset)
         self.pageSize = pageSize
         self.sort = sort
-        self.filter = filter
+        self.filters = filters
+    }
+
+    public init(
+        offset: Int = 0,
+        pageSize: ExplorerBrowsePageSize = .twentyFive,
+        sort: ExplorerTableSort? = nil,
+        filter: ExplorerTableFilter?
+    ) {
+        self.init(offset: offset, pageSize: pageSize, sort: sort, filters: filter.map { [$0] } ?? [])
     }
 }
 

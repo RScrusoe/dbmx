@@ -265,6 +265,28 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
 
 /// Global profile/editor state plus a bounded set of independent process-only
 /// investigation contexts. No tab state is written to SQLite.
+public struct ExplorerFilterRow: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public var isEnabled: Bool
+    public var column: String
+    public var `operator`: ExplorerTableFilterOperator
+    public var value: String
+
+    public init(
+        id: UUID = UUID(),
+        isEnabled: Bool = false,
+        column: String = "",
+        operator: ExplorerTableFilterOperator = .contains,
+        value: String = ""
+    ) {
+        self.id = id
+        self.isEnabled = isEnabled
+        self.column = column
+        self.`operator` = `operator`
+        self.value = value
+    }
+}
+
 @MainActor
 public final class ExplorerViewModel: ObservableObject {
     public static let defaultPageSize: ExplorerBrowsePageSize = .twentyFive
@@ -279,9 +301,12 @@ public final class ExplorerViewModel: ObservableObject {
     @Published public private(set) var browsePageSize: ExplorerBrowsePageSize = defaultPageSize
     @Published public private(set) var sortColumn = ""
     @Published public private(set) var sortDirection: ExplorerTableSortDirection = .ascending
-    @Published public private(set) var filterColumn = ""
-    @Published public private(set) var filterOperator: ExplorerTableFilterOperator = .contains
-    @Published public private(set) var filterValue = ""
+    @Published public private(set) var filterRows: [ExplorerFilterRow] = []
+    /// The row the user most recently interacted with. The filter bar uses
+    /// this as both its visual selection and the focus target for its value
+    /// editor, so adding or editing a row never leaves the user guessing
+    /// which filter is active.
+    @Published public private(set) var selectedFilterRowID: UUID?
     @Published public private(set) var filterValidationMessage: String?
     @Published public var isProfileEditorPresented = false
     @Published public var profileDraft = ExplorerProfileDraft()
@@ -291,7 +316,7 @@ public final class ExplorerViewModel: ObservableObject {
     private static let logger = Logger(subsystem: "dev.mydbms.prototype", category: "navigation")
     private var activeContextSubscription: AnyCancellable?
     private var pageTask: Task<Void, Never>?
-    private var activeFilter: ExplorerTableFilter?
+    private var activeFilters: [ExplorerTableFilter] = []
     private var lastBrowseAttempt: BrowseAttempt?
 
     private struct BrowseAttempt: Equatable {
@@ -314,6 +339,13 @@ public final class ExplorerViewModel: ObservableObject {
     }
 
     public var canAddContext: Bool { contexts.count < Self.maximumContextCount }
+
+    public var existingFolderNames: [String] {
+        Set(profiles.compactMap { profile in
+            let value = profile.folder?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return value.isEmpty ? nil : value
+        }).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
 
     public func addContext() {
         guard canAddContext else { return }
@@ -414,6 +446,20 @@ public final class ExplorerViewModel: ObservableObject {
     public func startNewProfile() { profileDraft = ExplorerProfileDraft(); profileActionState = .idle; isProfileEditorPresented = true }
     public func edit(profile: ExplorerProfile) { profileDraft = ExplorerProfileDraft(profile: profile); profileActionState = .idle; isProfileEditorPresented = true }
 
+    public func importSequelAce(from url: URL) async {
+        profileActionState = .working
+        do {
+            let drafts = try SequelAceImporter.drafts(from: url)
+            for draft in drafts {
+                _ = try await client.save(profile: draft)
+            }
+            await loadProfiles()
+            profileActionState = .succeeded("Imported \(drafts.count) connections.")
+        } catch {
+            profileActionState = .failed(message(for: error))
+        }
+    }
+
     public func saveProfile() async {
         guard let validationMessage = validationMessage(for: profileDraft) else {
             profileActionState = .working
@@ -480,6 +526,9 @@ public final class ExplorerViewModel: ObservableObject {
     }
     public var filteredTables: [ExplorerTable] { activeContext.filteredTables }
     public var activeBrowseRequest: ExplorerTableBrowseRequest { browseRequest(offset: loadedSnapshot?.offset ?? 0) }
+    public var filterColumn: String { filterRows.first?.column ?? "" }
+    public var filterOperator: ExplorerTableFilterOperator { filterRows.first?.operator ?? .contains }
+    public var filterValue: String { filterRows.first?.value ?? "" }
 
     public func select(profile: ExplorerProfile) { resetActiveBrowse(); activeContext.select(profile: profile) }
     public func clearActiveContextSelection() {
@@ -530,15 +579,108 @@ public final class ExplorerViewModel: ObservableObject {
         guard let snapshot = loadedSnapshot, snapshot.hasMore else { return }
         loadPage(table: snapshot.table, request: browseRequest(offset: snapshot.offset + browsePageSize.rowCount), refresh: false)
     }
-    public func refreshTable() { guard let table = selectedTable else { return }; loadPage(table: table, request: browseRequest(offset: loadedSnapshot?.offset ?? 0), refresh: true) }
+    /// Re-fetches the current page using the controls currently visible in the
+    /// bar. Filter edits are intentionally kept as draft row state until the
+    /// user presses Apply, but refresh (including Cmd-R) must never replay an
+    /// older filter request by accident.
+    public func refreshTable() {
+        guard let table = selectedTable, let filters = preparedFilters() else { return }
+        activeFilters = filters
+        filterValidationMessage = nil
+        loadPage(table: table, request: browseRequest(offset: loadedSnapshot?.offset ?? 0), refresh: true)
+    }
     public func setBrowsePageSize(_ value: ExplorerBrowsePageSize) { guard browsePageSize != value else { return }; browsePageSize = value; reloadFirstPage() }
     public func setSortColumn(_ value: String) { guard sortColumn != value else { return }; sortColumn = value; reloadFirstPage() }
     public func setSortDirection(_ value: ExplorerTableSortDirection) { guard sortDirection != value else { return }; sortDirection = value; reloadFirstPage() }
-    public func setFilterColumn(_ value: String) { filterColumn = value; filterValidationMessage = nil }
-    public func setFilterOperator(_ value: ExplorerTableFilterOperator) { filterOperator = value; filterValidationMessage = nil }
-    public func setFilterValue(_ value: String) { filterValue = value; filterValidationMessage = nil }
-    public func applyFilter() { guard let filter = preparedFilter() else { return }; activeFilter = filter; filterValidationMessage = nil; reloadFirstPage() }
-    public func clearFilter() { filterColumn = ""; filterOperator = .contains; filterValue = ""; filterValidationMessage = nil; activeFilter = nil; reloadFirstPage() }
+    public func cycleSort(column: String) {
+        if sortColumn != column {
+            sortColumn = column
+            sortDirection = .ascending
+        } else if sortDirection == .ascending {
+            sortDirection = .descending
+        } else {
+            sortColumn = ""
+            sortDirection = .ascending
+        }
+        reloadFirstPage()
+    }
+    /// Compatibility helpers target the first visible row. The native UI uses
+    /// the explicit row methods below so multiple enabled rows stay ordered.
+    public func setFilterColumn(_ value: String) {
+        updateFirstFilterRow {
+            $0.column = value
+            $0.isEnabled = true
+        }
+    }
+    public func setFilterOperator(_ value: ExplorerTableFilterOperator) { updateFirstFilterRow { $0.operator = value } }
+    public func setFilterValue(_ value: String) { updateFirstFilterRow { $0.value = value } }
+    public func selectFilterRow(_ id: UUID?) {
+        guard id == nil || filterRows.contains(where: { $0.id == id }) else { return }
+        selectedFilterRowID = id
+    }
+    public func addFilterRow() {
+        var row = nextFilterRow()
+        // A newly-created row is the user's active filter target. If we have
+        // a known column, selecting it also checks the row; an empty row stays
+        // disabled until a column is chosen so it cannot produce a validation
+        // error before the user has had a chance to edit it.
+        row = ExplorerFilterRow(
+            isEnabled: !row.column.isEmpty,
+            column: row.column,
+            operator: row.operator,
+            value: row.value
+        )
+        filterRows.append(row)
+        selectedFilterRowID = row.id
+        filterValidationMessage = nil
+    }
+    public func removeFilterRow(_ id: UUID) {
+        filterRows.removeAll { $0.id == id }
+        if selectedFilterRowID == id {
+            selectedFilterRowID = filterRows.last?.id
+        }
+        applyFilters()
+    }
+    public func setFilterRowEnabled(_ id: UUID, enabled: Bool) {
+        selectedFilterRowID = id
+        updateFilterRow(id) { $0.isEnabled = enabled }
+    }
+    public func setFilterRowColumn(_ id: UUID, column: String) {
+        selectedFilterRowID = id
+        updateFilterRow(id) {
+            $0.column = column
+            $0.isEnabled = !column.isEmpty
+        }
+    }
+    public func setFilterRowOperator(_ id: UUID, operator value: ExplorerTableFilterOperator) {
+        selectedFilterRowID = id
+        updateFilterRow(id) {
+            $0.operator = value
+            $0.isEnabled = !$0.column.isEmpty
+            if !value.requiresValue { $0.value = "" }
+        }
+    }
+    public func setFilterRowValue(_ id: UUID, value: String) {
+        selectedFilterRowID = id
+        updateFilterRow(id) {
+            $0.value = value
+            $0.isEnabled = !$0.column.isEmpty
+        }
+    }
+    public func applyFilter() { applyFilters() }
+    public func applyFilters() {
+        guard let filters = preparedFilters() else { return }
+        activeFilters = filters
+        filterValidationMessage = nil
+        reloadFirstPage()
+    }
+    public func clearFilter() {
+        activeFilters = []
+        filterRows = defaultFilterRows
+        selectedFilterRowID = filterRows.first?.id
+        filterValidationMessage = nil
+        reloadFirstPage()
+    }
     public func retryCurrentLoad() {
         if let attempt = lastBrowseAttempt, selectedTable == attempt.table {
             loadPage(table: attempt.table, request: attempt.request, refresh: attempt.refresh)
@@ -562,6 +704,7 @@ public final class ExplorerViewModel: ObservableObject {
                 let snapshot = try await client.browse(table: table, request: request, refresh: refresh)
                 guard !Task.isCancelled, self.selectedTable == table else { return }
                 self.tableState = .loaded(snapshot)
+                self.installDefaultFilterRowIfNeeded(columns: snapshot.columns)
             } catch {
                 guard !Task.isCancelled, self.selectedTable == table else { return }
                 self.tableState = .failed(self.message(for: error))
@@ -579,15 +722,19 @@ public final class ExplorerViewModel: ObservableObject {
             offset: offset,
             pageSize: browsePageSize,
             sort: sortColumn.isEmpty ? nil : ExplorerTableSort(column: sortColumn, direction: sortDirection),
-            filter: activeFilter
+            filters: activeFilters
         )
     }
 
-    private func preparedFilter() -> ExplorerTableFilter? {
-        guard !filterColumn.isEmpty else { filterValidationMessage = "Choose a column to filter."; return nil }
-        let value = filterValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if filterOperator.requiresValue, value.isEmpty { filterValidationMessage = "Enter a filter value."; return nil }
-        return ExplorerTableFilter(column: filterColumn, operator: filterOperator, value: filterOperator.requiresValue ? value : nil)
+    private func preparedFilters() -> [ExplorerTableFilter]? {
+        var filters: [ExplorerTableFilter] = []
+        for row in filterRows where row.isEnabled {
+            guard !row.column.isEmpty else { filterValidationMessage = "Choose a column to filter."; return nil }
+            let value = row.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if row.operator.requiresValue, value.isEmpty { filterValidationMessage = "Enter a filter value."; return nil }
+            filters.append(ExplorerTableFilter(column: row.column, operator: row.operator, value: row.operator.requiresValue ? value : nil))
+        }
+        return filters
     }
 
     private func resetActiveBrowse() {
@@ -608,11 +755,60 @@ public final class ExplorerViewModel: ObservableObject {
         browsePageSize = Self.defaultPageSize
         sortColumn = ""
         sortDirection = .ascending
-        filterColumn = ""
-        filterOperator = .contains
-        filterValue = ""
+        filterRows = []
+        selectedFilterRowID = nil
         filterValidationMessage = nil
-        activeFilter = nil
+        activeFilters = []
+    }
+
+    private var defaultFilterRows: [ExplorerFilterRow] {
+        guard let columns = loadedSnapshot?.columns else { return [] }
+        return defaultFilterRow(columns: columns).map { [$0] } ?? []
+    }
+
+    private func nextFilterRow() -> ExplorerFilterRow {
+        guard let columns = loadedSnapshot?.columns, !columns.isEmpty else {
+            return ExplorerFilterRow()
+        }
+        let usedColumns = Set(filterRows.map(\.column))
+        let column = columns.first(where: { !usedColumns.contains($0.name) }) ?? columns[0]
+        let type = column.type.lowercased()
+        let isOrdered = ["int", "decimal", "numeric", "float", "double", "date", "time", "year"]
+            .contains { type.contains($0) }
+        return ExplorerFilterRow(
+            isEnabled: true,
+            column: column.name,
+            operator: isOrdered ? .equal : .contains
+        )
+    }
+
+    private func installDefaultFilterRowIfNeeded(columns: [ExplorerColumn]) {
+        guard filterRows.isEmpty else { return }
+        filterRows = defaultFilterRow(columns: columns).map { [$0] } ?? []
+        selectedFilterRowID = filterRows.first?.id
+    }
+
+    private func defaultFilterRow(columns: [ExplorerColumn]) -> ExplorerFilterRow? {
+        guard let column = columns.first(where: \.isPrimaryKey) ?? columns.first else { return nil }
+        let type = column.type.lowercased()
+        let isOrdered = ["int", "decimal", "numeric", "float", "double", "date", "time", "year"]
+            .contains { type.contains($0) }
+        return ExplorerFilterRow(column: column.name, operator: isOrdered ? .equal : .contains)
+    }
+
+    private func updateFirstFilterRow(_ update: (inout ExplorerFilterRow) -> Void) {
+        if filterRows.isEmpty { filterRows = defaultFilterRows }
+        if filterRows.isEmpty { filterRows = [ExplorerFilterRow()] }
+        guard !filterRows.isEmpty else { return }
+        selectedFilterRowID = filterRows[0].id
+        update(&filterRows[0])
+        filterValidationMessage = nil
+    }
+
+    private func updateFilterRow(_ id: UUID, _ update: (inout ExplorerFilterRow) -> Void) {
+        guard let index = filterRows.firstIndex(where: { $0.id == id }) else { return }
+        update(&filterRows[index])
+        filterValidationMessage = nil
     }
 
     private func validationMessage(for draft: ExplorerProfileDraft) -> String? {

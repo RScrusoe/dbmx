@@ -1,16 +1,41 @@
 import AppKit
+import DBMSFFI
 import SwiftUI
 
 @MainActor
 public struct TableGridView: NSViewRepresentable {
     public let snapshot: TableGridSnapshot
+    public let sortColumn: String
+    public let sortDirection: ExplorerTableSortDirection
+    public let onHeaderClick: @MainActor (String) -> Void
+    public let onSelectionChange: @MainActor (IndexSet) -> Void
+    public let onContextMenu: @MainActor (IndexSet) -> NSMenu?
 
-    public init(snapshot: TableGridSnapshot) {
+    public init(
+        snapshot: TableGridSnapshot,
+        sortColumn: String = "",
+        sortDirection: ExplorerTableSortDirection = .ascending,
+        onHeaderClick: @escaping @MainActor (String) -> Void = { _ in },
+        onSelectionChange: @escaping @MainActor (IndexSet) -> Void = { _ in },
+        onContextMenu: @escaping @MainActor (IndexSet) -> NSMenu? = { _ in nil }
+    ) {
         self.snapshot = snapshot
+        self.sortColumn = sortColumn
+        self.sortDirection = sortDirection
+        self.onHeaderClick = onHeaderClick
+        self.onSelectionChange = onSelectionChange
+        self.onContextMenu = onContextMenu
     }
 
     public func makeCoordinator() -> Coordinator {
-        Coordinator(snapshot: snapshot)
+        Coordinator(
+            snapshot: snapshot,
+            sortColumn: sortColumn,
+            sortDirection: sortDirection,
+            onHeaderClick: onHeaderClick,
+            onSelectionChange: onSelectionChange,
+            onContextMenu: onContextMenu
+        )
     }
 
     public func makeNSView(context: Context) -> NSScrollView {
@@ -25,6 +50,7 @@ public struct TableGridView: NSViewRepresentable {
         tableView.delegate = context.coordinator
 
         context.coordinator.installColumns(on: tableView)
+        context.coordinator.updateSortIndicator(on: tableView)
 
         let scrollView = NSScrollView()
         scrollView.hasVerticalScroller = true
@@ -36,15 +62,40 @@ public struct TableGridView: NSViewRepresentable {
 
     public func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let tableView = scrollView.documentView as? NSTableView else { return }
-        context.coordinator.update(snapshot: snapshot, tableView: tableView)
+        context.coordinator.update(
+            snapshot: snapshot,
+            sortColumn: sortColumn,
+            sortDirection: sortDirection,
+            onHeaderClick: onHeaderClick,
+            onSelectionChange: onSelectionChange,
+            onContextMenu: onContextMenu,
+            tableView: tableView
+        )
     }
 
     @MainActor
     public final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         private var snapshot: TableGridSnapshot
+        private var sortColumn: String
+        private var sortDirection: ExplorerTableSortDirection
+        private var onHeaderClick: @MainActor (String) -> Void
+        private var onSelectionChange: @MainActor (IndexSet) -> Void
+        private var onContextMenu: @MainActor (IndexSet) -> NSMenu?
 
-        init(snapshot: TableGridSnapshot) {
+        init(
+            snapshot: TableGridSnapshot,
+            sortColumn: String = "",
+            sortDirection: ExplorerTableSortDirection = .ascending,
+            onHeaderClick: @escaping @MainActor (String) -> Void = { _ in },
+            onSelectionChange: @escaping @MainActor (IndexSet) -> Void = { _ in },
+            onContextMenu: @escaping @MainActor (IndexSet) -> NSMenu? = { _ in nil }
+        ) {
             self.snapshot = snapshot
+            self.sortColumn = sortColumn
+            self.sortDirection = sortDirection
+            self.onHeaderClick = onHeaderClick
+            self.onSelectionChange = onSelectionChange
+            self.onContextMenu = onContextMenu
         }
 
         public func numberOfRows(in tableView: NSTableView) -> Int {
@@ -83,7 +134,46 @@ public struct TableGridView: NSViewRepresentable {
             }
         }
 
-        func update(snapshot: TableGridSnapshot, tableView: NSTableView) {
+        public func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
+            guard
+                let index = tableView.tableColumns.firstIndex(of: tableColumn),
+                snapshot.columns.indices.contains(index)
+            else { return }
+            onHeaderClick(snapshot.columns[index].name)
+        }
+
+        public func tableViewSelectionDidChange(_ notification: Notification) {
+            guard let tableView = notification.object as? NSTableView else { return }
+            onSelectionChange(tableView.selectedRowIndexes)
+        }
+
+        public func tableView(
+            _ tableView: NSTableView,
+            menuForRows rowIndexes: IndexSet,
+            withColumns columnIndexes: IndexSet
+        ) -> NSMenu? {
+            guard !rowIndexes.isEmpty else { return nil }
+
+            // A right-click on an unselected row should act like database
+            // clients users already know: make that row the selection before
+            // presenting actions. Right-clicking an already selected row keeps
+            // the complete multi-row selection intact.
+            if rowIndexes.contains(where: { !tableView.selectedRowIndexes.contains($0) }) {
+                tableView.selectRowIndexes(rowIndexes, byExtendingSelection: false)
+            }
+            return onContextMenu(tableView.selectedRowIndexes)
+        }
+
+        func update(
+            snapshot: TableGridSnapshot,
+            sortColumn: String = "",
+            sortDirection: ExplorerTableSortDirection = .ascending,
+            onHeaderClick: @escaping @MainActor (String) -> Void = { _ in },
+            onSelectionChange: @escaping @MainActor (IndexSet) -> Void = { _ in },
+            onContextMenu: @escaping @MainActor (IndexSet) -> NSMenu? = { _ in nil },
+            tableView: NSTableView
+        ) {
+            let snapshotChanged = self.snapshot != snapshot
             if self.snapshot.columns != snapshot.columns {
                 for column in tableView.tableColumns {
                     tableView.removeTableColumn(column)
@@ -93,7 +183,28 @@ public struct TableGridView: NSViewRepresentable {
             } else {
                 self.snapshot = snapshot
             }
+            self.sortColumn = sortColumn
+            self.sortDirection = sortDirection
+            self.onHeaderClick = onHeaderClick
+            self.onSelectionChange = onSelectionChange
+            self.onContextMenu = onContextMenu
+            updateSortIndicator(on: tableView)
+            if snapshotChanged {
+                // Row indexes are page-local. Never carry a selection from a
+                // previous page/table into export actions for the new page.
+                tableView.deselectAll(nil)
+                onSelectionChange(IndexSet())
+            }
             tableView.reloadData()
+        }
+
+        func updateSortIndicator(on tableView: NSTableView) {
+            for (index, column) in tableView.tableColumns.enumerated() {
+                let isSorted = snapshot.columns.indices.contains(index) && snapshot.columns[index].name == sortColumn
+                let symbol = sortDirection == .ascending ? "chevron.up" : "chevron.down"
+                let image = isSorted ? NSImage(systemSymbolName: symbol, accessibilityDescription: nil) : nil
+                tableView.setIndicatorImage(image, in: column)
+            }
         }
 
         private func makeCell(identifier: NSUserInterfaceItemIdentifier) -> NSTableCellView {

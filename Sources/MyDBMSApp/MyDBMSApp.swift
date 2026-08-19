@@ -51,6 +51,12 @@ private struct ExplorerTabCommands: Commands {
             }
             .keyboardShortcut(.tab, modifiers: [.control, .shift])
             .disabled(actions?.canCycleTabs != true)
+
+            Button("Refresh Table") {
+                actions?.refreshTable()
+            }
+            .keyboardShortcut("r", modifiers: .command)
+            .disabled(actions?.canRefreshTable != true)
         }
     }
 }
