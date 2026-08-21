@@ -1,0 +1,286 @@
+import DBMSFFI
+import SwiftUI
+
+/// A read-only, bounded metadata screen for the selected table. Row data
+/// stays in the browse workspace; this view is deliberately schema-first so a
+/// user can understand a table before deciding how to inspect its rows.
+public struct TableOverviewView: View {
+    public let overview: ExplorerTableOverview
+    public let onRefresh: () -> Void
+
+    public init(overview: ExplorerTableOverview, onRefresh: @escaping () -> Void = {}) {
+        self.overview = overview
+        self.onRefresh = onRefresh
+    }
+
+    public var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                header
+                stats
+                properties
+                columns
+                indexes
+            }
+            .padding(24)
+            .frame(maxWidth: 1_000, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollContentBackground(.hidden)
+        .accessibilityIdentifier("table-overview")
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                Label(overview.table.name, systemImage: "tablecells")
+                    .font(.title2.weight(.semibold))
+                Text(overview.table.database.name)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                onRefresh()
+            } label: {
+                Label("Refresh metadata", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("refresh-table-overview")
+        }
+    }
+
+    private var stats: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 12)], spacing: 12) {
+            OverviewStatCard(
+                title: "Estimated rows",
+                value: overview.stats.estimatedRows.map { $0.formatted() } ?? "—",
+                detail: overview.stats.estimatedRows == nil ? "Not reported" : "Information schema estimate",
+                systemImage: "list.number"
+            )
+            OverviewStatCard(
+                title: "Columns",
+                value: overview.columns.count.formatted(),
+                detail: "In ordinal order",
+                systemImage: "rectangle.split.3x1"
+            )
+            OverviewStatCard(
+                title: "Indexes",
+                value: overview.indexes.count.formatted(),
+                detail: overview.indexes.isEmpty ? "None reported" : "Named definitions",
+                systemImage: "bolt.horizontal"
+            )
+            OverviewStatCard(
+                title: "Nullable columns",
+                value: overview.columns.filter(\.isNullable).count.formatted(),
+                detail: "May contain NULL",
+                systemImage: "questionmark.circle"
+            )
+        }
+    }
+
+    private var properties: some View {
+        OverviewSection(title: "Table properties", systemImage: "info.circle") {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), alignment: .leading)], alignment: .leading, spacing: 14) {
+                OverviewProperty(label: "Storage engine", value: overview.stats.engine)
+                OverviewProperty(label: "Collation", value: overview.stats.collation)
+                OverviewProperty(label: "Data size", value: formattedBytes(overview.stats.dataLength))
+                OverviewProperty(label: "Index size", value: formattedBytes(overview.stats.indexLength))
+                OverviewProperty(label: "Created", value: overview.stats.createdAt)
+                OverviewProperty(label: "Updated", value: overview.stats.updatedAt)
+            }
+            if let comment = overview.stats.comment, !comment.isEmpty {
+                Divider()
+                OverviewProperty(label: "Comment", value: comment)
+            }
+        }
+    }
+
+    private var columns: some View {
+        OverviewSection(title: "Columns", subtitle: "\(overview.columns.count) columns", systemImage: "rectangle.split.3x1") {
+            OverviewTableHeader {
+                Text("#").frame(width: 32, alignment: .leading)
+                Text("Name").frame(maxWidth: .infinity, alignment: .leading)
+                Text("Data type").frame(width: 180, alignment: .leading)
+                Text("Null").frame(width: 70, alignment: .leading)
+                Text("Key").frame(width: 90, alignment: .leading)
+            }
+            ForEach(Array(overview.columns.enumerated()), id: \.element.id) { index, column in
+                HStack(spacing: 12) {
+                    Text("\(index + 1)")
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 32, alignment: .leading)
+                    HStack(spacing: 7) {
+                        Text(column.name)
+                            .font(.body.monospaced())
+                        if column.isAutoIncrement {
+                            Text("AUTO")
+                                .font(.caption2.weight(.semibold).monospaced())
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(column.type)
+                        .font(.body.monospaced())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 180, alignment: .leading)
+                    Text(column.isNullable ? "YES" : "NO")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(column.isNullable ? .secondary : .primary)
+                        .frame(width: 70, alignment: .leading)
+                    Text(column.columnKey.isEmpty ? "—" : column.columnKey)
+                        .font(.caption.weight(.medium).monospaced())
+                        .foregroundStyle(column.isPrimaryKey ? .orange : .secondary)
+                        .frame(width: 90, alignment: .leading)
+                }
+                .padding(.vertical, 8)
+                .overlay(alignment: .bottom) { Divider() }
+            }
+        }
+        .accessibilityIdentifier("table-overview-columns")
+    }
+
+    private var indexes: some View {
+        OverviewSection(title: "Indexes", subtitle: "\(overview.indexes.count) definitions", systemImage: "bolt.horizontal") {
+            if overview.indexes.isEmpty {
+                Text("No indexes were reported for this table.")
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+            } else {
+                OverviewTableHeader {
+                    Text("Name").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("Columns").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("Type").frame(width: 120, alignment: .leading)
+                }
+                ForEach(overview.indexes) { index in
+                    HStack(spacing: 12) {
+                        HStack(spacing: 7) {
+                            Image(systemName: index.isPrimary ? "key.fill" : "bolt.horizontal")
+                                .foregroundStyle(index.isPrimary ? .orange : .secondary)
+                            Text(index.name)
+                                .font(.body.monospaced())
+                            if index.isUnique {
+                                Text("UNIQUE")
+                                    .font(.caption2.weight(.semibold).monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(index.columns.joined(separator: ", "))
+                            .font(.body.monospaced())
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(index.indexType)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 120, alignment: .leading)
+                    }
+                    .padding(.vertical, 8)
+                    .overlay(alignment: .bottom) { Divider() }
+                }
+            }
+        }
+        .accessibilityIdentifier("table-overview-indexes")
+    }
+
+    private func formattedBytes(_ value: UInt64?) -> String {
+        guard let value else { return "—" }
+        return ByteCountFormatter.string(fromByteCount: Int64(min(value, UInt64(Int64.max))), countStyle: .file)
+    }
+}
+
+private struct OverviewStatCard: View {
+    let title: String
+    let value: String
+    let detail: String
+    let systemImage: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Label(title, systemImage: systemImage)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.title3.weight(.semibold).monospacedDigit())
+            Text(detail)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .lineLimit(2)
+        }
+        .frame(maxWidth: .infinity, minHeight: 92, alignment: .leading)
+        .padding(14)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+private struct OverviewSection<Content: View>: View {
+    let title: String
+    let subtitle: String?
+    let systemImage: String
+    @ViewBuilder let content: () -> Content
+
+    init(
+        title: String,
+        subtitle: String? = nil,
+        systemImage: String,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.systemImage = systemImage
+        self.content = content
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Label(title, systemImage: systemImage)
+                    .font(.headline)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            VStack(alignment: .leading, spacing: 0, content: content)
+                .padding(14)
+                .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 10))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(.quaternary)
+                }
+        }
+    }
+}
+
+private struct OverviewProperty: View {
+    let label: String
+    let value: String?
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            Text(value?.isEmpty == false ? value! : "—")
+                .font(.body.monospaced())
+                .lineLimit(2)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+}
+
+private struct OverviewTableHeader<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        HStack(spacing: 12, content: content)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
+            .padding(.bottom, 6)
+    }
+}

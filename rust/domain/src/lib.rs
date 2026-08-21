@@ -75,6 +75,33 @@ pub struct TableBrowseRequest {
     pub default_sort: Option<TableSort>,
 }
 
+/// One ordered primary-key value used to identify a row for a cell update.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PrimaryKeyValue {
+    pub column: String,
+    pub value: String,
+}
+
+/// A bounded, parameterized update of one cell in one table row.
+///
+/// The primary-key values are kept in caller-provided order. The connector
+/// validates that order against the table's primary-key definition before it
+/// builds the `UPDATE` statement.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CellUpdateRequest {
+    pub target_column: String,
+    pub primary_key_values: Vec<PrimaryKeyValue>,
+    /// `None` deliberately means SQL `NULL`, not an omitted update value.
+    pub new_value: Option<String>,
+}
+
+/// One bounded read of a complete cell value for the focused value inspector.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CellReadRequest {
+    pub target_column: String,
+    pub primary_key_values: Vec<PrimaryKeyValue>,
+}
+
 /// Non-secret configuration for a `MySQL` connection.
 ///
 /// Passwords deliberately have no `Debug` implementation so logging the

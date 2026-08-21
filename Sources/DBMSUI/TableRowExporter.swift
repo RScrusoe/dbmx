@@ -61,9 +61,9 @@ public enum TableExportError: LocalizedError, Sendable, Equatable {
 
 /// Formats only the rows present in an `ExplorerTableSnapshot`.
 ///
-/// Values use the existing FFI representation (`"NULL"` for SQL NULL). That
-/// representation is deliberately translated per format: JSON gets `null`,
-/// CSV gets an empty field, and INSERT gets the SQL `NULL` literal.
+/// Values retain their Rust/Swift cell type. The legacy string initializer for
+/// `ExplorerTableSnapshot` still works for fixtures, but live pages no longer
+/// need to infer numbers or NULL from display text during export.
 public enum TableRowExporter {
     public static func render(
         snapshot: ExplorerTableSnapshot,
@@ -88,14 +88,14 @@ public enum TableRowExporter {
     private static func selectedRowsInBounds(
         snapshot: ExplorerTableSnapshot,
         selectedRows: IndexSet
-    ) throws -> [[String]] {
+    ) throws -> [[ExplorerTableCell]] {
         guard !selectedRows.isEmpty else { throw TableExportError.emptySelection }
-        guard !snapshot.columns.isEmpty, snapshot.rows.allSatisfy({ $0.count == snapshot.columns.count }) else {
+        guard !snapshot.columns.isEmpty, snapshot.cells.allSatisfy({ $0.count == snapshot.columns.count }) else {
             throw TableExportError.invalidSnapshot
         }
-        let rows = selectedRows.compactMap { index -> [String]? in
-            guard snapshot.rows.indices.contains(index) else { return nil }
-            return snapshot.rows[index]
+        let rows = selectedRows.compactMap { index -> [ExplorerTableCell]? in
+            guard snapshot.cells.indices.contains(index) else { return nil }
+            return snapshot.cells[index]
         }
         guard !rows.isEmpty else { throw TableExportError.emptySelection }
         return rows
@@ -113,12 +113,12 @@ public enum TableRowExporter {
 
     private static func renderJSON(
         columns: [(index: Int, column: ExplorerColumn)],
-        rows: [[String]]
+        rows: [[ExplorerTableCell]]
     ) throws -> String {
         let objects = try rows.map { row -> String in
             let fields = try columns.map { index, column in
                 let key = try jsonFragment(column.name)
-                let value = try jsonFragment(jsonValue(raw: row[index], type: column.type))
+                let value = try jsonFragment(jsonValue(cell: row[index], type: column.type))
                 return "\(key):\(value)"
             }
             return "{\(fields.joined(separator: ","))}"
@@ -128,7 +128,7 @@ public enum TableRowExporter {
 
     private static func renderCSV(
         columns: [(index: Int, column: ExplorerColumn)],
-        rows: [[String]],
+        rows: [[ExplorerTableCell]],
         includeHeader: Bool
     ) -> String {
         var lines: [String] = []
@@ -136,31 +136,33 @@ public enum TableRowExporter {
             lines.append(columns.map { csvField($0.column.name) }.joined(separator: ","))
         }
         for row in rows {
-            lines.append(columns.map { csvField(raw: row[$0.index]) }.joined(separator: ","))
+            lines.append(columns.map { csvField(cell: row[$0.index]) }.joined(separator: ","))
         }
         return lines.joined(separator: "\r\n") + "\r\n"
+    }
+
+    static func csvHeader(columns: [ExplorerColumn]) -> String {
+        columns.map { csvField($0.name) }.joined(separator: ",") + "\r\n"
     }
 
     private static func renderInsertSQL(
         table: String,
         columns: [(index: Int, column: ExplorerColumn)],
-        rows: [[String]]
+        rows: [[ExplorerTableCell]]
     ) -> String {
         let columnList = columns.map { quoteIdentifier($0.column.name) }.joined(separator: ", ")
         let values = rows.map { row in
             let fields = columns.map { index, column in
-                sqlLiteral(raw: row[index], type: column.type)
+                sqlLiteral(cell: row[index], type: column.type)
             }
             return "(\(fields.joined(separator: ", ")))"
         }.joined(separator: ",\n")
         return "INSERT INTO \(quoteIdentifier(table)) (\(columnList)) VALUES\n\(values);\n"
     }
 
-    private static func csvField(raw: String) -> String {
-        // Keep SQL NULL distinguishable from the literal string in SQL/JSON,
-        // while using the conventional empty CSV field for NULL.
-        guard !isNull(raw) else { return "" }
-        return csvField(raw)
+    private static func csvField(cell: ExplorerTableCell) -> String {
+        guard !cell.isNull else { return "" }
+        return csvField(cell.displayText)
     }
 
     private static func csvField(_ value: String) -> String {
@@ -171,8 +173,36 @@ public enum TableRowExporter {
         return "\"\(escaped)\""
     }
 
-    private static func jsonValue(raw: String, type: String) -> Any {
-        guard !isNull(raw) else { return NSNull() }
+    private static func jsonValue(cell: ExplorerTableCell, type: String) -> Any {
+        switch cell {
+        case .null:
+            return NSNull()
+        case let .boolean(value):
+            return value
+        case let .signedInteger(value):
+            return NSNumber(value: value)
+        case let .unsignedInteger(value):
+            return NSNumber(value: value)
+        case let .floatingPoint(value):
+            return NSNumber(value: value)
+        case let .decimal(value):
+            return NSDecimalNumber(string: value)
+        case let .json(value, _):
+            if let data = value.data(using: .utf8),
+               let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
+                return object
+            }
+            return value
+        case let .text(raw, _):
+            return jsonValueFromText(raw, type: type)
+        case let .date(value), let .dateTime(value), let .time(value):
+            return value
+        case .bytes:
+            return cell.displayText
+        }
+    }
+
+    private static func jsonValueFromText(_ raw: String, type: String) -> Any {
         let normalizedType = type.lowercased()
         if normalizedType.contains("bool") || normalizedType == "tinyint(1)" {
             if raw == "1" || raw.caseInsensitiveCompare("true") == .orderedSame { return true }
@@ -199,16 +229,30 @@ public enum TableRowExporter {
         return string
     }
 
-    private static func sqlLiteral(raw: String, type: String) -> String {
-        guard !isNull(raw) else { return "NULL" }
-        let normalizedType = type.lowercased()
-        if isNumericType(normalizedType), NSDecimalNumber(string: raw) != NSDecimalNumber.notANumber {
-            return raw
+    private static func sqlLiteral(cell: ExplorerTableCell, type: String) -> String {
+        guard !cell.isNull else { return "NULL" }
+        switch cell {
+        case let .boolean(value): return value ? "1" : "0"
+        case let .signedInteger(value): return String(value)
+        case let .unsignedInteger(value): return String(value)
+        case let .floatingPoint(value): return String(value)
+        case let .decimal(value): return value
+        case let .bytes(value, _):
+            return "X'" + value.map { String(format: "%02x", $0) }.joined() + "'"
+        case let .text(raw, _):
+            let normalizedType = type.lowercased()
+            if isNumericType(normalizedType), NSDecimalNumber(string: raw) != NSDecimalNumber.notANumber {
+                return raw
+            }
+            return quoteStringLiteral(raw)
+        case let .date(value), let .dateTime(value), let .time(value), let .json(value, _):
+            return quoteStringLiteral(value)
+        case .null:
+            return "NULL"
         }
-        if normalizedType.contains("bool") || normalizedType == "tinyint(1)" {
-            if raw == "1" || raw.caseInsensitiveCompare("true") == .orderedSame { return "1" }
-            if raw == "0" || raw.caseInsensitiveCompare("false") == .orderedSame { return "0" }
-        }
+    }
+
+    private static func quoteStringLiteral(_ raw: String) -> String {
         let escaped = raw
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "'", with: "''")
@@ -217,10 +261,6 @@ public enum TableRowExporter {
 
     private static func quoteIdentifier(_ identifier: String) -> String {
         "`\(identifier.replacingOccurrences(of: "`", with: "``"))`"
-    }
-
-    private static func isNull(_ raw: String) -> Bool {
-        raw == "NULL"
     }
 
     private static func isNumericType(_ type: String) -> Bool {

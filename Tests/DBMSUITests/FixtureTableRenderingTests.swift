@@ -17,6 +17,9 @@ final class TableGridRenderingTests: XCTestCase {
         XCTAssertEqual(tableView.numberOfColumns, grid.columns.count)
         XCTAssertEqual(tableView.numberOfRows, grid.rows.count)
         XCTAssertEqual(tableView.tableColumns[0].title, "Tenant")
+        XCTAssertEqual(tableView.columnAutoresizingStyle, .noColumnAutoresizing)
+        XCTAssertEqual(tableView.tableColumns.map(\.width), [140, 140, 140])
+        XCTAssertEqual(tableView.tableColumns.map(\.minWidth), [80, 80, 80])
 
         let cell = coordinator.tableView(tableView, viewFor: tableView.tableColumns[0], row: 0)
             as? NSTableCellView
@@ -54,7 +57,7 @@ final class TableGridRenderingTests: XCTestCase {
         XCTAssertEqual(clickedColumn, "Table")
     }
 
-    func testNativeSelectionChangeForwardsSelectedRows() {
+    func testNativeSelectionChangeForwardsSelectedRows() async {
         var selected = IndexSet()
         let coordinator = TableGridView.Coordinator(
             snapshot: .sample,
@@ -62,15 +65,33 @@ final class TableGridRenderingTests: XCTestCase {
         )
         let tableView = NSTableView()
         tableView.dataSource = coordinator
+        tableView.allowsMultipleSelection = true
+        coordinator.installColumns(on: tableView)
+        tableView.reloadData()
+
+        // Select without AppKit's automatic delegate notification so this
+        // test exercises the coordinator callback deterministically.
+        tableView.selectRowIndexes(IndexSet([0, 1]), byExtendingSelection: false)
+        tableView.delegate = coordinator
+        coordinator.tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification, object: tableView))
+        try? await Task.sleep(for: .milliseconds(10))
+
+        XCTAssertEqual(selected, IndexSet([0, 1]))
+    }
+
+    func testSelectionSurvivesUpdateWithUnchangedSnapshot() {
+        let coordinator = TableGridView.Coordinator(snapshot: .sample, selectedRows: IndexSet(integer: 0))
+        let tableView = NSTableView()
+        tableView.dataSource = coordinator
         tableView.delegate = coordinator
         tableView.allowsMultipleSelection = true
         coordinator.installColumns(on: tableView)
         tableView.reloadData()
 
-        tableView.selectRowIndexes(IndexSet([0, 1]), byExtendingSelection: false)
-        coordinator.tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification, object: tableView))
+        tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        coordinator.update(snapshot: .sample, selectedRows: IndexSet(integer: 0), tableView: tableView)
 
-        XCTAssertEqual(selected, IndexSet([0, 1]))
+        XCTAssertEqual(tableView.selectedRowIndexes, IndexSet(integer: 0))
     }
 
     func testRightClickOnUnselectedRowReplacesSelectionBeforeExportMenu() {
@@ -97,5 +118,32 @@ final class TableGridRenderingTests: XCTestCase {
         )
 
         XCTAssertEqual(menuSelection, IndexSet(integer: 1))
+    }
+
+    func testNativeCopyDefaultsToCSVWithColumnHeaders() {
+        let output = TableGridClipboard.csv(
+            snapshot: .sample,
+            selectedRows: IndexSet([0, 2])
+        )
+
+        XCTAssertEqual(
+            output,
+            "Tenant,Table,Rows\r\nacme,users,128\r\ninitech,events,256\r\n"
+        )
+    }
+
+    func testNativeCopyCSVQuotesValuesAndLeavesNullEmpty() {
+        let snapshot = TableGridSnapshot(
+            columns: [
+                ExplorerColumn(name: "id", type: "BIGINT", isNullable: false),
+                ExplorerColumn(name: "note", type: "TEXT", isNullable: true)
+            ],
+            rows: [["7", "hello, \"world\""], ["8", "NULL"]]
+        )
+
+        XCTAssertEqual(
+            TableGridClipboard.csv(snapshot: snapshot, selectedRows: IndexSet([0, 1])),
+            "id,note\r\n7,\"hello, \"\"world\"\"\"\r\n8,\r\n"
+        )
     }
 }

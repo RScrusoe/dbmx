@@ -1,6 +1,10 @@
 //! Reusable application-state persistence.
 
-use std::{fmt::Write as _, path::Path};
+use std::{
+    fmt::Write as _,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 #[cfg(unix)]
 use std::{fs, os::unix::fs::PermissionsExt};
 
@@ -12,7 +16,7 @@ use thiserror::Error;
 pub const COMPONENT_NAME: &str = "persistence";
 
 /// Latest schema owned by this crate.
-pub const CURRENT_SCHEMA_VERSION: u32 = 7;
+pub const CURRENT_SCHEMA_VERSION: u32 = 9;
 pub const MAX_RECENT_DATABASES_PER_PROFILE: usize = 5;
 const MAX_RECENT_DATABASES_PER_PROFILE_SQL: i64 = 5;
 
@@ -48,6 +52,12 @@ pub enum PersistenceError {
     InvalidDefaultSort,
     #[error("table browse preference is invalid")]
     InvalidTableBrowsePreference,
+    #[error("table schema cache entry is invalid")]
+    InvalidTableSchemaCache,
+    #[error("database catalog cache entry is invalid")]
+    InvalidDatabaseCatalogCache,
+    #[error("table catalog cache entry is invalid")]
+    InvalidTableCatalogCache,
 }
 
 impl From<rusqlite::Error> for PersistenceError {
@@ -146,6 +156,37 @@ pub const APP_MIGRATIONS: &[Migration] = &[
         version: 7,
         name: "add connection profile folders",
         sql: "ALTER TABLE connection_profiles ADD COLUMN folder TEXT;",
+    },
+    Migration {
+        version: 8,
+        name: "create per-table schema cache",
+        sql: "CREATE TABLE table_schema_cache (
+                  profile_id TEXT NOT NULL REFERENCES connection_profiles(profile_id) ON DELETE CASCADE,
+                  database_name TEXT NOT NULL CHECK(length(database_name) BETWEEN 1 AND 64),
+                  table_name TEXT NOT NULL CHECK(length(table_name) BETWEEN 1 AND 64),
+                  columns_json TEXT NOT NULL,
+                  cached_at INTEGER NOT NULL,
+                  PRIMARY KEY(profile_id, database_name, table_name)
+              );",
+    },
+    Migration {
+        version: 9,
+        name: "create database and table catalog cache",
+        sql: "CREATE TABLE database_catalog_cache (
+                  profile_id TEXT NOT NULL REFERENCES connection_profiles(profile_id) ON DELETE CASCADE,
+                  databases_json TEXT NOT NULL,
+                  has_more INTEGER NOT NULL,
+                  cached_at INTEGER NOT NULL,
+                  PRIMARY KEY(profile_id)
+              );
+              CREATE TABLE table_catalog_cache (
+                  profile_id TEXT NOT NULL REFERENCES connection_profiles(profile_id) ON DELETE CASCADE,
+                  database_name TEXT NOT NULL CHECK(length(database_name) BETWEEN 1 AND 64),
+                  tables_json TEXT NOT NULL,
+                  has_more INTEGER NOT NULL,
+                  cached_at INTEGER NOT NULL,
+                  PRIMARY KEY(profile_id, database_name)
+              );",
     },
 ];
 
@@ -287,6 +328,24 @@ impl PersistentStore {
     #[must_use]
     pub const fn table_browse_preferences(&mut self) -> TableBrowsePreferenceRepository<'_> {
         TableBrowsePreferenceRepository { store: self }
+    }
+
+    /// Creates a typed repository for the durable per-table column-metadata cache.
+    #[must_use]
+    pub const fn table_schema_cache(&mut self) -> TableSchemaCacheRepository<'_> {
+        TableSchemaCacheRepository { store: self }
+    }
+
+    /// Creates a typed repository for the durable per-profile database-name catalog cache.
+    #[must_use]
+    pub const fn database_catalog_cache(&mut self) -> DatabaseCatalogCacheRepository<'_> {
+        DatabaseCatalogCacheRepository { store: self }
+    }
+
+    /// Creates a typed repository for the durable per-database table-name catalog cache.
+    #[must_use]
+    pub const fn table_catalog_cache(&mut self) -> TableCatalogCacheRepository<'_> {
+        TableCatalogCacheRepository { store: self }
     }
 
     #[cfg(test)]
@@ -1202,6 +1261,402 @@ impl TableBrowsePreferenceRepository<'_> {
     }
 }
 
+/// One cached column's descriptive fields, mirroring
+/// `my_dbms_connectors::ColumnDescription` without persistence depending on
+/// the connectors crate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CachedColumn {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    pub column_key: String,
+    pub is_auto_increment: bool,
+}
+
+/// Typed repository for the durable per-table column-metadata cache.
+///
+/// Table schemas change rarely for this product's tenant databases, so a
+/// cached entry is served indefinitely once written and is only cleared by
+/// [`TableSchemaCacheRepository::invalidate`], which backs an explicit
+/// user-facing "refresh schema" action; there is no background expiry.
+pub struct TableSchemaCacheRepository<'a> {
+    store: &'a mut PersistentStore,
+}
+
+impl TableSchemaCacheRepository<'_> {
+    /// Reads the cached columns for one table, or `None` on a cache miss.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the query fails or the stored row is corrupt.
+    pub fn read(
+        &self,
+        profile_id: &ConnectionProfileId,
+        database_name: &str,
+        table_name: &str,
+    ) -> Result<Option<Vec<CachedColumn>>, PersistenceError> {
+        let mut statement = self
+            .store
+            .connection
+            .prepare(
+                "SELECT columns_json FROM table_schema_cache
+                 WHERE profile_id = ?1 AND database_name = ?2 AND table_name = ?3",
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        let mut rows = statement
+            .query((profile_id.as_str(), database_name, table_name))
+            .map_err(PersistenceError::OperationFailed)?;
+        rows.next()
+            .map_err(PersistenceError::OperationFailed)?
+            .map(|row| {
+                let columns_json: String = row.get(0).map_err(PersistenceError::OperationFailed)?;
+                decode_cached_columns(&columns_json)
+            })
+            .transpose()
+    }
+
+    /// Inserts or replaces the cached columns for one table.
+    ///
+    /// # Errors
+    /// Returns [`PersistenceError::InvalidTableSchemaCache`] when
+    /// `database_name` or `table_name` is invalid, or a redacted error when
+    /// the write cannot be completed.
+    pub fn write(
+        &mut self,
+        profile_id: &ConnectionProfileId,
+        database_name: &str,
+        table_name: &str,
+        columns: &[CachedColumn],
+    ) -> Result<(), PersistenceError> {
+        validate_recent_database_name(database_name)
+            .map_err(|_| PersistenceError::InvalidTableSchemaCache)?;
+        validate_table_browse_table_name(table_name)
+            .map_err(|_| PersistenceError::InvalidTableSchemaCache)?;
+        let columns_json = encode_cached_columns(columns);
+        self.store
+            .connection
+            .execute(
+                "INSERT INTO table_schema_cache(
+                    profile_id, database_name, table_name, columns_json, cached_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(profile_id, database_name, table_name) DO UPDATE SET
+                    columns_json = excluded.columns_json,
+                    cached_at = excluded.cached_at",
+                (
+                    profile_id.as_str(),
+                    database_name,
+                    table_name,
+                    columns_json,
+                    now_unix_seconds(),
+                ),
+            )
+            .map(|_| ())
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Deletes the cached entry for one table and reports whether it existed.
+    ///
+    /// This backs the user-facing explicit "refresh schema" action.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the deletion cannot be completed.
+    pub fn invalidate(
+        &mut self,
+        profile_id: &ConnectionProfileId,
+        database_name: &str,
+        table_name: &str,
+    ) -> Result<bool, PersistenceError> {
+        self.store
+            .connection
+            .execute(
+                "DELETE FROM table_schema_cache
+                 WHERE profile_id = ?1 AND database_name = ?2 AND table_name = ?3",
+                (profile_id.as_str(), database_name, table_name),
+            )
+            .map(|changed| changed != 0)
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Deletes every cached entry for one profile.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the deletion cannot be completed.
+    pub fn invalidate_profile(
+        &mut self,
+        profile_id: &ConnectionProfileId,
+    ) -> Result<(), PersistenceError> {
+        self.store
+            .connection
+            .execute(
+                "DELETE FROM table_schema_cache WHERE profile_id = ?1",
+                [profile_id.as_str()],
+            )
+            .map(|_| ())
+            .map_err(PersistenceError::OperationFailed)
+    }
+}
+
+/// A cached, bounded database-name catalog for one connection profile.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CachedDatabaseCatalog {
+    pub databases: Vec<String>,
+    pub has_more: bool,
+}
+
+/// Typed repository for the durable per-profile database-name catalog cache.
+///
+/// The cluster's database catalog changes rarely during a development
+/// session, so a cached entry is served indefinitely once written and is
+/// only cleared by an explicit user-facing "refresh" action (which
+/// overwrites it via [`DatabaseCatalogCacheRepository::write`]) or by
+/// [`DatabaseCatalogCacheRepository::invalidate_profile`] on profile edit;
+/// there is no background expiry.
+pub struct DatabaseCatalogCacheRepository<'a> {
+    store: &'a mut PersistentStore,
+}
+
+impl DatabaseCatalogCacheRepository<'_> {
+    /// Reads the cached database catalog for one profile, or `None` on a cache miss.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the query fails or the stored row is corrupt.
+    pub fn read(
+        &self,
+        profile_id: &ConnectionProfileId,
+    ) -> Result<Option<CachedDatabaseCatalog>, PersistenceError> {
+        let mut statement = self
+            .store
+            .connection
+            .prepare(
+                "SELECT databases_json, has_more FROM database_catalog_cache WHERE profile_id = ?1",
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        let mut rows = statement
+            .query([profile_id.as_str()])
+            .map_err(PersistenceError::OperationFailed)?;
+        rows.next()
+            .map_err(PersistenceError::OperationFailed)?
+            .map(|row| {
+                let databases_json: String =
+                    row.get(0).map_err(PersistenceError::OperationFailed)?;
+                let has_more: bool = row.get(1).map_err(PersistenceError::OperationFailed)?;
+                let databases = decode_string_list(&databases_json)
+                    .map_err(|JsonSyntaxError| PersistenceError::InvalidDatabaseCatalogCache)?;
+                Ok(CachedDatabaseCatalog {
+                    databases,
+                    has_more,
+                })
+            })
+            .transpose()
+    }
+
+    /// Inserts or replaces the cached database catalog for one profile.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the write cannot be completed.
+    pub fn write(
+        &mut self,
+        profile_id: &ConnectionProfileId,
+        databases: &[String],
+        has_more: bool,
+    ) -> Result<(), PersistenceError> {
+        let databases_json = encode_string_list(databases);
+        self.store
+            .connection
+            .execute(
+                "INSERT INTO database_catalog_cache(profile_id, databases_json, has_more, cached_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(profile_id) DO UPDATE SET
+                    databases_json = excluded.databases_json,
+                    has_more = excluded.has_more,
+                    cached_at = excluded.cached_at",
+                (
+                    profile_id.as_str(),
+                    databases_json,
+                    has_more,
+                    now_unix_seconds(),
+                ),
+            )
+            .map(|_| ())
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Deletes the cached catalog for one profile and reports whether it existed.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the deletion cannot be completed.
+    pub fn invalidate(
+        &mut self,
+        profile_id: &ConnectionProfileId,
+    ) -> Result<bool, PersistenceError> {
+        self.store
+            .connection
+            .execute(
+                "DELETE FROM database_catalog_cache WHERE profile_id = ?1",
+                [profile_id.as_str()],
+            )
+            .map(|changed| changed != 0)
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Deletes the cached catalog for one profile.
+    ///
+    /// This backs invalidation on profile edit, alongside the other durable caches.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the deletion cannot be completed.
+    pub fn invalidate_profile(
+        &mut self,
+        profile_id: &ConnectionProfileId,
+    ) -> Result<(), PersistenceError> {
+        self.store
+            .connection
+            .execute(
+                "DELETE FROM database_catalog_cache WHERE profile_id = ?1",
+                [profile_id.as_str()],
+            )
+            .map(|_| ())
+            .map_err(PersistenceError::OperationFailed)
+    }
+}
+
+/// A cached, bounded table-name catalog for one database within a profile.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CachedTableCatalog {
+    pub tables: Vec<String>,
+    pub has_more: bool,
+}
+
+/// Typed repository for the durable per-database table-name catalog cache.
+///
+/// A tenant database's table set changes rarely during a development
+/// session, so a cached entry is served indefinitely once written and is
+/// only cleared by an explicit user-facing "refresh" action (which
+/// overwrites it via [`TableCatalogCacheRepository::write`]) or by
+/// [`TableCatalogCacheRepository::invalidate_profile`] on profile edit;
+/// there is no background expiry.
+pub struct TableCatalogCacheRepository<'a> {
+    store: &'a mut PersistentStore,
+}
+
+impl TableCatalogCacheRepository<'_> {
+    /// Reads the cached table catalog for one database, or `None` on a cache miss.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the query fails or the stored row is corrupt.
+    pub fn read(
+        &self,
+        profile_id: &ConnectionProfileId,
+        database_name: &str,
+    ) -> Result<Option<CachedTableCatalog>, PersistenceError> {
+        let mut statement = self
+            .store
+            .connection
+            .prepare(
+                "SELECT tables_json, has_more FROM table_catalog_cache
+                 WHERE profile_id = ?1 AND database_name = ?2",
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        let mut rows = statement
+            .query((profile_id.as_str(), database_name))
+            .map_err(PersistenceError::OperationFailed)?;
+        rows.next()
+            .map_err(PersistenceError::OperationFailed)?
+            .map(|row| {
+                let tables_json: String = row.get(0).map_err(PersistenceError::OperationFailed)?;
+                let has_more: bool = row.get(1).map_err(PersistenceError::OperationFailed)?;
+                let tables = decode_string_list(&tables_json)
+                    .map_err(|JsonSyntaxError| PersistenceError::InvalidTableCatalogCache)?;
+                Ok(CachedTableCatalog { tables, has_more })
+            })
+            .transpose()
+    }
+
+    /// Inserts or replaces the cached table catalog for one database.
+    ///
+    /// # Errors
+    /// Returns [`PersistenceError::InvalidTableCatalogCache`] when
+    /// `database_name` is invalid, or a redacted error when the write cannot
+    /// be completed.
+    pub fn write(
+        &mut self,
+        profile_id: &ConnectionProfileId,
+        database_name: &str,
+        tables: &[String],
+        has_more: bool,
+    ) -> Result<(), PersistenceError> {
+        validate_recent_database_name(database_name)
+            .map_err(|_| PersistenceError::InvalidTableCatalogCache)?;
+        let tables_json = encode_string_list(tables);
+        self.store
+            .connection
+            .execute(
+                "INSERT INTO table_catalog_cache(
+                    profile_id, database_name, tables_json, has_more, cached_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(profile_id, database_name) DO UPDATE SET
+                    tables_json = excluded.tables_json,
+                    has_more = excluded.has_more,
+                    cached_at = excluded.cached_at",
+                (
+                    profile_id.as_str(),
+                    database_name,
+                    tables_json,
+                    has_more,
+                    now_unix_seconds(),
+                ),
+            )
+            .map(|_| ())
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Deletes the cached entry for one database and reports whether it existed.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the deletion cannot be completed.
+    pub fn invalidate(
+        &mut self,
+        profile_id: &ConnectionProfileId,
+        database_name: &str,
+    ) -> Result<bool, PersistenceError> {
+        self.store
+            .connection
+            .execute(
+                "DELETE FROM table_catalog_cache WHERE profile_id = ?1 AND database_name = ?2",
+                (profile_id.as_str(), database_name),
+            )
+            .map(|changed| changed != 0)
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Deletes every cached entry for one profile.
+    ///
+    /// This backs invalidation on profile edit, alongside the other durable caches.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the deletion cannot be completed.
+    pub fn invalidate_profile(
+        &mut self,
+        profile_id: &ConnectionProfileId,
+    ) -> Result<(), PersistenceError> {
+        self.store
+            .connection
+            .execute(
+                "DELETE FROM table_catalog_cache WHERE profile_id = ?1",
+                [profile_id.as_str()],
+            )
+            .map(|_| ())
+            .map_err(PersistenceError::OperationFailed)
+    }
+}
+
+fn now_unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
 fn validate_table_browse_table_name(table_name: &str) -> Result<(), PersistenceError> {
     if table_name.is_empty()
         || table_name.len() > 64
@@ -1336,6 +1791,11 @@ fn push_json_string(buffer: &mut String, value: &str) {
 }
 
 fn decode_table_filters(json: &str) -> Result<Vec<TableFilter>, PersistenceError> {
+    parse_table_filters(json)
+        .map_err(|JsonSyntaxError| PersistenceError::InvalidTableBrowsePreference)
+}
+
+fn parse_table_filters(json: &str) -> Result<Vec<TableFilter>, JsonSyntaxError> {
     let mut reader = JsonReader::new(json);
     reader.expect('[')?;
     let mut filters = Vec::new();
@@ -1355,21 +1815,20 @@ fn decode_table_filters(json: &str) -> Result<Vec<TableFilter>, PersistenceError
                 "column" => column = Some(reader.read_string()?),
                 "operator" => operator = Some(reader.read_string()?),
                 "value" => value = reader.read_string_or_null()?,
-                _ => return Err(PersistenceError::InvalidTableBrowsePreference),
+                _ => return Err(JsonSyntaxError),
             }
             match reader.peek_non_whitespace() {
                 Some(',') => reader.advance(),
                 Some('}') => break,
-                _ => return Err(PersistenceError::InvalidTableBrowsePreference),
+                _ => return Err(JsonSyntaxError),
             }
         }
         reader.expect('}')?;
-        let column = column.ok_or(PersistenceError::InvalidTableBrowsePreference)?;
-        let operator = operator.ok_or(PersistenceError::InvalidTableBrowsePreference)?;
+        let column = column.ok_or(JsonSyntaxError)?;
+        let operator = operator.ok_or(JsonSyntaxError)?;
         filters.push(TableFilter {
             column,
-            operator: filter_operator_from_storage(&operator)
-                .ok_or(PersistenceError::InvalidTableBrowsePreference)?,
+            operator: filter_operator_from_storage(&operator).ok_or(JsonSyntaxError)?,
             value,
         });
         match reader.peek_non_whitespace() {
@@ -1378,11 +1837,132 @@ fn decode_table_filters(json: &str) -> Result<Vec<TableFilter>, PersistenceError
                 reader.advance();
                 break;
             }
-            _ => return Err(PersistenceError::InvalidTableBrowsePreference),
+            _ => return Err(JsonSyntaxError),
         }
     }
     Ok(filters)
 }
+
+fn encode_cached_columns(columns: &[CachedColumn]) -> String {
+    let mut json = String::from("[");
+    for (index, column) in columns.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        json.push_str("{\"name\":");
+        push_json_string(&mut json, &column.name);
+        json.push_str(",\"data_type\":");
+        push_json_string(&mut json, &column.data_type);
+        json.push_str(",\"nullable\":");
+        json.push_str(if column.nullable { "true" } else { "false" });
+        json.push_str(",\"column_key\":");
+        push_json_string(&mut json, &column.column_key);
+        json.push_str(",\"is_auto_increment\":");
+        json.push_str(if column.is_auto_increment {
+            "true"
+        } else {
+            "false"
+        });
+        json.push('}');
+    }
+    json.push(']');
+    json
+}
+
+fn decode_cached_columns(json: &str) -> Result<Vec<CachedColumn>, PersistenceError> {
+    parse_cached_columns(json).map_err(|JsonSyntaxError| PersistenceError::InvalidTableSchemaCache)
+}
+
+fn parse_cached_columns(json: &str) -> Result<Vec<CachedColumn>, JsonSyntaxError> {
+    let mut reader = JsonReader::new(json);
+    reader.expect('[')?;
+    let mut columns = Vec::new();
+    if reader.peek_non_whitespace() == Some(']') {
+        reader.advance();
+        return Ok(columns);
+    }
+    loop {
+        reader.expect('{')?;
+        let mut name = None;
+        let mut data_type = None;
+        let mut nullable = None;
+        let mut column_key = None;
+        let mut is_auto_increment = None;
+        loop {
+            let key = reader.read_string()?;
+            reader.expect(':')?;
+            match key.as_str() {
+                "name" => name = Some(reader.read_string()?),
+                "data_type" => data_type = Some(reader.read_string()?),
+                "nullable" => nullable = Some(reader.read_bool()?),
+                "column_key" => column_key = Some(reader.read_string()?),
+                "is_auto_increment" => is_auto_increment = Some(reader.read_bool()?),
+                _ => return Err(JsonSyntaxError),
+            }
+            match reader.peek_non_whitespace() {
+                Some(',') => reader.advance(),
+                Some('}') => break,
+                _ => return Err(JsonSyntaxError),
+            }
+        }
+        reader.expect('}')?;
+        columns.push(CachedColumn {
+            name: name.ok_or(JsonSyntaxError)?,
+            data_type: data_type.ok_or(JsonSyntaxError)?,
+            nullable: nullable.ok_or(JsonSyntaxError)?,
+            column_key: column_key.ok_or(JsonSyntaxError)?,
+            is_auto_increment: is_auto_increment.ok_or(JsonSyntaxError)?,
+        });
+        match reader.peek_non_whitespace() {
+            Some(',') => reader.advance(),
+            Some(']') => {
+                reader.advance();
+                break;
+            }
+            _ => return Err(JsonSyntaxError),
+        }
+    }
+    Ok(columns)
+}
+
+fn encode_string_list(values: &[String]) -> String {
+    let mut json = String::from("[");
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        push_json_string(&mut json, value);
+    }
+    json.push(']');
+    json
+}
+
+fn decode_string_list(json: &str) -> Result<Vec<String>, JsonSyntaxError> {
+    let mut reader = JsonReader::new(json);
+    reader.expect('[')?;
+    let mut values = Vec::new();
+    if reader.peek_non_whitespace() == Some(']') {
+        reader.advance();
+        return Ok(values);
+    }
+    loop {
+        values.push(reader.read_string()?);
+        match reader.peek_non_whitespace() {
+            Some(',') => reader.advance(),
+            Some(']') => {
+                reader.advance();
+                break;
+            }
+            _ => return Err(JsonSyntaxError),
+        }
+    }
+    Ok(values)
+}
+
+/// Marker error for malformed hand-rolled JSON. Callers map this to the
+/// `PersistenceError` variant appropriate to what they were decoding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct JsonSyntaxError;
 
 struct JsonReader<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
@@ -1410,23 +1990,20 @@ impl<'a> JsonReader<'a> {
         self.chars.peek().copied()
     }
 
-    fn expect(&mut self, expected: char) -> Result<(), PersistenceError> {
+    fn expect(&mut self, expected: char) -> Result<(), JsonSyntaxError> {
         self.skip_whitespace();
         if self.chars.next() == Some(expected) {
             Ok(())
         } else {
-            Err(PersistenceError::InvalidTableBrowsePreference)
+            Err(JsonSyntaxError)
         }
     }
 
-    fn read_string(&mut self) -> Result<String, PersistenceError> {
+    fn read_string(&mut self) -> Result<String, JsonSyntaxError> {
         self.expect('"')?;
         let mut value = String::new();
         loop {
-            let character = self
-                .chars
-                .next()
-                .ok_or(PersistenceError::InvalidTableBrowsePreference)?;
+            let character = self.chars.next().ok_or(JsonSyntaxError)?;
             match character {
                 '"' => return Ok(value),
                 '\\' => value.push(self.read_escape()?),
@@ -1435,11 +2012,8 @@ impl<'a> JsonReader<'a> {
         }
     }
 
-    fn read_escape(&mut self) -> Result<char, PersistenceError> {
-        let escaped = self
-            .chars
-            .next()
-            .ok_or(PersistenceError::InvalidTableBrowsePreference)?;
+    fn read_escape(&mut self) -> Result<char, JsonSyntaxError> {
+        let escaped = self.chars.next().ok_or(JsonSyntaxError)?;
         match escaped {
             '"' => Ok('"'),
             '\\' => Ok('\\'),
@@ -1450,50 +2024,72 @@ impl<'a> JsonReader<'a> {
             'r' => Ok('\r'),
             't' => Ok('\t'),
             'u' => self.read_unicode_escape(),
-            _ => Err(PersistenceError::InvalidTableBrowsePreference),
+            _ => Err(JsonSyntaxError),
         }
     }
 
-    fn read_hex4(&mut self) -> Result<u32, PersistenceError> {
+    fn read_hex4(&mut self) -> Result<u32, JsonSyntaxError> {
         let mut code_point = 0u32;
         for _ in 0..4 {
             let digit = self
                 .chars
                 .next()
                 .and_then(|character| character.to_digit(16))
-                .ok_or(PersistenceError::InvalidTableBrowsePreference)?;
+                .ok_or(JsonSyntaxError)?;
             code_point = code_point * 16 + digit;
         }
         Ok(code_point)
     }
 
-    fn read_unicode_escape(&mut self) -> Result<char, PersistenceError> {
+    fn read_unicode_escape(&mut self) -> Result<char, JsonSyntaxError> {
         let unit = self.read_hex4()?;
         if (0xD800..=0xDBFF).contains(&unit) {
             if self.chars.next() != Some('\\') || self.chars.next() != Some('u') {
-                return Err(PersistenceError::InvalidTableBrowsePreference);
+                return Err(JsonSyntaxError);
             }
             let low = self.read_hex4()?;
             if !(0xDC00..=0xDFFF).contains(&low) {
-                return Err(PersistenceError::InvalidTableBrowsePreference);
+                return Err(JsonSyntaxError);
             }
             let combined = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
-            char::from_u32(combined).ok_or(PersistenceError::InvalidTableBrowsePreference)
+            char::from_u32(combined).ok_or(JsonSyntaxError)
         } else {
-            char::from_u32(unit).ok_or(PersistenceError::InvalidTableBrowsePreference)
+            char::from_u32(unit).ok_or(JsonSyntaxError)
         }
     }
 
-    fn read_string_or_null(&mut self) -> Result<Option<String>, PersistenceError> {
+    fn read_string_or_null(&mut self) -> Result<Option<String>, JsonSyntaxError> {
         if self.peek_non_whitespace() == Some('n') {
             for expected in ['n', 'u', 'l', 'l'] {
                 if self.chars.next() != Some(expected) {
-                    return Err(PersistenceError::InvalidTableBrowsePreference);
+                    return Err(JsonSyntaxError);
                 }
             }
             Ok(None)
         } else {
             self.read_string().map(Some)
+        }
+    }
+
+    fn read_bool(&mut self) -> Result<bool, JsonSyntaxError> {
+        match self.peek_non_whitespace() {
+            Some('t') => {
+                for expected in ['t', 'r', 'u', 'e'] {
+                    if self.chars.next() != Some(expected) {
+                        return Err(JsonSyntaxError);
+                    }
+                }
+                Ok(true)
+            }
+            Some('f') => {
+                for expected in ['f', 'a', 'l', 's', 'e'] {
+                    if self.chars.next() != Some(expected) {
+                        return Err(JsonSyntaxError);
+                    }
+                }
+                Ok(false)
+            }
+            _ => Err(JsonSyntaxError),
         }
     }
 }
@@ -1524,12 +2120,12 @@ mod tests {
             }]),
             Err(PersistenceError::InvalidMigrationPlan)
         ));
-        store.connection().pragma_update(None, "user_version", 9)?;
+        store.connection().pragma_update(None, "user_version", 10)?;
         assert!(matches!(
             store.migrate(APP_MIGRATIONS),
             Err(PersistenceError::UnsupportedSchema {
-                found: 9,
-                supported: 7
+                found: 10,
+                supported: 9
             })
         ));
         Ok(())
@@ -1636,8 +2232,11 @@ mod tests {
                 "app_settings",
                 "connection_profiles",
                 "credentials",
+                "database_catalog_cache",
                 "recent_databases",
-                "table_browse_preferences"
+                "table_browse_preferences",
+                "table_catalog_cache",
+                "table_schema_cache"
             ]
         );
         Ok(())
@@ -2270,6 +2869,499 @@ mod tests {
             .save(profile.id(), "tenant_a", "  padded  ", &[], None)
             .expect_err("whitespace-padded table names must fail");
         assert_eq!(error.to_string(), "table browse preference is invalid");
+        Ok(())
+    }
+
+    fn cached_column(
+        name: &str,
+        data_type: &str,
+        nullable: bool,
+        column_key: &str,
+        is_auto_increment: bool,
+    ) -> CachedColumn {
+        CachedColumn {
+            name: name.to_owned(),
+            data_type: data_type.to_owned(),
+            nullable,
+            column_key: column_key.to_owned(),
+            is_auto_increment,
+        }
+    }
+
+    #[test]
+    fn table_schema_cache_round_trips_columns() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+
+        assert_eq!(
+            store
+                .table_schema_cache()
+                .read(profile.id(), "tenant_a", "orders")?,
+            None
+        );
+
+        let columns = vec![
+            cached_column("id", "bigint", false, "PRI", true),
+            cached_column("status", "varchar(32)", true, "", false),
+        ];
+        store
+            .table_schema_cache()
+            .write(profile.id(), "tenant_a", "orders", &columns)?;
+
+        assert_eq!(
+            store
+                .table_schema_cache()
+                .read(profile.id(), "tenant_a", "orders")?,
+            Some(columns)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn table_schema_cache_write_replaces_rather_than_appends() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+
+        store.table_schema_cache().write(
+            profile.id(),
+            "tenant_a",
+            "orders",
+            &[cached_column("id", "bigint", false, "PRI", true)],
+        )?;
+        let second = vec![
+            cached_column("id", "bigint", false, "PRI", true),
+            cached_column("amount", "decimal(10,2)", true, "", false),
+        ];
+        store
+            .table_schema_cache()
+            .write(profile.id(), "tenant_a", "orders", &second)?;
+
+        assert_eq!(
+            store
+                .table_schema_cache()
+                .read(profile.id(), "tenant_a", "orders")?,
+            Some(second)
+        );
+        let count: u32 =
+            store
+                .connection()
+                .query_row("SELECT COUNT(*) FROM table_schema_cache", [], |row| {
+                    row.get(0)
+                })?;
+        assert_eq!(count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn table_schema_cache_invalidate_clears_single_entry() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+        store.table_schema_cache().write(
+            profile.id(),
+            "tenant_a",
+            "orders",
+            &[cached_column("id", "bigint", false, "PRI", true)],
+        )?;
+
+        assert!(store
+            .table_schema_cache()
+            .invalidate(profile.id(), "tenant_a", "orders")?);
+        assert_eq!(
+            store
+                .table_schema_cache()
+                .read(profile.id(), "tenant_a", "orders")?,
+            None
+        );
+        assert!(!store
+            .table_schema_cache()
+            .invalidate(profile.id(), "tenant_a", "orders")?);
+        Ok(())
+    }
+
+    #[test]
+    fn table_schema_cache_invalidate_profile_clears_every_table() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+        store.table_schema_cache().write(
+            profile.id(),
+            "tenant_a",
+            "orders",
+            &[cached_column("id", "bigint", false, "PRI", true)],
+        )?;
+        store.table_schema_cache().write(
+            profile.id(),
+            "tenant_a",
+            "customers",
+            &[cached_column("id", "bigint", false, "PRI", true)],
+        )?;
+
+        store
+            .table_schema_cache()
+            .invalidate_profile(profile.id())?;
+
+        assert_eq!(
+            store
+                .table_schema_cache()
+                .read(profile.id(), "tenant_a", "orders")?,
+            None
+        );
+        assert_eq!(
+            store
+                .table_schema_cache()
+                .read(profile.id(), "tenant_a", "customers")?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn table_schema_cache_cascades_with_profile_deletion() -> Result<(), PersistenceError> {
+        let directory = tempfile::tempdir().map_err(|_| PersistenceError::InvalidMigrationPlan)?;
+        let path = directory.path().join("state.sqlite");
+        let profile = recent_profile("profile-a");
+        {
+            let mut store = PersistentStore::open_file(&path)?;
+            store
+                .connection_profiles()
+                .save(&profile, &CleartextCredential::new(""))?;
+            store.table_schema_cache().write(
+                profile.id(),
+                "tenant_a",
+                "orders",
+                &[cached_column("id", "bigint", false, "PRI", true)],
+            )?;
+        }
+
+        let mut reopened = PersistentStore::open_file(&path)?;
+        assert!(reopened
+            .table_schema_cache()
+            .read(profile.id(), "tenant_a", "orders")?
+            .is_some());
+        assert!(reopened.connection_profiles().delete(profile.id())?);
+        assert!(reopened
+            .table_schema_cache()
+            .read(profile.id(), "tenant_a", "orders")?
+            .is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn table_schema_cache_rejects_invalid_table_name() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+        let error = store
+            .table_schema_cache()
+            .write(
+                profile.id(),
+                "tenant_a",
+                "  padded  ",
+                &[cached_column("id", "bigint", false, "PRI", true)],
+            )
+            .expect_err("whitespace-padded table names must fail");
+        assert_eq!(error.to_string(), "table schema cache entry is invalid");
+        Ok(())
+    }
+
+    fn names(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn database_catalog_cache_round_trips_databases() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+
+        assert_eq!(store.database_catalog_cache().read(profile.id())?, None);
+
+        let databases = names(&["tenant_a", "tenant_b"]);
+        store
+            .database_catalog_cache()
+            .write(profile.id(), &databases, false)?;
+
+        assert_eq!(
+            store.database_catalog_cache().read(profile.id())?,
+            Some(CachedDatabaseCatalog {
+                databases,
+                has_more: false
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn database_catalog_cache_write_replaces_rather_than_appends() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+
+        store
+            .database_catalog_cache()
+            .write(profile.id(), &names(&["tenant_a"]), false)?;
+        let second = names(&["tenant_a", "tenant_b", "tenant_c"]);
+        store
+            .database_catalog_cache()
+            .write(profile.id(), &second, true)?;
+
+        assert_eq!(
+            store.database_catalog_cache().read(profile.id())?,
+            Some(CachedDatabaseCatalog {
+                databases: second,
+                has_more: true
+            })
+        );
+        let count: u32 = store.connection().query_row(
+            "SELECT COUNT(*) FROM database_catalog_cache",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn database_catalog_cache_invalidate_clears_entry() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+        store
+            .database_catalog_cache()
+            .write(profile.id(), &names(&["tenant_a"]), false)?;
+
+        assert!(store.database_catalog_cache().invalidate(profile.id())?);
+        assert_eq!(store.database_catalog_cache().read(profile.id())?, None);
+        assert!(!store.database_catalog_cache().invalidate(profile.id())?);
+        Ok(())
+    }
+
+    #[test]
+    fn database_catalog_cache_invalidate_profile_clears_entry() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+        store
+            .database_catalog_cache()
+            .write(profile.id(), &names(&["tenant_a"]), false)?;
+
+        store
+            .database_catalog_cache()
+            .invalidate_profile(profile.id())?;
+
+        assert_eq!(store.database_catalog_cache().read(profile.id())?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn database_catalog_cache_cascades_with_profile_deletion() -> Result<(), PersistenceError> {
+        let directory = tempfile::tempdir().map_err(|_| PersistenceError::InvalidMigrationPlan)?;
+        let path = directory.path().join("state.sqlite");
+        let profile = recent_profile("profile-a");
+        {
+            let mut store = PersistentStore::open_file(&path)?;
+            store
+                .connection_profiles()
+                .save(&profile, &CleartextCredential::new(""))?;
+            store
+                .database_catalog_cache()
+                .write(profile.id(), &names(&["tenant_a"]), false)?;
+        }
+
+        let mut reopened = PersistentStore::open_file(&path)?;
+        assert!(reopened
+            .database_catalog_cache()
+            .read(profile.id())?
+            .is_some());
+        assert!(reopened.connection_profiles().delete(profile.id())?);
+        assert!(reopened
+            .database_catalog_cache()
+            .read(profile.id())?
+            .is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn table_catalog_cache_round_trips_tables() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+
+        assert_eq!(
+            store.table_catalog_cache().read(profile.id(), "tenant_a")?,
+            None
+        );
+
+        let tables = names(&["orders", "customers"]);
+        store
+            .table_catalog_cache()
+            .write(profile.id(), "tenant_a", &tables, false)?;
+
+        assert_eq!(
+            store.table_catalog_cache().read(profile.id(), "tenant_a")?,
+            Some(CachedTableCatalog {
+                tables,
+                has_more: false
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn table_catalog_cache_write_replaces_rather_than_appends() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+
+        store
+            .table_catalog_cache()
+            .write(profile.id(), "tenant_a", &names(&["orders"]), false)?;
+        let second = names(&["orders", "customers"]);
+        store
+            .table_catalog_cache()
+            .write(profile.id(), "tenant_a", &second, true)?;
+
+        assert_eq!(
+            store.table_catalog_cache().read(profile.id(), "tenant_a")?,
+            Some(CachedTableCatalog {
+                tables: second,
+                has_more: true
+            })
+        );
+        let count: u32 = store.connection().query_row(
+            "SELECT COUNT(*) FROM table_catalog_cache",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn table_catalog_cache_invalidate_clears_single_entry() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+        store
+            .table_catalog_cache()
+            .write(profile.id(), "tenant_a", &names(&["orders"]), false)?;
+
+        assert!(store
+            .table_catalog_cache()
+            .invalidate(profile.id(), "tenant_a")?);
+        assert_eq!(
+            store.table_catalog_cache().read(profile.id(), "tenant_a")?,
+            None
+        );
+        assert!(!store
+            .table_catalog_cache()
+            .invalidate(profile.id(), "tenant_a")?);
+        Ok(())
+    }
+
+    #[test]
+    fn table_catalog_cache_invalidate_profile_clears_every_database() -> Result<(), PersistenceError>
+    {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+        store
+            .table_catalog_cache()
+            .write(profile.id(), "tenant_a", &names(&["orders"]), false)?;
+        store.table_catalog_cache().write(
+            profile.id(),
+            "tenant_b",
+            &names(&["invoices"]),
+            false,
+        )?;
+
+        store
+            .table_catalog_cache()
+            .invalidate_profile(profile.id())?;
+
+        assert_eq!(
+            store.table_catalog_cache().read(profile.id(), "tenant_a")?,
+            None
+        );
+        assert_eq!(
+            store.table_catalog_cache().read(profile.id(), "tenant_b")?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn table_catalog_cache_cascades_with_profile_deletion() -> Result<(), PersistenceError> {
+        let directory = tempfile::tempdir().map_err(|_| PersistenceError::InvalidMigrationPlan)?;
+        let path = directory.path().join("state.sqlite");
+        let profile = recent_profile("profile-a");
+        {
+            let mut store = PersistentStore::open_file(&path)?;
+            store
+                .connection_profiles()
+                .save(&profile, &CleartextCredential::new(""))?;
+            store.table_catalog_cache().write(
+                profile.id(),
+                "tenant_a",
+                &names(&["orders"]),
+                false,
+            )?;
+        }
+
+        let mut reopened = PersistentStore::open_file(&path)?;
+        assert!(reopened
+            .table_catalog_cache()
+            .read(profile.id(), "tenant_a")?
+            .is_some());
+        assert!(reopened.connection_profiles().delete(profile.id())?);
+        assert!(reopened
+            .table_catalog_cache()
+            .read(profile.id(), "tenant_a")?
+            .is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn table_catalog_cache_rejects_invalid_database_name() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+        let error = store
+            .table_catalog_cache()
+            .write(profile.id(), "  padded  ", &names(&["orders"]), false)
+            .expect_err("whitespace-padded database names must fail");
+        assert_eq!(error.to_string(), "table catalog cache entry is invalid");
         Ok(())
     }
 }

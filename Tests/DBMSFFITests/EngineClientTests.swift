@@ -1,7 +1,31 @@
 @testable import DBMSFFI
 import XCTest
+#if canImport(my_dbms_ffi)
+import my_dbms_ffi
+#endif
 
 final class EngineClientTests: XCTestCase {
+#if canImport(my_dbms_ffi)
+    func testMapsGeneratedProfileConnectionFailuresToActionableErrors() {
+        XCTAssertEqual(
+            profileTestError(.Connection),
+            .connection(
+                message: "MySQL could not establish a connection. Check the host, port, credentials, and TLS setting."
+            )
+        )
+        XCTAssertEqual(
+            profileTestError(.OperationTimedOut),
+            .connection(message: "The MySQL connection timed out.")
+        )
+        XCTAssertEqual(
+            profileTestError(.Explorer),
+            .connection(
+                message: "The connection succeeded, but the default database could not be verified."
+            )
+        )
+    }
+#endif
+
     func testLiveApplicationStateSavesAndBrowsesVerifiedTunnel() async throws {
         guard ProcessInfo.processInfo.environment["MYDBMS_LIVE_STATE_TEST"] == "1" else {
             throw XCTSkip("requires explicit live state and tunnel opt-in")
@@ -164,6 +188,36 @@ final class EngineClientTests: XCTestCase {
         XCTAssertEqual(snapshot, expected)
     }
 
+    func testExplorerAdapterRoutesTypedCellUpdate() async throws {
+        let database = ExplorerDatabase(profileID: "profile-a", name: "tenant_a")
+        let table = ExplorerTable(database: database, name: "users")
+        let expected = ExplorerCellUpdate(
+            targetColumn: "email",
+            primaryKeyValues: [ExplorerPrimaryKeyValue(column: "id", value: "7")],
+            newValue: "new@example.test"
+        )
+        let received = LockedValue<ExplorerCellUpdate>()
+        let client = GeneratedExplorerClient(operations: .init(
+            profiles: { [] },
+            save: { _ in throw ExplorerClientError.bindingsUnavailable },
+            delete: { _ in },
+            test: { _ in },
+            searchDatabases: { _, _, _ in .init(items: [], hasMore: false) },
+            resolveDatabase: { _, _ in nil },
+            tables: { _, _ in .init(items: [], hasMore: false) },
+            browse: { _, _, _ in throw ExplorerClientError.bindingsUnavailable },
+            updateCell: { receivedTable, sessionID, command in
+                XCTAssertEqual(receivedTable, table)
+                XCTAssertEqual(sessionID, "context-a")
+                received.set(command)
+            }
+        ))
+
+        try await client.updateCell(table: table, sessionID: "context-a", command: expected)
+
+        XCTAssertEqual(received.value, expected)
+    }
+
     func testProfileDraftNeverDescribesPassword() {
         let draft = ExplorerProfileDraft(password: "not-a-real-password")
 
@@ -186,75 +240,6 @@ final class EngineClientTests: XCTestCase {
 
         XCTAssertTrue(draft.password.isEmpty)
         XCTAssertFalse(draft.replaceSavedPassword)
-    }
-
-    func testTablePageCacheReturnsCachedSnapshotForSameTableAndBounds() {
-        let snapshot = makeSnapshot(value: "first")
-        let key = ExplorerTablePageCache.Key(table: snapshot.table, request: .init())
-        var cache = ExplorerTablePageCache()
-
-        cache.insert(snapshot, for: key)
-
-        XCTAssertEqual(cache.value(for: key), snapshot)
-        XCTAssertEqual(cache.count, 1)
-    }
-
-    func testTablePageCacheRefreshCallerCanBypassAndReplaceSameKey() {
-        let original = makeSnapshot(value: "original")
-        let refreshed = makeSnapshot(value: "refreshed")
-        let key = ExplorerTablePageCache.Key(table: original.table, request: .init())
-        var cache = ExplorerTablePageCache()
-
-        cache.insert(original, for: key)
-        // The client deliberately does not call `value(for:)` for a refresh;
-        // inserting the fresh FFI result replaces the old snapshot.
-        cache.insert(refreshed, for: key)
-
-        XCTAssertEqual(cache.value(for: key), refreshed)
-        XCTAssertEqual(cache.count, 1)
-    }
-
-    func testTablePageCacheSeparatesSortAndFilterRequests() {
-        let snapshot = makeSnapshot(value: "unfiltered")
-        let sortedKey = ExplorerTablePageCache.Key(
-            table: snapshot.table,
-            request: .init(sort: .init(column: "value", direction: .ascending))
-        )
-        let filteredKey = ExplorerTablePageCache.Key(
-            table: snapshot.table,
-            request: .init(filter: .init(column: "value", operator: .contains, value: "x"))
-        )
-        var cache = ExplorerTablePageCache()
-
-        cache.insert(snapshot, for: sortedKey)
-
-        XCTAssertNotNil(cache.value(for: sortedKey))
-        XCTAssertNil(cache.value(for: filteredKey))
-    }
-
-    func testTablePageCacheEvictsLeastRecentlyUsedSnapshotAtByteLimit() {
-        let first = makeSnapshot(value: String(repeating: "a", count: 512), tableName: "first")
-        let second = makeSnapshot(value: String(repeating: "b", count: 512), tableName: "second")
-        let third = makeSnapshot(value: String(repeating: "c", count: 512), tableName: "third")
-        let firstKey = ExplorerTablePageCache.Key(table: first.table, request: .init())
-        let secondKey = ExplorerTablePageCache.Key(table: second.table, request: .init())
-        let thirdKey = ExplorerTablePageCache.Key(table: third.table, request: .init())
-
-        var measuringCache = ExplorerTablePageCache(maximumBytes: .max)
-        measuringCache.insert(first, for: firstKey)
-        measuringCache.insert(second, for: secondKey)
-        let twoPageBytes = measuringCache.byteCount
-        var cache = ExplorerTablePageCache(maximumBytes: twoPageBytes)
-        cache.insert(first, for: firstKey)
-        cache.insert(second, for: secondKey)
-        _ = cache.value(for: firstKey)
-
-        cache.insert(third, for: thirdKey)
-
-        XCTAssertNotNil(cache.value(for: firstKey))
-        XCTAssertNil(cache.value(for: secondKey))
-        XCTAssertNotNil(cache.value(for: thirdKey))
-        XCTAssertLessThanOrEqual(cache.byteCount, twoPageBytes)
     }
 
     func testCatalogCacheStoresOneFullDatabaseCatalogPerProfile() {
@@ -369,13 +354,6 @@ final class EngineClientTests: XCTestCase {
         XCTAssertLessThanOrEqual(cache.byteCount, twoEntryBytes)
     }
 
-    func testExplorerCacheBudgetsRemainAtOrBelowProcessLimit() {
-        XCTAssertEqual(
-            ExplorerCatalogCache.defaultMaximumBytes + ExplorerTablePageCache.defaultMaximumBytes,
-            1024 * 1024 * 1024
-        )
-    }
-
     func testConcurrentExecutorDoesNotSerializeIndependentOperations() async throws {
         let executor = GeneratedExplorerConcurrentExecutor<Int> { 1 }
         let startedAt = DispatchTime.now().uptimeNanoseconds
@@ -400,21 +378,15 @@ final class EngineClientTests: XCTestCase {
         XCTAssertLessThan(elapsedMilliseconds, 260)
     }
 
-    private func makeSnapshot(value: String, tableName: String = "users") -> ExplorerTableSnapshot {
-        let table = ExplorerTable(
-            database: ExplorerDatabase(profileID: "profile", name: "database"),
-            name: tableName
-        )
-        return ExplorerTableSnapshot(
-            table: table,
-            columns: [ExplorerColumn(name: "value", type: "TEXT", isNullable: false)],
-            rows: [[value]],
-            offset: 0,
-            hasMore: false
-        )
-    }
-
     private func normalizedCatalogQueryForTest(_ query: String) -> String {
         query.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
     }
+}
+
+private final class LockedValue<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Value?
+
+    func set(_ value: Value) { lock.withLock { storage = value } }
+    var value: Value? { lock.withLock { storage } }
 }

@@ -5,17 +5,29 @@ import Foundation
 /// The table view never consults the engine while rendering a cell.
 public struct TableGridSnapshot: Sendable, Equatable {
     public let columns: [ExplorerColumn]
-    public let rows: [[String]]
+    public let cells: [[ExplorerTableCell]]
+
+    /// Compatibility display projection used by fixture tests and clipboard
+    /// formatting. The AppKit data source reads `cells` directly so live page
+    /// updates do not build a second full string matrix.
+    public var rows: [[String]] {
+        cells.map { $0.map(\.displayText) }
+    }
 
     public init(columns: [ExplorerColumn], rows: [[String]]) {
         precondition(!columns.isEmpty, "A table snapshot must contain a column")
         precondition(rows.allSatisfy { $0.count == columns.count }, "Every row must match the columns")
         self.columns = columns
-        self.rows = rows
+        self.cells = rows.map {
+            $0.map { $0 == "NULL" ? .null : .text($0, truncated: false) }
+        }
     }
 
     public init(snapshot: ExplorerTableSnapshot) {
-        self.init(columns: snapshot.columns, rows: snapshot.rows)
+        precondition(!snapshot.columns.isEmpty, "A table snapshot must contain a column")
+        precondition(snapshot.cells.allSatisfy { $0.count == snapshot.columns.count }, "Every row must match the columns")
+        self.columns = snapshot.columns
+        self.cells = snapshot.cells
     }
 
     public static let sample = TableGridSnapshot(

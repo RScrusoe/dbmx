@@ -156,25 +156,195 @@ public struct ExplorerColumn: Identifiable, Sendable, Equatable {
     public let type: String
     public let isNullable: Bool
     public let isPrimaryKey: Bool
+    /// Raw MySQL `information_schema.columns.column_key` value. Keeping it
+    /// intact lets the overview distinguish unique and non-unique indexes.
+    public let columnKey: String
+    public let isAutoIncrement: Bool
 
-    public init(name: String, type: String, isNullable: Bool, isPrimaryKey: Bool = false) {
+    public init(
+        name: String,
+        type: String,
+        isNullable: Bool,
+        isPrimaryKey: Bool = false,
+        columnKey: String = "",
+        isAutoIncrement: Bool = false
+    ) {
         self.name = name
         self.type = type
         self.isNullable = isNullable
         self.isPrimaryKey = isPrimaryKey
+        self.columnKey = columnKey
+        self.isAutoIncrement = isAutoIncrement
     }
 
     public var id: String { name }
+}
+
+public struct ExplorerTableIndex: Identifiable, Sendable, Equatable {
+    public let name: String
+    public let columns: [String]
+    public let isUnique: Bool
+    public let isPrimary: Bool
+    public let indexType: String
+
+    public init(name: String, columns: [String], isUnique: Bool, isPrimary: Bool, indexType: String) {
+        self.name = name
+        self.columns = columns
+        self.isUnique = isUnique
+        self.isPrimary = isPrimary
+        self.indexType = indexType
+    }
+
+    public var id: String { name }
+}
+
+public struct ExplorerTableStats: Sendable, Equatable {
+    public let engine: String?
+    public let collation: String?
+    public let comment: String?
+    public let estimatedRows: UInt64?
+    public let dataLength: UInt64?
+    public let indexLength: UInt64?
+    public let createdAt: String?
+    public let updatedAt: String?
+
+    public init(
+        engine: String? = nil,
+        collation: String? = nil,
+        comment: String? = nil,
+        estimatedRows: UInt64? = nil,
+        dataLength: UInt64? = nil,
+        indexLength: UInt64? = nil,
+        createdAt: String? = nil,
+        updatedAt: String? = nil
+    ) {
+        self.engine = engine
+        self.collation = collation
+        self.comment = comment
+        self.estimatedRows = estimatedRows
+        self.dataLength = dataLength
+        self.indexLength = indexLength
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct ExplorerTableOverview: Sendable, Equatable {
+    public let table: ExplorerTable
+    public let columns: [ExplorerColumn]
+    public let indexes: [ExplorerTableIndex]
+    public let stats: ExplorerTableStats
+
+    public init(
+        table: ExplorerTable,
+        columns: [ExplorerColumn],
+        indexes: [ExplorerTableIndex],
+        stats: ExplorerTableStats
+    ) {
+        self.table = table
+        self.columns = columns
+        self.indexes = indexes
+        self.stats = stats
+    }
+}
+
+/// A typed value returned by a bounded table page.
+///
+/// The Rust connector keeps the database type through this boundary. The
+/// visible grid can ask for `displayText`, while exporters and row identity
+/// code can use the original typed value without reparsing a display string.
+public enum ExplorerTableCell: Sendable, Equatable, Hashable {
+    case null
+    case boolean(Bool)
+    case signedInteger(Int64)
+    case unsignedInteger(UInt64)
+    case floatingPoint(Double)
+    case decimal(String)
+    case text(String, truncated: Bool)
+    case bytes(Data, truncated: Bool)
+    case date(String)
+    case dateTime(String)
+    case time(String)
+    case json(String, truncated: Bool)
+
+    public var isNull: Bool {
+        if case .null = self { return true }
+        return false
+    }
+
+    public var displayText: String {
+        switch self {
+        case .null: "NULL"
+        case let .boolean(value): value ? "1" : "0"
+        case let .signedInteger(value): String(value)
+        case let .unsignedInteger(value): String(value)
+        case let .floatingPoint(value): String(value)
+        case let .decimal(value), let .date(value), let .dateTime(value), let .time(value): value
+        case let .text(value, _), let .json(value, _): value
+        case let .bytes(value, _): Self.hexString(value)
+        }
+    }
+
+    /// Bounded values are previewed at the connector boundary. This mirrors
+    /// the existing inspector behavior without requiring another round trip
+    /// for ordinary scalar cells.
+    public var isPreviewLikelyTruncated: Bool {
+        switch self {
+        case let .text(_, truncated), let .json(_, truncated): truncated
+        case let .bytes(_, truncated): truncated
+        default: false
+        }
+    }
+
+    private static func hexString(_ data: Data) -> String {
+        guard !data.isEmpty else { return "0x" }
+        return "0x" + data.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// One ordered primary-key component used to identify a row for a cell edit.
+public struct ExplorerPrimaryKeyValue: Sendable, Equatable {
+    public let column: String
+    public let value: String
+
+    public init(column: String, value: String) {
+        self.column = column
+        self.value = value
+    }
+}
+
+/// Typed cell-update command. A nil `newValue` writes SQL NULL.
+public struct ExplorerCellUpdate: Sendable, Equatable {
+    public let targetColumn: String
+    public let primaryKeyValues: [ExplorerPrimaryKeyValue]
+    public let newValue: String?
+
+    public init(
+        targetColumn: String,
+        primaryKeyValues: [ExplorerPrimaryKeyValue],
+        newValue: String?
+    ) {
+        self.targetColumn = targetColumn
+        self.primaryKeyValues = primaryKeyValues
+        self.newValue = newValue
+    }
 }
 
 /// One immutable, already-bounded page ready for a native table view.
 public struct ExplorerTableSnapshot: Sendable, Equatable {
     public let table: ExplorerTable
     public let columns: [ExplorerColumn]
-    public let rows: [[String]]
+    public let cells: [[ExplorerTableCell]]
     public let offset: Int
     public let hasMore: Bool
     public let loadedAt: Date
+
+    /// Compatibility display projection for callers that only need strings.
+    /// New table/grid code should retain `cells` and format only at its final
+    /// rendering or export edge.
+    public var rows: [[String]] {
+        cells.map { $0.map(\.displayText) }
+    }
 
     public init(
         table: ExplorerTable,
@@ -186,10 +356,30 @@ public struct ExplorerTableSnapshot: Sendable, Equatable {
     ) {
         self.table = table
         self.columns = columns
-        self.rows = rows
+        self.cells = rows.map { row in row.map(Self.cellFromDisplayText) }
         self.offset = offset
         self.hasMore = hasMore
         self.loadedAt = loadedAt
+    }
+
+    public init(
+        table: ExplorerTable,
+        columns: [ExplorerColumn],
+        cells: [[ExplorerTableCell]],
+        offset: Int,
+        hasMore: Bool,
+        loadedAt: Date = .now
+    ) {
+        self.table = table
+        self.columns = columns
+        self.cells = cells
+        self.offset = offset
+        self.hasMore = hasMore
+        self.loadedAt = loadedAt
+    }
+
+    private static func cellFromDisplayText(_ value: String) -> ExplorerTableCell {
+        value == "NULL" ? .null : .text(value, truncated: false)
     }
 }
 
@@ -306,115 +496,15 @@ public struct ExplorerTableBrowseRequest: Sendable, Equatable, Hashable {
     }
 }
 
-/// A process-lifetime, byte-bounded cache of immutable table pages.
-///
-/// A key includes the table and requested page bounds, so returning to a table
-/// cannot accidentally show a different page. This intentionally has no disk
-/// representation: catalog and row data belong only to the active process.
-struct ExplorerTablePageCache: Sendable {
-    /// Catalog entries have their own 128 MiB budget. The remaining 896 MiB
-    /// keeps row pages bounded while allowing a practical development session
-    /// to revisit a substantial number of tables without durable caching.
-    static let defaultMaximumBytes = 896 * 1024 * 1024
+/// The latest successful browse request and page for one table in one tab.
+/// This is process-session state only; it is never persisted to SQLite.
+public struct ExplorerTableSessionState: Sendable, Equatable {
+    public let request: ExplorerTableBrowseRequest
+    public let snapshot: ExplorerTableSnapshot
 
-    struct Key: Hashable, Sendable {
-        let table: ExplorerTable
-        let request: ExplorerTableBrowseRequest
-    }
-
-    struct Mutation: Sendable, Equatable {
-        let stored: Bool
-        let evictedEntryCount: Int
-    }
-
-    private struct Entry: Sendable {
-        let snapshot: ExplorerTableSnapshot
-        let byteCount: Int
-        var lastUsed: UInt64
-    }
-
-    private let maximumBytes: Int
-    private var entries: [Key: Entry] = [:]
-    private var storedBytes = 0
-    private var usageCounter: UInt64 = 0
-
-    init(maximumBytes: Int = ExplorerTablePageCache.defaultMaximumBytes) {
-        self.maximumBytes = max(0, maximumBytes)
-    }
-
-    var byteCount: Int { storedBytes }
-    var count: Int { entries.count }
-
-    mutating func value(for key: Key) -> ExplorerTableSnapshot? {
-        guard var entry = entries[key] else { return nil }
-        entry.lastUsed = nextUsage()
-        entries[key] = entry
-        return entry.snapshot
-    }
-
-    @discardableResult
-    mutating func insert(_ snapshot: ExplorerTableSnapshot, for key: Key) -> Mutation {
-        removeValue(for: key)
-
-        let estimatedBytes = Self.estimatedByteCount(of: snapshot, key: key)
-        guard estimatedBytes <= maximumBytes else {
-            return Mutation(stored: false, evictedEntryCount: 0)
-        }
-
-        var evictedEntryCount = 0
-        while storedBytes + estimatedBytes > maximumBytes, let victim = leastRecentlyUsedKey() {
-            removeValue(for: victim)
-            evictedEntryCount += 1
-        }
-
-        entries[key] = Entry(
-            snapshot: snapshot,
-            byteCount: estimatedBytes,
-            lastUsed: nextUsage()
-        )
-        storedBytes += estimatedBytes
-        return Mutation(stored: true, evictedEntryCount: evictedEntryCount)
-    }
-
-    mutating func removeValue(for key: Key) {
-        guard let removed = entries.removeValue(forKey: key) else { return }
-        storedBytes -= removed.byteCount
-    }
-
-    mutating func removeAll() {
-        entries.removeAll(keepingCapacity: true)
-        storedBytes = 0
-    }
-
-    mutating func removeAll(forProfileID profileID: String) {
-        let keys = entries.keys.filter { $0.table.database.profileID == profileID }
-        for key in keys { removeValue(for: key) }
-    }
-
-    private mutating func nextUsage() -> UInt64 {
-        usageCounter &+= 1
-        return usageCounter
-    }
-
-    private func leastRecentlyUsedKey() -> Key? {
-        entries.min { $0.value.lastUsed < $1.value.lastUsed }?.key
-    }
-
-    private static func estimatedByteCount(of snapshot: ExplorerTableSnapshot, key: Key) -> Int {
-        // This is intentionally conservative. It bounds the cache using the
-        // UTF-8 payload plus collection/object overhead without retaining a
-        // second encoded copy of potentially large result sets.
-        let stringOverhead = 32
-        let arrayOverhead = 24
-        let columnBytes = snapshot.columns.reduce(arrayOverhead) { partial, column in
-            partial + column.name.utf8.count + column.type.utf8.count + (2 * stringOverhead)
-        }
-        let rowBytes = snapshot.rows.reduce(arrayOverhead) { partial, row in
-            partial + row.reduce(arrayOverhead) { rowPartial, value in
-                rowPartial + value.utf8.count + stringOverhead
-            }
-        }
-        return columnBytes + rowBytes + key.table.id.utf8.count + 320
+    public init(request: ExplorerTableBrowseRequest, snapshot: ExplorerTableSnapshot) {
+        self.request = request
+        self.snapshot = snapshot
     }
 }
 
@@ -575,6 +665,7 @@ public enum ExplorerClientError: Error, Sendable, Equatable {
     case validation(message: String)
     case connection(message: String)
     case operation(message: String)
+    case readOnly
 }
 
 extension ExplorerClientError: LocalizedError {
@@ -584,6 +675,8 @@ extension ExplorerClientError: LocalizedError {
             "The embedded database explorer is unavailable."
         case let .validation(message), let .connection(message), let .operation(message):
             message
+        case .readOnly:
+            "This connection profile is read-only."
         }
     }
 }
@@ -617,13 +710,104 @@ public protocol ExplorerClient: Sendable {
         request: ExplorerTableBrowseRequest,
         refresh: Bool
     ) async throws -> ExplorerTableSnapshot
+    /// Loads a page through the Rust process cache for one tab. Implementations
+    /// that do not have a native session cache fall back to the ordinary browse
+    /// operation, which keeps fixture clients source-compatible.
+    func browse(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest,
+        sessionID: String,
+        refresh: Bool
+    ) async throws -> ExplorerTableSnapshot
+    func restoreTableSession(
+        sessionID: String,
+        table: ExplorerTable
+    ) async throws -> ExplorerTableSessionState?
+    func clearTableSession(sessionID: String) async throws
+    func updateCell(
+        table: ExplorerTable,
+        sessionID: String,
+        command: ExplorerCellUpdate
+    ) async throws
+    /// Loads the complete value for one cell. Browse snapshots may contain
+    /// only a bounded preview, so callers use this only for focused editing
+    /// and inspection.
+    func readCell(
+        table: ExplorerTable,
+        sessionID: String,
+        targetColumn: String,
+        primaryKeyValues: [ExplorerPrimaryKeyValue]
+    ) async throws -> String?
+    func overview(table: ExplorerTable) async throws -> ExplorerTableOverview
+    func createTableSQL(table: ExplorerTable) async throws -> String
 }
 
 public extension ExplorerClient {
+    func browse(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest,
+        sessionID: String,
+        refresh: Bool
+    ) async throws -> ExplorerTableSnapshot {
+        try await browse(table: table, request: request, refresh: refresh)
+    }
+
+    func restoreTableSession(
+        sessionID: String,
+        table: ExplorerTable
+    ) async throws -> ExplorerTableSessionState? { nil }
+
+    func clearTableSession(sessionID: String) async throws {}
+
+    func updateCell(
+        table: ExplorerTable,
+        sessionID: String,
+        command: ExplorerCellUpdate
+    ) async throws {
+        throw ExplorerClientError.bindingsUnavailable
+    }
+
+    func readCell(
+        table: ExplorerTable,
+        sessionID: String,
+        targetColumn: String,
+        primaryKeyValues: [ExplorerPrimaryKeyValue]
+    ) async throws -> String? {
+        throw ExplorerClientError.bindingsUnavailable
+    }
+
     func cachedDatabases(
         profileID: String,
         query: String
     ) -> ExplorerCatalogResult<ExplorerDatabase>? { nil }
     func recentDatabases(profileID: String) async throws -> [String] { [] }
     func recordRecentDatabase(profileID: String, database: String) async throws {}
+    func overview(table: ExplorerTable) async throws -> ExplorerTableOverview {
+        let snapshot = try await browse(
+            table: table,
+            request: ExplorerTableBrowseRequest(pageSize: .twentyFive),
+            refresh: false
+        )
+        let indexes = snapshot.columns.compactMap { column -> ExplorerTableIndex? in
+            guard !column.columnKey.isEmpty else { return nil }
+            let isPrimary = column.columnKey == "PRI"
+            return ExplorerTableIndex(
+                name: isPrimary ? "PRIMARY" : column.name,
+                columns: [column.name],
+                isUnique: isPrimary || column.columnKey == "UNI",
+                isPrimary: isPrimary,
+                indexType: "Column metadata"
+            )
+        }
+        return ExplorerTableOverview(
+            table: table,
+            columns: snapshot.columns,
+            indexes: indexes,
+            stats: ExplorerTableStats(estimatedRows: UInt64(snapshot.cells.count))
+        )
+    }
+
+    func createTableSQL(table: ExplorerTable) async throws -> String {
+        throw ExplorerClientError.bindingsUnavailable
+    }
 }

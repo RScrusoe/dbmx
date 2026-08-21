@@ -36,6 +36,34 @@ final class TableRowExporterTests: XCTestCase {
         )
     }
 
+    func testNativeTypedCellsAreExportedWithoutDisplayStringInference() throws {
+        let typedSnapshot = ExplorerTableSnapshot(
+            table: snapshot.table,
+            columns: [
+                ExplorerColumn(name: "id", type: "BIGINT UNSIGNED", isNullable: false),
+                ExplorerColumn(name: "enabled", type: "TINYINT(1)", isNullable: false),
+                ExplorerColumn(name: "payload", type: "JSON", isNullable: true),
+                ExplorerColumn(name: "blob", type: "BLOB", isNullable: true)
+            ],
+            cells: [[
+                .unsignedInteger(15_000),
+                .boolean(true),
+                .json("{\"kind\":\"event\"}", truncated: false),
+                .bytes(Data([0, 255]), truncated: false)
+            ]],
+            offset: 0,
+            hasMore: false
+        )
+
+        let output = try TableRowExporter.render(
+            snapshot: typedSnapshot,
+            selectedRows: IndexSet(integer: 0),
+            format: .json
+        )
+
+        XCTAssertEqual(output, "[{\"id\":15000,\"enabled\":true,\"payload\":{\"kind\":\"event\"},\"blob\":\"0x00ff\"}]")
+    }
+
     func testCSVIncludesHeaderEscapesFieldsAndLeavesNullEmpty() throws {
         let output = try TableRowExporter.render(
             snapshot: snapshot,

@@ -1,4 +1,4 @@
-//! Bounded, read-only `MySQL` explorer operations.
+//! Bounded `MySQL` explorer operations.
 
 use std::{
     fmt::Write as _,
@@ -6,10 +6,12 @@ use std::{
 };
 
 use my_dbms_domain::{
-    ConnectionConfig, FilterOperator, SortDirection, TableBrowseRequest, TableSort, TlsMode,
+    AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
+    SortDirection, TableBrowseRequest, TableSort, TlsMode,
 };
 use sqlx::{
-    mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow, MySqlSslMode},
+    mysql::{MySql, MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow, MySqlSslMode},
+    pool::PoolConnection,
     Row,
 };
 use thiserror::Error;
@@ -24,9 +26,14 @@ const MAX_PAGE_ROWS: u32 = 500;
 const ALLOWED_PAGE_ROWS: [u32; 4] = [25, 50, 100, 200];
 const MAX_PREVIEW_CHARACTERS: u32 = 1_024;
 const MAX_FILTER_CHARACTERS: usize = 4_096;
+const MAX_CELL_UPDATE_VALUE_BYTES: u32 = 16 * 1024 * 1024;
+const MAX_CREATE_TABLE_SQL_BYTES: u32 = 1024 * 1024;
+const MAX_PRIMARY_KEY_COLUMNS: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+const POOL_MAX_LIFETIME: Duration = Duration::from_secs(1_800);
+const STATEMENT_CACHE_CAPACITY: usize = 300;
 
 /// A database name exposed in the explorer.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -51,23 +58,79 @@ pub struct ColumnDescription {
     pub data_type: String,
     pub nullable: bool,
     pub column_key: String,
+    pub is_auto_increment: bool,
+}
+
+/// A typed, bounded value returned for one visible table cell.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TableCellValue {
+    Null,
+    Boolean(bool),
+    SignedInteger(i64),
+    UnsignedInteger(u64),
+    // `FloatingPoint` is retained to match the existing native FFI contract.
+    FloatingPoint(f64),
+    Decimal(String),
+    Text { value: String, truncated: bool },
+    Bytes { value: Vec<u8>, truncated: bool },
+    Date(String),
+    DateTime(String),
+    Time(String),
+    Json { value: String, truncated: bool },
+}
+
+/// One complete index definition as reported by `information_schema`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TableIndexDescription {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub is_unique: bool,
+    pub is_primary: bool,
+    pub index_type: String,
+}
+
+/// Table-level values from `information_schema.tables`.
+///
+/// `table_rows` is an estimate for engines such as `InnoDB`, so the field name
+/// deliberately keeps that distinction visible to the UI.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TableStats {
+    pub engine: Option<String>,
+    pub collation: Option<String>,
+    pub comment: Option<String>,
+    pub estimated_rows: Option<u64>,
+    pub data_length: Option<u64>,
+    pub index_length: Option<u64>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+/// Bounded metadata used by the native table overview screen.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TableOverview {
+    pub columns: Vec<ColumnDescription>,
+    pub indexes: Vec<TableIndexDescription>,
+    pub stats: TableStats,
 }
 
 /// A bounded page suitable for the grid preview.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TablePage {
     pub columns: Vec<ColumnDescription>,
-    pub rows: Vec<Vec<Option<String>>>,
+    pub rows: Vec<Vec<TableCellValue>>,
     pub offset: u64,
     pub page_size: u32,
     pub has_more: bool,
     pub metrics: TableLoadMetrics,
     /// The sort actually applied: the caller's explicit sort, the caller's
-    /// default-sort-rule fallback, a detected heuristic timestamp sort, or
-    /// `None` when nothing matched and only deterministic tie-breaking applies.
+    /// default-sort-rule fallback, a single auto-increment primary key sorted
+    /// descending, a detected heuristic timestamp sort, or `None` when
+    /// nothing matched and the page carries no `ORDER BY` at all.
     pub effective_sort: Option<TableSort>,
 }
 
+/// A single table cell update is executed only after the target column and
+/// ordered primary-key definition have been validated against live metadata.
 /// Content-free timings for one bounded table load.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TableLoadMetrics {
@@ -94,6 +157,14 @@ pub enum ConnectorError {
     OperationTimedOut { operation: &'static str },
     #[error("table has no visible columns")]
     TableHasNoColumns,
+    #[error("connection profile is read-only")]
+    ReadOnly,
+    #[error("cell update request is invalid")]
+    InvalidCellUpdate,
+    #[error("table has no primary key")]
+    TableHasNoPrimaryKey,
+    #[error("table cell could not be decoded")]
+    CellDecode,
 }
 
 /// Minimal explorer interface, allowing callers to inject a fake in tests.
@@ -127,12 +198,43 @@ pub trait DatabaseExplorer {
         table: &str,
         request: &TableBrowseRequest,
     ) -> Result<TablePage, ConnectorError>;
+    /// Fetches one bounded, optionally sorted and filtered display page using
+    /// already-known columns, skipping the `information_schema.columns`
+    /// lookup entirely. Callers holding a cached [`ColumnDescription`] list
+    /// (for example a persistent schema cache) should prefer this over
+    /// [`DatabaseExplorer::fetch_page`] to avoid a redundant metadata query.
+    async fn fetch_page_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &TableBrowseRequest,
+    ) -> Result<TablePage, ConnectorError>;
+    /// Updates one cell using an ordered complete primary-key identity.
+    async fn update_cell(
+        &self,
+        database: &str,
+        table: &str,
+        request: &CellUpdateRequest,
+    ) -> Result<(), ConnectorError>;
+    /// Reads one complete cell value using an ordered primary-key identity.
+    /// The result is bounded by the same maximum accepted by cell updates.
+    async fn read_cell(
+        &self,
+        database: &str,
+        table: &str,
+        request: &CellReadRequest,
+    ) -> Result<Option<String>, ConnectorError>;
+    /// Returns the server's exact bounded CREATE TABLE/VIEW definition.
+    async fn create_table_sql(&self, database: &str, table: &str)
+        -> Result<String, ConnectorError>;
 }
 
 /// SQLx-backed `MySQL` 8 explorer. Dropping its futures cancels pending work.
 #[derive(Clone)]
 pub struct MySqlExplorer {
     pool: MySqlPool,
+    access_mode: AccessMode,
 }
 
 impl MySqlExplorer {
@@ -151,11 +253,14 @@ impl MySqlExplorer {
             .port(config.port)
             .username(&config.username)
             .password(&config.password)
-            .ssl_mode(to_sqlx_tls_mode(config.tls_mode));
+            .ssl_mode(to_sqlx_tls_mode(config.tls_mode))
+            .statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         let pool_options = MySqlPoolOptions::new()
-            .max_connections(2)
-            .min_connections(0)
-            .acquire_timeout(ACQUIRE_TIMEOUT);
+            .max_connections(4)
+            .min_connections(2)
+            .acquire_timeout(ACQUIRE_TIMEOUT)
+            .test_before_acquire(false)
+            .max_lifetime(Some(POOL_MAX_LIFETIME));
         let pool = tokio::time::timeout(CONNECT_TIMEOUT, pool_options.connect_with(options))
             .await
             .map_err(|_| ConnectorError::OperationTimedOut {
@@ -164,13 +269,137 @@ impl MySqlExplorer {
             .map_err(|_| ConnectorError::DatabaseOperation {
                 operation: "connect",
             })?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            access_mode: config.access_mode,
+        })
     }
 
     /// Builds an explorer around a test-controlled pool.
     #[must_use]
     pub fn from_pool(pool: MySqlPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            access_mode: AccessMode::ReadWrite,
+        }
+    }
+
+    /// Builds an explorer around a test-controlled pool and explicit policy.
+    #[must_use]
+    pub fn from_pool_with_access_mode(pool: MySqlPool, access_mode: AccessMode) -> Self {
+        Self { pool, access_mode }
+    }
+
+    /// Fetches one bounded table metadata snapshot without loading table rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable connector error when identifiers are invalid, a
+    /// metadata query times out, or `MySQL` rejects an information-schema query.
+    pub async fn table_overview(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<TableOverview, ConnectorError> {
+        validate_identifier(database, "database")?;
+        validate_identifier(table, "table")?;
+
+        let columns = self.describe_table(database, table).await?;
+        let index_rows = tokio::time::timeout(
+            QUERY_TIMEOUT,
+            sqlx::query_as::<_, (String, String, i64, String, i64)>(
+                "SELECT CAST(index_name AS CHAR), CAST(column_name AS CHAR), non_unique, \
+                        CAST(index_type AS CHAR), seq_in_index \
+                 FROM information_schema.statistics \
+                 WHERE table_schema = ? AND table_name = ? \
+                 ORDER BY index_name, seq_in_index",
+            )
+            .bind(database)
+            .bind(table)
+            .fetch_all(&self.pool),
+        )
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "describe table indexes",
+        })?
+        .map_err(|_| ConnectorError::DatabaseOperation {
+            operation: "describe table indexes",
+        })?;
+
+        let indexes = group_index_rows(index_rows);
+
+        let row = tokio::time::timeout(
+            QUERY_TIMEOUT,
+            sqlx::query_as::<
+                _,
+                (
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    Option<u64>,
+                    Option<u64>,
+                    Option<u64>,
+                    Option<String>,
+                    Option<String>,
+                ),
+            >(
+                "SELECT CAST(engine AS CHAR), CAST(table_collation AS CHAR), \
+                        CAST(table_comment AS CHAR), table_rows, \
+                        data_length, index_length, \
+                        CAST(create_time AS CHAR), CAST(update_time AS CHAR) \
+                 FROM information_schema.tables \
+                 WHERE table_schema = ? AND table_name = ? \
+                 LIMIT 1",
+            )
+            .bind(database)
+            .bind(table)
+            .fetch_optional(&self.pool),
+        )
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "describe table statistics",
+        })?
+        .map_err(|_| ConnectorError::DatabaseOperation {
+            operation: "describe table statistics",
+        })?;
+
+        let stats = row.map_or_else(
+            || TableStats {
+                engine: None,
+                collation: None,
+                comment: None,
+                estimated_rows: None,
+                data_length: None,
+                index_length: None,
+                created_at: None,
+                updated_at: None,
+            },
+            |(
+                engine,
+                collation,
+                comment,
+                estimated_rows,
+                data_length,
+                index_length,
+                created_at,
+                updated_at,
+            )| TableStats {
+                engine,
+                collation,
+                comment,
+                estimated_rows,
+                data_length,
+                index_length,
+                created_at,
+                updated_at,
+            },
+        );
+
+        Ok(TableOverview {
+            columns,
+            indexes,
+            stats,
+        })
     }
 }
 
@@ -188,6 +417,33 @@ impl DatabaseExplorer for MySqlExplorer {
         .map_err(|_| ConnectorError::DatabaseOperation {
             operation: "test connection",
         })
+    }
+
+    async fn create_table_sql(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<String, ConnectorError> {
+        let query = build_create_table_sql_query(database, table)?;
+        let (_, create_sql) = tokio::time::timeout(
+            QUERY_TIMEOUT,
+            sqlx::query_as::<_, (String, String)>(&query).fetch_one(&self.pool),
+        )
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "show create table",
+        })?
+        .map_err(|_| ConnectorError::DatabaseOperation {
+            operation: "show create table",
+        })?;
+
+        if create_sql.len() > MAX_CREATE_TABLE_SQL_BYTES as usize {
+            return Err(ConnectorError::BoundExceeded {
+                kind: "CREATE TABLE SQL",
+                maximum: MAX_CREATE_TABLE_SQL_BYTES,
+            });
+        }
+        Ok(create_sql)
     }
 
     async fn list_databases(
@@ -291,9 +547,9 @@ impl DatabaseExplorer for MySqlExplorer {
         validate_identifier(table, "table")?;
         tokio::time::timeout(
             QUERY_TIMEOUT,
-            sqlx::query_as::<_, (String, String, String, String)>(
+            sqlx::query_as::<_, (String, String, String, String, String)>(
                 "SELECT CAST(column_name AS CHAR), CAST(column_type AS CHAR), \
-                        CAST(is_nullable AS CHAR), CAST(column_key AS CHAR) \
+                        CAST(is_nullable AS CHAR), CAST(column_key AS CHAR), CAST(extra AS CHAR) \
                  FROM information_schema.columns \
                  WHERE table_schema = ? AND table_name = ? \
                  ORDER BY ordinal_position",
@@ -335,9 +591,9 @@ impl DatabaseExplorer for MySqlExplorer {
         let metadata_started = Instant::now();
         let columns = tokio::time::timeout(
             QUERY_TIMEOUT,
-            sqlx::query_as::<_, (String, String, String, String)>(
+            sqlx::query_as::<_, (String, String, String, String, String)>(
                 "SELECT CAST(column_name AS CHAR), CAST(column_type AS CHAR), \
-                        CAST(is_nullable AS CHAR), CAST(column_key AS CHAR) \
+                        CAST(is_nullable AS CHAR), CAST(column_key AS CHAR), CAST(extra AS CHAR) \
                  FROM information_schema.columns \
                  WHERE table_schema = ? AND table_name = ? \
                  ORDER BY ordinal_position",
@@ -356,52 +612,223 @@ impl DatabaseExplorer for MySqlExplorer {
         })?;
         let metadata_ms = elapsed_ms(metadata_started);
 
-        validate_visible_columns(&columns)?;
-        let projections = preview_projections(&columns);
-        let query_plan = build_page_query(database, table, &columns, request, &projections)?;
-        let query_started = Instant::now();
-        let mut query = sqlx::query(&query_plan.sql);
-        for value in &query_plan.filter_values {
-            query = query.bind(*value);
-        }
-        let fetch_limit = request.page_size.saturating_add(1);
-        let mut query_rows = tokio::time::timeout(
-            QUERY_TIMEOUT,
-            query
-                .bind(i64::from(fetch_limit))
-                .bind(
-                    i64::try_from(request.offset)
-                        .map_err(|_| ConnectorError::InvalidBrowseRequest)?,
-                )
-                .fetch_all(&mut *connection),
-        )
-        .await
-        .map_err(|_| ConnectorError::OperationTimedOut {
-            operation: "fetch table page",
-        })?
-        .map_err(|_| ConnectorError::DatabaseOperation {
-            operation: "fetch table page",
-        })?;
-        let has_more = query_rows.len() > request.page_size as usize;
-        query_rows.truncate(request.page_size as usize);
-        let rows = decode_rows(&query_rows, columns.len());
-        let query_decode_ms = elapsed_ms(query_started);
-        Ok(TablePage {
+        fetch_page_rows(
+            &mut connection,
+            database,
+            table,
             columns,
-            rows,
-            offset: request.offset,
-            page_size: request.page_size,
-            has_more,
-            metrics: TableLoadMetrics {
+            request,
+            FetchedMetadataTiming {
                 connection_acquire_ms,
                 metadata_ms,
-                query_decode_ms,
                 metadata_query_count: 1,
-                data_query_count: 1,
             },
-            effective_sort: query_plan.effective_sort,
-        })
+        )
+        .await
     }
+
+    async fn fetch_page_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &TableBrowseRequest,
+    ) -> Result<TablePage, ConnectorError> {
+        validate_identifier(database, "database")?;
+        validate_identifier(table, "table")?;
+        validate_page_request(request)?;
+        let acquire_started = Instant::now();
+        let mut connection = tokio::time::timeout(QUERY_TIMEOUT, self.pool.acquire())
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "acquire connection",
+            })?
+            .map_err(|_| ConnectorError::DatabaseOperation {
+                operation: "acquire connection",
+            })?;
+        let connection_acquire_ms = elapsed_ms(acquire_started);
+
+        fetch_page_rows(
+            &mut connection,
+            database,
+            table,
+            columns.to_vec(),
+            request,
+            FetchedMetadataTiming {
+                connection_acquire_ms,
+                metadata_ms: 0,
+                metadata_query_count: 0,
+            },
+        )
+        .await
+    }
+
+    async fn update_cell(
+        &self,
+        database: &str,
+        table: &str,
+        request: &CellUpdateRequest,
+    ) -> Result<(), ConnectorError> {
+        if self.access_mode == AccessMode::ReadOnly {
+            return Err(ConnectorError::ReadOnly);
+        }
+        validate_identifier(database, "database")?;
+        validate_identifier(table, "table")?;
+        validate_cell_update_request(request)?;
+
+        let columns = self.describe_table(database, table).await?;
+        let primary_key_columns = fetch_primary_key_columns(&self.pool, database, table).await?;
+        let query_plan =
+            build_cell_update_query(database, table, &columns, &primary_key_columns, request)?;
+
+        let mut query = sqlx::query(&query_plan.sql).bind(request.new_value.as_deref());
+        for primary_key in &request.primary_key_values {
+            query = query.bind(primary_key.value.as_str());
+        }
+        tokio::time::timeout(QUERY_TIMEOUT, query.execute(&self.pool))
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "update table cell",
+            })?
+            .map_err(|_| ConnectorError::DatabaseOperation {
+                operation: "update table cell",
+            })?;
+        Ok(())
+    }
+
+    async fn read_cell(
+        &self,
+        database: &str,
+        table: &str,
+        request: &CellReadRequest,
+    ) -> Result<Option<String>, ConnectorError> {
+        validate_identifier(database, "database")?;
+        validate_identifier(table, "table")?;
+        validate_cell_read_request(request)?;
+
+        let columns = self.describe_table(database, table).await?;
+        let primary_key_columns = fetch_primary_key_columns(&self.pool, database, table).await?;
+        let query =
+            build_cell_read_query(database, table, &columns, &primary_key_columns, request)?;
+        let mut statement = sqlx::query_as::<_, (Option<String>, u64)>(&query.sql);
+        for primary_key in &request.primary_key_values {
+            statement = statement.bind(primary_key.value.as_str());
+        }
+        let row = tokio::time::timeout(QUERY_TIMEOUT, statement.fetch_optional(&self.pool))
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "read table cell",
+            })?
+            .map_err(|_| ConnectorError::DatabaseOperation {
+                operation: "read table cell",
+            })?;
+        let Some((value, value_bytes)) = row else {
+            return Ok(None);
+        };
+        if value_bytes > u64::from(MAX_CELL_UPDATE_VALUE_BYTES) {
+            return Err(ConnectorError::BoundExceeded {
+                kind: "cell value",
+                maximum: MAX_CELL_UPDATE_VALUE_BYTES,
+            });
+        }
+        Ok(value)
+    }
+}
+
+async fn fetch_primary_key_columns(
+    pool: &MySqlPool,
+    database: &str,
+    table: &str,
+) -> Result<Vec<String>, ConnectorError> {
+    let columns = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        sqlx::query_scalar::<_, String>(
+            "SELECT CAST(column_name AS CHAR) \
+             FROM information_schema.statistics \
+             WHERE table_schema = ? AND table_name = ? AND index_name = 'PRIMARY' \
+             ORDER BY seq_in_index",
+        )
+        .bind(database)
+        .bind(table)
+        .fetch_all(pool),
+    )
+    .await
+    .map_err(|_| ConnectorError::OperationTimedOut {
+        operation: "describe primary key",
+    })?
+    .map_err(|_| ConnectorError::DatabaseOperation {
+        operation: "describe primary key",
+    })?;
+    if columns.is_empty() {
+        return Err(ConnectorError::TableHasNoPrimaryKey);
+    }
+    if columns.len() > MAX_PRIMARY_KEY_COLUMNS {
+        return Err(ConnectorError::InvalidCellUpdate);
+    }
+    Ok(columns)
+}
+
+/// Timing and contract counters for however `columns` was obtained, shared
+/// between a fresh `information_schema.columns` lookup and a cache hit.
+struct FetchedMetadataTiming {
+    connection_acquire_ms: u64,
+    metadata_ms: u64,
+    metadata_query_count: u8,
+}
+
+/// Runs the row query and decode step shared by [`MySqlExplorer::fetch_page`]
+/// and [`MySqlExplorer::fetch_page_with_columns`]; the two differ only in how
+/// `columns` and `timing` were obtained.
+async fn fetch_page_rows(
+    connection: &mut PoolConnection<MySql>,
+    database: &str,
+    table: &str,
+    columns: Vec<ColumnDescription>,
+    request: &TableBrowseRequest,
+    timing: FetchedMetadataTiming,
+) -> Result<TablePage, ConnectorError> {
+    validate_visible_columns(&columns)?;
+    let projections = preview_projections(&columns);
+    let query_plan = build_page_query(database, table, &columns, request, &projections)?;
+    let query_started = Instant::now();
+    let mut query = sqlx::query(&query_plan.sql);
+    for value in &query_plan.filter_values {
+        query = query.bind(*value);
+    }
+    let fetch_limit = request.page_size.saturating_add(1);
+    let mut query_rows = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        query
+            .bind(i64::from(fetch_limit))
+            .bind(i64::try_from(request.offset).map_err(|_| ConnectorError::InvalidBrowseRequest)?)
+            .fetch_all(&mut **connection),
+    )
+    .await
+    .map_err(|_| ConnectorError::OperationTimedOut {
+        operation: "fetch table page",
+    })?
+    .map_err(|_| ConnectorError::DatabaseOperation {
+        operation: "fetch table page",
+    })?;
+    let has_more = query_rows.len() > request.page_size as usize;
+    query_rows.truncate(request.page_size as usize);
+    let rows = decode_rows(&query_rows, &columns)?;
+    let query_decode_ms = elapsed_ms(query_started);
+    Ok(TablePage {
+        columns,
+        rows,
+        offset: request.offset,
+        page_size: request.page_size,
+        has_more,
+        metrics: TableLoadMetrics {
+            connection_acquire_ms: timing.connection_acquire_ms,
+            metadata_ms: timing.metadata_ms,
+            query_decode_ms,
+            metadata_query_count: timing.metadata_query_count,
+            data_query_count: 1,
+        },
+        effective_sort: query_plan.effective_sort,
+    })
 }
 
 fn to_sqlx_tls_mode(mode: TlsMode) -> MySqlSslMode {
@@ -463,9 +890,10 @@ fn normalize_column_name(name: &str) -> String {
         .collect()
 }
 
-/// Picks a reverse-chronological default sort so a table never falls back to
-/// the database's arbitrary row order. Only exercised when the caller
-/// supplied no explicit sort and no applicable default-sort-rule column.
+/// Picks a reverse-chronological default sort by column-name heuristic. Only
+/// exercised when the caller supplied no explicit sort, no applicable
+/// default-sort-rule column, and the table has no single auto-increment
+/// primary key column.
 fn heuristic_default_sort(columns: &[ColumnDescription]) -> Option<TableSort> {
     HEURISTIC_SORT_CANDIDATES.iter().find_map(|candidate| {
         columns
@@ -475,6 +903,25 @@ fn heuristic_default_sort(columns: &[ColumnDescription]) -> Option<TableSort> {
                 column: column.name.clone(),
                 direction: SortDirection::Descending,
             })
+    })
+}
+
+/// A single auto-increment primary key column is a reliable, already-indexed
+/// proxy for insertion order, so it outranks the timestamp-name heuristic.
+/// Composite primary keys are deliberately excluded: sorting by only one of
+/// several key columns is not a meaningful "most recent first" order.
+fn auto_increment_primary_key_sort(columns: &[ColumnDescription]) -> Option<TableSort> {
+    let mut primary_key_columns = columns.iter().filter(|column| column.column_key == "PRI");
+    let sole_primary_key = primary_key_columns.next()?;
+    if primary_key_columns.next().is_some() {
+        return None;
+    }
+    if !sole_primary_key.is_auto_increment {
+        return None;
+    }
+    Some(TableSort {
+        column: sole_primary_key.name.clone(),
+        direction: SortDirection::Descending,
     })
 }
 
@@ -493,6 +940,9 @@ fn resolve_effective_sort(
             return Some(default_sort.clone());
         }
     }
+    if let Some(sort) = auto_increment_primary_key_sort(columns) {
+        return Some(sort);
+    }
     heuristic_default_sort(columns)
 }
 
@@ -504,32 +954,134 @@ fn validate_visible_columns(columns: &[ColumnDescription]) -> Result<(), Connect
     }
 }
 
-fn column_descriptions(rows: Vec<(String, String, String, String)>) -> Vec<ColumnDescription> {
+fn column_descriptions(
+    rows: Vec<(String, String, String, String, String)>,
+) -> Vec<ColumnDescription> {
     rows.into_iter()
         .map(
-            |(name, data_type, nullable, column_key)| ColumnDescription {
+            |(name, data_type, nullable, column_key, extra)| ColumnDescription {
                 name,
                 data_type,
                 nullable: nullable == "YES",
                 column_key,
+                is_auto_increment: extra.to_ascii_lowercase().contains("auto_increment"),
             },
         )
         .collect()
 }
 
+fn group_index_rows(rows: Vec<(String, String, i64, String, i64)>) -> Vec<TableIndexDescription> {
+    let mut indexes: Vec<TableIndexDescription> = Vec::new();
+    for (name, column, non_unique, index_type, _sequence) in rows {
+        let is_primary = name.eq_ignore_ascii_case("PRIMARY");
+        let is_unique = non_unique == 0;
+        if let Some(index) = indexes.iter_mut().find(|index| index.name == name) {
+            index.columns.push(column);
+        } else {
+            indexes.push(TableIndexDescription {
+                name,
+                columns: vec![column],
+                is_unique,
+                is_primary,
+                index_type,
+            });
+        }
+    }
+    indexes
+}
+
 fn preview_projections(columns: &[ColumnDescription]) -> String {
     columns
         .iter()
-        .map(|column| {
-            format!(
-                "LEFT(CAST({} AS CHAR), {}) AS {}",
-                quote_identifier(&column.name),
-                MAX_PREVIEW_CHARACTERS,
-                quote_identifier(&column.name)
-            )
-        })
+        .map(projection_for_column)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ColumnKind {
+    Boolean,
+    SignedInteger,
+    UnsignedInteger,
+    FloatingPoint,
+    Decimal,
+    Text,
+    Bytes,
+    Date,
+    DateTime,
+    Time,
+    Json,
+}
+
+fn mysql_column_kind(data_type: &str) -> ColumnKind {
+    let normalized = data_type.trim().to_ascii_lowercase();
+    let base = normalized.split_whitespace().next().unwrap_or_default();
+    let base = base.split('(').next().unwrap_or(base);
+    let unsigned = normalized.split_whitespace().any(|part| part == "unsigned");
+
+    match base {
+        "bool" | "boolean" => ColumnKind::Boolean,
+        "tinyint" if normalized.starts_with("tinyint(1") => ColumnKind::Boolean,
+        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" => {
+            if unsigned {
+                ColumnKind::UnsignedInteger
+            } else {
+                ColumnKind::SignedInteger
+            }
+        }
+        "float" | "double" | "real" => ColumnKind::FloatingPoint,
+        "decimal" | "numeric" => ColumnKind::Decimal,
+        "date" => ColumnKind::Date,
+        "datetime" | "timestamp" => ColumnKind::DateTime,
+        "time" => ColumnKind::Time,
+        "json" => ColumnKind::Json,
+        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => {
+            ColumnKind::Bytes
+        }
+        "bit" => ColumnKind::UnsignedInteger,
+        "geometry" | "point" | "linestring" | "polygon" | "multipoint" | "multilinestring"
+        | "multipolygon" | "geometrycollection" => ColumnKind::Bytes,
+        _ => ColumnKind::Text,
+    }
+}
+
+fn projection_for_column(column: &ColumnDescription) -> String {
+    let quoted = quote_identifier(&column.name);
+    if needs_bounded_preview(column) {
+        if mysql_column_kind(&column.data_type) == ColumnKind::Json {
+            return format!(
+                "CAST(LEFT({quoted}, {preview_limit}) AS CHAR) AS {quoted}",
+                preview_limit = MAX_PREVIEW_CHARACTERS.saturating_add(1)
+            );
+        }
+        format!(
+            "LEFT({quoted}, {preview_limit}) AS {quoted}",
+            preview_limit = MAX_PREVIEW_CHARACTERS.saturating_add(1)
+        )
+    } else {
+        quoted
+    }
+}
+
+fn needs_bounded_preview(column: &ColumnDescription) -> bool {
+    let normalized = column.data_type.trim().to_ascii_lowercase();
+    let base = normalized.split_whitespace().next().unwrap_or_default();
+    let base = base.split('(').next().unwrap_or(base);
+    match base {
+        "json" | "tinytext" | "text" | "mediumtext" | "longtext" | "tinyblob" | "blob"
+        | "mediumblob" | "longblob" | "geometry" | "point" | "linestring" | "polygon"
+        | "multipoint" | "multilinestring" | "multipolygon" | "geometrycollection" => true,
+        "varchar" | "char" | "varbinary" | "binary" => normalized
+            .split_once('(')
+            .and_then(|(_, rest)| rest.strip_suffix(')'))
+            .and_then(|length| length.parse::<usize>().ok())
+            .map_or(true, |length| length > MAX_PREVIEW_CHARACTERS as usize),
+        "enum" | "set" => false,
+        _ => matches!(
+            mysql_column_kind(&normalized),
+            ColumnKind::Text | ColumnKind::Bytes
+        ),
+    }
 }
 
 #[derive(Debug)]
@@ -559,12 +1111,11 @@ fn build_page_query<'a>(
         let quoted = quote_identifier(&column.name);
         // Ordered comparisons deliberately compare the column natively
         // (never `CAST(col AS CHAR)`) so a numeric/date/time column keeps
-        // both its comparison semantics and, when indexed, its index. Only
-        // `Contains` casts, since substring search is inherently textual.
+        // both its comparison semantics and, when indexed, its index.
         let condition = match filter.operator {
             FilterOperator::Contains => {
                 filter_values.push(filter.value.as_deref().unwrap_or_default());
-                format!("LOCATE(?, CAST({quoted} AS CHAR)) > 0")
+                format!("LOCATE(?, {quoted}) > 0")
             }
             FilterOperator::Equal => {
                 filter_values.push(filter.value.as_deref().unwrap_or_default());
@@ -601,36 +1152,21 @@ fn build_page_query<'a>(
     }
 
     let effective_sort = resolve_effective_sort(columns, request);
-    let mut order_terms = Vec::new();
     if let Some(sort) = &effective_sort {
         let column = validated_column(columns, &sort.column)?;
         let direction = match sort.direction {
             SortDirection::Ascending => "ASC",
             SortDirection::Descending => "DESC",
         };
-        order_terms.push(format!("{} {direction}", quote_identifier(&column.name)));
-    }
-
-    let primary_key_columns = columns
-        .iter()
-        .filter(|column| column.column_key == "PRI")
-        .collect::<Vec<_>>();
-    let deterministic_tie_breakers = if primary_key_columns.is_empty() {
-        columns.iter().collect::<Vec<_>>()
-    } else {
-        primary_key_columns
-    };
-    for column in deterministic_tie_breakers {
-        if effective_sort
-            .as_ref()
-            .is_some_and(|sort| sort.column == column.name)
-        {
-            continue;
-        }
-        order_terms.push(fallback_order_term(column));
-    }
-    if !order_terms.is_empty() {
-        write!(&mut sql, " ORDER BY {}", order_terms.join(", "))
+        // The SELECT list intentionally aliases each bounded text preview
+        // back to its source column name. Qualify the ORDER BY expression so
+        // MySQL resolves the native table column instead of that text alias.
+        let qualified_column = format!(
+            "{}.{}",
+            quote_identifier(table),
+            quote_identifier(&column.name)
+        );
+        write!(&mut sql, " ORDER BY {qualified_column} {direction}")
             .expect("writing to a String cannot fail");
     }
     sql.push_str(" LIMIT ? OFFSET ?");
@@ -641,54 +1177,194 @@ fn build_page_query<'a>(
     })
 }
 
-fn is_safe_fallback_sort_type(data_type: &str) -> bool {
-    let normalized = data_type.to_ascii_lowercase();
-    let base_type = normalized
-        .split(|character: char| character == '(' || character.is_ascii_whitespace())
-        .next()
-        .unwrap_or_default();
-    !matches!(
-        base_type,
-        "tinyblob"
-            | "blob"
-            | "mediumblob"
-            | "longblob"
-            | "tinytext"
-            | "text"
-            | "mediumtext"
-            | "longtext"
-            | "json"
-            | "geometry"
-            | "geometrycollection"
-            | "point"
-            | "multipoint"
-            | "linestring"
-            | "multilinestring"
-            | "polygon"
-            | "multipolygon"
-    )
-}
-
-fn fallback_order_term(column: &ColumnDescription) -> String {
-    let quoted = quote_identifier(&column.name);
-    if is_safe_fallback_sort_type(&column.data_type) {
-        format!("{quoted} ASC")
-    } else {
-        // HEX accepts strings, binary data, JSON's textual representation and
-        // spatial values, giving keyless legacy tables a bounded deterministic
-        // fallback without interpolating values or relying on type-specific SQL.
-        format!("HEX({quoted}) ASC")
-    }
-}
-
-fn decode_rows(rows: &[MySqlRow], column_count: usize) -> Vec<Vec<Option<String>>> {
+fn decode_rows(
+    rows: &[MySqlRow],
+    columns: &[ColumnDescription],
+) -> Result<Vec<Vec<TableCellValue>>, ConnectorError> {
+    let kinds = columns
+        .iter()
+        .map(|column| mysql_column_kind(&column.data_type))
+        .collect::<Vec<_>>();
     rows.iter()
         .map(|row| {
-            (0..column_count)
-                .map(|index| row.try_get::<Option<String>, _>(index).unwrap_or(None))
+            kinds
+                .iter()
+                .enumerate()
+                .map(|(index, kind)| decode_cell(row, index, *kind))
                 .collect()
         })
         .collect()
+}
+
+fn decode_cell(
+    row: &MySqlRow,
+    index: usize,
+    kind: ColumnKind,
+) -> Result<TableCellValue, ConnectorError> {
+    match kind {
+        ColumnKind::Boolean => decode_optional(row.try_get(index), TableCellValue::Boolean),
+        ColumnKind::SignedInteger => {
+            decode_optional(row.try_get(index), TableCellValue::SignedInteger)
+        }
+        ColumnKind::UnsignedInteger => {
+            decode_optional(row.try_get(index), TableCellValue::UnsignedInteger)
+        }
+        ColumnKind::FloatingPoint => {
+            decode_optional(row.try_get(index), TableCellValue::FloatingPoint)
+        }
+        ColumnKind::Decimal => decode_optional_unchecked(row, index, TableCellValue::Decimal),
+        ColumnKind::Text => decode_optional(row.try_get(index), |value: String| {
+            let (value, truncated) = bounded_text_preview(value);
+            TableCellValue::Text { value, truncated }
+        }),
+        ColumnKind::Bytes => decode_optional(row.try_get(index), |value: Vec<u8>| {
+            let (value, truncated) = bounded_bytes_preview(value);
+            TableCellValue::Bytes { value, truncated }
+        }),
+        ColumnKind::Date => decode_temporal_bytes(row, index, TemporalKind::Date),
+        ColumnKind::DateTime => decode_temporal_bytes(row, index, TemporalKind::DateTime),
+        ColumnKind::Time => decode_optional(
+            row.try_get::<Option<sqlx::mysql::types::MySqlTime>, _>(index),
+            |value| TableCellValue::Time(value.to_string()),
+        ),
+        ColumnKind::Json => decode_optional(row.try_get(index), |value: String| {
+            let (value, truncated) = bounded_text_preview(value);
+            TableCellValue::Json { value, truncated }
+        }),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TemporalKind {
+    Date,
+    DateTime,
+}
+
+/// Decodes `MySQL`'s binary-protocol date/datetime payload without adding a
+/// heavyweight date crate to the connector. The query uses prepared
+/// statements, so temporal values arrive as a length-prefixed binary value;
+/// the UTF-8 branch keeps the helper safe if a text-protocol row is ever used
+/// by a connector test or future adapter.
+fn decode_temporal_bytes(
+    row: &MySqlRow,
+    index: usize,
+    kind: TemporalKind,
+) -> Result<TableCellValue, ConnectorError> {
+    let value = row
+        .try_get_unchecked::<Option<Vec<u8>>, _>(index)
+        .map_err(|_| ConnectorError::CellDecode)?;
+    let Some(value) = value else {
+        return Ok(TableCellValue::Null);
+    };
+    let rendered = match kind {
+        TemporalKind::Date => decode_mysql_date(&value),
+        TemporalKind::DateTime => decode_mysql_datetime(&value),
+    }
+    .ok_or(ConnectorError::CellDecode)?;
+    Ok(match kind {
+        TemporalKind::Date => TableCellValue::Date(rendered),
+        TemporalKind::DateTime => TableCellValue::DateTime(rendered),
+    })
+}
+
+fn decode_mysql_date(value: &[u8]) -> Option<String> {
+    if value.len() == 10 && value.iter().all(u8::is_ascii_digit) {
+        return String::from_utf8(value.to_vec()).ok();
+    }
+    let payload = value
+        .first()
+        .and_then(|length| (usize::from(*length) + 1 == value.len()).then_some(&value[1..]))
+        .unwrap_or(value);
+    if payload.len() < 4 {
+        return None;
+    }
+    let year = u16::from_le_bytes([payload[0], payload[1]]);
+    let month = payload[2];
+    let day = payload[3];
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+fn decode_mysql_datetime(value: &[u8]) -> Option<String> {
+    if value.len() >= 19 && value[4] == b'-' {
+        return String::from_utf8(value.to_vec()).ok();
+    }
+    let (length, payload) = value
+        .first()
+        .and_then(|length| {
+            (usize::from(*length) + 1 == value.len()).then_some((*length, &value[1..]))
+        })
+        .unwrap_or((u8::try_from(value.len()).unwrap_or(u8::MAX), value));
+    if payload.len() < 4 || length < 4 {
+        return None;
+    }
+    let year = u16::from_le_bytes([payload[0], payload[1]]);
+    let month = payload[2];
+    let day = payload[3];
+    if length == 4 {
+        return Some(format!("{year:04}-{month:02}-{day:02} 00:00:00"));
+    }
+    if payload.len() < 7 {
+        return None;
+    }
+    let hour = payload[4];
+    let minute = payload[5];
+    let second = payload[6];
+    let mut rendered = format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}");
+    if length >= 11 {
+        if payload.len() < 11 {
+            return None;
+        }
+        let micros = u32::from_le_bytes([payload[7], payload[8], payload[9], payload[10]]);
+        if micros > 0 {
+            write!(&mut rendered, ".{micros:06}").expect("writing to a String cannot fail");
+        }
+    }
+    Some(rendered)
+}
+
+fn decode_optional<T, F>(
+    result: Result<Option<T>, sqlx::Error>,
+    map: F,
+) -> Result<TableCellValue, ConnectorError>
+where
+    F: FnOnce(T) -> TableCellValue,
+{
+    result
+        .map(|value| value.map_or(TableCellValue::Null, map))
+        .map_err(|_| ConnectorError::CellDecode)
+}
+
+fn decode_optional_unchecked<F>(
+    row: &MySqlRow,
+    index: usize,
+    map: F,
+) -> Result<TableCellValue, ConnectorError>
+where
+    F: FnOnce(String) -> TableCellValue,
+{
+    row.try_get_unchecked::<Option<String>, _>(index)
+        .map(|value| value.map_or(TableCellValue::Null, map))
+        .map_err(|_| ConnectorError::CellDecode)
+}
+
+fn bounded_text_preview(value: String) -> (String, bool) {
+    let mut character_indices = value.char_indices();
+    if let Some((truncate_at, _)) = character_indices.nth(MAX_PREVIEW_CHARACTERS as usize) {
+        let mut value = value;
+        value.truncate(truncate_at);
+        (value, true)
+    } else {
+        (value, false)
+    }
+}
+
+fn bounded_bytes_preview(mut value: Vec<u8>) -> (Vec<u8>, bool) {
+    if value.len() > MAX_PREVIEW_CHARACTERS as usize {
+        value.truncate(MAX_PREVIEW_CHARACTERS as usize);
+        (value, true)
+    } else {
+        (value, false)
+    }
 }
 
 fn validated_column<'a>(
@@ -701,11 +1377,147 @@ fn validated_column<'a>(
         .ok_or(ConnectorError::InvalidIdentifier { kind: "column" })
 }
 
+#[derive(Debug)]
+struct CellUpdateQueryPlan {
+    sql: String,
+}
+
+fn validate_cell_update_request(request: &CellUpdateRequest) -> Result<(), ConnectorError> {
+    validate_identifier(&request.target_column, "column")?;
+    validate_cell_primary_key_values(&request.primary_key_values)?;
+    if request
+        .new_value
+        .as_ref()
+        .is_some_and(|value| value.len() > MAX_CELL_UPDATE_VALUE_BYTES as usize)
+    {
+        return Err(ConnectorError::BoundExceeded {
+            kind: "cell update value",
+            maximum: MAX_CELL_UPDATE_VALUE_BYTES,
+        });
+    }
+    Ok(())
+}
+
+fn validate_cell_read_request(request: &CellReadRequest) -> Result<(), ConnectorError> {
+    validate_identifier(&request.target_column, "column")?;
+    validate_cell_primary_key_values(&request.primary_key_values)
+}
+
+fn validate_cell_primary_key_values(
+    primary_key_values: &[my_dbms_domain::PrimaryKeyValue],
+) -> Result<(), ConnectorError> {
+    if primary_key_values.is_empty() || primary_key_values.len() > MAX_PRIMARY_KEY_COLUMNS {
+        return Err(ConnectorError::InvalidCellUpdate);
+    }
+    for primary_key in primary_key_values {
+        validate_identifier(&primary_key.column, "primary key column")?;
+        if primary_key.value.len() > MAX_CELL_UPDATE_VALUE_BYTES as usize {
+            return Err(ConnectorError::BoundExceeded {
+                kind: "cell identity value",
+                maximum: MAX_CELL_UPDATE_VALUE_BYTES,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn cell_primary_key_predicates(
+    columns: &[ColumnDescription],
+    primary_key_columns: &[String],
+    supplied: &[my_dbms_domain::PrimaryKeyValue],
+) -> Result<String, ConnectorError> {
+    let actual_primary_keys = primary_key_columns
+        .iter()
+        .map(|name| {
+            validate_identifier(name, "primary key column")?;
+            let column = validated_column(columns, name)?;
+            if column.column_key != "PRI" {
+                return Err(ConnectorError::InvalidCellUpdate);
+            }
+            Ok(column.name.as_str())
+        })
+        .collect::<Result<Vec<_>, ConnectorError>>()?;
+    if actual_primary_keys.is_empty()
+        || actual_primary_keys.len() != supplied.len()
+        || actual_primary_keys
+            .iter()
+            .zip(supplied)
+            .any(|(expected, supplied)| *expected != supplied.column)
+    {
+        return Err(ConnectorError::InvalidCellUpdate);
+    }
+
+    Ok(actual_primary_keys
+        .iter()
+        .map(|column| format!("{} = ?", quote_identifier(column)))
+        .collect::<Vec<_>>()
+        .join(" AND "))
+}
+
+fn build_cell_update_query(
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    primary_key_columns: &[String],
+    request: &CellUpdateRequest,
+) -> Result<CellUpdateQueryPlan, ConnectorError> {
+    validate_identifier(database, "database")?;
+    validate_identifier(table, "table")?;
+    validate_cell_update_request(request)?;
+    let target = validated_column(columns, &request.target_column)?;
+    let predicates =
+        cell_primary_key_predicates(columns, primary_key_columns, &request.primary_key_values)?;
+    Ok(CellUpdateQueryPlan {
+        sql: format!(
+            "UPDATE {}.{} SET {} = ? WHERE {}",
+            quote_identifier(database),
+            quote_identifier(table),
+            quote_identifier(&target.name),
+            predicates
+        ),
+    })
+}
+
+fn build_cell_read_query(
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    primary_key_columns: &[String],
+    request: &CellReadRequest,
+) -> Result<CellUpdateQueryPlan, ConnectorError> {
+    validate_identifier(database, "database")?;
+    validate_identifier(table, "table")?;
+    validate_cell_read_request(request)?;
+    let target = validated_column(columns, &request.target_column)?;
+    let predicates =
+        cell_primary_key_predicates(columns, primary_key_columns, &request.primary_key_values)?;
+    Ok(CellUpdateQueryPlan {
+        sql: format!(
+            "SELECT IF(COALESCE(OCTET_LENGTH(CAST({0} AS CHAR)), 0) > {max}, NULL, CAST({0} AS CHAR)), COALESCE(OCTET_LENGTH(CAST({0} AS CHAR)), 0) FROM {database}.{table} WHERE {predicates} LIMIT 1",
+            quote_identifier(&target.name),
+            max = MAX_CELL_UPDATE_VALUE_BYTES,
+            database = quote_identifier(database),
+            table = quote_identifier(table),
+            predicates = predicates
+        ),
+    })
+}
+
 fn validate_identifier(value: &str, kind: &'static str) -> Result<(), ConnectorError> {
     if value.is_empty() || value.len() > 64 || value.contains('\0') {
         return Err(ConnectorError::InvalidIdentifier { kind });
     }
     Ok(())
+}
+
+fn build_create_table_sql_query(database: &str, table: &str) -> Result<String, ConnectorError> {
+    validate_identifier(database, "database")?;
+    validate_identifier(table, "table")?;
+    Ok(format!(
+        "SHOW CREATE TABLE {}.{}",
+        quote_identifier(database),
+        quote_identifier(table)
+    ))
 }
 
 fn quote_identifier(identifier: &str) -> String {
@@ -725,14 +1537,17 @@ pub const fn domain_component() -> &'static str {
 #[cfg(test)]
 mod tests {
     use my_dbms_domain::{
-        AccessMode, ConnectionConfig, FilterOperator, SortDirection, TableBrowseRequest,
-        TableFilter, TableSort, TlsMode,
+        AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
+        PrimaryKeyValue, SortDirection, TableBrowseRequest, TableFilter, TableSort, TlsMode,
     };
 
     use super::{
-        build_page_query, quote_identifier, validate_bound, validate_page_request,
-        validate_visible_columns, ColumnDescription, ConnectorError, DatabaseExplorer,
-        MySqlExplorer, ALLOWED_PAGE_ROWS, MAX_PAGE_ROWS,
+        bounded_bytes_preview, bounded_text_preview, build_cell_read_query,
+        build_cell_update_query, build_create_table_sql_query, build_page_query, group_index_rows,
+        mysql_column_kind, preview_projections, projection_for_column, quote_identifier,
+        validate_bound, validate_cell_read_request, validate_cell_update_request,
+        validate_page_request, validate_visible_columns, ColumnDescription, ConnectorError,
+        DatabaseExplorer, MySqlExplorer, ALLOWED_PAGE_ROWS, MAX_PAGE_ROWS,
     };
 
     fn columns() -> Vec<ColumnDescription> {
@@ -742,14 +1557,25 @@ mod tests {
                 data_type: "bigint".to_owned(),
                 nullable: false,
                 column_key: "PRI".to_owned(),
+                is_auto_increment: true,
             },
             ColumnDescription {
                 name: "display`name".to_owned(),
                 data_type: "varchar(255)".to_owned(),
                 nullable: true,
                 column_key: String::new(),
+                is_auto_increment: false,
             },
         ]
+    }
+
+    #[test]
+    fn create_table_sql_query_quotes_identifiers() {
+        assert_eq!(
+            build_create_table_sql_query("tenant`archive", "order`items").unwrap(),
+            "SHOW CREATE TABLE `tenant``archive`.`order``items`"
+        );
+        assert!(build_create_table_sql_query("", "orders").is_err());
     }
 
     fn request(page_size: u32) -> TableBrowseRequest {
@@ -765,6 +1591,42 @@ mod tests {
     #[test]
     fn identifiers_are_backtick_escaped() {
         assert_eq!(quote_identifier("orders`archive"), "`orders``archive`");
+    }
+
+    #[test]
+    fn index_rows_group_into_ordered_composite_definitions() {
+        let indexes = group_index_rows(vec![
+            (
+                "PRIMARY".to_owned(),
+                "tenant_id".to_owned(),
+                0,
+                "BTREE".to_owned(),
+                1,
+            ),
+            (
+                "PRIMARY".to_owned(),
+                "id".to_owned(),
+                0,
+                "BTREE".to_owned(),
+                2,
+            ),
+            (
+                "idx_email".to_owned(),
+                "email".to_owned(),
+                0,
+                "BTREE".to_owned(),
+                1,
+            ),
+        ]);
+
+        assert_eq!(indexes.len(), 2);
+        assert_eq!(indexes[0].name, "PRIMARY");
+        assert!(indexes[0].is_primary);
+        assert!(indexes[0].is_unique);
+        assert_eq!(indexes[0].columns, ["tenant_id", "id"]);
+        assert_eq!(indexes[1].name, "idx_email");
+        assert!(!indexes[1].is_primary);
+        assert_eq!(indexes[1].columns, ["email"]);
     }
 
     #[test]
@@ -810,10 +1672,188 @@ mod tests {
 
         assert_eq!(
             plan.sql,
-            "SELECT `id` FROM `tenant`.`people` WHERE LOCATE(?, CAST(`display``name` AS CHAR)) > 0 ORDER BY `display``name` DESC, `id` ASC LIMIT ? OFFSET ?"
+            "SELECT `id` FROM `tenant`.`people` WHERE LOCATE(?, `display``name`) > 0 ORDER BY `people`.`display``name` DESC LIMIT ? OFFSET ?"
         );
         assert_eq!(plan.filter_values, vec!["needle' OR 1=1"]);
         assert!(!plan.sql.contains("needle"));
+    }
+
+    #[test]
+    fn cell_update_query_quotes_identifiers_and_reserves_values_for_binding() {
+        let request = CellUpdateRequest {
+            target_column: "display`name".to_owned(),
+            primary_key_values: vec![PrimaryKeyValue {
+                column: "id".to_owned(),
+                value: "7' OR 1=1".to_owned(),
+            }],
+            new_value: Some("new' value".to_owned()),
+        };
+        let plan =
+            build_cell_update_query("tenant", "people", &columns(), &["id".to_owned()], &request)
+                .expect("valid cell update should build");
+        assert_eq!(
+            plan.sql,
+            "UPDATE `tenant`.`people` SET `display``name` = ? WHERE `id` = ?"
+        );
+        assert!(!plan.sql.contains("7' OR 1=1"));
+        assert!(!plan.sql.contains("new' value"));
+    }
+
+    #[test]
+    fn cell_read_query_uses_complete_cast_and_primary_key_predicate() {
+        let request = CellReadRequest {
+            target_column: "display`name".to_owned(),
+            primary_key_values: vec![PrimaryKeyValue {
+                column: "id".to_owned(),
+                value: "7' OR 1=1".to_owned(),
+            }],
+        };
+        let plan =
+            build_cell_read_query("tenant", "people", &columns(), &["id".to_owned()], &request)
+                .expect("valid cell read should build");
+        assert_eq!(
+            plan.sql,
+            "SELECT IF(COALESCE(OCTET_LENGTH(CAST(`display``name` AS CHAR)), 0) > 16777216, NULL, CAST(`display``name` AS CHAR)), COALESCE(OCTET_LENGTH(CAST(`display``name` AS CHAR)), 0) FROM `tenant`.`people` WHERE `id` = ? LIMIT 1"
+        );
+        assert!(!plan.sql.contains("7' OR 1=1"));
+    }
+
+    #[test]
+    fn complete_cell_reads_share_identity_and_value_bounds() {
+        let request = CellReadRequest {
+            target_column: "display`name".to_owned(),
+            primary_key_values: vec![PrimaryKeyValue {
+                column: "id".to_owned(),
+                value: "7".to_owned(),
+            }],
+        };
+        assert!(validate_cell_read_request(&request).is_ok());
+        assert!(validate_cell_read_request(&CellReadRequest {
+            target_column: String::new(),
+            primary_key_values: request.primary_key_values,
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn cell_update_requires_the_complete_ordered_primary_key() {
+        let request = CellUpdateRequest {
+            target_column: "display`name".to_owned(),
+            primary_key_values: vec![PrimaryKeyValue {
+                column: "other".to_owned(),
+                value: "7".to_owned(),
+            }],
+            new_value: None,
+        };
+        assert!(matches!(
+            build_cell_update_query("tenant", "people", &columns(), &["id".to_owned()], &request),
+            Err(ConnectorError::InvalidCellUpdate)
+        ));
+        assert!(validate_cell_update_request(&request).is_ok());
+    }
+
+    #[tokio::test]
+    async fn read_only_explorer_rejects_cell_update_before_database_work() {
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .connect_lazy("mysql://invalid:invalid@127.0.0.1:1/unused")
+            .expect("lazy pool should parse without connecting");
+        let explorer = MySqlExplorer::from_pool_with_access_mode(pool, AccessMode::ReadOnly);
+        let error = explorer
+            .update_cell(
+                "tenant",
+                "people",
+                &CellUpdateRequest {
+                    target_column: "display`name".to_owned(),
+                    primary_key_values: vec![PrimaryKeyValue {
+                        column: "id".to_owned(),
+                        value: "7".to_owned(),
+                    }],
+                    new_value: None,
+                },
+            )
+            .await
+            .expect_err("read-only policy must reject writes");
+        assert_eq!(error, ConnectorError::ReadOnly);
+    }
+
+    #[test]
+    fn preview_alias_cannot_change_numeric_sort_semantics() {
+        let mut request = request(25);
+        request.sort = Some(TableSort {
+            column: "id".to_owned(),
+            direction: SortDirection::Descending,
+        });
+
+        let columns = columns();
+        let plan = build_page_query(
+            "tenant",
+            "people",
+            &columns,
+            &request,
+            &super::preview_projections(&columns),
+        )
+        .expect("known numeric sort should build");
+
+        assert!(plan
+            .sql
+            .contains("ORDER BY `people`.`id` DESC LIMIT ? OFFSET ?"));
+        assert!(!plan.sql.contains("ORDER BY `id` DESC"));
+    }
+
+    #[test]
+    fn page_projection_keeps_scalars_native_and_bounds_only_variable_values() {
+        let projection_columns = vec![
+            ColumnDescription {
+                name: "id".to_owned(),
+                data_type: "bigint unsigned".to_owned(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "amount".to_owned(),
+                data_type: "decimal(18,6)".to_owned(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "payload".to_owned(),
+                data_type: "json".to_owned(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ];
+
+        let projections = preview_projections(&projection_columns);
+        assert_eq!(
+            mysql_column_kind("bigint unsigned"),
+            super::ColumnKind::UnsignedInteger
+        );
+        assert_eq!(projection_for_column(&projection_columns[0]), "`id`");
+        assert_eq!(projection_for_column(&projection_columns[1]), "`amount`");
+        assert_eq!(
+            projection_for_column(&projection_columns[2]),
+            "CAST(LEFT(`payload`, 1025) AS CHAR) AS `payload`"
+        );
+        assert_eq!(projection_for_column(&columns()[1]), "`display``name`");
+        assert!(projections.contains("CAST(LEFT(`payload`, 1025) AS CHAR)"));
+    }
+
+    #[test]
+    fn variable_previews_report_exact_truncation_without_exceeding_bound() {
+        let (text, truncated) = bounded_text_preview("a".repeat(1_025));
+        assert!(truncated);
+        assert_eq!(text.chars().count(), 1_024);
+
+        let (bytes, truncated) = bounded_bytes_preview(vec![0_u8; 1_025]);
+        assert!(truncated);
+        assert_eq!(bytes.len(), 1_024);
+
+        let (text, truncated) = bounded_text_preview("a".repeat(1_024));
+        assert!(!truncated);
+        assert_eq!(text.chars().count(), 1_024);
     }
 
     #[test]
@@ -841,27 +1881,30 @@ mod tests {
 
         assert_eq!(
             plan.sql,
-            "SELECT `id` FROM `tenant`.`people` WHERE `id` > ? AND LOCATE(?, CAST(`display``name` AS CHAR)) > 0 ORDER BY `id` ASC LIMIT ? OFFSET ?"
+            "SELECT `id` FROM `tenant`.`people` WHERE `id` > ? AND LOCATE(?, `display``name`) > 0 ORDER BY `people`.`id` DESC LIMIT ? OFFSET ?"
         );
         assert_eq!(plan.filter_values, vec!["10", "needle"]);
     }
 
     #[test]
-    fn offset_paging_uses_complete_primary_key_as_stable_order() {
+    fn composite_primary_keys_do_not_trigger_auto_increment_default_sort() {
         let mut composite = columns();
         composite.push(ColumnDescription {
             name: "tenant_id".to_owned(),
             data_type: "bigint".to_owned(),
             nullable: false,
             column_key: "PRI".to_owned(),
+            is_auto_increment: false,
         });
+
         let default_request = request(25);
         let plan = build_page_query("tenant", "people", &composite, &default_request, "`id`")
             .expect("known columns should build");
         assert_eq!(
             plan.sql,
-            "SELECT `id` FROM `tenant`.`people` ORDER BY `id` ASC, `tenant_id` ASC LIMIT ? OFFSET ?"
+            "SELECT `id` FROM `tenant`.`people` LIMIT ? OFFSET ?"
         );
+        assert_eq!(plan.effective_sort, None);
 
         let mut sorted = request(25);
         sorted.sort = Some(TableSort {
@@ -872,44 +1915,90 @@ mod tests {
             .expect("known columns should build");
         assert_eq!(
             plan.sql,
-            "SELECT `id` FROM `tenant`.`people` ORDER BY `tenant_id` DESC, `id` ASC LIMIT ? OFFSET ?"
+            "SELECT `id` FROM `tenant`.`people` ORDER BY `people`.`tenant_id` DESC LIMIT ? OFFSET ?"
         );
     }
 
     #[test]
-    fn tables_without_primary_keys_use_all_safe_columns_as_stable_order() {
-        let no_primary_key = vec![
+    fn single_auto_increment_primary_key_sorts_descending_by_default() {
+        let default_request = request(25);
+        let plan = build_page_query("tenant", "people", &columns(), &default_request, "`id`")
+            .expect("known columns should build");
+        assert_eq!(
+            plan.sql,
+            "SELECT `id` FROM `tenant`.`people` ORDER BY `people`.`id` DESC LIMIT ? OFFSET ?"
+        );
+        assert_eq!(
+            plan.effective_sort,
+            Some(TableSort {
+                column: "id".to_owned(),
+                direction: SortDirection::Descending,
+            })
+        );
+    }
+
+    #[test]
+    fn single_non_auto_increment_primary_key_does_not_default_sort() {
+        let non_auto_increment_pk = vec![ColumnDescription {
+            name: "id".to_owned(),
+            data_type: "char(36)".to_owned(),
+            nullable: false,
+            column_key: "PRI".to_owned(),
+            is_auto_increment: false,
+        }];
+        let default_request = request(25);
+        let plan = build_page_query(
+            "tenant",
+            "people",
+            &non_auto_increment_pk,
+            &default_request,
+            "`id`",
+        )
+        .expect("known columns should build");
+        assert_eq!(
+            plan.sql,
+            "SELECT `id` FROM `tenant`.`people` LIMIT ? OFFSET ?"
+        );
+        assert_eq!(plan.effective_sort, None);
+    }
+
+    #[test]
+    fn tables_without_primary_keys_use_heuristic_or_no_sort() {
+        let with_timestamp_like_column = vec![
             ColumnDescription {
                 name: "name".to_owned(),
                 data_type: "varchar(255)".to_owned(),
                 nullable: false,
                 column_key: String::new(),
+                is_auto_increment: false,
             },
             ColumnDescription {
                 name: "created_at".to_owned(),
                 data_type: "datetime(6)".to_owned(),
                 nullable: false,
                 column_key: String::new(),
+                is_auto_increment: false,
             },
             ColumnDescription {
                 name: "kind".to_owned(),
                 data_type: "enum('context','other')".to_owned(),
                 nullable: false,
                 column_key: String::new(),
+                is_auto_increment: false,
             },
         ];
         let default_request = request(25);
         let plan = build_page_query(
             "tenant",
             "events",
-            &no_primary_key,
+            &with_timestamp_like_column,
             &default_request,
             "`name`",
         )
         .expect("known columns should build");
         assert_eq!(
             plan.sql,
-            "SELECT `name` FROM `tenant`.`events` ORDER BY `created_at` DESC, `name` ASC, `kind` ASC LIMIT ? OFFSET ?"
+            "SELECT `name` FROM `tenant`.`events` ORDER BY `events`.`created_at` DESC LIMIT ? OFFSET ?"
         );
         assert_eq!(
             plan.effective_sort,
@@ -919,39 +2008,43 @@ mod tests {
             })
         );
 
-        let unsafe_columns = vec![
+        let no_heuristic_match = vec![
             ColumnDescription {
                 name: "notes".to_owned(),
                 data_type: "longtext".to_owned(),
                 nullable: true,
                 column_key: String::new(),
+                is_auto_increment: false,
             },
             ColumnDescription {
                 name: "payload".to_owned(),
                 data_type: "blob".to_owned(),
                 nullable: true,
                 column_key: String::new(),
+                is_auto_increment: false,
             },
             ColumnDescription {
                 name: "metadata".to_owned(),
                 data_type: "json".to_owned(),
                 nullable: true,
                 column_key: String::new(),
+                is_auto_increment: false,
             },
         ];
         let default_request = request(25);
         let plan = build_page_query(
             "tenant",
             "events",
-            &unsafe_columns,
+            &no_heuristic_match,
             &default_request,
             "`payload`",
         )
-        .expect("keyless legacy columns should receive a universal stable fallback");
+        .expect("keyless tables with no matching heuristic should build without an ORDER BY");
         assert_eq!(
             plan.sql,
-            "SELECT `payload` FROM `tenant`.`events` ORDER BY HEX(`notes`) ASC, HEX(`payload`) ASC, HEX(`metadata`) ASC LIMIT ? OFFSET ?"
+            "SELECT `payload` FROM `tenant`.`events` LIMIT ? OFFSET ?"
         );
+        assert_eq!(plan.effective_sort, None);
     }
 
     #[test]
@@ -1048,6 +2141,7 @@ mod tests {
                 data_type: "datetime".to_owned(),
                 nullable: false,
                 column_key: String::new(),
+                is_auto_increment: false,
             };
             let resolved = super::heuristic_default_sort(std::slice::from_ref(&candidate));
             assert_eq!(
@@ -1063,35 +2157,112 @@ mod tests {
     }
 
     #[test]
-    fn effective_sort_priority_prefers_explicit_then_default_then_heuristic() {
+    fn auto_increment_primary_key_sort_requires_exactly_one_auto_increment_pk_column() {
+        let single_auto_increment = vec![ColumnDescription {
+            name: "id".to_owned(),
+            data_type: "bigint".to_owned(),
+            nullable: false,
+            column_key: "PRI".to_owned(),
+            is_auto_increment: true,
+        }];
+        assert_eq!(
+            super::auto_increment_primary_key_sort(&single_auto_increment),
+            Some(TableSort {
+                column: "id".to_owned(),
+                direction: SortDirection::Descending,
+            })
+        );
+
+        let single_non_auto_increment = vec![ColumnDescription {
+            name: "id".to_owned(),
+            data_type: "char(36)".to_owned(),
+            nullable: false,
+            column_key: "PRI".to_owned(),
+            is_auto_increment: false,
+        }];
+        assert_eq!(
+            super::auto_increment_primary_key_sort(&single_non_auto_increment),
+            None
+        );
+
+        let composite_auto_increment = vec![
+            ColumnDescription {
+                name: "id".to_owned(),
+                data_type: "bigint".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: true,
+            },
+            ColumnDescription {
+                name: "tenant_id".to_owned(),
+                data_type: "bigint".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: false,
+            },
+        ];
+        assert_eq!(
+            super::auto_increment_primary_key_sort(&composite_auto_increment),
+            None
+        );
+
+        let no_primary_key = vec![ColumnDescription {
+            name: "name".to_owned(),
+            data_type: "varchar(255)".to_owned(),
+            nullable: false,
+            column_key: String::new(),
+            is_auto_increment: false,
+        }];
+        assert_eq!(
+            super::auto_increment_primary_key_sort(&no_primary_key),
+            None
+        );
+    }
+
+    #[test]
+    fn effective_sort_priority_prefers_explicit_then_default_then_auto_increment_then_heuristic() {
         let table_columns = vec![
             ColumnDescription {
                 name: "id".to_owned(),
                 data_type: "bigint".to_owned(),
                 nullable: false,
                 column_key: "PRI".to_owned(),
+                is_auto_increment: true,
             },
             ColumnDescription {
                 name: "name".to_owned(),
                 data_type: "varchar(255)".to_owned(),
                 nullable: false,
                 column_key: String::new(),
+                is_auto_increment: false,
             },
             ColumnDescription {
                 name: "created_at".to_owned(),
                 data_type: "datetime".to_owned(),
                 nullable: false,
                 column_key: String::new(),
+                is_auto_increment: false,
             },
         ];
 
-        let heuristic_only = request(25);
+        let auto_increment_pk_only = request(25);
         assert_eq!(
-            super::resolve_effective_sort(&table_columns, &heuristic_only),
+            super::resolve_effective_sort(&table_columns, &auto_increment_pk_only),
+            Some(TableSort {
+                column: "id".to_owned(),
+                direction: SortDirection::Descending,
+            }),
+            "a single auto-increment primary key should outrank the timestamp heuristic"
+        );
+
+        let heuristic_only_columns = vec![table_columns[1].clone(), table_columns[2].clone()];
+        assert_eq!(
+            super::resolve_effective_sort(&heuristic_only_columns, &request(25)),
             Some(TableSort {
                 column: "created_at".to_owned(),
                 direction: SortDirection::Descending,
-            })
+            }),
+            "the heuristic should apply when there is no single auto-increment primary key"
         );
 
         let mut with_default = request(25);
@@ -1115,9 +2286,10 @@ mod tests {
         assert_eq!(
             super::resolve_effective_sort(&table_columns, &default_for_missing_column),
             Some(TableSort {
-                column: "created_at".to_owned(),
+                column: "id".to_owned(),
                 direction: SortDirection::Descending,
-            })
+            }),
+            "an unmatched default-sort column should fall through to the auto-increment tier"
         );
 
         let mut with_explicit = request(25);
@@ -1227,6 +2399,14 @@ mod tests {
             assert_eq!(page.columns.len(), page.rows[0].len());
             assert_eq!(page.offset, 0);
             assert_eq!(page.page_size, 25);
+
+            let cached = explorer
+                .fetch_page_with_columns(&database, &table.0, &page.columns, &request(25))
+                .await
+                .expect("cached-columns page should succeed");
+            assert_eq!(cached.metrics.metadata_query_count, 0);
+            assert_eq!(cached.metrics.metadata_ms, 0);
+            assert_eq!(cached.columns, page.columns);
 
             let sorted = explorer
                 .fetch_page(

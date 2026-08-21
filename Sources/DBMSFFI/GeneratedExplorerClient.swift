@@ -22,6 +22,13 @@ public struct GeneratedExplorerClient: ExplorerClient {
         public let recordRecentDatabase: @Sendable (String, String) async throws -> Void
         public let tables: @Sendable (ExplorerDatabase, Bool) async throws -> ExplorerCatalogResult<ExplorerTable>
         public let browse: @Sendable (ExplorerTable, ExplorerTableBrowseRequest, Bool) async throws -> ExplorerTableSnapshot
+        public let browseInSession: @Sendable (ExplorerTable, ExplorerTableBrowseRequest, String, Bool) async throws -> ExplorerTableSnapshot
+        public let restoreTableSession: @Sendable (String, ExplorerTable) async throws -> ExplorerTableSessionState?
+        public let clearTableSession: @Sendable (String) async throws -> Void
+        public let updateCell: @Sendable (ExplorerTable, String, ExplorerCellUpdate) async throws -> Void
+        public let readCell: @Sendable (ExplorerTable, String, String, [ExplorerPrimaryKeyValue]) async throws -> String?
+        public let overview: @Sendable (ExplorerTable) async throws -> ExplorerTableOverview
+        public let createTableSQL: @Sendable (ExplorerTable) async throws -> String
 
         public init(
             profiles: @escaping @Sendable () async throws -> [ExplorerProfile],
@@ -34,7 +41,24 @@ public struct GeneratedExplorerClient: ExplorerClient {
             recentDatabases: @escaping @Sendable (String) async throws -> [String] = { _ in [] },
             recordRecentDatabase: @escaping @Sendable (String, String) async throws -> Void = { _, _ in },
             tables: @escaping @Sendable (ExplorerDatabase, Bool) async throws -> ExplorerCatalogResult<ExplorerTable>,
-            browse: @escaping @Sendable (ExplorerTable, ExplorerTableBrowseRequest, Bool) async throws -> ExplorerTableSnapshot
+            browse: @escaping @Sendable (ExplorerTable, ExplorerTableBrowseRequest, Bool) async throws -> ExplorerTableSnapshot,
+            browseInSession: @escaping @Sendable (ExplorerTable, ExplorerTableBrowseRequest, String, Bool) async throws -> ExplorerTableSnapshot = { _, _, _, _ in
+                throw ExplorerClientError.bindingsUnavailable
+            },
+            restoreTableSession: @escaping @Sendable (String, ExplorerTable) async throws -> ExplorerTableSessionState? = { _, _ in nil },
+            clearTableSession: @escaping @Sendable (String) async throws -> Void = { _ in },
+            updateCell: @escaping @Sendable (ExplorerTable, String, ExplorerCellUpdate) async throws -> Void = { _, _, _ in
+                throw ExplorerClientError.bindingsUnavailable
+            },
+            readCell: @escaping @Sendable (ExplorerTable, String, String, [ExplorerPrimaryKeyValue]) async throws -> String? = { _, _, _, _ in
+                throw ExplorerClientError.bindingsUnavailable
+            },
+            overview: @escaping @Sendable (ExplorerTable) async throws -> ExplorerTableOverview = { _ in
+                throw ExplorerClientError.bindingsUnavailable
+            },
+            createTableSQL: @escaping @Sendable (ExplorerTable) async throws -> String = { _ in
+                throw ExplorerClientError.bindingsUnavailable
+            }
         ) {
             self.profiles = profiles
             self.save = save
@@ -47,6 +71,13 @@ public struct GeneratedExplorerClient: ExplorerClient {
             self.recordRecentDatabase = recordRecentDatabase
             self.tables = tables
             self.browse = browse
+            self.browseInSession = browseInSession
+            self.restoreTableSession = restoreTableSession
+            self.clearTableSession = clearTableSession
+            self.updateCell = updateCell
+            self.readCell = readCell
+            self.overview = overview
+            self.createTableSQL = createTableSQL
         }
     }
 
@@ -102,6 +133,51 @@ public struct GeneratedExplorerClient: ExplorerClient {
     ) async throws -> ExplorerTableSnapshot {
         try await operations.browse(table, request, refresh)
     }
+
+    public func browse(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest,
+        sessionID: String,
+        refresh: Bool
+    ) async throws -> ExplorerTableSnapshot {
+        try await operations.browseInSession(table, request, sessionID, refresh)
+    }
+
+    public func restoreTableSession(
+        sessionID: String,
+        table: ExplorerTable
+    ) async throws -> ExplorerTableSessionState? {
+        try await operations.restoreTableSession(sessionID, table)
+    }
+
+    public func clearTableSession(sessionID: String) async throws {
+        try await operations.clearTableSession(sessionID)
+    }
+
+    public func updateCell(
+        table: ExplorerTable,
+        sessionID: String,
+        command: ExplorerCellUpdate
+    ) async throws {
+        try await operations.updateCell(table, sessionID, command)
+    }
+
+    public func readCell(
+        table: ExplorerTable,
+        sessionID: String,
+        targetColumn: String,
+        primaryKeyValues: [ExplorerPrimaryKeyValue]
+    ) async throws -> String? {
+        try await operations.readCell(table, sessionID, targetColumn, primaryKeyValues)
+    }
+
+    public func overview(table: ExplorerTable) async throws -> ExplorerTableOverview {
+        try await operations.overview(table)
+    }
+
+    public func createTableSQL(table: ExplorerTable) async throws -> String {
+        try await operations.createTableSQL(table)
+    }
 }
 
 public extension GeneratedExplorerClient {
@@ -131,10 +207,18 @@ public extension GeneratedExplorerClient {
             },
             test: { draft in
                 let input = connectionProfileInput(draft)
-                if draft.replaceSavedPassword {
-                    _ = try await Task.detached { try testDraftConnection(input: input) }.value
-                } else {
-                    _ = try await holder.run { engine in try engine.testConnection(input: input) }
+                do {
+                    if draft.replaceSavedPassword {
+                        _ = try await Task.detached { try testDraftConnection(input: input) }.value
+                    } else {
+                        _ = try await holder.run { engine in try engine.testConnection(input: input) }
+                    }
+                } catch let error as ExplorerError {
+                    throw profileTestError(error)
+                } catch {
+                    throw ExplorerClientError.connection(
+                        message: "The MySQL connection could not be tested."
+                    )
                 }
             },
             searchDatabases: { profileID, query, refresh in
@@ -163,6 +247,96 @@ public extension GeneratedExplorerClient {
                     request: request,
                     refresh: refresh
                 )
+            },
+            browseInSession: { table, request, sessionID, refresh in
+                try await holder.browseInSession(
+                    table: table,
+                    request: request,
+                    sessionID: sessionID,
+                    refresh: refresh
+                )
+            },
+            restoreTableSession: { sessionID, table in
+                try await holder.restoreTableSession(sessionID: sessionID, table: table)
+            },
+            clearTableSession: { sessionID in
+                try await holder.clearTableSession(sessionID: sessionID)
+            },
+            updateCell: { table, sessionID, command in
+                do {
+                    try await holder.run { engine in
+                        try engine.updateCell(
+                            sessionId: sessionID,
+                            profileId: table.database.profileID,
+                            database: table.database.name,
+                            table: table.name,
+                            input: cellUpdateInput(command)
+                        )
+                    }
+                } catch let error as ExplorerError {
+                    switch error {
+                    case .ReadOnly:
+                        throw ExplorerClientError.readOnly
+                    case .InvalidCellUpdate:
+                        throw ExplorerClientError.validation(
+                            message: "The cell could not be targeted safely. Refresh the table and try again."
+                        )
+                    case .OperationTimedOut:
+                        throw ExplorerClientError.operation(message: "The cell update timed out.")
+                    default:
+                        throw ExplorerClientError.operation(message: "The cell update could not be completed.")
+                    }
+                } catch {
+                    throw ExplorerClientError.operation(message: "The cell update could not be completed.")
+                }
+            },
+            readCell: { table, sessionID, targetColumn, primaryKeyValues in
+                do {
+                    return try await holder.run { engine in
+                        try engine.readCell(
+                            sessionId: sessionID,
+                            profileId: table.database.profileID,
+                            database: table.database.name,
+                            table: table.name,
+                            input: cellReadInput(
+                                targetColumn: targetColumn,
+                                primaryKeyValues: primaryKeyValues
+                            )
+                        )
+                    }
+                } catch let error as ExplorerError {
+                    switch error {
+                    case .InvalidCellUpdate:
+                        throw ExplorerClientError.validation(
+                            message: "The full cell value could not be loaded safely. Refresh the table and try again."
+                        )
+                    case .OperationTimedOut:
+                        throw ExplorerClientError.operation(message: "Loading the full cell value timed out.")
+                    default:
+                        throw ExplorerClientError.operation(message: "The full cell value could not be loaded.")
+                    }
+                } catch {
+                    throw ExplorerClientError.operation(message: "The full cell value could not be loaded.")
+                }
+            },
+            overview: { table in
+                try await holder.run { engine in
+                    let record = try engine.tableOverview(
+                        profileId: table.database.profileID,
+                        database: table.database.name,
+                        table: table.name
+                    )
+                    return explorerTableOverview(record, table: table)
+                }
+            },
+            createTableSQL: { table in
+                try await holder.run { engine in
+                    try engine.createTableSql(
+                        profileId: table.database.profileID,
+                        database: table.database.name,
+                        table: table.name
+                    )
+                }
             }
         ))
 #else
@@ -172,6 +346,31 @@ public extension GeneratedExplorerClient {
 }
 
 #if canImport(my_dbms_ffi)
+func profileTestError(_ error: ExplorerError) -> ExplorerClientError {
+    switch error {
+    case .InvalidProfile:
+        .validation(message: "The connection profile is invalid.")
+    case .ProfileNotFound:
+        .connection(message: "The saved password for this profile is unavailable.")
+    case .Connection:
+        .connection(
+            message: "MySQL could not establish a connection. Check the host, port, credentials, and TLS setting."
+        )
+    case .OperationTimedOut:
+        .connection(message: "The MySQL connection timed out.")
+    case .Explorer:
+        .connection(
+            message: "The connection succeeded, but the default database could not be verified."
+        )
+    case .Persistence:
+        .operation(message: "The saved connection state could not be read.")
+    case .Initialization:
+        .operation(message: "The embedded database explorer could not initialize.")
+    case .ReadOnly, .InvalidCellUpdate:
+        .operation(message: "The connection test could not be completed.")
+    }
+}
+
 /// Lazily initializes one generated engine without turning it into an
 /// operation queue. The engine owns its Rust-side synchronization; Swift only
 /// serializes the tiny initialization critical section.
@@ -207,6 +406,20 @@ final class GeneratedExplorerConcurrentExecutor<Engine: Sendable>: @unchecked Se
 }
 
 final class GeneratedExplorerEngineHolder: @unchecked Sendable {
+    private struct TableSchemaKey: Hashable {
+        let profileID: String
+        let database: String
+        let table: String
+    }
+
+    private struct TableSchemaEntry {
+        let generation: UInt64
+        let columns: [ExplorerColumn]
+        var lastUsed: UInt64
+    }
+
+    private static let maximumTableSchemaEntries = 128
+
     private struct InFlightDatabaseCatalog: @unchecked Sendable {
         let token: UUID
         let task: Task<ExplorerCatalogResult<ExplorerDatabase>, Error>
@@ -215,7 +428,8 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
     private let executor: GeneratedExplorerConcurrentExecutor<ExplorerEngine>
     private let lock = NSLock()
     private var catalogCache = ExplorerCatalogCache()
-    private var tablePageCache = ExplorerTablePageCache()
+    private var tableSchemaCache: [TableSchemaKey: TableSchemaEntry] = [:]
+    private var tableSchemaUsage: UInt64 = 0
     private var inFlightDatabaseCatalogs: [String: InFlightDatabaseCatalog] = [:]
     /// Incrementing this prevents an older in-flight request from restoring a
     /// catalog/page after a profile mutation has invalidated it.
@@ -284,7 +498,7 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
         // profile. The in-flight task also coalesces simultaneous first-use
         // requests from the connection row, chooser sheet, and another tab.
         // The FFI's 5,000-item cap remains visible via `hasMore`.
-        let catalog = try await loadDatabaseCatalog(profileID: profileID)
+        let catalog = try await loadDatabaseCatalog(profileID: profileID, refresh: refresh)
         let mutation: ExplorerCatalogCache.Mutation? = lock.withLock {
             guard cacheGeneration == generation else { return nil }
             return catalogCache.insertDatabases(catalog, profileID: profileID)
@@ -312,7 +526,8 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
     }
 
     private func loadDatabaseCatalog(
-        profileID: String
+        profileID: String,
+        refresh: Bool
     ) async throws -> ExplorerCatalogResult<ExplorerDatabase> {
         let entry: InFlightDatabaseCatalog = lock.withLock {
             if let existing = inFlightDatabaseCatalogs[profileID] {
@@ -324,7 +539,7 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
                     throw ExplorerClientError.operation(message: "The explorer engine is unavailable.")
                 }
                 return try await self.run { engine in
-                    let result = try engine.searchDatabaseCatalog(profileId: profileID, search: nil)
+                    let result = try engine.searchDatabaseCatalog(profileId: profileID, search: nil, refresh: refresh)
                     return ExplorerCatalogResult(
                         items: result.databases.map { ExplorerDatabase(profileID: profileID, name: $0) },
                         hasMore: result.hasMore
@@ -376,7 +591,7 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
         }
         let generation = lock.withLock { cacheGeneration }
         let catalog = try await run { engine in
-            let result = try engine.tableCatalog(profileId: database.profileID, database: database.name)
+            let result = try engine.tableCatalog(profileId: database.profileID, database: database.name, refresh: refresh)
             return ExplorerCatalogResult(
                 items: result.tables.map { ExplorerTable(database: database, name: $0) },
                 hasMore: result.hasMore
@@ -402,52 +617,18 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
     ) async throws -> ExplorerTableSnapshot {
         let trace = UUID().uuidString
         let startedAt = DispatchTime.now().uptimeNanoseconds
-        let key = ExplorerTablePageCache.Key(table: table, request: request)
-        if !refresh, let cached = lock.withLock({ tablePageCache.value(for: key) }) {
-            recordCacheMetrics(kind: .page, action: .hit, hit: true, evictions: 0)
-            TableLoadLogger.recordSuccess(
-                trace: trace,
-                cacheHit: true,
-                totalMilliseconds: elapsedMilliseconds(since: startedAt),
-                connectionMilliseconds: 0,
-                metadataMilliseconds: 0,
-                queryMilliseconds: 0,
-                poolReused: true,
-                rowCount: cached.rows.count,
-                columnCount: cached.columns.count
-            )
-            return cached
-        }
-        let generation = lock.withLock { cacheGeneration }
-
+        let knownSchemaGeneration = knownSchemaGeneration(for: table)
         do {
-            // `browsePage` is deliberately the sole FFI/database call for a
-            // table page. Column metadata arrives with its bounded page.
             let result = try await run { engine in
                 try engine.browsePage(
                     profileId: table.database.profileID,
                     database: table.database.name,
                     table: table.name,
-                    input: tableBrowseInput(request)
+                    input: tableBrowseInput(request),
+                    knownSchemaGeneration: knownSchemaGeneration
                 )
             }
-            let snapshot = ExplorerTableSnapshot(
-                table: table,
-                columns: result.columns.map(explorerColumn),
-                rows: result.rows.map { $0.map { $0 ?? "NULL" } },
-                offset: Int(result.offset),
-                hasMore: result.hasMore
-            )
-            let mutation: ExplorerTablePageCache.Mutation? = lock.withLock {
-                guard cacheGeneration == generation else { return nil }
-                return tablePageCache.insert(snapshot, for: key)
-            }
-            recordCacheMetrics(
-                kind: .page,
-                action: refresh ? .refresh : .miss,
-                hit: false,
-                evictions: mutation?.evictedEntryCount ?? 0
-            )
+            let snapshot = try snapshot(from: result, table: table)
             TableLoadLogger.recordSuccess(
                 trace: trace,
                 cacheHit: false,
@@ -460,6 +641,14 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
                 columnCount: Int(result.columnCount)
             )
             return snapshot
+        } catch let error as ExplorerError {
+            let mapped = tableLoadError(error)
+            TableLoadLogger.recordFailure(
+                trace: trace,
+                totalMilliseconds: elapsedMilliseconds(since: startedAt),
+                error: mapped
+            )
+            throw mapped
         } catch {
             TableLoadLogger.recordFailure(
                 trace: trace,
@@ -470,13 +659,140 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
         }
     }
 
+    func browseInSession(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest,
+        sessionID: String,
+        refresh: Bool
+    ) async throws -> ExplorerTableSnapshot {
+        let knownSchemaGeneration = knownSchemaGeneration(for: table)
+        let result = try await run { engine in
+            try engine.browsePageInSession(
+                sessionId: sessionID,
+                profileId: table.database.profileID,
+                database: table.database.name,
+                table: table.name,
+                input: tableBrowseInput(request),
+                refresh: refresh,
+                knownSchemaGeneration: knownSchemaGeneration
+            )
+        }
+        return try snapshot(from: result, table: table)
+    }
+
+    func restoreTableSession(
+        sessionID: String,
+        table: ExplorerTable
+    ) async throws -> ExplorerTableSessionState? {
+        let record = try await run { engine in
+            try engine.restoreTableSession(
+                sessionId: sessionID,
+                profileId: table.database.profileID,
+                database: table.database.name,
+                table: table.name
+            )
+        }
+        guard let record else { return nil }
+        return ExplorerTableSessionState(
+            request: explorerTableBrowseRequest(record.input),
+            snapshot: try snapshot(from: record.page, table: table)
+        )
+    }
+
+    func clearTableSession(sessionID: String) async throws {
+        _ = try await run { engine in
+            try engine.clearTableSession(sessionId: sessionID)
+        }
+    }
+
+    private func schemaKey(for table: ExplorerTable) -> TableSchemaKey {
+        TableSchemaKey(
+            profileID: table.database.profileID,
+            database: table.database.name,
+            table: table.name
+        )
+    }
+
+    private func knownSchemaGeneration(for table: ExplorerTable) -> UInt64? {
+        let key = schemaKey(for: table)
+        return lock.withLock {
+            guard var entry = tableSchemaCache[key] else { return nil }
+            tableSchemaUsage &+= 1
+            entry.lastUsed = tableSchemaUsage
+            tableSchemaCache[key] = entry
+            return entry.generation
+        }
+    }
+
+    private func rememberSchema(
+        _ columns: [ExplorerColumn],
+        generation: UInt64,
+        for table: ExplorerTable
+    ) {
+        let key = schemaKey(for: table)
+        lock.withLock {
+            tableSchemaUsage &+= 1
+            tableSchemaCache[key] = TableSchemaEntry(
+                generation: generation,
+                columns: columns,
+                lastUsed: tableSchemaUsage
+            )
+            while tableSchemaCache.count > Self.maximumTableSchemaEntries {
+                guard let victim = tableSchemaCache.min(by: { $0.value.lastUsed < $1.value.lastUsed })?.key else {
+                    break
+                }
+                tableSchemaCache.removeValue(forKey: victim)
+            }
+        }
+    }
+
+    private func cachedSchema(
+        generation: UInt64,
+        for table: ExplorerTable
+    ) -> [ExplorerColumn]? {
+        let key = schemaKey(for: table)
+        return lock.withLock {
+            guard var entry = tableSchemaCache[key], entry.generation == generation else {
+                return nil
+            }
+            tableSchemaUsage &+= 1
+            entry.lastUsed = tableSchemaUsage
+            tableSchemaCache[key] = entry
+            return entry.columns
+        }
+    }
+
+    private func snapshot(
+        from record: TablePageRecord,
+        table: ExplorerTable
+    ) throws -> ExplorerTableSnapshot {
+        let columns: [ExplorerColumn]
+        if let columnRecords = record.columns {
+            columns = columnRecords.map(explorerColumn)
+            rememberSchema(columns, generation: record.schemaGeneration, for: table)
+        } else if let cached = cachedSchema(generation: record.schemaGeneration, for: table) {
+            columns = cached
+        } else {
+            throw ExplorerClientError.operation(
+                message: "The table schema cache is unavailable. Refresh the table and try again."
+            )
+        }
+        return ExplorerTableSnapshot(
+            table: table,
+            columns: columns,
+            cells: explorerTableCells(record),
+            offset: Int(record.offset),
+            hasMore: record.hasMore
+        )
+    }
+
     func invalidateCaches(forProfileID profileID: String) {
         lock.withLock {
             // Saving or deleting this profile can change its credentials,
             // endpoint, and privileges. Other profiles stay warm.
             cacheGeneration &+= 1
             catalogCache.removeAll(forProfileID: profileID)
-            tablePageCache.removeAll(forProfileID: profileID)
+            tableSchemaCache = tableSchemaCache.filter { $0.key.profileID != profileID }
         }
         recordCacheMetrics(kind: .catalog, action: .invalidate, hit: false, evictions: 0)
     }
@@ -491,10 +807,7 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
             ExplorerCacheMetrics(
                 catalogBytes: catalogCache.byteCount,
                 catalogEntries: catalogCache.count,
-                catalogLimit: ExplorerCatalogCache.defaultMaximumBytes,
-                pageBytes: tablePageCache.byteCount,
-                pageEntries: tablePageCache.count,
-                pageLimit: ExplorerTablePageCache.defaultMaximumBytes
+                catalogLimit: ExplorerCatalogCache.defaultMaximumBytes
             )
         }
         ExplorerCacheLogger.record(kind: kind, action: action, hit: hit, evictions: evictions, metrics: metrics)
@@ -524,7 +837,6 @@ func filteredDatabases(
 
 private enum ExplorerCacheLogKind: String {
     case catalog
-    case page
 }
 
 private enum ExplorerCacheLogAction: String {
@@ -538,13 +850,10 @@ private struct ExplorerCacheMetrics {
     let catalogBytes: Int
     let catalogEntries: Int
     let catalogLimit: Int
-    let pageBytes: Int
-    let pageEntries: Int
-    let pageLimit: Int
 
-    var totalBytes: Int { catalogBytes + pageBytes }
-    var totalEntries: Int { catalogEntries + pageEntries }
-    var totalLimit: Int { catalogLimit + pageLimit }
+    var totalBytes: Int { catalogBytes }
+    var totalEntries: Int { catalogEntries }
+    var totalLimit: Int { catalogLimit }
 }
 
 /// Structured cache telemetry deliberately omits profile IDs, database/table
@@ -560,7 +869,7 @@ private enum ExplorerCacheLogger {
         evictions: Int,
         metrics: ExplorerCacheMetrics
     ) {
-        logger.debug("event=explorer_cache cache=\(kind.rawValue, privacy: .public) action=\(action.rawValue, privacy: .public) hit=\(hit, privacy: .public) evictions=\(evictions, privacy: .public) catalog_bytes=\(metrics.catalogBytes, privacy: .public) catalog_entries=\(metrics.catalogEntries, privacy: .public) catalog_limit=\(metrics.catalogLimit, privacy: .public) page_bytes=\(metrics.pageBytes, privacy: .public) page_entries=\(metrics.pageEntries, privacy: .public) page_limit=\(metrics.pageLimit, privacy: .public) total_bytes=\(metrics.totalBytes, privacy: .public) total_entries=\(metrics.totalEntries, privacy: .public) total_limit=\(metrics.totalLimit, privacy: .public)")
+        logger.debug("event=explorer_cache cache=\(kind.rawValue, privacy: .public) action=\(action.rawValue, privacy: .public) hit=\(hit, privacy: .public) evictions=\(evictions, privacy: .public) catalog_bytes=\(metrics.catalogBytes, privacy: .public) catalog_entries=\(metrics.catalogEntries, privacy: .public) catalog_limit=\(metrics.catalogLimit, privacy: .public) total_bytes=\(metrics.totalBytes, privacy: .public) total_entries=\(metrics.totalEntries, privacy: .public) total_limit=\(metrics.totalLimit, privacy: .public)")
     }
 }
 
@@ -597,6 +906,7 @@ private enum TableLoadLogger {
         case .connection?: errorClass = "connection"
         case .operation?: errorClass = "operation"
         case .bindingsUnavailable?: errorClass = "bindings_unavailable"
+        case .readOnly?: errorClass = "read_only"
         case nil: errorClass = "unexpected"
         }
         if forcePerformanceLogs {
@@ -642,7 +952,83 @@ private func explorerColumn(_ record: TableColumnRecord) -> ExplorerColumn {
         name: record.name,
         type: record.dataType,
         isNullable: record.nullable,
-        isPrimaryKey: record.columnKey == "PRI"
+        isPrimaryKey: record.columnKey == "PRI",
+        columnKey: record.columnKey,
+        isAutoIncrement: record.isAutoIncrement
+    )
+}
+
+/// Reconstitutes the UI-friendly row view once, after the ABI has transferred
+/// one flat row-major cell buffer. The flattening removes per-row FFI wrapper
+/// allocations without changing the AppKit-facing snapshot contract.
+private func explorerTableCells(_ record: TablePageRecord) -> [[ExplorerTableCell]] {
+    let columnCount = Int(record.columnCount)
+    guard columnCount > 0 else { return [] }
+
+    let requestedRowCount = Int(record.rowCount)
+    let availableRowCount = min(requestedRowCount, record.cells.count / columnCount)
+    var rows: [[ExplorerTableCell]] = []
+    rows.reserveCapacity(availableRowCount)
+    for row in 0..<availableRowCount {
+        let start = row * columnCount
+        let end = start + columnCount
+        rows.append(record.cells[start..<end].map(explorerTableCell))
+    }
+    return rows
+}
+
+private func explorerTableCell(_ value: TableCellRecord) -> ExplorerTableCell {
+    switch value {
+    case .null:
+        .null
+    case let .boolean(value):
+        .boolean(value)
+    case let .signedInteger(value):
+        .signedInteger(value)
+    case let .unsignedInteger(value):
+        .unsignedInteger(value)
+    case let .floatingPoint(value):
+        .floatingPoint(value)
+    case let .decimal(value):
+        .decimal(value)
+    case let .text(value, truncated):
+        .text(value, truncated: truncated)
+    case let .bytes(value, truncated):
+        .bytes(value, truncated: truncated)
+    case let .date(value):
+        .date(value)
+    case let .dateTime(value):
+        .dateTime(value)
+    case let .time(value):
+        .time(value)
+    case let .json(value, truncated):
+        .json(value, truncated: truncated)
+    }
+}
+
+private func explorerTableOverview(_ record: TableOverviewRecord, table: ExplorerTable) -> ExplorerTableOverview {
+    ExplorerTableOverview(
+        table: table,
+        columns: record.columns.map(explorerColumn),
+        indexes: record.indexes.map {
+            ExplorerTableIndex(
+                name: $0.name,
+                columns: $0.columns,
+                isUnique: $0.isUnique,
+                isPrimary: $0.isPrimary,
+                indexType: $0.indexType
+            )
+        },
+        stats: ExplorerTableStats(
+            engine: record.stats.engine,
+            collation: record.stats.collation,
+            comment: record.stats.comment,
+            estimatedRows: record.stats.estimatedRows,
+            dataLength: record.stats.dataLength,
+            indexLength: record.stats.indexLength,
+            createdAt: record.stats.createdAt,
+            updatedAt: record.stats.updatedAt
+        )
     )
 }
 
@@ -662,6 +1048,75 @@ private func tableBrowseInput(_ request: ExplorerTableBrowseRequest) -> TableBro
         },
         defaultSort: nil
     )
+}
+
+private func cellUpdateInput(_ command: ExplorerCellUpdate) -> CellUpdateInput {
+    CellUpdateInput(
+        targetColumn: command.targetColumn,
+        primaryKeyValues: command.primaryKeyValues.map {
+            PrimaryKeyValueInput(column: $0.column, value: $0.value)
+        },
+        newValue: command.newValue
+    )
+}
+
+private func cellReadInput(
+    targetColumn: String,
+    primaryKeyValues: [ExplorerPrimaryKeyValue]
+) -> CellReadInput {
+    CellReadInput(
+        targetColumn: targetColumn,
+        primaryKeyValues: primaryKeyValues.map {
+            PrimaryKeyValueInput(column: $0.column, value: $0.value)
+        }
+    )
+}
+
+private func explorerTableBrowseRequest(_ input: TableBrowseInput) -> ExplorerTableBrowseRequest {
+    ExplorerTableBrowseRequest(
+        offset: Int(input.offset),
+        pageSize: explorerBrowsePageSize(input.pageSize),
+        sort: input.sort.map {
+            ExplorerTableSort(column: $0.column, direction: explorerSortDirection($0.direction))
+        },
+        filters: input.filters.map {
+            ExplorerTableFilter(
+                column: $0.column,
+                operator: explorerFilterOperator($0.operator),
+                value: $0.value
+            )
+        }
+    )
+}
+
+private func explorerBrowsePageSize(_ value: BrowsePageSize) -> ExplorerBrowsePageSize {
+    switch value {
+    case .twentyFive: .twentyFive
+    case .fifty: .fifty
+    case .oneHundred: .oneHundred
+    case .twoHundred: .twoHundred
+    }
+}
+
+private func explorerSortDirection(_ value: TableSortDirection) -> ExplorerTableSortDirection {
+    switch value {
+    case .ascending: .ascending
+    case .descending: .descending
+    }
+}
+
+private func explorerFilterOperator(_ value: TableFilterOperator) -> ExplorerTableFilterOperator {
+    switch value {
+    case .contains: .contains
+    case .equal: .equal
+    case .notEqual: .notEqual
+    case .greaterThan: .greaterThan
+    case .greaterOrEqual: .greaterOrEqual
+    case .lessThan: .lessThan
+    case .lessOrEqual: .lessOrEqual
+    case .isNull: .isNull
+    case .isNotNull: .isNotNull
+    }
 }
 
 private func browsePageSize(_ value: ExplorerBrowsePageSize) -> BrowsePageSize {
@@ -734,6 +1189,13 @@ private extension GeneratedExplorerClient.Operations {
         searchDatabases: { _, _, _ in throw ExplorerClientError.bindingsUnavailable },
         resolveDatabase: { _, _ in throw ExplorerClientError.bindingsUnavailable },
         tables: { _, _ in throw ExplorerClientError.bindingsUnavailable },
-        browse: { _, _, _ in throw ExplorerClientError.bindingsUnavailable }
+        browse: { _, _, _ in throw ExplorerClientError.bindingsUnavailable },
+        browseInSession: { _, _, _, _ in throw ExplorerClientError.bindingsUnavailable },
+        restoreTableSession: { _, _ in throw ExplorerClientError.bindingsUnavailable },
+        clearTableSession: { _ in throw ExplorerClientError.bindingsUnavailable },
+        updateCell: { _, _, _ in throw ExplorerClientError.bindingsUnavailable },
+        readCell: { _, _, _, _ in throw ExplorerClientError.bindingsUnavailable },
+        overview: { _ in throw ExplorerClientError.bindingsUnavailable },
+        createTableSQL: { _ in throw ExplorerClientError.bindingsUnavailable }
     )
 }

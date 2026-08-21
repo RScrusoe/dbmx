@@ -14,6 +14,8 @@ private struct FakeExplorerClient: ExplorerClient {
     let recentDatabaseNames: [String]
     let recentDatabaseRecorder: StringPairRecorder
     let cachedDatabaseCatalog: ExplorerCatalogResult<ExplorerDatabase>?
+    let databaseLoadFails: Bool
+    let sessionCache: TableSessionRecorder?
 
     init(
         savedProfile: ExplorerProfile,
@@ -25,7 +27,9 @@ private struct FakeExplorerClient: ExplorerClient {
         tableLoadRecorder: BooleanRequestRecorder = BooleanRequestRecorder(),
         recentDatabaseNames: [String] = [],
         recentDatabaseRecorder: StringPairRecorder = StringPairRecorder(),
-        cachedDatabaseCatalog: ExplorerCatalogResult<ExplorerDatabase>? = nil
+        cachedDatabaseCatalog: ExplorerCatalogResult<ExplorerDatabase>? = nil,
+        databaseLoadFails: Bool = false,
+        sessionCache: TableSessionRecorder? = nil
     ) {
         self.savedProfile = savedProfile
         self.database = database
@@ -37,6 +41,8 @@ private struct FakeExplorerClient: ExplorerClient {
         self.recentDatabaseNames = recentDatabaseNames
         self.recentDatabaseRecorder = recentDatabaseRecorder
         self.cachedDatabaseCatalog = cachedDatabaseCatalog
+        self.databaseLoadFails = databaseLoadFails
+        self.sessionCache = sessionCache
     }
 
     func profiles() async throws -> [ExplorerProfile] { [savedProfile] }
@@ -48,7 +54,10 @@ private struct FakeExplorerClient: ExplorerClient {
         query: String,
         refresh: Bool
     ) async throws -> ExplorerCatalogResult<ExplorerDatabase> {
-        .init(items: [database], hasMore: false)
+        if databaseLoadFails {
+            throw ExplorerClientError.connection(message: "Cluster unavailable")
+        }
+        return .init(items: [database], hasMore: false)
     }
     func cachedDatabases(
         profileID: String,
@@ -83,6 +92,93 @@ private struct FakeExplorerClient: ExplorerClient {
             hasMore: request.offset == 0
         )
     }
+
+    func browse(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest,
+        sessionID: String,
+        refresh: Bool
+    ) async throws -> ExplorerTableSnapshot {
+        if !refresh, let cached = sessionCache?.value(sessionID: sessionID, table: table), cached.request == request {
+            return cached.snapshot
+        }
+        let snapshot = try await browse(table: table, request: request, refresh: refresh)
+        sessionCache?.store(
+            ExplorerTableSessionState(request: request, snapshot: snapshot),
+            sessionID: sessionID,
+            table: table
+        )
+        return snapshot
+    }
+
+    func restoreTableSession(
+        sessionID: String,
+        table: ExplorerTable
+    ) async throws -> ExplorerTableSessionState? {
+        sessionCache?.value(sessionID: sessionID, table: table)
+    }
+
+    func clearTableSession(sessionID: String) async throws {
+        sessionCache?.clear(sessionID: sessionID)
+    }
+
+    func overview(table: ExplorerTable) async throws -> ExplorerTableOverview {
+        ExplorerTableOverview(
+            table: table,
+            columns: [
+                ExplorerColumn(
+                    name: "id",
+                    type: "BIGINT",
+                    isNullable: false,
+                    isPrimaryKey: true,
+                    columnKey: "PRI",
+                    isAutoIncrement: true
+                ),
+                ExplorerColumn(name: "email", type: "VARCHAR(255)", isNullable: false)
+            ],
+            indexes: [
+                ExplorerTableIndex(
+                    name: "PRIMARY",
+                    columns: ["id"],
+                    isUnique: true,
+                    isPrimary: true,
+                    indexType: "BTREE"
+                )
+            ],
+            stats: ExplorerTableStats(
+                engine: "InnoDB",
+                collation: "utf8mb4_0900_ai_ci",
+                estimatedRows: 42,
+                dataLength: 4_096,
+                indexLength: 1_024
+            )
+        )
+    }
+
+    func createTableSQL(table: ExplorerTable) async throws -> String {
+        "CREATE TABLE `\(table.name)` (`id` BIGINT NOT NULL);\n"
+    }
+}
+
+private final class TableSessionRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var states: [String: ExplorerTableSessionState] = [:]
+
+    func value(sessionID: String, table: ExplorerTable) -> ExplorerTableSessionState? {
+        lock.withLock { states[Self.key(sessionID: sessionID, table: table)] }
+    }
+
+    func store(_ state: ExplorerTableSessionState, sessionID: String, table: ExplorerTable) {
+        lock.withLock { states[Self.key(sessionID: sessionID, table: table)] = state }
+    }
+
+    func clear(sessionID: String) {
+        lock.withLock { states = states.filter { !$0.key.hasPrefix("\(sessionID):") } }
+    }
+
+    private static func key(sessionID: String, table: ExplorerTable) -> String {
+        "\(sessionID):\(table.id)"
+    }
 }
 
 private final class BooleanRequestRecorder: @unchecked Sendable {
@@ -114,6 +210,45 @@ private final class BrowseRequestRecorder: @unchecked Sendable {
     var all: [ExplorerTableBrowseRequest] {
         lock.withLock { values }
     }
+}
+
+private final class CellUpdateRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedSessionID: String?
+    private var storedCommand: ExplorerCellUpdate?
+
+    func record(sessionID: String, command: ExplorerCellUpdate) {
+        lock.withLock {
+            storedSessionID = sessionID
+            storedCommand = command
+        }
+    }
+
+    var sessionID: String? { lock.withLock { storedSessionID } }
+    var command: ExplorerCellUpdate? { lock.withLock { storedCommand } }
+}
+
+private final class CellReadRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedSessionID: String?
+    private var storedTargetColumn: String?
+    private var storedPrimaryKeyValues: [ExplorerPrimaryKeyValue]?
+
+    func record(
+        sessionID: String,
+        targetColumn: String,
+        primaryKeyValues: [ExplorerPrimaryKeyValue]
+    ) {
+        lock.withLock {
+            storedSessionID = sessionID
+            storedTargetColumn = targetColumn
+            storedPrimaryKeyValues = primaryKeyValues
+        }
+    }
+
+    var sessionID: String? { lock.withLock { storedSessionID } }
+    var targetColumn: String? { lock.withLock { storedTargetColumn } }
+    var primaryKeyValues: [ExplorerPrimaryKeyValue]? { lock.withLock { storedPrimaryKeyValues } }
 }
 
 private final class FailingFirstBrowseClient: ExplorerClient, @unchecked Sendable {
@@ -213,7 +348,7 @@ private struct DefaultOutsideCatalogClient: ExplorerClient {
 
 @MainActor
 final class ExplorerViewModelTests: XCTestCase {
-    private func makeClient() -> FakeExplorerClient {
+    private func makeClient(sessionCache: TableSessionRecorder? = nil) -> FakeExplorerClient {
         let profile = ExplorerProfile(
             id: "profile-a", name: "Staging", host: "db.example.test", port: 3306,
             username: "reader", accessMode: .readOnly, tlsMode: .required
@@ -228,7 +363,8 @@ final class ExplorerViewModelTests: XCTestCase {
                 ExplorerTable(database: database, name: "audit_events"),
                 ExplorerTable(database: database, name: "users")
             ],
-            browseRecorder: BrowseRequestRecorder()
+            browseRecorder: BrowseRequestRecorder(),
+            sessionCache: sessionCache
         )
     }
 
@@ -241,7 +377,7 @@ final class ExplorerViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.profileActionState, .failed("Enter a profile name."))
     }
 
-    func testWarmDatabaseCatalogIsAppliedSynchronously() {
+    func testWarmDatabaseCatalogIsAppliedSynchronously() async {
         let profile = ExplorerProfile(
             id: "warm-profile", name: "Warm", host: "127.0.0.1", port: 10009,
             username: "", accessMode: .readOnly, tlsMode: .disabled
@@ -261,6 +397,37 @@ final class ExplorerViewModelTests: XCTestCase {
 
         XCTAssertEqual(viewModel.databasesState, .loaded([database]))
         XCTAssertFalse(viewModel.databaseCatalogHasMore)
+        XCTAssertEqual(viewModel.connectionStatus, .disconnected)
+
+        viewModel.select(database: database)
+        await settle()
+        XCTAssertEqual(viewModel.connectionStatus, .disconnected)
+
+        viewModel.loadTables(in: database, refresh: true)
+        await settle()
+
+        XCTAssertEqual(viewModel.connectionStatus, .connected)
+    }
+
+    func testFailedDatabaseLoadShowsDisconnectedStatus() async {
+        let client = makeClient()
+        let failingClient = FakeExplorerClient(
+            savedProfile: client.savedProfile,
+            database: client.database,
+            table: client.table,
+            availableTables: client.availableTables,
+            browseRecorder: client.browseRecorder,
+            databaseLoadFails: true
+        )
+        let viewModel = ExplorerViewModel(client: failingClient)
+
+        viewModel.select(profile: failingClient.savedProfile)
+        await settle()
+
+        XCTAssertEqual(viewModel.connectionStatus, .disconnected)
+        guard case .failed = viewModel.databasesState else {
+            return XCTFail("Expected the database catalog load to fail")
+        }
     }
 
     func testSavingProfileReloadsAndSelectsProfile() async {
@@ -343,6 +510,173 @@ final class ExplorerViewModelTests: XCTestCase {
         await settle()
         XCTAssertEqual(viewModel.loadedSnapshot?.rows, [["26"]])
         XCTAssertEqual(viewModel.loadedSnapshot?.offset, 25)
+    }
+
+    func testSwitchingTablesRestoresAppliedBrowseStateWithoutRefetchingReturnedTable() async {
+        let sessionCache = TableSessionRecorder()
+        let client = makeClient(sessionCache: sessionCache)
+        let viewModel = ExplorerViewModel(client: client)
+        let tableA = client.table
+        let tableB = try! XCTUnwrap(client.availableTables.first(where: { $0 != tableA }))
+
+        viewModel.select(table: tableA)
+        await settle()
+        viewModel.setSortColumn("id")
+        viewModel.setSortDirection(.descending)
+        await settle()
+        viewModel.setFilterColumn("id")
+        viewModel.setFilterOperator(.equal)
+        viewModel.setFilterValue("42")
+        viewModel.applyFilters()
+        await settle()
+
+        let appliedRequest = viewModel.activeBrowseRequest
+        let browseCountBeforeSwitch = client.browseRecorder.all.count
+
+        viewModel.select(table: tableB)
+        await settle()
+        XCTAssertEqual(viewModel.selectedTable, tableB)
+
+        viewModel.select(table: tableA)
+        await settle()
+
+        XCTAssertEqual(viewModel.selectedTable, tableA)
+        XCTAssertEqual(viewModel.activeBrowseRequest, appliedRequest)
+        XCTAssertEqual(viewModel.sortColumn, "id")
+        XCTAssertEqual(viewModel.sortDirection, .descending)
+        XCTAssertEqual(viewModel.filterRows.filter { !$0.isEnabled }.count, 0)
+        XCTAssertEqual(viewModel.filterRows.first?.value, "42")
+        XCTAssertEqual(client.browseRecorder.all.count, browseCountBeforeSwitch + 1, "only table B should have fetched while table A was restored")
+
+        viewModel.refreshTable()
+        await settle()
+
+        XCTAssertEqual(viewModel.activeBrowseRequest, appliedRequest)
+        XCTAssertEqual(client.browseRefreshRecorder.all.last, true)
+    }
+
+    func testTableOverviewLoadsMetadataWithoutResettingBrowseControls() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+
+        viewModel.select(table: client.table)
+        await settle()
+        viewModel.setSortColumn("id")
+        viewModel.setSortDirection(.descending)
+        await settle()
+        let browseRequestBeforeOverview = viewModel.activeBrowseRequest
+
+        viewModel.loadTableOverview()
+        await settle()
+
+        guard case let .loaded(overview) = viewModel.tableOverviewState else {
+            return XCTFail("Expected table overview metadata to load")
+        }
+        XCTAssertEqual(overview.table, client.table)
+        XCTAssertEqual(overview.indexes.first?.name, "PRIMARY")
+        XCTAssertEqual(overview.stats.engine, "InnoDB")
+        XCTAssertEqual(viewModel.activeBrowseRequest, browseRequestBeforeOverview)
+        XCTAssertEqual(viewModel.loadedSnapshot?.table, client.table)
+    }
+
+    func testCreateTableSQLUsesRequestedSidebarTableWithoutChangingBrowseState() async throws {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+        let browseRequestBeforeCopy = viewModel.activeBrowseRequest
+        let otherTable = ExplorerTable(database: client.database, name: "audit_events")
+
+        let sql = try await viewModel.createTableSQL(for: otherTable)
+
+        XCTAssertEqual(sql, "CREATE TABLE `audit_events` (`id` BIGINT NOT NULL);\n")
+        XCTAssertEqual(viewModel.selectedTable, client.table)
+        XCTAssertEqual(viewModel.activeBrowseRequest, browseRequestBeforeCopy)
+    }
+
+    func testCellUpdateUsesPrimaryKeyAndStartsFreshPageLoad() async {
+        let database = ExplorerDatabase(profileID: "profile-a", name: "tenant_a")
+        let table = ExplorerTable(database: database, name: "users")
+        let snapshot = ExplorerTableSnapshot(
+            table: table,
+            columns: [
+                ExplorerColumn(name: "id", type: "BIGINT", isNullable: false, isPrimaryKey: true, columnKey: "PRI"),
+                ExplorerColumn(name: "email", type: "VARCHAR(255)", isNullable: false)
+            ],
+            rows: [["7", "old@example.test"]],
+            offset: 25,
+            hasMore: false
+        )
+        let recorder = CellUpdateRecorder()
+        let client = GeneratedExplorerClient(operations: .init(
+            profiles: { [] },
+            save: { _ in throw ExplorerClientError.bindingsUnavailable },
+            delete: { _ in },
+            test: { _ in },
+            searchDatabases: { _, _, _ in .init(items: [], hasMore: false) },
+            resolveDatabase: { _, _ in nil },
+            tables: { _, _ in .init(items: [], hasMore: false) },
+            browse: { _, _, _ in snapshot },
+            browseInSession: { _, _, _, _ in snapshot },
+            updateCell: { _, sessionID, command in recorder.record(sessionID: sessionID, command: command) }
+        ))
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: table)
+        await settle()
+
+        let didUpdate = await viewModel.updateCell(row: 0, column: 1, newValue: "new@example.test")
+        XCTAssertTrue(didUpdate)
+        XCTAssertEqual(recorder.sessionID, viewModel.activeContextID.uuidString)
+        XCTAssertEqual(recorder.command, ExplorerCellUpdate(
+            targetColumn: "email",
+            primaryKeyValues: [ExplorerPrimaryKeyValue(column: "id", value: "7")],
+            newValue: "new@example.test"
+        ))
+    }
+
+    func testFullCellReadUsesPrimaryKeyAndReturnsCompleteValue() async throws {
+        let database = ExplorerDatabase(profileID: "profile-a", name: "tenant_a")
+        let table = ExplorerTable(database: database, name: "users")
+        let snapshot = ExplorerTableSnapshot(
+            table: table,
+            columns: [
+                ExplorerColumn(name: "id", type: "BIGINT", isNullable: false, isPrimaryKey: true, columnKey: "PRI"),
+                ExplorerColumn(name: "payload", type: "JSON", isNullable: true)
+            ],
+            rows: [["7", String(repeating: "preview", count: 200)]],
+            offset: 0,
+            hasMore: false
+        )
+        let recorder = CellReadRecorder()
+        let client = GeneratedExplorerClient(operations: .init(
+            profiles: { [] },
+            save: { _ in throw ExplorerClientError.bindingsUnavailable },
+            delete: { _ in },
+            test: { _ in },
+            searchDatabases: { _, _, _ in .init(items: [], hasMore: false) },
+            resolveDatabase: { _, _ in nil },
+            tables: { _, _ in .init(items: [], hasMore: false) },
+            browse: { _, _, _ in snapshot },
+            browseInSession: { _, _, _, _ in snapshot },
+            readCell: { _, sessionID, targetColumn, primaryKeyValues in
+                recorder.record(
+                    sessionID: sessionID,
+                    targetColumn: targetColumn,
+                    primaryKeyValues: primaryKeyValues
+                )
+                return "{\"full\":true}"
+            }
+        ))
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: table)
+        await settle()
+
+        let value = try await viewModel.readFullCellValue(row: 0, column: 1)
+
+        XCTAssertEqual(value, "{\"full\":true}")
+        XCTAssertEqual(recorder.sessionID, viewModel.activeContextID.uuidString)
+        XCTAssertEqual(recorder.targetColumn, "payload")
+        XCTAssertEqual(recorder.primaryKeyValues, [ExplorerPrimaryKeyValue(column: "id", value: "7")])
     }
 
     func testReadWriteDraftCanBeTestedExplicitly() async {

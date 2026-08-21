@@ -18,9 +18,14 @@ public enum ExplorerActionState: Equatable {
     case failed(String)
 }
 
+public enum ExplorerConnectionStatus: String, Equatable, Sendable {
+    case connected
+    case disconnected
+}
+
 /// One process-lifetime investigation context. Contexts deliberately share an
-/// ExplorerClient, so the engine's bounded catalogs, pages, and connection
-/// pools remain reusable while each tab owns independent navigation/UI state.
+/// ExplorerClient, while the Rust engine keys retained table snapshots by this
+/// context's ID so each tab owns independent browse state.
 @MainActor
 public final class ExplorerContextViewModel: ObservableObject, Identifiable {
     public let id: UUID
@@ -34,6 +39,7 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
     @Published public private(set) var tablesState: ExplorerLoadState<[ExplorerTable]> = .idle
     @Published public private(set) var tableCatalogHasMore = false
     @Published public private(set) var selectedTable: ExplorerTable?
+    @Published public private(set) var connectionStatus: ExplorerConnectionStatus = .disconnected
 
     private let client: any ExplorerClient
     private var profiles: [ExplorerProfile] = []
@@ -89,6 +95,7 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
         guard force || selectedProfileID != profile.id else { return }
         cancelAllTasks()
         selectedProfileID = profile.id
+        connectionStatus = .disconnected
         autoSelectDefaultDatabase = false
         databaseSearchText = ""
         tableSearchText = ""
@@ -106,6 +113,7 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
     func resetSelection() {
         cancelAllTasks()
         selectedProfileID = nil
+        connectionStatus = .disconnected
         databaseSearchText = ""
         tableSearchText = ""
         selectedDatabase = nil
@@ -147,6 +155,7 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
             do {
                 let catalog = try await client.searchDatabases(profileID: profileID, query: query, refresh: refresh)
                 guard !Task.isCancelled, self.selectedProfileID == profileID, self.databaseSearchText == query else { return }
+                self.connectionStatus = .connected
                 var databases = catalog.items
                 self.databaseCatalogHasMore = catalog.hasMore
                 if
@@ -172,6 +181,7 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
             } catch {
                 guard !Task.isCancelled, self.selectedProfileID == profileID, self.databaseSearchText == query else { return }
                 self.databaseCatalogHasMore = false
+                self.connectionStatus = .disconnected
                 self.databasesState = .failed(self.message(for: error))
             }
         }
@@ -220,11 +230,13 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
             do {
                 let catalog = try await client.tables(in: database, refresh: refresh)
                 guard !Task.isCancelled, self.selectedDatabase == database else { return }
+                if refresh { self.connectionStatus = .connected }
                 self.tableCatalogHasMore = catalog.hasMore
                 self.tablesState = catalog.items.isEmpty ? .empty : .loaded(catalog.items)
             } catch {
                 guard !Task.isCancelled, self.selectedDatabase == database else { return }
                 self.tableCatalogHasMore = false
+                self.connectionStatus = .disconnected
                 self.tablesState = .failed(self.message(for: error))
             }
         }
@@ -240,6 +252,14 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
 
     func rememberSelectedTable(_ table: ExplorerTable?) {
         selectedTable = table
+    }
+
+    func markConnected() {
+        connectionStatus = .connected
+    }
+
+    func markDisconnected() {
+        connectionStatus = .disconnected
     }
 
     public var filteredTables: [ExplorerTable] {
@@ -298,6 +318,7 @@ public final class ExplorerViewModel: ObservableObject {
     @Published public private(set) var activeContextID: UUID
     @Published public private(set) var selectedTable: ExplorerTable?
     @Published public private(set) var tableState: ExplorerLoadState<ExplorerTableSnapshot> = .idle
+    @Published public private(set) var tableOverviewState: ExplorerLoadState<ExplorerTableOverview> = .idle
     @Published public private(set) var browsePageSize: ExplorerBrowsePageSize = defaultPageSize
     @Published public private(set) var sortColumn = ""
     @Published public private(set) var sortDirection: ExplorerTableSortDirection = .ascending
@@ -311,11 +332,16 @@ public final class ExplorerViewModel: ObservableObject {
     @Published public var isProfileEditorPresented = false
     @Published public var profileDraft = ExplorerProfileDraft()
     @Published public private(set) var profileActionState: ExplorerActionState = .idle
+    @Published public private(set) var completeTableExportState: ExplorerActionState = .idle
+    @Published public private(set) var cellEditState: ExplorerActionState = .idle
 
     private let client: any ExplorerClient
     private static let logger = Logger(subsystem: "dev.mydbms.prototype", category: "navigation")
     private var activeContextSubscription: AnyCancellable?
     private var pageTask: Task<Void, Never>?
+    private var overviewTask: Task<Void, Never>?
+    private var completeTableExportTask: Task<Void, Never>?
+    private var cellUpdateGeneration = 0
     private var activeFilters: [ExplorerTableFilter] = []
     private var lastBrowseAttempt: BrowseAttempt?
 
@@ -332,6 +358,12 @@ public final class ExplorerViewModel: ObservableObject {
         activeContextID = context.id
         selectedTable = nil
         observeActiveContext()
+    }
+
+    deinit {
+        pageTask?.cancel()
+        overviewTask?.cancel()
+        completeTableExportTask?.cancel()
     }
 
     public var activeContext: ExplorerContextViewModel {
@@ -364,8 +396,8 @@ public final class ExplorerViewModel: ObservableObject {
     }
 
     /// Duplicates only the visible navigation target. Browse controls, page,
-    /// filter, sort, and scroll state are intentionally reset; the shared
-    /// client page cache may satisfy the duplicated first-page request.
+    /// filter, sort, and scroll state are intentionally reset; the new tab has
+    /// a distinct Rust session-cache namespace.
     public func duplicateActiveContext() {
         guard
             canDuplicateContext,
@@ -410,6 +442,10 @@ public final class ExplorerViewModel: ObservableObject {
         guard let index = contexts.firstIndex(where: { $0.id == id }) else { return }
         let wasActive = activeContextID == id
         contexts[index].cancelAllTasks()
+        let sessionID = id.uuidString
+        Task { [client] in
+            try? await client.clearTableSession(sessionID: sessionID)
+        }
         contexts.remove(at: index)
         if contexts.isEmpty {
             let replacement = ExplorerContextViewModel(client: client)
@@ -506,6 +542,9 @@ public final class ExplorerViewModel: ObservableObject {
 
     // Active-context compatibility surface used by the existing native shell.
     public var selectedProfileID: String? { activeContext.selectedProfileID }
+    public var isCellEditingAllowed: Bool {
+        profiles.first(where: { $0.id == selectedProfileID })?.accessMode == .readWrite
+    }
     public var databaseSearchText: String {
         get { activeContext.databaseSearchText }
         set { activeContext.databaseSearchText = newValue }
@@ -518,6 +557,7 @@ public final class ExplorerViewModel: ObservableObject {
     public var databaseCatalogHasMore: Bool { activeContext.databaseCatalogHasMore }
     public var recentDatabases: [ExplorerDatabase] { activeContext.recentDatabases }
     public var selectedDatabase: ExplorerDatabase? { activeContext.selectedDatabase }
+    public var connectionStatus: ExplorerConnectionStatus { activeContext.connectionStatus }
     public var tablesState: ExplorerLoadState<[ExplorerTable]> { activeContext.tablesState }
     public var tableCatalogHasMore: Bool { activeContext.tableCatalogHasMore }
     public var loadedSnapshot: ExplorerTableSnapshot? {
@@ -567,9 +607,160 @@ public final class ExplorerViewModel: ObservableObject {
         guard selectedDatabase == nil || table.database == selectedDatabase else { return }
         if selectedTable != table { resetBrowseControls() }
         selectedTable = table
+        tableOverviewState = .idle
         activeContext.rememberSelectedTable(table)
-        loadPage(table: table, request: browseRequest(offset: 0), refresh: false)
+        loadTableSession(table: table)
     }
+
+    /// Loads bounded table metadata separately from the paginated row page.
+    /// The overview never changes the active browse filters, sort, page, or
+    /// row selection.
+    public func loadTableOverview() {
+        guard let table = selectedTable else {
+            tableOverviewState = .idle
+            return
+        }
+        overviewTask?.cancel()
+        tableOverviewState = .loading
+        overviewTask = Task { [weak self, client] in
+            guard let self else { return }
+            do {
+                let overview = try await client.overview(table: table)
+                guard !Task.isCancelled, self.selectedTable == table else { return }
+                self.tableOverviewState = .loaded(overview)
+            } catch {
+                guard !Task.isCancelled, self.selectedTable == table else { return }
+                self.tableOverviewState = .failed(self.message(for: error))
+            }
+        }
+    }
+
+    /// Loads the server's exact bounded CREATE TABLE/VIEW definition for a
+    /// context-menu action without changing the active browse workspace.
+    public func createTableSQL(for table: ExplorerTable) async throws -> String {
+        try await client.createTableSQL(table: table)
+    }
+
+    /// Exports every row using bounded pages and a temporary destination file.
+    /// The current browse page, filters, sort, and selection remain untouched.
+    public func exportCompleteTable(
+        table: ExplorerTable,
+        format: CompleteTableExportFormat,
+        destination: URL
+    ) {
+        completeTableExportTask?.cancel()
+        completeTableExportState = .working
+        let client = self.client
+        completeTableExportTask = Task { [weak self, client] in
+            do {
+                let rowCount = try await CompleteTableExporter.export(
+                    table: table,
+                    format: format,
+                    destination: destination,
+                    loadPage: { request in
+                        try await client.browse(table: table, request: request, refresh: true)
+                    }
+                )
+                guard let self, !Task.isCancelled else { return }
+                self.completeTableExportState = .succeeded(
+                    "Exported \(rowCount.formatted()) rows to \(destination.lastPathComponent)."
+                )
+            } catch is CancellationError {
+                // A new export replaces the previous one. The temporary file
+                // is cleaned up by CompleteTableExporter.
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.completeTableExportState = .failed(self.message(for: error))
+            }
+        }
+    }
+
+    /// Writes one cell using the immutable page currently on screen as the
+    /// row identity source. Primary-key targeting prevents an edit from
+    /// accidentally applying to multiple rows, including when filters or
+    /// sorting change the visible order.
+    public func updateCell(row: Int, column: Int, newValue: String?) async -> Bool {
+        guard let snapshot = loadedSnapshot,
+              snapshot.cells.indices.contains(row),
+              snapshot.columns.indices.contains(column)
+        else {
+            cellEditState = .failed("The selected cell is no longer available. Refresh the table and try again.")
+            return false
+        }
+
+        let primaryKeyColumns = snapshot.columns.enumerated().filter { $0.element.isPrimaryKey }
+        guard !primaryKeyColumns.isEmpty else {
+            cellEditState = .failed("This table has no primary key, so MyDBMS cannot safely target one row for editing.")
+            return false
+        }
+
+        let primaryKeyValues = primaryKeyColumns.map { index, column in
+            ExplorerPrimaryKeyValue(
+                column: column.name,
+                value: snapshot.cells[row][index].displayText
+            )
+        }
+        let command = ExplorerCellUpdate(
+            targetColumn: snapshot.columns[column].name,
+            primaryKeyValues: primaryKeyValues,
+            newValue: newValue
+        )
+        let table = snapshot.table
+        let sessionID = activeContext.id.uuidString
+        cellUpdateGeneration &+= 1
+        let updateGeneration = cellUpdateGeneration
+        cellEditState = .working
+        do {
+            try await client.updateCell(table: table, sessionID: sessionID, command: command)
+            guard !Task.isCancelled, updateGeneration == cellUpdateGeneration, selectedTable == table else { return false }
+            cellEditState = .succeeded("Updated \(command.targetColumn).")
+            // A successful mutation is an explicit reason to bypass the
+            // retained page and atomically replace it with server truth.
+            loadPage(
+                table: table,
+                request: browseRequest(offset: snapshot.offset),
+                refresh: true
+            )
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            cellEditState = .failed(message(for: error))
+            return false
+        }
+    }
+
+    /// Reads the complete value for a focused cell. The grid only carries a
+    /// bounded preview, so this query is intentionally separate from page
+    /// loading and is targeted by the row's complete primary-key identity.
+    public func readFullCellValue(row: Int, column: Int) async throws -> String {
+        guard let snapshot = loadedSnapshot,
+              snapshot.cells.indices.contains(row),
+              snapshot.columns.indices.contains(column)
+        else {
+            throw ExplorerClientError.validation(message: "The selected cell is no longer available. Refresh the table and try again.")
+        }
+
+        let primaryKeyColumns = snapshot.columns.enumerated().filter { $0.element.isPrimaryKey }
+        guard !primaryKeyColumns.isEmpty else {
+            throw ExplorerClientError.validation(message: "This table has no primary key, so MyDBMS cannot safely load the complete cell value.")
+        }
+
+        let primaryKeyValues = primaryKeyColumns.map { index, primaryKeyColumn in
+            ExplorerPrimaryKeyValue(
+                column: primaryKeyColumn.name,
+                value: snapshot.cells[row][index].displayText
+            )
+        }
+        let value = try await client.readCell(
+            table: snapshot.table,
+            sessionID: activeContext.id.uuidString,
+            targetColumn: snapshot.columns[column].name,
+            primaryKeyValues: primaryKeyValues
+        )
+        return value ?? "NULL"
+    }
+
     public func firstPage() { guard let table = selectedTable else { return }; loadPage(table: table, request: browseRequest(offset: 0), refresh: false) }
     public func previousPage() {
         guard let snapshot = loadedSnapshot else { return }
@@ -697,16 +888,26 @@ public final class ExplorerViewModel: ObservableObject {
     private func loadPage(table: ExplorerTable, request: ExplorerTableBrowseRequest, refresh: Bool) {
         pageTask?.cancel()
         lastBrowseAttempt = BrowseAttempt(table: table, request: request, refresh: refresh)
+        let sessionID = activeContext.id.uuidString
         pageTask = Task { [weak self, client] in
             guard let self else { return }
             self.tableState = .loading
             do {
-                let snapshot = try await client.browse(table: table, request: request, refresh: refresh)
+                let snapshot = try await client.browse(
+                    table: table,
+                    request: request,
+                    sessionID: sessionID,
+                    refresh: refresh
+                )
                 guard !Task.isCancelled, self.selectedTable == table else { return }
+                if self.activeContext.selectedProfileID != nil {
+                    self.activeContext.markConnected()
+                }
                 self.tableState = .loaded(snapshot)
                 self.installDefaultFilterRowIfNeeded(columns: snapshot.columns)
             } catch {
                 guard !Task.isCancelled, self.selectedTable == table else { return }
+                self.activeContext.markDisconnected()
                 self.tableState = .failed(self.message(for: error))
             }
         }
@@ -739,8 +940,12 @@ public final class ExplorerViewModel: ObservableObject {
 
     private func resetActiveBrowse() {
         pageTask?.cancel()
+        overviewTask?.cancel()
+        cellUpdateGeneration &+= 1
+        cellEditState = .idle
         selectedTable = nil
         tableState = .idle
+        tableOverviewState = .idle
         lastBrowseAttempt = nil
         resetBrowseControls()
     }
@@ -748,7 +953,66 @@ public final class ExplorerViewModel: ObservableObject {
     private func restoreActiveTable() {
         guard let table = activeContext.selectedTable, table.database == activeContext.selectedDatabase else { return }
         selectedTable = table
-        loadPage(table: table, request: browseRequest(offset: 0), refresh: false)
+        loadTableSession(table: table)
+    }
+
+    private func loadTableSession(table: ExplorerTable) {
+        pageTask?.cancel()
+        let sessionID = activeContext.id.uuidString
+        pageTask = Task { [weak self, client] in
+            guard let self else { return }
+            self.tableState = .loading
+            do {
+                if let cached = try await client.restoreTableSession(sessionID: sessionID, table: table) {
+                    guard !Task.isCancelled, self.selectedTable == table else { return }
+                    self.restoreBrowseControls(from: cached.request)
+                    self.lastBrowseAttempt = BrowseAttempt(
+                        table: table,
+                        request: cached.request,
+                        refresh: false
+                    )
+                    self.tableState = .loaded(cached.snapshot)
+                    self.installDefaultFilterRowIfNeeded(columns: cached.snapshot.columns)
+                    return
+                }
+
+                let request = self.browseRequest(offset: 0)
+                self.lastBrowseAttempt = BrowseAttempt(table: table, request: request, refresh: false)
+                let snapshot = try await client.browse(
+                    table: table,
+                    request: request,
+                    sessionID: sessionID,
+                    refresh: false
+                )
+                guard !Task.isCancelled, self.selectedTable == table else { return }
+                if self.activeContext.selectedProfileID != nil {
+                    self.activeContext.markConnected()
+                }
+                self.tableState = .loaded(snapshot)
+                self.installDefaultFilterRowIfNeeded(columns: snapshot.columns)
+            } catch {
+                guard !Task.isCancelled, self.selectedTable == table else { return }
+                self.activeContext.markDisconnected()
+                self.tableState = .failed(self.message(for: error))
+            }
+        }
+    }
+
+    private func restoreBrowseControls(from request: ExplorerTableBrowseRequest) {
+        browsePageSize = request.pageSize
+        sortColumn = request.sort?.column ?? ""
+        sortDirection = request.sort?.direction ?? .ascending
+        activeFilters = request.filters
+        filterRows = request.filters.map {
+            ExplorerFilterRow(
+                isEnabled: true,
+                column: $0.column,
+                operator: $0.operator,
+                value: $0.value ?? ""
+            )
+        }
+        selectedFilterRowID = filterRows.first?.id
+        filterValidationMessage = nil
     }
 
     private func resetBrowseControls() {

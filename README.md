@@ -71,6 +71,8 @@ or pass an explicit plist path with `SEQUELACE_PLIST=/path/to/SequelAceFavorites
 
 The check command builds the Rust engine for <code>aarch64-apple-darwin</code>, regenerates the pinned UniFFI Swift bindings, statically links the engine into the Swift executable, and runs both Rust and Swift test suites. Open <code>Package.swift</code> in Xcode only after running the check once so the generated bindings and native archive exist.
 
+In a read/write profile, double-click a short scalar cell to edit it in place; the existing value is selected so Command-C copies it immediately. JSON, multiline, and long values open the value inspector, which defaults to formatted JSON when the content is structured. Large grid previews load the complete value on demand (up to the bounded 16 MiB editor limit) before find/edit operations. JSON saves are validated and compacted before the database update; Text mode preserves the exact text. The inspector supports Copy All, selection-aware Command-C, Command-F, match counts, all-occurrence highlighting, and next/previous match navigation. A primary key is required for safe row targeting, and read-only profiles remain inspect/copy-only.
+
 Machine-local connection bootstrap data belongs in `.local/connections.yaml`. The directory is ignored, the file must remain owner-readable only (`0600`), and it must never be bundled, committed, logged, or used in fixtures/generated artifacts. During the local-only prototype, cleartext credentials may be stored through the credential-provider interface in the private owner-only SQLite database. T-011 replaces readable-at-rest credentials with encrypted storage before distribution.
 
 ## Toolchain baseline
