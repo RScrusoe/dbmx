@@ -24,6 +24,21 @@ final class EngineClientTests: XCTestCase {
             )
         )
     }
+
+    func testMapsGeneratedTableDecodeFailuresToTableErrors() {
+        XCTAssertEqual(
+            tableLoadError(.Explorer),
+            .operation(message: "This table could not be loaded. Refresh its schema and try again.")
+        )
+        XCTAssertEqual(
+            tableLoadError(.OperationTimedOut),
+            .operation(message: "Loading this table timed out.")
+        )
+        XCTAssertEqual(
+            tableLoadError(.Connection),
+            .connection(message: "The database connection failed while loading this table.")
+        )
+    }
 #endif
 
     func testLiveApplicationStateSavesAndBrowsesVerifiedTunnel() async throws {
@@ -287,6 +302,29 @@ final class EngineClientTests: XCTestCase {
 
         XCTAssertEqual(search("alpha", refresh: true).items.map(\.name), ["tenant_alpha"])
         XCTAssertEqual(ffiRequestCount, 2, "refresh replaces the full profile catalog with exactly one request")
+    }
+
+    func testFilteredDatabasesSupportsTokenQueriesAndPrefixRanking() {
+        let profileID = "profile-search"
+        let catalog = ExplorerCatalogResult(
+            items: [
+                ExplorerDatabase(profileID: profileID, name: "tenant_north_multitenant"),
+                ExplorerDatabase(profileID: profileID, name: "north_multitenant"),
+                ExplorerDatabase(profileID: profileID, name: "multitenant_prod"),
+                ExplorerDatabase(profileID: profileID, name: "system")
+            ],
+            hasMore: false
+        )
+
+        XCTAssertEqual(
+            filteredDatabases(catalog, query: normalizedCatalogQueryForTest("nor mul")).items.map(\.name),
+            ["north_multitenant", "tenant_north_multitenant"]
+        )
+        XCTAssertEqual(
+            filteredDatabases(catalog, query: normalizedCatalogQueryForTest("multi")).items.map(\.name),
+            ["multitenant_prod", "north_multitenant", "tenant_north_multitenant"]
+        )
+        XCTAssertEqual(filteredDatabases(catalog, query: normalizedCatalogQueryForTest("mul nor")).items.count, 0)
     }
 
     func testDatabaseCatalogsAreProfileScopedAndProfileInvalidationKeepsOthers() {

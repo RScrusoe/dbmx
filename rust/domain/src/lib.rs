@@ -102,6 +102,16 @@ pub struct CellReadRequest {
     pub primary_key_values: Vec<PrimaryKeyValue>,
 }
 
+/// One bounded ad-hoc read query.
+///
+/// The SQL text is validated as a single read statement before execution;
+/// `row_limit` caps how many rows are decoded and returned.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueryRequest {
+    pub sql: String,
+    pub row_limit: u32,
+}
+
 /// Non-secret configuration for a `MySQL` connection.
 ///
 /// Passwords deliberately have no `Debug` implementation so logging the

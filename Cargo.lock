@@ -855,10 +855,12 @@ dependencies = [
 name = "my-dbms-connectors"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "my-dbms-domain",
  "sqlx",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

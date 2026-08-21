@@ -1,3 +1,4 @@
+import DBMSDomain
 import Foundation
 import OSLog
 #if canImport(my_dbms_ffi)
@@ -29,6 +30,10 @@ public struct GeneratedExplorerClient: ExplorerClient {
         public let readCell: @Sendable (ExplorerTable, String, String, [ExplorerPrimaryKeyValue]) async throws -> String?
         public let overview: @Sendable (ExplorerTable) async throws -> ExplorerTableOverview
         public let createTableSQL: @Sendable (ExplorerTable) async throws -> String
+        public let executeQuery: @Sendable (String, String, String, Int) async throws -> ExplorerTableSnapshot
+        public let completeSQL: @Sendable (String, String, String, Int) async throws -> [ExplorerSQLCompletion]
+        public let readAppSetting: @Sendable (String) async throws -> String?
+        public let writeAppSetting: @Sendable (String, String) async throws -> Void
 
         public init(
             profiles: @escaping @Sendable () async throws -> [ExplorerProfile],
@@ -58,7 +63,15 @@ public struct GeneratedExplorerClient: ExplorerClient {
             },
             createTableSQL: @escaping @Sendable (ExplorerTable) async throws -> String = { _ in
                 throw ExplorerClientError.bindingsUnavailable
-            }
+            },
+            executeQuery: @escaping @Sendable (String, String, String, Int) async throws -> ExplorerTableSnapshot = { _, _, _, _ in
+                throw ExplorerClientError.bindingsUnavailable
+            },
+            completeSQL: @escaping @Sendable (String, String, String, Int) async throws -> [ExplorerSQLCompletion] = { _, _, _, _ in
+                throw ExplorerClientError.bindingsUnavailable
+            },
+            readAppSetting: @escaping @Sendable (String) async throws -> String? = { _ in nil },
+            writeAppSetting: @escaping @Sendable (String, String) async throws -> Void = { _, _ in }
         ) {
             self.profiles = profiles
             self.save = save
@@ -78,6 +91,10 @@ public struct GeneratedExplorerClient: ExplorerClient {
             self.readCell = readCell
             self.overview = overview
             self.createTableSQL = createTableSQL
+            self.executeQuery = executeQuery
+            self.completeSQL = completeSQL
+            self.readAppSetting = readAppSetting
+            self.writeAppSetting = writeAppSetting
         }
     }
 
@@ -177,6 +194,32 @@ public struct GeneratedExplorerClient: ExplorerClient {
 
     public func createTableSQL(table: ExplorerTable) async throws -> String {
         try await operations.createTableSQL(table)
+    }
+
+    public func executeQuery(
+        profileID: String,
+        database: String,
+        sql: String,
+        rowLimit: Int
+    ) async throws -> ExplorerTableSnapshot {
+        try await operations.executeQuery(profileID, database, sql, rowLimit)
+    }
+
+    public func completeSQL(
+        profileID: String,
+        database: String,
+        sql: String,
+        caret: Int
+    ) async throws -> [ExplorerSQLCompletion] {
+        try await operations.completeSQL(profileID, database, sql, caret)
+    }
+
+    public func readAppSetting(key: String) async throws -> String? {
+        try await operations.readAppSetting(key)
+    }
+
+    public func writeAppSetting(key: String, value: String) async throws {
+        try await operations.writeAppSetting(key, value)
     }
 }
 
@@ -337,6 +380,28 @@ public extension GeneratedExplorerClient {
                         table: table.name
                     )
                 }
+            },
+            executeQuery: { profileID, database, sql, rowLimit in
+                try await holder.executeQuery(
+                    profileID: profileID,
+                    database: database,
+                    sql: sql,
+                    rowLimit: rowLimit
+                )
+            },
+            completeSQL: { profileID, database, sql, caret in
+                try await holder.completeSQL(
+                    profileID: profileID,
+                    database: database,
+                    sql: sql,
+                    caret: caret
+                )
+            },
+            readAppSetting: { key in
+                try await holder.run { engine in try engine.readAppSetting(key: key) }
+            },
+            writeAppSetting: { key, value in
+                try await holder.run { engine in try engine.writeAppSetting(key: key, value: value) }
             }
         ))
 #else
@@ -368,6 +433,52 @@ func profileTestError(_ error: ExplorerError) -> ExplorerClientError {
         .operation(message: "The embedded database explorer could not initialize.")
     case .ReadOnly, .InvalidCellUpdate:
         .operation(message: "The connection test could not be completed.")
+    case .InvalidQuery:
+        .operation(message: "The connection test could not be completed.")
+    case .QueryDecode:
+        .operation(message: "The connection test could not be completed.")
+    }
+}
+
+func tableLoadError(_ error: ExplorerError) -> ExplorerClientError {
+    switch error {
+    case .Connection:
+        .connection(message: "The database connection failed while loading this table.")
+    case .OperationTimedOut:
+        .operation(message: "Loading this table timed out.")
+    case .Explorer:
+        .operation(message: "This table could not be loaded. Refresh its schema and try again.")
+    case .Persistence:
+        .operation(message: "The cached table schema could not be read.")
+    case .InvalidProfile, .ProfileNotFound, .Initialization, .ReadOnly, .InvalidCellUpdate:
+        .operation(message: "This table could not be loaded.")
+    case .InvalidQuery:
+        .validation(message: "The query is not a supported single read statement.")
+    case .QueryDecode:
+        .operation(message: "This table could not be loaded.")
+    }
+}
+
+func queryError(_ error: ExplorerError) -> ExplorerClientError {
+    switch error {
+    case .InvalidQuery:
+        .validation(
+            message: "Only one read statement (SELECT, WITH, SHOW, DESCRIBE, or EXPLAIN) can run here."
+        )
+    case .Connection:
+        .connection(message: "The database connection failed while running this query.")
+    case .OperationTimedOut:
+        .operation(message: "The query timed out.")
+    case .Explorer:
+        .operation(message: "The query could not be completed.")
+    case .Persistence:
+        .operation(message: "The cached schema needed by this query could not be read.")
+    case .InvalidProfile, .ProfileNotFound, .Initialization, .ReadOnly, .InvalidCellUpdate:
+        .operation(message: "The query could not be completed.")
+    case .QueryDecode:
+        .validation(
+            message: "The query ran, but a result value could not be decoded. Try casting unusual columns (for example CAST(col AS CHAR)) and run it again."
+        )
     }
 }
 
@@ -666,18 +777,22 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
         refresh: Bool
     ) async throws -> ExplorerTableSnapshot {
         let knownSchemaGeneration = knownSchemaGeneration(for: table)
-        let result = try await run { engine in
-            try engine.browsePageInSession(
-                sessionId: sessionID,
-                profileId: table.database.profileID,
-                database: table.database.name,
-                table: table.name,
-                input: tableBrowseInput(request),
-                refresh: refresh,
-                knownSchemaGeneration: knownSchemaGeneration
-            )
+        do {
+            let result = try await run { engine in
+                try engine.browsePageInSession(
+                    sessionId: sessionID,
+                    profileId: table.database.profileID,
+                    database: table.database.name,
+                    table: table.name,
+                    input: tableBrowseInput(request),
+                    refresh: refresh,
+                    knownSchemaGeneration: knownSchemaGeneration
+                )
+            }
+            return try snapshot(from: result, table: table)
+        } catch let error as ExplorerError {
+            throw tableLoadError(error)
         }
-        return try snapshot(from: result, table: table)
     }
 
     func restoreTableSession(
@@ -702,6 +817,54 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
     func clearTableSession(sessionID: String) async throws {
         _ = try await run { engine in
             try engine.clearTableSession(sessionId: sessionID)
+        }
+    }
+
+    func executeQuery(
+        profileID: String,
+        database: String,
+        sql: String,
+        rowLimit: Int
+    ) async throws -> ExplorerTableSnapshot {
+        let syntheticTable = ExplorerTable(
+            database: ExplorerDatabase(profileID: profileID, name: database),
+            name: ""
+        )
+        do {
+            let record = try await run { engine in
+                try engine.executeQuery(
+                    profileId: profileID,
+                    database: database,
+                    input: QueryInput(sql: sql, rowLimit: UInt32(clamping: rowLimit))
+                )
+            }
+            return try snapshot(from: record, table: syntheticTable)
+        } catch let error as ExplorerError {
+            throw queryError(error)
+        }
+    }
+
+    func completeSQL(
+        profileID: String,
+        database: String,
+        sql: String,
+        caret: Int
+    ) async throws -> [ExplorerSQLCompletion] {
+        let records = try await run { engine in
+            try engine.completeSql(
+                profileId: profileID,
+                database: database,
+                sqlText: sql,
+                caret: UInt64(clamping: caret)
+            )
+        }
+        return records.map { record in
+            let kind: ExplorerSQLCompletion.Kind = switch record.kind {
+            case .keyword: .keyword
+            case .table: .table
+            case .column: .column
+            }
+            return ExplorerSQLCompletion(kind: kind, label: record.label, detail: record.detail)
         }
     }
 
@@ -827,7 +990,7 @@ func filteredDatabases(
 ) -> ExplorerCatalogResult<ExplorerDatabase> {
     guard !query.isEmpty else { return catalog }
     return ExplorerCatalogResult(
-        items: catalog.items.filter { $0.name.localizedCaseInsensitiveContains(query) },
+        items: CatalogSearch.filter(catalog.items, name: \.name, query: query),
         // The original FFI cap describes the full catalog, not this local
         // filtered slice. It remains true so the UI never claims exhaustive
         // metadata when the server reported more than 5,000 databases.

@@ -5,6 +5,84 @@ import XCTest
 
 @MainActor
 final class TableGridRenderingTests: XCTestCase {
+    func testReadOnlyCellDoubleClickRoutesThroughGridToInspectorCallback() throws {
+        let snapshot = TableGridSnapshot(
+            columns: [ExplorerColumn(name: "name", type: "VARCHAR", isNullable: false)],
+            rows: [["Ada"]]
+        )
+        var inspectedCell: (Int, Int)?
+        let coordinator = TableGridView.Coordinator(
+            snapshot: snapshot,
+            onCellDoubleClick: { row, column in inspectedCell = (row, column) }
+        )
+        let tableView = NSTableView()
+        tableView.dataSource = coordinator
+        coordinator.installColumns(on: tableView)
+        let cell = try XCTUnwrap(
+            coordinator.tableView(tableView, viewFor: tableView.tableColumns[0], row: 0)
+                as? TableGridCellView
+        )
+        cell.frame = NSRect(x: 0, y: 0, width: 120, height: 24)
+        let event = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 2,
+            pressure: 1
+        ))
+
+        XCTAssertTrue(cell.hitTest(NSPoint(x: 1, y: 1)) === cell)
+        cell.mouseDown(with: event)
+
+        XCTAssertEqual(inspectedCell?.0, 0)
+        XCTAssertEqual(inspectedCell?.1, 0)
+        XCTAssertFalse(cell.gridTextField.isSelectable)
+    }
+
+    func testTableMouseDoubleClickRoutesToInspectorCallback() throws {
+        let snapshot = TableGridSnapshot(
+            columns: [ExplorerColumn(name: "name", type: "VARCHAR", isNullable: false)],
+            rows: [["Ada"]]
+        )
+        var inspectedCell: (Int, Int)?
+        let coordinator = TableGridView.Coordinator(
+            snapshot: snapshot,
+            onCellDoubleClick: { row, column in inspectedCell = (row, column) }
+        )
+        let tableView = CopyingTableView(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+        tableView.headerView = nil
+        tableView.rowHeight = 24
+        tableView.dataSource = coordinator
+        tableView.delegate = coordinator
+        tableView.doubleClickHandler = { row, column in
+            coordinator.activateCell(row: row, column: column)
+        }
+        coordinator.installColumns(on: tableView)
+        tableView.reloadData()
+        tableView.layoutSubtreeIfNeeded()
+        let rowRect = tableView.rect(ofRow: 0)
+        let event = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 10, y: rowRect.midY),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 2,
+            pressure: 1
+        ))
+
+        tableView.mouseDown(with: event)
+
+        XCTAssertEqual(inspectedCell?.0, 0)
+        XCTAssertEqual(inspectedCell?.1, 0)
+    }
+
     func testAppKitTableRendersBoundedDynamicRowsAndColumns() {
         let grid = TableGridSnapshot.sample
         let coordinator = TableGridView.Coordinator(snapshot: grid)

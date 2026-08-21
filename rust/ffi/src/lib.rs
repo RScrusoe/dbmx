@@ -8,16 +8,19 @@ use std::{
 };
 
 use my_dbms_connectors::{
+    completion::{self, CompletionKind, ReferencedTableColumns},
     ColumnDescription, ConnectorError, DatabaseExplorer, MySqlExplorer, TableCellValue,
     TableIndexDescription, TableOverview, TablePage, TableStats, MAX_LIST_RESULTS,
 };
 use my_dbms_domain::{
     AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
-    PrimaryKeyValue, SortDirection, TableBrowseRequest, TableFilter, TableSort, TlsMode,
+    PrimaryKeyValue, QueryRequest, SortDirection, TableBrowseRequest, TableFilter, TableSort,
+    TlsMode,
 };
 use my_dbms_persistence::{
     CachedColumn, CachedDatabaseCatalog, CachedTableCatalog, CleartextCredential,
-    ConnectionProfile, ConnectionProfileId, CredentialProfileId, PersistentStore,
+    ConnectionProfile, ConnectionProfileId, CredentialProfileId, PersistentStore, SettingKey,
+    SettingValue,
 };
 use tracing_subscriber::{
     filter::{LevelFilter, Targets},
@@ -391,6 +394,28 @@ pub struct CellReadInput {
     pub primary_key_values: Vec<PrimaryKeyValueInput>,
 }
 
+/// One bounded ad-hoc read query.
+#[derive(Clone, uniffi::Record)]
+pub struct QueryInput {
+    pub sql: String,
+    pub row_limit: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
+pub enum SqlCompletionKind {
+    Keyword,
+    Table,
+    Column,
+}
+
+/// One autocomplete suggestion for the SQL editor.
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct SqlCompletionRecord {
+    pub kind: SqlCompletionKind,
+    pub label: String,
+    pub detail: String,
+}
+
 /// A bounded database catalog snapshot with explicit truncation metadata.
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
 pub struct DatabaseCatalogRecord {
@@ -426,6 +451,10 @@ pub enum ExplorerError {
     ReadOnly,
     #[error("cell update request is invalid")]
     InvalidCellUpdate,
+    #[error("query is not a supported single read statement")]
+    InvalidQuery,
+    #[error("query result could not be decoded")]
+    QueryDecode,
 }
 
 /// Stateful native engine for the profile editor and table explorer.
@@ -441,6 +470,10 @@ pub struct ExplorerEngine {
 }
 
 const TABLE_SESSION_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+/// Completion resolves columns for at most this many referenced tables per
+/// request, keeping the worst case bounded for wide statements.
+const MAX_COMPLETION_REFERENCED_TABLES: usize = 8;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct TableSessionKey {
@@ -721,6 +754,33 @@ impl ExplorerEngine {
             .list()
             .map_err(|_| ExplorerError::Persistence)
             .map(|profiles| profiles.iter().map(profile_record).collect())
+    }
+
+    /// Reads one durable, non-secret application setting.
+    ///
+    /// Settings back small product preferences and the bounded tab-restore
+    /// snapshot. Values never include credentials or database contents.
+    pub fn read_app_setting(&self, key: String) -> Result<Option<String>, ExplorerError> {
+        validate_app_setting(&key, None)?;
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        store
+            .settings()
+            .read(&SettingKey::new(key))
+            .map(|value| value.map(|value| value.as_str().to_owned()))
+            .map_err(|_| ExplorerError::Persistence)
+    }
+
+    /// Writes one durable, non-secret application setting.
+    ///
+    /// Callers batch writes off the UI path; this method itself stays a single
+    /// short synchronous `SQLite` upsert on the engine executor.
+    pub fn write_app_setting(&self, key: String, value: String) -> Result<(), ExplorerError> {
+        validate_app_setting(&key, Some(&value))?;
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        store
+            .settings()
+            .write(&SettingKey::new(key), &SettingValue::new(value))
+            .map_err(|_| ExplorerError::Persistence)
     }
 
     /// Saves a profile and its cleartext local-prototype credential atomically.
@@ -1073,6 +1133,84 @@ impl ExplorerEngine {
                 .await
                 .map_err(|error| map_connector_error(&error))
         })
+    }
+
+    /// Executes one validated, bounded ad-hoc read statement and returns one
+    /// bounded page of typed cells. The engine rejects non-read statements
+    /// before any database work happens.
+    pub fn execute_query(
+        &self,
+        profile_id: String,
+        database: String,
+        input: QueryInput,
+    ) -> Result<TablePageRecord, ExplorerError> {
+        validate_profile_id(&profile_id)?;
+        let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(&profile_id)?;
+        let request = QueryRequest {
+            sql: input.sql,
+            row_limit: input.row_limit,
+        };
+        self.runtime.block_on(async {
+            explorer
+                .execute_query(&database, &request)
+                .await
+                .map(|page| table_page_record(page, pool_reused, connection_ms))
+                .map_err(|error| map_query_error(&error))
+        })
+    }
+
+    /// Computes Tier-2 autocomplete suggestions for the SQL editor: keywords,
+    /// tables from the active database catalog, and columns for the tables
+    /// referenced by the statement text. Column metadata resolves through the
+    /// durable schema cache; unknown or unresolvable tables contribute no
+    /// column suggestions instead of failing.
+    pub fn complete_sql(
+        &self,
+        profile_id: String,
+        database: String,
+        sql_text: String,
+        caret: u64,
+    ) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
+        validate_profile_id(&profile_id)?;
+        let references = completion::referenced_tables(&sql_text, MAX_COMPLETION_REFERENCED_TABLES);
+        let table_names: Vec<String> = self
+            .table_catalog(profile_id.clone(), database.clone(), false)?
+            .tables;
+        let mut resolved: Vec<ReferencedTableColumns> = Vec::with_capacity(references.len());
+        if !references.is_empty() {
+            let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+            for reference in references {
+                // An unresolvable table (renamed, dropped, or inaccessible)
+                // simply contributes no columns.
+                if let Ok(columns) =
+                    self.columns_for_table(&profile_id, &database, &reference.table, &explorer)
+                {
+                    resolved.push(ReferencedTableColumns {
+                        table: reference.table,
+                        alias: reference.alias,
+                        columns: columns
+                            .into_iter()
+                            .map(|column| (column.name, column.data_type))
+                            .collect(),
+                    });
+                }
+            }
+        }
+        let caret = usize::try_from(caret).unwrap_or(0);
+        Ok(
+            completion::complete(&sql_text, caret, &table_names, &resolved)
+                .into_iter()
+                .map(|item| SqlCompletionRecord {
+                    kind: match item.kind {
+                        CompletionKind::Keyword => SqlCompletionKind::Keyword,
+                        CompletionKind::Table => SqlCompletionKind::Table,
+                        CompletionKind::Column => SqlCompletionKind::Column,
+                    },
+                    label: item.label,
+                    detail: item.detail,
+                })
+                .collect(),
+        )
     }
 
     /// Fetches one bounded offset page with an optional validated sort and filter.
@@ -1663,6 +1801,21 @@ fn validate_session_id(session_id: &str) -> Result<(), ExplorerError> {
     }
 }
 
+const MAX_APP_SETTING_KEY_BYTES: usize = 128;
+const MAX_APP_SETTING_VALUE_BYTES: usize = 64 * 1024;
+
+fn validate_app_setting(key: &str, value: Option<&str>) -> Result<(), ExplorerError> {
+    if key.is_empty() || key.len() > MAX_APP_SETTING_KEY_BYTES || key.contains('\0') {
+        return Err(ExplorerError::InvalidProfile);
+    }
+    if let Some(value) = value {
+        if value.len() > MAX_APP_SETTING_VALUE_BYTES || value.contains('\0') {
+            return Err(ExplorerError::InvalidProfile);
+        }
+    }
+    Ok(())
+}
+
 fn validate_database_name(database: &str) -> Result<(), ExplorerError> {
     if database.is_empty()
         || database.len() > 64
@@ -1930,6 +2083,19 @@ fn map_connector_error(error: &ConnectorError) -> ExplorerError {
     }
 }
 
+fn map_query_error(error: &ConnectorError) -> ExplorerError {
+    match error {
+        ConnectorError::OperationTimedOut { .. } => ExplorerError::OperationTimedOut,
+        ConnectorError::InvalidQuery | ConnectorError::BoundExceeded { .. } => {
+            ExplorerError::InvalidQuery
+        }
+        ConnectorError::CellDecode | ConnectorError::TableHasNoColumns => {
+            ExplorerError::QueryDecode
+        }
+        _ => ExplorerError::Explorer,
+    }
+}
+
 fn map_cell_update_error(error: &ConnectorError) -> ExplorerError {
     match error {
         ConnectorError::OperationTimedOut { .. } => ExplorerError::OperationTimedOut,
@@ -1949,25 +2115,37 @@ fn map_connection_error(error: &ConnectorError) -> ExplorerError {
     }
 }
 
-/// Filters a cached, full database catalog the same way the live `MySQL`
-/// `LIKE CONCAT('%', ?, '%')` query does: a case-insensitive substring match,
-/// preserving the cached catalog's ascending name order, then bounded and
-/// truncated the same way the live query results are. `has_more` also
-/// carries forward the cached catalog's own truncation, since a truncated
-/// cache cannot rule out further matches beyond what it holds.
+/// Filters a cached, full database catalog locally: whitespace-separated
+/// query tokens must each appear case-insensitively in order ("nor mul"
+/// matches `north_multitenant`), names starting with the whole query rank
+/// first, then earliest first-token hit, then original catalog order. The
+/// result is bounded and truncated the same way live catalog results are.
+/// `has_more` also carries forward the cached catalog's own truncation,
+/// since a truncated cache cannot rule out further matches beyond what it
+/// holds.
 fn filter_database_catalog(
     catalog: &CachedDatabaseCatalog,
     search: Option<&str>,
 ) -> DatabaseCatalogRecord {
     let limit = MAX_LIST_RESULTS as usize;
-    let mut matches: Vec<String> = match search.filter(|value| !value.is_empty()) {
+    let trimmed = search.map(str::trim).filter(|value| !value.is_empty());
+    let mut matches: Vec<String> = match trimmed {
         Some(search) => {
-            let needle = search.to_lowercase();
-            catalog
+            let lowered_query = search.to_lowercase();
+            let tokens: Vec<&str> = lowered_query.split_whitespace().collect();
+            let mut ranked: Vec<(usize, usize, &str)> = catalog
                 .databases
                 .iter()
-                .filter(|name| name.to_lowercase().contains(&needle))
-                .cloned()
+                .enumerate()
+                .filter_map(|(index, name)| {
+                    catalog_search_rank(name, &tokens, &lowered_query)
+                        .map(|rank| (rank, index, name.as_str()))
+                })
+                .collect();
+            ranked.sort_by_key(|(rank, index, _)| (*rank, *index));
+            ranked
+                .into_iter()
+                .map(|(_, _, name)| name.to_owned())
                 .collect()
         }
         None => catalog.databases.clone(),
@@ -1978,6 +2156,21 @@ fn filter_database_catalog(
         databases: matches,
         has_more,
     }
+}
+
+/// Returns a sort rank (lower sorts first) when every token appears in the
+/// lowered name left-to-right, or `None` when any token is missing.
+fn catalog_search_rank(lowered_name: &str, tokens: &[&str], lowered_query: &str) -> Option<usize> {
+    let mut cursor = 0usize;
+    let mut first_index = None;
+    for token in tokens {
+        let found = lowered_name[cursor..].find(token)?;
+        let absolute = cursor + found;
+        first_index.get_or_insert(absolute);
+        cursor = absolute + token.len();
+    }
+    let tier = usize::from(!lowered_name.starts_with(lowered_query));
+    Some(tier * 1_000_000 + first_index?)
 }
 
 fn log_database_catalog_result(
@@ -2058,6 +2251,8 @@ const fn explorer_error_kind(error: &ExplorerError) -> &'static str {
         ExplorerError::Initialization => "initialization",
         ExplorerError::ReadOnly => "read_only",
         ExplorerError::InvalidCellUpdate => "invalid_cell_update",
+        ExplorerError::InvalidQuery => "invalid_query",
+        ExplorerError::QueryDecode => "query_decode",
     }
 }
 
@@ -2118,13 +2313,14 @@ uniffi::setup_scaffolding!();
 #[cfg(test)]
 mod tests {
     use super::{
-        browse_request, engine_health_for_version, explorer_error_kind, page_for_known_schema,
-        profile_from_input, table_overview_record, table_schema_generation, test_draft_connection,
-        BrowsePageSize, CellUpdateInput, ColumnDescription, ConnectionProfileInput, EngineHealth,
-        EngineHealthError, EngineStatus, ExplorerEngine, ExplorerError, PrimaryKeyValueInput,
-        ProfileAccessMode, ProfileTlsMode, TableBrowseInput, TableCellRecord, TableFilterInput,
-        TableFilterOperator, TablePageRecord, TableSessionCache, TableSessionKey,
-        TableSortDirection, TableSortInput,
+        browse_request, engine_health_for_version, explorer_error_kind, filter_database_catalog,
+        page_for_known_schema, profile_from_input, table_overview_record, table_schema_generation,
+        test_draft_connection, BrowsePageSize, CachedDatabaseCatalog, CellUpdateInput,
+        ColumnDescription, ConnectionProfileInput, EngineHealth, EngineHealthError, EngineStatus,
+        ExplorerEngine, ExplorerError, PrimaryKeyValueInput, ProfileAccessMode, ProfileTlsMode,
+        TableBrowseInput, TableCellRecord, TableFilterInput, TableFilterOperator, TablePageRecord,
+        TableSessionCache, TableSessionKey, TableSortDirection, TableSortInput,
+        MAX_APP_SETTING_VALUE_BYTES,
     };
 
     #[test]
@@ -2135,6 +2331,67 @@ mod tests {
                 status: EngineStatus::Ready,
                 version: "1.2.3".to_owned(),
             }
+        );
+    }
+
+    fn catalog(names: &[&str]) -> CachedDatabaseCatalog {
+        CachedDatabaseCatalog {
+            databases: names.iter().map(|name| (*name).to_owned()).collect(),
+            has_more: false,
+        }
+    }
+
+    #[test]
+    fn catalog_filter_supports_ordered_token_queries() {
+        let cached = catalog(&["north_multitenant", "background_workflow", "system"]);
+        assert_eq!(
+            filter_database_catalog(&cached, Some("nor mul")).databases,
+            vec!["north_multitenant"]
+        );
+        assert_eq!(
+            filter_database_catalog(&cached, Some("BACK\twork")).databases,
+            vec!["background_workflow"]
+        );
+        assert_eq!(
+            filter_database_catalog(&cached, Some("mul nor")).databases,
+            Vec::<String>::new(),
+            "reversed tokens must not match"
+        );
+    }
+
+    #[test]
+    fn catalog_filter_ranks_starting_matches_first() {
+        let cached = catalog(&[
+            "tenant_north_multitenant",
+            "north_multitenant",
+            "multitenant_prod",
+        ]);
+        assert_eq!(
+            filter_database_catalog(&cached, Some("multi")).databases,
+            vec![
+                "multitenant_prod",
+                "north_multitenant",
+                "tenant_north_multitenant"
+            ],
+            "prefix matches first, then earliest first-token hit"
+        );
+    }
+
+    #[test]
+    fn catalog_filter_preserves_order_for_empty_and_unranked_matches() {
+        let cached = catalog(&["tenant_b", "tenant_a"]);
+        assert_eq!(
+            filter_database_catalog(&cached, None).databases,
+            vec!["tenant_b", "tenant_a"]
+        );
+        assert_eq!(
+            filter_database_catalog(&cached, Some("   ")).databases,
+            vec!["tenant_b", "tenant_a"]
+        );
+        assert_eq!(
+            filter_database_catalog(&cached, Some("tenant")).databases,
+            vec!["tenant_b", "tenant_a"],
+            "equal ranks keep catalog order"
         );
     }
 
@@ -2429,6 +2686,53 @@ mod tests {
                 .expect("cache read should succeed"),
             None
         );
+    }
+
+    #[test]
+    fn app_settings_round_trip_and_reject_oversized_values() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+
+        assert_eq!(
+            engine
+                .read_app_setting("startup.mode".to_owned())
+                .expect("missing setting reads as none"),
+            None
+        );
+
+        engine
+            .write_app_setting("startup.mode".to_owned(), "resume".to_owned())
+            .expect("setting write should succeed");
+        engine
+            .write_app_setting("session.tabs".to_owned(), "[]".to_owned())
+            .expect("second setting write should succeed");
+        assert_eq!(
+            engine
+                .read_app_setting("startup.mode".to_owned())
+                .expect("setting read should succeed"),
+            Some("resume".to_owned())
+        );
+        assert_eq!(
+            engine
+                .read_app_setting("session.tabs".to_owned())
+                .expect("setting read should succeed"),
+            Some("[]".to_owned())
+        );
+
+        let oversized = "x".repeat(MAX_APP_SETTING_VALUE_BYTES + 1);
+        assert!(engine
+            .write_app_setting("session.tabs".to_owned(), oversized)
+            .is_err());
+        assert!(engine
+            .write_app_setting(String::new(), "v".to_owned())
+            .is_err());
     }
 
     #[test]

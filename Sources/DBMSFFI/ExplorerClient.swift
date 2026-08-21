@@ -194,12 +194,29 @@ public struct ExplorerTableIndex: Identifiable, Sendable, Equatable {
         self.isPrimary = isPrimary
         self.indexType = indexType
     }
-
     public var id: String { name }
 }
 
-public struct ExplorerTableStats: Sendable, Equatable {
-    public let engine: String?
+/// One SQL autocomplete suggestion.
+public struct ExplorerSQLCompletion: Sendable, Equatable, Hashable {
+    public enum Kind: Sendable, Equatable, Hashable {
+        case keyword
+        case table
+        case column
+    }
+
+    public let kind: Kind
+    public let label: String
+    public let detail: String
+
+    public init(kind: Kind, label: String, detail: String) {
+        self.kind = kind
+        self.label = label
+        self.detail = detail
+    }
+}
+
+public struct ExplorerTableStats: Sendable, Equatable {    public let engine: String?
     public let collation: String?
     public let comment: String?
     public let estimatedRows: UInt64?
@@ -376,6 +393,26 @@ public struct ExplorerTableSnapshot: Sendable, Equatable {
         self.offset = offset
         self.hasMore = hasMore
         self.loadedAt = loadedAt
+    }
+
+    /// Returns the same bounded page with one visible cell replaced locally.
+    ///
+    /// Cell writes invalidate the retained Rust page cache, but the UI should
+    /// not blank or reload the whole page while that write is in flight. The
+    /// next explicit refresh (or revisit after cache invalidation) still
+    /// obtains authoritative server values.
+    public func replacingCell(row: Int, column: Int, with value: String?) -> ExplorerTableSnapshot {
+        guard cells.indices.contains(row), cells[row].indices.contains(column) else { return self }
+        var updatedCells = cells
+        updatedCells[row][column] = value == nil ? .null : .text(value ?? "", truncated: false)
+        return ExplorerTableSnapshot(
+            table: table,
+            columns: columns,
+            cells: updatedCells,
+            offset: offset,
+            hasMore: hasMore,
+            loadedAt: .now
+        )
     }
 
     private static func cellFromDisplayText(_ value: String) -> ExplorerTableCell {
@@ -740,6 +777,27 @@ public protocol ExplorerClient: Sendable {
     ) async throws -> String?
     func overview(table: ExplorerTable) async throws -> ExplorerTableOverview
     func createTableSQL(table: ExplorerTable) async throws -> String
+    /// Executes one validated, bounded ad-hoc read statement against the
+    /// table's database and returns one bounded result snapshot.
+    func executeQuery(
+        profileID: String,
+        database: String,
+        sql: String,
+        rowLimit: Int
+    ) async throws -> ExplorerTableSnapshot
+    /// Computes schema-aware SQL suggestions for the editor at `caret`
+    /// (a UTF-8 byte offset into `sql`).
+    func completeSQL(
+        profileID: String,
+        database: String,
+        sql: String,
+        caret: Int
+    ) async throws -> [ExplorerSQLCompletion]
+    /// Reads one durable, non-secret application setting. `nil` means unset.
+    func readAppSetting(key: String) async throws -> String?
+    /// Persists one durable, non-secret application setting. Callers batch
+    /// writes off the UI path.
+    func writeAppSetting(key: String, value: String) async throws
 }
 
 public extension ExplorerClient {
@@ -810,4 +868,26 @@ public extension ExplorerClient {
     func createTableSQL(table: ExplorerTable) async throws -> String {
         throw ExplorerClientError.bindingsUnavailable
     }
+
+    func executeQuery(
+        profileID: String,
+        database: String,
+        sql: String,
+        rowLimit: Int
+    ) async throws -> ExplorerTableSnapshot {
+        throw ExplorerClientError.bindingsUnavailable
+    }
+
+    func completeSQL(
+        profileID: String,
+        database: String,
+        sql: String,
+        caret: Int
+    ) async throws -> [ExplorerSQLCompletion] {
+        throw ExplorerClientError.bindingsUnavailable
+    }
+
+    func readAppSetting(key: String) async throws -> String? { nil }
+
+    func writeAppSetting(key: String, value: String) async throws {}
 }

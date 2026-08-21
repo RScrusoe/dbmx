@@ -1,4 +1,5 @@
 import Combine
+import DBMSDomain
 import DBMSFFI
 import Foundation
 import OSLog
@@ -254,6 +255,36 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
         selectedTable = table
     }
 
+    /// Waits for the in-flight database catalog load, if any. Used by session
+    /// restoration after it has already kicked off the load.
+    func waitForDatabaseCatalog() async {
+        await databaseSearchTask?.value
+    }
+
+    /// Waits for the in-flight table catalog load, if any.
+    func waitForTableCatalog() async {
+        await tableListTask?.value
+    }
+
+    /// Selects a restored database by name once its catalog has loaded.
+    /// Returns false when the database no longer exists on the server.
+    func selectDatabase(named name: String) -> Bool {
+        guard case let .loaded(databases) = databasesState,
+              let database = databases.first(where: { $0.name == name })
+        else { return false }
+        select(database: database)
+        return true
+    }
+
+    /// Remembers a restored table by name once its catalog has loaded.
+    func selectTable(named name: String) -> ExplorerTable? {
+        guard case let .loaded(tables) = tablesState,
+              let table = tables.first(where: { $0.name == name })
+        else { return nil }
+        rememberSelectedTable(table)
+        return table
+    }
+
     func markConnected() {
         connectionStatus = .connected
     }
@@ -264,9 +295,7 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
 
     public var filteredTables: [ExplorerTable] {
         guard case let .loaded(tables) = tablesState else { return [] }
-        let query = tableSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return tables }
-        return tables.filter { $0.name.localizedCaseInsensitiveContains(query) }
+        return CatalogSearch.filter(tables, name: \.name, query: tableSearchText)
     }
 
     public func title(profiles: [ExplorerProfile]) -> String {
@@ -284,7 +313,9 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
 }
 
 /// Global profile/editor state plus a bounded set of independent process-only
-/// investigation contexts. No tab state is written to SQLite.
+/// investigation contexts. Tab navigation identity is persisted as one
+/// bounded JSON setting behind a debounce (see `SavedSession`); row pages,
+/// filters, and sort stay process-only.
 public struct ExplorerFilterRow: Identifiable, Sendable, Equatable {
     public let id: UUID
     public var isEnabled: Bool
@@ -310,7 +341,7 @@ public struct ExplorerFilterRow: Identifiable, Sendable, Equatable {
 @MainActor
 public final class ExplorerViewModel: ObservableObject {
     public static let defaultPageSize: ExplorerBrowsePageSize = .twentyFive
-    public static let maximumContextCount = 8
+    public nonisolated static let maximumContextCount = 8
 
     @Published public private(set) var profiles: [ExplorerProfile] = []
     @Published public private(set) var profilesState: ExplorerLoadState<[ExplorerProfile]> = .idle
@@ -340,10 +371,22 @@ public final class ExplorerViewModel: ObservableObject {
     private var activeContextSubscription: AnyCancellable?
     private var pageTask: Task<Void, Never>?
     private var overviewTask: Task<Void, Never>?
+    private var queryTask: Task<Void, Never>?
     private var completeTableExportTask: Task<Void, Never>?
     private var cellUpdateGeneration = 0
     private var activeFilters: [ExplorerTableFilter] = []
     private var lastBrowseAttempt: BrowseAttempt?
+    @Published public private(set) var tableNavigationHistory = TableNavigationHistory()
+    /// Per-profile, per-database MRU of table names. Names resolve against the
+    /// loaded catalog for display; stale names simply disappear until pruned.
+    @Published public private(set) var recentTableNames: [RecentTablesKey: [String]] = [:]
+    private var recentTablesSaveTask: Task<Void, Never>?
+    private var lastTableLocation: TableHistoryEntry?
+    private var isNavigatingTableHistory = false
+    private var sessionSaveTask: Task<Void, Never>?
+    private var lastPersistedSession: SavedSession?
+    private var isRestoringSession = false
+    static let sessionSaveDebounceNanoseconds: UInt64 = 400_000_000
 
     private struct BrowseAttempt: Equatable {
         let table: ExplorerTable
@@ -363,7 +406,9 @@ public final class ExplorerViewModel: ObservableObject {
     deinit {
         pageTask?.cancel()
         overviewTask?.cancel()
+        queryTask?.cancel()
         completeTableExportTask?.cancel()
+        recentTablesSaveTask?.cancel()
     }
 
     public var activeContext: ExplorerContextViewModel {
@@ -438,6 +483,73 @@ public final class ExplorerViewModel: ObservableObject {
         activateContext(contexts[(index - 1 + contexts.count) % contexts.count].id)
     }
 
+    // MARK: Back/forward table navigation
+
+    public var canGoToPreviousTable: Bool { tableNavigationHistory.canGoBack }
+    public var canGoToNextTable: Bool { tableNavigationHistory.canGoForward }
+
+    /// Moves one step back through visited table views. Restores the
+    /// destination's retained session snapshot; never re-applies filters or
+    /// re-runs a query. No-op at the oldest entry.
+    public func goToPreviousTable() {
+        navigateTableHistory(direction: .backward)
+    }
+
+    /// Mirror of `goToPreviousTable` one step forward. No-op at the newest
+    /// entry.
+    public func goToNextTable() {
+        navigateTableHistory(direction: .forward)
+    }
+
+    private enum TableHistoryDirection {
+        case backward
+        case forward
+    }
+
+    private func navigateTableHistory(direction: TableHistoryDirection) {
+        guard !isNavigatingTableHistory else { return }
+        let current = lastTableLocation
+        let destination: TableHistoryEntry?
+        if direction == .backward {
+            destination = tableNavigationHistory.stepBack(current: current) {
+                self.isReachableTableHistoryDestination($0)
+            }
+        } else {
+            destination = tableNavigationHistory.stepForward(current: current) {
+                self.isReachableTableHistoryDestination($0)
+            }
+        }
+        guard let destination else { return }
+        performTableHistoryJump(to: destination)
+    }
+
+    private func isReachableTableHistoryDestination(_ entry: TableHistoryEntry) -> Bool {
+        guard let context = contexts.first(where: { $0.id == entry.contextID }) else { return false }
+        return context.selectedDatabase == entry.table.database
+    }
+
+    private func performTableHistoryJump(to destination: TableHistoryEntry) {
+        isNavigatingTableHistory = true
+        defer { isNavigatingTableHistory = false }
+        if destination.contextID != activeContextID {
+            activateContext(destination.contextID)
+        }
+        if activeContext.selectedTable != destination.table {
+            select(table: destination.table)
+        }
+    }
+
+    /// Single choke point for "a table became the visible browse view". Records
+    /// history transitions between different tables and keeps the last-viewed
+    /// location fresh for whichever tab showed it.
+    private func noteVisibleTableChange(to table: ExplorerTable) {
+        let entry = TableHistoryEntry(contextID: activeContextID, table: table)
+        if !isNavigatingTableHistory {
+            tableNavigationHistory.recordVisit(entry, comingFrom: lastTableLocation)
+        }
+        lastTableLocation = entry
+    }
+
     public func closeContext(_ id: UUID) {
         guard let index = contexts.firstIndex(where: { $0.id == id }) else { return }
         let wasActive = activeContextID == id
@@ -457,6 +569,7 @@ public final class ExplorerViewModel: ObservableObject {
         }
         if wasActive { resetActiveBrowse() }
         observeActiveContext()
+        tableNavigationHistory.pruneContexts(notIn: Set(contexts.map(\.id)))
         if wasActive { restoreActiveTable() }
         Self.logger.notice("tab_close count=\(self.contexts.count, privacy: .public)")
     }
@@ -535,6 +648,8 @@ public final class ExplorerViewModel: ObservableObject {
             try await client.delete(profileID: profile.id)
             if activeContext.selectedProfileID == profile.id { resetActiveBrowse() }
             for context in contexts where context.selectedProfileID == profile.id { context.resetSelection() }
+            recentTableNames = recentTableNames.filter { $0.key.profileID != profile.id }
+            scheduleRecentTablesSave()
             await loadProfiles()
             profileActionState = .succeeded("Deleted \(profile.name).")
         } catch { profileActionState = .failed(message(for: error)) }
@@ -570,10 +685,15 @@ public final class ExplorerViewModel: ObservableObject {
     public var filterOperator: ExplorerTableFilterOperator { filterRows.first?.operator ?? .contains }
     public var filterValue: String { filterRows.first?.value ?? "" }
 
-    public func select(profile: ExplorerProfile) { resetActiveBrowse(); activeContext.select(profile: profile) }
+    public func select(profile: ExplorerProfile) {
+        resetActiveBrowse()
+        activeContext.select(profile: profile)
+        scheduleSessionSave()
+    }
     public func clearActiveContextSelection() {
         resetActiveBrowse()
         activeContext.resetSelection()
+        scheduleSessionSave()
     }
     public func startDatabaseSearch(refresh: Bool, debounce: Bool = false) { activeContext.startDatabaseSearch(refresh: refresh, debounce: debounce) }
     public func reloadDatabases() {
@@ -597,6 +717,7 @@ public final class ExplorerViewModel: ObservableObject {
         }
         resetActiveBrowse()
         activeContext.select(database: database)
+        scheduleSessionSave()
         Self.logger.notice("context_stage database_selected")
     }
     public func loadTables(in database: ExplorerDatabase, refresh: Bool) {
@@ -609,7 +730,68 @@ public final class ExplorerViewModel: ObservableObject {
         selectedTable = table
         tableOverviewState = .idle
         activeContext.rememberSelectedTable(table)
+        noteVisibleTableChange(to: table)
+        recordRecentTable(table)
+        scheduleSessionSave()
         loadTableSession(table: table)
+    }
+
+    // MARK: Recent tables
+
+    public static let maximumRecentTablesPerDatabase = 3
+
+    /// The active database's recent tables resolved against the loaded
+    /// catalog, most recent first. Names missing from the catalog are skipped.
+    public var recentTables: [ExplorerTable] {
+        guard
+            let profileID = selectedProfileID,
+            let database = selectedDatabase,
+            case let .loaded(tables) = tablesState,
+            let names = recentTableNames[RecentTablesKey(profileID: profileID, databaseName: database.name)]
+        else { return [] }
+        return names.compactMap { name in tables.first(where: { $0.name == name }) }
+    }
+
+    private func recordRecentTable(_ table: ExplorerTable) {
+        guard let profileID = selectedProfileID else { return }
+        let key = RecentTablesKey(profileID: profileID, databaseName: table.database.name)
+        var names = recentTableNames[key] ?? []
+        if case let .loaded(tables) = tablesState {
+            names = names.filter { name in tables.contains(where: { $0.name == name }) }
+        }
+        names.removeAll { $0 == table.name }
+        names.insert(table.name, at: 0)
+        if names.count > Self.maximumRecentTablesPerDatabase {
+            names.removeLast(names.count - Self.maximumRecentTablesPerDatabase)
+        }
+        recentTableNames[key] = names
+        scheduleRecentTablesSave()
+    }
+
+    public func loadRecentTables() async {
+        guard let json = try? await client.readAppSetting(key: AppSettingKey.recentTables),
+              let stored = RecentTablesSnapshot.decode(json)
+        else { return }
+        recentTableNames = Dictionary(
+            uniqueKeysWithValues: stored.entries.map { entry in
+                (RecentTablesKey(profileID: entry.profileID, databaseName: entry.databaseName), entry.tableNames)
+            }
+        )
+    }
+
+    private func scheduleRecentTablesSave() {
+        recentTablesSaveTask?.cancel()
+        recentTablesSaveTask = Task { [weak self, client] in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled, let self else { return }
+            let snapshot = RecentTablesSnapshot(
+                entries: self.recentTableNames.map { key, names in
+                    RecentTablesEntry(profileID: key.profileID, databaseName: key.databaseName, tableNames: names)
+                }
+            )
+            guard let json = snapshot.encodedJSON() else { return }
+            try? await client.writeAppSetting(key: AppSettingKey.recentTables, value: json)
+        }
     }
 
     /// Loads bounded table metadata separately from the paginated row page.
@@ -639,6 +821,66 @@ public final class ExplorerViewModel: ObservableObject {
     /// context-menu action without changing the active browse workspace.
     public func createTableSQL(for table: ExplorerTable) async throws -> String {
         try await client.createTableSQL(table: table)
+    }
+
+    // MARK: Query tab
+
+    /// The last SQL text submitted for execution. The editor owns the live
+    /// text; the view model keeps only what it needs to supersede stale runs.
+    @Published public private(set) var runningQuerySQL: String?
+    @Published public private(set) var queryState: ExplorerLoadState<ExplorerTableSnapshot> = .idle
+
+    private var queryGeneration = 0
+
+    public var canRunQuery: Bool { selectedProfileID != nil && selectedDatabase != nil }
+
+    /// Executes one bounded read query against the active database. A newer
+    /// run supersedes an older in-flight one; browse state is untouched.
+    public func runQuery(sql: String, rowLimit: Int) {
+        guard let database = selectedDatabase, canRunQuery else { return }
+        queryTask?.cancel()
+        queryGeneration &+= 1
+        let generation = queryGeneration
+        runningQuerySQL = sql
+        queryState = .loading
+        let profileID = selectedProfileID ?? ""
+        queryTask = Task { [weak self, client] in
+            guard let self else { return }
+            do {
+                let snapshot = try await client.executeQuery(
+                    profileID: profileID,
+                    database: database.name,
+                    sql: sql,
+                    rowLimit: rowLimit
+                )
+                guard !Task.isCancelled, generation == self.queryGeneration else { return }
+                self.queryState = snapshot.cells.isEmpty ? .empty : .loaded(snapshot)
+            } catch {
+                guard !Task.isCancelled, generation == self.queryGeneration else { return }
+                self.queryState = .failed(self.message(for: error))
+            }
+        }
+    }
+
+    /// Fetches schema-aware suggestions for the editor. Thin passthrough so
+    /// fixture clients and tests can intercept it.
+    public func completions(
+        profileID: String,
+        database: String,
+        sql: String,
+        caretUTF8Offset: Int
+    ) async throws -> [ExplorerSQLCompletion] {
+        try await client.completeSQL(
+            profileID: profileID,
+            database: database,
+            sql: sql,
+            caret: caretUTF8Offset
+        )
+    }
+
+    public func cancelQuery() {
+        queryTask?.cancel()
+        if case .loading = queryState { queryState = .idle }
     }
 
     /// Exports every row using bounded pages and a temporary destination file.
@@ -714,13 +956,11 @@ public final class ExplorerViewModel: ObservableObject {
             try await client.updateCell(table: table, sessionID: sessionID, command: command)
             guard !Task.isCancelled, updateGeneration == cellUpdateGeneration, selectedTable == table else { return false }
             cellEditState = .succeeded("Updated \(command.targetColumn).")
-            // A successful mutation is an explicit reason to bypass the
-            // retained page and atomically replace it with server truth.
-            loadPage(
-                table: table,
-                request: browseRequest(offset: snapshot.offset),
-                refresh: true
-            )
+            // Keep the current page visible and update only the edited cell.
+            // The connector has already invalidated the retained server page;
+            // an explicit refresh or a later revisit will fetch server truth
+            // without making Save look like a full-table reload.
+            tableState = .loaded(snapshot.replacingCell(row: row, column: column, with: newValue))
             return true
         } catch is CancellationError {
             return false
@@ -883,6 +1123,136 @@ public final class ExplorerViewModel: ObservableObject {
     private func observeActiveContext() {
         activeContextSubscription = activeContext.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         objectWillChange.send()
+        scheduleSessionSave()
+    }
+
+    // MARK: Session persistence and restore
+
+    /// The startup behavior shown in Settings. Defaults to `.resume` until a
+    /// stored preference says otherwise.
+    @Published public private(set) var startupMode: StartupMode = .standard
+    private var startupModeSaveTask: Task<Void, Never>?
+
+    /// Loads the stored startup-mode preference once for the Settings pane.
+    public func loadStartupModePreference() async {
+        guard let stored = try? await client.readAppSetting(key: AppSettingKey.startupMode) else { return }
+        if let mode = StartupMode(rawValue: stored) { startupMode = mode }
+    }
+
+    /// Persists the startup mode behind a short debounce so rapid toggles in
+    /// Settings coalesce into one background write.
+    public func setStartupMode(_ mode: StartupMode) {
+        guard startupMode != mode else { return }
+        startupMode = mode
+        startupModeSaveTask?.cancel()
+        startupModeSaveTask = Task { [client] in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            try? await client.writeAppSetting(key: AppSettingKey.startupMode, value: mode.rawValue)
+        }
+    }
+
+    /// Serializes the navigation identity of every tab. Row data, filters,
+    /// sort, and page state are intentionally excluded: restored tabs always
+    /// re-query fresh server data.
+    private func currentSavedSession() -> SavedSession {
+        let tabs = contexts.map { context in
+            SavedSessionTab(
+                profileID: context.selectedProfileID ?? "",
+                databaseName: context.selectedDatabase?.name,
+                tableName: context.selectedTable?.name
+            )
+        }
+        let activeIndex = contexts.firstIndex(where: { $0.id == activeContextID }) ?? 0
+        return SavedSession(tabs: tabs, activeTabIndex: activeIndex)
+    }
+
+    /// Coalesces rapid navigation changes into one eventual background write.
+    /// This never blocks the UI path; an immediate quit may lose the final
+    /// write by design.
+    func scheduleSessionSave() {
+        guard !isRestoringSession else { return }
+        sessionSaveTask?.cancel()
+        sessionSaveTask = Task { [weak self, client] in
+            try? await Task.sleep(nanoseconds: Self.sessionSaveDebounceNanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            let session = self.currentSavedSession()
+            guard session != self.lastPersistedSession else { return }
+            self.lastPersistedSession = session
+            guard let json = session.encodedJSON() else { return }
+            try? await client.writeAppSetting(key: AppSettingKey.savedSession, value: json)
+        }
+    }
+
+    /// Restores the previous session's tabs when startup mode is `resume`
+    /// (the default). Connections, catalogs, and table pages are re-fetched
+    /// from the server, so no stale records are ever displayed.
+    public func restoreLastSessionIfEnabled() async {
+        let storedMode = try? await client.readAppSetting(key: AppSettingKey.startupMode)
+        let mode = storedMode.flatMap(StartupMode.init(rawValue:)) ?? StartupMode.standard
+        guard mode == .resume else { return }
+        guard let json = try? await client.readAppSetting(key: AppSettingKey.savedSession),
+              let saved = SavedSession.decode(json)
+        else { return }
+
+        isRestoringSession = true
+        defer {
+            isRestoringSession = false
+            lastPersistedSession = currentSavedSession()
+            scheduleSessionSave()
+        }
+
+        Self.logger.notice("session_restore tabs=\(saved.tabs.count, privacy: .public)")
+        let restored = saved.tabs.map { tab in
+            restoredContext(for: tab)
+        }
+        contexts = restored
+        activeContextID = restored[saved.activeTabIndex].id
+        resetActiveBrowse()
+        observeActiveContext()
+
+        for (index, context) in restored.enumerated() where !saved.tabs[index].isBlank {
+            await restore(tab: saved.tabs[index], into: context, isActive: index == saved.activeTabIndex)
+        }
+    }
+
+    private func restoredContext(for tab: SavedSessionTab) -> ExplorerContextViewModel {
+        let context = ExplorerContextViewModel(client: client)
+        context.updateProfiles(profiles)
+        if let profile = profiles.first(where: { $0.id == tab.profileID }) {
+            context.select(profile: profile, force: true)
+        } else {
+            context.prepareBlankContext()
+        }
+        return context
+    }
+
+    /// Reconnects one restored tab: waits for its already-started catalog
+    /// loads, then re-selects the saved database and table. All tabs' network
+    /// work overlaps because each context started fetching when it was built.
+    private func restore(tab: SavedSessionTab, into context: ExplorerContextViewModel, isActive: Bool) async {
+        await context.waitForDatabaseCatalog()
+        guard context.selectDatabase(named: tab.databaseName ?? "") else { return }
+        await context.waitForTableCatalog()
+        guard let table = context.selectTable(named: tab.tableName ?? "") else { return }
+        if isActive {
+            // Loads the page through the normal retained-session path; the
+            // Rust session cache is empty after a restart, so this runs a
+            // fresh query.
+            restoreActiveTable()
+        } else {
+            warmRestoredTable(table: table, contextID: context.id)
+        }
+    }
+
+    /// Pre-runs a restored background tab's first page through its Rust
+    /// session so switching to it later needs no refetch.
+    private func warmRestoredTable(table: ExplorerTable, contextID: UUID) {
+        let sessionID = contextID.uuidString
+        let request = ExplorerTableBrowseRequest(offset: 0, pageSize: Self.defaultPageSize)
+        Task { [client] in
+            _ = try? await client.browse(table: table, request: request, sessionID: sessionID, refresh: false)
+        }
     }
 
     private func loadPage(table: ExplorerTable, request: ExplorerTableBrowseRequest, refresh: Bool) {
@@ -907,7 +1277,9 @@ public final class ExplorerViewModel: ObservableObject {
                 self.installDefaultFilterRowIfNeeded(columns: snapshot.columns)
             } catch {
                 guard !Task.isCancelled, self.selectedTable == table else { return }
-                self.activeContext.markDisconnected()
+                if let clientError = error as? ExplorerClientError, case .connection = clientError {
+                    self.activeContext.markDisconnected()
+                }
                 self.tableState = .failed(self.message(for: error))
             }
         }
@@ -953,6 +1325,7 @@ public final class ExplorerViewModel: ObservableObject {
     private func restoreActiveTable() {
         guard let table = activeContext.selectedTable, table.database == activeContext.selectedDatabase else { return }
         selectedTable = table
+        noteVisibleTableChange(to: table)
         loadTableSession(table: table)
     }
 
@@ -992,7 +1365,9 @@ public final class ExplorerViewModel: ObservableObject {
                 self.installDefaultFilterRowIfNeeded(columns: snapshot.columns)
             } catch {
                 guard !Task.isCancelled, self.selectedTable == table else { return }
-                self.activeContext.markDisconnected()
+                if let clientError = error as? ExplorerClientError, case .connection = clientError {
+                    self.activeContext.markDisconnected()
+                }
                 self.tableState = .failed(self.message(for: error))
             }
         }

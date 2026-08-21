@@ -46,9 +46,14 @@ struct CellValueEditorSheet: View {
         self.onSave = onSave
         let initialMode: CellValueEditorMode = CellEditorSupport.isJSON(value) ? .json : .text
         _mode = State(initialValue: initialMode)
+        // Show the value already present in the grid immediately. A large
+        // value may be only a bounded preview, but an empty editor is much
+        // worse: it hides useful content while the complete-value read is in
+        // flight and leaves nothing to inspect if that read fails.
         _editorText = State(initialValue: initialMode == .json
             ? CellEditorSupport.prettyPrintedJSON(value) ?? value
             : value)
+        _isLoadingFullValue = State(initialValue: loadFullValue != nil)
     }
 
     var body: some View {
@@ -181,6 +186,10 @@ struct CellValueEditorSheet: View {
         switch mode {
         case .text:
             validationMessage = nil
+            // Dismiss before handing the value to the async write path. The
+            // parent keeps the write alive and reports failures outside the
+            // editor, so the modal never looks blocked on network latency.
+            dismiss()
             onSave(editorText, .text)
         case .json:
             guard CellEditorSupport.isJSON(editorText) else {
@@ -189,6 +198,7 @@ struct CellValueEditorSheet: View {
             }
             let compact = CellEditorSupport.compactJSONForSave(editorText)
             validationMessage = nil
+            dismiss()
             onSave(compact, .json)
         }
     }
@@ -210,10 +220,13 @@ struct CellValueEditorSheet: View {
             let completeValue = try await loadFullValue()
             guard !Task.isCancelled else { return }
             let completeMode: CellValueEditorMode = CellEditorSupport.isJSON(completeValue) ? .json : .text
-            mode = completeMode
+            // Install the full text before changing the segmented control so
+            // the mode-change handler never validates the old bounded preview
+            // as though it were the complete value.
             editorText = completeMode == .json
                 ? CellEditorSupport.prettyPrintedJSON(completeValue) ?? completeValue
                 : completeValue
+            mode = completeMode
             validationMessage = nil
         } catch is CancellationError {
             return
@@ -266,18 +279,46 @@ private struct FindableCellTextView: NSViewRepresentable {
         textView.isRichText = false
         textView.allowsUndo = true
         textView.usesFindPanel = true
+        // NSTextView does not reliably inherit the SwiftUI color scheme when
+        // embedded in a sheet. Set adaptive colors explicitly so real cell
+        // content is visible on the dark inspector background.
+        textView.drawsBackground = true
+        textView.backgroundColor = NSColor.textBackgroundColor
+        textView.textColor = NSColor.labelColor
+        textView.insertionPointColor = NSColor.labelColor
         textView.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         textView.textContainerInset = NSSize(width: 8, height: 8)
         textView.string = text
         textView.onFind = onFind
         textView.onCopyAll = onCopyAll
 
-        let scrollView = NSScrollView()
+        let scrollView = FindableCellScrollView()
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.borderType = .bezelBorder
+        scrollView.drawsBackground = true
         scrollView.documentView = textView
+        // NSTextView starts with a zero frame when it is created for an
+        // NSScrollView. Give the document an initial visible frame; the
+        // scroll-view subclass also repairs it after SwiftUI supplies the
+        // final sheet size.
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.frame = NSRect(
+            origin: .zero,
+            size: NSSize(
+                width: max(scrollView.contentSize.width, 1),
+                height: max(scrollView.contentSize.height, 1)
+            )
+        )
         context.coordinator.install(textView: textView)
         return scrollView
     }
@@ -288,9 +329,12 @@ private struct FindableCellTextView: NSViewRepresentable {
         textView.onFind = onFind
         textView.onCopyAll = onCopyAll
         textView.isEditable = isEditable
+        textView.textColor = NSColor.labelColor
+        textView.insertionPointColor = NSColor.labelColor
         if textView.string != text {
             textView.string = text
         }
+        (scrollView as? FindableCellScrollView)?.ensureDocumentFrame()
         context.coordinator.highlight(query: query)
         if context.coordinator.lastNavigationID != navigationRequest.id, !query.isEmpty {
             context.coordinator.lastNavigationID = navigationRequest.id
@@ -354,6 +398,26 @@ private struct FindableCellTextView: NSViewRepresentable {
             }
             if let nextRange { textView.setSelectedRange(nextRange) }
             textView.scrollRangeToVisible(textView.selectedRange())
+        }
+    }
+}
+
+@MainActor
+private final class FindableCellScrollView: NSScrollView {
+    override func layout() {
+        super.layout()
+        ensureDocumentFrame()
+    }
+
+    func ensureDocumentFrame() {
+        guard let textView = documentView as? FindableNSTextView else { return }
+        let visibleSize = contentView.bounds.size
+        guard visibleSize.width > 0, visibleSize.height > 0 else { return }
+
+        var frame = textView.frame
+        if frame.width <= 1 || frame.height <= 1 {
+            frame.size = visibleSize
+            textView.frame = frame
         }
     }
 }

@@ -39,6 +39,8 @@ Build a normal local `.app` bundle and launch it with correct macOS activation/f
 make run
 ```
 
+For the clean implementation-complete smoke launch, use `make reopen`; it closes all running MyDBMS instances, rebuilds the current source, and opens the fresh bundle. `make open` only activates the existing `.build/MyDBMS.app` and does not close or rebuild it.
+
 The runnable bundle is created at `.build/MyDBMS.app`. You can subsequently double-click that bundle in Finder; rerun `make run` after source changes. Use `make check` for the complete automated suite.
 
 To watch secret-safe Swift and Rust application logs while using the app, run this in a second terminal:
@@ -67,7 +69,7 @@ make import-sequelace
 
 or pass an explicit plist path with `SEQUELACE_PLIST=/path/to/SequelAceFavorites.plist make import-sequelace`. The importer is idempotent, does not delete existing profiles, and prints only safe imported counts. The source plist is read directly and is never copied into the project or bundled.
 
-`make run` rebuilds and launches the current source. `make open` launches the last successfully built `.app` without rebuilding or regenerating bindings.
+`make reopen` closes all running instances, rebuilds and launches the current source. `make run` remains an equivalent rebuild-and-launch command. `make open` activates the last successfully built `.app` without rebuilding or closing an existing instance.
 
 The check command builds the Rust engine for <code>aarch64-apple-darwin</code>, regenerates the pinned UniFFI Swift bindings, statically links the engine into the Swift executable, and runs both Rust and Swift test suites. Open <code>Package.swift</code> in Xcode only after running the check once so the generated bindings and native archive exist.
 

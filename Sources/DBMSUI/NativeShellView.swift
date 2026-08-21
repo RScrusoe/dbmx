@@ -13,11 +13,16 @@ public struct ExplorerCommandActions {
     public let previousTab: () -> Void
     public let canRefreshTable: Bool
     public let refreshTable: () -> Void
+    public let canGoToPreviousTable: Bool
+    public let goToPreviousTable: () -> Void
+    public let canGoToNextTable: Bool
+    public let goToNextTable: () -> Void
 }
 
 private enum TableDetailMode: String, CaseIterable, Identifiable, Equatable {
     case browse
     case overview
+    case query
 
     var id: String { rawValue }
     var title: String { rawValue.capitalized }
@@ -25,6 +30,7 @@ private enum TableDetailMode: String, CaseIterable, Identifiable, Equatable {
         switch self {
         case .browse: "tablecells"
         case .overview: "info.circle"
+        case .query: "chevron.up.chevron.down"
         }
     }
 }
@@ -117,10 +123,14 @@ public struct NativeShellView: View {
                 detail
             }
         }
+        .ignoresSafeArea(.container, edges: .top)
+        .navigationTitle(Text(""))
         .background(detailSurface)
         .task {
             guard viewModel.profilesState == .idle else { return }
             await viewModel.loadProfiles()
+            await viewModel.loadRecentTables()
+            await viewModel.restoreLastSessionIfEnabled()
         }
         .sheet(isPresented: $viewModel.isProfileEditorPresented) {
             ProfileEditorView(viewModel: viewModel)
@@ -139,13 +149,15 @@ public struct NativeShellView: View {
                 readOnlyMessage: editor.readOnlyMessage,
                 loadFullValue: editor.loadFullValue,
                 onSave: { value, _ in
+                    // Close the modal immediately. The database write is
+                    // intentionally independent of the inspector lifetime.
+                    cellInspector = nil
                     Task { @MainActor in
-                        if await viewModel.updateCell(row: editor.row, column: editor.column, newValue: value) {
-                            cellInspector = nil
-                        }
+                        _ = await viewModel.updateCell(row: editor.row, column: editor.column, newValue: value)
                     }
                 }
             )
+            .id(editor.id)
         }
         .alert(item: $completeExportNotice) { notice in
             Alert(
@@ -207,14 +219,17 @@ public struct NativeShellView: View {
             nextTab: { viewModel.activateNextContext() },
             previousTab: { viewModel.activatePreviousContext() },
             canRefreshTable: viewModel.selectedTable != nil,
-            refreshTable: { viewModel.refreshTable() }
+            refreshTable: { viewModel.refreshTable() },
+            canGoToPreviousTable: viewModel.canGoToPreviousTable,
+            goToPreviousTable: { viewModel.goToPreviousTable() },
+            canGoToNextTable: viewModel.canGoToNextTable,
+            goToNextTable: { viewModel.goToNextTable() }
         ))
     }
 
     private var contextTabStrip: some View {
         ScrollView(.horizontal) {
-            HStack(spacing: 4) {
-                ForEach(viewModel.contexts) { context in
+            HStack(spacing: 4) {                ForEach(viewModel.contexts) { context in
                     HStack(spacing: 6) {
                         Button {
                             isDatabaseChooserPresented = false
@@ -263,8 +278,8 @@ public struct NativeShellView: View {
                 .accessibilityIdentifier("add-context-tab")
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
         }
+        .frame(height: 36)
         .scrollIndicators(.hidden)
         .background(.bar)
         .accessibilityIdentifier("context-tab-strip")
@@ -278,7 +293,8 @@ public struct NativeShellView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     compactContext
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 12)
+                        .padding(.top, 32)
+                        .padding(.bottom, 12)
                     Divider()
                     tablesSection
                 }
@@ -296,18 +312,7 @@ public struct NativeShellView: View {
                 .allowsHitTesting(false)
         }
         .navigationSplitViewColumnWidth(min: 260, ideal: 320, max: 480)
-        .navigationTitle("MyDBMS")
         .accessibilityIdentifier("app-sidebar")
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    viewModel.startNewProfile()
-                } label: {
-                    Label("Add Connection", systemImage: "plus")
-                }
-                .accessibilityIdentifier("add-profile")
-            }
-        }
     }
 
     private var sidebarSurface: Color {
@@ -354,7 +359,9 @@ public struct NativeShellView: View {
                 }
                 .labelStyle(.iconOnly)
             }
-            .padding(12)
+            .padding(.horizontal, 12)
+            .padding(.top, 32)
+            .padding(.bottom, 12)
 
             Divider()
 
@@ -478,13 +485,6 @@ public struct NativeShellView: View {
                     Image(systemName: "ellipsis.circle")
                 }
                 .menuStyle(.borderlessButton)
-            }
-            if let database = viewModel.selectedDatabase {
-                Label(database.name, systemImage: "cylinder")
-                    .font(.headline)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(database.name)
             }
         }
     }
@@ -706,15 +706,21 @@ public struct NativeShellView: View {
                             .padding(.vertical, 8)
                     }
                     List(selection: selectedTableBinding) {
-                        ForEach(viewModel.filteredTables) { table in
-                            Label(table.name, systemImage: "tablecells")
-                                .tag(table.id)
-                                .accessibilityIdentifier("table-\(table.id)")
-                                .contextMenu {
-                                    copyCreateTableSQLSection(for: table)
-                                    Divider()
-                                    completeTableExportSection(for: table)
+                        if viewModel.tableSearchText.isEmpty, !viewModel.recentTables.isEmpty {
+                            Section("Recent") {
+                                ForEach(viewModel.recentTables) { table in
+                                    tableRow(table)
                                 }
+                            }
+                            Section("All Tables") {
+                                ForEach(viewModel.filteredTables) { table in
+                                    tableRow(table)
+                                }
+                            }
+                        } else {
+                            ForEach(viewModel.filteredTables) { table in
+                                tableRow(table)
+                            }
                         }
                     }
                     .listStyle(.plain)
@@ -723,6 +729,17 @@ public struct NativeShellView: View {
                 }
             }
         }
+    }
+
+    private func tableRow(_ table: ExplorerTable) -> some View {
+        Label(table.name, systemImage: "tablecells")
+            .tag(table.id)
+            .accessibilityIdentifier("table-\(table.id)")
+            .contextMenu {
+                copyCreateTableSQLSection(for: table)
+                Divider()
+                completeTableExportSection(for: table)
+            }
     }
 
     private var selectedTableBinding: Binding<String?> {
@@ -751,80 +768,88 @@ public struct NativeShellView: View {
     }
 
     private var detailContextBar: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "externaldrive.connected.to.line.below")
+        HStack(spacing: 8) {
+            Image(systemName: "externaldrive.connected.to.line.below")
+                .foregroundStyle(.secondary)
+            if let profile = selectedProfile {
+                Text(profile.name)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } else {
+                Text("No connection")
                     .foregroundStyle(.secondary)
-                if let profile = selectedProfile {
-                    Text(profile.name)
-                } else {
-                    Text("No connection")
-                        .foregroundStyle(.secondary)
-                }
-                if let database = viewModel.selectedDatabase {
-                    Image(systemName: "chevron.right")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                    Button {
-                        isDatabaseChooserPresented = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "cylinder")
-                            Text(database.name)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Image(systemName: "chevron.down")
-                                .font(.caption.weight(.semibold))
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Change database")
-                    .accessibilityIdentifier("active-database")
-                }
-                Spacer()
             }
-
-            HStack(spacing: 8) {
-                if let table = viewModel.selectedTable {
-                    Label(table.name, systemImage: "tablecells")
-                        .font(.headline)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(table.name)
-                        .accessibilityIdentifier("active-table")
-                } else {
-                    Text("No table selected")
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("active-table")
-                }
-                Spacer()
-                Picker(selection: $tableDetailMode) {
-                    ForEach(TableDetailMode.allCases) { mode in
-                        Label(mode.title, systemImage: mode.systemImage).tag(mode)
-                    }
+            if let database = viewModel.selectedDatabase {
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                Button {
+                    isDatabaseChooserPresented = true
                 } label: {
-                    EmptyView()
+                    HStack(spacing: 6) {
+                        Image(systemName: "cylinder")
+                        Text(database.name)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.semibold))
+                    }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 180)
-                .disabled(viewModel.selectedTable == nil)
-                .accessibilityIdentifier("table-detail-mode")
-                if viewModel.selectedDatabase == nil {
-                    Button("Choose Database…") { isDatabaseChooserPresented = true }
-                        .disabled(viewModel.selectedProfileID == nil)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Change database")
+                .accessibilityIdentifier("active-database")
+            }
+            if let table = viewModel.selectedTable {
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                Label(table.name, systemImage: "tablecells")
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(table.name)
+                    .accessibilityIdentifier("active-table")
+            } else {
+                Text("No table selected")
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("active-table")
+            }
+            Spacer()
+            Picker(selection: $tableDetailMode) {
+                ForEach(TableDetailMode.allCases) { mode in
+                    Label(mode.title, systemImage: mode.systemImage).tag(mode)
                 }
+            } label: {
+                EmptyView()
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 240)
+            .disabled(viewModel.selectedTable == nil)
+            .accessibilityIdentifier("table-detail-mode")
+            if viewModel.selectedDatabase == nil {
+                Button("Choose Database…") { isDatabaseChooserPresented = true }
+                    .disabled(viewModel.selectedProfileID == nil)
             }
         }
         .font(.subheadline)
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
         .accessibilityIdentifier("active-context")
     }
 
     @ViewBuilder
     private var tableDetail: some View {
+        if tableDetailMode == .query {
+            QueryDetailView(viewModel: viewModel)
+        } else {
+            tableBrowseOrOverviewDetail
+        }
+    }
+
+    @ViewBuilder
+    private var tableBrowseOrOverviewDetail: some View {
         switch viewModel.tableState {
         case let .loaded(snapshot):
             if snapshot.columns.isEmpty {
@@ -855,7 +880,6 @@ public struct NativeShellView: View {
                             makeExportContextMenu(snapshot: snapshot, selectedRows: rows)
                         },
                         selectedRows: selectedRowIndexes,
-                        allowsCellEditing: viewModel.isCellEditingAllowed && snapshot.columns.contains(where: \.isPrimaryKey),
                         onCellDoubleClick: { row, column in
                             let hasPrimaryKey = snapshot.columns.contains(where: \.isPrimaryKey)
                             let readOnly = !viewModel.isCellEditingAllowed || !hasPrimaryKey
@@ -868,11 +892,6 @@ public struct NativeShellView: View {
                                     ? "Editing is disabled for this read-only connection."
                                     : (hasPrimaryKey ? nil : "This table has no primary key, so editing is disabled.")
                             )
-                        },
-                        onCellCommit: { row, column, value in
-                            Task { @MainActor in
-                                _ = await viewModel.updateCell(row: row, column: column, newValue: value)
-                            }
                         }
                     )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -942,6 +961,7 @@ public struct NativeShellView: View {
                 Text(rowRangeLabel(snapshot))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                cellEditStatus
                 Spacer()
                 Menu {
                     Picker("Page size", selection: Binding(
@@ -994,6 +1014,31 @@ public struct NativeShellView: View {
         }
         .background(.bar)
         .accessibilityIdentifier("table-toolbar")
+    }
+
+    @ViewBuilder
+    private var cellEditStatus: some View {
+        switch viewModel.cellEditState {
+        case .working:
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Saving cell…")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .accessibilityIdentifier("cell-edit-saving")
+        case let .succeeded(message):
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                Text(message)
+            }
+                .font(.caption)
+                .foregroundStyle(.green)
+                .accessibilityIdentifier("cell-edit-saved")
+        case .idle, .failed:
+            EmptyView()
+        }
     }
 
     private func rowRangeLabel(_ snapshot: ExplorerTableSnapshot) -> String {

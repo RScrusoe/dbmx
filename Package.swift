@@ -54,7 +54,7 @@ let package = Package(
         ),
         .target(
             name: "DBMSUI",
-            dependencies: ["DBMSFFI"]
+            dependencies: ["DBMSDomain", "DBMSFFI"]
         ),
         .executableTarget(
             name: "MyDBMSApp",
@@ -70,7 +70,7 @@ let package = Package(
                 "DBMSFFI"
             ]
         ),
-        .testTarget(name: "DBMSFFITests", dependencies: ["DBMSFFI"]),
+        .testTarget(name: "DBMSFFITests", dependencies: ["DBMSDomain", "DBMSFFI"]),
         .testTarget(name: "DBMSPersistenceTests", dependencies: ["DBMSPersistence"]),
         .testTarget(name: "DBMSUITests", dependencies: ["DBMSFFI", "DBMSUI"])
     ],

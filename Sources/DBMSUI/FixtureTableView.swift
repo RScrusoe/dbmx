@@ -10,12 +10,8 @@ public struct TableGridView: NSViewRepresentable {
     public let onHeaderClick: @MainActor (String) -> Void
     public let onSelectionChange: @MainActor (IndexSet) -> Void
     public let onContextMenu: @MainActor (IndexSet) -> NSMenu?
-    /// Opens the full-value inspector for values that are too large or
-    /// structured for a one-line editor (and for read-only connections).
+    /// Opens the complete-value inspector for any cell.
     public let onCellDoubleClick: @MainActor (Int, Int) -> Void
-    /// Commits a short value edited directly in the grid.
-    public let onCellCommit: @MainActor (Int, Int, String) -> Void
-    public let allowsCellEditing: Bool
     /// SwiftUI-owned selection state is fed back into the AppKit view. This
     /// prevents an update caused by the selection callback itself from
     /// dropping the highlight when the mouse button is released.
@@ -29,9 +25,7 @@ public struct TableGridView: NSViewRepresentable {
         onSelectionChange: @escaping @MainActor (IndexSet) -> Void = { _ in },
         onContextMenu: @escaping @MainActor (IndexSet) -> NSMenu? = { _ in nil },
         selectedRows: IndexSet = [],
-        allowsCellEditing: Bool = false,
-        onCellDoubleClick: @escaping @MainActor (Int, Int) -> Void = { _, _ in },
-        onCellCommit: @escaping @MainActor (Int, Int, String) -> Void = { _, _, _ in }
+        onCellDoubleClick: @escaping @MainActor (Int, Int) -> Void = { _, _ in }
     ) {
         self.snapshot = snapshot
         self.sortColumn = sortColumn
@@ -40,9 +34,7 @@ public struct TableGridView: NSViewRepresentable {
         self.onSelectionChange = onSelectionChange
         self.onContextMenu = onContextMenu
         self.selectedRows = selectedRows
-        self.allowsCellEditing = allowsCellEditing
         self.onCellDoubleClick = onCellDoubleClick
-        self.onCellCommit = onCellCommit
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -54,9 +46,7 @@ public struct TableGridView: NSViewRepresentable {
             onSelectionChange: onSelectionChange,
             onContextMenu: onContextMenu,
             selectedRows: selectedRows,
-            allowsCellEditing: allowsCellEditing,
-            onCellDoubleClick: onCellDoubleClick,
-            onCellCommit: onCellCommit
+            onCellDoubleClick: onCellDoubleClick
         )
     }
 
@@ -64,6 +54,9 @@ public struct TableGridView: NSViewRepresentable {
         let tableView = CopyingTableView()
         tableView.copyHandler = { [weak coordinator = context.coordinator] selectedRows in
             coordinator?.copySelectedRows(selectedRows)
+        }
+        tableView.doubleClickHandler = { [weak coordinator = context.coordinator] row, column in
+            coordinator?.activateCell(row: row, column: column)
         }
         tableView.setAccessibilityIdentifier("fixture-table")
         tableView.usesAlternatingRowBackgroundColors = true
@@ -76,8 +69,7 @@ public struct TableGridView: NSViewRepresentable {
         tableView.dataSource = context.coordinator
         tableView.delegate = context.coordinator
         tableView.target = context.coordinator
-        tableView.doubleAction = #selector(Coordinator.handleDoubleClick(_:))
-
+        tableView.doubleAction = #selector(Coordinator.handleTableDoubleAction(_:))
         context.coordinator.installColumns(on: tableView)
         context.coordinator.updateSortIndicator(on: tableView)
 
@@ -99,15 +91,13 @@ public struct TableGridView: NSViewRepresentable {
             onSelectionChange: onSelectionChange,
             onContextMenu: onContextMenu,
             selectedRows: selectedRows,
-            allowsCellEditing: allowsCellEditing,
             onCellDoubleClick: onCellDoubleClick,
-            onCellCommit: onCellCommit,
             tableView: tableView
         )
     }
 
     @MainActor
-    public final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
+    public final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         static let defaultColumnWidth: CGFloat = 140
         static let minimumColumnWidth: CGFloat = 80
 
@@ -118,12 +108,9 @@ public struct TableGridView: NSViewRepresentable {
         private var onSelectionChange: @MainActor (IndexSet) -> Void
         private var onContextMenu: @MainActor (IndexSet) -> NSMenu?
         private var onCellDoubleClick: @MainActor (Int, Int) -> Void
-        private var onCellCommit: @MainActor (Int, Int, String) -> Void
-        private var allowsCellEditing: Bool
         private var selectionCallbackGeneration = 0
         private var selectionCallbackTask: Task<Void, Never>?
         private var selectedRows: IndexSet
-        private var inlineEditingCell: GridCellTextField?
 
         init(
             snapshot: TableGridSnapshot,
@@ -133,9 +120,7 @@ public struct TableGridView: NSViewRepresentable {
             onSelectionChange: @escaping @MainActor (IndexSet) -> Void = { _ in },
             onContextMenu: @escaping @MainActor (IndexSet) -> NSMenu? = { _ in nil },
             selectedRows: IndexSet = [],
-            allowsCellEditing: Bool = false,
-            onCellDoubleClick: @escaping @MainActor (Int, Int) -> Void = { _, _ in },
-            onCellCommit: @escaping @MainActor (Int, Int, String) -> Void = { _, _, _ in }
+            onCellDoubleClick: @escaping @MainActor (Int, Int) -> Void = { _, _ in }
         ) {
             self.snapshot = snapshot
             self.sortColumn = sortColumn
@@ -144,9 +129,7 @@ public struct TableGridView: NSViewRepresentable {
             self.onSelectionChange = onSelectionChange
             self.onContextMenu = onContextMenu
             self.selectedRows = selectedRows
-            self.allowsCellEditing = allowsCellEditing
             self.onCellDoubleClick = onCellDoubleClick
-            self.onCellCommit = onCellCommit
         }
 
         public func numberOfRows(in tableView: NSTableView) -> Int {
@@ -166,22 +149,20 @@ public struct TableGridView: NSViewRepresentable {
             else { return nil }
 
             let identifier = NSUserInterfaceItemIdentifier("table-grid-text-cell")
-            let cell: NSTableCellView
-            if let reusable = tableView.makeView(withIdentifier: identifier, owner: nil) as? NSTableCellView {
+            let cell: TableGridCellView
+            if let reusable = tableView.makeView(withIdentifier: identifier, owner: nil) as? TableGridCellView {
                 cell = reusable
             } else {
                 cell = makeCell(identifier: identifier)
             }
             let displayText = snapshot.cells[row][columnIndex].displayText
-            if let textField = cell.textField as? GridCellTextField {
-                textField.gridRow = row
-                textField.gridColumn = columnIndex
-                textField.originalValue = displayText
-                textField.isEditable = false
-                textField.isSelectable = true
-                textField.delegate = self
+            let textField = cell.gridTextField
+            textField.isEditable = false
+            textField.isSelectable = false
+            textField.stringValue = displayText
+            cell.onDoubleClick = { [weak self] in
+                self?.activateCell(row: row, column: columnIndex)
             }
-            cell.textField?.stringValue = displayText
             return cell
         }
 
@@ -208,66 +189,14 @@ public struct TableGridView: NSViewRepresentable {
             onHeaderClick(snapshot.columns[index].name)
         }
 
-        @objc func handleDoubleClick(_ sender: Any?) {
-            guard let tableView = sender as? NSTableView else { return }
-            let row = tableView.clickedRow
-            let column = tableView.clickedColumn
+        func activateCell(row: Int, column: Int) {
             guard snapshot.cells.indices.contains(row), snapshot.columns.indices.contains(column) else { return }
-
-            let value = snapshot.cells[row][column].displayText
-            guard allowsCellEditing,
-                  CellEditorSupport.presentation(
-                      for: value,
-                      columnType: snapshot.columns[column].type
-                  ) == .inline
-            else {
-                onCellDoubleClick(row, column)
-                return
-            }
-            beginInlineEditing(on: tableView, row: row, column: column)
+            onCellDoubleClick(row, column)
         }
 
-        private func beginInlineEditing(on tableView: NSTableView, row: Int, column: Int) {
-            guard let cell = tableView.view(atColumn: column, row: row, makeIfNecessary: true) as? NSTableCellView,
-                  let textField = cell.textField as? GridCellTextField
-            else {
-                onCellDoubleClick(row, column)
-                return
-            }
-            inlineEditingCell = textField
-            textField.isEditable = true
-            textField.originalValue = textField.stringValue
-            tableView.editColumn(column, row: row, with: nil, select: true)
-            DispatchQueue.main.async {
-                textField.selectText(nil)
-            }
-        }
-
-        public func controlTextDidEndEditing(_ notification: Notification) {
-            guard let textField = notification.object as? GridCellTextField,
-                  textField === inlineEditingCell
-            else { return }
-            inlineEditingCell = nil
-            textField.isEditable = false
-            let value = textField.stringValue
-            guard value != textField.originalValue else { return }
-            onCellCommit(textField.gridRow, textField.gridColumn, value)
-        }
-
-        public func control(
-            _ control: NSControl,
-            textView: NSTextView,
-            doCommandBy commandSelector: Selector
-        ) -> Bool {
-            guard let textField = control as? GridCellTextField, textField === inlineEditingCell else { return false }
-            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-                textField.stringValue = textField.originalValue
-                textField.abortEditing()
-                inlineEditingCell = nil
-                textField.isEditable = false
-                return true
-            }
-            return false
+        @objc func handleTableDoubleAction(_ sender: Any?) {
+            guard let tableView = sender as? NSTableView else { return }
+            activateCell(row: tableView.clickedRow, column: tableView.clickedColumn)
         }
 
         public func tableViewSelectionDidChange(_ notification: Notification) {
@@ -322,9 +251,7 @@ public struct TableGridView: NSViewRepresentable {
             onSelectionChange: @escaping @MainActor (IndexSet) -> Void = { _ in },
             onContextMenu: @escaping @MainActor (IndexSet) -> NSMenu? = { _ in nil },
             selectedRows: IndexSet = [],
-            allowsCellEditing: Bool = false,
             onCellDoubleClick: @escaping @MainActor (Int, Int) -> Void = { _, _ in },
-            onCellCommit: @escaping @MainActor (Int, Int, String) -> Void = { _, _, _ in },
             tableView: NSTableView
         ) {
             let snapshotChanged = self.snapshot != snapshot
@@ -343,9 +270,7 @@ public struct TableGridView: NSViewRepresentable {
             self.onSelectionChange = onSelectionChange
             self.onContextMenu = onContextMenu
             self.selectedRows = selectedRows
-            self.allowsCellEditing = allowsCellEditing
             self.onCellDoubleClick = onCellDoubleClick
-            self.onCellCommit = onCellCommit
             updateSortIndicator(on: tableView)
             if snapshotChanged {
                 selectionCallbackGeneration &+= 1
@@ -392,44 +317,94 @@ public struct TableGridView: NSViewRepresentable {
             }
         }
 
-        private func makeCell(identifier: NSUserInterfaceItemIdentifier) -> NSTableCellView {
-            let cell = NSTableCellView()
-            cell.identifier = identifier
-
-            let label = GridCellTextField(labelWithString: "")
-            label.lineBreakMode = .byTruncatingTail
-            label.isEditable = false
-            label.isSelectable = true
-            label.translatesAutoresizingMaskIntoConstraints = false
-            cell.textField = label
-            cell.addSubview(label)
-            NSLayoutConstraint.activate([
-                label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
-                label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -6),
-                label.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
-            ])
-            return cell
+        private func makeCell(identifier: NSUserInterfaceItemIdentifier) -> TableGridCellView {
+            TableGridCellView(identifier: identifier)
         }
 
     }
 }
 
 @MainActor
-private final class GridCellTextField: NSTextField {
-    var gridRow = -1
-    var gridColumn = -1
-    var originalValue = ""
+final class TableGridCellView: NSTableCellView {
+    let gridTextField = NSTextField(labelWithString: "")
+    var onDoubleClick: (() -> Void)?
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+
+        gridTextField.lineBreakMode = .byTruncatingTail
+        gridTextField.isEditable = false
+        gridTextField.isSelectable = false
+        gridTextField.translatesAutoresizingMaskIntoConstraints = false
+        textField = gridTextField
+        addSubview(gridTextField)
+        NSLayoutConstraint.activate([
+            gridTextField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            gridTextField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            gridTextField.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard bounds.contains(point) else { return nil }
+        // The cell view receives all display clicks. This prevents the
+        // non-editable label from consuming a double-click as word selection.
+        return self
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            onDoubleClick?()
+            return
+        }
+        guard let tableView = enclosingTableView else {
+            super.mouseDown(with: event)
+            return
+        }
+        // Forward ordinary clicks to NSTableView so row selection keeps its
+        // standard native behavior.
+        tableView.mouseDown(with: event)
+    }
+
+    private var enclosingTableView: NSTableView? {
+        var ancestor = superview
+        while let view = ancestor {
+            if let tableView = view as? NSTableView { return tableView }
+            ancestor = view.superview
+        }
+        return nil
+    }
 }
 
 /// NSTableView's responder-chain copy behavior differs between AppKit versions.
 /// Keep the database-client default explicit: selecting one or more rows and
 /// pressing Command-C copies CSV with a header row.
 @MainActor
-private final class CopyingTableView: NSTableView {
+final class CopyingTableView: NSTableView {
     var copyHandler: (@MainActor (IndexSet) -> Void)?
+    var doubleClickHandler: (@MainActor (Int, Int) -> Void)?
 
     @objc func copy(_ sender: Any?) {
         copyHandler?(selectedRowIndexes)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            let point = convert(event.locationInWindow, from: nil)
+            let row = self.row(at: point)
+            let column = self.column(at: point)
+            if row >= 0, column >= 0 {
+                doubleClickHandler?(row, column)
+                return
+            }
+        }
+        super.mouseDown(with: event)
     }
 }
 

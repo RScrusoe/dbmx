@@ -5,16 +5,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures_util::StreamExt;
 use my_dbms_domain::{
-    AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
+    AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator, QueryRequest,
     SortDirection, TableBrowseRequest, TableSort, TlsMode,
 };
 use sqlx::{
-    mysql::{MySql, MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow, MySqlSslMode},
+    mysql::{
+        MySql, MySqlColumn, MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow,
+        MySqlSslMode,
+    },
     pool::PoolConnection,
-    Row,
+    Column as _, Executor as _, Row, TypeInfo as _,
 };
 use thiserror::Error;
+
+pub mod completion;
 
 /// Stable identifier for this workspace component.
 pub const COMPONENT_NAME: &str = "connectors";
@@ -29,6 +35,12 @@ const MAX_FILTER_CHARACTERS: usize = 4_096;
 const MAX_CELL_UPDATE_VALUE_BYTES: u32 = 16 * 1024 * 1024;
 const MAX_CREATE_TABLE_SQL_BYTES: u32 = 1024 * 1024;
 const MAX_PRIMARY_KEY_COLUMNS: usize = 16;
+/// Ad-hoc query text is bounded well above any hand-written investigation
+/// statement while preventing accidental unbounded pastes.
+pub const MAX_QUERY_TEXT_CHARACTERS: usize = 32_768;
+/// Ad-hoc queries reuse the browse page bound so one result page can never
+/// exhaust memory.
+pub const MAX_QUERY_ROWS: u32 = MAX_PAGE_ROWS;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -165,6 +177,8 @@ pub enum ConnectorError {
     TableHasNoPrimaryKey,
     #[error("table cell could not be decoded")]
     CellDecode,
+    #[error("query is not a supported single read statement")]
+    InvalidQuery,
 }
 
 /// Minimal explorer interface, allowing callers to inject a fake in tests.
@@ -228,6 +242,13 @@ pub trait DatabaseExplorer {
     /// Returns the server's exact bounded CREATE TABLE/VIEW definition.
     async fn create_table_sql(&self, database: &str, table: &str)
         -> Result<String, ConnectorError>;
+    /// Executes one validated, bounded ad-hoc read statement against the
+    /// given default database and returns one bounded page of typed cells.
+    async fn execute_query(
+        &self,
+        database: &str,
+        request: &QueryRequest,
+    ) -> Result<TablePage, ConnectorError>;
 }
 
 /// SQLx-backed `MySQL` 8 explorer. Dropping its futures cancels pending work.
@@ -444,6 +465,106 @@ impl DatabaseExplorer for MySqlExplorer {
             });
         }
         Ok(create_sql)
+    }
+
+    async fn execute_query(
+        &self,
+        database: &str,
+        request: &QueryRequest,
+    ) -> Result<TablePage, ConnectorError> {
+        validate_identifier(database, "database")?;
+        validate_query_request(request)?;
+        let acquire_started = Instant::now();
+        let mut connection = tokio::time::timeout(QUERY_TIMEOUT, self.pool.acquire())
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "acquire connection",
+            })?
+            .map_err(|_| ConnectorError::DatabaseOperation {
+                operation: "acquire connection",
+            })?;
+        let connection_acquire_ms = elapsed_ms(acquire_started);
+
+        let metadata_started = Instant::now();
+        let use_database = format!("USE {}", quote_identifier(database));
+        // `USE` is rejected by the prepared-statement protocol (MySQL error
+        // 1295), so it must go out as an unprepared COM_QUERY statement.
+        tokio::time::timeout(
+            QUERY_TIMEOUT,
+            sqlx::raw_sql(&use_database).execute(&mut *connection),
+        )
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "select database",
+        })?
+        .map_err(|_| ConnectorError::DatabaseOperation {
+            operation: "select database",
+        })?;
+
+        // The prepared-statement description supplies result columns even
+        // when the statement matches zero rows.
+        let described =
+            tokio::time::timeout(QUERY_TIMEOUT, (&mut *connection).describe(&request.sql))
+                .await
+                .map_err(|_| ConnectorError::OperationTimedOut {
+                    operation: "prepare query",
+                })?
+                .map_err(|_| ConnectorError::DatabaseOperation {
+                    operation: "prepare query",
+                })?;
+        let columns: Vec<ColumnDescription> = described
+            .columns()
+            .iter()
+            .map(result_column_description)
+            .collect();
+        validate_visible_columns(&columns)?;
+        let metadata_ms = elapsed_ms(metadata_started);
+
+        let query_started = Instant::now();
+        // The row cap is enforced by the stream itself, independent of any
+        // LIMIT the statement carries: at most `row_limit + 1` rows are ever
+        // decoded, and dropping the stream abandons the rest.
+        let fetch_limit = request.row_limit.saturating_add(1);
+        let mut rows: Vec<MySqlRow> = Vec::new();
+        let mut has_more = false;
+        let collect = async {
+            let mut stream = sqlx::query(&request.sql).fetch(&mut *connection);
+            while let Some(row) = stream.next().await {
+                let row = row.map_err(|_| ConnectorError::DatabaseOperation {
+                    operation: "run query",
+                })?;
+                rows.push(row);
+                if rows.len() >= fetch_limit as usize {
+                    has_more = true;
+                    break;
+                }
+            }
+            Ok::<(), ConnectorError>(())
+        };
+        tokio::time::timeout(QUERY_TIMEOUT, collect)
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "run query",
+            })??;
+        drop(connection);
+        rows.truncate(request.row_limit as usize);
+        let decoded_rows = decode_query_rows(&rows, &columns)?;
+        let query_decode_ms = elapsed_ms(query_started);
+        Ok(TablePage {
+            columns,
+            rows: decoded_rows,
+            offset: 0,
+            page_size: request.row_limit,
+            has_more,
+            metrics: TableLoadMetrics {
+                connection_acquire_ms,
+                metadata_ms,
+                query_decode_ms,
+                metadata_query_count: 0,
+                data_query_count: 1,
+            },
+            effective_sort: None,
+        })
     }
 
     async fn list_databases(
@@ -710,7 +831,9 @@ impl DatabaseExplorer for MySqlExplorer {
         let primary_key_columns = fetch_primary_key_columns(&self.pool, database, table).await?;
         let query =
             build_cell_read_query(database, table, &columns, &primary_key_columns, request)?;
-        let mut statement = sqlx::query_as::<_, (Option<String>, u64)>(&query.sql);
+        // OCTET_LENGTH() is reported as a signed BIGINT by MySQL, so it must
+        // decode into i64; sqlx rejects u64 without the UNSIGNED column flag.
+        let mut statement = sqlx::query_as::<_, (Option<String>, i64)>(&query.sql);
         for primary_key in &request.primary_key_values {
             statement = statement.bind(primary_key.value.as_str());
         }
@@ -725,7 +848,7 @@ impl DatabaseExplorer for MySqlExplorer {
         let Some((value, value_bytes)) = row else {
             return Ok(None);
         };
-        if value_bytes > u64::from(MAX_CELL_UPDATE_VALUE_BYTES) {
+        if value_bytes > i64::from(MAX_CELL_UPDATE_VALUE_BYTES) {
             return Err(ConnectorError::BoundExceeded {
                 kind: "cell value",
                 maximum: MAX_CELL_UPDATE_VALUE_BYTES,
@@ -882,6 +1005,148 @@ fn validate_page_request(request: &TableBrowseRequest) -> Result<(), ConnectorEr
 /// priority when a table happens to have more than one candidate column.
 const HEURISTIC_SORT_CANDIDATES: [&str; 5] =
     ["timecreated", "createdat", "createdtime", "createdon", "ts"];
+
+/// Read-statement keywords accepted for ad-hoc queries. Everything else,
+/// including writes and utility statements, is rejected before any database
+/// work happens.
+const ALLOWED_QUERY_KEYWORDS: [&str; 6] = ["select", "with", "show", "describe", "desc", "explain"];
+
+fn validate_query_request(request: &QueryRequest) -> Result<(), ConnectorError> {
+    validate_bound("query row limit", request.row_limit, MAX_QUERY_ROWS)?;
+    if request.sql.chars().count() > MAX_QUERY_TEXT_CHARACTERS {
+        return Err(ConnectorError::InvalidQuery);
+    }
+    validate_query_statement(&request.sql)
+}
+
+/// Validates that the text is exactly one read statement. Comment stripping
+/// and semicolon detection are quote-aware so string literals containing
+/// `--`, `#`, or `;` neither bypass nor break validation.
+fn validate_query_statement(sql: &str) -> Result<(), ConnectorError> {
+    let statement = scan_read_statement(sql).ok_or(ConnectorError::InvalidQuery)?;
+    let trimmed = statement.trim();
+    let first_word = trimmed
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .find(|word| !word.is_empty())
+        .ok_or(ConnectorError::InvalidQuery)?
+        .to_ascii_lowercase();
+    if ALLOWED_QUERY_KEYWORDS.contains(&first_word.as_str()) {
+        Ok(())
+    } else {
+        Err(ConnectorError::InvalidQuery)
+    }
+}
+
+/// Removes comments while tracking quote state, and rejects any statement
+/// separator (`;`) outside quotes or comments unless only whitespace and
+/// comments follow it. Returns the comment-free statement text.
+fn scan_read_statement(sql: &str) -> Option<String> {
+    #[derive(PartialEq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+        Backtick,
+    }
+    let mut cleaned = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    let mut quote = Quote::None;
+    while let Some(c) = chars.next() {
+        match quote {
+            Quote::Single => {
+                cleaned.push(c);
+                if c == '\\' {
+                    cleaned.extend(chars.next());
+                } else if c == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        cleaned.push(chars.next()?);
+                    } else {
+                        quote = Quote::None;
+                    }
+                }
+            }
+            Quote::Double => {
+                cleaned.push(c);
+                if c == '\\' {
+                    cleaned.extend(chars.next());
+                } else if c == '"' {
+                    quote = Quote::None;
+                }
+            }
+            Quote::Backtick => {
+                cleaned.push(c);
+                if c == '`' {
+                    if chars.peek() == Some(&'`') {
+                        cleaned.push(chars.next()?);
+                    } else {
+                        quote = Quote::None;
+                    }
+                }
+            }
+            Quote::None => match c {
+                '\'' => {
+                    quote = Quote::Single;
+                    cleaned.push(c);
+                }
+                '"' => {
+                    quote = Quote::Double;
+                    cleaned.push(c);
+                }
+                '`' => {
+                    quote = Quote::Backtick;
+                    cleaned.push(c);
+                }
+                '-' if chars.peek() == Some(&'-') => {
+                    chars.next();
+                    while chars.next_if(|&c| c != '\n').is_some() {}
+                }
+                '#' => while chars.next_if(|&c| c != '\n').is_some() {},
+                '/' if chars.peek() == Some(&'*') => {
+                    chars.next();
+                    loop {
+                        match chars.next() {
+                            None => return None,
+                            Some('*') if chars.peek() == Some(&'/') => {
+                                chars.next();
+                                break;
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+                ';' => {
+                    // Only a trailing terminator is allowed; everything after
+                    // it must be whitespace or comments. The recursive scan
+                    // strips comments, so an empty remainder means nothing
+                    // but comments followed the separator.
+                    let rest: String = chars.collect();
+                    let only_comments_or_space =
+                        scan_read_statement(&rest).is_some_and(|text| text.trim().is_empty());
+                    return if only_comments_or_space {
+                        Some(cleaned)
+                    } else {
+                        None
+                    };
+                }
+                _ => cleaned.push(c),
+            },
+        }
+    }
+    (quote == Quote::None).then_some(cleaned)
+}
+
+/// Builds browse-style column metadata from a prepared statement's result
+/// columns. `SQLx` type names embed unsigned-ness ("INT UNSIGNED") and map onto
+/// the same kind classifier used for information-schema column types.
+fn result_column_description(column: &MySqlColumn) -> ColumnDescription {
+    ColumnDescription {
+        name: column.name().to_owned(),
+        data_type: column.type_info().name().to_ascii_lowercase(),
+        nullable: false,
+        column_key: String::new(),
+        is_auto_increment: false,
+    }
+}
 
 fn normalize_column_name(name: &str) -> String {
     name.chars()
@@ -1048,12 +1313,6 @@ fn mysql_column_kind(data_type: &str) -> ColumnKind {
 fn projection_for_column(column: &ColumnDescription) -> String {
     let quoted = quote_identifier(&column.name);
     if needs_bounded_preview(column) {
-        if mysql_column_kind(&column.data_type) == ColumnKind::Json {
-            return format!(
-                "CAST(LEFT({quoted}, {preview_limit}) AS CHAR) AS {quoted}",
-                preview_limit = MAX_PREVIEW_CHARACTERS.saturating_add(1)
-            );
-        }
         format!(
             "LEFT({quoted}, {preview_limit}) AS {quoted}",
             preview_limit = MAX_PREVIEW_CHARACTERS.saturating_add(1)
@@ -1196,6 +1455,27 @@ fn decode_rows(
         .collect()
 }
 
+/// Ad-hoc query variant of [`decode_rows`] that tolerates unfaithful
+/// prepared-statement metadata through a per-cell fallback chain.
+fn decode_query_rows(
+    rows: &[MySqlRow],
+    columns: &[ColumnDescription],
+) -> Result<Vec<Vec<TableCellValue>>, ConnectorError> {
+    let kinds = columns
+        .iter()
+        .map(|column| mysql_column_kind(&column.data_type))
+        .collect::<Vec<_>>();
+    rows.iter()
+        .map(|row| {
+            kinds
+                .iter()
+                .enumerate()
+                .map(|(index, kind)| decode_query_cell(row, index, *kind))
+                .collect()
+        })
+        .collect()
+}
+
 fn decode_cell(
     row: &MySqlRow,
     index: usize,
@@ -1227,11 +1507,25 @@ fn decode_cell(
             row.try_get::<Option<sqlx::mysql::types::MySqlTime>, _>(index),
             |value| TableCellValue::Time(value.to_string()),
         ),
-        ColumnKind::Json => decode_optional(row.try_get(index), |value: String| {
-            let (value, truncated) = bounded_text_preview(value);
-            TableCellValue::Json { value, truncated }
-        }),
+        // SQLx 0.8 reports a native MySQL JSON result as `JSON`, while its
+        // ordinary String decoder intentionally accepts only text types. The
+        // MySQL wire payload is still UTF-8 JSON text, so bypass only that
+        // compatibility check and decode the bytes without changing the SQL
+        // expression or asking the server to cast the preview.
+        ColumnKind::Json => decode_json_preview(row, index),
     }
+}
+
+fn decode_json_preview(row: &MySqlRow, index: usize) -> Result<TableCellValue, ConnectorError> {
+    let value = row
+        .try_get_unchecked::<Option<Vec<u8>>, _>(index)
+        .map_err(|_| ConnectorError::CellDecode)?;
+    let Some(value) = value else {
+        return Ok(TableCellValue::Null);
+    };
+    let value = String::from_utf8(value).map_err(|_| ConnectorError::CellDecode)?;
+    let (value, truncated) = bounded_text_preview(value);
+    Ok(TableCellValue::Json { value, truncated })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1365,6 +1659,59 @@ fn bounded_bytes_preview(mut value: Vec<u8>) -> (Vec<u8>, bool) {
     } else {
         (value, false)
     }
+}
+
+/// Decodes one ad-hoc query result cell tolerantly.
+///
+/// Prepared-statement metadata is not always truthful: proxies and tunnels
+/// can report text columns as VARBINARY, and native `JSON` values are never
+/// `String`-compatible in `SQLx`'s binary protocol. Ad-hoc SQL cannot be
+/// rewritten per column the way browse projections are, so after the typed
+/// attempt fails this retries through an ordered fallback chain and only
+/// fails when nothing decodes.
+fn decode_query_cell(
+    row: &MySqlRow,
+    index: usize,
+    kind: ColumnKind,
+) -> Result<TableCellValue, ConnectorError> {
+    match decode_cell(row, index, kind) {
+        Ok(value) => Ok(value),
+        Err(_) => fallback_decode_query_cell(row, index),
+    }
+}
+
+fn fallback_decode_query_cell(
+    row: &MySqlRow,
+    index: usize,
+) -> Result<TableCellValue, ConnectorError> {
+    if let Ok(value) = row.try_get::<Option<String>, _>(index) {
+        return Ok(value.map_or(TableCellValue::Null, cell_value_from_text));
+    }
+    if let Ok(value) = row.try_get::<Option<Vec<u8>>, _>(index) {
+        return Ok(value.map_or(TableCellValue::Null, cell_value_from_bytes));
+    }
+    tracing::warn!(
+        event = "query_cell_decode_fallback_failed",
+        column_index = index
+    );
+    Err(ConnectorError::CellDecode)
+}
+
+/// Prefers human-readable text whenever the bytes are valid UTF-8, falling
+/// back to a bounded byte preview for genuinely binary values.
+fn cell_value_from_bytes(bytes: Vec<u8>) -> TableCellValue {
+    match String::from_utf8(bytes) {
+        Ok(text) => cell_value_from_text(text),
+        Err(error) => {
+            let (value, truncated) = bounded_bytes_preview(error.into_bytes());
+            TableCellValue::Bytes { value, truncated }
+        }
+    }
+}
+
+fn cell_value_from_text(value: String) -> TableCellValue {
+    let (value, truncated) = bounded_text_preview(value);
+    TableCellValue::Text { value, truncated }
 }
 
 fn validated_column<'a>(
@@ -1541,14 +1888,189 @@ mod tests {
         PrimaryKeyValue, SortDirection, TableBrowseRequest, TableFilter, TableSort, TlsMode,
     };
 
+    use super::TableCellValue;
     use super::{
         bounded_bytes_preview, bounded_text_preview, build_cell_read_query,
         build_cell_update_query, build_create_table_sql_query, build_page_query, group_index_rows,
         mysql_column_kind, preview_projections, projection_for_column, quote_identifier,
         validate_bound, validate_cell_read_request, validate_cell_update_request,
-        validate_page_request, validate_visible_columns, ColumnDescription, ConnectorError,
-        DatabaseExplorer, MySqlExplorer, ALLOWED_PAGE_ROWS, MAX_PAGE_ROWS,
+        validate_page_request, validate_query_request, validate_query_statement,
+        validate_visible_columns, ColumnDescription, ConnectorError, DatabaseExplorer,
+        MySqlExplorer, ALLOWED_PAGE_ROWS, MAX_PAGE_ROWS, MAX_QUERY_ROWS,
     };
+
+    fn query_request(sql: &str) -> my_dbms_domain::QueryRequest {
+        my_dbms_domain::QueryRequest {
+            sql: sql.to_owned(),
+            row_limit: 25,
+        }
+    }
+
+    #[test]
+    fn query_statement_accepts_read_keywords_case_insensitively() {
+        for sql in [
+            "SELECT 1",
+            "select * from t",
+            "WITH cte AS (SELECT 1) SELECT * FROM cte",
+            "SHOW TABLES",
+            "DESCRIBE users",
+            "desc users",
+            "EXPLAIN SELECT * FROM users",
+        ] {
+            assert!(
+                validate_query_statement(sql).is_ok(),
+                "expected accept: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_statement_accepts_leading_comments_and_trailing_semicolon() {
+        assert!(validate_query_statement("/* hello */ SELECT 1;").is_ok());
+        assert!(validate_query_statement("-- line note\nSELECT 1").is_ok());
+        assert!(validate_query_statement("# hash note\nSELECT 1 ; ").is_ok());
+        assert!(validate_query_statement("SELECT 1 /* trailing */;").is_ok());
+    }
+
+    #[test]
+    fn query_statement_rejects_writes_and_multiple_statements() {
+        for sql in [
+            "UPDATE users SET id = 1",
+            "INSERT INTO users VALUES (1)",
+            "DELETE FROM users",
+            "DROP TABLE users",
+            "TRUNCATE users",
+            "ALTER TABLE users ADD COLUMN c INT",
+            "CREATE TABLE t (id INT)",
+            "SET @x = 1",
+            "CALL do_thing()",
+            "SELECT 1; DROP TABLE users",
+            "SELECT 1; SELECT 2",
+            "",
+            "   ",
+            ";",
+            "/* only a comment */",
+            "SELECT 'unterminated",
+        ] {
+            assert!(
+                validate_query_statement(sql).is_err(),
+                "expected reject: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_statement_semicolons_inside_string_literals_are_allowed() {
+        assert!(validate_query_statement("SELECT * FROM t WHERE name = 'a;b'").is_ok());
+        assert!(validate_query_statement("SELECT '--' , \"#x\" FROM t").is_ok());
+        assert!(validate_query_statement("SELECT 'it''s;' FROM t;").is_ok());
+    }
+
+    #[test]
+    fn query_request_rejects_out_of_bounds_limits_and_oversized_text() {
+        let mut request = query_request("SELECT 1");
+        request.row_limit = 0;
+        assert_eq!(
+            validate_query_request(&request),
+            Err(ConnectorError::BoundExceeded {
+                kind: "query row limit",
+                maximum: MAX_QUERY_ROWS
+            })
+        );
+        request.row_limit = MAX_QUERY_ROWS + 1;
+        assert!(validate_query_request(&request).is_err());
+        request.row_limit = 25;
+        request.sql = format!(
+            "SELECT {}",
+            "1".repeat(super::MAX_QUERY_TEXT_CHARACTERS + 1)
+        );
+        assert_eq!(
+            validate_query_request(&request),
+            Err(ConnectorError::InvalidQuery)
+        );
+    }
+
+    #[test]
+    fn result_type_names_map_to_decodable_kinds() {
+        // These are the exact lowercase names SQLx reports for prepared
+        // statement result columns, including the tunnel's VARBINARY quirk.
+        let cases: [(&str, super::ColumnKind); 8] = [
+            ("json", super::ColumnKind::Json),
+            ("varchar", super::ColumnKind::Text),
+            ("varbinary", super::ColumnKind::Bytes),
+            ("blob", super::ColumnKind::Bytes),
+            ("int unsigned", super::ColumnKind::UnsignedInteger),
+            ("bigint", super::ColumnKind::SignedInteger),
+            ("boolean", super::ColumnKind::Boolean),
+            ("datetime", super::ColumnKind::DateTime),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(mysql_column_kind(name), expected, "kind for {name}");
+        }
+    }
+
+    #[test]
+    fn fallback_bytes_prefer_utf8_text_and_bound_previews() {
+        assert_eq!(
+            super::cell_value_from_bytes(b"plain text".to_vec()),
+            TableCellValue::Text {
+                value: "plain text".to_owned(),
+                truncated: false
+            }
+        );
+        match super::cell_value_from_bytes(vec![0xFF, 0xFE, 0x00]) {
+            TableCellValue::Bytes { value, truncated } => {
+                assert_eq!(value, vec![0xFF, 0xFE, 0x00]);
+                assert!(!truncated);
+            }
+            other => panic!("expected bytes, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fallback_text_bounds_long_values() {
+        let long = "x".repeat(super::MAX_PREVIEW_CHARACTERS as usize + 10);
+        match super::cell_value_from_text(long) {
+            TableCellValue::Text { truncated, .. } => assert!(truncated),
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MYSQL_TEST_HOST; exercises live JSON and binary-flagged metadata"]
+    async fn integration_execute_query_decodes_json_and_quirky_metadata() {
+        let port = std::env::var("MYSQL_TEST_PORT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(3306);
+        let config = ConnectionConfig {
+            host: std::env::var("MYSQL_TEST_HOST").expect("MYSQL_TEST_HOST must be set"),
+            port,
+            username: std::env::var("MYSQL_TEST_USERNAME").unwrap_or_default(),
+            password: std::env::var("MYSQL_TEST_PASSWORD").unwrap_or_default(),
+            access_mode: AccessMode::ReadOnly,
+            tls_mode: TlsMode::Disabled,
+        };
+        let explorer = MySqlExplorer::connect(&config)
+            .await
+            .expect("test database should connect");
+        let database =
+            std::env::var("MYSQL_TEST_DATABASE").expect("MYSQL_TEST_DATABASE must be set");
+
+        // Mirrors the reported failure: a WHERE on text plus JSON and text
+        // projections whose metadata may arrive flagged BINARY via tunnels.
+        let page = explorer
+            .execute_query(
+                &database,
+                &query_request(
+                    "SELECT id, name, utm_config FROM background_workflow WHERE name = 'test'",
+                ),
+            )
+            .await
+            .expect("ad-hoc read query should decode successfully");
+        assert!(!page.columns.is_empty());
+        assert!(page.rows.len() <= usize::try_from(page.page_size).unwrap_or(usize::MAX));
+    }
 
     fn columns() -> Vec<ColumnDescription> {
         vec![
@@ -1835,10 +2357,10 @@ mod tests {
         assert_eq!(projection_for_column(&projection_columns[1]), "`amount`");
         assert_eq!(
             projection_for_column(&projection_columns[2]),
-            "CAST(LEFT(`payload`, 1025) AS CHAR) AS `payload`"
+            "LEFT(`payload`, 1025) AS `payload`"
         );
         assert_eq!(projection_for_column(&columns()[1]), "`display``name`");
-        assert!(projections.contains("CAST(LEFT(`payload`, 1025) AS CHAR)"));
+        assert!(projections.contains("LEFT(`payload`, 1025) AS `payload`"));
     }
 
     #[test]

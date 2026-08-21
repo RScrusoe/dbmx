@@ -1,0 +1,362 @@
+import AppKit
+import DBMSFFI
+import SwiftUI
+
+/// The query editor's text view. Owns syntax highlighting on every edit and
+/// routes completion/keyboard events to the hosting coordinator.
+@MainActor
+final class SQLEditorTextView: NSTextView {
+    var onTextChange: (() -> Void)?
+    var onRunQuery: (() -> Void)?
+    /// Returns true when the key was consumed by the completion UI.
+    var completionKeyHandler: ((NSEvent) -> Bool)?
+
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command),
+           event.keyCode == 36 || event.charactersIgnoringModifiers == "\r" {
+            onRunQuery?()
+            return
+        }
+        if completionKeyHandler?(event) == true { return }
+        super.keyDown(with: event)
+    }
+
+    override func paste(_ sender: Any?) {
+        super.paste(sender)
+        onTextChange?()
+    }
+
+    override func didChangeText() {
+        super.didChangeText()
+        onTextChange?()
+    }
+}
+
+/// Caret-anchored suggestion list. A nonactivating panel keeps editor focus
+/// while arrow keys, Enter/Tab, and Escape drive selection.
+@MainActor
+final class SQLCompletionController: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+    private let panel: NSPanel
+    private let scrollView: NSScrollView
+    private let tableView: NSTableView
+    private var selectedIndex = 0
+    private(set) var items: [ExplorerSQLCompletion] = []
+    var onAccept: ((ExplorerSQLCompletion) -> Void)?
+
+    override init() {
+        panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 180),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+
+        tableView = NSTableView()
+        tableView.headerView = nil
+        tableView.rowHeight = 22
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("suggestion"))
+        column.width = 300
+        tableView.addTableColumn(column)
+        tableView.dataSource = nil
+        tableView.delegate = nil
+
+        scrollView = NSScrollView()
+        scrollView.documentView = tableView
+        scrollView.hasVerticalScroller = true
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = NSColor.textBackgroundColor
+        scrollView.wantsLayer = true
+        scrollView.layer?.cornerRadius = 6
+        scrollView.layer?.borderWidth = 1
+        scrollView.layer?.borderColor = NSColor.separatorColor.cgColor
+
+        panel.contentView = scrollView
+        super.init()
+        tableView.dataSource = self
+        tableView.delegate = self
+    }
+
+    var isVisible: Bool { panel.isVisible }
+
+    func show(items: [ExplorerSQLCompletion], anchoredToScreenRect screenRect: NSRect) {
+        guard !items.isEmpty else {
+            hide()
+            return
+        }
+        self.items = items
+        selectedIndex = 0
+        tableView.reloadData()
+        let screen = NSScreen.screens.first { $0.frame.intersects(screenRect) } ?? NSScreen.main
+        if let screen {
+            let size = panel.frame.size
+            var origin = NSPoint(x: screenRect.origin.x, y: screenRect.minY - size.height - 2)
+            origin.x = min(origin.x, screen.visibleFrame.maxX - size.width - 8)
+            origin.x = max(origin.x, screen.visibleFrame.minX + 4)
+            origin.y = max(origin.y, screen.visibleFrame.minY + 4)
+            panel.setFrameOrigin(origin)
+        }
+        panel.orderFront(nil)
+        scrollSelectionIntoView()
+    }
+
+    func hide() {
+        panel.orderOut(nil)
+        items = []
+        selectedIndex = 0
+    }
+
+    /// Moves the selection by `delta` rows. Returns false when the popup is
+    /// hidden or the edge is already reached so the editor can keep the key.
+    func moveSelection(delta: Int) -> Bool {
+        guard isVisible, !items.isEmpty else { return false }
+        let next = selectedIndex + delta
+        guard items.indices.contains(next) else { return true }
+        selectedIndex = next
+        tableView.selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
+        scrollSelectionIntoView()
+        return true
+    }
+
+    func accept() -> ExplorerSQLCompletion? {
+        guard isVisible, items.indices.contains(selectedIndex) else { return nil }
+        return items[selectedIndex]
+    }
+
+    private func scrollSelectionIntoView() {
+        guard items.indices.contains(selectedIndex) else { return }
+        tableView.scrollRowToVisible(selectedIndex)
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { items.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard items.indices.contains(row) else { return nil }
+        let item = items[row]
+        let identifier = NSUserInterfaceItemIdentifier("completion-cell")
+        let cell: NSTableCellView
+        if let reused = tableView.makeView(withIdentifier: identifier, owner: nil) as? NSTableCellView {
+            cell = reused
+        } else {
+            let text = NSTextField(labelWithString: "")
+            text.lineBreakMode = .byTruncatingTail
+            cell = NSTableCellView()
+            cell.identifier = identifier
+            cell.textField = text
+            text.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(text)
+            NSLayoutConstraint.activate([
+                text.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 8),
+                text.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -8),
+                text.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            ])
+        }
+        guard let text = cell.textField else { return nil }
+        text.stringValue = item.detail.isEmpty ? item.label : "\(item.label)   \(item.detail)"
+        switch item.kind {
+        case .keyword: text.textColor = .systemPink
+        case .table: text.textColor = .systemBlue
+        case .column: text.textColor = .labelColor
+        }
+        return cell
+    }
+}
+
+/// SwiftUI wrapper for the SQL editor. The coordinator applies highlighting,
+/// requests completions (debounced), and manages the suggestion panel.
+public struct SQLEditorView: NSViewRepresentable {
+    private enum Keys {
+        static let up: UInt16 = 126
+        static let down: UInt16 = 125
+        static let tab: UInt16 = 48
+        static let enter: UInt16 = 36
+        static let escape: UInt16 = 53
+    }
+
+    @Binding var text: String
+    var onRunQuery: () -> Void
+    /// Fetches suggestions for the current text and caret. Runs off the main
+    /// actor; the result is applied only if the caret has not moved.
+    var fetchCompletions: (_ sql: String, _ caretUTF8: Int) async -> [ExplorerSQLCompletion]
+
+    private static let baseAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular),
+        .foregroundColor: NSColor.labelColor,
+    ]
+
+    public init(
+        text: Binding<String>,
+        onRunQuery: @escaping () -> Void,
+        fetchCompletions: @escaping (_ sql: String, _ caretUTF8: Int) async -> [ExplorerSQLCompletion]
+    ) {
+        _text = text
+        self.onRunQuery = onRunQuery
+        self.fetchCompletions = fetchCompletions
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    public func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+
+        let textView = SQLEditorTextView()
+        textView.isRichText = false
+        textView.allowsUndo = true
+        textView.font = Self.baseAttributes[.font] as? NSFont
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.delegate = context.coordinator
+        textView.onTextChange = { [weak coordinator = context.coordinator, weak textView] in
+            guard let textView else { return }
+            coordinator?.handleManualTextChange(textView)
+        }
+        textView.onRunQuery = { [weak coordinator = context.coordinator] in
+            coordinator?.parent.onRunQuery()
+        }
+        textView.completionKeyHandler = { [weak coordinator = context.coordinator] event in
+            coordinator?.handleKey(event) ?? false
+        }
+
+        scrollView.documentView = textView
+        context.coordinator.textView = textView
+        context.coordinator.completionController = SQLCompletionController()
+        return scrollView
+    }
+
+    public func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        guard let textView = scrollView.documentView as? SQLEditorTextView else { return }
+        let incoming = text
+        if textView.string != incoming {
+            textView.string = incoming
+            context.coordinator.applyHighlighting(in: textView)
+        }
+    }
+
+    @MainActor
+    public final class Coordinator: NSObject, NSTextViewDelegate {
+        let parent: SQLEditorView
+        weak var textView: SQLEditorTextView?
+        var completionController: SQLCompletionController?
+        private var completionTask: Task<Void, Never>?
+        private var lastRequestedCaret = -1
+
+        public init(parent: SQLEditorView) {
+            self.parent = parent
+        }
+
+        public func textDidChange(_ notification: Notification) {
+            guard let textView else { return }
+            handleManualTextChange(textView)
+        }
+
+        func handleManualTextChange(_ textView: SQLEditorTextView) {
+            parent.text = textView.string
+            applyHighlighting(in: textView)
+            scheduleCompletions()
+        }
+
+        func applyHighlighting(in textView: SQLEditorTextView) {
+            let tokens = SQLHighlighter.tokens(in: textView.string)
+            SQLHighlighter.apply(tokens, to: textView.textStorage!, base: SQLEditorView.baseAttributes)
+        }
+
+        func scheduleCompletions() {
+            guard let textView else { return }
+            completionTask?.cancel()
+            let sql = textView.string
+            let caret = utf8Caret(of: sql, at: textView.selectedRange().location)
+            lastRequestedCaret = caret
+            completionTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled else { return }
+                let items = await self?.parent.fetchCompletions(sql, caret) ?? []
+                guard !Task.isCancelled, let self, let textView = self.textView else { return }
+                let currentCaret = self.utf8Caret(
+                    of: textView.string,
+                    at: textView.selectedRange().location
+                )
+                // A moved caret or edited text supersedes this response.
+                guard currentCaret == caret, textView.string == sql else { return }
+                self.present(items: items, in: textView)
+            }
+        }
+
+        private func present(items: [ExplorerSQLCompletion], in textView: SQLEditorTextView) {
+            guard let controller = completionController else { return }
+            guard !items.isEmpty else {
+                controller.hide()
+                return
+            }
+            let caretRange = NSRange(location: textView.selectedRange().location, length: 0)
+            let caretRect = textView.firstRect(
+                forCharacterRange: caretRange,
+                actualRange: nil
+            )
+            controller.show(items: items, anchoredToScreenRect: caretRect)
+        }
+
+        func handleKey(_ event: NSEvent) -> Bool {
+            guard let controller = completionController, event.type == .keyDown else { return false }
+            switch event.keyCode {
+            case Keys.up:
+                return controller.moveSelection(delta: -1)
+            case Keys.down:
+                return controller.moveSelection(delta: 1)
+            case Keys.tab, Keys.enter:
+                if let accepted = controller.accept() {
+                    insert(completion: accepted)
+                    controller.hide()
+                    return true
+                }
+                return false
+            case Keys.escape:
+                if controller.isVisible {
+                    controller.hide()
+                    return true
+                }
+                return false
+            default:
+                return false
+            }
+        }
+
+        private func insert(completion: ExplorerSQLCompletion) {
+            guard let textView else { return }
+            let selected = textView.selectedRange()
+            let ns = textView.string as NSString
+            var insertLength = selected.length
+            var location = selected.location
+            // Replace the partial word being typed.
+            while location > 0, isWordChar(ns.character(at: location - 1)) {
+                location -= 1
+                insertLength += 1
+            }
+            let replacement = completion.label
+            let range = NSRange(location: location, length: min(insertLength, ns.length - location))
+            textView.insertText(replacement, replacementRange: range)
+            // A trailing dot keeps dot-completion flowing after accepting a table.
+            if completion.kind == .table {
+                textView.insertText(".", replacementRange: NSRange(location: location + (replacement as NSString).length, length: 0))
+            }
+        }
+
+        private func isWordChar(_ c: unichar) -> Bool {
+            (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+        }
+
+        func utf8Caret(of text: String, at utf16Location: Int) -> Int {
+            let ns = text as NSString
+            return ns.substring(to: min(utf16Location, ns.length)).utf8.count
+        }
+    }
+}

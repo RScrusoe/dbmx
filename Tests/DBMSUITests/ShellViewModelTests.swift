@@ -594,7 +594,7 @@ final class ExplorerViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.activeBrowseRequest, browseRequestBeforeCopy)
     }
 
-    func testCellUpdateUsesPrimaryKeyAndStartsFreshPageLoad() async {
+    func testCellUpdateUsesPrimaryKeyAndKeepsCurrentPageVisible() async {
         let database = ExplorerDatabase(profileID: "profile-a", name: "tenant_a")
         let table = ExplorerTable(database: database, name: "users")
         let snapshot = ExplorerTableSnapshot(
@@ -632,6 +632,11 @@ final class ExplorerViewModelTests: XCTestCase {
             primaryKeyValues: [ExplorerPrimaryKeyValue(column: "id", value: "7")],
             newValue: "new@example.test"
         ))
+        guard case let .loaded(updatedSnapshot) = viewModel.tableState else {
+            return XCTFail("Saving a cell should keep the current table page visible")
+        }
+        XCTAssertEqual(updatedSnapshot.cells[0][1].displayText, "new@example.test")
+        XCTAssertEqual(viewModel.cellEditState, .succeeded("Updated email."))
     }
 
     func testFullCellReadUsesPrimaryKeyAndReturnsCompleteValue() async throws {
@@ -889,8 +894,45 @@ final class ExplorerViewModelTests: XCTestCase {
         await settle()
         viewModel.tableSearchText = "user"
 
-        XCTAssertEqual(viewModel.filteredTables.map(\.name), ["tenant_users", "users"])
+        XCTAssertEqual(
+            viewModel.filteredTables.map(\.name),
+            ["users", "tenant_users"],
+            "'users' starts with the query so it outranks 'tenant_users'"
+        )
         XCTAssertEqual(viewModel.tablesState, .loaded(client.availableTables))
+    }
+
+    func testTableSearchSupportsTokenQueriesAndPrefixRanking() async {
+        let profile = ExplorerProfile(
+            id: "profile-search", name: "Staging", host: "db.example.test", port: 3306,
+            username: "reader", accessMode: .readOnly, tlsMode: .required
+        )
+        let database = ExplorerDatabase(profileID: profile.id, name: "tenant_a")
+        let client = FakeExplorerClient(
+            savedProfile: profile,
+            database: database,
+            table: ExplorerTable(database: database, name: "background_workflow"),
+            availableTables: [
+                ExplorerTable(database: database, name: "workflow_runs"),
+                ExplorerTable(database: database, name: "background_workflow"),
+                ExplorerTable(database: database, name: "background_runs")
+            ],
+            browseRecorder: BrowseRequestRecorder(),
+            sessionCache: nil
+        )
+        let viewModel = ExplorerViewModel(client: client)
+
+        viewModel.select(database: database)
+        await settle()
+        viewModel.tableSearchText = "auto work"
+        XCTAssertEqual(viewModel.filteredTables.map(\.name), ["background_workflow"])
+
+        viewModel.tableSearchText = "auto"
+        XCTAssertEqual(
+            viewModel.filteredTables.map(\.name),
+            ["background_workflow", "background_runs"],
+            "starting matches rank first"
+        )
     }
 
     func testChangingDatabaseClearsTableFilterBeforeLoadingItsCatalog() async {
@@ -970,7 +1012,11 @@ final class ExplorerViewModelTests: XCTestCase {
 
         XCTAssertEqual(viewModel.tableSearchText, "user")
         XCTAssertEqual(viewModel.selectedDatabase, client.database)
-        XCTAssertEqual(viewModel.filteredTables.map(\.name), ["tenant_users", "users"])
+        XCTAssertEqual(
+            viewModel.filteredTables.map(\.name),
+            ["users", "tenant_users"],
+            "'users' starts with the query so it outranks 'tenant_users'"
+        )
         XCTAssertEqual(client.browseRecorder.all.count, browseCountBeforeSwitch)
 
         viewModel.activateContext(secondContextID)

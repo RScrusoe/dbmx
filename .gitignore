@@ -23,3 +23,9 @@ target/*
 *.xcodeproj/
 *.xcworkspace/
 DerivedData/
+
+# Python
+__pycache__/
+
+# Local AI session notes
+session-*.md

@@ -5,11 +5,12 @@ import SwiftUI
 @main
 struct MyDBMSApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var explorerViewModel = ExplorerViewModel.live()
 
     var body: some Scene {
         WindowGroup {
             NativeShellView(
-                viewModel: ExplorerViewModel.live()
+                viewModel: explorerViewModel
             )
             .frame(minWidth: 900, minHeight: 620)
         }
@@ -17,6 +18,10 @@ struct MyDBMSApp: App {
         .windowResizability(.contentMinSize)
         .commands {
             ExplorerTabCommands()
+        }
+
+        Settings {
+            AppSettingsView(viewModel: explorerViewModel)
         }
     }
 }
@@ -57,6 +62,20 @@ private struct ExplorerTabCommands: Commands {
             }
             .keyboardShortcut("r", modifiers: .command)
             .disabled(actions?.canRefreshTable != true)
+
+            Divider()
+
+            Button("Previous Table") {
+                actions?.goToPreviousTable()
+            }
+            .keyboardShortcut("-", modifiers: .control)
+            .disabled(actions?.canGoToPreviousTable != true)
+
+            Button("Next Table") {
+                actions?.goToNextTable()
+            }
+            .keyboardShortcut("+", modifiers: .control)
+            .disabled(actions?.canGoToNextTable != true)
         }
     }
 }
@@ -70,6 +89,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let window = NSApp.windows.first else { return }
             window.isOpaque = true
             window.backgroundColor = .windowBackgroundColor
+            window.titleVisibility = .hidden
+            window.title = ""
+            window.titlebarAppearsTransparent = true
+            window.styleMask.insert(.fullSizeContentView)
             window.makeKeyAndOrderFront(nil)
         }
     }
