@@ -1,4 +1,4 @@
-.PHONY: run reopen open check logs metrics import-sequelace
+.PHONY: run reopen open check test-integration logs metrics import-sequelace
 
 run:
 	./scripts/run.sh
@@ -14,6 +14,10 @@ open:
 
 check:
 	./scripts/check.sh
+
+# Full-cycle integration tests: Docker MySQL, seed fixtures, cargo --ignored tests.
+test-integration:
+	./scripts/test-integration.sh
 
 logs:
 	/usr/bin/log stream --style compact --level debug --predicate 'subsystem == "dev.mydbms.prototype"'

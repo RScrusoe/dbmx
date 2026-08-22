@@ -1,0 +1,1774 @@
+//! Live-MySQL integration suite for the connector layer.
+//!
+//! Run through `scripts/test-integration.sh` (or with its exported
+//! `MYDBMS_TEST_MYSQL_URL` / `MYSQL_TEST_*` variables); every test is
+//! individually ignored so plain `cargo test` stays hermetic.
+
+use std::env;
+
+use my_dbms_connectors::{
+    ColumnDescription, ConnectorError, DatabaseExplorer, MySqlExplorer, TableCellValue, TablePage,
+    MAX_QUERY_ROWS,
+};
+use my_dbms_domain::{
+    AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
+    PrimaryKeyValue, QueryRequest, SortDirection, TableBrowseRequest, TableFilter, TableSort,
+    TlsMode,
+};
+
+const FIXTURE_DB: &str = "mydbms_it";
+const EXTRA_DB: &str = "mydbms_it_extra";
+const DEFAULT_PASSWORD: &str = "mydbms-test";
+
+fn env_or(name: &str, fallback: &str) -> String {
+    env::var(name).unwrap_or_else(|_| fallback.to_owned())
+}
+
+fn test_port() -> u16 {
+    env::var("MYSQL_TEST_PORT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(13306)
+}
+
+fn password() -> String {
+    env_or("MYSQL_TEST_PASSWORD", DEFAULT_PASSWORD)
+}
+
+fn config_with(access_mode: AccessMode, tls_mode: TlsMode, secret: &str) -> ConnectionConfig {
+    ConnectionConfig {
+        host: env_or("MYSQL_TEST_HOST", "127.0.0.1"),
+        port: test_port(),
+        username: env_or("MYSQL_TEST_USERNAME", "root"),
+        password: secret.to_owned(),
+        access_mode,
+        tls_mode,
+    }
+}
+
+fn live_config() -> ConnectionConfig {
+    config_with(AccessMode::ReadWrite, TlsMode::Disabled, &password())
+}
+
+async fn live_explorer() -> MySqlExplorer {
+    MySqlExplorer::connect(&live_config())
+        .await
+        .expect("integration database should connect")
+}
+
+fn browse(page_size: u32) -> TableBrowseRequest {
+    TableBrowseRequest {
+        offset: 0,
+        page_size,
+        sort: None,
+        filters: Vec::new(),
+        default_sort: None,
+    }
+}
+
+fn wide_request(offset: u64, page_size: u32) -> TableBrowseRequest {
+    let mut request = browse(page_size);
+    request.offset = offset;
+    request.sort = Some(table_sort("id", SortDirection::Ascending));
+    request
+}
+
+fn table_sort(column: &str, direction: SortDirection) -> TableSort {
+    TableSort {
+        column: column.to_owned(),
+        direction,
+    }
+}
+
+fn filter(column: &str, operator: FilterOperator, value: Option<&str>) -> TableFilter {
+    TableFilter {
+        column: column.to_owned(),
+        operator,
+        value: value.map(str::to_owned),
+    }
+}
+
+fn pk(column: &str, value: &str) -> PrimaryKeyValue {
+    PrimaryKeyValue {
+        column: column.to_owned(),
+        value: value.to_owned(),
+    }
+}
+
+fn expect_unsigned(cell: &TableCellValue) -> u64 {
+    match cell {
+        TableCellValue::UnsignedInteger(value) => *value,
+        other => panic!("expected unsigned integer cell, got {other:?}"),
+    }
+}
+
+fn expect_signed(cell: &TableCellValue) -> i64 {
+    match cell {
+        TableCellValue::SignedInteger(value) => *value,
+        other => panic!("expected signed integer cell, got {other:?}"),
+    }
+}
+
+fn expect_bool(cell: &TableCellValue) -> bool {
+    match cell {
+        TableCellValue::Boolean(value) => *value,
+        other => panic!("expected boolean cell, got {other:?}"),
+    }
+}
+
+fn expect_text(cell: &TableCellValue) -> (&str, bool) {
+    match cell {
+        TableCellValue::Text { value, truncated } => (value.as_str(), *truncated),
+        other => panic!("expected text cell, got {other:?}"),
+    }
+}
+
+fn expect_bytes(cell: &TableCellValue) -> (&[u8], bool) {
+    match cell {
+        TableCellValue::Bytes { value, truncated } => (value.as_slice(), *truncated),
+        other => panic!("expected bytes cell, got {other:?}"),
+    }
+}
+
+fn expect_decimal(cell: &TableCellValue) -> &str {
+    match cell {
+        TableCellValue::Decimal(value) => value.as_str(),
+        other => panic!("expected decimal cell, got {other:?}"),
+    }
+}
+
+fn expect_json(cell: &TableCellValue) -> (&str, bool) {
+    match cell {
+        TableCellValue::Json { value, truncated } => (value.as_str(), *truncated),
+        other => panic!("expected json cell, got {other:?}"),
+    }
+}
+
+fn expect_date(cell: &TableCellValue) -> &str {
+    match cell {
+        TableCellValue::Date(value) => value.as_str(),
+        other => panic!("expected date cell, got {other:?}"),
+    }
+}
+
+fn expect_datetime(cell: &TableCellValue) -> &str {
+    match cell {
+        TableCellValue::DateTime(value) => value.as_str(),
+        other => panic!("expected datetime cell, got {other:?}"),
+    }
+}
+
+fn expect_time(cell: &TableCellValue) -> &str {
+    match cell {
+        TableCellValue::Time(value) => value.as_str(),
+        other => panic!("expected time cell, got {other:?}"),
+    }
+}
+
+fn expect_null(cell: &TableCellValue) {
+    assert_eq!(
+        cell,
+        &TableCellValue::Null,
+        "expected SQL NULL, got {cell:?}"
+    );
+}
+
+fn expect_floating_near(cell: &TableCellValue, expected: f64) {
+    match cell {
+        TableCellValue::FloatingPoint(value) => assert!(
+            (value - expected).abs() < f64::EPSILON * 8.0,
+            "expected floating point near {expected}, got {value}"
+        ),
+        other => panic!("expected floating point cell, got {other:?}"),
+    }
+}
+
+fn cell_in<'a>(page: &'a TablePage, row_index: usize, requested: &str) -> &'a TableCellValue {
+    let position = page
+        .columns
+        .iter()
+        .position(|column| column.name == requested)
+        .unwrap_or_else(|| panic!("page should contain column {requested}"));
+    page.rows
+        .get(row_index)
+        .unwrap_or_else(|| panic!("page should contain row {row_index}"))
+        .get(position)
+        .unwrap_or_else(|| panic!("row should contain a cell for {requested}"))
+}
+
+fn page_ids(page: &TablePage) -> Vec<u64> {
+    page.rows
+        .iter()
+        .map(|row| expect_unsigned(&row[0]))
+        .collect()
+}
+
+fn page_signed_ids(page: &TablePage) -> Vec<i64> {
+    page.rows.iter().map(|row| expect_signed(&row[0])).collect()
+}
+
+fn wide_score(n: u64) -> Option<u64> {
+    if n % 7 == 0 {
+        None
+    } else {
+        Some((n * 13) % 1000)
+    }
+}
+
+fn expected_ids_matching(predicate: impl Fn(u64) -> bool) -> Vec<u64> {
+    (1..=60).filter(|n| predicate(*n)).collect()
+}
+
+fn column_named<'a>(columns: &'a [ColumnDescription], name: &str) -> &'a ColumnDescription {
+    columns
+        .iter()
+        .find(|column| column.name == name)
+        .unwrap_or_else(|| panic!("column {name} should exist"))
+}
+
+/// Full kitchen browse sorted ascending. The zero-date row loads today only
+/// because sqlx masks those values as NULL before the connector sees them;
+/// see `zero_date_row_loads_but_masks_dates_as_null`.
+async fn kitchen_page(explorer: &MySqlExplorer) -> TablePage {
+    let mut request = browse(25);
+    request.sort = Some(table_sort("id", SortDirection::Ascending));
+    explorer
+        .fetch_page(FIXTURE_DB, "types_kitchen", &request)
+        .await
+        .expect("full types_kitchen browse")
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn connect_succeeds_with_valid_config() {
+    let _explorer = live_explorer().await;
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn connect_wrong_password_returns_categorized_error() {
+    let bad_config = config_with(
+        AccessMode::ReadOnly,
+        TlsMode::Disabled,
+        "definitely-not-the-password",
+    );
+    let error = MySqlExplorer::connect(&bad_config)
+        .await
+        .err()
+        .expect("wrong credentials must fail cleanly instead of panicking");
+    assert_eq!(
+        error,
+        ConnectorError::DatabaseOperation {
+            operation: "connect"
+        }
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn connect_tls_required_negotiates_cleanly_against_harness_server() {
+    // MySQL's own REQUIRED semantics enforce encryption without verifying
+    // identity, so the harness's self-signed certificate still completes a
+    // real handshake here.
+    let tls_config = config_with(AccessMode::ReadOnly, TlsMode::Required, &password());
+    let explorer = MySqlExplorer::connect(&tls_config)
+        .await
+        .expect("TLS-required handshake must succeed against this TLS-capable server");
+    explorer
+        .test_connection()
+        .await
+        .expect("TLS round trip must succeed");
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn test_connection_round_trip_succeeds() {
+    live_explorer()
+        .await
+        .test_connection()
+        .await
+        .expect("SELECT 1 round trip");
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn list_databases_contains_fixture_databases_sorted() {
+    let explorer = live_explorer().await;
+    let page = explorer
+        .list_databases(None, 100)
+        .await
+        .expect("catalog listing");
+    assert!(!page.has_more);
+    let names: Vec<&str> = page.items.iter().map(|name| name.0.as_str()).collect();
+    assert!(
+        names.windows(2).all(|pair| pair[0] <= pair[1]),
+        "databases must arrive sorted, got {names:?}"
+    );
+    assert!(
+        names.contains(&FIXTURE_DB),
+        "missing fixture db in {names:?}"
+    );
+    assert!(names.contains(&EXTRA_DB), "missing extra db in {names:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn list_databases_filter_limit_and_has_more_are_exact() {
+    let explorer = live_explorer().await;
+
+    let filtered = explorer
+        .list_databases(Some("dbms_it"), 100)
+        .await
+        .expect("fragment listing");
+    let names: Vec<&str> = filtered.items.iter().map(|name| name.0.as_str()).collect();
+    assert_eq!(names, [FIXTURE_DB, EXTRA_DB]);
+    assert!(!filtered.has_more);
+
+    let limited = explorer
+        .list_databases(None, 1)
+        .await
+        .expect("limited listing");
+    assert_eq!(limited.items.len(), 1);
+    assert!(limited.has_more, "one remaining schema must flip has_more");
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn resolve_database_hit_miss_and_case_sensitivity() {
+    let explorer = live_explorer().await;
+
+    let hit = explorer
+        .resolve_database(FIXTURE_DB)
+        .await
+        .expect("resolve hit");
+    assert_eq!(hit.map(|name| name.0), Some(FIXTURE_DB.to_owned()));
+
+    let miss = explorer
+        .resolve_database("no_such_db_here")
+        .await
+        .expect("resolve miss stays Ok");
+    assert_eq!(miss, None);
+
+    // This Linux server compares schema names case-sensitively
+    // (lower_case_table_names=0), so other casings resolve to nothing rather
+    // than silently aliasing the fixture database.
+    let uppercased = explorer
+        .resolve_database("MYDBMS_IT")
+        .await
+        .expect("resolve uppercase stays Ok");
+    assert_eq!(uppercased, None);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn list_tables_returns_sorted_base_tables_only() {
+    let explorer = live_explorer().await;
+    let tables = explorer
+        .list_tables(FIXTURE_DB)
+        .await
+        .expect("table catalog");
+    assert!(!tables.has_more);
+    let names: Vec<&str> = tables.items.iter().map(|name| name.0.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "background_workflow",
+            "composite_pk",
+            "created_ts",
+            "dup_keys",
+            "export_heavy",
+            "giant_cells",
+            "no_pk",
+            "types_kitchen",
+            "weird names",
+            "wide_rows",
+        ],
+        "BASE TABLE catalog only: the active_types view must be excluded"
+    );
+
+    let extra = explorer.list_tables(EXTRA_DB).await.expect("extra catalog");
+    let extra_names: Vec<&str> = extra.items.iter().map(|name| name.0.as_str()).collect();
+    assert_eq!(extra_names, ["lonely"]);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn describe_types_kitchen_reports_seed_schema() {
+    let explorer = live_explorer().await;
+    let columns = explorer
+        .describe_table(FIXTURE_DB, "types_kitchen")
+        .await
+        .expect("describe types_kitchen");
+
+    let expected: [(&str, &str, bool, bool); 20] = [
+        ("id", "bigint unsigned", false, true),
+        ("flag", "tinyint(1)", false, false),
+        ("small_int", "smallint", true, false),
+        ("regular_int", "int", true, false),
+        ("big_int", "bigint", true, false),
+        ("huge_unsigned", "bigint unsigned", true, false),
+        ("ratio", "double", true, false),
+        ("price", "decimal(20,4)", true, false),
+        ("short_text", "varchar(64)", true, false),
+        ("long_text", "text", true, false),
+        ("payload", "varbinary(255)", true, false),
+        ("blob_data", "blob", true, false),
+        ("doc", "json", true, false),
+        ("only_date", "date", true, false),
+        ("created_at", "datetime", true, false),
+        ("precise_at", "datetime(6)", true, false),
+        ("updated_ts", "timestamp", true, false),
+        ("duration", "time", true, false),
+        ("status", "enum('active','archived','deleted')", true, false),
+        ("tags", "set('alpha','beta','gamma')", true, false),
+    ];
+    assert_eq!(columns.len(), expected.len());
+    for (column, (name, data_type, nullable, auto_increment)) in columns.iter().zip(expected) {
+        assert_eq!(column.name, name, "ordinal position drift at {name}");
+        assert_eq!(column.data_type.to_ascii_lowercase(), data_type);
+        assert_eq!(column.nullable, nullable, "nullability for {name}");
+        assert_eq!(
+            column.is_auto_increment, auto_increment,
+            "auto-increment flag for {name}"
+        );
+        assert_eq!(column.column_key, if name == "id" { "PRI" } else { "" });
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn describe_composite_pk_reports_ordered_primary_key() {
+    let explorer = live_explorer().await;
+    let columns = explorer
+        .describe_table(FIXTURE_DB, "composite_pk")
+        .await
+        .expect("describe composite_pk");
+
+    let pri_columns: Vec<&str> = columns
+        .iter()
+        .filter(|column| column.column_key == "PRI")
+        .map(|column| column.name.as_str())
+        .collect();
+    assert_eq!(
+        pri_columns,
+        ["tenant_id", "external_id"],
+        "both PRI columns must appear in declared key order"
+    );
+    assert_eq!(columns[0].data_type.to_ascii_lowercase(), "int");
+    assert_eq!(columns[1].data_type.to_ascii_lowercase(), "varchar(32)");
+    assert!(columns.iter().all(|column| !column.is_auto_increment));
+    assert!(column_named(&columns, "note").nullable);
+    assert!(column_named(&columns, "score").nullable);
+    assert!(!column_named(&columns, "tenant_id").nullable);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn fetch_page_paths_return_identical_pages() {
+    let explorer = live_explorer().await;
+    let columns = explorer
+        .describe_table(FIXTURE_DB, "wide_rows")
+        .await
+        .expect("describe wide_rows");
+
+    let mut request = browse(25);
+    request.offset = 25;
+    request.sort = Some(table_sort("id", SortDirection::Ascending));
+    request.filters = vec![filter("grp", FilterOperator::Equal, Some("1"))];
+
+    let fresh = explorer
+        .fetch_page(FIXTURE_DB, "wide_rows", &request)
+        .await
+        .expect("fresh-metadata fetch path");
+    let cached = explorer
+        .fetch_page_with_columns(FIXTURE_DB, "wide_rows", &columns, &request)
+        .await
+        .expect("cached-columns fetch path");
+
+    assert_eq!(fresh.columns, cached.columns);
+    assert_eq!(fresh.rows, cached.rows);
+    assert_eq!(fresh.offset, cached.offset);
+    assert_eq!(fresh.page_size, cached.page_size);
+    assert_eq!(fresh.has_more, cached.has_more);
+    assert_eq!(fresh.effective_sort, cached.effective_sort);
+    assert_eq!(fresh.metrics.metadata_query_count, 1);
+    assert_eq!(cached.metrics.metadata_query_count, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn ordered_filters_on_grp_match_sql_semantics() {
+    let explorer = live_explorer().await;
+    let cases = [
+        (
+            FilterOperator::Equal,
+            "1",
+            expected_ids_matching(|n| n % 3 == 1),
+        ),
+        (
+            FilterOperator::NotEqual,
+            "1",
+            expected_ids_matching(|n| n % 3 != 1),
+        ),
+        (
+            FilterOperator::GreaterOrEqual,
+            "2",
+            expected_ids_matching(|n| n % 3 >= 2),
+        ),
+        (
+            FilterOperator::LessThan,
+            "1",
+            expected_ids_matching(|n| n % 3 < 1),
+        ),
+    ];
+    for (operator, value, expected_ids) in cases {
+        let mut request = browse(100);
+        request.sort = Some(table_sort("id", SortDirection::Ascending));
+        request.filters = vec![filter("grp", operator, Some(value))];
+        let page = explorer
+            .fetch_page(FIXTURE_DB, "wide_rows", &request)
+            .await
+            .unwrap_or_else(|error| panic!("{operator:?} filter must run natively: {error}"));
+        assert_eq!(page_ids(&page), expected_ids, "{operator:?} {value}");
+        assert!(!page.has_more, "{operator:?} result must fit one page");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn contains_filter_matches_literal_substring() {
+    let explorer = live_explorer().await;
+    let mut request = browse(100);
+    request.sort = Some(table_sort("id", SortDirection::Ascending));
+    request.filters = vec![filter("name", FilterOperator::Contains, Some("row-01"))];
+
+    let page = explorer
+        .fetch_page(FIXTURE_DB, "wide_rows", &request)
+        .await
+        .expect("contains filter must run");
+    assert_eq!(
+        page_ids(&page),
+        expected_ids_matching(|n| (10..=19).contains(&n))
+    );
+    assert!(!page.has_more);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn null_and_combined_filters_use_and_semantics() {
+    let explorer = live_explorer().await;
+
+    let mut null_score = browse(100);
+    null_score.sort = Some(table_sort("id", SortDirection::Ascending));
+    null_score.filters = vec![filter("score", FilterOperator::IsNull, None)];
+    let page = explorer
+        .fetch_page(FIXTURE_DB, "wide_rows", &null_score)
+        .await
+        .expect("is-null filter must run");
+    assert_eq!(
+        page_ids(&page),
+        expected_ids_matching(|n| n % 7 == 0),
+        "score IS NULL matches exactly the multiples of seven"
+    );
+
+    let mut not_null_score = browse(100);
+    not_null_score.sort = Some(table_sort("id", SortDirection::Ascending));
+    not_null_score.filters = vec![filter("score", FilterOperator::IsNotNull, None)];
+    let page = explorer
+        .fetch_page(FIXTURE_DB, "wide_rows", &not_null_score)
+        .await
+        .expect("is-not-null filter must run");
+    assert_eq!(
+        page_ids(&page),
+        expected_ids_matching(|n| n % 7 != 0),
+        "score IS NOT NULL matches every other row"
+    );
+
+    let mut combined = browse(100);
+    combined.sort = Some(table_sort("id", SortDirection::Ascending));
+    combined.filters = vec![
+        filter("grp", FilterOperator::Equal, Some("0")),
+        filter("score", FilterOperator::IsNotNull, None),
+    ];
+    let page = explorer
+        .fetch_page(FIXTURE_DB, "wide_rows", &combined)
+        .await
+        .expect("two enabled filters must combine");
+    assert_eq!(
+        page_ids(&page),
+        expected_ids_matching(|n| n % 3 == 0 && wide_score(n).is_some()),
+        "enabled filters intersect with AND semantics"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn created_ts_default_sort_uses_timestamp_heuristic() {
+    let explorer = live_explorer().await;
+    let request = browse(25);
+
+    let page = explorer
+        .fetch_page(FIXTURE_DB, "created_ts", &request)
+        .await
+        .expect("default-sort browse must run");
+    assert_eq!(
+        page.effective_sort,
+        Some(table_sort("timecreated", SortDirection::Descending)),
+        "with no AI PK and no caller rule, the timestamp-name heuristic picks timecreated DESC"
+    );
+    assert_eq!(page_signed_ids(&page), [3, 2, 1]);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn created_ts_explicit_sort_overrides_heuristic() {
+    let explorer = live_explorer().await;
+
+    let mut by_label = browse(25);
+    by_label.sort = Some(table_sort("label", SortDirection::Ascending));
+    let page = explorer
+        .fetch_page(FIXTURE_DB, "created_ts", &by_label)
+        .await
+        .expect("explicit label sort must run");
+    assert_eq!(page.effective_sort, by_label.sort);
+    assert_eq!(
+        page_signed_ids(&page),
+        [2, 3, 1],
+        "'middle','newest','oldest' in ascending label order"
+    );
+
+    let mut by_time_asc = browse(25);
+    by_time_asc.sort = Some(table_sort("timecreated", SortDirection::Ascending));
+    let page = explorer
+        .fetch_page(FIXTURE_DB, "created_ts", &by_time_asc)
+        .await
+        .expect("ascending time sort must run");
+    assert_eq!(page.effective_sort, by_time_asc.sort);
+    assert_eq!(page_signed_ids(&page), [1, 2, 3]);
+
+    let mut by_time_desc = browse(25);
+    by_time_desc.sort = Some(table_sort("timecreated", SortDirection::Descending));
+    let page = explorer
+        .fetch_page(FIXTURE_DB, "created_ts", &by_time_desc)
+        .await
+        .expect("descending time sort must run");
+    assert_eq!(page.effective_sort, by_time_desc.sort);
+    assert_eq!(page_signed_ids(&page), [3, 2, 1]);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn sort_on_unknown_column_is_rejected_before_sql() {
+    let explorer = live_explorer().await;
+    let mut request = browse(25);
+    request.sort = Some(table_sort("not_a_column", SortDirection::Ascending));
+
+    let error = explorer
+        .fetch_page(FIXTURE_DB, "created_ts", &request)
+        .await
+        .expect_err("unknown sort column must never reach the database");
+    assert_eq!(error, ConnectorError::InvalidIdentifier { kind: "column" });
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn wide_rows_pagination_windows_and_beyond_end() {
+    let explorer = live_explorer().await;
+
+    let first = explorer
+        .fetch_page(FIXTURE_DB, "wide_rows", &wide_request(0, 25))
+        .await
+        .expect("first page");
+    assert_eq!(page_ids(&first), (1..=25).collect::<Vec<_>>());
+    assert!(first.has_more);
+
+    let last = explorer
+        .fetch_page(FIXTURE_DB, "wide_rows", &wide_request(50, 25))
+        .await
+        .expect("last page");
+    assert_eq!(last.rows.len(), 10);
+    assert_eq!(page_ids(&last), (51..=60).collect::<Vec<_>>());
+    assert!(!last.has_more);
+
+    let beyond = explorer
+        .fetch_page(FIXTURE_DB, "wide_rows", &wide_request(60, 25))
+        .await
+        .expect("beyond-end page stays a clean empty result");
+    assert!(beyond.rows.is_empty());
+    assert_eq!(beyond.columns.len(), 4, "columns survive an empty page");
+    assert!(!beyond.has_more);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn wide_rows_page_ending_exactly_at_total_has_no_more() {
+    let explorer = live_explorer().await;
+
+    let exact_end = explorer
+        .fetch_page(FIXTURE_DB, "wide_rows", &wide_request(10, 50))
+        .await
+        .expect("page ending exactly at the final row");
+    assert_eq!(exact_end.rows.len(), 50);
+    assert_eq!(page_ids(&exact_end), (11..=60).collect::<Vec<_>>());
+    assert!(
+        !exact_end.has_more,
+        "a page ending precisely at the total must not claim more rows"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn update_cell_single_pk_updates_then_restores() {
+    let explorer = live_explorer().await;
+    let identity = vec![pk("id", "2")];
+
+    let rename = CellUpdateRequest {
+        target_column: "name".to_owned(),
+        primary_key_values: identity.clone(),
+        new_value: Some("renamed-during-integration-run".to_owned()),
+    };
+    explorer
+        .update_cell(FIXTURE_DB, "background_workflow", &rename)
+        .await
+        .expect("single-pk update must apply");
+    let renamed = explorer
+        .read_cell(
+            FIXTURE_DB,
+            "background_workflow",
+            &CellReadRequest {
+                target_column: "name".to_owned(),
+                primary_key_values: identity.clone(),
+            },
+        )
+        .await
+        .expect("read after rename")
+        .expect("renamed row must exist");
+    assert_eq!(renamed, "renamed-during-integration-run");
+
+    let restore = CellUpdateRequest {
+        target_column: "name".to_owned(),
+        primary_key_values: identity,
+        new_value: Some("other".to_owned()),
+    };
+    explorer
+        .update_cell(FIXTURE_DB, "background_workflow", &restore)
+        .await
+        .expect("restore must apply");
+    let restored = explorer
+        .read_cell(
+            FIXTURE_DB,
+            "background_workflow",
+            &CellReadRequest {
+                target_column: "name".to_owned(),
+                primary_key_values: vec![pk("id", "2")],
+            },
+        )
+        .await
+        .expect("read after restore")
+        .expect("restored row must exist");
+    assert_eq!(restored, "other");
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn update_cell_composite_pk_ordered_identity_updates_note() {
+    let explorer = live_explorer().await;
+    let identity = vec![pk("tenant_id", "1"), pk("external_id", "alpha")];
+
+    let edit = CellUpdateRequest {
+        target_column: "note".to_owned(),
+        primary_key_values: identity.clone(),
+        new_value: Some("updated-by-composite-identity-test".to_owned()),
+    };
+    explorer
+        .update_cell(FIXTURE_DB, "composite_pk", &edit)
+        .await
+        .expect("ordered composite identity must address exactly one row");
+    let edited = explorer
+        .read_cell(
+            FIXTURE_DB,
+            "composite_pk",
+            &CellReadRequest {
+                target_column: "note".to_owned(),
+                primary_key_values: identity.clone(),
+            },
+        )
+        .await
+        .expect("read after edit")
+        .expect("edited row must exist");
+    assert_eq!(edited, "updated-by-composite-identity-test");
+
+    let restore = CellUpdateRequest {
+        target_column: "note".to_owned(),
+        primary_key_values: identity,
+        new_value: Some("first tenant row".to_owned()),
+    };
+    explorer
+        .update_cell(FIXTURE_DB, "composite_pk", &restore)
+        .await
+        .expect("restore must apply");
+    let restored = explorer
+        .read_cell(
+            FIXTURE_DB,
+            "composite_pk",
+            &CellReadRequest {
+                target_column: "note".to_owned(),
+                primary_key_values: vec![pk("tenant_id", "1"), pk("external_id", "alpha")],
+            },
+        )
+        .await
+        .expect("read after restore")
+        .expect("restored row must exist");
+    assert_eq!(restored, "first tenant row");
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn update_cell_writes_sql_null() {
+    let explorer = live_explorer().await;
+    let identity = vec![pk("tenant_id", "2"), pk("external_id", "omega")];
+    let read_note = CellReadRequest {
+        target_column: "note".to_owned(),
+        primary_key_values: identity.clone(),
+    };
+
+    let before = explorer
+        .read_cell(FIXTURE_DB, "composite_pk", &read_note)
+        .await
+        .expect("read before null-out")
+        .expect("seeded note must exist");
+    assert_eq!(before, "last");
+
+    let clear = CellUpdateRequest {
+        target_column: "note".to_owned(),
+        primary_key_values: identity.clone(),
+        new_value: None,
+    };
+    explorer
+        .update_cell(FIXTURE_DB, "composite_pk", &clear)
+        .await
+        .expect("None must write SQL NULL");
+    let cleared = explorer
+        .read_cell(FIXTURE_DB, "composite_pk", &read_note)
+        .await
+        .expect("read after null-out");
+    assert_eq!(
+        cleared, None,
+        "SQL NULL surfaces as Ok(None) like a missing row"
+    );
+
+    let restore = CellUpdateRequest {
+        target_column: "note".to_owned(),
+        primary_key_values: identity,
+        new_value: Some("last".to_owned()),
+    };
+    explorer
+        .update_cell(FIXTURE_DB, "composite_pk", &restore)
+        .await
+        .expect("restore must apply");
+    let restored = explorer
+        .read_cell(FIXTURE_DB, "composite_pk", &read_note)
+        .await
+        .expect("read after restore")
+        .expect("restored note must exist");
+    assert_eq!(restored, "last");
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn read_only_mode_rejects_updates_without_data_change() {
+    let readonly_config = config_with(AccessMode::ReadOnly, TlsMode::Disabled, &password());
+    let readonly = MySqlExplorer::connect(&readonly_config)
+        .await
+        .expect("read-only profile connects");
+    let attempt = CellUpdateRequest {
+        target_column: "note".to_owned(),
+        // A row no other test mutates, so the unchanged-data proof below
+        // stays valid even with tests running in parallel.
+        primary_key_values: vec![pk("tenant_id", "2"), pk("external_id", "alpha")],
+        new_value: Some("this-write-must-never-land".to_owned()),
+    };
+
+    let error = readonly
+        .update_cell(FIXTURE_DB, "composite_pk", &attempt)
+        .await
+        .expect_err("client-side policy must reject writes up front");
+    assert_eq!(error, ConnectorError::ReadOnly);
+
+    let explorer = live_explorer().await;
+    let untouched = explorer
+        .read_cell(
+            FIXTURE_DB,
+            "composite_pk",
+            &CellReadRequest {
+                target_column: "note".to_owned(),
+                primary_key_values: vec![pk("tenant_id", "2"), pk("external_id", "alpha")],
+            },
+        )
+        .await
+        .expect("verification read")
+        .expect("rejected update must leave data unchanged");
+    assert_eq!(untouched, "second tenant");
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn update_cell_rejects_bad_identities_and_targets() {
+    let explorer = live_explorer().await;
+
+    let missing_column = CellUpdateRequest {
+        target_column: "note".to_owned(),
+        primary_key_values: vec![pk("tenant_id", "1")],
+        new_value: Some("partial identity".to_owned()),
+    };
+    assert_eq!(
+        explorer
+            .update_cell(FIXTURE_DB, "composite_pk", &missing_column)
+            .await
+            .expect_err("incomplete PK shape must be rejected"),
+        ConnectorError::InvalidCellUpdate
+    );
+
+    let reordered = CellUpdateRequest {
+        target_column: "note".to_owned(),
+        primary_key_values: vec![pk("external_id", "alpha"), pk("tenant_id", "1")],
+        new_value: Some("reordered identity".to_owned()),
+    };
+    assert_eq!(
+        explorer
+            .update_cell(FIXTURE_DB, "composite_pk", &reordered)
+            .await
+            .expect_err("PK column order is part of the identity"),
+        ConnectorError::InvalidCellUpdate
+    );
+
+    let unknown_target = CellUpdateRequest {
+        target_column: "notes".to_owned(),
+        primary_key_values: vec![pk("tenant_id", "1"), pk("external_id", "alpha")],
+        new_value: Some("typo target".to_owned()),
+    };
+    assert_eq!(
+        explorer
+            .update_cell(FIXTURE_DB, "composite_pk", &unknown_target)
+            .await
+            .expect_err("nonexistent target column must be rejected"),
+        ConnectorError::InvalidIdentifier { kind: "column" }
+    );
+
+    let keyless = CellUpdateRequest {
+        target_column: "value".to_owned(),
+        primary_key_values: vec![pk("label", "one")],
+        new_value: Some("9".to_owned()),
+    };
+    assert_eq!(
+        explorer
+            .update_cell(FIXTURE_DB, "no_pk", &keyless)
+            .await
+            .expect_err("tables without a primary key have no updatable identity"),
+        ConnectorError::TableHasNoPrimaryKey
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn read_cell_returns_full_long_text_or_none() {
+    let explorer = live_explorer().await;
+
+    let long_text = explorer
+        .read_cell(
+            FIXTURE_DB,
+            "types_kitchen",
+            &CellReadRequest {
+                target_column: "long_text".to_owned(),
+                primary_key_values: vec![pk("id", "1")],
+            },
+        )
+        .await
+        .expect("cell read")
+        .expect("row must exist");
+    assert_eq!(
+        long_text.chars().count(),
+        1_205,
+        "focused reads bypass the 1024-character preview bound entirely"
+    );
+    assert!(long_text.starts_with("HEAD-"));
+    assert!(long_text.ends_with("abcdefghij"));
+
+    let missing = explorer
+        .read_cell(
+            FIXTURE_DB,
+            "types_kitchen",
+            &CellReadRequest {
+                target_column: "long_text".to_owned(),
+                primary_key_values: vec![pk("id", "424242")],
+            },
+        )
+        .await
+        .expect("missing-row read stays Ok");
+    assert_eq!(missing, None);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn binary_cells_decode_to_bytes_values() {
+    let explorer = live_explorer().await;
+    let page = kitchen_page(&explorer).await;
+
+    let (payload, payload_truncated) = expect_bytes(cell_in(&page, 0, "payload"));
+    assert_eq!(payload, &[0x00, 0xFF, 0x10][..]);
+    assert!(!payload_truncated);
+
+    let (blob, blob_truncated) = expect_bytes(cell_in(&page, 0, "blob_data"));
+    assert_eq!(blob, &[0xDE, 0xAD, 0xBE, 0xEF][..]);
+    assert!(!blob_truncated);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn create_table_sql_returns_table_and_view_definitions() {
+    let explorer = live_explorer().await;
+
+    let sql = explorer
+        .create_table_sql(FIXTURE_DB, "types_kitchen")
+        .await
+        .expect("server CREATE TABLE definition");
+    assert!(sql.contains("CREATE TABLE"), "got: {sql}");
+    assert!(sql.contains("ENGINE=InnoDB"), "got: {sql}");
+    assert!(sql.contains("PRIMARY KEY"), "got: {sql}");
+    assert!(sql.len() <= 1024 * 1024, "definition must stay bounded");
+
+    let view_sql = explorer
+        .create_table_sql(FIXTURE_DB, "active_types")
+        .await
+        .expect("server view definition");
+    assert!(view_sql.contains("VIEW"), "got: {view_sql}");
+    assert!(view_sql.contains("`active_types`"), "got: {view_sql}");
+    assert!(
+        view_sql.len() <= 1024 * 1024,
+        "definition must stay bounded"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn execute_query_row_limit_caps_decoding_without_sql_limit() {
+    let explorer = live_explorer().await;
+    let request = QueryRequest {
+        sql: "SELECT id, grp, name FROM wide_rows".to_owned(),
+        row_limit: 10,
+    };
+
+    let page = explorer
+        .execute_query(FIXTURE_DB, &request)
+        .await
+        .expect("bounded ad-hoc query");
+    assert_eq!(page.rows.len(), 10);
+    assert!(
+        page.has_more,
+        "the stream cap must stop at limit+1 rows even though the SQL has none"
+    );
+    let column_names: Vec<&str> = page
+        .columns
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect();
+    assert_eq!(column_names, ["id", "grp", "name"]);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn execute_query_zero_rows_still_report_columns() {
+    let explorer = live_explorer().await;
+    let request = QueryRequest {
+        sql: "SELECT id, grp FROM wide_rows WHERE 1 = 0".to_owned(),
+        row_limit: 10,
+    };
+
+    let page = explorer
+        .execute_query(FIXTURE_DB, &request)
+        .await
+        .expect("zero-row query");
+    assert!(page.rows.is_empty());
+    assert!(!page.has_more);
+    let column_names: Vec<&str> = page
+        .columns
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect();
+    assert_eq!(column_names, ["id", "grp"]);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn execute_query_rejects_writes_accepts_semicolon_literal() {
+    let explorer = live_explorer().await;
+
+    let delete = QueryRequest {
+        sql: "DELETE FROM wide_rows WHERE id = 1".to_owned(),
+        row_limit: 10,
+    };
+    let error = explorer
+        .execute_query(FIXTURE_DB, &delete)
+        .await
+        .expect_err("write statements must be rejected before execution");
+    assert_eq!(error, ConnectorError::InvalidQuery);
+
+    let semicolon = QueryRequest {
+        sql: "SELECT id FROM wide_rows WHERE name = 'row-;001' OR name = 'row-001'".to_owned(),
+        row_limit: 10,
+    };
+    let page = explorer
+        .execute_query(FIXTURE_DB, &semicolon)
+        .await
+        .expect("a semicolon inside a quoted string must not split statements");
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(expect_unsigned(&page.rows[0][0]), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn hostile_contains_values_bind_literally() {
+    let explorer = live_explorer().await;
+
+    for hostile in ["' OR '1'='1", "`wide_rows`", "'; DROP TABLE wide_rows; --"] {
+        let mut request = browse(100);
+        request.sort = Some(table_sort("id", SortDirection::Ascending));
+        request.filters = vec![filter("name", FilterOperator::Contains, Some(hostile))];
+        let page = explorer
+            .fetch_page(FIXTURE_DB, "wide_rows", &request)
+            .await
+            .expect("hostile payloads bind safely");
+        assert!(
+            page.rows.is_empty(),
+            "literal-only matching means {hostile:?} finds nothing"
+        );
+    }
+
+    let intact = explorer
+        .fetch_page(FIXTURE_DB, "wide_rows", &browse(100))
+        .await
+        .expect("unfiltered count");
+    assert_eq!(
+        intact.rows.len(),
+        60,
+        "table contents untouched by hostile probes"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn zero_date_row_loads_but_masks_dates_as_null() {
+    let explorer = live_explorer().await;
+    let mut request = browse(25);
+    request.sort = Some(table_sort("id", SortDirection::Ascending));
+    let page = explorer
+        .fetch_page(FIXTURE_DB, "types_kitchen", &request)
+        .await
+        .expect("the zero-date row must not fail the page load");
+    assert_eq!(page.rows.len(), 4);
+
+    // CURRENT BEHAVIOR — KNOWN F-031 GAP ("zero-dates render raw without
+    // error"): sqlx-mysql treats binary Date/Datetime/Timestamp values that
+    // begin with a zero length byte as SQL NULL (its `is_null` helper) before
+    // the connector can decode them, so these cells surface as Null instead
+    // of raw "0000-00-00" text. If this assertion ever fails because the cell
+    // became a raw string, the gap is closed — flip it to expect the string.
+    expect_null(cell_in(&page, 3, "only_date"));
+    expect_null(cell_in(&page, 3, "created_at"));
+
+    assert_eq!(expect_decimal(cell_in(&page, 3, "price")), "1.0000");
+    let (label, _) = expect_text(cell_in(&page, 3, "short_text"));
+    assert_eq!(label, "zero dates");
+    expect_null(cell_in(&page, 3, "updated_ts"));
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn kitchen_scalars_decode_exactly() {
+    let explorer = live_explorer().await;
+    let page = kitchen_page(&explorer).await;
+    assert_eq!(page.rows.len(), 4);
+
+    assert_eq!(expect_unsigned(cell_in(&page, 0, "id")), 1);
+    assert!(expect_bool(cell_in(&page, 0, "flag")));
+    assert_eq!(expect_signed(cell_in(&page, 0, "small_int")), 42);
+    assert_eq!(expect_signed(cell_in(&page, 0, "regular_int")), -7);
+    assert_eq!(expect_signed(cell_in(&page, 0, "big_int")), i64::MAX);
+    assert_eq!(
+        expect_unsigned(cell_in(&page, 0, "huge_unsigned")),
+        u64::MAX
+    );
+    expect_floating_near(cell_in(&page, 0, "ratio"), 3.75);
+    assert_eq!(
+        expect_decimal(cell_in(&page, 0, "price")),
+        "1234567890123456.7890"
+    );
+    let (short_text, truncated) = expect_text(cell_in(&page, 0, "short_text"));
+    assert_eq!(short_text, "plain");
+    assert!(!truncated);
+    let (long_text, truncated) = expect_text(cell_in(&page, 0, "long_text"));
+    assert_eq!(
+        long_text.chars().count(),
+        1_024,
+        "TEXT previews bound at 1024"
+    );
+    assert!(truncated);
+    let (doc, doc_truncated) = expect_json(cell_in(&page, 0, "doc"));
+    assert!(doc.contains("\"kind\": \"order\""), "got: {doc}");
+    assert!(!doc_truncated);
+    let (status, _) = expect_text(cell_in(&page, 0, "status"));
+    assert_eq!(status, "active");
+    let (tags, _) = expect_text(cell_in(&page, 0, "tags"));
+    assert_eq!(tags, "alpha,beta");
+
+    let (unicode, truncated) = expect_text(cell_in(&page, 1, "short_text"));
+    assert_eq!(unicode, "日本語テキスト 🚀 emoji ✓");
+    assert!(!truncated);
+    expect_null(cell_in(&page, 1, "long_text"));
+    expect_null(cell_in(&page, 1, "payload"));
+    let (empty_doc, _) = expect_json(cell_in(&page, 1, "doc"));
+    assert_eq!(empty_doc, "[]");
+    let (archived, _) = expect_text(cell_in(&page, 1, "status"));
+    assert_eq!(archived, "archived");
+    let (empty_tags, _) = expect_text(cell_in(&page, 1, "tags"));
+    assert_eq!(empty_tags, "");
+    assert_eq!(
+        expect_unsigned(cell_in(&page, 1, "huge_unsigned")),
+        10_000_000_000_000_000_000
+    );
+
+    let (deleted, _) = expect_text(cell_in(&page, 2, "status"));
+    assert_eq!(deleted, "deleted");
+    let (gamma, _) = expect_text(cell_in(&page, 2, "tags"));
+    assert_eq!(gamma, "gamma");
+    assert_eq!(expect_decimal(cell_in(&page, 2, "price")), "-99.9999");
+    let (tail, tail_truncated) = expect_text(cell_in(&page, 2, "long_text"));
+    assert!(tail_truncated);
+    assert!(tail.starts_with("tail-tail-"));
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn kitchen_temporals_decode_exactly() {
+    let explorer = live_explorer().await;
+    let page = kitchen_page(&explorer).await;
+
+    assert_eq!(expect_date(cell_in(&page, 0, "only_date")), "2031-02-03");
+    assert_eq!(
+        expect_datetime(cell_in(&page, 0, "created_at")),
+        "2031-02-03 04:05:06"
+    );
+    assert_eq!(
+        expect_datetime(cell_in(&page, 0, "precise_at")),
+        "2031-02-03 04:05:06.123456",
+        "microsecond precision survives the binary protocol"
+    );
+    assert_eq!(
+        expect_datetime(cell_in(&page, 0, "updated_ts")),
+        "2026-01-15 08:30:00"
+    );
+    assert_eq!(expect_time(cell_in(&page, 0, "duration")), "13:14:15");
+
+    expect_null(cell_in(&page, 1, "only_date"));
+    expect_null(cell_in(&page, 1, "created_at"));
+    expect_null(cell_in(&page, 1, "precise_at"));
+    expect_null(cell_in(&page, 1, "updated_ts"));
+    expect_null(cell_in(&page, 1, "duration"));
+
+    assert_eq!(expect_date(cell_in(&page, 2, "only_date")), "2024-12-31");
+    assert_eq!(
+        expect_datetime(cell_in(&page, 2, "created_at")),
+        "2024-06-01 23:59:59"
+    );
+    assert_eq!(
+        expect_datetime(cell_in(&page, 2, "precise_at")),
+        "1999-12-31 23:59:59.999999"
+    );
+    assert_eq!(
+        expect_datetime(cell_in(&page, 2, "updated_ts")),
+        "2026-05-05 05:05:05"
+    );
+    // MySqlTime renders hours unpadded (TIME may legally exceed 24h), so
+    // midnight surfaces as "0:00:00" rather than MySQL's "00:00:00".
+    assert_eq!(expect_time(cell_in(&page, 2, "duration")), "0:00:00");
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn execute_query_caps_decoding_on_large_table_without_sql_limit() {
+    let explorer = live_explorer().await;
+    let sql = "SELECT id, bucket, label, score FROM export_heavy".to_owned();
+
+    for row_limit in [1_u32, 50, MAX_QUERY_ROWS] {
+        let request = QueryRequest {
+            sql: sql.clone(),
+            row_limit,
+        };
+        let page = explorer
+            .execute_query(FIXTURE_DB, &request)
+            .await
+            .expect("bounded ad-hoc query over 12k rows");
+        assert_eq!(
+            page.rows.len(),
+            usize::try_from(row_limit).expect("row limit fits usize"),
+            "decode must stop at exactly {row_limit} rows"
+        );
+        assert!(
+            page.has_more,
+            "{row_limit} rows can never exhaust 12,340, so the limit+1 probe must fire"
+        );
+        assert_eq!(page.offset, 0);
+        assert_eq!(page.page_size, row_limit);
+        let column_names: Vec<&str> = page
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect();
+        assert_eq!(column_names, ["id", "bucket", "label", "score"]);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn execute_query_zero_row_limit_boundary() {
+    let explorer = live_explorer().await;
+    let request = QueryRequest {
+        sql: "SELECT id FROM export_heavy".to_owned(),
+        row_limit: 0,
+    };
+
+    let error = explorer
+        .execute_query(FIXTURE_DB, &request)
+        .await
+        .expect_err("a zero row limit is rejected before any database work");
+    assert_eq!(
+        error,
+        ConnectorError::BoundExceeded {
+            kind: "query row limit",
+            maximum: MAX_QUERY_ROWS,
+        }
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn fetch_page_pagination_exact_end_over_large_table() {
+    let explorer = live_explorer().await;
+
+    let exact_end = explorer
+        .fetch_page(FIXTURE_DB, "export_heavy", &wide_request(12_140, 200))
+        .await
+        .expect("page ending precisely at the final row");
+    assert_eq!(exact_end.rows.len(), 200);
+    assert_eq!(page_ids(&exact_end), (12_141..=12_340).collect::<Vec<_>>());
+    assert!(
+        !exact_end.has_more,
+        "the exact-end page must not claim a phantom successor"
+    );
+
+    for offset in [12_340_u64, 999_999] {
+        let beyond = explorer
+            .fetch_page(FIXTURE_DB, "export_heavy", &wide_request(offset, 200))
+            .await
+            .expect("beyond-end pages stay clean empty results");
+        assert!(beyond.rows.is_empty(), "offset {offset}");
+        assert!(!beyond.has_more);
+        let column_names: Vec<&str> = beyond
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect();
+        assert_eq!(column_names, ["id", "bucket", "label", "score"]);
+        assert_eq!(beyond.page_size, 200);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn fetch_page_first_page_has_more_true() {
+    let explorer = live_explorer().await;
+
+    let first = explorer
+        .fetch_page(FIXTURE_DB, "export_heavy", &wide_request(0, 25))
+        .await
+        .expect("first page of the large table");
+    assert_eq!(first.rows.len(), 25);
+    assert_eq!(page_ids(&first), (1..=25).collect::<Vec<_>>());
+    assert!(first.has_more, "25 of 12,340 rows must report more ahead");
+    assert_eq!(first.offset, 0);
+    assert_eq!(first.page_size, 25);
+    assert_eq!(first.effective_sort, wide_request(0, 25).sort);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn describe_export_heavy_reports_seed_schema() {
+    let explorer = live_explorer().await;
+    let columns = explorer
+        .describe_table(FIXTURE_DB, "export_heavy")
+        .await
+        .expect("describe export_heavy");
+
+    let expected: [(&str, &str, bool, bool); 4] = [
+        ("id", "bigint unsigned", false, true),
+        ("bucket", "int", false, false),
+        ("label", "varchar(32)", false, false),
+        ("score", "int", true, false),
+    ];
+    assert_eq!(columns.len(), expected.len());
+    for (column, (name, data_type, nullable, auto_increment)) in columns.iter().zip(expected) {
+        assert_eq!(column.name, name, "ordinal position drift at {name}");
+        assert_eq!(column.data_type.to_ascii_lowercase(), data_type);
+        assert_eq!(column.nullable, nullable, "nullability for {name}");
+        assert_eq!(
+            column.is_auto_increment, auto_increment,
+            "auto-increment flag for {name}"
+        );
+        assert_eq!(column.column_key, if name == "id" { "PRI" } else { "" });
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn read_cell_on_large_table_returns_small_value() {
+    let explorer = live_explorer().await;
+
+    let label = explorer
+        .read_cell(
+            FIXTURE_DB,
+            "export_heavy",
+            &CellReadRequest {
+                target_column: "label".to_owned(),
+                primary_key_values: vec![pk("id", "1")],
+            },
+        )
+        .await
+        .expect("cell read on the large table")
+        .expect("seeded row must exist");
+    assert_eq!(label, "heavy-00001");
+
+    let missing = explorer
+        .read_cell(
+            FIXTURE_DB,
+            "export_heavy",
+            &CellReadRequest {
+                target_column: "label".to_owned(),
+                primary_key_values: vec![pk("id", "99999999")],
+            },
+        )
+        .await
+        .expect("missing-row read stays Ok");
+    assert_eq!(missing, None);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn quoted_identifiers_round_trip_every_operation() {
+    let explorer = live_explorer().await;
+
+    let tables = explorer
+        .list_tables(FIXTURE_DB)
+        .await
+        .expect("table listing");
+    assert!(
+        tables.items.iter().any(|table| table.0 == "weird names"),
+        "catalog must surface the quoted-identifier table"
+    );
+
+    let columns = explorer
+        .describe_table(FIXTURE_DB, "weird names")
+        .await
+        .expect("describe on a spaced table name");
+    let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "order", "group", "select"]);
+
+    let mut request = browse(25);
+    request.sort = Some(table_sort("order", SortDirection::Ascending));
+    let page = explorer
+        .fetch_page(FIXTURE_DB, "weird names", &request)
+        .await
+        .expect("browse with reserved-word sort column");
+    let order_idx = names
+        .iter()
+        .position(|name| *name == "order")
+        .expect("order column present");
+    let orders: Vec<String> = page
+        .rows
+        .iter()
+        .map(|row| match &row[order_idx] {
+            TableCellValue::Text { value, .. } => value.clone(),
+            other => panic!("expected text in `order`, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(orders, ["first", "second", "third"]);
+
+    let edit = CellUpdateRequest {
+        target_column: "group".to_owned(),
+        primary_key_values: vec![pk("id", "2")],
+        new_value: Some("42".to_owned()),
+    };
+    explorer
+        .update_cell(FIXTURE_DB, "weird names", &edit)
+        .await
+        .expect("update into reserved-word column");
+    let read_back = explorer
+        .read_cell(
+            FIXTURE_DB,
+            "weird names",
+            &CellReadRequest {
+                target_column: "group".to_owned(),
+                primary_key_values: vec![pk("id", "2")],
+            },
+        )
+        .await
+        .expect("read back reserved-word cell");
+    assert_eq!(read_back.as_deref(), Some("42"));
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn pagination_with_duplicate_sort_keys_yields_each_row_once() {
+    let explorer = live_explorer().await;
+
+    let mut seen: Vec<u64> = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let mut request = browse(25);
+        request.offset = offset;
+        request.sort = Some(table_sort("grp", SortDirection::Ascending));
+        let page = explorer
+            .fetch_page(FIXTURE_DB, "dup_keys", &request)
+            .await
+            .expect("tied-sort page");
+        let id_idx = page
+            .columns
+            .iter()
+            .position(|column| column.name == "id")
+            .expect("id column");
+        for row in &page.rows {
+            seen.push(expect_unsigned(&row[id_idx]));
+        }
+        if !page.has_more {
+            break;
+        }
+        offset += u64::from(page.page_size);
+    }
+
+    assert_eq!(seen.len(), 48, "every row must be visited exactly once");
+    let unique: std::collections::HashSet<u64> = seen.iter().copied().collect();
+    assert_eq!(unique.len(), seen.len(), "no row may repeat across pages");
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn update_cell_value_torture_round_trips_through_sql() {
+    let explorer = live_explorer().await;
+    let nasty = "O'Brien said \"hi\" \\ backslash\ttab\nnewline 日本語🎉";
+
+    let edit = CellUpdateRequest {
+        target_column: "select".to_owned(),
+        primary_key_values: vec![pk("id", "1")],
+        new_value: Some(nasty.to_owned()),
+    };
+    explorer
+        .update_cell(FIXTURE_DB, "weird names", &edit)
+        .await
+        .expect("hostile value update");
+
+    let read_back = explorer
+        .read_cell(
+            FIXTURE_DB,
+            "weird names",
+            &CellReadRequest {
+                target_column: "select".to_owned(),
+                primary_key_values: vec![pk("id", "1")],
+            },
+        )
+        .await
+        .expect("hostile read");
+    assert_eq!(read_back.as_deref(), Some(nasty));
+
+    let restore = CellUpdateRequest {
+        target_column: "select".to_owned(),
+        primary_key_values: vec![pk("id", "1")],
+        new_value: Some("plain".to_owned()),
+    };
+    explorer
+        .update_cell(FIXTURE_DB, "weird names", &restore)
+        .await
+        .expect("restore torture seed value");
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn null_and_empty_string_stay_distinct_in_cells_and_filters() {
+    let explorer = live_explorer().await;
+
+    let mut request = browse(25);
+    request.sort = Some(table_sort("id", SortDirection::Ascending));
+    let page = explorer
+        .fetch_page(FIXTURE_DB, "weird names", &request)
+        .await
+        .expect("null/empty browse");
+    let select_idx = page
+        .columns
+        .iter()
+        .position(|column| column.name == "select")
+        .expect("select column");
+    match (&page.rows[1][select_idx], &page.rows[2][select_idx]) {
+        (TableCellValue::Null, TableCellValue::Text { value, .. }) => {
+            assert_eq!(value, "", "row 3 must be empty string, not null");
+        }
+        _ => panic!("rows 2 and 3 must be NULL then '' respectively"),
+    }
+
+    let empty_only = explorer
+        .fetch_page(
+            FIXTURE_DB,
+            "weird names",
+            &TableBrowseRequest {
+                filters: vec![filter("select", FilterOperator::Equal, Some(""))],
+                ..request.clone()
+            },
+        )
+        .await
+        .expect("empty-string equality filter");
+    assert_eq!(empty_only.rows.len(), 1, "only '' matches = ''");
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn filter_coercion_matches_live_mysql_semantics() {
+    let explorer = live_explorer().await;
+
+    let numeric_string = explorer
+        .fetch_page(
+            FIXTURE_DB,
+            "wide_rows",
+            &TableBrowseRequest {
+                filters: vec![filter("grp", FilterOperator::Equal, Some("0"))],
+                ..browse(25)
+            },
+        )
+        .await
+        .expect("numeric string against int column");
+    assert_eq!(numeric_string.rows.len(), 20, "'0' coerces to 0 in MySQL");
+
+    let date_window = explorer
+        .fetch_page(
+            FIXTURE_DB,
+            "created_ts",
+            &TableBrowseRequest {
+                filters: vec![filter(
+                    "timecreated",
+                    FilterOperator::GreaterOrEqual,
+                    Some("2023-01-01"),
+                )],
+                ..browse(25)
+            },
+        )
+        .await
+        .expect("date-string against datetime column");
+    assert_eq!(
+        page_signed_ids(&date_window),
+        [3],
+        "only the 2030 row survives the >= 2023 window"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn execute_query_join_duplicate_column_names_decode() {
+    let explorer = live_explorer().await;
+    let request = QueryRequest {
+        sql: "SELECT a.id, b.id FROM wide_rows a JOIN wide_rows b ON b.id = a.id WHERE a.id <= 3"
+            .to_owned(),
+        row_limit: 10,
+    };
+
+    let result = explorer
+        .execute_query(FIXTURE_DB, &request)
+        .await
+        .expect("self-join with duplicate output labels");
+    let names: Vec<&str> = result.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "id"], "duplicate labels must be preserved");
+    assert_eq!(result.rows.len(), 3);
+    for row in &result.rows {
+        assert_eq!(expect_unsigned(&row[0]), expect_unsigned(&row[1]));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn describe_reports_view_columns() {
+    let explorer = live_explorer().await;
+    let columns = explorer
+        .describe_table(FIXTURE_DB, "active_types")
+        .await
+        .expect("describe over a view");
+    let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "short_text", "status"]);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn giant_cells_bounded_in_pages_and_capped_on_direct_reads() {
+    let explorer = live_explorer().await;
+
+    let mut request = browse(25);
+    request.sort = Some(table_sort("id", SortDirection::Ascending));
+    let page = explorer
+        .fetch_page(FIXTURE_DB, "giant_cells", &request)
+        .await
+        .expect("page containing multi-megabyte cells must stay bounded");
+    let payload_idx = page
+        .columns
+        .iter()
+        .position(|column| column.name == "payload")
+        .expect("payload column");
+    for row in &page.rows {
+        match &row[payload_idx] {
+            TableCellValue::Text { value, truncated } => {
+                assert!(
+                    value.chars().count() <= 1024,
+                    "preview must stay within MAX_PREVIEW_CHARACTERS"
+                );
+                assert!(*truncated || value == "tiny");
+            }
+            other => panic!("expected text preview, got {other:?}"),
+        }
+    }
+
+    let under_cap = explorer
+        .read_cell(
+            FIXTURE_DB,
+            "giant_cells",
+            &CellReadRequest {
+                target_column: "payload".to_owned(),
+                primary_key_values: vec![pk("id", "2")],
+            },
+        )
+        .await
+        .expect("under-cap read");
+    let under_cap = under_cap.expect("under-cap payload must survive whole");
+    assert_eq!(under_cap.len(), 1_048_576);
+    assert!(under_cap.chars().all(|c| c == 'a'));
+
+    let over_cap = explorer
+        .read_cell(
+            FIXTURE_DB,
+            "giant_cells",
+            &CellReadRequest {
+                target_column: "payload".to_owned(),
+                primary_key_values: vec![pk("id", "3")],
+            },
+        )
+        .await;
+    match over_cap {
+        Err(ConnectorError::BoundExceeded { kind, maximum }) => {
+            assert_eq!(kind, "cell value");
+            assert_eq!(maximum, 16 * 1024 * 1024);
+        }
+        other => panic!("over-cap read must be rejected with BoundExceeded, got {other:?}"),
+    }
+}
