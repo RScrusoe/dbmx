@@ -83,4 +83,18 @@ public struct TableNavigationHistory: Equatable {
         backStack.removeAll { !validIDs.contains($0.contextID) }
         forwardStack.removeAll { !validIDs.contains($0.contextID) }
     }
+
+    /// All visited entries newest-first for palette-style "Recent
+    /// Destinations": back stack from most recent to oldest, then forward
+    /// stack, deduplicated by table so each destination appears once.
+    public func recentEntries(limit: Int = 10) -> [TableHistoryEntry] {
+        var seen = Set<String>()
+        var entries: [TableHistoryEntry] = []
+        for entry in backStack.reversed() + forwardStack.reversed() {
+            guard seen.insert(entry.table.id).inserted else { continue }
+            entries.append(entry)
+            if entries.count == limit { break }
+        }
+        return entries
+    }
 }

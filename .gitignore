@@ -29,3 +29,6 @@ __pycache__/
 
 # Local AI session notes
 session-*.md
+
+.claude/settings.local.json
+ZEN-REVERT.md

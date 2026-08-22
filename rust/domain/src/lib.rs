@@ -142,10 +142,57 @@ impl core::fmt::Debug for ConnectionConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::COMPONENT_NAME;
+    use super::{AccessMode, ConnectionConfig, FilterOperator, TlsMode, COMPONENT_NAME};
 
     #[test]
     fn component_name_is_stable() {
         assert_eq!(COMPONENT_NAME, "domain");
+    }
+
+    fn filter_operator_label(operator: FilterOperator) -> &'static str {
+        match operator {
+            FilterOperator::Contains => "contains",
+            FilterOperator::Equal => "equal",
+            FilterOperator::NotEqual => "not_equal",
+            FilterOperator::GreaterThan => "greater_than",
+            FilterOperator::GreaterOrEqual => "greater_or_equal",
+            FilterOperator::LessThan => "less_than",
+            FilterOperator::LessOrEqual => "less_or_equal",
+            FilterOperator::IsNull => "is_null",
+            FilterOperator::IsNotNull => "is_not_null",
+        }
+    }
+
+    #[test]
+    fn filter_operator_variant_set_is_compile_pinned() {
+        let expected = [
+            (FilterOperator::Contains, "contains"),
+            (FilterOperator::Equal, "equal"),
+            (FilterOperator::NotEqual, "not_equal"),
+            (FilterOperator::GreaterThan, "greater_than"),
+            (FilterOperator::GreaterOrEqual, "greater_or_equal"),
+            (FilterOperator::LessThan, "less_than"),
+            (FilterOperator::LessOrEqual, "less_or_equal"),
+            (FilterOperator::IsNull, "is_null"),
+            (FilterOperator::IsNotNull, "is_not_null"),
+        ];
+        for (operator, label) in expected {
+            assert_eq!(filter_operator_label(operator), label);
+        }
+    }
+
+    #[test]
+    fn connection_config_debug_redacts_password() {
+        let config = ConnectionConfig {
+            host: "db.internal".to_owned(),
+            port: 3306,
+            username: "svc".to_owned(),
+            password: "s3cret-pw".to_owned(),
+            access_mode: AccessMode::ReadOnly,
+            tls_mode: TlsMode::Required,
+        };
+        let rendered = format!("{config:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("s3cret-pw"));
     }
 }

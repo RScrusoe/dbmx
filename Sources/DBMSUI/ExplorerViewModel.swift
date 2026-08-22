@@ -15,6 +15,7 @@ public enum ExplorerLoadState<Value: Equatable>: Equatable {
 public enum ExplorerActionState: Equatable {
     case idle
     case working
+    case needsConfirmation(estimatedRowCount: UInt64)
     case succeeded(String)
     case failed(String)
 }
@@ -365,6 +366,20 @@ public final class ExplorerViewModel: ObservableObject {
     @Published public private(set) var profileActionState: ExplorerActionState = .idle
     @Published public private(set) var completeTableExportState: ExplorerActionState = .idle
     @Published public private(set) var cellEditState: ExplorerActionState = .idle
+    @Published public private(set) var scratchpad = InvestigationScratchpad()
+    @Published public var isScratchpadPresented = false
+    /// Visual-only diff between the previous and current page when the last
+    /// swap reused the identical browse request. Nil means "no highlighting".
+    @Published public private(set) var snapshotDiff: SnapshotDiff?
+    @Published public private(set) var autoRefresh = TableAutoRefresh() {
+        didSet { syncAutoRefreshTimer() }
+    }
+    @Published public var isWindowVisible = true {
+        didSet { autoRefresh = autoRefresh.with(isWindowVisible: isWindowVisible) }
+    }
+    @Published public var isCellEditorPresentedForAutoRefresh = false {
+        didSet { autoRefresh = autoRefresh.with(isCellEditorOpen: isCellEditorPresentedForAutoRefresh) }
+    }
 
     private let client: any ExplorerClient
     private static let logger = Logger(subsystem: "dev.mydbms.prototype", category: "navigation")
@@ -373,9 +388,17 @@ public final class ExplorerViewModel: ObservableObject {
     private var overviewTask: Task<Void, Never>?
     private var queryTask: Task<Void, Never>?
     private var completeTableExportTask: Task<Void, Never>?
+    private var pendingLargeTableExport: PendingCompleteTableExport?
     private var cellUpdateGeneration = 0
     private var activeFilters: [ExplorerTableFilter] = []
     private var lastBrowseAttempt: BrowseAttempt?
+    private var previousPageForDiff: (table: ExplorerTable, request: ExplorerTableBrowseRequest, snapshot: ExplorerTableSnapshot)?
+    /// Recently displayed pages keyed by table, so a revisit can reuse the UI's
+    /// own snapshot when the engine probe confirms it is current. Bounded to
+    /// the same scale as a user's active table set; entries are snapshots the
+    /// engine also retains, so this adds no second copy of unbounded data.
+    private var retainedSnapshots: [ExplorerTable: (request: ExplorerTableBrowseRequest, snapshot: ExplorerTableSnapshot)] = [:]
+    private var autoRefreshTimerTask: Task<Void, Never>?
     @Published public private(set) var tableNavigationHistory = TableNavigationHistory()
     /// Per-profile, per-database MRU of table names. Names resolve against the
     /// loaded catalog for display; stale names simply disappear until pruned.
@@ -394,6 +417,12 @@ public final class ExplorerViewModel: ObservableObject {
         let refresh: Bool
     }
 
+    private struct PendingCompleteTableExport {
+        let table: ExplorerTable
+        let format: CompleteTableExportFormat
+        let destination: URL
+    }
+
     public init(client: any ExplorerClient) {
         self.client = client
         let context = ExplorerContextViewModel(client: client)
@@ -409,6 +438,7 @@ public final class ExplorerViewModel: ObservableObject {
         queryTask?.cancel()
         completeTableExportTask?.cancel()
         recentTablesSaveTask?.cancel()
+        autoRefreshTimerTask?.cancel()
     }
 
     public var activeContext: ExplorerContextViewModel {
@@ -461,6 +491,29 @@ public final class ExplorerViewModel: ObservableObject {
         context.recordRecentSelection(database)
         restoreActiveTable()
         Self.logger.notice("tab_duplicate count=\(self.contexts.count, privacy: .public) has_table=\(table != nil, privacy: .public)")
+    }
+
+    /// Opens one table in a fresh tab scoped to its own profile and database,
+    /// leaving every existing tab's investigation untouched. When the workspace
+    /// is already at the bounded tab count this falls back to an ordinary
+    /// in-place selection so ⌘-click never silently does nothing.
+    public func openTable(inNewTab table: ExplorerTable) {
+        guard canAddContext else {
+            select(table: table)
+            return
+        }
+        let database = table.database
+        let context = ExplorerContextViewModel(client: client)
+        context.updateProfiles(profiles)
+        context.cloneContext(profileID: database.profileID, database: database)
+        context.rememberSelectedTable(table)
+        contexts.append(context)
+        activeContextID = context.id
+        resetActiveBrowse()
+        observeActiveContext()
+        context.recordRecentSelection(database)
+        restoreActiveTable()
+        Self.logger.notice("tab_open_table count=\(self.contexts.count, privacy: .public) table=\(table.name, privacy: .public)")
     }
 
     public func activateContext(_ id: UUID) {
@@ -844,6 +897,7 @@ public final class ExplorerViewModel: ObservableObject {
         runningQuerySQL = sql
         queryState = .loading
         let profileID = selectedProfileID ?? ""
+        autoRefresh = autoRefresh.with(isQueryRunning: true)
         queryTask = Task { [weak self, client] in
             guard let self else { return }
             do {
@@ -854,9 +908,11 @@ public final class ExplorerViewModel: ObservableObject {
                     rowLimit: rowLimit
                 )
                 guard !Task.isCancelled, generation == self.queryGeneration else { return }
+                self.autoRefresh = self.autoRefresh.with(isQueryRunning: false)
                 self.queryState = snapshot.cells.isEmpty ? .empty : .loaded(snapshot)
             } catch {
                 guard !Task.isCancelled, generation == self.queryGeneration else { return }
+                self.autoRefresh = self.autoRefresh.with(isQueryRunning: false)
                 self.queryState = .failed(self.message(for: error))
             }
         }
@@ -880,17 +936,65 @@ public final class ExplorerViewModel: ObservableObject {
 
     public func cancelQuery() {
         queryTask?.cancel()
+        autoRefresh = autoRefresh.with(isQueryRunning: false)
         if case .loading = queryState { queryState = .idle }
     }
 
     /// Exports every row using bounded pages and a temporary destination file.
     /// The current browse page, filters, sort, and selection remain untouched.
+    /// Tables whose estimated row count exceeds the warning threshold wait for
+    /// an explicit confirmation; an unavailable estimate never blocks.
     public func exportCompleteTable(
         table: ExplorerTable,
         format: CompleteTableExportFormat,
         destination: URL
     ) {
         completeTableExportTask?.cancel()
+        pendingLargeTableExport = nil
+        let client = self.client
+        completeTableExportTask = Task { [weak self] in
+            guard let self else { return }
+            let estimatedRowCount = try? await client.overview(table: table).stats.estimatedRows
+            guard !Task.isCancelled else { return }
+            if let estimatedRowCount, estimatedRowCount > CompleteTableExporter.largeTableWarningThreshold {
+                self.pendingLargeTableExport = PendingCompleteTableExport(
+                    table: table,
+                    format: format,
+                    destination: destination
+                )
+                self.completeTableExportState = .needsConfirmation(estimatedRowCount: estimatedRowCount)
+                return
+            }
+            self.startCompleteTableExport(table: table, format: format, destination: destination)
+        }
+    }
+
+    /// Resumes the pending large-table export captured when the confirmation
+    /// was presented. Clearing the request first makes duplicate or stale
+    /// confirms inert.
+    public func confirmLargeTableExport() {
+        guard let request = pendingLargeTableExport else { return }
+        pendingLargeTableExport = nil
+        startCompleteTableExport(
+            table: request.table,
+            format: request.format,
+            destination: request.destination
+        )
+    }
+
+    public func cancelLargeTableExport() {
+        guard pendingLargeTableExport != nil else { return }
+        pendingLargeTableExport = nil
+        if case .needsConfirmation = completeTableExportState {
+            completeTableExportState = .idle
+        }
+    }
+
+    private func startCompleteTableExport(
+        table: ExplorerTable,
+        format: CompleteTableExportFormat,
+        destination: URL
+    ) {
         completeTableExportState = .working
         let client = self.client
         completeTableExportTask = Task { [weak self, client] in
@@ -1001,13 +1105,15 @@ public final class ExplorerViewModel: ObservableObject {
         return value ?? "NULL"
     }
 
-    public func firstPage() { guard let table = selectedTable else { return }; loadPage(table: table, request: browseRequest(offset: 0), refresh: false) }
+    public func firstPage() { guard let table = selectedTable else { return }; clearDiffHighlighting(); loadPage(table: table, request: browseRequest(offset: 0), refresh: false) }
     public func previousPage() {
         guard let snapshot = loadedSnapshot else { return }
+        clearDiffHighlighting()
         loadPage(table: snapshot.table, request: browseRequest(offset: max(0, snapshot.offset - browsePageSize.rowCount)), refresh: false)
     }
     public func nextPage() {
         guard let snapshot = loadedSnapshot, snapshot.hasMore else { return }
+        clearDiffHighlighting()
         loadPage(table: snapshot.table, request: browseRequest(offset: snapshot.offset + browsePageSize.rowCount), refresh: false)
     }
     /// Re-fetches the current page using the controls currently visible in the
@@ -1098,17 +1204,73 @@ public final class ExplorerViewModel: ObservableObject {
             $0.isEnabled = !$0.column.isEmpty
         }
     }
+    // MARK: Bounded auto-refresh
+
+    public func setAutoRefreshInterval(_ interval: AutoRefreshInterval?) {
+        guard autoRefresh.interval != interval else { return }
+        autoRefresh.interval = interval
+    }
+
+    /// One auto-refresh tick. Suspended states skip silently; the timer keeps
+    /// running so it resumes the moment the blocking condition ends.
+    private func autoRefreshTick() {
+        guard autoRefresh.interval != nil else { return }
+        // Filter edits in progress (draft rows differ from the applied set)
+        // suspend ticks until the user applies or discards them.
+        let drafts = (try? preparedFiltersForSuspensionCheck()) ?? nil
+        if drafts != activeFilters { return }
+        guard autoRefresh.isWindowVisible, !autoRefresh.isCellEditorOpen, !autoRefresh.isQueryRunning else { return }
+        refreshTable()
+    }
+
+    private func preparedFiltersForSuspensionCheck() throws -> [ExplorerTableFilter] {
+        if filterValidationMessage != nil { throw ExplorerClientError.validation(message: "draft") }
+        return preparedFilters() ?? []
+    }
+
+    private func syncAutoRefreshTimer() {
+        autoRefreshTimerTask?.cancel()
+        guard let interval = autoRefresh.interval else { return }
+        autoRefreshTimerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: UInt64(interval.rawValue) * 1_000_000_000) } catch { return }
+                await MainActor.run { [weak self] in
+                    self?.autoRefreshTick()
+                }
+            }
+        }
+    }
+
     public func applyFilter() { applyFilters() }
+    /// Appends one enabled filter row from a right-clicked cell and applies
+    /// the combined filter set through the normal Apply path. Existing rows
+    /// are never cleared or modified.
+    public func addCellFilter(_ action: CellFilterRowAction) {
+        let row = ExplorerFilterRow(
+            isEnabled: true,
+            column: action.column,
+            operator: action.operator,
+            value: action.value
+        )
+        filterRows.append(row)
+        selectedFilterRowID = row.id
+        filterValidationMessage = nil
+        applyFilters()
+    }
     public func applyFilters() {
         guard let filters = preparedFilters() else { return }
         activeFilters = filters
         filterValidationMessage = nil
+        // A filter change is a workspace change: diff highlighting clears and
+        // per-workspace auto-refresh resets to off.
+        snapshotDiff = nil
+        setAutoRefreshInterval(nil)
         reloadFirstPage()
     }
     public func clearFilter() {
         activeFilters = []
         filterRows = defaultFilterRows
-        selectedFilterRowID = filterRows.first?.id
+        selectedFilterRowID = autoSelectableFilterRowID
         filterValidationMessage = nil
         reloadFirstPage()
     }
@@ -1124,6 +1286,420 @@ public final class ExplorerViewModel: ObservableObject {
         activeContextSubscription = activeContext.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         objectWillChange.send()
         scheduleSessionSave()
+    }
+
+    // MARK: Investigation scratchpad
+
+    /// Captures one clicked cell as evidence. Never mutates browse state,
+    /// filters, sort, or the clipboard.
+    public func addToScratchpad(
+        snapshot: ExplorerTableSnapshot,
+        row: Int,
+        column: Int
+    ) {
+        guard
+            snapshot.cells.indices.contains(row),
+            snapshot.columns.indices.contains(column),
+            let profileID = selectedProfileID
+        else { return }
+        let primaryKeyColumns = snapshot.columns.enumerated()
+            .filter { $0.element.isPrimaryKey }
+            .map { (index: $0.offset, column: $0.element) }
+        let entry = InvestigationScratchpad.entry(
+            tableName: snapshot.table.name,
+            column: snapshot.columns[column],
+            cell: snapshot.cells[row][column],
+            profileID: profileID,
+            databaseName: snapshot.table.database.name,
+            primaryKeyColumns: primaryKeyColumns,
+            rowCells: snapshot.cells[row]
+        )
+        scratchpad.add(entry)
+    }
+
+    public func removeScratchpadEntry(id: UUID) {
+        scratchpad.remove(id: id)
+    }
+
+    public func clearScratchpad() {
+        scratchpad.removeAll()
+    }
+
+    public func toggleScratchpad() {
+        isScratchpadPresented.toggle()
+    }
+
+    /// Navigates back to a captured entry's table and, when the row's primary
+    /// key still resolves in the retained page, selects that row. Otherwise
+    /// applies primary-key equality filters so the row is one Apply away; if
+    /// even that is impossible the entry degrades to plain text.
+    public func navigateToScratchpadEntry(_ entry: ScratchpadEntry) {
+        guard
+            let context = contexts.first(where: {
+                $0.selectedProfileID == entry.provenance.profileID &&
+                $0.selectedDatabase?.name == entry.provenance.databaseName &&
+                $0.selectedTable?.name == entry.tableName
+            }) ?? contexts.first(where: {
+                $0.selectedProfileID == entry.provenance.profileID &&
+                $0.selectedDatabase?.name == entry.provenance.databaseName
+            }),
+            context.id != activeContextID
+        else {
+            locateScratchpadRow(entry)
+            return
+        }
+        activateContext(context.id)
+        locateScratchpadRow(entry)
+    }
+
+    private func locateScratchpadRow(_ entry: ScratchpadEntry) {
+        let keys = entry.provenance.primaryKeyValues
+        guard !keys.isEmpty else { return }
+
+        if let snapshot = loadedSnapshot, snapshot.table.name == entry.tableName,
+           let rowIndex = snapshot.rows.firstIndex(where: { row in
+               keys.allSatisfy { key in
+                   guard
+                       let columnIndex = snapshot.columns.firstIndex(where: { $0.name == key.column })
+                   else { return false }
+                   return row.indices.contains(columnIndex) && row[columnIndex] == key.value
+               }
+           }) {
+            scratchpadRowSelectionRequest = (tableName: entry.tableName, row: rowIndex)
+            return
+        }
+
+        // The exact page is not on screen. Filter to the primary-key values so
+        // the row becomes findable without guessing pages.
+        var filters = keys.map { key in
+            ExplorerTableFilter(column: key.column, operator: .equal, value: key.value)
+        }
+        filters.append(contentsOf: activeFilters.filter { applied in
+            !keys.contains(where: { $0.column == applied.column })
+        })
+        filterRows = filters.map {
+            ExplorerFilterRow(isEnabled: true, column: $0.column, operator: $0.operator, value: $0.value ?? "")
+        }
+        selectedFilterRowID = filterRows.first?.id
+        applyFilters()
+    }
+
+    /// Set when a scratchpad navigation wants the grid to reveal a specific
+    /// row of the current table. The shell consumes it and clears it.
+    @Published public private(set) var scratchpadRowSelectionRequest: (tableName: String, row: Int)?
+
+    public func consumeScratchpadRowSelectionRequest() {
+        scratchpadRowSelectionRequest = nil
+    }
+
+    // MARK: Command palette
+
+    @Published public private(set) var isCommandPalettePresented = false
+    @Published public private(set) var commandPaletteLayer: CommandPaletteLayer = .default
+    @Published public private(set) var commandPaletteResults: CommandPaletteModel.RankedResults = .empty
+    private var commandPaletteModel = CommandPaletteModel()
+    private var commandPaletteQueryText = ""
+    /// Databases the user picked in the palette whose table catalogs were not
+    /// warm yet. The next palette open offers their tables directly.
+    private var pendingTableLayerDatabase: ExplorerDatabase?
+
+    public func showCommandPalette() {
+        isCommandPalettePresented = true
+        if let database = pendingTableLayerDatabase, cachedTableCatalog(for: database) != nil {
+            pendingTableLayerDatabase = nil
+            commandPaletteLayer = .tables(database: database)
+            updateCommandPaletteResults(query: "")
+            return
+        }
+        pendingTableLayerDatabase = nil
+        commandPaletteLayer = .default
+        updateCommandPaletteResults(query: "")
+    }
+
+    public func dismissCommandPalette() {
+        isCommandPalettePresented = false
+        commandPaletteLayer = .default
+        commandPaletteResults = .empty
+        commandPaletteQueryText = ""
+        pendingTableLayerDatabase = nil
+    }
+
+    public func setCommandPaletteText(_ text: String) {
+        commandPaletteQueryText = text
+        let parsed = CommandPaletteQuery.parse(text, currentLayer: commandPaletteLayer)
+        commandPaletteLayer = parsed.layer
+        updateCommandPaletteResults(query: parsed.text)
+    }
+
+    /// Backspace on an empty query exits a deeper layer back to default and
+    /// returns true so the editor can swallow the keystroke.
+    public func commandPaletteBackspaceOnEmpty() -> Bool {
+        guard let exited = CommandPaletteQuery.exit(layer: commandPaletteLayer) else { return false }
+        commandPaletteLayer = exited
+        commandPaletteQueryText = ""
+        updateCommandPaletteResults(query: "")
+        return true
+    }
+
+    /// Tab accepts the highlighted item without closing so the user can chain,
+    /// e.g. db: pick then table pick.
+    public func acceptCommandPaletteItemWithoutClosing(_ item: CommandPaletteItem) {
+        performCommandPaletteSelection(item, closeAfter: false)
+    }
+
+    public func selectCommandPaletteItem(_ item: CommandPaletteItem) {
+        performCommandPaletteSelection(item, closeAfter: true)
+    }
+
+    private func performCommandPaletteSelection(_ item: CommandPaletteItem, closeAfter: Bool) {
+        switch item.destination {
+        case let .table(table):
+            if closeAfter { dismissCommandPalette() }
+            select(table: table)
+        case let .database(database):
+            if closeAfter { dismissCommandPalette() }
+            select(database: database)
+            // Remember the destination so reopening ⌘K lands in its table
+            // layer once navigation has warmed the catalog.
+            pendingTableLayerDatabase = cachedTableCatalog(for: database)?.items.isEmpty == false ? nil : database
+        case let .tab(contextID, _):
+            if closeAfter { dismissCommandPalette() }
+            activateContext(contextID)
+        case let .recentDestination(table, contextID):
+            if closeAfter { dismissCommandPalette() }
+            if contextID != activeContextID { activateContext(contextID) }
+            select(table: table)
+        case let .action(action):
+            if closeAfter { dismissCommandPalette() }
+            runCommandPaletteAction(action)
+        }
+    }
+
+    private func runCommandPaletteAction(_ action: CommandPaletteAction) {
+        switch action {
+        case .refreshPage:
+            refreshTable()
+        case .reloadTables:
+            if let database = selectedDatabase { loadTables(in: database, refresh: true) }
+        case .refreshDatabaseCatalog:
+            reloadDatabases()
+        case .duplicateTab:
+            duplicateActiveContext()
+        case .newTab:
+            addContext()
+        case .clearFilters:
+            clearFilter()
+        case .exportTable:
+            exportRequestedFromPalette = loadedSnapshot?.table
+        case .openSettings:
+            openSettingsRequest += 1
+        }
+    }
+
+    /// Set when the palette asks for a full-table export; the shell presents
+    /// its save panel and clears this.
+    @Published public private(set) var exportRequestedFromPalette: ExplorerTable?
+    /// Bumped when the palette asks for Settings; the app scene observes it.
+    @Published public private(set) var openSettingsRequest = 0
+
+    public func consumePaletteExportRequest() {
+        exportRequestedFromPalette = nil
+    }
+
+    // MARK: Timestamp display modes
+
+    /// Global default applied to every datetime column without a per-column
+    /// override. Persisted like other durable settings.
+    @Published public private(set) var defaultTimestampMode: TimestampDisplayMode = .relative
+    private var timestampModeSaveTask: Task<Void, Never>?
+    /// Per-column overrides keyed by "profile:database:table:column". They are
+    /// session-lifetime by design: a column's mode is investigation context,
+    /// not durable state.
+    @Published public private(set) var timestampModes: [String: TimestampDisplayMode] = [:]
+    @Published public private(set) var timestampInterpretations: [String: TimestampFormatter.Interpretation] = [:]
+
+    public func setDefaultTimestampMode(_ mode: TimestampDisplayMode) {
+        guard defaultTimestampMode != mode else { return }
+        defaultTimestampMode = mode
+        timestampModeSaveTask?.cancel()
+        timestampModeSaveTask = Task { [client] in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            try? await client.writeAppSetting(key: AppSettingKey.defaultTimestampMode, value: mode.rawValue)
+        }
+    }
+
+    public func loadDefaultTimestampModePreference() async {
+        guard
+            let stored = try? await client.readAppSetting(key: AppSettingKey.defaultTimestampMode),
+            let mode = TimestampDisplayMode(rawValue: stored)
+        else { return }
+        defaultTimestampMode = mode
+    }
+
+    public func setTimestampMode(
+        _ mode: TimestampDisplayMode?,
+        forColumn column: String,
+        ofTable table: ExplorerTable
+    ) {
+        let key = Self.timestampKey(column: column, table: table)
+        if let mode {
+            timestampModes[key] = mode
+        } else {
+            timestampModes.removeValue(forKey: key)
+        }
+    }
+
+    public func setTimestampInterpretation(
+        _ interpretation: TimestampFormatter.Interpretation?,
+        forColumn column: String,
+        ofTable table: ExplorerTable
+    ) {
+        let key = Self.timestampKey(column: column, table: table)
+        if let interpretation {
+            timestampInterpretations[key] = interpretation
+        } else {
+            timestampInterpretations.removeValue(forKey: key)
+        }
+    }
+
+    public func effectiveTimestampMode(
+        forColumn column: String,
+        ofTable table: ExplorerTable
+    ) -> TimestampDisplayMode? {
+        guard TimestampFormatter.kind(ofColumnType: columnType(of: column)) != nil else { return nil }
+        return timestampModes[Self.timestampKey(column: column, table: table)] ?? defaultTimestampMode
+    }
+
+    public func effectiveTimestampInterpretation(
+        forColumn column: String,
+        ofTable table: ExplorerTable
+    ) -> TimestampFormatter.Interpretation {
+        timestampInterpretations[Self.timestampKey(column: column, table: table)] ?? .utc
+    }
+
+    static func timestampKey(column: String, table: ExplorerTable) -> String {
+        "\(table.database.profileID):\(table.database.name):\(table.name):\(column)"
+    }
+
+    /// Bumped whenever rendered timestamp text may change without a snapshot
+    /// change so the AppKit grid knows to reload visible cells.
+    public func bumpTimestampDisplayGeneration() {
+        timestampDisplayGeneration += 1
+    }
+    @Published public private(set) var timestampDisplayGeneration = 0
+
+    private func columnType(of columnName: String) -> String {
+        loadedSnapshot?.columns.first(where: { $0.name == columnName })?.type ?? ""
+    }
+
+    fileprivate func cachedTableCatalog(
+        for database: ExplorerDatabase
+    ) -> ExplorerCatalogResult<ExplorerTable>? {
+        client.cachedTables(in: database)
+    }
+
+    private func cachedDatabaseCatalog(
+        profileID: String
+    ) -> ExplorerCatalogResult<ExplorerDatabase>? {
+        client.cachedDatabases(profileID: profileID, query: "")
+    }
+
+    private func updateCommandPaletteResults(query text: String) {
+        switch commandPaletteLayer {
+        case .default:
+            commandPaletteResults = defaultLayerResults(matching: text)
+        case .databases:
+            commandPaletteResults = databaseLayerResults(matching: text)
+        case let .tables(database):
+            commandPaletteResults = tableLayerResults(for: database, matching: text)
+        case .actions:
+            commandPaletteResults = actionsLayerResults(matching: text)
+        }
+    }
+
+    private func defaultLayerResults(matching query: String) -> CommandPaletteModel.RankedResults {
+        guard selectedProfileID != nil else { return .empty }
+        var items: [CommandPaletteItem] = []
+
+        // Recent destinations come straight from F-017 history, newest first.
+        for (rank, entry) in tableNavigationHistory.recentEntries().enumerated() where entry.contextID == activeContextID {
+            items.append(CommandPaletteItem(
+                id: "recent:\(entry.table.id)",
+                title: entry.table.name,
+                subtitle: "Recent · \(entry.table.database.name)",
+                destination: .recentDestination(table: entry.table, contextID: entry.contextID),
+                recencyRank: rank,
+                frequency: nil
+            ))
+        }
+
+        for context in contexts where context.selectedDatabase != nil {
+            let title = context.title(profiles: profiles)
+            items.append(CommandPaletteItem(
+                id: "tab:\(context.id.uuidString)",
+                title: title,
+                subtitle: "Open tab",
+                destination: .tab(contextID: context.id, title: title),
+                recencyRank: context.id == activeContextID ? -1 : nil,
+                frequency: nil
+            ))
+        }
+        return commandPaletteModel.rank(items, matching: query)
+    }
+
+    private func databaseLayerResults(matching query: String) -> CommandPaletteModel.RankedResults {
+        guard
+            let profileID = selectedProfileID,
+            let cached = cachedDatabaseCatalog(profileID: profileID)
+        else { return .empty }
+        let items = cached.items.map { database -> CommandPaletteItem in
+            let hasWarmTables = cachedTableCatalog(for: database)?.items.isEmpty == false
+            return CommandPaletteItem(
+                id: "db:\(database.name)",
+                title: database.name,
+                subtitle: hasWarmTables ? "Database · tables ready" : "Database",
+                destination: .database(database)
+            )
+        }
+        var ranked = commandPaletteModel.rank(items, matching: query)
+        if cached.hasMore && ranked.isTruncated == false && query.isEmpty {
+            ranked = CommandPaletteModel.RankedResults(items: ranked.items, isTruncated: true)
+        }
+        return ranked
+    }
+
+    private func tableLayerResults(
+        for database: ExplorerDatabase,
+        matching query: String
+    ) -> CommandPaletteModel.RankedResults {
+        guard let cached = cachedTableCatalog(for: database) else { return .empty }
+        let key = RecentTablesKey(profileID: database.profileID, databaseName: database.name)
+        let recentNames = recentTableNames[key] ?? []
+        let items = cached.items.map { table -> CommandPaletteItem in
+            let rank = recentNames.firstIndex(of: table.name).map { $0 + 1 }
+            return CommandPaletteItem(
+                id: "table:\(table.id)",
+                title: table.name,
+                subtitle: "Table · \(database.name)",
+                destination: .table(table),
+                recencyRank: rank,
+                frequency: nil
+            )
+        }
+        return commandPaletteModel.rank(items, matching: query)
+    }
+
+    private func actionsLayerResults(matching query: String) -> CommandPaletteModel.RankedResults {
+        let items = CommandPaletteAction.allCases.map { action in
+            CommandPaletteItem(
+                id: "action:\(action.rawValue)",
+                title: action.title,
+                subtitle: action.subtitle,
+                destination: .action(action)
+            )
+        }
+        return commandPaletteModel.rank(items, matching: query)
     }
 
     // MARK: Session persistence and restore
@@ -1182,6 +1758,35 @@ public final class ExplorerViewModel: ObservableObject {
             guard let json = session.encodedJSON() else { return }
             try? await client.writeAppSetting(key: AppSettingKey.savedSession, value: json)
         }
+    }
+
+    /// Writes any state still pending behind a debounce immediately so an
+    /// imminent quit cannot drop the latest changes.
+    public func flushPendingSaves() async {
+        recentTablesSaveTask?.cancel()
+        sessionSaveTask?.cancel()
+        timestampModeSaveTask?.cancel()
+        startupModeSaveTask?.cancel()
+
+        let recentTables = RecentTablesSnapshot(
+            entries: recentTableNames.map { key, names in
+                RecentTablesEntry(profileID: key.profileID, databaseName: key.databaseName, tableNames: names)
+            }
+        )
+        if let json = recentTables.encodedJSON() {
+            try? await client.writeAppSetting(key: AppSettingKey.recentTables, value: json)
+        }
+
+        let session = currentSavedSession()
+        if session != lastPersistedSession {
+            lastPersistedSession = session
+            if let json = session.encodedJSON() {
+                try? await client.writeAppSetting(key: AppSettingKey.savedSession, value: json)
+            }
+        }
+
+        try? await client.writeAppSetting(key: AppSettingKey.defaultTimestampMode, value: defaultTimestampMode.rawValue)
+        try? await client.writeAppSetting(key: AppSettingKey.startupMode, value: startupMode.rawValue)
     }
 
     /// Restores the previous session's tabs when startup mode is `resume`
@@ -1261,6 +1866,17 @@ public final class ExplorerViewModel: ObservableObject {
         let sessionID = activeContext.id.uuidString
         pageTask = Task { [weak self, client] in
             guard let self else { return }
+            if !refresh, let retained = await self.retainedSnapshotIfCurrent(
+                table: table,
+                request: request,
+                sessionID: sessionID
+            ) {
+                // The engine still holds this exact page and the UI already
+                // displays it: skip the FFI transfer and any state churn.
+                guard !Task.isCancelled else { return }
+                self.tableState = .loaded(retained)
+                return
+            }
             self.tableState = .loading
             do {
                 let snapshot = try await client.browse(
@@ -1273,7 +1889,7 @@ public final class ExplorerViewModel: ObservableObject {
                 if self.activeContext.selectedProfileID != nil {
                     self.activeContext.markConnected()
                 }
-                self.tableState = .loaded(snapshot)
+                self.installSnapshot(table: table, request: request, snapshot: snapshot)
                 self.installDefaultFilterRowIfNeeded(columns: snapshot.columns)
             } catch {
                 guard !Task.isCancelled, self.selectedTable == table else { return }
@@ -1285,8 +1901,56 @@ public final class ExplorerViewModel: ObservableObject {
         }
     }
 
+    /// Returns a retained snapshot when the engine's session cache confirms it
+    /// is still the exact page for `request`. The probe transfers a generation
+    /// token instead of the full page, so revisiting an unchanged table costs
+    /// no serialization on either side of the boundary.
+    private func retainedSnapshotIfCurrent(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest,
+        sessionID: String
+    ) async -> ExplorerTableSnapshot? {
+        guard let retained = retainedSnapshots[table], retained.request == request else { return nil }
+        let generation = try? await client.probeTableSession(
+            sessionID: sessionID,
+            table: table,
+            request: request
+        )
+        guard let generation, generation == retained.snapshot.schemaGeneration else { return nil }
+        return retained.snapshot
+    }
+
+    /// Swaps a freshly fetched page into the UI and computes the visual diff
+    /// against the previous page when (and only when) the identical browse
+    /// request produced both pages. The diff runs on the cooperative pool;
+    /// only its small result crosses back to the main actor.
+    private func installSnapshot(table: ExplorerTable, request: ExplorerTableBrowseRequest, snapshot: ExplorerTableSnapshot) {
+        let previous = previousPageForDiff
+        let diffBase = previous?.snapshot
+        let canDiff = SnapshotDiffer.requestsMatch(
+            previous?.request,
+            request,
+            table: previous?.table,
+            table: table
+        )
+        tableState = .loaded(snapshot)
+        retainedSnapshots[table] = (request, snapshot)
+        guard canDiff, let diffBase else {
+            previousPageForDiff = (table, request, snapshot)
+            snapshotDiff = nil
+            return
+        }
+        previousPageForDiff = (table, request, snapshot)
+        Task { [weak self] in
+            let computed = SnapshotDiffer.diff(previous: diffBase, current: snapshot)
+            guard let self, !Task.isCancelled, self.selectedTable == table else { return }
+            self.snapshotDiff = computed
+        }
+    }
+
     private func reloadFirstPage() {
         guard let table = selectedTable else { return }
+        clearDiffHighlighting()
         loadPage(table: table, request: browseRequest(offset: 0), refresh: false)
     }
 
@@ -1305,9 +1969,24 @@ public final class ExplorerViewModel: ObservableObject {
             guard !row.column.isEmpty else { filterValidationMessage = "Choose a column to filter."; return nil }
             let value = row.value.trimmingCharacters(in: .whitespacesAndNewlines)
             if row.operator.requiresValue, value.isEmpty { filterValidationMessage = "Enter a filter value."; return nil }
-            filters.append(ExplorerTableFilter(column: row.column, operator: row.operator, value: row.operator.requiresValue ? value : nil))
+            let executedValue = timestampFilterValue(forColumn: row.column, enteredValue: value)
+            filters.append(ExplorerTableFilter(column: row.column, operator: row.operator, value: row.operator.requiresValue ? executedValue : nil))
         }
         return filters
+    }
+
+    /// Datetime filter fields accept local input; the executed predicate uses
+    /// the column's canonical form. The chip keeps what the user typed.
+    private func timestampFilterValue(forColumn columnName: String, enteredValue: String) -> String {
+        guard let table = loadedSnapshot?.table else { return enteredValue }
+        guard effectiveTimestampMode(forColumn: columnName, ofTable: table) != nil else {
+            return enteredValue
+        }
+        let kind = TimestampFormatter.kind(ofColumnType: columnType(of: columnName)) ?? .dateTime
+        return TimestampFormatter().canonicalFilterValue(
+            fromEnteredText: enteredValue,
+            columnKind: kind
+        )
     }
 
     private func resetActiveBrowse() {
@@ -1319,6 +1998,8 @@ public final class ExplorerViewModel: ObservableObject {
         tableState = .idle
         tableOverviewState = .idle
         lastBrowseAttempt = nil
+        previousPageForDiff = nil
+        snapshotDiff = nil
         resetBrowseControls()
     }
 
@@ -1334,6 +2015,17 @@ public final class ExplorerViewModel: ObservableObject {
         let sessionID = activeContext.id.uuidString
         pageTask = Task { [weak self, client] in
             guard let self else { return }
+            if let retained = await self.retainedSnapshotIfCurrent(
+                table: table,
+                request: self.browseRequest(offset: 0),
+                sessionID: sessionID
+            ) {
+                // The engine confirms the displayed snapshot is still the exact
+                // first page for the current controls: no transfer needed.
+                guard !Task.isCancelled else { return }
+                self.tableState = .loaded(retained)
+                return
+            }
             self.tableState = .loading
             do {
                 if let cached = try await client.restoreTableSession(sessionID: sessionID, table: table) {
@@ -1344,7 +2036,10 @@ public final class ExplorerViewModel: ObservableObject {
                         request: cached.request,
                         refresh: false
                     )
+                    self.previousPageForDiff = (table, cached.request, cached.snapshot)
+                    self.snapshotDiff = nil
                     self.tableState = .loaded(cached.snapshot)
+                    self.retainedSnapshots[table] = (cached.request, cached.snapshot)
                     self.installDefaultFilterRowIfNeeded(columns: cached.snapshot.columns)
                     return
                 }
@@ -1361,7 +2056,10 @@ public final class ExplorerViewModel: ObservableObject {
                 if self.activeContext.selectedProfileID != nil {
                     self.activeContext.markConnected()
                 }
+                self.previousPageForDiff = (table, request, snapshot)
+                self.snapshotDiff = nil
                 self.tableState = .loaded(snapshot)
+                self.retainedSnapshots[table] = (request, snapshot)
                 self.installDefaultFilterRowIfNeeded(columns: snapshot.columns)
             } catch {
                 guard !Task.isCancelled, self.selectedTable == table else { return }
@@ -1386,7 +2084,7 @@ public final class ExplorerViewModel: ObservableObject {
                 value: $0.value ?? ""
             )
         }
-        selectedFilterRowID = filterRows.first?.id
+        selectedFilterRowID = autoSelectableFilterRowID
         filterValidationMessage = nil
     }
 
@@ -1398,6 +2096,13 @@ public final class ExplorerViewModel: ObservableObject {
         selectedFilterRowID = nil
         filterValidationMessage = nil
         activeFilters = []
+        clearDiffHighlighting()
+        setAutoRefreshInterval(nil)
+    }
+
+    /// Highlighting is purely visual and never survives a control change.
+    private func clearDiffHighlighting() {
+        snapshotDiff = nil
     }
 
     private var defaultFilterRows: [ExplorerFilterRow] {
@@ -1424,7 +2129,13 @@ public final class ExplorerViewModel: ObservableObject {
     private func installDefaultFilterRowIfNeeded(columns: [ExplorerColumn]) {
         guard filterRows.isEmpty else { return }
         filterRows = defaultFilterRow(columns: columns).map { [$0] } ?? []
-        selectedFilterRowID = filterRows.first?.id
+        selectedFilterRowID = autoSelectableFilterRowID
+    }
+
+    /// Load/reload paths only preselect a row the user could actually apply:
+    /// a row needing a value stays unselected while its value is empty.
+    private var autoSelectableFilterRowID: UUID? {
+        filterRows.first(where: { !$0.operator.requiresValue || !$0.value.isEmpty })?.id
     }
 
     private func defaultFilterRow(columns: [ExplorerColumn]) -> ExplorerFilterRow? {

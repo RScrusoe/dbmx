@@ -275,7 +275,10 @@ impl MySqlExplorer {
             .username(&config.username)
             .password(&config.password)
             .ssl_mode(to_sqlx_tls_mode(config.tls_mode))
-            .statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+            .statement_cache_capacity(STATEMENT_CACHE_CAPACITY)
+            // Pin the session clock so TIMESTAMP values arrive as
+            // deterministic UTC regardless of server defaults.
+            .timezone(Some("+00:00".to_string()));
         let pool_options = MySqlPoolOptions::new()
             .max_connections(4)
             .min_connections(2)
@@ -2974,5 +2977,798 @@ mod tests {
                 assert!(next.rows.len() <= 25);
             }
         }
+    }
+
+    fn typed_column(name: &str, data_type: &str) -> ColumnDescription {
+        ColumnDescription {
+            name: name.to_owned(),
+            data_type: data_type.to_owned(),
+            nullable: false,
+            column_key: String::new(),
+            is_auto_increment: false,
+        }
+    }
+
+    fn keyed_column(name: &str, column_key: &str) -> ColumnDescription {
+        ColumnDescription {
+            name: name.to_owned(),
+            data_type: "bigint".to_owned(),
+            nullable: false,
+            column_key: column_key.to_owned(),
+            is_auto_increment: false,
+        }
+    }
+
+    fn primary_key(column: &str, value: &str) -> PrimaryKeyValue {
+        PrimaryKeyValue {
+            column: column.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
+    #[test]
+    fn page_query_applies_ascending_and_default_sorts_exactly() {
+        let mut ascending = request(25);
+        ascending.sort = Some(TableSort {
+            column: "id".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        let plan = build_page_query("tenant", "people", &columns(), &ascending, "`id`")
+            .expect("known sort column should build");
+        assert_eq!(
+            plan.sql,
+            "SELECT `id` FROM `tenant`.`people` ORDER BY `people`.`id` ASC LIMIT ? OFFSET ?"
+        );
+        assert_eq!(plan.effective_sort, ascending.sort);
+
+        let mut defaulted = request(25);
+        defaulted.default_sort = Some(TableSort {
+            column: "display`name".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        let plan = build_page_query("tenant", "people", &columns(), &defaulted, "`id`")
+            .expect("known default-sort column should build");
+        assert_eq!(
+            plan.sql,
+            "SELECT `id` FROM `tenant`.`people` ORDER BY `people`.`display``name` ASC LIMIT ? OFFSET ?"
+        );
+        assert_eq!(plan.effective_sort, defaulted.default_sort);
+    }
+
+    #[test]
+    fn page_query_rejects_unknown_filter_columns() {
+        let mut unknown_filter = request(25);
+        unknown_filter.filters = vec![TableFilter {
+            column: "ghost".to_owned(),
+            operator: FilterOperator::Equal,
+            value: Some("1".to_owned()),
+        }];
+        assert!(matches!(
+            build_page_query("tenant", "people", &columns(), &unknown_filter, "`id`"),
+            Err(ConnectorError::InvalidIdentifier { kind: "column" })
+        ));
+    }
+
+    #[test]
+    fn page_query_compares_ordered_columns_without_casting_to_text() {
+        let mut ordered = request(25);
+        ordered.filters = vec![TableFilter {
+            column: "id".to_owned(),
+            operator: FilterOperator::GreaterOrEqual,
+            value: Some("42".to_owned()),
+        }];
+        let plan = build_page_query("tenant", "people", &columns(), &ordered, "`id`")
+            .expect("ordered filter should build");
+        assert_eq!(
+            plan.sql,
+            "SELECT `id` FROM `tenant`.`people` WHERE `id` >= ? ORDER BY `people`.`id` DESC LIMIT ? OFFSET ?"
+        );
+        assert_eq!(plan.filter_values, vec!["42"]);
+        assert!(!plan.sql.contains("CAST"));
+    }
+
+    #[test]
+    fn backtick_quoted_identifiers_shield_semicolons_and_comment_markers() {
+        for sql in [
+            "SELECT * FROM `weird;table`",
+            "SELECT `a--b`, `c#d`, `e/*f` FROM t;",
+            "SELECT * FROM `a``b;c`",
+        ] {
+            assert!(
+                validate_query_statement(sql).is_ok(),
+                "expected accept: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn string_escapes_keep_semicolons_inside_literals_and_quote_state_honest() {
+        assert!(validate_query_statement("SELECT 'it\\'s;a' FROM t").is_ok());
+        assert!(validate_query_statement("SELECT \"semi;colon\" FROM t").is_ok());
+        for sql in [
+            "SELECT \"unterminated",
+            "SELECT `unterminated",
+            "SELECT /* unterminated",
+        ] {
+            assert!(
+                validate_query_statement(sql).is_err(),
+                "expected reject: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn statements_after_a_semicolon_allow_only_comments_or_whitespace() {
+        for sql in [
+            "SELECT 1; -- tail",
+            "SELECT 1; # tail",
+            "SELECT 1; /* tail */",
+        ] {
+            assert!(
+                validate_query_statement(sql).is_ok(),
+                "expected accept: {sql}"
+            );
+        }
+        assert!(validate_query_statement("SELECT 1; /* tail */ DELETE FROM users").is_err());
+    }
+
+    #[test]
+    fn statements_without_a_recognized_read_keyword_are_rejected() {
+        for sql in ["123", "SELECTX 1", "EXPLAINIFY SELECT 1"] {
+            assert!(
+                validate_query_statement(sql).is_err(),
+                "expected reject: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_read_statement_returns_cleaned_single_statement_text() {
+        assert_eq!(
+            super::scan_read_statement("select 1 -- note").as_deref(),
+            Some("select 1 ")
+        );
+        assert_eq!(
+            super::scan_read_statement("select 1 #note").as_deref(),
+            Some("select 1 ")
+        );
+        assert_eq!(
+            super::scan_read_statement("/* lead */ select 1").as_deref(),
+            Some(" select 1")
+        );
+        assert_eq!(
+            super::scan_read_statement("select /* mid */ 1").as_deref(),
+            Some("select  1")
+        );
+        assert_eq!(
+            super::scan_read_statement("select 'a''b'").as_deref(),
+            Some("select 'a''b'")
+        );
+        assert_eq!(
+            super::scan_read_statement("select 1;").as_deref(),
+            Some("select 1")
+        );
+        assert_eq!(super::scan_read_statement("select 'open").as_deref(), None);
+        assert_eq!(
+            super::scan_read_statement("select /* open").as_deref(),
+            None
+        );
+    }
+
+    #[test]
+    fn mysql_date_renders_binary_payloads_verbatim() {
+        assert_eq!(
+            super::decode_mysql_date(&[4, 0xE8, 0x07, 12, 31]).as_deref(),
+            Some("2024-12-31")
+        );
+        assert_eq!(
+            super::decode_mysql_date(&[4, 0, 0, 0, 0]).as_deref(),
+            Some("0000-00-00")
+        );
+        // Calendar validity is the server's job; bytes render without rollover.
+        assert_eq!(
+            super::decode_mysql_date(&[4, 0xE8, 0x07, 2, 30]).as_deref(),
+            Some("2024-02-30")
+        );
+        assert_eq!(
+            super::decode_mysql_date(&[4, 0x2C, 0x01, 1, 2]).as_deref(),
+            Some("0300-01-02")
+        );
+        assert_eq!(
+            super::decode_mysql_date(&[0xE8, 0x07, 12, 31]).as_deref(),
+            Some("2024-12-31")
+        );
+        // The digit-only guard never matches dashed text dates such as
+        // "2024-01-15"; only all-digit input takes the UTF-8 passthrough.
+        assert_eq!(
+            super::decode_mysql_date(b"2024011500").as_deref(),
+            Some("2024011500")
+        );
+    }
+
+    #[test]
+    fn mysql_date_rejects_short_or_mismatched_payloads() {
+        assert_eq!(super::decode_mysql_date(&[]), None);
+        assert_eq!(super::decode_mysql_date(&[2, 0xE8, 0x07]), None);
+        assert_eq!(super::decode_mysql_date(&[3, 0xE8, 0x07, 12]), None);
+    }
+
+    #[test]
+    fn mysql_datetime_renders_every_binary_length_and_preserves_micros() {
+        assert_eq!(
+            super::decode_mysql_datetime(b"2024-01-15 10:20:30").as_deref(),
+            Some("2024-01-15 10:20:30")
+        );
+        assert_eq!(
+            super::decode_mysql_datetime(b"2024-01-15 10:20:30.123456").as_deref(),
+            Some("2024-01-15 10:20:30.123456")
+        );
+        assert_eq!(
+            super::decode_mysql_datetime(&[4, 0xE8, 0x07, 1, 15]).as_deref(),
+            Some("2024-01-15 00:00:00")
+        );
+        assert_eq!(
+            super::decode_mysql_datetime(&[7, 0xE8, 0x07, 1, 15, 10, 20, 30]).as_deref(),
+            Some("2024-01-15 10:20:30")
+        );
+        assert_eq!(
+            super::decode_mysql_datetime(&[
+                11, 0xE8, 0x07, 1, 15, 10, 20, 30, 0x40, 0xE2, 0x01, 0x00
+            ])
+            .as_deref(),
+            Some("2024-01-15 10:20:30.123456")
+        );
+        assert_eq!(
+            super::decode_mysql_datetime(&[11, 0xE8, 0x07, 1, 15, 10, 20, 30, 0, 0, 0, 0])
+                .as_deref(),
+            Some("2024-01-15 10:20:30")
+        );
+        assert_eq!(
+            super::decode_mysql_datetime(&[4, 0, 0, 0, 0]).as_deref(),
+            Some("0000-00-00 00:00:00")
+        );
+        assert_eq!(
+            super::decode_mysql_datetime(&[0xE8, 0x07, 1, 15, 10, 20, 30, 0]).as_deref(),
+            Some("2024-01-15 10:20:30")
+        );
+    }
+
+    #[test]
+    fn mysql_datetime_rejects_truncated_payloads() {
+        assert_eq!(super::decode_mysql_datetime(&[]), None);
+        assert_eq!(super::decode_mysql_datetime(&[2, 0xE8, 0x07]), None);
+        assert_eq!(super::decode_mysql_datetime(&[3, 0xE8, 0x07, 12]), None);
+        assert_eq!(
+            super::decode_mysql_datetime(&[5, 0xE8, 0x07, 1, 15, 10]),
+            None
+        );
+    }
+
+    #[test]
+    fn bounded_text_preview_truncates_on_multibyte_char_boundaries() {
+        let (value, truncated) = bounded_text_preview(format!("{}日", "a".repeat(1_024)));
+        assert!(truncated);
+        assert_eq!(value.chars().count(), 1_024);
+        assert_eq!(value.len(), 1_024);
+
+        let (value, truncated) = bounded_text_preview(format!("{}日x", "a".repeat(1_023)));
+        assert!(truncated);
+        assert_eq!(value.chars().count(), 1_024);
+        assert!(value.ends_with('日'));
+
+        assert_eq!(bounded_text_preview(String::new()), (String::new(), false));
+        assert_eq!(bounded_bytes_preview(Vec::new()), (Vec::<u8>::new(), false));
+    }
+
+    #[test]
+    fn cell_value_fallbacks_map_multibyte_text_and_bound_binary_previews() {
+        assert_eq!(
+            super::cell_value_from_text("hello".to_owned()),
+            TableCellValue::Text {
+                value: "hello".to_owned(),
+                truncated: false
+            }
+        );
+        assert_eq!(
+            super::cell_value_from_bytes("héllo".as_bytes().to_vec()),
+            TableCellValue::Text {
+                value: "héllo".to_owned(),
+                truncated: false
+            }
+        );
+        match super::cell_value_from_bytes(vec![0xFF; 1_025]) {
+            TableCellValue::Bytes { value, truncated } => {
+                assert_eq!(value.len(), 1_024);
+                assert!(truncated);
+            }
+            other => panic!("expected bytes, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cell_primary_key_values_require_one_to_sixteen_entries() {
+        let valid: Vec<PrimaryKeyValue> = (1..=super::MAX_PRIMARY_KEY_COLUMNS)
+            .map(|index| PrimaryKeyValue {
+                column: format!("c{index}"),
+                value: "1".to_owned(),
+            })
+            .collect();
+        assert_eq!(super::validate_cell_primary_key_values(&valid), Ok(()));
+        assert_eq!(
+            super::validate_cell_primary_key_values(&[]),
+            Err(ConnectorError::InvalidCellUpdate)
+        );
+        let too_many: Vec<PrimaryKeyValue> = (1..=(super::MAX_PRIMARY_KEY_COLUMNS + 1))
+            .map(|index| PrimaryKeyValue {
+                column: format!("c{index}"),
+                value: "1".to_owned(),
+            })
+            .collect();
+        assert_eq!(
+            super::validate_cell_primary_key_values(&too_many),
+            Err(ConnectorError::InvalidCellUpdate)
+        );
+    }
+
+    #[test]
+    fn cell_primary_key_values_validate_names_and_identity_size() {
+        let unnamed = vec![primary_key("", "1")];
+        assert!(matches!(
+            super::validate_cell_primary_key_values(&unnamed),
+            Err(ConnectorError::InvalidIdentifier {
+                kind: "primary key column"
+            })
+        ));
+        let oversized = vec![PrimaryKeyValue {
+            column: "id".to_owned(),
+            value: "x".repeat(super::MAX_CELL_UPDATE_VALUE_BYTES as usize + 1),
+        }];
+        assert_eq!(
+            super::validate_cell_primary_key_values(&oversized),
+            Err(ConnectorError::BoundExceeded {
+                kind: "cell identity value",
+                maximum: super::MAX_CELL_UPDATE_VALUE_BYTES,
+            })
+        );
+    }
+
+    #[test]
+    fn cell_update_rejects_new_values_over_the_byte_bound() {
+        let request = CellUpdateRequest {
+            target_column: "note".to_owned(),
+            primary_key_values: vec![primary_key("id", "1")],
+            new_value: Some("x".repeat(super::MAX_CELL_UPDATE_VALUE_BYTES as usize + 1)),
+        };
+        assert_eq!(
+            validate_cell_update_request(&request),
+            Err(ConnectorError::BoundExceeded {
+                kind: "cell update value",
+                maximum: super::MAX_CELL_UPDATE_VALUE_BYTES,
+            })
+        );
+    }
+
+    #[test]
+    fn primary_key_predicates_follow_declared_order_and_reject_mismatch() {
+        let composite = vec![
+            keyed_column("tenant_id", "PRI"),
+            keyed_column("id", "PRI"),
+            keyed_column("note", ""),
+        ];
+        let keys = ["tenant_id".to_owned(), "id".to_owned()];
+        assert_eq!(
+            super::cell_primary_key_predicates(
+                &composite,
+                &keys,
+                &[primary_key("tenant_id", "7"), primary_key("id", "9")]
+            ),
+            Ok("`tenant_id` = ? AND `id` = ?".to_owned())
+        );
+        assert_eq!(
+            super::cell_primary_key_predicates(
+                &composite,
+                &keys,
+                &[primary_key("id", "9"), primary_key("tenant_id", "7")]
+            ),
+            Err(ConnectorError::InvalidCellUpdate)
+        );
+        assert_eq!(
+            super::cell_primary_key_predicates(&composite, &keys, &[primary_key("tenant_id", "7")]),
+            Err(ConnectorError::InvalidCellUpdate)
+        );
+        assert_eq!(
+            super::cell_primary_key_predicates(&composite, &[], &[primary_key("tenant_id", "7")]),
+            Err(ConnectorError::InvalidCellUpdate)
+        );
+    }
+
+    #[test]
+    fn primary_key_predicates_validate_metadata_before_building() {
+        let composite = vec![
+            keyed_column("tenant_id", "PRI"),
+            keyed_column("id", "PRI"),
+            keyed_column("note", ""),
+        ];
+        let missing_column = ["ghost".to_owned()];
+        assert!(matches!(
+            super::cell_primary_key_predicates(
+                &composite,
+                &missing_column,
+                &[primary_key("ghost", "1")]
+            ),
+            Err(ConnectorError::InvalidIdentifier { kind: "column" })
+        ));
+        let non_primary = ["note".to_owned()];
+        assert_eq!(
+            super::cell_primary_key_predicates(
+                &composite,
+                &non_primary,
+                &[primary_key("note", "1")]
+            ),
+            Err(ConnectorError::InvalidCellUpdate)
+        );
+        let invalid_name = ["a\0b".to_owned()];
+        assert!(matches!(
+            super::cell_primary_key_predicates(
+                &composite,
+                &invalid_name,
+                &[primary_key("a\0b", "1")]
+            ),
+            Err(ConnectorError::InvalidIdentifier {
+                kind: "primary key column"
+            })
+        ));
+    }
+
+    #[test]
+    fn composite_cell_updates_preserve_key_order_and_support_null_writes() {
+        let composite = vec![
+            keyed_column("tenant_id", "PRI"),
+            keyed_column("id", "PRI"),
+            keyed_column("note", ""),
+        ];
+        let keys = ["tenant_id".to_owned(), "id".to_owned()];
+        let null_write = CellUpdateRequest {
+            target_column: "note".to_owned(),
+            primary_key_values: vec![primary_key("tenant_id", "7"), primary_key("id", "9")],
+            new_value: None,
+        };
+        let plan = build_cell_update_query("tenant", "people", &composite, &keys, &null_write)
+            .expect("composite update should build");
+        assert_eq!(
+            plan.sql,
+            "UPDATE `tenant`.`people` SET `note` = ? WHERE `tenant_id` = ? AND `id` = ?"
+        );
+
+        let valued_write = CellUpdateRequest {
+            new_value: Some("x".to_owned()),
+            ..null_write
+        };
+        let valued_plan =
+            build_cell_update_query("tenant", "people", &composite, &keys, &valued_write)
+                .expect("valued composite update should build");
+        assert_eq!(valued_plan.sql, plan.sql);
+    }
+
+    #[test]
+    fn composite_cell_reads_order_predicates_exactly() {
+        let composite = vec![
+            keyed_column("tenant_id", "PRI"),
+            keyed_column("id", "PRI"),
+            keyed_column("note", ""),
+        ];
+        let keys = ["tenant_id".to_owned(), "id".to_owned()];
+        let request = CellReadRequest {
+            target_column: "note".to_owned(),
+            primary_key_values: vec![primary_key("tenant_id", "7"), primary_key("id", "9")],
+        };
+        let plan = build_cell_read_query("tenant", "people", &composite, &keys, &request)
+            .expect("composite read should build");
+        assert_eq!(
+            plan.sql,
+            "SELECT IF(COALESCE(OCTET_LENGTH(CAST(`note` AS CHAR)), 0) > 16777216, NULL, CAST(`note` AS CHAR)), COALESCE(OCTET_LENGTH(CAST(`note` AS CHAR)), 0) FROM `tenant`.`people` WHERE `tenant_id` = ? AND `id` = ? LIMIT 1"
+        );
+    }
+
+    #[test]
+    fn validate_identifier_enforces_byte_length_empty_and_nul_rules() {
+        assert_eq!(
+            super::validate_identifier("", "database"),
+            Err(ConnectorError::InvalidIdentifier { kind: "database" })
+        );
+        assert!(super::validate_identifier(&"a".repeat(64), "table").is_ok());
+        assert!(super::validate_identifier(&"a".repeat(65), "table").is_err());
+        assert!(super::validate_identifier(&"é".repeat(32), "table").is_ok());
+        assert!(super::validate_identifier(&"é".repeat(33), "table").is_err());
+        assert!(matches!(
+            super::validate_identifier("a\0b", "schema"),
+            Err(ConnectorError::InvalidIdentifier { kind: "schema" })
+        ));
+    }
+
+    #[test]
+    fn quote_identifier_wraps_plain_and_empty_names() {
+        assert_eq!(quote_identifier("orders"), "`orders`");
+        assert_eq!(quote_identifier(""), "``");
+    }
+
+    #[test]
+    fn bound_treats_maximum_as_inclusive_and_zero_as_invalid() {
+        assert_eq!(
+            validate_bound("page row limit", MAX_PAGE_ROWS, MAX_PAGE_ROWS),
+            Ok(())
+        );
+        assert_eq!(
+            validate_bound("page row limit", 0, MAX_PAGE_ROWS),
+            Err(ConnectorError::BoundExceeded {
+                kind: "page row limit",
+                maximum: MAX_PAGE_ROWS,
+            })
+        );
+    }
+
+    #[test]
+    fn page_filters_cap_values_by_character_count_and_offset_by_i64_range() {
+        let mut request = request(25);
+        request.filters = vec![TableFilter {
+            column: "id".to_owned(),
+            operator: FilterOperator::Contains,
+            value: Some("\u{1F600}".repeat(super::MAX_FILTER_CHARACTERS)),
+        }];
+        assert!(validate_page_request(&request).is_ok());
+        request.filters[0].value = Some("x".repeat(super::MAX_FILTER_CHARACTERS));
+        assert!(validate_page_request(&request).is_ok());
+        request.filters[0].value = Some("x".repeat(super::MAX_FILTER_CHARACTERS + 1));
+        assert_eq!(
+            validate_page_request(&request),
+            Err(ConnectorError::InvalidBrowseRequest)
+        );
+
+        request.filters.clear();
+        request.offset = i64::MAX as u64;
+        assert!(validate_page_request(&request).is_ok());
+        request.offset = i64::MAX as u64 + 1;
+        assert_eq!(
+            validate_page_request(&request),
+            Err(ConnectorError::InvalidBrowseRequest)
+        );
+    }
+
+    #[test]
+    fn query_request_accepts_boundary_row_limits_and_exact_text_cap() {
+        let mut boundary = query_request("SELECT 1");
+        boundary.row_limit = MAX_QUERY_ROWS;
+        assert!(validate_query_request(&boundary).is_ok());
+
+        boundary.row_limit = 25;
+        boundary.sql = format!(
+            "SELECT '{}'",
+            "x".repeat(super::MAX_QUERY_TEXT_CHARACTERS - 9)
+        );
+        assert!(validate_query_request(&boundary).is_ok());
+        boundary.sql.push('x');
+        assert!(validate_query_request(&boundary).is_err());
+    }
+
+    #[test]
+    fn normalize_column_name_strips_case_punctuation_and_non_ascii_bytes() {
+        for (raw, expected) in [
+            ("Created_At", "createdat"),
+            ("createdAt", "createdat"),
+            ("created-at", "createdat"),
+            ("created.on", "createdon"),
+            ("CREATED AT", "createdat"),
+            ("créated_at", "cratedat"),
+            ("ts2", "ts2"),
+            ("", ""),
+        ] {
+            assert_eq!(super::normalize_column_name(raw), expected);
+        }
+    }
+
+    #[test]
+    fn heuristic_candidates_rank_before_column_order() {
+        let ranked = vec![
+            typed_column("ts", "datetime"),
+            typed_column("updated_at", "datetime"),
+            typed_column("created_at", "datetime"),
+        ];
+        assert_eq!(
+            super::heuristic_default_sort(&ranked).map(|sort| sort.column),
+            Some("created_at".to_owned())
+        );
+
+        let reversed = vec![
+            typed_column("updated_at", "datetime"),
+            typed_column("ts", "datetime"),
+        ];
+        assert_eq!(
+            super::heuristic_default_sort(&reversed).map(|sort| sort.column),
+            Some("ts".to_owned())
+        );
+
+        let both_styles = vec![
+            typed_column("created_at", "datetime"),
+            typed_column("time_created", "datetime"),
+        ];
+        assert_eq!(
+            super::heuristic_default_sort(&both_styles).map(|sort| sort.column),
+            Some("time_created".to_owned())
+        );
+
+        let only_updated = vec![typed_column("updated_at", "datetime")];
+        assert_eq!(super::heuristic_default_sort(&only_updated), None);
+    }
+
+    #[test]
+    fn mysql_column_kind_classifies_the_full_type_vocabulary() {
+        let cases = [
+            ("tinyint(1)", super::ColumnKind::Boolean),
+            ("tinyint(1) unsigned", super::ColumnKind::Boolean),
+            ("tinyint(4)", super::ColumnKind::SignedInteger),
+            ("smallint unsigned", super::ColumnKind::UnsignedInteger),
+            ("mediumint", super::ColumnKind::SignedInteger),
+            ("integer unsigned", super::ColumnKind::UnsignedInteger),
+            ("bigint(20) unsigned", super::ColumnKind::UnsignedInteger),
+            ("decimal(18,6)", super::ColumnKind::Decimal),
+            ("numeric", super::ColumnKind::Decimal),
+            ("float", super::ColumnKind::FloatingPoint),
+            ("double unsigned", super::ColumnKind::FloatingPoint),
+            ("real", super::ColumnKind::FloatingPoint),
+            ("date", super::ColumnKind::Date),
+            ("timestamp(6)", super::ColumnKind::DateTime),
+            ("time(3)", super::ColumnKind::Time),
+            ("bit(8)", super::ColumnKind::UnsignedInteger),
+            ("geometry", super::ColumnKind::Bytes),
+            ("point", super::ColumnKind::Bytes),
+            ("linestring", super::ColumnKind::Bytes),
+            ("polygon", super::ColumnKind::Bytes),
+            ("multipoint", super::ColumnKind::Bytes),
+            ("multilinestring", super::ColumnKind::Bytes),
+            ("multipolygon", super::ColumnKind::Bytes),
+            ("geometrycollection", super::ColumnKind::Bytes),
+            ("enum('context','other')", super::ColumnKind::Text),
+            ("set('a','b')", super::ColumnKind::Text),
+            (" json ", super::ColumnKind::Json),
+            ("mystery_type", super::ColumnKind::Text),
+        ];
+        for (data_type, expected) in cases {
+            assert_eq!(
+                mysql_column_kind(data_type),
+                expected,
+                "kind for {data_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_previews_target_large_text_geometry_but_not_enum_set_or_sized_strings() {
+        for data_type in [
+            "json",
+            "tinytext",
+            "text",
+            "mediumtext",
+            "longtext",
+            "tinyblob",
+            "blob",
+            "mediumblob",
+            "longblob",
+            "geometry",
+            "point",
+            "linestring",
+            "polygon",
+            "multipoint",
+            "multilinestring",
+            "multipolygon",
+            "geometrycollection",
+            "varchar(2000)",
+            "char(2000)",
+            "varbinary(4096)",
+            "binary(1025)",
+            "varchar",
+            "varchar(abc)",
+            "varchar()",
+        ] {
+            let column = typed_column("c", data_type);
+            assert!(
+                super::needs_bounded_preview(&column),
+                "{data_type} should bound its preview"
+            );
+        }
+        for data_type in [
+            "enum('context','other')",
+            "set('a','b')",
+            "char(36)",
+            "varchar(1024)",
+            "binary(16)",
+            "varbinary(255)",
+            "char(1024)",
+            "bigint unsigned",
+            "decimal(18,6)",
+            "datetime(6)",
+        ] {
+            let column = typed_column("c", data_type);
+            assert!(
+                !super::needs_bounded_preview(&column),
+                "{data_type} should project natively"
+            );
+        }
+
+        assert_eq!(
+            projection_for_column(&typed_column("status", "enum('context','other')")),
+            "`status`"
+        );
+        assert_eq!(
+            projection_for_column(&typed_column("memo", "varchar(2000)")),
+            "LEFT(`memo`, 1025) AS `memo`"
+        );
+        assert_eq!(
+            preview_projections(&[
+                typed_column("id", "bigint"),
+                typed_column("payload", "json")
+            ]),
+            "`id`, LEFT(`payload`, 1025) AS `payload`"
+        );
+    }
+
+    #[test]
+    fn index_grouping_detects_primary_case_insensitively_and_interleaves_groups() {
+        let indexes = group_index_rows(vec![
+            (
+                "idx_a".to_owned(),
+                "col_a".to_owned(),
+                1,
+                "HASH".to_owned(),
+                1,
+            ),
+            (
+                "PRIMARY".to_owned(),
+                "id".to_owned(),
+                0,
+                "BTREE".to_owned(),
+                1,
+            ),
+            (
+                "idx_a".to_owned(),
+                "col_b".to_owned(),
+                1,
+                "HASH".to_owned(),
+                2,
+            ),
+            (
+                "primary".to_owned(),
+                "x".to_owned(),
+                0,
+                "BTREE".to_owned(),
+                1,
+            ),
+        ]);
+        assert_eq!(indexes.len(), 3);
+        assert_eq!(indexes[0].name, "idx_a");
+        assert_eq!(indexes[0].columns, ["col_a", "col_b"]);
+        assert!(!indexes[0].is_unique);
+        assert!(!indexes[0].is_primary);
+        assert_eq!(indexes[0].index_type, "HASH");
+        assert!(indexes[1].is_primary);
+        assert!(indexes[1].is_unique);
+        assert!(indexes[2].is_primary, "lowercase primary is still detected");
+        assert_eq!(indexes[2].name, "primary");
+        assert!(group_index_rows(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn tls_modes_map_one_to_one_onto_sqlx_settings() {
+        assert!(matches!(
+            super::to_sqlx_tls_mode(TlsMode::Disabled),
+            sqlx::mysql::MySqlSslMode::Disabled
+        ));
+        assert!(matches!(
+            super::to_sqlx_tls_mode(TlsMode::Preferred),
+            sqlx::mysql::MySqlSslMode::Preferred
+        ));
+        assert!(matches!(
+            super::to_sqlx_tls_mode(TlsMode::Required),
+            sqlx::mysql::MySqlSslMode::Required
+        ));
     }
 }

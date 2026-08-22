@@ -32,6 +32,7 @@ enum AppSettingKey {
     static let startupMode = "startup.mode"
     static let savedSession = "session.tabs"
     static let recentTables = "navigation.recentTables"
+    static let defaultTimestampMode = "display.defaultTimestampMode"
 }
 
 /// Identifies one connection profile + database pair's recent-table list.
@@ -89,8 +90,8 @@ struct SavedSessionTab: Codable, Equatable, Sendable {
 }
 
 /// The durable navigation snapshot written behind a debounce after tab or
-/// selection changes. Losing the final write to an immediate quit is an
-/// accepted trade-off for never blocking the UI path.
+/// selection changes. `flushPendingSaves` writes the latest snapshot when the
+/// app terminates, so quitting never drops it.
 struct SavedSession: Codable, Equatable, Sendable {
     var tabs: [SavedSessionTab]
     var activeTabIndex: Int

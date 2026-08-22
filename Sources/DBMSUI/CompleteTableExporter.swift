@@ -62,6 +62,7 @@ public enum CompleteTableExporter {
     public typealias PageLoader = @Sendable (ExplorerTableBrowseRequest) async throws -> ExplorerTableSnapshot
 
     public static let pageSize: ExplorerBrowsePageSize = .twoHundred
+    public static let largeTableWarningThreshold: UInt64 = 10_000
 
     public static func export(
         table: ExplorerTable,

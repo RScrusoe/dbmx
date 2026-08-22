@@ -109,7 +109,10 @@ public struct QueryDetailView: View {
                     snapshot: TableGridSnapshot(snapshot: snapshot),
                     onHeaderClick: { _ in },
                     onSelectionChange: { _ in },
-                    onContextMenu: { _ in nil }
+                    onContextMenu: { _ in nil },
+                    onCellContextMenu: { row, column in
+                        makeCellClauseMenu(snapshot: snapshot, row: row, column: column)
+                    }
                 )
             }
             .accessibilityIdentifier("query-results")
@@ -131,5 +134,41 @@ public struct QueryDetailView: View {
                 description: Text("Suggestions include keywords, tables, and columns of referenced tables.")
             )
         }
+    }
+
+    /// Query results have no table browse workspace behind them, so only the
+    /// clipboard-oriented clause action applies here.
+    private func makeCellClauseMenu(snapshot: ExplorerTableSnapshot, row: Int, column: Int) -> NSMenu? {
+        guard snapshot.cells.indices.contains(row), snapshot.columns.indices.contains(column) else { return nil }
+        let explorerColumn = snapshot.columns[column]
+        let cell = snapshot.cells[row][column]
+        let menu = NSMenu(title: "Cell actions")
+        menu.autoenablesItems = false
+        let target = CellClauseMenuTarget {
+            let clause = CellFilterActions.sqlClause(
+                columnName: explorerColumn.name,
+                rawValue: cell.isNull ? nil : cell.displayText
+            )
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(clause, forType: .string)
+        }
+        let item = NSMenuItem(title: "Copy as filter clause", action: #selector(CellClauseMenuTarget.invoke(_:)), keyEquivalent: "")
+        item.target = target
+        item.representedObject = target
+        menu.addItem(item)
+        return menu
+    }
+}
+
+@MainActor
+private final class CellClauseMenuTarget: NSObject {
+    private let action: () -> Void
+
+    init(action: @escaping () -> Void) {
+        self.action = action
+    }
+
+    @objc func invoke(_ sender: Any?) {
+        action()
     }
 }

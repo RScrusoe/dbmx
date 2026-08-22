@@ -624,4 +624,152 @@ mod tests {
         // Duplicated column names across tables appear once.
         assert_eq!(items.iter().filter(|item| item.label == "id").count(), 1);
     }
+
+    fn table_refs(entries: &[(&str, Option<&str>)]) -> Vec<TableReference> {
+        entries
+            .iter()
+            .map(|(table, alias)| TableReference {
+                table: (*table).to_owned(),
+                alias: alias.map(str::to_owned),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn referenced_tables_covers_join_keyword_variants() {
+        let references = referenced_tables(
+            "SELECT * FROM users u \
+             LEFT JOIN orders o ON o.user_id = u.id \
+             RIGHT JOIN payments p ON p.order_id = o.id \
+             INNER JOIN refunds r ON r.payment_id = p.id \
+             CROSS JOIN ledger l",
+            8,
+        );
+        assert_eq!(
+            references,
+            table_refs(&[
+                ("users", Some("u")),
+                ("orders", Some("o")),
+                ("payments", Some("p")),
+                ("refunds", Some("r")),
+                ("ledger", Some("l")),
+            ])
+        );
+    }
+
+    #[test]
+    fn referenced_tables_comma_join_captures_only_first_reference() {
+        let references =
+            referenced_tables("SELECT * FROM users u, orders o WHERE o.user_id = u.id", 8);
+        assert_eq!(references, table_refs(&[("users", Some("u"))]));
+    }
+
+    #[test]
+    fn referenced_tables_subquery_inner_from_is_picked_up() {
+        let references = referenced_tables(
+            "SELECT * FROM (SELECT id FROM users) t JOIN orders o ON o.id = t.id",
+            8,
+        );
+        assert_eq!(
+            references,
+            table_refs(&[("(", None), ("users", Some(")")), ("orders", Some("o"))])
+        );
+    }
+
+    #[test]
+    fn referenced_tables_quoted_identifiers_preserve_verbatim_names() {
+        let references = referenced_tables(
+            "SELECT * FROM `Weird Table` AS t JOIN `orders` o ON o.user_id = t.id",
+            8,
+        );
+        assert_eq!(
+            references,
+            table_refs(&[("Weird Table", Some("t")), ("orders", Some("o"))])
+        );
+    }
+
+    #[test]
+    fn referenced_tables_dotted_backtick_qualifier_degrades_to_qualifier_table() {
+        let references = referenced_tables("SELECT * FROM `db`.`orders` o", 8);
+        assert_eq!(references, table_refs(&[("db", None)]));
+    }
+
+    #[test]
+    fn referenced_tables_lowercase_keywords_trigger_and_name_case_is_preserved() {
+        let references = referenced_tables("select * from Users u order by ID", 4);
+        assert_eq!(references, table_refs(&[("Users", Some("u"))]));
+    }
+
+    #[test]
+    fn referenced_tables_degenerate_inputs_yield_nothing() {
+        assert!(referenced_tables("SELECT * FROM", 8).is_empty());
+        assert!(referenced_tables("SELECT * FROM users", 0).is_empty());
+    }
+
+    #[test]
+    fn hash_and_unterminated_block_comments_are_skipped() {
+        let references = referenced_tables("SELECT * # note\n FROM users", 8);
+        assert_eq!(references, table_refs(&[("users", None)]));
+        assert!(referenced_tables("/* unterminated FROM users", 8).is_empty());
+    }
+
+    #[test]
+    fn keyword_suggestions_include_multi_word_forms() {
+        let ord_text = "SELECT * FROM users u WHERE id ORD";
+        let ord = complete(ord_text, ord_text.len(), &[], &[]);
+        assert_eq!(labels(&ord), vec!["ORDER BY"]);
+        assert!(ord.iter().all(|item| item.kind == CompletionKind::Keyword));
+
+        let union_text = "SELECT id FROM users UNION";
+        let union = complete(union_text, union_text.len(), &[], &[]);
+        assert_eq!(labels(&union), vec!["UNION ALL"]);
+
+        let left_text = "SELECT * FROM users u WHERE id LE";
+        let left = complete(left_text, left_text.len(), &[], &[]);
+        assert_eq!(labels(&left), vec!["LEFT JOIN"]);
+    }
+
+    #[test]
+    fn columns_precede_keywords_and_details_are_stable() {
+        let items = complete("SELECT ", 7, &[], &referenced());
+        assert_eq!(
+            labels(&items)[..5],
+            ["id", "email", "created_at", "user_id", "total"]
+        );
+        assert!(items[..5]
+            .iter()
+            .all(|item| item.kind == CompletionKind::Column));
+        assert!(items[5..]
+            .iter()
+            .all(|item| item.kind == CompletionKind::Keyword));
+        assert_eq!(
+            items.iter().find(|item| item.label == "total").unwrap(),
+            &CompletionItem {
+                kind: CompletionKind::Column,
+                label: "total".to_owned(),
+                detail: "decimal".to_owned(),
+            }
+        );
+        assert!(items[5..].iter().all(|item| item.detail == "keyword"));
+    }
+
+    #[test]
+    fn mid_token_caret_filters_by_partial_prefix() {
+        let text = "SELECT totx FROM orders o";
+        let items = complete(text, 10, &[], &referenced());
+        assert_eq!(labels(&items), vec!["total"]);
+    }
+
+    #[test]
+    fn dot_completion_after_backtick_quoted_qualifier() {
+        let text = "SELECT `orders`. FROM orders";
+        let items = complete(text, 16, &[], &referenced());
+        assert_eq!(labels(&items), vec!["id", "user_id", "total"]);
+    }
+
+    #[test]
+    fn from_context_with_empty_catalog_suggests_nothing() {
+        let items = complete("SELECT * FROM ", 14, &[], &[]);
+        assert!(items.is_empty());
+    }
 }

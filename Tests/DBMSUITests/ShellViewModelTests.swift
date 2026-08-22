@@ -1125,6 +1125,49 @@ final class ExplorerViewModelTests: XCTestCase {
         XCTAssertFalse(viewModel.canDuplicateContext)
     }
 
+    func testOpenTableInNewTabScopesToItsProfileAndDatabase() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.savedProfile)
+        viewModel.select(database: client.database)
+        await settle()
+        let originalID = viewModel.activeContextID
+
+        viewModel.openTable(inNewTab: client.table)
+        await settle()
+
+        XCTAssertEqual(viewModel.contexts.count, 2)
+        XCTAssertNotEqual(viewModel.activeContextID, originalID)
+        XCTAssertEqual(viewModel.selectedProfileID, client.savedProfile.id)
+        XCTAssertEqual(viewModel.selectedDatabase, client.database)
+        XCTAssertEqual(viewModel.selectedTable, client.table)
+        XCTAssertEqual(viewModel.loadedSnapshot?.table, client.table)
+
+        viewModel.activateContext(originalID)
+        await settle()
+        XCTAssertEqual(viewModel.contexts.count, 2)
+        XCTAssertEqual(viewModel.selectedDatabase, client.database)
+    }
+
+    func testOpenTableInNewTabFallsBackToInPlaceSelectionWhenTabsAreFull() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.savedProfile)
+        viewModel.select(database: client.database)
+        await settle()
+        for _ in 0..<7 { viewModel.addContext() }
+        XCTAssertEqual(viewModel.contexts.count, 8)
+        XCTAssertFalse(viewModel.canAddContext)
+
+        viewModel.openTable(inNewTab: client.table)
+        await settle()
+
+        XCTAssertEqual(viewModel.contexts.count, 8)
+        XCTAssertEqual(viewModel.selectedTable, client.table)
+    }
+
     func testContextCyclingWrapsAndSingleContextIsNoOp() {
         let viewModel = ExplorerViewModel(client: makeClient())
         let first = viewModel.activeContextID

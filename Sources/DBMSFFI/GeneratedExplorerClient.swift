@@ -18,6 +18,7 @@ public struct GeneratedExplorerClient: ExplorerClient {
         public let test: @Sendable (ExplorerProfileDraft) async throws -> Void
         public let searchDatabases: @Sendable (String, String, Bool) async throws -> ExplorerCatalogResult<ExplorerDatabase>
         public let cachedDatabases: @Sendable (String, String) -> ExplorerCatalogResult<ExplorerDatabase>?
+        public let cachedTables: @Sendable (ExplorerDatabase) -> ExplorerCatalogResult<ExplorerTable>?
         public let resolveDatabase: @Sendable (String, String) async throws -> ExplorerDatabase?
         public let recentDatabases: @Sendable (String) async throws -> [String]
         public let recordRecentDatabase: @Sendable (String, String) async throws -> Void
@@ -42,6 +43,7 @@ public struct GeneratedExplorerClient: ExplorerClient {
             test: @escaping @Sendable (ExplorerProfileDraft) async throws -> Void,
             searchDatabases: @escaping @Sendable (String, String, Bool) async throws -> ExplorerCatalogResult<ExplorerDatabase>,
             cachedDatabases: @escaping @Sendable (String, String) -> ExplorerCatalogResult<ExplorerDatabase>? = { _, _ in nil },
+            cachedTables: @escaping @Sendable (ExplorerDatabase) -> ExplorerCatalogResult<ExplorerTable>? = { _ in nil },
             resolveDatabase: @escaping @Sendable (String, String) async throws -> ExplorerDatabase?,
             recentDatabases: @escaping @Sendable (String) async throws -> [String] = { _ in [] },
             recordRecentDatabase: @escaping @Sendable (String, String) async throws -> Void = { _, _ in },
@@ -79,6 +81,7 @@ public struct GeneratedExplorerClient: ExplorerClient {
             self.test = test
             self.searchDatabases = searchDatabases
             self.cachedDatabases = cachedDatabases
+            self.cachedTables = cachedTables
             self.resolveDatabase = resolveDatabase
             self.recentDatabases = recentDatabases
             self.recordRecentDatabase = recordRecentDatabase
@@ -122,6 +125,12 @@ public struct GeneratedExplorerClient: ExplorerClient {
         query: String
     ) -> ExplorerCatalogResult<ExplorerDatabase>? {
         operations.cachedDatabases(profileID, query)
+    }
+
+    public func cachedTables(
+        in database: ExplorerDatabase
+    ) -> ExplorerCatalogResult<ExplorerTable>? {
+        operations.cachedTables(database)
     }
 
     public func resolveDatabase(profileID: String, database: String) async throws -> ExplorerDatabase? {
@@ -270,6 +279,9 @@ public extension GeneratedExplorerClient {
             cachedDatabases: { profileID, query in
                 holder.cachedDatabases(profileID: profileID, query: query)
             },
+            cachedTables: { database in
+                holder.cachedTables(in: database)
+            },
             resolveDatabase: { profileID, database in
                 try await holder.resolveDatabase(profileID: profileID, database: database)
             },
@@ -363,22 +375,30 @@ public extension GeneratedExplorerClient {
                 }
             },
             overview: { table in
-                try await holder.run { engine in
-                    let record = try engine.tableOverview(
-                        profileId: table.database.profileID,
-                        database: table.database.name,
-                        table: table.name
-                    )
+                do {
+                    let record = try await holder.run { engine in
+                        try engine.tableOverview(
+                            profileId: table.database.profileID,
+                            database: table.database.name,
+                            table: table.name
+                        )
+                    }
                     return explorerTableOverview(record, table: table)
+                } catch let error as ExplorerError {
+                    throw tableLoadError(error)
                 }
             },
             createTableSQL: { table in
-                try await holder.run { engine in
-                    try engine.createTableSql(
-                        profileId: table.database.profileID,
-                        database: table.database.name,
-                        table: table.name
-                    )
+                do {
+                    return try await holder.run { engine in
+                        try engine.createTableSql(
+                            profileId: table.database.profileID,
+                            database: table.database.name,
+                            table: table.name
+                        )
+                    }
+                } catch let error as ExplorerError {
+                    throw tableLoadError(error)
                 }
             },
             executeQuery: { profileID, database, sql, rowLimit in
@@ -636,6 +656,15 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
         return result
     }
 
+    func cachedTables(
+        in database: ExplorerDatabase
+    ) -> ExplorerCatalogResult<ExplorerTable>? {
+        let cached = lock.withLock { catalogCache.tables(for: database) }
+        guard let cached else { return nil }
+        recordCacheMetrics(kind: .catalog, action: .hit, hit: true, evictions: 0)
+        return cached
+    }
+
     private func loadDatabaseCatalog(
         profileID: String,
         refresh: Bool
@@ -730,6 +759,7 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
         let startedAt = DispatchTime.now().uptimeNanoseconds
         let knownSchemaGeneration = knownSchemaGeneration(for: table)
         do {
+            let ffiStartedAt = DispatchTime.now().uptimeNanoseconds
             let result = try await run { engine in
                 try engine.browsePage(
                     profileId: table.database.profileID,
@@ -739,6 +769,8 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
                     knownSchemaGeneration: knownSchemaGeneration
                 )
             }
+            let ffiMilliseconds = elapsedMilliseconds(since: ffiStartedAt)
+            let liftStartedAt = DispatchTime.now().uptimeNanoseconds
             let snapshot = try snapshot(from: result, table: table)
             TableLoadLogger.recordSuccess(
                 trace: trace,
@@ -749,7 +781,9 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
                 queryMilliseconds: Int(result.queryDecodeMs),
                 poolReused: result.poolReused,
                 rowCount: Int(result.rowCount),
-                columnCount: Int(result.columnCount)
+                columnCount: Int(result.columnCount),
+                ffiMilliseconds: ffiMilliseconds,
+                liftMilliseconds: elapsedMilliseconds(since: liftStartedAt)
             )
             return snapshot
         } catch let error as ExplorerError {
@@ -776,8 +810,11 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
         sessionID: String,
         refresh: Bool
     ) async throws -> ExplorerTableSnapshot {
+        let trace = UUID().uuidString
+        let startedAt = DispatchTime.now().uptimeNanoseconds
         let knownSchemaGeneration = knownSchemaGeneration(for: table)
         do {
+            let ffiStartedAt = DispatchTime.now().uptimeNanoseconds
             let result = try await run { engine in
                 try engine.browsePageInSession(
                     sessionId: sessionID,
@@ -789,9 +826,40 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
                     knownSchemaGeneration: knownSchemaGeneration
                 )
             }
-            return try snapshot(from: result, table: table)
+            let ffiMilliseconds = elapsedMilliseconds(since: ffiStartedAt)
+            let liftStartedAt = DispatchTime.now().uptimeNanoseconds
+            let snapshot = try snapshot(from: result, table: table)
+            let liftMilliseconds = elapsedMilliseconds(since: liftStartedAt)
+            TableLoadLogger.recordSuccess(
+                trace: trace,
+                cacheHit: false,
+                totalMilliseconds: elapsedMilliseconds(since: startedAt),
+                connectionMilliseconds: Int(result.connectionAcquireMs),
+                metadataMilliseconds: Int(result.metadataMs),
+                queryMilliseconds: Int(result.queryDecodeMs),
+                poolReused: result.poolReused,
+                rowCount: Int(result.rowCount),
+                columnCount: Int(result.columnCount),
+                ffiMilliseconds: ffiMilliseconds,
+                liftMilliseconds: liftMilliseconds
+            )
+            if !refresh {
+                TableLoadLogger.recordSessionCompletion(
+                    trace: trace,
+                    ffiMilliseconds: ffiMilliseconds,
+                    liftMilliseconds: liftMilliseconds,
+                    rowCount: Int(result.rowCount)
+                )
+            }
+            return snapshot
         } catch let error as ExplorerError {
-            throw tableLoadError(error)
+            let mapped = tableLoadError(error)
+            TableLoadLogger.recordFailure(
+                trace: trace,
+                totalMilliseconds: elapsedMilliseconds(since: startedAt),
+                error: mapped
+            )
+            throw mapped
         }
     }
 
@@ -817,6 +885,22 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
     func clearTableSession(sessionID: String) async throws {
         _ = try await run { engine in
             try engine.clearTableSession(sessionId: sessionID)
+        }
+    }
+
+    func probeTableSession(
+        sessionID: String,
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest
+    ) async throws -> UInt64? {
+        try await run { engine in
+            try engine.probeTableSession(
+                sessionId: sessionID,
+                profileId: table.database.profileID,
+                database: table.database.name,
+                table: table.name,
+                input: tableBrowseInput(request)
+            )
         }
     }
 
@@ -945,7 +1029,8 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
             columns: columns,
             cells: explorerTableCells(record),
             offset: Int(record.offset),
-            hasMore: record.hasMore
+            hasMore: record.hasMore,
+            schemaGeneration: record.schemaGeneration
         )
     }
 
@@ -1053,13 +1138,24 @@ private enum TableLoadLogger {
         queryMilliseconds: Int,
         poolReused: Bool,
         rowCount: Int,
-        columnCount: Int
+        columnCount: Int,
+        ffiMilliseconds: Int,
+        liftMilliseconds: Int
     ) {
         if forcePerformanceLogs {
-            logger.info("event=table_load trace=\(trace, privacy: .public) cache_hit=\(cacheHit, privacy: .public) total_ms=\(totalMilliseconds, privacy: .public) connection_ms=\(connectionMilliseconds, privacy: .public) metadata_ms=\(metadataMilliseconds, privacy: .public) query_ms=\(queryMilliseconds, privacy: .public) pool_reused=\(poolReused, privacy: .public) rows=\(rowCount, privacy: .public) columns=\(columnCount, privacy: .public)")
+            logger.info("event=table_load trace=\(trace, privacy: .public) cache_hit=\(cacheHit, privacy: .public) total_ms=\(totalMilliseconds, privacy: .public) connection_ms=\(connectionMilliseconds, privacy: .public) metadata_ms=\(metadataMilliseconds, privacy: .public) query_ms=\(queryMilliseconds, privacy: .public) pool_reused=\(poolReused, privacy: .public) rows=\(rowCount, privacy: .public) columns=\(columnCount, privacy: .public) ffi_ms=\(ffiMilliseconds, privacy: .public) lift_ms=\(liftMilliseconds, privacy: .public)")
         } else {
-            logger.debug("event=table_load trace=\(trace, privacy: .public) cache_hit=\(cacheHit, privacy: .public) total_ms=\(totalMilliseconds, privacy: .public) connection_ms=\(connectionMilliseconds, privacy: .public) metadata_ms=\(metadataMilliseconds, privacy: .public) query_ms=\(queryMilliseconds, privacy: .public) pool_reused=\(poolReused, privacy: .public) rows=\(rowCount, privacy: .public) columns=\(columnCount, privacy: .public)")
+            logger.debug("event=table_load trace=\(trace, privacy: .public) cache_hit=\(cacheHit, privacy: .public) total_ms=\(totalMilliseconds, privacy: .public) connection_ms=\(connectionMilliseconds, privacy: .public) metadata_ms=\(metadataMilliseconds, privacy: .public) query_ms=\(queryMilliseconds, privacy: .public) pool_reused=\(poolReused, privacy: .public) rows=\(rowCount, privacy: .public) columns=\(columnCount, privacy: .public) ffi_ms=\(ffiMilliseconds, privacy: .public) lift_ms=\(liftMilliseconds, privacy: .public)")
         }
+    }
+
+    static func recordSessionCompletion(
+        trace: String,
+        ffiMilliseconds: Int,
+        liftMilliseconds: Int,
+        rowCount: Int
+    ) {
+        logger.debug("event=table_load_session trace=\(trace, privacy: .public) ffi_ms=\(ffiMilliseconds, privacy: .public) lift_ms=\(liftMilliseconds, privacy: .public) rows=\(rowCount, privacy: .public)")
     }
 
     static func recordFailure(trace: String, totalMilliseconds: Int, error: Error) {
@@ -1122,51 +1218,123 @@ private func explorerColumn(_ record: TableColumnRecord) -> ExplorerColumn {
 }
 
 /// Reconstitutes the UI-friendly row view once, after the ABI has transferred
-/// one flat row-major cell buffer. The flattening removes per-row FFI wrapper
-/// allocations without changing the AppKit-facing snapshot contract.
+/// column-wise chunks. The per-column typing removes the per-cell discriminant
+/// from the ABI transfer without changing the AppKit-facing snapshot contract.
 private func explorerTableCells(_ record: TablePageRecord) -> [[ExplorerTableCell]] {
-    let columnCount = Int(record.columnCount)
-    guard columnCount > 0 else { return [] }
+    let rowCount = Int(record.rowCount)
+    guard rowCount > 0 else { return [] }
 
-    let requestedRowCount = Int(record.rowCount)
-    let availableRowCount = min(requestedRowCount, record.cells.count / columnCount)
-    var rows: [[ExplorerTableCell]] = []
-    rows.reserveCapacity(availableRowCount)
-    for row in 0..<availableRowCount {
-        let start = row * columnCount
-        let end = start + columnCount
-        rows.append(record.cells[start..<end].map(explorerTableCell))
+    let chunkCount = record.columnChunks.count
+    var rows = Array(repeating: [ExplorerTableCell](), count: rowCount)
+    for index in 0..<rowCount {
+        rows[index].reserveCapacity(chunkCount)
+    }
+    for chunk in record.columnChunks {
+        let cells = explorerColumnCells(chunk, rowCount: rowCount)
+        for (row, cell) in cells.enumerated() {
+            rows[row].append(cell)
+        }
     }
     return rows
 }
 
-private func explorerTableCell(_ value: TableCellRecord) -> ExplorerTableCell {
-    switch value {
-    case .null:
-        .null
-    case let .boolean(value):
-        .boolean(value)
-    case let .signedInteger(value):
-        .signedInteger(value)
-    case let .unsignedInteger(value):
-        .unsignedInteger(value)
-    case let .floatingPoint(value):
-        .floatingPoint(value)
-    case let .decimal(value):
-        .decimal(value)
-    case let .text(value, truncated):
-        .text(value, truncated: truncated)
-    case let .bytes(value, truncated):
-        .bytes(value, truncated: truncated)
-    case let .date(value):
-        .date(value)
-    case let .dateTime(value):
-        .dateTime(value)
-    case let .time(value):
-        .time(value)
-    case let .json(value, truncated):
-        .json(value, truncated: truncated)
+/// Decodes one columnar chunk into `rowCount` cells. The null bitmap marks
+/// NULL rows whose slots are omitted from the populated value vector; the
+/// truncated bitmap is indexed by populated-value slot.
+private func explorerColumnCells(_ chunk: ColumnChunk, rowCount: Int) -> [ExplorerTableCell] {
+    var cells: [ExplorerTableCell] = []
+    cells.reserveCapacity(rowCount)
+
+    var nextValueIndex = 0
+    for row in 0..<rowCount {
+        if isBitSet(chunk.nullBitmap, row) {
+            cells.append(.null)
+            continue
+        }
+        let valueIndex = nextValueIndex
+        nextValueIndex += 1
+
+        switch chunk.kind {
+        case .null:
+            cells.append(.null)
+        case .boolean:
+            if valueIndex < chunk.int64Values.count {
+                cells.append(.boolean(chunk.int64Values[valueIndex] != 0))
+            } else {
+                cells.append(.null)
+            }
+        case .signedInteger, .unsignedInteger:
+            if valueIndex < chunk.int64Values.count {
+                cells.append(.signedInteger(chunk.int64Values[valueIndex]))
+            } else {
+                cells.append(.null)
+            }
+        case .floatingPoint:
+            if valueIndex < chunk.float64Values.count {
+                cells.append(.floatingPoint(chunk.float64Values[valueIndex]))
+            } else {
+                cells.append(.null)
+            }
+        case .decimal:
+            if valueIndex < chunk.stringValues.count {
+                cells.append(.decimal(chunk.stringValues[valueIndex]))
+            } else {
+                cells.append(.null)
+            }
+        case .text:
+            if valueIndex < chunk.stringValues.count {
+                cells.append(.text(
+                    chunk.stringValues[valueIndex],
+                    truncated: isBitSet(chunk.truncatedBitmap, valueIndex)
+                ))
+            } else {
+                cells.append(.null)
+            }
+        case .bytes:
+            if valueIndex < chunk.binaryValues.count {
+                cells.append(.bytes(
+                    chunk.binaryValues[valueIndex],
+                    truncated: isBitSet(chunk.truncatedBitmap, valueIndex)
+                ))
+            } else {
+                cells.append(.null)
+            }
+        case .date:
+            if valueIndex < chunk.stringValues.count {
+                cells.append(.date(chunk.stringValues[valueIndex]))
+            } else {
+                cells.append(.null)
+            }
+        case .dateTime:
+            if valueIndex < chunk.stringValues.count {
+                cells.append(.dateTime(chunk.stringValues[valueIndex]))
+            } else {
+                cells.append(.null)
+            }
+        case .time:
+            if valueIndex < chunk.stringValues.count {
+                cells.append(.time(chunk.stringValues[valueIndex]))
+            } else {
+                cells.append(.null)
+            }
+        case .json:
+            if valueIndex < chunk.stringValues.count {
+                cells.append(.json(
+                    chunk.stringValues[valueIndex],
+                    truncated: isBitSet(chunk.truncatedBitmap, valueIndex)
+                ))
+            } else {
+                cells.append(.null)
+            }
+        }
     }
+    return cells
+}
+
+private func isBitSet(_ bitmap: Data, _ bit: Int) -> Bool {
+    let byte = bit / 8
+    guard byte < bitmap.count else { return false }
+    return bitmap[bitmap.startIndex + byte] & (1 << (bit % 8)) != 0
 }
 
 private func explorerTableOverview(_ record: TableOverviewRecord, table: ExplorerTable) -> ExplorerTableOverview {

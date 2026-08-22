@@ -1,0 +1,269 @@
+import AppKit
+import SwiftUI
+
+/// Centered ⌘K command palette. All search runs against view-model caches;
+/// this view only renders results and forwards keyboard operations.
+@MainActor
+struct CommandPaletteView: View {
+    @ObservedObject var viewModel: ExplorerViewModel
+    @State private var query = ""
+    @State private var highlightedIndex = 0
+    @State private var keyMonitor: Any?
+    @FocusState private var isFieldFocused: Bool
+
+    private let itemHeight: CGFloat = 40
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.25)
+                .contentShape(Rectangle())
+                .onTapGesture { viewModel.dismissCommandPalette() }
+
+            VStack(spacing: 0) {
+                layerHeader
+                Divider()
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    TextField("Search…", text: $query)
+                        .textFieldStyle(.plain)
+                        .font(.title3)
+                        .focused($isFieldFocused)
+                        .accessibilityIdentifier("command-palette-field")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+
+                Divider()
+
+                if viewModel.commandPaletteResults.items.isEmpty {
+                    emptyResults
+                } else {
+                    resultsList
+                }
+
+                Divider()
+                footer
+            }
+            .frame(width: 620)
+            .frame(maxHeight: 480)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .shadow(color: .black.opacity(0.3), radius: 24, y: 8)
+            .padding(40)
+        }
+        .onAppear {
+            query = ""
+            highlightedIndex = 0
+            isFieldFocused = true
+            installKeyMonitor()
+        }
+        .onDisappear {
+            if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+            keyMonitor = nil
+        }
+        .onChange(of: query) { _, newValue in
+            viewModel.setCommandPaletteText(newValue)
+            highlightedIndex = 0
+        }
+    }
+
+    /// Arrows, Enter, Tab, and Backspace-on-empty must win over the field's
+    /// default text editing, so they run through a local event monitor while
+    /// the palette is open.
+    private func installKeyMonitor() {
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            switch event.keyCode {
+            case 125: // down arrow
+                moveHighlight(1)
+                return nil
+            case 126: // up arrow
+                moveHighlight(-1)
+                return nil
+            case 36: // enter
+                commitSelection(closeAfter: true)
+                return nil
+            case 48: // tab
+                commitSelection(closeAfter: false)
+                return nil
+            case 51: // backspace
+                if query.isEmpty, viewModel.commandPaletteBackspaceOnEmpty() {
+                    highlightedIndex = 0
+                    return nil
+                }
+                return event
+            case 53: // escape — the keyboardShortcut on close also fires; keep for safety
+                viewModel.dismissCommandPalette()
+                return nil
+            default:
+                return event
+            }
+        }
+    }
+
+    private var layerHeader: some View {
+        HStack(spacing: 8) {
+            Text(viewModel.commandPaletteLayer.label)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Color.accentColor.opacity(0.15), in: Capsule())
+            Text(viewModel.commandPaletteLayer.hint)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer()
+            Button {
+                viewModel.dismissCommandPalette()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.escape, modifiers: [])
+            .accessibilityLabel("Close palette")
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+    }
+
+    @ViewBuilder
+    private var emptyResults: some View {
+        VStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.title2)
+                .foregroundStyle(.secondary)
+            Text(emptyMessage)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, minHeight: 120)
+        .accessibilityIdentifier("command-palette-empty")
+    }
+
+    private var emptyMessage: String {
+        switch viewModel.commandPaletteLayer {
+        case .default:
+            "No recent destinations or open tabs yet"
+        case .databases:
+            "Database catalog not loaded for this connection — open it through normal navigation first"
+        case let .tables(database):
+            "Table catalog for \(database.name) not loaded yet"
+        case .actions:
+            "No matching action"
+        }
+    }
+
+    private var resultsList: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(viewModel.commandPaletteResults.items.enumerated()), id: \.element.id) { index, item in
+                        paletteRow(item: item, index: index)
+                            .id(item.id)
+                    }
+                    if viewModel.commandPaletteResults.isTruncated {
+                        Label("Refine your search to see more", systemImage: "line.3.horizontal.decrease")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                    }
+                }
+                .padding(.bottom, 4)
+            }
+            .frame(minHeight: 80)
+            .onChange(of: highlightedIndex) { _, newValue in
+                guard let item = viewModel.commandPaletteResults.items[safe: newValue] else { return }
+                proxy.scrollTo(item.id, anchor: .center)
+            }
+        }
+    }
+
+    private func paletteRow(item: CommandPaletteItem, index: Int) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: iconName(for: item))
+                .foregroundStyle(.secondary)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.title)
+                    .lineLimit(1)
+                if let subtitle = item.subtitle {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer()
+            if index == highlightedIndex {
+                Text("↩")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: itemHeight)
+        .contentShape(Rectangle())
+        .background(index == highlightedIndex ? Color.accentColor.opacity(0.16) : Color.clear)
+        .onHover { hovering in
+            if hovering { highlightedIndex = index }
+        }
+        .onTapGesture { commitSelection(closeAfter: true) }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 14) {
+            keyHint("↑↓", "Navigate")
+            keyHint("↩", "Select")
+            keyHint("⇥", "Keep open")
+            keyHint("esc", "Close")
+            Spacer()
+            Text("\(viewModel.commandPaletteResults.items.count) result\(viewModel.commandPaletteResults.items.count == 1 ? "" : "s")")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+    }
+
+    private func keyHint(_ key: String, _ meaning: String) -> some View {
+        HStack(spacing: 3) {
+            Text(key)
+                .padding(.horizontal, 4)
+                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 3))
+            Text(meaning)
+        }
+    }
+
+    private func iconName(for item: CommandPaletteItem) -> String {
+        switch item.destination {
+        case .table: "tablecells"
+        case .database: "cylinder"
+        case .tab: "rectangle.on.rectangle"
+        case .recentDestination: "clock.arrow.circlepath"
+        case .action: "bolt.horizontal"
+        }
+    }
+
+    private func commitSelection(closeAfter: Bool) {
+        guard let item = viewModel.commandPaletteResults.items[safe: highlightedIndex] else { return }
+        if closeAfter {
+            viewModel.selectCommandPaletteItem(item)
+            query = ""
+        } else {
+            viewModel.acceptCommandPaletteItemWithoutClosing(item)
+            // Chaining (e.g. db: pick → table pick) resets the field while
+            // the palette stays open on the new layer.
+            query = ""
+        }
+    }
+
+    private func moveHighlight(_ delta: Int) {
+        let count = viewModel.commandPaletteResults.items.count
+        guard count > 0 else { return }
+        highlightedIndex = ((highlightedIndex + delta) % count + count) % count
+    }
+}

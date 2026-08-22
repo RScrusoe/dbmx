@@ -6,6 +6,9 @@ import Foundation
 public struct TableGridSnapshot: Sendable, Equatable {
     public let columns: [ExplorerColumn]
     public let cells: [[ExplorerTableCell]]
+    /// The source snapshot's table identity when this grid was created from a
+    /// live page; nil for fixture-constructed grids.
+    public let sourceTable: ExplorerTable?
 
     /// Compatibility display projection used by fixture tests and clipboard
     /// formatting. The AppKit data source reads `cells` directly so live page
@@ -14,13 +17,14 @@ public struct TableGridSnapshot: Sendable, Equatable {
         cells.map { $0.map(\.displayText) }
     }
 
-    public init(columns: [ExplorerColumn], rows: [[String]]) {
+    public init(columns: [ExplorerColumn], rows: [[String]], sourceTable: ExplorerTable? = nil) {
         precondition(!columns.isEmpty, "A table snapshot must contain a column")
         precondition(rows.allSatisfy { $0.count == columns.count }, "Every row must match the columns")
         self.columns = columns
         self.cells = rows.map {
             $0.map { $0 == "NULL" ? .null : .text($0, truncated: false) }
         }
+        self.sourceTable = sourceTable
     }
 
     public init(snapshot: ExplorerTableSnapshot) {
@@ -28,6 +32,7 @@ public struct TableGridSnapshot: Sendable, Equatable {
         precondition(snapshot.cells.allSatisfy { $0.count == snapshot.columns.count }, "Every row must match the columns")
         self.columns = snapshot.columns
         self.cells = snapshot.cells
+        self.sourceTable = snapshot.table
     }
 
     public static let sample = TableGridSnapshot(

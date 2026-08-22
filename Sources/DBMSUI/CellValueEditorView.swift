@@ -19,6 +19,9 @@ struct CellValueEditorSheet: View {
     let readOnly: Bool
     let readOnlyMessage: String?
     let loadFullValue: (@MainActor () async throws -> String)?
+    /// Interpreted (local/relative) form of a datetime value for the preview
+    /// line. Nil for non-datetime cells.
+    let timestampPreview: ((String) -> String?)?
     let onSave: (String, CellValueEditorMode) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -37,12 +40,14 @@ struct CellValueEditorSheet: View {
         readOnly: Bool,
         readOnlyMessage: String? = nil,
         loadFullValue: (@MainActor () async throws -> String)? = nil,
+        timestampPreview: ((String) -> String?)? = nil,
         onSave: @escaping (String, CellValueEditorMode) -> Void
     ) {
         self.columnName = columnName
         self.readOnly = readOnly
         self.readOnlyMessage = readOnlyMessage
         self.loadFullValue = loadFullValue
+        self.timestampPreview = timestampPreview
         self.onSave = onSave
         let initialMode: CellValueEditorMode = CellEditorSupport.isJSON(value) ? .json : .text
         _mode = State(initialValue: initialMode)
@@ -127,6 +132,16 @@ struct CellValueEditorSheet: View {
             )
             .padding(18)
             .accessibilityIdentifier("cell-editor-text")
+
+            if let preview = timestampPreview?(editorText), !preview.isEmpty {
+                Text(preview)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 8)
+                    .accessibilityIdentifier("cell-editor-timestamp-preview")
+            }
 
             if let validationMessage {
                 Label(validationMessage, systemImage: "exclamationmark.triangle")

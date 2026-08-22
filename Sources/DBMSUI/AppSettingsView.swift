@@ -24,11 +24,26 @@ public struct AppSettingsView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+            Divider()
+
+            Picker("Timestamps:", selection: timestampModeBinding) {
+                ForEach(TimestampDisplayMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            .accessibilityIdentifier("default-timestamp-mode-picker")
+
+            Text("Default display for datetime columns. Copy, filter, and edit always use the canonical database value.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(20)
         .frame(width: 420, alignment: .topLeading)
         .task {
             await viewModel.loadStartupModePreference()
+            await viewModel.loadDefaultTimestampModePreference()
         }
     }
 
@@ -36,6 +51,13 @@ public struct AppSettingsView: View {
         Binding(
             get: { viewModel.startupMode },
             set: { viewModel.setStartupMode($0) }
+        )
+    }
+
+    private var timestampModeBinding: Binding<TimestampDisplayMode> {
+        Binding(
+            get: { viewModel.defaultTimestampMode },
+            set: { viewModel.setDefaultTimestampMode($0) }
         )
     }
 }

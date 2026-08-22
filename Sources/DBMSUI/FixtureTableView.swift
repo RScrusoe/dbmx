@@ -12,10 +12,24 @@ public struct TableGridView: NSViewRepresentable {
     public let onContextMenu: @MainActor (IndexSet) -> NSMenu?
     /// Opens the complete-value inspector for any cell.
     public let onCellDoubleClick: @MainActor (Int, Int) -> Void
+    /// Builds a menu for the exact clicked cell. Returning nil falls back to
+    /// `onContextMenu`'s row menu, keeping callers that only need rows working.
+    public let onCellContextMenu: @MainActor (Int, Int) -> NSMenu?
     /// SwiftUI-owned selection state is fed back into the AppKit view. This
     /// prevents an update caused by the selection callback itself from
     /// dropping the highlight when the mouse button is released.
     public let selectedRows: IndexSet
+    /// Visual-only refresh highlighting. Purely presentational.
+    public let diff: SnapshotDiff?
+    /// Presentation-only cell text override keyed by column index. Returning
+    /// nil keeps the canonical `displayText`. Copy/export paths never consult
+    /// this — they read `cells` directly.
+    public let displayTextOverride: @MainActor (Int, ExplorerTableCell) -> String?
+    /// Builds the header context menu for a timestamp column. Nil suppresses.
+    public let onHeaderContextMenu: @MainActor (String) -> NSMenu?
+    /// Owner-controlled counter; any change forces visible cells to reload so
+    /// presentation-only text (timestamps) refreshes without a refetch.
+    public let displayGeneration: Int
 
     public init(
         snapshot: TableGridSnapshot,
@@ -25,7 +39,12 @@ public struct TableGridView: NSViewRepresentable {
         onSelectionChange: @escaping @MainActor (IndexSet) -> Void = { _ in },
         onContextMenu: @escaping @MainActor (IndexSet) -> NSMenu? = { _ in nil },
         selectedRows: IndexSet = [],
-        onCellDoubleClick: @escaping @MainActor (Int, Int) -> Void = { _, _ in }
+        onCellDoubleClick: @escaping @MainActor (Int, Int) -> Void = { _, _ in },
+        onCellContextMenu: @escaping @MainActor (Int, Int) -> NSMenu? = { _, _ in nil },
+        diff: SnapshotDiff? = nil,
+        displayTextOverride: @escaping @MainActor (Int, ExplorerTableCell) -> String? = { _, _ in nil },
+        onHeaderContextMenu: @escaping @MainActor (String) -> NSMenu? = { _ in nil },
+        displayGeneration: Int = 0
     ) {
         self.snapshot = snapshot
         self.sortColumn = sortColumn
@@ -35,6 +54,11 @@ public struct TableGridView: NSViewRepresentable {
         self.onContextMenu = onContextMenu
         self.selectedRows = selectedRows
         self.onCellDoubleClick = onCellDoubleClick
+        self.onCellContextMenu = onCellContextMenu
+        self.diff = diff
+        self.displayTextOverride = displayTextOverride
+        self.onHeaderContextMenu = onHeaderContextMenu
+        self.displayGeneration = displayGeneration
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -46,7 +70,12 @@ public struct TableGridView: NSViewRepresentable {
             onSelectionChange: onSelectionChange,
             onContextMenu: onContextMenu,
             selectedRows: selectedRows,
-            onCellDoubleClick: onCellDoubleClick
+            onCellDoubleClick: onCellDoubleClick,
+            onCellContextMenu: onCellContextMenu,
+            diff: diff,
+            displayTextOverride: displayTextOverride,
+            onHeaderContextMenu: onHeaderContextMenu,
+            displayGeneration: displayGeneration
         )
     }
 
@@ -58,6 +87,17 @@ public struct TableGridView: NSViewRepresentable {
         tableView.doubleClickHandler = { [weak coordinator = context.coordinator] row, column in
             coordinator?.activateCell(row: row, column: column)
         }
+        tableView.contextMenuHandler = { [weak coordinator = context.coordinator] tableView, event in
+            coordinator?.contextMenu(for: event, in: tableView)
+        }
+        let headerView = GridHeaderView()
+        headerView.contextMenuHandler = { [weak coordinator = context.coordinator] event, tableView in
+            guard let coordinator else { return nil }
+            let point = tableView.convert(event.locationInWindow, from: nil)
+            let column = tableView.column(at: point)
+            return coordinator.headerContextMenuForColumn(column)
+        }
+        tableView.headerView = headerView
         tableView.setAccessibilityIdentifier("fixture-table")
         tableView.usesAlternatingRowBackgroundColors = true
         tableView.allowsColumnReordering = false
@@ -92,6 +132,11 @@ public struct TableGridView: NSViewRepresentable {
             onContextMenu: onContextMenu,
             selectedRows: selectedRows,
             onCellDoubleClick: onCellDoubleClick,
+            onCellContextMenu: onCellContextMenu,
+            diff: diff,
+            displayTextOverride: displayTextOverride,
+            onHeaderContextMenu: onHeaderContextMenu,
+            displayGeneration: displayGeneration,
             tableView: tableView
         )
     }
@@ -108,6 +153,15 @@ public struct TableGridView: NSViewRepresentable {
         private var onSelectionChange: @MainActor (IndexSet) -> Void
         private var onContextMenu: @MainActor (IndexSet) -> NSMenu?
         private var onCellDoubleClick: @MainActor (Int, Int) -> Void
+        private var onCellContextMenu: @MainActor (Int, Int) -> NSMenu?
+        private var diff: SnapshotDiff?
+        private var displayTextOverride: @MainActor (Int, ExplorerTableCell) -> String?
+        private var onHeaderContextMenu: @MainActor (String) -> NSMenu?
+        /// Bumped by the owner whenever rendered text may change without a
+        /// snapshot change (e.g. a timestamp display-mode toggle). Closures
+        /// cannot be compared for equality.
+        var displayGeneration = 0
+        private var lastSeenDisplayGeneration = 0
         private var selectionCallbackGeneration = 0
         private var selectionCallbackTask: Task<Void, Never>?
         private var selectedRows: IndexSet
@@ -120,7 +174,12 @@ public struct TableGridView: NSViewRepresentable {
             onSelectionChange: @escaping @MainActor (IndexSet) -> Void = { _ in },
             onContextMenu: @escaping @MainActor (IndexSet) -> NSMenu? = { _ in nil },
             selectedRows: IndexSet = [],
-            onCellDoubleClick: @escaping @MainActor (Int, Int) -> Void = { _, _ in }
+            onCellDoubleClick: @escaping @MainActor (Int, Int) -> Void = { _, _ in },
+            onCellContextMenu: @escaping @MainActor (Int, Int) -> NSMenu? = { _, _ in nil },
+            diff: SnapshotDiff? = nil,
+            displayTextOverride: @escaping @MainActor (Int, ExplorerTableCell) -> String? = { _, _ in nil },
+            onHeaderContextMenu: @escaping @MainActor (String) -> NSMenu? = { _ in nil },
+            displayGeneration: Int = 0
         ) {
             self.snapshot = snapshot
             self.sortColumn = sortColumn
@@ -130,6 +189,11 @@ public struct TableGridView: NSViewRepresentable {
             self.onContextMenu = onContextMenu
             self.selectedRows = selectedRows
             self.onCellDoubleClick = onCellDoubleClick
+            self.onCellContextMenu = onCellContextMenu
+            self.diff = diff
+            self.displayTextOverride = displayTextOverride
+            self.onHeaderContextMenu = onHeaderContextMenu
+            self.displayGeneration = displayGeneration
         }
 
         public func numberOfRows(in tableView: NSTableView) -> Int {
@@ -149,21 +213,35 @@ public struct TableGridView: NSViewRepresentable {
             else { return nil }
 
             let identifier = NSUserInterfaceItemIdentifier("table-grid-text-cell")
-            let cell: TableGridCellView
+            let gridCell: TableGridCellView
             if let reusable = tableView.makeView(withIdentifier: identifier, owner: nil) as? TableGridCellView {
-                cell = reusable
+                gridCell = reusable
             } else {
-                cell = makeCell(identifier: identifier)
+                gridCell = makeCell(identifier: identifier)
             }
-            let displayText = snapshot.cells[row][columnIndex].displayText
-            let textField = cell.gridTextField
+            let tableCell = snapshot.cells[row][columnIndex]
+            let displayText = displayTextOverride(columnIndex, tableCell) ?? tableCell.displayText
+            let textField = gridCell.gridTextField
             textField.isEditable = false
             textField.isSelectable = false
             textField.stringValue = displayText
-            cell.onDoubleClick = { [weak self] in
+            // Refresh highlighting is purely visual. New rows get a green row
+            // tint; changed cells highlight only the affected cell.
+            if let diff, diff.addedRowIndexes.contains(row) {
+                gridCell.wantsLayer = true
+                gridCell.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.14).cgColor
+                gridCell.layer?.cornerRadius = 0
+            } else {
+                gridCell.wantsLayer = true
+                gridCell.layer?.backgroundColor = nil
+            }
+            let isChangedCell = diff?.changedCells.contains { $0.row == row && $0.column == columnIndex } ?? false
+            textField.textColor = isChangedCell ? .systemGreen : .labelColor
+            textField.font = isChangedCell ? .boldSystemFont(ofSize: NSFont.systemFontSize) : .systemFont(ofSize: NSFont.systemFontSize)
+            gridCell.onDoubleClick = { [weak self] in
                 self?.activateCell(row: row, column: columnIndex)
             }
-            return cell
+            return gridCell
         }
 
         func installColumns(on tableView: NSTableView) {
@@ -226,21 +304,66 @@ public struct TableGridView: NSViewRepresentable {
             }
         }
 
-        public func tableView(
-            _ tableView: NSTableView,
-            menuForRows rowIndexes: IndexSet,
-            withColumns columnIndexes: IndexSet
+        /// AppKit has no delegate hook for table context menus; the table
+        /// subclass routes right-clicks here from its `menu(for:)` override.
+        func contextMenu(
+            for event: NSEvent,
+            in tableView: NSTableView
         ) -> NSMenu? {
-            guard !rowIndexes.isEmpty else { return nil }
+            let point = tableView.convert(event.locationInWindow, from: nil)
+            let clickedRow = tableView.row(at: point)
+            let clickedColumn = tableView.column(at: point)
+            guard clickedRow >= 0 else {
+                // A right-click on a column header (no rows under the menu
+                // event) offers the column's display-mode actions.
+                guard
+                    clickedColumn >= 0,
+                    let headerView = tableView.headerView,
+                    headerView.frame.contains(headerView.convert(event.locationInWindow, from: nil))
+                else { return nil }
+                return headerContextMenu(forColumns: IndexSet(integer: clickedColumn))
+            }
+            return rowContextMenu(
+                tableView: tableView,
+                clickedRow: clickedRow,
+                clickedColumn: clickedColumn
+            )
+        }
 
+        func rowContextMenu(
+            tableView: NSTableView,
+            clickedRow: Int,
+            clickedColumn: Int
+        ) -> NSMenu? {
             // A right-click on an unselected row should act like database
             // clients users already know: make that row the selection before
             // presenting actions. Right-clicking an already selected row keeps
             // the complete multi-row selection intact.
-            if rowIndexes.contains(where: { !tableView.selectedRowIndexes.contains($0) }) {
-                tableView.selectRowIndexes(rowIndexes, byExtendingSelection: false)
+            if !tableView.selectedRowIndexes.contains(clickedRow) {
+                tableView.selectRowIndexes(IndexSet(integer: clickedRow), byExtendingSelection: false)
+            }
+            if
+                let menu = onCellContextMenu(clickedRow, clickedColumn),
+                snapshot.cells.indices.contains(clickedRow),
+                snapshot.columns.indices.contains(clickedColumn)
+            {
+                return menu
             }
             return onContextMenu(tableView.selectedRowIndexes)
+        }
+
+        private func headerContextMenu(forColumns columnIndexes: IndexSet) -> NSMenu? {
+            guard
+                let index = columnIndexes.first,
+                snapshot.columns.indices.contains(index),
+                TimestampFormatter.kind(ofColumnType: snapshot.columns[index].type) != nil,
+                let menu = onHeaderContextMenu(snapshot.columns[index].name)
+            else { return nil }
+            return menu
+        }
+
+        func headerContextMenuForColumn(_ columnIndex: Int) -> NSMenu? {
+            headerContextMenu(forColumns: IndexSet(integer: columnIndex))
         }
 
         func update(
@@ -252,9 +375,15 @@ public struct TableGridView: NSViewRepresentable {
             onContextMenu: @escaping @MainActor (IndexSet) -> NSMenu? = { _ in nil },
             selectedRows: IndexSet = [],
             onCellDoubleClick: @escaping @MainActor (Int, Int) -> Void = { _, _ in },
+            onCellContextMenu: @escaping @MainActor (Int, Int) -> NSMenu? = { _, _ in nil },
+            diff: SnapshotDiff? = nil,
+            displayTextOverride: @escaping @MainActor (Int, ExplorerTableCell) -> String? = { _, _ in nil },
+            onHeaderContextMenu: @escaping @MainActor (String) -> NSMenu? = { _ in nil },
+            displayGeneration: Int = 0,
             tableView: NSTableView
         ) {
             let snapshotChanged = self.snapshot != snapshot
+            let diffChanged = self.diff != diff
             if self.snapshot.columns != snapshot.columns {
                 for column in tableView.tableColumns {
                     tableView.removeTableColumn(column)
@@ -271,8 +400,14 @@ public struct TableGridView: NSViewRepresentable {
             self.onContextMenu = onContextMenu
             self.selectedRows = selectedRows
             self.onCellDoubleClick = onCellDoubleClick
+            self.onCellContextMenu = onCellContextMenu
+            self.diff = diff
+            self.displayTextOverride = displayTextOverride
+            self.onHeaderContextMenu = onHeaderContextMenu
+            let displayGenerationChanged = displayGeneration != lastSeenDisplayGeneration
+            lastSeenDisplayGeneration = displayGeneration
             updateSortIndicator(on: tableView)
-            if snapshotChanged {
+            if snapshotChanged || displayGenerationChanged || (diffChanged && !snapshotChanged) {
                 selectionCallbackGeneration &+= 1
                 selectionCallbackTask?.cancel()
                 // Row indexes are page-local. Never carry a selection from a
@@ -389,9 +524,14 @@ final class TableGridCellView: NSTableCellView {
 final class CopyingTableView: NSTableView {
     var copyHandler: (@MainActor (IndexSet) -> Void)?
     var doubleClickHandler: (@MainActor (Int, Int) -> Void)?
+    var contextMenuHandler: (@MainActor (NSTableView, NSEvent) -> NSMenu?)?
 
     @objc func copy(_ sender: Any?) {
         copyHandler?(selectedRowIndexes)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        contextMenuHandler?(self, event) ?? super.menu(for: event)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -405,6 +545,22 @@ final class CopyingTableView: NSTableView {
             }
         }
         super.mouseDown(with: event)
+    }
+}
+
+/// The header view is a sibling branch of the responder chain, so it needs its
+/// own `menu(for:)` override to offer column display actions.
+@MainActor
+final class GridHeaderView: NSTableHeaderView {
+    var contextMenuHandler: (@MainActor (NSEvent, NSTableView) -> NSMenu?)?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        if let handler = contextMenuHandler, let tableView = superview as? NSTableView {
+            if let menu = handler(event, tableView) {
+                return menu
+            }
+        }
+        return super.menu(for: event)
     }
 }
 

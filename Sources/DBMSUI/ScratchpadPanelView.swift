@@ -1,0 +1,150 @@
+import AppKit
+import DBMSFFI
+import SwiftUI
+
+/// Floating evidence panel listing captured cells. Purely an overlay on top
+/// of the workspace: presenting it never changes browse state.
+@MainActor
+struct ScratchpadPanelView: View {
+    @ObservedObject var viewModel: ExplorerViewModel
+    @State private var confirmClearAll = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Label("Scratchpad", systemImage: "clipboard")
+                    .font(.headline)
+                Text("\(viewModel.scratchpad.count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    viewModel.toggleScratchpad()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Close scratchpad")
+                .accessibilityIdentifier("scratchpad-close")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            if viewModel.scratchpad.isEmpty {
+                VStack(spacing: 8) {
+                    Spacer()
+                    ContentUnavailableView(
+                        "No captured cells",
+                        systemImage: "clipboard",
+                        description: Text("Right-click a cell and choose \"Add to scratchpad\".")
+                    )
+                    Spacer()
+                }
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(viewModel.scratchpad.entries) { entry in
+                            entryRow(entry)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                }
+            }
+
+            Divider()
+            HStack {
+                Button("Copy Selected Value") {
+                    copySelectedEntry()
+                }
+                .disabled(selectedEntryID == nil || selectedEntry == nil)
+                Spacer()
+                Button("Clear All", role: .destructive) {
+                    confirmClearAll = true
+                }
+                .disabled(viewModel.scratchpad.isEmpty)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .frame(width: 340)
+        .background(.bar)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.secondary.opacity(0.35))
+        }
+        .shadow(color: .black.opacity(0.18), radius: 14, y: 4)
+        .confirmationDialog(
+            "Remove all \(viewModel.scratchpad.count) entries?",
+            isPresented: $confirmClearAll,
+            titleVisibility: .visible
+        ) {
+            Button("Clear All", role: .destructive) { viewModel.clearScratchpad() }
+            Button("Cancel", role: .cancel) {}
+        }
+        .accessibilityIdentifier("scratchpad-panel")
+    }
+
+    @State private var selectedEntryID: UUID?
+
+    private var selectedEntry: ScratchpadEntry? {
+        viewModel.scratchpad.entries.first(where: { $0.id == selectedEntryID })
+    }
+
+    private func entryRow(_ entry: ScratchpadEntry) -> some View {
+        let isSelected = selectedEntryID == entry.id
+        return HStack(alignment: .top, spacing: 6) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(entry.tableName).\(entry.columnName)")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(entry.isNullValue ? "—" : entry.value)
+                    .font(.caption.monospaced())
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .foregroundStyle(entry.isNullValue ? .secondary : .primary)
+                    .textSelection(.enabled)
+                Text(entry.capturedAt.formatted(date: .omitted, time: .shortened))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            Spacer(minLength: 4)
+            VStack(spacing: 4) {
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(entry.copyValue, forType: .string)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                }
+                .buttonStyle(.borderless)
+                .help("Copy raw value")
+                Button(role: .destructive) {
+                    viewModel.removeScratchpadEntry(id: entry.id)
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .help("Remove entry")
+            }
+        }
+        .padding(6)
+        .background(isSelected ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            selectedEntryID = entry.id
+            viewModel.navigateToScratchpadEntry(entry)
+        }
+        .accessibilityIdentifier("scratchpad-entry-\(entry.id.uuidString)")
+    }
+
+    private func copySelectedEntry() {
+        guard let entry = selectedEntry else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(entry.copyValue, forType: .string)
+    }
+}

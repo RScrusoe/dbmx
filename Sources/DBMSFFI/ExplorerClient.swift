@@ -354,6 +354,10 @@ public struct ExplorerTableSnapshot: Sendable, Equatable {
     public let cells: [[ExplorerTableCell]]
     public let offset: Int
     public let hasMore: Bool
+    /// Engine-side fingerprint of the column layout this page was built from.
+    /// A session-cache probe returning the same generation means the retained
+    /// page is still current without transferring it again.
+    public let schemaGeneration: UInt64
     public let loadedAt: Date
 
     /// Compatibility display projection for callers that only need strings.
@@ -369,6 +373,7 @@ public struct ExplorerTableSnapshot: Sendable, Equatable {
         rows: [[String]],
         offset: Int,
         hasMore: Bool,
+        schemaGeneration: UInt64 = 0,
         loadedAt: Date = .now
     ) {
         self.table = table
@@ -376,6 +381,7 @@ public struct ExplorerTableSnapshot: Sendable, Equatable {
         self.cells = rows.map { row in row.map(Self.cellFromDisplayText) }
         self.offset = offset
         self.hasMore = hasMore
+        self.schemaGeneration = schemaGeneration
         self.loadedAt = loadedAt
     }
 
@@ -385,6 +391,7 @@ public struct ExplorerTableSnapshot: Sendable, Equatable {
         cells: [[ExplorerTableCell]],
         offset: Int,
         hasMore: Bool,
+        schemaGeneration: UInt64 = 0,
         loadedAt: Date = .now
     ) {
         self.table = table
@@ -392,6 +399,7 @@ public struct ExplorerTableSnapshot: Sendable, Equatable {
         self.cells = cells
         self.offset = offset
         self.hasMore = hasMore
+        self.schemaGeneration = schemaGeneration
         self.loadedAt = loadedAt
     }
 
@@ -411,6 +419,7 @@ public struct ExplorerTableSnapshot: Sendable, Equatable {
             cells: updatedCells,
             offset: offset,
             hasMore: hasMore,
+            schemaGeneration: schemaGeneration,
             loadedAt: .now
         )
     }
@@ -735,6 +744,11 @@ public protocol ExplorerClient: Sendable {
         profileID: String,
         query: String
     ) -> ExplorerCatalogResult<ExplorerDatabase>?
+    /// Returns a process-memory table catalog for one database without any
+    /// network I/O. `nil` means that catalog was never loaded this session.
+    func cachedTables(
+        in database: ExplorerDatabase
+    ) -> ExplorerCatalogResult<ExplorerTable>?
     func resolveDatabase(profileID: String, database: String) async throws -> ExplorerDatabase?
     func recentDatabases(profileID: String) async throws -> [String]
     func recordRecentDatabase(profileID: String, database: String) async throws
@@ -756,6 +770,14 @@ public protocol ExplorerClient: Sendable {
         sessionID: String,
         refresh: Bool
     ) async throws -> ExplorerTableSnapshot
+    /// Reports whether the engine's tab-scoped cache already holds a page for
+    /// this exact request. `nil` means no matching snapshot; a generation lets
+    /// a caller that retains that snapshot skip the next page transfer.
+    func probeTableSession(
+        sessionID: String,
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest
+    ) async throws -> UInt64?
     func restoreTableSession(
         sessionID: String,
         table: ExplorerTable
@@ -815,6 +837,12 @@ public extension ExplorerClient {
         table: ExplorerTable
     ) async throws -> ExplorerTableSessionState? { nil }
 
+    func probeTableSession(
+        sessionID: String,
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest
+    ) async throws -> UInt64? { nil }
+
     func clearTableSession(sessionID: String) async throws {}
 
     func updateCell(
@@ -838,6 +866,9 @@ public extension ExplorerClient {
         profileID: String,
         query: String
     ) -> ExplorerCatalogResult<ExplorerDatabase>? { nil }
+    func cachedTables(
+        in database: ExplorerDatabase
+    ) -> ExplorerCatalogResult<ExplorerTable>? { nil }
     func recentDatabases(profileID: String) async throws -> [String] { [] }
     func recordRecentDatabase(profileID: String, database: String) async throws {}
     func overview(table: ExplorerTable) async throws -> ExplorerTableOverview {

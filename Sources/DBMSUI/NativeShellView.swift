@@ -17,6 +17,7 @@ public struct ExplorerCommandActions {
     public let goToPreviousTable: () -> Void
     public let canGoToNextTable: Bool
     public let goToNextTable: () -> Void
+    public let toggleScratchpad: () -> Void
 }
 
 private enum TableDetailMode: String, CaseIterable, Identifiable, Equatable {
@@ -84,6 +85,7 @@ private struct CellInspectorPresentation: Identifiable {
     let readOnly: Bool
     let readOnlyMessage: String?
     let loadFullValue: (@MainActor () async throws -> String)?
+    let timestampPreview: ((String) -> String?)?
 }
 
 public extension FocusedValues {
@@ -104,10 +106,13 @@ public struct NativeShellView: View {
     @State private var selectedRowIndexes = IndexSet()
     @State private var tableDetailMode: TableDetailMode = .browse
     @State private var completeExportNotice: CompleteExportNotice?
+    @State private var isLargeTableExportConfirmationPresented = false
+    @State private var largeTableExportEstimate: UInt64 = 0
     @State private var createTableSQLNotice: CompleteExportNotice?
     @State private var cellEditNotice: CompleteExportNotice?
     @State private var cellInspector: CellInspectorPresentation?
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openSettings) private var openSettings
 
     public init(viewModel: @autoclosure @escaping () -> ExplorerViewModel) {
         _viewModel = StateObject(wrappedValue: viewModel())
@@ -122,14 +127,46 @@ public struct NativeShellView: View {
                 Divider()
                 detail
             }
+            .overlay(alignment: .bottomTrailing) {
+                if viewModel.isScratchpadPresented {
+                    ScratchpadPanelView(viewModel: viewModel)
+                        .padding(16)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+            }
+            .animation(.easeOut(duration: 0.18), value: viewModel.isScratchpadPresented)
         }
         .ignoresSafeArea(.container, edges: .top)
         .navigationTitle(Text(""))
         .background(detailSurface)
+        .background {
+            // ⌘K opens the palette from anywhere in the window.
+            Button("Open Command Palette") { viewModel.showCommandPalette() }
+                .keyboardShortcut("k", modifiers: .command)
+                .opacity(0)
+                .accessibilityIdentifier("open-command-palette")
+        }
+        .overlay {
+            if viewModel.isCommandPalettePresented {
+                CommandPaletteView(viewModel: viewModel)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+            }
+        }
+        .animation(.easeOut(duration: 0.14), value: viewModel.isCommandPalettePresented)
+        .onChange(of: viewModel.openSettingsRequest) { _, request in
+            guard request > 0 else { return }
+            openSettings()
+        }
+        .onChange(of: viewModel.exportRequestedFromPalette) { _, table in
+            guard let table else { return }
+            beginCompleteTableExport(table: table, format: .csv)
+            viewModel.consumePaletteExportRequest()
+        }
         .task {
             guard viewModel.profilesState == .idle else { return }
             await viewModel.loadProfiles()
             await viewModel.loadRecentTables()
+            await viewModel.loadDefaultTimestampModePreference()
             await viewModel.restoreLastSessionIfEnabled()
         }
         .sheet(isPresented: $viewModel.isProfileEditorPresented) {
@@ -148,6 +185,7 @@ public struct NativeShellView: View {
                 readOnly: editor.readOnly,
                 readOnlyMessage: editor.readOnlyMessage,
                 loadFullValue: editor.loadFullValue,
+                timestampPreview: editor.timestampPreview,
                 onSave: { value, _ in
                     // Close the modal immediately. The database write is
                     // intentionally independent of the inspector lifetime.
@@ -202,13 +240,37 @@ public struct NativeShellView: View {
             case let .failed(message):
                 completeExportNotice = CompleteExportNotice(title: "Export failed", message: message)
             case .idle, .working:
-                break
+                isLargeTableExportConfirmationPresented = false
+            case let .needsConfirmation(estimatedRowCount):
+                largeTableExportEstimate = estimatedRowCount
+                isLargeTableExportConfirmationPresented = true
             }
+        }
+        .confirmationDialog(
+            "Large Table Export",
+            isPresented: $isLargeTableExportConfirmationPresented,
+            titleVisibility: .visible,
+            presenting: largeTableExportEstimate
+        ) { estimate in
+            Button("Export \(estimate.formatted()) Rows") {
+                viewModel.confirmLargeTableExport()
+            }
+            Button("Cancel", role: .cancel) {
+                viewModel.cancelLargeTableExport()
+            }
+        } message: { estimate in
+            Text("This table has approximately \(estimate.formatted()) rows. Exporting may take a while.")
         }
         .onChange(of: viewModel.cellEditState) { _, state in
             if case let .failed(message) = state {
                 cellEditNotice = CompleteExportNotice(title: "Cell edit failed", message: message)
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            viewModel.isWindowVisible = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            viewModel.isWindowVisible = false
         }
         .focusedSceneValue(\.explorerCommandActions, ExplorerCommandActions(
             canCreateTab: viewModel.canAddContext,
@@ -223,7 +285,8 @@ public struct NativeShellView: View {
             canGoToPreviousTable: viewModel.canGoToPreviousTable,
             goToPreviousTable: { viewModel.goToPreviousTable() },
             canGoToNextTable: viewModel.canGoToNextTable,
-            goToNextTable: { viewModel.goToNextTable() }
+            goToNextTable: { viewModel.goToNextTable() },
+            toggleScratchpad: { viewModel.toggleScratchpad() }
         ))
     }
 
@@ -735,6 +798,7 @@ public struct NativeShellView: View {
         Label(table.name, systemImage: "tablecells")
             .tag(table.id)
             .accessibilityIdentifier("table-\(table.id)")
+            .help("⌘-click to open in a new tab")
             .contextMenu {
                 copyCreateTableSQLSection(for: table)
                 Divider()
@@ -751,7 +815,11 @@ public struct NativeShellView: View {
                     let table = viewModel.filteredTables.first(where: { $0.id == id }),
                     table != viewModel.selectedTable
                 else { return }
-                viewModel.select(table: table)
+                if NSEvent.modifierFlags.contains(.command) {
+                    viewModel.openTable(inNewTab: table)
+                } else {
+                    viewModel.select(table: table)
+                }
             }
         )
     }
@@ -892,7 +960,35 @@ public struct NativeShellView: View {
                                     ? "Editing is disabled for this read-only connection."
                                     : (hasPrimaryKey ? nil : "This table has no primary key, so editing is disabled.")
                             )
-                        }
+                        },
+                        onCellContextMenu: { row, column in
+                            makeCellContextMenu(snapshot: snapshot, row: row, column: column)
+                        },
+                        diff: viewModel.snapshotDiff,
+                        displayTextOverride: { [weak viewModel] column, cell in
+                            guard let viewModel,
+                                  let table = viewModel.loadedSnapshot?.table
+                            else { return nil }
+                            guard column < snapshot.columns.count else { return nil }
+                            guard let mode = viewModel.effectiveTimestampMode(forColumn: snapshot.columns[column].name, ofTable: table) else {
+                                return nil
+                            }
+                            let kind = TimestampFormatter.kind(ofColumnType: snapshot.columns[column].type)
+                            let interpretation = viewModel.effectiveTimestampInterpretation(
+                                forColumn: snapshot.columns[column].name,
+                                ofTable: table
+                            )
+                            return TimestampFormatter().render(
+                                cell: cell,
+                                columnKind: kind,
+                                interpretation: interpretation,
+                                mode: mode
+                            )
+                        },
+                        onHeaderContextMenu: { columnName in
+                            makeHeaderContextMenu(snapshot: snapshot, columnName: columnName)
+                        },
+                        displayGeneration: viewModel.timestampDisplayGeneration
                     )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .accessibilityIdentifier("live-table-grid")
@@ -1006,6 +1102,33 @@ public struct NativeShellView: View {
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
+                Menu {
+                    Picker("Auto-refresh", selection: Binding(
+                        get: { viewModel.autoRefresh.interval },
+                        set: { viewModel.setAutoRefreshInterval($0) }
+                    )) {
+                        Text("Off").tag(AutoRefreshInterval?.none)
+                        ForEach(AutoRefreshInterval.allCases) { interval in
+                            Text(interval.displayName).tag(AutoRefreshInterval?.some(interval))
+                        }
+                    }
+                } label: {
+                    Label(
+                        viewModel.autoRefresh.interval.map { "Auto \($0.displayName)" } ?? "Auto",
+                        systemImage: "arrow.triangle.2.circlepath"
+                    )
+                }
+                .menuStyle(.borderedButton)
+                .accessibilityLabel("Bounded auto-refresh interval")
+                .help("Refresh the current page automatically; suspends while editing or filtering")
+                .accessibilityIdentifier("auto-refresh-menu")
+                Button {
+                    viewModel.toggleScratchpad()
+                } label: {
+                    Label("Scratchpad", systemImage: "clipboard")
+                }
+                .help("Toggle investigation scratchpad")
+                .accessibilityIdentifier("toggle-scratchpad")
                 exportMenu(snapshot: snapshot)
             }
             .labelStyle(.iconOnly)
@@ -1036,7 +1159,7 @@ public struct NativeShellView: View {
                 .font(.caption)
                 .foregroundStyle(.green)
                 .accessibilityIdentifier("cell-edit-saved")
-        case .idle, .failed:
+        case .idle, .failed, .needsConfirmation:
             EmptyView()
         }
     }
@@ -1066,6 +1189,21 @@ public struct NativeShellView: View {
         } else {
             loadFullValue = nil
         }
+        let explorerColumn = snapshot.columns[column]
+        var timestampPreview: ((String) -> String?)?
+        if
+            let kind = TimestampFormatter.kind(ofColumnType: explorerColumn.type),
+            let table = viewModel.loadedSnapshot?.table, !cell.isNull
+        {
+            timestampPreview = { [viewModel] raw in
+                TimestampFormatter().render(
+                    rawValue: raw,
+                    columnKind: kind,
+                    interpretation: viewModel.effectiveTimestampInterpretation(forColumn: explorerColumn.name, ofTable: table),
+                    mode: .local
+                )
+            }
+        }
         cellInspector = CellInspectorPresentation(
             row: row,
             column: column,
@@ -1073,7 +1211,8 @@ public struct NativeShellView: View {
             value: cell.displayText,
             readOnly: readOnly,
             readOnlyMessage: readOnlyMessage,
-            loadFullValue: loadFullValue
+            loadFullValue: loadFullValue,
+            timestampPreview: timestampPreview
         )
     }
 
@@ -1214,6 +1353,171 @@ public struct NativeShellView: View {
     }
 
     @MainActor
+    private func makeHeaderContextMenu(snapshot: ExplorerTableSnapshot, columnName: String) -> NSMenu? {
+        guard let table = viewModel.loadedSnapshot?.table else { return nil }
+        guard TimestampFormatter.kind(ofColumnType: snapshot.columns.first(where: { $0.name == columnName })?.type ?? "") != nil else {
+            return nil
+        }
+        let menu = NSMenu(title: "Column display")
+        menu.autoenablesItems = false
+
+        let currentMode = viewModel.effectiveTimestampMode(forColumn: columnName, ofTable: table)
+        for mode in TimestampDisplayMode.allCases {
+            let action = ExportMenuActionTarget(action: { [weak viewModel] in
+                viewModel?.setTimestampMode(mode, forColumn: columnName, ofTable: table)
+                viewModel?.bumpTimestampDisplayGeneration()
+            })
+            let item = NSMenuItem(title: mode.displayName, action: #selector(ExportMenuActionTarget.invoke(_:)), keyEquivalent: "")
+            item.target = action
+            item.representedObject = action
+            item.state = currentMode == mode ? .on : .off
+            menu.addItem(item)
+        }
+
+        menu.addItem(.separator())
+
+        let resetAction = ExportMenuActionTarget(action: { [weak viewModel] in
+            viewModel?.setTimestampMode(nil, forColumn: columnName, ofTable: table)
+            viewModel?.bumpTimestampDisplayGeneration()
+        })
+        let resetItem = NSMenuItem(
+            title: "Use global default",
+            action: #selector(ExportMenuActionTarget.invoke(_:)),
+            keyEquivalent: ""
+        )
+        resetItem.target = resetAction
+        resetItem.representedObject = resetAction
+        menu.addItem(resetItem)
+
+        return menu
+    }
+
+    @MainActor
+    private func makeCellContextMenu(
+        snapshot: ExplorerTableSnapshot,
+        row: Int,
+        column: Int
+    ) -> NSMenu? {
+        guard snapshot.cells.indices.contains(row), snapshot.columns.indices.contains(column) else { return nil }
+        let explorerColumn = snapshot.columns[column]
+        let cell = snapshot.cells[row][column]
+        let menu = NSMenu(title: "Cell actions")
+        menu.autoenablesItems = false
+
+        if cell.isNull {
+            addCellFilterItem(to: menu, row: row, column: column, title: "Filter: Is null", action: .isNull)
+            addCellFilterItem(to: menu, row: row, column: column, title: "Filter: Is not null", action: .isNotNull)
+        } else {
+            for filterOperator in CellFilterActions.availableOperators(for: explorerColumn) {
+                let title: String
+                switch filterOperator {
+                case .equal: title = "Filter = this value"
+                case .notEqual: title = "Filter ≠ this value"
+                default: title = "Filter (\(filterOperator.displayName)) this value"
+                }
+                addCellFilterItem(to: menu, row: row, column: column, title: title, action: filterOperator)
+            }
+        }
+
+        menu.addItem(.separator())
+        addMenuItem(
+            to: menu,
+            title: "Add to scratchpad",
+            action: {
+                self.viewModel.addToScratchpad(snapshot: snapshot, row: row, column: column)
+            }
+        )
+        addMenuItem(
+            to: menu,
+            title: "Copy as filter clause",
+            action: {
+                self.copyAsFilterClause(columnName: explorerColumn.name, rawValue: cell.isNull ? nil : cell.displayText)
+            }
+        )
+
+        if TimestampFormatter.kind(ofColumnType: explorerColumn.type) != nil, !cell.isNull,
+           let table = viewModel.loadedSnapshot?.table {
+            let rawValue = cell.displayText
+            let columnName = explorerColumn.name
+            addMenuItem(
+                to: menu,
+                title: "Copy as local ISO",
+                action: {
+                    let interpretation = self.viewModel.effectiveTimestampInterpretation(
+                        forColumn: columnName,
+                        ofTable: table
+                    )
+                    let iso = TimestampFormatter().localISORawValue(rawValue, interpretation: interpretation)
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(iso ?? rawValue, forType: .string)
+                }
+            )
+        }
+
+        return menu
+    }
+
+    @MainActor
+    private func addCellFilterItem(
+        to menu: NSMenu,
+        row: Int,
+        column: Int,
+        title: String,
+        action filterOperator: ExplorerTableFilterOperator
+    ) {
+        guard
+            let explorerColumn = viewModel.loadedSnapshot?.columns[safe: column],
+            let cell = viewModel.loadedSnapshot?.cells[safe: row]?[safe: column],
+            let rowAction = CellFilterActions.filterRow(
+                column: explorerColumn,
+                operator: filterOperator,
+                rawValue: cell.isNull ? nil : cell.displayText
+            )
+        else { return }
+
+        addMenuItem(to: menu, title: title) {
+            // A bounded preview must never become a filter value. Resolve the
+            // complete canonical value through the same primary-key-targeted
+            // read the inspector uses; on failure keep the visible preview so
+            // the user still gets a usable (if narrower) filter.
+            if cell.isPreviewLikelyTruncated {
+                Task { @MainActor in
+                    var resolved = rowAction
+                    if
+                        let full = try? await self.viewModel.readFullCellValue(row: row, column: column),
+                        full != "NULL"
+                    {
+                        resolved = CellFilterRowAction(column: resolved.column, operator: resolved.operator, value: full)
+                    }
+                    self.viewModel.addCellFilter(resolved)
+                }
+                return
+            }
+            self.viewModel.addCellFilter(rowAction)
+        }
+    }
+
+    @MainActor
+    private func copyAsFilterClause(columnName: String, rawValue: String?) {
+        let clause = CellFilterActions.sqlClause(columnName: columnName, rawValue: rawValue)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(clause, forType: .string)
+    }
+
+    @MainActor
+    private func addMenuItem(
+        to menu: NSMenu,
+        title: String,
+        action: @escaping @MainActor () -> Void
+    ) {
+        let target = ExportMenuActionTarget(action: action)
+        let item = NSMenuItem(title: title, action: #selector(ExportMenuActionTarget.invoke(_:)), keyEquivalent: "")
+        item.target = target
+        item.representedObject = target
+        menu.addItem(item)
+    }
+
+    @MainActor
     private func addExportMenuItem(
         to menu: NSMenu,
         title: String,
@@ -1317,6 +1621,12 @@ private final class ExportMenuActionTarget: NSObject {
     }
 }
 
+extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
+    }
+}
+
 @MainActor
 private struct TableFilterBar: View {
     @ObservedObject var viewModel: ExplorerViewModel
@@ -1370,14 +1680,21 @@ private struct TableFilterBar: View {
                     .frame(minWidth: 135, maxWidth: 190)
 
                     if row.operator.requiresValue {
-                        TextField("Value", text: Binding(
-                            get: { row.value },
-                            set: { viewModel.setFilterRowValue(row.id, value: $0) }
-                        ))
-                        .textFieldStyle(.roundedBorder)
+                            VStack(alignment: .leading, spacing: 2) {
+                            TextField("Value", text: Binding(
+                                get: { row.value },
+                                set: { viewModel.setFilterRowValue(row.id, value: $0) }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .focused($focusedFilterRowID, equals: row.id)
+                            .onSubmit { viewModel.applyFilters() }
+                            if isDatetimeFilterColumn(row.column), !row.value.isEmpty {
+                                Text("Entered in local · applied as UTC")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                         .frame(minWidth: 150, maxWidth: .infinity)
-                        .focused($focusedFilterRowID, equals: row.id)
-                        .onSubmit { viewModel.applyFilters() }
                     } else {
                         Text("No value")
                             .foregroundStyle(.secondary)
@@ -1450,6 +1767,12 @@ private struct TableFilterBar: View {
             .contains { type.contains($0) }
         if ordered { return ExplorerTableFilterOperator.allCases.filter { $0 != .contains } }
         return [.contains, .equal, .notEqual, .isNull, .isNotNull]
+    }
+
+    private func isDatetimeFilterColumn(_ name: String) -> Bool {
+        guard !name.isEmpty,
+              let column = columns.first(where: { $0.name == name }) else { return false }
+        return TimestampFormatter.kind(ofColumnType: column.type) != nil
     }
 }
 
@@ -1691,7 +2014,7 @@ private struct ProfileEditorView: View {
     @ViewBuilder
     private var actionMessage: some View {
         switch viewModel.profileActionState {
-        case .idle:
+        case .idle, .needsConfirmation:
             EmptyView()
         case .working:
             HStack { ProgressView(); Text("Working…") }

@@ -189,10 +189,10 @@ final class TableGridRenderingTests: XCTestCase {
         tableView.reloadData()
         tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
 
-        _ = coordinator.tableView(
-            tableView,
-            menuForRows: IndexSet(integer: 1),
-            withColumns: IndexSet([0, 1, 2])
+        _ = coordinator.rowContextMenu(
+            tableView: tableView,
+            clickedRow: 1,
+            clickedColumn: 0
         )
 
         XCTAssertEqual(menuSelection, IndexSet(integer: 1))

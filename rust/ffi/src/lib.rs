@@ -248,25 +248,41 @@ pub struct TableOverviewRecord {
     pub stats: TableStatsRecord,
 }
 
-/// One database cell value crossing the Rust/Swift boundary.
+/// The single value type stored in one column chunk.
 ///
-/// The variant preserves the source type so Swift does not have to infer
-/// numeric, binary, date/time, or JSON semantics from a display string. Text
-/// and binary values are already bounded by the connector's page projection.
-#[derive(Clone, Debug, PartialEq, uniffi::Enum)]
-pub enum TableCellRecord {
+/// The chunk preserves the source type so Swift does not have to infer
+/// numeric, binary, date/time, or JSON semantics from a display string.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
+pub enum ColumnKind {
     Null,
-    Boolean { value: bool },
-    SignedInteger { value: i64 },
-    UnsignedInteger { value: u64 },
-    FloatingPoint { value: f64 },
-    Decimal { value: String },
-    Text { value: String, truncated: bool },
-    Bytes { value: Vec<u8>, truncated: bool },
-    Date { value: String },
-    DateTime { value: String },
-    Time { value: String },
-    Json { value: String, truncated: bool },
+    Boolean,
+    SignedInteger,
+    UnsignedInteger,
+    FloatingPoint,
+    Decimal,
+    Text,
+    Bytes,
+    Date,
+    DateTime,
+    Time,
+    Json,
+}
+
+/// All values of one column for a bounded page, transferred column-wise.
+///
+/// Exactly one of the value vectors is populated per chunk (empty for a fully
+/// `NULL` column). `null_bitmap` stores one bit per row, LSB-first; a set bit
+/// marks a `NULL` whose slot is omitted from the populated vector.
+/// `truncated_bitmap` applies only to `Text`, `Json`, and `Bytes` chunks.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ColumnChunk {
+    pub kind: ColumnKind,
+    pub null_bitmap: Vec<u8>,
+    pub int64_values: Vec<i64>,
+    pub float64_values: Vec<f64>,
+    pub string_values: Vec<String>,
+    pub binary_values: Vec<Vec<u8>>,
+    pub truncated_bitmap: Vec<u8>,
 }
 
 /// Page sizes presented by the native grid. No arbitrary unbounded size crosses FFI.
@@ -339,10 +355,10 @@ pub struct TablePageRecord {
     /// A missing value is intentional: the caller should reuse its cached
     /// columns for `schema_generation`.
     pub columns: Option<Vec<TableColumnRecord>>,
-    /// Row-major cells. Flattening this at the ABI boundary avoids one FFI
-    /// vector allocation and ownership wrapper per row while preserving the
-    /// same bounded page shape through `row_count` and `column_count`.
-    pub cells: Vec<TableCellRecord>,
+    /// Column-wise values. One chunk per column with `row_count` logical
+    /// entries; per-column typing removes the per-cell discriminant from the
+    /// ABI transfer entirely.
+    pub column_chunks: Vec<ColumnChunk>,
     pub offset: u64,
     pub page_size: u32,
     pub has_more: bool,
@@ -522,6 +538,16 @@ impl TableSessionCache {
         })
     }
 
+    /// Returns the stored page's schema generation only when the request is
+    /// byte-identical, mirroring `matching_page`'s hit rule without cloning.
+    fn probe(&self, key: &TableSessionKey, input: &TableBrowseInput) -> Option<u64> {
+        let entry = self.entries.get(key)?;
+        if entry.input != *input {
+            return None;
+        }
+        Some(entry.page.schema_generation)
+    }
+
     fn insert(&mut self, key: TableSessionKey, input: TableBrowseInput, page: TablePageRecord) {
         self.remove(&key);
         let byte_count = estimate_table_session_bytes(&key, &input, &page);
@@ -613,21 +639,44 @@ fn estimate_table_session_bytes(
         .saturating_add(string_bytes(&key.profile_id))
         .saturating_add(string_bytes(&key.database))
         .saturating_add(string_bytes(&key.table));
-    for value in &page.cells {
-        bytes = bytes.saturating_add(match value {
-            TableCellRecord::Null => 16,
-            TableCellRecord::Boolean { .. }
-            | TableCellRecord::SignedInteger { .. }
-            | TableCellRecord::UnsignedInteger { .. }
-            | TableCellRecord::FloatingPoint { .. } => 24,
-            TableCellRecord::Decimal { value }
-            | TableCellRecord::Text { value, .. }
-            | TableCellRecord::Date { value }
-            | TableCellRecord::DateTime { value }
-            | TableCellRecord::Time { value }
-            | TableCellRecord::Json { value, .. } => string_bytes(value),
-            TableCellRecord::Bytes { value, .. } => value.len().saturating_add(32),
-        });
+    let bitmap_bytes = |len: usize| len.div_ceil(8);
+    for chunk in &page.column_chunks {
+        bytes = bytes
+            .saturating_add(bitmap_bytes(chunk.null_bitmap.len()))
+            .saturating_add(bitmap_bytes(chunk.truncated_bitmap.len()));
+        bytes = bytes.saturating_add(
+            chunk
+                .null_bitmap
+                .iter()
+                .map(|byte| byte.count_ones() as usize)
+                .sum::<usize>()
+                .saturating_mul(16),
+        );
+        match chunk.kind {
+            ColumnKind::Null => {}
+            ColumnKind::Boolean
+            | ColumnKind::SignedInteger
+            | ColumnKind::UnsignedInteger
+            | ColumnKind::FloatingPoint => {
+                bytes = bytes.saturating_add(chunk.int64_values.len().saturating_mul(24));
+                bytes = bytes.saturating_add(chunk.float64_values.len().saturating_mul(24));
+            }
+            ColumnKind::Decimal
+            | ColumnKind::Text
+            | ColumnKind::Date
+            | ColumnKind::DateTime
+            | ColumnKind::Time
+            | ColumnKind::Json => {
+                for value in &chunk.string_values {
+                    bytes = bytes.saturating_add(string_bytes(value));
+                }
+            }
+            ColumnKind::Bytes => {
+                for value in &chunk.binary_values {
+                    bytes = bytes.saturating_add(value.len().saturating_add(32));
+                }
+            }
+        }
     }
     if let Some(columns) = &page.columns {
         for column in columns {
@@ -1259,13 +1308,19 @@ impl ExplorerEngine {
             table: table.clone(),
         };
         if !refresh {
+            let cache_started = Instant::now();
             if let Some(page) = self
                 .table_sessions
                 .lock()
                 .map_err(|_| ExplorerError::Initialization)?
                 .matching_page(&key, &input)
             {
-                tracing::debug!(event = "table_page_cache", outcome = "hit");
+                tracing::debug!(
+                    event = "table_page_cache",
+                    outcome = "hit",
+                    elapsed_us = elapsed_us(cache_started),
+                    cells = page.row_count.saturating_mul(page.column_count)
+                );
                 return Ok(page_for_known_schema(page, known_schema_generation));
             }
         }
@@ -1304,6 +1359,31 @@ impl ExplorerEngine {
             .lock()
             .map_err(|_| ExplorerError::Initialization)
             .map(|mut cache| cache.restore(&key))
+    }
+
+    /// Reports whether the session cache already holds a page for this exact
+    /// browse request, returning its schema generation without cloning or
+    /// transferring the page. Lets a caller that retains an identical snapshot
+    /// skip the FFI page transfer entirely.
+    pub fn probe_table_session(
+        &self,
+        session_id: String,
+        profile_id: String,
+        database: String,
+        table: String,
+        input: TableBrowseInput,
+    ) -> Result<Option<u64>, ExplorerError> {
+        validate_session_id(&session_id)?;
+        let key = TableSessionKey {
+            session_id,
+            profile_id,
+            database,
+            table,
+        };
+        self.table_sessions
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)
+            .map(|cache| cache.probe(&key, &input))
     }
 
     /// Releases every process-only table snapshot owned by one UI tab.
@@ -1994,17 +2074,14 @@ fn cell_read_request(input: CellReadInput) -> CellReadRequest {
 }
 
 fn table_page_record(page: TablePage, pool_reused: bool, connection_ms: u64) -> TablePageRecord {
+    let started = Instant::now();
     let row_count = u32::try_from(page.rows.len()).unwrap_or(u32::MAX);
     let column_count = u32::try_from(page.columns.len()).unwrap_or(u32::MAX);
     let schema_generation = table_schema_generation(&page.columns);
-    TablePageRecord {
+    let column_chunks = column_chunks(page.rows);
+    let record = TablePageRecord {
         columns: Some(page.columns.into_iter().map(column_record).collect()),
-        cells: page
-            .rows
-            .into_iter()
-            .flatten()
-            .map(table_cell_record)
-            .collect(),
+        column_chunks,
         offset: page.offset,
         page_size: page.page_size,
         has_more: page.has_more,
@@ -2016,7 +2093,14 @@ fn table_page_record(page: TablePage, pool_reused: bool, connection_ms: u64) -> 
         column_count,
         schema_generation,
         effective_sort: page.effective_sort.map(table_sort_record),
-    }
+    };
+    tracing::debug!(
+        event = "ffi_record_built",
+        phase = "end",
+        elapsed_us = elapsed_us(started),
+        cells = row_count.saturating_mul(column_count)
+    );
+    record
 }
 
 fn page_for_known_schema(
@@ -2055,25 +2139,177 @@ fn table_schema_generation(columns: &[ColumnDescription]) -> u64 {
     hash
 }
 
-fn table_cell_record(value: TableCellValue) -> TableCellRecord {
-    match value {
-        TableCellValue::Null => TableCellRecord::Null,
-        TableCellValue::Boolean(value) => TableCellRecord::Boolean { value },
-        TableCellValue::SignedInteger(value) => TableCellRecord::SignedInteger { value },
-        TableCellValue::UnsignedInteger(value) => TableCellRecord::UnsignedInteger { value },
-        TableCellValue::FloatingPoint(value) => TableCellRecord::FloatingPoint { value },
-        TableCellValue::Decimal(value) => TableCellRecord::Decimal { value },
-        TableCellValue::Text { value, truncated } => TableCellRecord::Text { value, truncated },
-        TableCellValue::Bytes { value, truncated } => TableCellRecord::Bytes { value, truncated },
-        TableCellValue::Date(value) => TableCellRecord::Date { value },
-        TableCellValue::DateTime(value) => TableCellRecord::DateTime { value },
-        TableCellValue::Time(value) => TableCellRecord::Time { value },
-        TableCellValue::Json { value, truncated } => TableCellRecord::Json { value, truncated },
+fn column_chunks(rows: Vec<Vec<TableCellValue>>) -> Vec<ColumnChunk> {
+    let column_count = rows.first().map_or(0, Vec::len);
+    debug_assert!(
+        rows.iter().all(|row| row.len() == column_count),
+        "every row must carry one value per column"
+    );
+    let mut builders: Vec<ColumnChunkBuilder> = (0..column_count)
+        .map(|_| ColumnChunkBuilder::default())
+        .collect();
+    for row in rows {
+        for (index, value) in row.into_iter().enumerate() {
+            builders[index].push(value);
+        }
+    }
+    builders
+        .into_iter()
+        .map(ColumnChunkBuilder::finish)
+        .collect()
+}
+
+#[derive(Default)]
+struct ColumnChunkBuilder {
+    kind: Option<ColumnKind>,
+    row_count_seen: usize,
+    null_bitmap: Vec<u8>,
+    int64_values: Vec<i64>,
+    float64_values: Vec<f64>,
+    string_values: Vec<String>,
+    binary_values: Vec<Vec<u8>>,
+    truncated_bitmap: Vec<u8>,
+}
+
+impl ColumnChunkBuilder {
+    fn push(&mut self, value: TableCellValue) {
+        let row = self.row_count_seen;
+        self.row_count_seen += 1;
+        if matches!(value, TableCellValue::Null) {
+            self.mark_null(row);
+            return;
+        }
+        let kind = match &value {
+            TableCellValue::Boolean(_) => ColumnKind::Boolean,
+            TableCellValue::SignedInteger(_) => ColumnKind::SignedInteger,
+            TableCellValue::UnsignedInteger(_) => ColumnKind::UnsignedInteger,
+            TableCellValue::FloatingPoint(_) => ColumnKind::FloatingPoint,
+            TableCellValue::Decimal(_) => ColumnKind::Decimal,
+            TableCellValue::Text { .. } => ColumnKind::Text,
+            TableCellValue::Bytes { .. } => ColumnKind::Bytes,
+            TableCellValue::Date(_) => ColumnKind::Date,
+            TableCellValue::DateTime(_) => ColumnKind::DateTime,
+            TableCellValue::Time(_) => ColumnKind::Time,
+            TableCellValue::Json { .. } => ColumnKind::Json,
+            TableCellValue::Null => unreachable!(),
+        };
+        debug_assert!(
+            self.kind.map_or(true, |existing| existing == kind),
+            "one column must transfer exactly one typed value vector"
+        );
+        self.kind = Some(kind);
+        match value {
+            TableCellValue::Boolean(inner) => self.int64_values.push(i64::from(inner)),
+            TableCellValue::SignedInteger(inner) => self.int64_values.push(inner),
+            // Page values are bounded previews; values beyond `i64` saturate
+            // instead of failing a whole page load.
+            TableCellValue::UnsignedInteger(inner) => {
+                self.int64_values
+                    .push(i64::try_from(inner).unwrap_or(i64::MAX));
+            }
+            TableCellValue::FloatingPoint(inner) => self.float64_values.push(inner),
+            TableCellValue::Decimal(inner)
+            | TableCellValue::Date(inner)
+            | TableCellValue::DateTime(inner)
+            | TableCellValue::Time(inner) => self.string_values.push(inner),
+            TableCellValue::Text {
+                value: inner,
+                truncated,
+            }
+            | TableCellValue::Json {
+                value: inner,
+                truncated,
+            } => {
+                if truncated {
+                    self.mark_truncated(self.string_values.len());
+                }
+                self.string_values.push(inner);
+            }
+            TableCellValue::Bytes {
+                value: inner,
+                truncated,
+            } => {
+                if truncated {
+                    self.mark_truncated(self.binary_values.len());
+                }
+                self.binary_values.push(inner);
+            }
+            TableCellValue::Null => unreachable!(),
+        }
+    }
+
+    fn finish(mut self) -> ColumnChunk {
+        let kind = self.kind.unwrap_or(ColumnKind::Null);
+        debug_assert_eq!(
+            self.row_count_seen,
+            self.non_null_count() + self.null_count(),
+            "chunk must account for every row"
+        );
+        // A predictable bitmap length lets the Swift side index rows without
+        // probing for absent bytes.
+        let required_bytes = self.row_count_seen.div_ceil(8);
+        while self.null_bitmap.len() < required_bytes {
+            self.null_bitmap.push(0);
+        }
+        ColumnChunk {
+            kind,
+            null_bitmap: self.null_bitmap,
+            int64_values: self.int64_values,
+            float64_values: self.float64_values,
+            string_values: self.string_values,
+            binary_values: self.binary_values,
+            truncated_bitmap: self.truncated_bitmap,
+        }
+    }
+
+    fn non_null_count(&self) -> usize {
+        match self.kind {
+            Some(ColumnKind::Boolean | ColumnKind::SignedInteger | ColumnKind::UnsignedInteger) => {
+                self.int64_values.len()
+            }
+            Some(ColumnKind::FloatingPoint) => self.float64_values.len(),
+            Some(ColumnKind::Bytes) => self.binary_values.len(),
+            Some(
+                ColumnKind::Decimal
+                | ColumnKind::Text
+                | ColumnKind::Date
+                | ColumnKind::DateTime
+                | ColumnKind::Time
+                | ColumnKind::Json,
+            ) => self.string_values.len(),
+            Some(ColumnKind::Null) | None => 0,
+        }
+    }
+
+    fn null_count(&self) -> usize {
+        self.null_bitmap
+            .iter()
+            .map(|byte| byte.count_ones() as usize)
+            .sum()
+    }
+
+    fn mark_null(&mut self, row: usize) {
+        let slot = row;
+        while self.null_bitmap.len() <= slot / 8 {
+            self.null_bitmap.push(0);
+        }
+        self.null_bitmap[slot / 8] |= 1 << (slot % 8);
+    }
+
+    fn mark_truncated(&mut self, slot: usize) {
+        while self.truncated_bitmap.len() <= slot / 8 {
+            self.truncated_bitmap.push(0);
+        }
+        self.truncated_bitmap[slot / 8] |= 1 << (slot % 8);
     }
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn elapsed_us(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 fn map_connector_error(error: &ConnectorError) -> ExplorerError {
@@ -2313,14 +2549,17 @@ uniffi::setup_scaffolding!();
 #[cfg(test)]
 mod tests {
     use super::{
-        browse_request, engine_health_for_version, explorer_error_kind, filter_database_catalog,
-        page_for_known_schema, profile_from_input, table_overview_record, table_schema_generation,
-        test_draft_connection, BrowsePageSize, CachedDatabaseCatalog, CellUpdateInput,
-        ColumnDescription, ConnectionProfileInput, EngineHealth, EngineHealthError, EngineStatus,
-        ExplorerEngine, ExplorerError, PrimaryKeyValueInput, ProfileAccessMode, ProfileTlsMode,
-        TableBrowseInput, TableCellRecord, TableFilterInput, TableFilterOperator, TablePageRecord,
+        browse_request, cell_read_request, cell_update_request, column_chunks, column_record,
+        engine_health_for_version, estimate_table_session_bytes, explorer_error_kind,
+        filter_database_catalog, page_for_known_schema, profile_from_input, table_filter_operator,
+        table_overview_record, table_page_record, table_schema_generation, table_sort_from_input,
+        test_draft_connection, validate_app_setting, validate_database_name, validate_profile_id,
+        validate_session_id, BrowsePageSize, CachedDatabaseCatalog, CellUpdateInput, ColumnChunk,
+        ColumnDescription, ColumnKind, ConnectionProfileInput, EngineHealth, EngineHealthError,
+        EngineStatus, ExplorerEngine, ExplorerError, PrimaryKeyValueInput, ProfileAccessMode,
+        ProfileTlsMode, TableBrowseInput, TableFilterInput, TableFilterOperator, TablePageRecord,
         TableSessionCache, TableSessionKey, TableSortDirection, TableSortInput,
-        MAX_APP_SETTING_VALUE_BYTES,
+        MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES, TABLE_SESSION_CACHE_MAX_BYTES,
     };
 
     #[test]
@@ -2450,7 +2689,7 @@ mod tests {
 
         let page = TablePageRecord {
             columns: Some(Vec::new()),
-            cells: Vec::new(),
+            column_chunks: Vec::new(),
             offset: 0,
             page_size: 25,
             has_more: false,
@@ -2815,9 +3054,14 @@ mod tests {
         };
         let page = TablePageRecord {
             columns: Some(Vec::new()),
-            cells: vec![TableCellRecord::Text {
-                value: "cached".to_owned(),
-                truncated: false,
+            column_chunks: vec![ColumnChunk {
+                kind: ColumnKind::Text,
+                null_bitmap: Vec::new(),
+                int64_values: Vec::new(),
+                float64_values: Vec::new(),
+                string_values: vec!["cached".to_owned()],
+                binary_values: Vec::new(),
+                truncated_bitmap: Vec::new(),
             }],
             offset: 25,
             page_size: 50,
@@ -2936,8 +3180,10 @@ mod tests {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(3306);
-        profile.username.clear();
-        profile.password.clear();
+        // Tunnel-style setups authenticate without credentials; the harness
+        // container supplies them through MYSQL_TEST_USERNAME/PASSWORD.
+        profile.username = std::env::var("MYSQL_TEST_USERNAME").unwrap_or_default();
+        profile.password = std::env::var("MYSQL_TEST_PASSWORD").unwrap_or_default();
         profile.tls_mode = ProfileTlsMode::Disabled;
         profile.access_mode = ProfileAccessMode::ReadWrite;
         profile.default_database = Some(database.clone());
@@ -2984,9 +3230,10 @@ mod tests {
             .expect("bounded page should succeed");
         assert!(!first_page.pool_reused);
         assert!(first_page.row_count <= 25);
+        assert!(first_page.row_count <= 25);
         assert_eq!(
-            first_page.row_count as usize * first_page.column_count as usize,
-            first_page.cells.len()
+            first_page.column_count as usize,
+            first_page.column_chunks.len()
         );
         assert_eq!(
             first_page.column_count as usize,
@@ -3033,5 +3280,1172 @@ mod tests {
             .delete_profile(saved.id)
             .expect("profile should delete"));
         assert!(engine.explorers.lock().expect("cache lock").is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn column_chunks_reconstruct_mixed_type_rows_exactly() {
+        use my_dbms_connectors::TableCellValue as V;
+
+        fn bit(bitmap: &[u8], index: usize) -> bool {
+            bitmap
+                .get(index / 8)
+                .is_some_and(|byte| byte & (1 << (index % 8)) != 0)
+        }
+
+        let rows = vec![
+            vec![
+                V::Null,
+                V::Text {
+                    value: "kept".to_owned(),
+                    truncated: false,
+                },
+                V::Bytes {
+                    value: b"ab".to_vec(),
+                    truncated: false,
+                },
+                V::SignedInteger(-7),
+                V::FloatingPoint(1.5),
+                V::Boolean(true),
+                V::Decimal("12.34".to_owned()),
+                V::Date("2026-08-22".to_owned()),
+                V::Time("10:20:30".to_owned()),
+                V::Json {
+                    value: "{\"a\":1}".to_owned(),
+                    truncated: false,
+                },
+            ],
+            vec![
+                V::Null,
+                V::Text {
+                    value: "long".to_owned(),
+                    truncated: true,
+                },
+                V::Null,
+                V::SignedInteger(9),
+                V::Null,
+                V::Boolean(false),
+                V::Null,
+                V::Date("2026-08-23".to_owned()),
+                V::Time("23:59:59".to_owned()),
+                V::Json {
+                    value: "big".to_owned(),
+                    truncated: true,
+                },
+            ],
+            vec![
+                V::SignedInteger(42),
+                V::Null,
+                V::Bytes {
+                    value: Vec::new(),
+                    truncated: true,
+                },
+                V::Null,
+                V::FloatingPoint(-0.25),
+                V::Null,
+                V::Decimal("-1.50".to_owned()),
+                V::Date("1970-01-01".to_owned()),
+                V::Null,
+                V::Null,
+            ],
+        ];
+        let chunks = column_chunks(rows.clone());
+
+        assert_eq!(chunks.len(), 10);
+        let expected_kinds = [
+            ColumnKind::SignedInteger,
+            ColumnKind::Text,
+            ColumnKind::Bytes,
+            ColumnKind::SignedInteger,
+            ColumnKind::FloatingPoint,
+            ColumnKind::Boolean,
+            ColumnKind::Decimal,
+            ColumnKind::Date,
+            ColumnKind::Time,
+            ColumnKind::Json,
+        ];
+        assert_eq!(
+            chunks.iter().map(|chunk| chunk.kind).collect::<Vec<_>>(),
+            expected_kinds
+        );
+
+        for (chunk, kind) in chunks.iter().zip(expected_kinds) {
+            assert_eq!(chunk.null_bitmap.len(), 1, "{kind:?} bitmap covers 3 rows");
+            let populated_vectors = usize::from(!chunk.int64_values.is_empty())
+                + usize::from(!chunk.float64_values.is_empty())
+                + usize::from(!chunk.string_values.is_empty())
+                + usize::from(!chunk.binary_values.is_empty());
+            assert_eq!(
+                populated_vectors,
+                usize::from(kind != ColumnKind::Null),
+                "{kind:?} populates exactly one value vector"
+            );
+        }
+
+        let text = &chunks[1];
+        assert_eq!(text.null_bitmap[0], 0b100, "row index 1 is NULL, LSB-first");
+        assert_eq!(text.string_values, ["kept", "long"]);
+        assert_eq!(text.truncated_bitmap, [0b010]);
+
+        let bytes_chunk = &chunks[2];
+        assert_eq!(bytes_chunk.null_bitmap[0], 0b010);
+        assert_eq!(bytes_chunk.binary_values, [b"ab".to_vec(), Vec::new()]);
+        assert_eq!(bytes_chunk.truncated_bitmap, [0b010]);
+
+        // Every row reconstructs exactly from the chunk layout.
+        let reconstructed: Vec<Vec<V>> = (0..rows.len())
+            .map(|row_index| {
+                chunks
+                    .iter()
+                    .map(|chunk| {
+                        if bit(&chunk.null_bitmap, row_index) {
+                            return V::Null;
+                        }
+                        let preceding_nulls = (0..=row_index)
+                            .filter(|index| bit(&chunk.null_bitmap, *index))
+                            .count();
+                        let slot = row_index - preceding_nulls;
+                        match chunk.kind {
+                            ColumnKind::Null => V::Null,
+                            ColumnKind::Boolean => V::Boolean(chunk.int64_values[slot] == 1),
+                            ColumnKind::SignedInteger | ColumnKind::UnsignedInteger => {
+                                V::SignedInteger(chunk.int64_values[slot])
+                            }
+                            ColumnKind::FloatingPoint => {
+                                V::FloatingPoint(chunk.float64_values[slot])
+                            }
+                            ColumnKind::Decimal => V::Decimal(chunk.string_values[slot].clone()),
+                            ColumnKind::Text => V::Text {
+                                value: chunk.string_values[slot].clone(),
+                                truncated: bit(&chunk.truncated_bitmap, slot),
+                            },
+                            ColumnKind::Bytes => V::Bytes {
+                                value: chunk.binary_values[slot].clone(),
+                                truncated: bit(&chunk.truncated_bitmap, slot),
+                            },
+                            ColumnKind::Date => V::Date(chunk.string_values[slot].clone()),
+                            ColumnKind::DateTime => V::DateTime(chunk.string_values[slot].clone()),
+                            ColumnKind::Time => V::Time(chunk.string_values[slot].clone()),
+                            ColumnKind::Json => V::Json {
+                                value: chunk.string_values[slot].clone(),
+                                truncated: bit(&chunk.truncated_bitmap, slot),
+                            },
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+
+        assert_eq!(reconstructed, rows);
+    }
+
+    fn session_key_parts(
+        session_id: &str,
+        profile_id: &str,
+        database: &str,
+        table: &str,
+    ) -> TableSessionKey {
+        TableSessionKey {
+            session_id: session_id.to_owned(),
+            profile_id: profile_id.to_owned(),
+            database: database.to_owned(),
+            table: table.to_owned(),
+        }
+    }
+
+    fn plain_key(session_id: &str) -> TableSessionKey {
+        session_key_parts(session_id, "profile", "tenant_a", "orders")
+    }
+
+    fn bare_browse_input(offset: u64) -> TableBrowseInput {
+        TableBrowseInput {
+            offset,
+            page_size: BrowsePageSize::Fifty,
+            sort: None,
+            filters: Vec::new(),
+            default_sort: None,
+        }
+    }
+
+    fn text_chunk_page(schema_generation: u64, payload_bytes: usize) -> TablePageRecord {
+        TablePageRecord {
+            columns: None,
+            column_chunks: vec![ColumnChunk {
+                kind: ColumnKind::Text,
+                null_bitmap: Vec::new(),
+                int64_values: Vec::new(),
+                float64_values: Vec::new(),
+                string_values: vec!["x".repeat(payload_bytes)],
+                binary_values: Vec::new(),
+                truncated_bitmap: Vec::new(),
+            }],
+            offset: 0,
+            page_size: 50,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 1,
+            column_count: 1,
+            schema_generation,
+            effective_sort: None,
+        }
+    }
+
+    fn tiny_page(schema_generation: u64) -> TablePageRecord {
+        text_chunk_page(schema_generation, 8)
+    }
+
+    #[test]
+    fn session_probe_returns_generation_for_byte_identical_request() {
+        let mut cache = TableSessionCache::default();
+        let key = plain_key("tab-a");
+        let mut input = bare_browse_input(25);
+        input.sort = Some(TableSortInput {
+            column: "id".to_owned(),
+            direction: TableSortDirection::Descending,
+        });
+        cache.insert(key.clone(), input.clone(), tiny_page(41));
+
+        assert_eq!(cache.probe(&key, &input), Some(41));
+    }
+
+    #[test]
+    fn session_probe_misses_when_any_browse_control_differs() {
+        let mut cache = TableSessionCache::default();
+        let key = plain_key("tab-a");
+        let base = TableBrowseInput {
+            offset: 25,
+            page_size: BrowsePageSize::Fifty,
+            sort: Some(TableSortInput {
+                column: "id".to_owned(),
+                direction: TableSortDirection::Ascending,
+            }),
+            filters: vec![TableFilterInput {
+                column: "status".to_owned(),
+                operator: TableFilterOperator::Equal,
+                value: Some("open".to_owned()),
+            }],
+            default_sort: Some(TableSortInput {
+                column: "created_at".to_owned(),
+                direction: TableSortDirection::Descending,
+            }),
+        };
+        cache.insert(key.clone(), base.clone(), tiny_page(7));
+
+        let mut variants = Vec::new();
+        let mut variant = base.clone();
+        variant.offset += 1;
+        variants.push(variant);
+        let mut variant = base.clone();
+        variant.page_size = BrowsePageSize::OneHundred;
+        variants.push(variant);
+        let mut variant = base.clone();
+        variant.sort = None;
+        variants.push(variant);
+        let mut variant = base.clone();
+        variant.sort = Some(TableSortInput {
+            column: "name".to_owned(),
+            direction: TableSortDirection::Ascending,
+        });
+        variants.push(variant);
+        let mut variant = base.clone();
+        variant.sort = Some(TableSortInput {
+            column: "id".to_owned(),
+            direction: TableSortDirection::Descending,
+        });
+        variants.push(variant);
+        let mut variant = base.clone();
+        variant.filters.clear();
+        variants.push(variant);
+        let mut variant = base.clone();
+        variant.filters[0].column = "email".to_owned();
+        variants.push(variant);
+        let mut variant = base.clone();
+        variant.filters[0].operator = TableFilterOperator::NotEqual;
+        variants.push(variant);
+        let mut variant = base.clone();
+        variant.filters[0].value = None;
+        variants.push(variant);
+        let mut variant = base.clone();
+        variant.filters[0].value = Some("closed".to_owned());
+        variants.push(variant);
+        let mut variant = base.clone();
+        variant.default_sort = None;
+        variants.push(variant);
+        let mut variant = base.clone();
+        variant.default_sort = Some(TableSortInput {
+            column: "updated_at".to_owned(),
+            direction: TableSortDirection::Descending,
+        });
+        variants.push(variant);
+        let mut variant = base.clone();
+        variant.default_sort = Some(TableSortInput {
+            column: "created_at".to_owned(),
+            direction: TableSortDirection::Ascending,
+        });
+        variants.push(variant);
+
+        for (index, probe_input) in variants.iter().enumerate() {
+            assert_eq!(
+                cache.probe(&key, probe_input),
+                None,
+                "variant {index} must miss the cached entry"
+            );
+        }
+        assert_eq!(cache.probe(&key, &base), Some(7));
+        assert_eq!(cache.probe(&plain_key("tab-z"), &base), None);
+    }
+
+    #[test]
+    fn matching_page_requires_identical_request_and_keeps_entry_on_miss() {
+        let mut cache = TableSessionCache::default();
+        let key = plain_key("tab-a");
+        let input = bare_browse_input(0);
+        cache.insert(key.clone(), input.clone(), tiny_page(3));
+
+        assert_eq!(cache.matching_page(&key, &bare_browse_input(999)), None);
+        assert_eq!(cache.probe(&key, &input), Some(3));
+        assert_eq!(cache.restore(&plain_key("tab-z")), None);
+    }
+
+    #[test]
+    fn restore_hit_refreshes_recency_so_restored_entry_survives_eviction() {
+        let half_payload = TABLE_SESSION_CACHE_MAX_BYTES / 2 - 4096;
+        let mut cache = TableSessionCache::default();
+        let key_a = plain_key("tab-a");
+        let key_b = plain_key("tab-b");
+        let key_c = plain_key("tab-c");
+        let input = bare_browse_input(0);
+        let page_a = text_chunk_page(1, half_payload);
+        let page_b = text_chunk_page(2, half_payload);
+        let page_c = text_chunk_page(3, half_payload);
+
+        cache.insert(key_a.clone(), input.clone(), page_a.clone());
+        cache.insert(key_b.clone(), input.clone(), page_b.clone());
+        assert_eq!(cache.probe(&key_a, &input), Some(1));
+        assert_eq!(cache.probe(&key_b, &input), Some(2));
+
+        assert!(cache.restore(&key_b).is_some());
+
+        cache.insert(key_c.clone(), input.clone(), page_c.clone());
+        assert_eq!(
+            cache.probe(&key_a, &input),
+            None,
+            "least-recently-used entry must be evicted first"
+        );
+        assert_eq!(cache.probe(&key_b, &input), Some(2));
+        assert_eq!(cache.probe(&key_c, &input), Some(3));
+        let expected = estimate_table_session_bytes(&key_b, &input, &page_b)
+            + estimate_table_session_bytes(&key_c, &input, &page_c);
+        assert_eq!(cache.stored_bytes, expected);
+    }
+
+    #[test]
+    fn matching_page_hit_refreshes_recency_so_hit_entry_survives_eviction() {
+        let half_payload = TABLE_SESSION_CACHE_MAX_BYTES / 2 - 4096;
+        let mut cache = TableSessionCache::default();
+        let key_a = plain_key("tab-a");
+        let key_b = plain_key("tab-b");
+        let key_c = plain_key("tab-c");
+        let input = bare_browse_input(0);
+
+        cache.insert(
+            key_a.clone(),
+            input.clone(),
+            text_chunk_page(1, half_payload),
+        );
+        cache.insert(
+            key_b.clone(),
+            input.clone(),
+            text_chunk_page(2, half_payload),
+        );
+        assert_eq!(cache.probe(&key_a, &input), Some(1));
+        assert_eq!(cache.probe(&key_b, &input), Some(2));
+
+        assert!(cache.matching_page(&key_a, &input).is_some());
+
+        cache.insert(
+            key_c.clone(),
+            input.clone(),
+            text_chunk_page(3, half_payload),
+        );
+        assert_eq!(
+            cache.probe(&key_a, &input),
+            Some(1),
+            "recently matched entry must survive"
+        );
+        assert_eq!(cache.probe(&key_b, &input), None);
+        assert_eq!(cache.probe(&key_c, &input), Some(3));
+    }
+
+    #[test]
+    fn oversized_session_entry_is_refused_without_evicting_others() {
+        let mut cache = TableSessionCache::default();
+        let key = plain_key("tab-a");
+        let input = bare_browse_input(0);
+        let small = tiny_page(1);
+        cache.insert(key.clone(), input.clone(), small);
+        let stored_before = cache.stored_bytes;
+
+        let oversized = text_chunk_page(9, TABLE_SESSION_CACHE_MAX_BYTES);
+        cache.insert(plain_key("tab-z"), input.clone(), oversized);
+
+        assert_eq!(cache.probe(&plain_key("tab-z"), &input), None);
+        assert_eq!(cache.probe(&key, &input), Some(1));
+        assert_eq!(cache.stored_bytes, stored_before);
+    }
+
+    #[test]
+    fn reinserting_same_session_key_replaces_stored_bytes_and_page() {
+        let mut cache = TableSessionCache::default();
+        let key = plain_key("tab-a");
+        let input = bare_browse_input(0);
+        let first = text_chunk_page(1, 1000);
+        let second = text_chunk_page(2, 2000);
+
+        cache.insert(key.clone(), input.clone(), first);
+        let expected = estimate_table_session_bytes(&key, &input, &second);
+        cache.insert(key.clone(), input.clone(), second.clone());
+
+        assert_eq!(cache.matching_page(&key, &input), Some(second));
+        assert_eq!(
+            cache
+                .restore(&key)
+                .map(|record| record.page.schema_generation),
+            Some(2)
+        );
+        assert_eq!(cache.stored_bytes, expected);
+    }
+
+    #[test]
+    fn removing_session_clears_only_that_tab_namespace() {
+        let mut cache = TableSessionCache::default();
+        let kept = plain_key("tab-b");
+        let removed_orders = plain_key("tab-a");
+        let removed_other_table = session_key_parts("tab-a", "profile", "tenant_a", "customers");
+        let removed_other_profile = session_key_parts("tab-a", "profile-b", "tenant_a", "orders");
+        let input = bare_browse_input(0);
+        for (key, generation) in [
+            (&kept, 1_u64),
+            (&removed_orders, 2),
+            (&removed_other_table, 3),
+            (&removed_other_profile, 4),
+        ] {
+            cache.insert(key.clone(), input.clone(), tiny_page(generation));
+        }
+
+        cache.remove_session("tab-a");
+
+        assert_eq!(cache.probe(&kept, &input), Some(1));
+        for key in [
+            &removed_orders,
+            &removed_other_table,
+            &removed_other_profile,
+        ] {
+            assert_eq!(cache.probe(key, &input), None);
+            assert_eq!(cache.restore(key), None);
+        }
+    }
+
+    #[test]
+    fn removing_table_clears_it_across_sessions_but_keeps_other_tables_and_profiles() {
+        let mut cache = TableSessionCache::default();
+        let orders_tab_a = session_key_parts("tab-a", "p1", "tenant_a", "orders");
+        let orders_tab_b = session_key_parts("tab-b", "p1", "tenant_a", "orders");
+        let customers = session_key_parts("tab-c", "p1", "tenant_a", "customers");
+        let other_database = session_key_parts("tab-d", "p1", "tenant_b", "orders");
+        let other_profile = session_key_parts("tab-e", "p2", "tenant_a", "orders");
+        let input = bare_browse_input(0);
+        for (generation, key) in [
+            (1_u64, &orders_tab_a),
+            (2, &orders_tab_b),
+            (3, &customers),
+            (4, &other_database),
+            (5, &other_profile),
+        ] {
+            cache.insert(key.clone(), input.clone(), tiny_page(generation));
+        }
+
+        cache.remove_table("p1", "tenant_a", "orders");
+
+        for key in [&orders_tab_a, &orders_tab_b] {
+            assert_eq!(cache.probe(key, &input), None);
+        }
+        for (generation, key) in [(3, &customers), (4, &other_database), (5, &other_profile)] {
+            assert_eq!(cache.probe(key, &input), Some(generation));
+        }
+    }
+
+    #[test]
+    fn removing_profile_clears_everything_for_it_but_leaves_other_profiles() {
+        let mut cache = TableSessionCache::default();
+        let kept_orders = session_key_parts("tab-x", "p2", "tenant_a", "orders");
+        let kept_customers = session_key_parts("tab-y", "p2", "tenant_a", "customers");
+        let removed_one = session_key_parts("tab-a", "p1", "tenant_a", "orders");
+        let removed_two = session_key_parts("tab-b", "p1", "tenant_b", "customers");
+        let input = bare_browse_input(0);
+        for (generation, key) in [
+            (1_u64, &kept_orders),
+            (2, &kept_customers),
+            (3, &removed_one),
+            (4, &removed_two),
+        ] {
+            cache.insert(key.clone(), input.clone(), tiny_page(generation));
+        }
+
+        cache.remove_profile("p1");
+
+        assert_eq!(cache.probe(&kept_orders, &input), Some(1));
+        assert_eq!(cache.probe(&kept_customers, &input), Some(2));
+        for key in [&removed_one, &removed_two] {
+            assert_eq!(cache.probe(key, &input), None);
+        }
+    }
+
+    #[test]
+    fn table_session_estimate_is_deterministic_and_monotonic_in_content() {
+        let key = plain_key("tab-a");
+        let input = bare_browse_input(0);
+        let small = tiny_page(1);
+
+        let baseline = estimate_table_session_bytes(&key, &input, &small);
+        assert!(baseline >= 1024);
+        assert_eq!(
+            baseline,
+            estimate_table_session_bytes(&key, &input, &tiny_page(1))
+        );
+
+        let longer_payload = text_chunk_page(1, 512);
+        assert!(
+            estimate_table_session_bytes(&key, &input, &longer_payload) > baseline,
+            "longer stored values must raise the estimate"
+        );
+
+        let mut filtered_input = bare_browse_input(0);
+        filtered_input.filters = vec![TableFilterInput {
+            column: "status".to_owned(),
+            operator: TableFilterOperator::Equal,
+            value: Some("open".to_owned()),
+        }];
+        assert!(
+            estimate_table_session_bytes(&key, &filtered_input, &small) > baseline,
+            "extra filters must raise the estimate"
+        );
+
+        let longer_key = session_key_parts("tab-a", "profile", "tenant_a", "very_long_table_name");
+        assert!(
+            estimate_table_session_bytes(&longer_key, &input, &small) > baseline,
+            "longer key names must raise the estimate"
+        );
+
+        let mut with_columns = tiny_page(1);
+        with_columns.columns = Some(fixture_columns().into_iter().map(column_record).collect());
+        assert!(
+            estimate_table_session_bytes(&key, &input, &with_columns) > baseline,
+            "column metadata must raise the estimate"
+        );
+    }
+
+    #[test]
+    fn realistic_browse_page_estimates_far_below_cache_budget() {
+        use my_dbms_connectors::TableCellValue as V;
+
+        let rows: Vec<Vec<V>> = (0..25)
+            .map(|row| {
+                (0..5)
+                    .map(|column| V::Text {
+                        value: format!("value-{column}-for-row-{row}"),
+                        truncated: false,
+                    })
+                    .collect()
+            })
+            .collect();
+        let row_count = rows.len();
+        let page = TablePageRecord {
+            columns: Some(fixture_columns().into_iter().map(column_record).collect()),
+            column_chunks: column_chunks(rows),
+            offset: 0,
+            page_size: 50,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: true,
+            row_count: u32::try_from(row_count).expect("row count fits u32"),
+            column_count: 5,
+            schema_generation: 1,
+            effective_sort: None,
+        };
+
+        let estimate =
+            estimate_table_session_bytes(&plain_key("tab-a"), &bare_browse_input(0), &page);
+
+        assert!(estimate > 1024);
+        assert!(
+            estimate < TABLE_SESSION_CACHE_MAX_BYTES / 1024,
+            "a realistic page ({estimate}) must stay far below the budget"
+        );
+    }
+
+    #[test]
+    fn profile_id_validation_enforces_bounds_and_rejects_nul() {
+        assert!(validate_profile_id("profile-a").is_ok());
+        assert!(validate_profile_id(&"p".repeat(128)).is_ok());
+        assert!(matches!(
+            validate_profile_id(""),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            validate_profile_id(&"p".repeat(129)),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            validate_profile_id("profile-\0id"),
+            Err(ExplorerError::InvalidProfile)
+        ));
+    }
+
+    #[test]
+    fn session_id_validation_enforces_bounds_and_rejects_nul() {
+        assert!(validate_session_id("tab-1").is_ok());
+        assert!(validate_session_id(&"t".repeat(128)).is_ok());
+        assert!(matches!(
+            validate_session_id(""),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            validate_session_id(&"t".repeat(129)),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            validate_session_id("tab-\0x1"),
+            Err(ExplorerError::InvalidProfile)
+        ));
+    }
+
+    #[test]
+    fn database_name_validation_rejects_empty_oversized_nul_and_untrimmed_names() {
+        assert!(validate_database_name("tenant_a").is_ok());
+        assert!(validate_database_name(&"d".repeat(64)).is_ok());
+        assert!(validate_database_name("tenant a").is_ok());
+        assert!(matches!(
+            validate_database_name(""),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            validate_database_name(&"d".repeat(65)),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            validate_database_name("tenant\0a"),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            validate_database_name(" tenant_a"),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            validate_database_name("tenant_a "),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            validate_database_name("tenant_a\n"),
+            Err(ExplorerError::InvalidProfile)
+        ));
+    }
+
+    #[test]
+    fn app_setting_validation_enforces_key_and_value_limits() {
+        assert!(validate_app_setting("startup.mode", None).is_ok());
+        assert!(validate_app_setting("startup.mode", Some("")).is_ok());
+        assert!(validate_app_setting(&"k".repeat(MAX_APP_SETTING_KEY_BYTES), None).is_ok());
+        assert!(validate_app_setting(
+            "startup.mode",
+            Some(&"v".repeat(MAX_APP_SETTING_VALUE_BYTES))
+        )
+        .is_ok());
+
+        assert!(matches!(
+            validate_app_setting("", None),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            validate_app_setting(&"k".repeat(MAX_APP_SETTING_KEY_BYTES + 1), None),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            validate_app_setting("start\0up", None),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            validate_app_setting(
+                "startup.mode",
+                Some(&"v".repeat(MAX_APP_SETTING_VALUE_BYTES + 1))
+            ),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            validate_app_setting("startup.mode", Some("val\0ue")),
+            Err(ExplorerError::InvalidProfile)
+        ));
+    }
+
+    #[test]
+    fn browse_request_maps_every_page_size_variant() {
+        for (ffi_size, domain_size) in [
+            (BrowsePageSize::TwentyFive, 25_u32),
+            (BrowsePageSize::Fifty, 50),
+            (BrowsePageSize::OneHundred, 100),
+            (BrowsePageSize::TwoHundred, 200),
+        ] {
+            let request = browse_request(TableBrowseInput {
+                offset: 0,
+                page_size: ffi_size,
+                sort: None,
+                filters: Vec::new(),
+                default_sort: None,
+            });
+            assert_eq!(request.page_size, domain_size);
+        }
+    }
+
+    #[test]
+    fn browse_request_maps_sort_default_sort_and_null_filter_shapes() {
+        let request = browse_request(TableBrowseInput {
+            offset: 75,
+            page_size: BrowsePageSize::TwoHundred,
+            sort: Some(TableSortInput {
+                column: "id".to_owned(),
+                direction: TableSortDirection::Descending,
+            }),
+            filters: vec![
+                TableFilterInput {
+                    column: "deleted_at".to_owned(),
+                    operator: TableFilterOperator::IsNull,
+                    value: None,
+                },
+                TableFilterInput {
+                    column: "email".to_owned(),
+                    operator: TableFilterOperator::Contains,
+                    value: Some("example".to_owned()),
+                },
+            ],
+            default_sort: Some(TableSortInput {
+                column: "created_at".to_owned(),
+                direction: TableSortDirection::Ascending,
+            }),
+        });
+
+        assert_eq!(request.offset, 75);
+        assert_eq!(
+            request.sort,
+            Some(my_dbms_domain::TableSort {
+                column: "id".to_owned(),
+                direction: my_dbms_domain::SortDirection::Descending,
+            })
+        );
+        assert_eq!(
+            request.default_sort,
+            Some(my_dbms_domain::TableSort {
+                column: "created_at".to_owned(),
+                direction: my_dbms_domain::SortDirection::Ascending,
+            })
+        );
+        assert_eq!(request.filters.len(), 2);
+        assert_eq!(request.filters[0].column, "deleted_at");
+        assert_eq!(
+            request.filters[0].operator,
+            my_dbms_domain::FilterOperator::IsNull
+        );
+        assert_eq!(request.filters[0].value, None);
+        assert_eq!(
+            request.filters[1].operator,
+            my_dbms_domain::FilterOperator::Contains
+        );
+        assert_eq!(request.filters[1].value, Some("example".to_owned()));
+
+        let empty = browse_request(bare_browse_input(0));
+        assert!(empty.sort.is_none());
+        assert!(empty.default_sort.is_none());
+        assert!(empty.filters.is_empty());
+    }
+
+    #[test]
+    fn table_filter_operator_maps_every_variant() {
+        for (ffi_operator, domain_operator) in [
+            (
+                TableFilterOperator::Contains,
+                my_dbms_domain::FilterOperator::Contains,
+            ),
+            (
+                TableFilterOperator::Equal,
+                my_dbms_domain::FilterOperator::Equal,
+            ),
+            (
+                TableFilterOperator::NotEqual,
+                my_dbms_domain::FilterOperator::NotEqual,
+            ),
+            (
+                TableFilterOperator::GreaterThan,
+                my_dbms_domain::FilterOperator::GreaterThan,
+            ),
+            (
+                TableFilterOperator::GreaterOrEqual,
+                my_dbms_domain::FilterOperator::GreaterOrEqual,
+            ),
+            (
+                TableFilterOperator::LessThan,
+                my_dbms_domain::FilterOperator::LessThan,
+            ),
+            (
+                TableFilterOperator::LessOrEqual,
+                my_dbms_domain::FilterOperator::LessOrEqual,
+            ),
+            (
+                TableFilterOperator::IsNull,
+                my_dbms_domain::FilterOperator::IsNull,
+            ),
+            (
+                TableFilterOperator::IsNotNull,
+                my_dbms_domain::FilterOperator::IsNotNull,
+            ),
+        ] {
+            assert_eq!(table_filter_operator(ffi_operator), domain_operator);
+        }
+    }
+
+    #[test]
+    fn cell_update_request_preserves_target_ordered_keys_and_null_write() {
+        let request = cell_update_request(CellUpdateInput {
+            target_column: "status".to_owned(),
+            primary_key_values: vec![
+                PrimaryKeyValueInput {
+                    column: "tenant_id".to_owned(),
+                    value: "3".to_owned(),
+                },
+                PrimaryKeyValueInput {
+                    column: "id".to_owned(),
+                    value: "11".to_owned(),
+                },
+            ],
+            new_value: None,
+        });
+
+        assert_eq!(request.target_column, "status");
+        assert_eq!(
+            request.primary_key_values,
+            vec![
+                my_dbms_domain::PrimaryKeyValue {
+                    column: "tenant_id".to_owned(),
+                    value: "3".to_owned(),
+                },
+                my_dbms_domain::PrimaryKeyValue {
+                    column: "id".to_owned(),
+                    value: "11".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(request.new_value, None);
+
+        let written = cell_update_request(CellUpdateInput {
+            target_column: "status".to_owned(),
+            primary_key_values: vec![PrimaryKeyValueInput {
+                column: "id".to_owned(),
+                value: "11".to_owned(),
+            }],
+            new_value: Some("paid".to_owned()),
+        });
+        assert_eq!(written.new_value, Some("paid".to_owned()));
+    }
+
+    #[test]
+    fn cell_read_request_preserves_target_and_ordered_composite_key() {
+        let request = cell_read_request(super::CellReadInput {
+            target_column: "payload".to_owned(),
+            primary_key_values: vec![
+                PrimaryKeyValueInput {
+                    column: "tenant_id".to_owned(),
+                    value: "7".to_owned(),
+                },
+                PrimaryKeyValueInput {
+                    column: "region".to_owned(),
+                    value: "eu".to_owned(),
+                },
+            ],
+        });
+
+        assert_eq!(request.target_column, "payload");
+        assert_eq!(
+            request.primary_key_values,
+            vec![
+                my_dbms_domain::PrimaryKeyValue {
+                    column: "tenant_id".to_owned(),
+                    value: "7".to_owned(),
+                },
+                my_dbms_domain::PrimaryKeyValue {
+                    column: "region".to_owned(),
+                    value: "eu".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn table_sort_input_maps_both_directions() {
+        assert_eq!(
+            table_sort_from_input(TableSortInput {
+                column: "id".to_owned(),
+                direction: TableSortDirection::Ascending,
+            }),
+            my_dbms_domain::TableSort {
+                column: "id".to_owned(),
+                direction: my_dbms_domain::SortDirection::Ascending,
+            }
+        );
+        assert_eq!(
+            table_sort_from_input(TableSortInput {
+                column: "created_at".to_owned(),
+                direction: TableSortDirection::Descending,
+            }),
+            my_dbms_domain::TableSort {
+                column: "created_at".to_owned(),
+                direction: my_dbms_domain::SortDirection::Descending,
+            }
+        );
+    }
+
+    #[test]
+    fn table_page_record_transfers_every_field_from_connector_page() {
+        use my_dbms_connectors::{TableCellValue as V, TableLoadMetrics, TablePage};
+
+        let columns = fixture_columns();
+        let expected_generation = table_schema_generation(&columns);
+        let rows = vec![
+            vec![
+                V::SignedInteger(7),
+                V::Text {
+                    value: "ok".to_owned(),
+                    truncated: false,
+                },
+            ],
+            vec![V::SignedInteger(-3), V::Null],
+        ];
+        let expected_chunks = column_chunks(rows.clone());
+
+        let record = table_page_record(
+            TablePage {
+                columns,
+                rows,
+                offset: 75,
+                page_size: 25,
+                has_more: true,
+                metrics: TableLoadMetrics {
+                    connection_acquire_ms: 5,
+                    metadata_ms: 7,
+                    query_decode_ms: 11,
+                    metadata_query_count: 0,
+                    data_query_count: 0,
+                },
+                effective_sort: Some(my_dbms_domain::TableSort {
+                    column: "id".to_owned(),
+                    direction: my_dbms_domain::SortDirection::Descending,
+                }),
+            },
+            true,
+            3,
+        );
+
+        assert_eq!(record.row_count, 2);
+        assert_eq!(record.column_count, 2);
+        assert_eq!(record.offset, 75);
+        assert_eq!(record.page_size, 25);
+        assert!(record.has_more);
+        assert!(record.pool_reused);
+        assert_eq!(record.connection_acquire_ms, 8);
+        assert_eq!(record.metadata_ms, 7);
+        assert_eq!(record.query_decode_ms, 11);
+        assert_eq!(record.schema_generation, expected_generation);
+        assert_eq!(
+            record.effective_sort,
+            Some(TableSortInput {
+                column: "id".to_owned(),
+                direction: TableSortDirection::Descending,
+            })
+        );
+        assert_eq!(
+            record.columns,
+            Some(fixture_columns().into_iter().map(column_record).collect())
+        );
+        assert_eq!(record.column_chunks, expected_chunks);
+        assert_eq!(expected_chunks[0].int64_values, [7, -3]);
+        assert_eq!(expected_chunks[1].null_bitmap, [0b10]);
+    }
+
+    #[test]
+    fn column_chunks_marks_first_and_last_row_null_edges() {
+        use my_dbms_connectors::TableCellValue as V;
+
+        let first_null = column_chunks(vec![
+            vec![V::Null],
+            vec![V::Text {
+                value: "after".to_owned(),
+                truncated: false,
+            }],
+        ]);
+        assert_eq!(first_null.len(), 1);
+        assert_eq!(first_null[0].kind, ColumnKind::Text);
+        assert_eq!(first_null[0].null_bitmap, [0b01]);
+        assert_eq!(first_null[0].string_values, ["after"]);
+
+        let last_null = column_chunks(vec![
+            vec![V::SignedInteger(1)],
+            vec![V::SignedInteger(2)],
+            vec![V::Null],
+        ]);
+        assert_eq!(last_null[0].kind, ColumnKind::SignedInteger);
+        assert_eq!(last_null[0].null_bitmap, [0b100]);
+        assert_eq!(last_null[0].int64_values, [1, 2]);
+
+        let nine_rows_first_null: Vec<Vec<V>> = (0..9)
+            .map(|row| {
+                if row == 0 {
+                    vec![V::Null]
+                } else {
+                    vec![V::SignedInteger(i64::from(row))]
+                }
+            })
+            .collect();
+        let padded = column_chunks(nine_rows_first_null);
+        assert_eq!(padded[0].null_bitmap.len(), 2);
+        assert_eq!(padded[0].null_bitmap, [0b0000_0001, 0]);
+        assert_eq!(padded[0].int64_values.len(), 8);
+    }
+
+    #[test]
+    fn column_chunks_handles_all_null_columns_across_bitmap_padding() {
+        use my_dbms_connectors::TableCellValue as V;
+
+        let three_rows = column_chunks(vec![vec![V::Null], vec![V::Null], vec![V::Null]]);
+        assert_eq!(three_rows.len(), 1);
+        assert_eq!(three_rows[0].kind, ColumnKind::Null);
+        assert_eq!(three_rows[0].null_bitmap, [0b111]);
+        assert!(three_rows[0].int64_values.is_empty());
+        assert!(three_rows[0].float64_values.is_empty());
+        assert!(three_rows[0].string_values.is_empty());
+        assert!(three_rows[0].binary_values.is_empty());
+        assert!(three_rows[0].truncated_bitmap.is_empty());
+
+        let nine_rows: Vec<Vec<V>> = vec![vec![V::Null]; 9];
+        let padded = column_chunks(nine_rows);
+        assert_eq!(padded[0].kind, ColumnKind::Null);
+        assert_eq!(padded[0].null_bitmap.len(), 2);
+        assert_eq!(padded[0].null_bitmap, [0xff, 0b0000_0001]);
+
+        assert!(column_chunks(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn column_chunks_dense_pages_keep_zero_bitmaps_dense_order_and_saturate_unsigned() {
+        use my_dbms_connectors::TableCellValue as V;
+
+        let rows: Vec<Vec<V>> = (0..10)
+            .map(|row| vec![V::SignedInteger(i64::from(row))])
+            .collect();
+        let dense = column_chunks(rows);
+        assert_eq!(dense[0].kind, ColumnKind::SignedInteger);
+        assert_eq!(dense[0].null_bitmap.len(), 2);
+        assert_eq!(dense[0].null_bitmap, [0, 0]);
+        assert_eq!(
+            dense[0].int64_values,
+            (0..10).map(i64::from).collect::<Vec<i64>>()
+        );
+
+        let saturated = column_chunks(vec![vec![V::UnsignedInteger(u64::MAX)]]);
+        assert_eq!(saturated[0].kind, ColumnKind::UnsignedInteger);
+        assert_eq!(saturated[0].int64_values, [i64::MAX]);
+
+        let boundary = column_chunks(vec![vec![V::UnsignedInteger(i64::MAX as u64)]]);
+        assert_eq!(boundary[0].int64_values, [i64::MAX]);
+
+        let zero = column_chunks(vec![vec![V::UnsignedInteger(0)]]);
+        assert_eq!(zero[0].int64_values, [0]);
+    }
+
+    #[test]
+    fn schema_generation_changes_detect_every_column_metadata_field() {
+        let base = ColumnDescription {
+            name: "id".to_owned(),
+            data_type: "bigint".to_owned(),
+            nullable: false,
+            column_key: "PRI".to_owned(),
+            is_auto_increment: true,
+        };
+        let generation = table_schema_generation(std::slice::from_ref(&base));
+
+        let mut renamed = base.clone();
+        renamed.name = "identifier".to_owned();
+        assert_ne!(table_schema_generation(&[renamed]), generation);
+
+        let mut re_typed = base.clone();
+        re_typed.data_type = "int".to_owned();
+        assert_ne!(table_schema_generation(&[re_typed]), generation);
+
+        let mut nullable = base.clone();
+        nullable.nullable = true;
+        assert_ne!(table_schema_generation(&[nullable]), generation);
+
+        let mut unkeyed = base.clone();
+        unkeyed.column_key = String::new();
+        assert_ne!(table_schema_generation(&[unkeyed]), generation);
+
+        let mut not_auto_increment = base.clone();
+        not_auto_increment.is_auto_increment = false;
+        assert_ne!(table_schema_generation(&[not_auto_increment]), generation);
+
+        let other = ColumnDescription {
+            name: "status".to_owned(),
+            data_type: "varchar(32)".to_owned(),
+            nullable: true,
+            column_key: String::new(),
+            is_auto_increment: false,
+        };
+        assert_ne!(
+            table_schema_generation(&[base.clone(), other.clone()]),
+            table_schema_generation(&[other, base])
+        );
+        assert_ne!(table_schema_generation(&[]), generation);
+    }
+
+    #[test]
+    fn draft_connection_validates_input_before_any_network_attempt() {
+        let mut blank_host = input("");
+        blank_host.host.clear();
+        assert!(matches!(
+            test_draft_connection(blank_host),
+            Err(ExplorerError::InvalidProfile)
+        ));
+
+        let mut zero_port = input("");
+        zero_port.port = 0;
+        assert!(matches!(
+            test_draft_connection(zero_port),
+            Err(ExplorerError::InvalidProfile)
+        ));
+
+        let mut blank_name = input("");
+        blank_name.name = "   ".to_owned();
+        assert!(matches!(
+            test_draft_connection(blank_name),
+            Err(ExplorerError::InvalidProfile)
+        ));
+
+        let mut oversized_folder = input("");
+        oversized_folder.folder = Some("f".repeat(129));
+        assert!(matches!(
+            test_draft_connection(oversized_folder),
+            Err(ExplorerError::InvalidProfile)
+        ));
     }
 }

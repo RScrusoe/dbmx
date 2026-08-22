@@ -3364,4 +3364,500 @@ mod tests {
         assert_eq!(error.to_string(), "table catalog cache entry is invalid");
         Ok(())
     }
+
+    #[test]
+    fn table_filters_codec_round_trips_operators_nulls_and_escapes() {
+        let filters = vec![
+            browse_filter("status", FilterOperator::Equal, Some("shipped")),
+            browse_filter("note", FilterOperator::NotEqual, Some("")),
+            browse_filter("region", FilterOperator::Contains, Some("us")),
+            browse_filter("amount", FilterOperator::GreaterThan, Some("100")),
+            browse_filter("amount", FilterOperator::GreaterOrEqual, Some("100")),
+            browse_filter("amount", FilterOperator::LessThan, Some("100")),
+            browse_filter("amount", FilterOperator::LessOrEqual, Some("100")),
+            browse_filter("deleted_at", FilterOperator::IsNull, None),
+            browse_filter("updated_at", FilterOperator::IsNotNull, None),
+            browse_filter(
+                "na\u{1}me",
+                FilterOperator::Contains,
+                Some("quote \" back \\ slash newline\n cr\r tab\t emoji 🎉 café"),
+            ),
+        ];
+        let decoded =
+            parse_table_filters(&encode_table_filters(&filters)).expect("encoded filters re-parse");
+        assert_eq!(decoded, filters);
+
+        let encoded =
+            encode_table_filters(&[browse_filter("a\u{1}b", FilterOperator::Equal, None)]);
+        assert_eq!(
+            encoded,
+            "[{\"column\":\"a\\u0001b\",\"operator\":\"equal\",\"value\":null}]"
+        );
+    }
+
+    #[test]
+    fn decode_table_filters_rejects_malformed_input() {
+        let malformed = [
+            "",
+            "[",
+            "[{]",
+            "[{}]",
+            "{\"column\":\"a\"}",
+            "[{\"column\":\"a\"}]",
+            "[{\"column\":\"a\",\"operator\":\"bogus\",\"value\":null}]",
+            "[{\"unknown\":1}]",
+            "[{\"column\":5,\"operator\":\"equal\",\"value\":null}]",
+            "[{\"column\":\"a\",\"operator\":\"equal\",\"value\":5}]",
+            "[{\"column\":\"a\",\"operator\":\"equal\",\"value\":null},]",
+            "[{\"column\":\"a\",\"operator\":\"equal\",\"value\":null}",
+        ];
+        for json in malformed {
+            assert!(
+                matches!(
+                    decode_table_filters(json),
+                    Err(PersistenceError::InvalidTableBrowsePreference)
+                ),
+                "expected clean rejection for {json:?}"
+            );
+        }
+        assert_eq!(
+            decode_table_filters("{\"oops\"}")
+                .expect_err("corrupt filters must fail")
+                .to_string(),
+            "table browse preference is invalid"
+        );
+    }
+
+    #[test]
+    fn cached_columns_codec_round_trips_field_combinations() {
+        let columns = vec![
+            cached_column("id", "bigint", false, "PRI", true),
+            cached_column("", "", true, "", false),
+            cached_column("café ☕", "varchar(\u{7})", true, "UNI \" \\", false),
+            cached_column("flag", "tinyint", false, "MUL", true),
+        ];
+        let decoded =
+            parse_cached_columns(&encode_cached_columns(&columns)).expect("columns re-parse");
+        assert_eq!(decoded, columns);
+        assert_eq!(encode_cached_columns(&[]), "[]");
+        assert_eq!(parse_cached_columns("[]").expect("empty list"), Vec::new());
+    }
+
+    #[test]
+    fn decode_cached_columns_rejects_malformed_input() {
+        let malformed = [
+            "",
+            "[",
+            "[{]",
+            "[{}]",
+            "[1]",
+            "[{\"name\":\"id\"}]",
+            "[{\"name\":\"id\",\"data_type\":\"int\",\"nullable\":\"yes\",\"column_key\":\"\",\"is_auto_increment\":false}]",
+            "[{\"name\":\"id\",\"data_type\":\"int\",\"nullable\":true,\"column_key\":\"\",\"is_auto_increment\":null}]",
+            "[{\"nam\":\"id\"}]",
+            "[{\"name\":\"id\",\"data_type\":\"int\",\"nullable\":true,\"column_key\":\"\",\"is_auto_increment\":false}",
+        ];
+        for json in malformed {
+            assert!(
+                matches!(
+                    decode_cached_columns(json),
+                    Err(PersistenceError::InvalidTableSchemaCache)
+                ),
+                "expected clean rejection for {json:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn string_list_codec_round_trips_empties_duplicates_and_specials() {
+        let lists = [
+            vec![],
+            vec![String::new()],
+            vec![String::new(), String::new()],
+            vec!["a".to_owned(), "a".to_owned(), "b".to_owned()],
+            vec!["quote \" back \\ slash\nnewline\rreturn\ttab\u{1}control 🎉 café".to_owned()],
+            vec!["/plain".to_owned()],
+        ];
+        for list in lists {
+            assert_eq!(
+                decode_string_list(&encode_string_list(&list)).expect("list re-parses"),
+                list
+            );
+        }
+    }
+
+    #[test]
+    fn decode_string_list_rejects_malformed_input_and_bad_escapes() {
+        let malformed = [
+            "",
+            "[",
+            "[,]",
+            "[\"a\",]",
+            "[\"a\" \"b\"]",
+            "[\"a\",1]",
+            "[null]",
+            "[\"a\\\"]",
+            "[\"a\\x\"]",
+            "[\"\\u12g4\"]",
+            "[\"\\ud83c\"]",
+        ];
+        for json in malformed {
+            assert!(
+                decode_string_list(json).is_err(),
+                "expected clean rejection for {json:?}"
+            );
+        }
+        assert_eq!(
+            decode_string_list("[\"\\ud83c\\udf89\"]").expect("surrogate pair decodes"),
+            vec!["🎉".to_owned()]
+        );
+    }
+
+    #[test]
+    fn decode_default_sort_rejects_corrupt_values_including_stored_rows(
+    ) -> Result<(), PersistenceError> {
+        assert_eq!(
+            decode_default_sort("ascending\u{1}created_at").expect("valid sort"),
+            TableSort {
+                column: "created_at".to_owned(),
+                direction: SortDirection::Ascending,
+            }
+        );
+        for corrupt in ["", "created_at", "sideways\u{1}created_at"] {
+            assert!(
+                matches!(
+                    decode_default_sort(corrupt),
+                    Err(PersistenceError::InvalidDefaultSort)
+                ),
+                "expected clean rejection for {corrupt:?}"
+            );
+        }
+
+        let mut store = PersistentStore::open_in_memory()?;
+        store.settings().write_default_sort(&TableSort {
+            column: "created_at".to_owned(),
+            direction: SortDirection::Descending,
+        })?;
+        store.connection().execute(
+            "UPDATE app_settings SET value = 'garbage' WHERE key = ?1",
+            [DEFAULT_SORT_SETTING_KEY],
+        )?;
+        assert!(matches!(
+            store.settings().read_default_sort(),
+            Err(PersistenceError::InvalidDefaultSort)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn table_browse_preferences_corrupt_rows_return_clean_errors() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+        store.table_browse_preferences().save(
+            profile.id(),
+            "tenant_a",
+            "orders",
+            &[browse_filter("status", FilterOperator::Equal, Some("open"))],
+            Some(&TableSort {
+                column: "created_at".to_owned(),
+                direction: SortDirection::Ascending,
+            }),
+        )?;
+
+        store.connection().execute(
+            "UPDATE table_browse_preferences SET filters_json = '[broken'",
+            [],
+        )?;
+        assert!(matches!(
+            store
+                .table_browse_preferences()
+                .load(profile.id(), "tenant_a", "orders"),
+            Err(PersistenceError::InvalidTableBrowsePreference)
+        ));
+
+        store.connection().execute(
+            "UPDATE table_browse_preferences SET filters_json = '[]', sort_direction = 'sideways'",
+            [],
+        )?;
+        assert!(matches!(
+            store
+                .table_browse_preferences()
+                .load(profile.id(), "tenant_a", "orders"),
+            Err(PersistenceError::InvalidTableBrowsePreference)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn table_browse_preferences_are_isolated_per_profile_database_and_table(
+    ) -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let first = recent_profile("profile-a");
+        let second = recent_profile("profile-b");
+        store
+            .connection_profiles()
+            .save(&first, &CleartextCredential::new(""))?;
+        store
+            .connection_profiles()
+            .save(&second, &CleartextCredential::new(""))?;
+
+        let first_filters = vec![browse_filter("status", FilterOperator::Equal, Some("open"))];
+        let second_filters = vec![browse_filter(
+            "region",
+            FilterOperator::Contains,
+            Some("us"),
+        )];
+        store.table_browse_preferences().save(
+            first.id(),
+            "tenant_a",
+            "orders",
+            &first_filters,
+            None,
+        )?;
+        store.table_browse_preferences().save(
+            second.id(),
+            "tenant_a",
+            "orders",
+            &second_filters,
+            None,
+        )?;
+
+        assert_eq!(
+            store
+                .table_browse_preferences()
+                .load(first.id(), "tenant_a", "orders")?
+                .expect("first preference")
+                .filters(),
+            first_filters.as_slice()
+        );
+        assert_eq!(
+            store
+                .table_browse_preferences()
+                .load(second.id(), "tenant_a", "orders")?
+                .expect("second preference")
+                .filters(),
+            second_filters.as_slice()
+        );
+        assert_eq!(
+            store
+                .table_browse_preferences()
+                .load(first.id(), "tenant_b", "orders")?,
+            None
+        );
+        assert_eq!(
+            store
+                .table_browse_preferences()
+                .load(first.id(), "tenant_a", "customers")?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn storage_mode_mappings_round_trip_every_variant() {
+        for (mode, stored) in [
+            (AccessMode::ReadOnly, "read_only"),
+            (AccessMode::ReadWrite, "read_write"),
+        ] {
+            assert_eq!(access_mode_to_storage(mode), stored);
+            assert_eq!(access_mode_from_storage(stored), Ok(mode));
+        }
+        for (mode, stored) in [
+            (TlsMode::Disabled, "disabled"),
+            (TlsMode::Preferred, "preferred"),
+            (TlsMode::Required, "required"),
+        ] {
+            assert_eq!(tls_mode_to_storage(mode), stored);
+            assert_eq!(tls_mode_from_storage(stored), Ok(mode));
+        }
+        for (direction, stored) in [
+            (SortDirection::Ascending, "ascending"),
+            (SortDirection::Descending, "descending"),
+        ] {
+            assert_eq!(sort_direction_to_storage(direction), stored);
+            assert_eq!(sort_direction_from_storage(stored), Ok(direction));
+        }
+        let operators = [
+            (FilterOperator::Contains, "contains"),
+            (FilterOperator::Equal, "equal"),
+            (FilterOperator::NotEqual, "not_equal"),
+            (FilterOperator::GreaterThan, "greater_than"),
+            (FilterOperator::GreaterOrEqual, "greater_or_equal"),
+            (FilterOperator::LessThan, "less_than"),
+            (FilterOperator::LessOrEqual, "less_or_equal"),
+            (FilterOperator::IsNull, "is_null"),
+            (FilterOperator::IsNotNull, "is_not_null"),
+        ];
+        for (operator, stored) in operators {
+            assert_eq!(filter_operator_to_storage(operator), stored);
+            assert_eq!(filter_operator_from_storage(stored), Some(operator));
+        }
+        assert!(access_mode_from_storage("admin").is_err());
+        assert!(tls_mode_from_storage("maybe").is_err());
+        assert!(sort_direction_from_storage("sideways").is_err());
+        assert_eq!(filter_operator_from_storage("regex"), None);
+    }
+
+    #[test]
+    fn connection_profiles_round_trip_read_write_mode_and_every_tls_mode(
+    ) -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let combinations = [
+            (TlsMode::Disabled, 3306),
+            (TlsMode::Preferred, 3307),
+            (TlsMode::Required, 3308),
+        ];
+        for (tls_mode, port) in combinations {
+            let profile = ConnectionProfile::new(
+                ConnectionProfileId::new(format!("rw-{port}")),
+                format!("Read write {tls_mode:?}"),
+                "db.example.test",
+                port,
+                "writer",
+                AccessMode::ReadWrite,
+                tls_mode,
+                Some("tenant_rw".to_owned()),
+            );
+            store
+                .connection_profiles()
+                .save(&profile, &CleartextCredential::new(""))?;
+            assert_eq!(
+                store.connection_profiles().read(profile.id())?,
+                Some(profile.clone())
+            );
+            assert_eq!(profile.access_mode(), AccessMode::ReadWrite);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn connection_profile_debug_output_omits_password() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = ConnectionProfile::new(
+            ConnectionProfileId::new("profile-debug"),
+            "Demo",
+            "db.example.test",
+            3306,
+            "reader",
+            AccessMode::ReadOnly,
+            TlsMode::Required,
+            None,
+        );
+        let password = CleartextCredential::new("debug-redaction-test-password");
+        store.connection_profiles().save(&profile, &password)?;
+        let listed = store.connection_profiles().list()?;
+        assert_eq!(listed, vec![profile.clone()]);
+        assert!(!format!("{profile:?}").contains(password.expose()));
+        assert!(!format!("{:?}", listed[0]).contains(password.expose()));
+        Ok(())
+    }
+
+    #[test]
+    fn recent_database_names_are_validated_across_all_invalid_shapes(
+    ) -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+
+        let max_length = "d".repeat(64);
+        store.recent_databases().record(profile.id(), &max_length)?;
+        assert_eq!(store.recent_databases().list(profile.id())?, [max_length]);
+
+        for invalid in ["", " ".repeat(65).as_str(), "db\u{0}name", "\tleading"] {
+            assert!(
+                matches!(
+                    store.recent_databases().record(profile.id(), invalid),
+                    Err(PersistenceError::InvalidRecentDatabase)
+                ),
+                "expected rejection for {invalid:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn migration_plan_rejects_duplicate_and_noncontiguous_versions() -> Result<(), PersistenceError>
+    {
+        let mut store = PersistentStore::open_in_memory()?;
+        for plan in [
+            [
+                Migration {
+                    version: 1,
+                    name: "first",
+                    sql: "SELECT 1;",
+                },
+                Migration {
+                    version: 1,
+                    name: "duplicate",
+                    sql: "SELECT 1;",
+                },
+            ],
+            [
+                Migration {
+                    version: 1,
+                    name: "first",
+                    sql: "SELECT 1;",
+                },
+                Migration {
+                    version: 3,
+                    name: "gap",
+                    sql: "SELECT 1;",
+                },
+            ],
+        ] {
+            assert!(matches!(
+                store.migrate(&plan),
+                Err(PersistenceError::InvalidMigrationPlan)
+            ));
+        }
+        assert_eq!(store.schema_version()?, CURRENT_SCHEMA_VERSION);
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_caches_distinguish_empty_lists_from_missing_entries() -> Result<(), PersistenceError>
+    {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+
+        assert_eq!(store.database_catalog_cache().read(profile.id())?, None);
+        store
+            .database_catalog_cache()
+            .write(profile.id(), &[], true)?;
+        assert_eq!(
+            store.database_catalog_cache().read(profile.id())?,
+            Some(CachedDatabaseCatalog {
+                databases: vec![],
+                has_more: true
+            })
+        );
+
+        assert_eq!(
+            store.table_catalog_cache().read(profile.id(), "tenant_a")?,
+            None
+        );
+        store
+            .table_catalog_cache()
+            .write(profile.id(), "tenant_a", &[], true)?;
+        assert_eq!(
+            store.table_catalog_cache().read(profile.id(), "tenant_a")?,
+            Some(CachedTableCatalog {
+                tables: vec![],
+                has_more: true
+            })
+        );
+        assert_eq!(
+            store.table_catalog_cache().read(profile.id(), "tenant_b")?,
+            None
+        );
+        Ok(())
+    }
 }
