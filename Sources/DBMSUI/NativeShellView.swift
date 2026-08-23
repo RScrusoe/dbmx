@@ -230,6 +230,13 @@ public struct NativeShellView: View {
             tableDetailMode = .browse
             cellInspector = nil
         }
+        .onChange(of: viewModel.rowDetailRowIndex) { _, rowIndex in
+            // ↑↓ walking inside the panel keeps the grid's own selection in
+            // lockstep so the highlight follows the inspected row.
+            guard let rowIndex else { return }
+            let target = IndexSet([rowIndex])
+            if selectedRowIndexes != target { selectedRowIndexes = target }
+        }
         .onChange(of: tableDetailMode) { _, mode in
             if mode == .overview { viewModel.loadTableOverview() }
         }
@@ -943,7 +950,14 @@ public struct NativeShellView: View {
                         sortColumn: viewModel.sortColumn,
                         sortDirection: viewModel.sortDirection,
                         onHeaderClick: { viewModel.cycleSort(column: $0) },
-                        onSelectionChange: { selectedRowIndexes = $0 },
+                        onSelectionChange: { selectedIndexes in
+                            selectedRowIndexes = selectedIndexes
+                            if selectedIndexes.count == 1, let single = selectedIndexes.first {
+                                viewModel.openRowDetail(at: single)
+                            } else if selectedIndexes.isEmpty {
+                                viewModel.closeRowDetail()
+                            }
+                        },
                         onContextMenu: { rows in
                             makeExportContextMenu(snapshot: snapshot, selectedRows: rows)
                         },
@@ -993,6 +1007,15 @@ public struct NativeShellView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .accessibilityIdentifier("live-table-grid")
                 }
+                .overlay(alignment: .trailing) {
+                    if viewModel.rowDetailRowIndex != nil {
+                        RowDetailPanelView(viewModel: viewModel, snapshot: snapshot)
+                            .padding(.vertical, 12)
+                            .padding(.trailing, 12)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
+                }
+                .animation(.easeOut(duration: 0.18), value: viewModel.rowDetailRowIndex)
             }
         case .loading:
             ContentUnavailableView("Loading table…", systemImage: "tablecells")

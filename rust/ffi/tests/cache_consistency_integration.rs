@@ -1993,3 +1993,101 @@ fn read_only_policy_blocks_writes_before_connecting_and_query_guard_blocks_inser
         .expect("reads stay allowed");
     assert_eq!(select_page.row_count, 3);
 }
+
+// ---------------------------------------------------------------------------
+// 10. Overview stats and indexes ride the durable schema cache
+// ---------------------------------------------------------------------------
+
+fn persisted_schema(
+    state_path: &str,
+    profile_id: &str,
+    database: &str,
+    table: &str,
+) -> Option<my_dbms_persistence::CachedTableSchema> {
+    PersistentStore::open_file(Path::new(state_path))
+        .expect("second store handle opens")
+        .table_schema_cache()
+        .read(&ConnectionProfileId::new(profile_id), database, table)
+        .expect("schema cache reads")
+}
+
+#[test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+fn overview_persists_stats_and_indexes_and_invalidation_clears_them() {
+    let env = mysql_env();
+    let (_state_dir, state_path) = state_dir();
+
+    let engine = open_engine(&state_path);
+    let profile_input = profile_input(
+        &env,
+        "overview-main",
+        Some(&env.database),
+        ProfileAccessMode::ReadWrite,
+    );
+    let profile = engine.save_profile(profile_input.clone()).expect("saves");
+
+    let overview = engine
+        .table_overview(
+            profile.id.clone(),
+            env.database.clone(),
+            "stats_kitchen".to_owned(),
+        )
+        .expect("overview fetches");
+
+    let persisted = persisted_schema(&state_path, &profile.id, &env.database, "stats_kitchen")
+        .expect("overview fetch must write the schema-cache row through");
+    assert!(!persisted.columns.is_empty());
+    let stats = persisted
+        .stats
+        .as_ref()
+        .expect("stats must persist alongside the overview");
+    assert_eq!(stats.engine.as_deref(), Some("InnoDB"));
+    assert_eq!(stats.charset.as_deref(), Some("utf8mb4"));
+    assert_eq!(stats.row_format.as_deref(), Some("Dynamic"));
+    assert!(stats.auto_increment_next.is_some());
+    assert_eq!(
+        persisted.indexes.len(),
+        overview.indexes.len(),
+        "every fetched index must persist"
+    );
+    let primary = persisted
+        .indexes
+        .iter()
+        .find(|index| index.is_primary)
+        .expect("primary key persists");
+    assert_eq!(primary.name, "PRIMARY");
+    assert!(primary.is_unique);
+
+    // Refresh-schema invalidates the whole row and rewrites columns-only.
+    engine
+        .refresh_table_schema(
+            profile.id.clone(),
+            env.database.clone(),
+            "stats_kitchen".to_owned(),
+        )
+        .expect("refresh works");
+    let after_refresh = persisted_schema(&state_path, &profile.id, &env.database, "stats_kitchen")
+        .expect("columns survive the refresh");
+    assert!(!after_refresh.columns.is_empty());
+    assert!(
+        after_refresh.stats.is_none() && after_refresh.indexes.is_empty(),
+        "refresh must clear stats and indexes with the row they shared"
+    );
+
+    // Repopulate, then a profile re-save must clear the row entirely.
+    engine
+        .table_overview(
+            profile.id.clone(),
+            env.database.clone(),
+            "stats_kitchen".to_owned(),
+        )
+        .expect("second overview fetches");
+    assert!(persisted_schema(&state_path, &profile.id, &env.database, "stats_kitchen").is_some());
+
+    engine.save_profile(profile_input).expect("re-save");
+    assert_eq!(
+        persisted_schema(&state_path, &profile.id, &env.database, "stats_kitchen"),
+        None,
+        "profile re-save must tear down its durable schema-cache rows"
+    );
+}

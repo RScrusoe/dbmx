@@ -1337,7 +1337,7 @@ private func isBitSet(_ bitmap: Data, _ bit: Int) -> Bool {
     return bitmap[bitmap.startIndex + byte] & (1 << (bit % 8)) != 0
 }
 
-private func explorerTableOverview(_ record: TableOverviewRecord, table: ExplorerTable) -> ExplorerTableOverview {
+func explorerTableOverview(_ record: TableOverviewRecord, table: ExplorerTable) -> ExplorerTableOverview {
     ExplorerTableOverview(
         table: table,
         columns: record.columns.map(explorerColumn),
@@ -1347,7 +1347,8 @@ private func explorerTableOverview(_ record: TableOverviewRecord, table: Explore
                 columns: $0.columns,
                 isUnique: $0.isUnique,
                 isPrimary: $0.isPrimary,
-                indexType: $0.indexType
+                indexType: $0.indexType,
+                cardinality: $0.cardinality
             )
         },
         stats: ExplorerTableStats(
@@ -1358,7 +1359,12 @@ private func explorerTableOverview(_ record: TableOverviewRecord, table: Explore
             dataLength: record.stats.dataLength,
             indexLength: record.stats.indexLength,
             createdAt: record.stats.createdAt,
-            updatedAt: record.stats.updatedAt
+            updatedAt: record.stats.updatedAt,
+            dataFree: record.stats.dataFree,
+            avgRowLength: record.stats.avgRowLength,
+            rowFormat: record.stats.rowFormat,
+            charset: record.stats.charset,
+            autoIncrementNext: record.stats.autoIncrementNext
         )
     )
 }

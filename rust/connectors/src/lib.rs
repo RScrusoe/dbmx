@@ -92,6 +92,9 @@ pub enum TableCellValue {
 }
 
 /// One complete index definition as reported by `information_schema`.
+///
+/// `cardinality` repeats per indexed column on the wire; it aggregates to the
+/// maximum non-NULL estimate across the index's rows.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TableIndexDescription {
     pub name: String,
@@ -99,6 +102,7 @@ pub struct TableIndexDescription {
     pub is_unique: bool,
     pub is_primary: bool,
     pub index_type: String,
+    pub cardinality: Option<u64>,
 }
 
 /// Table-level values from `information_schema.tables`.
@@ -115,6 +119,11 @@ pub struct TableStats {
     pub index_length: Option<u64>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    pub data_free: Option<u64>,
+    pub avg_row_length: Option<u64>,
+    pub row_format: Option<String>,
+    pub auto_increment_next: Option<u64>,
+    pub charset: Option<String>,
 }
 
 /// Bounded metadata used by the native table overview screen.
@@ -329,11 +338,14 @@ impl MySqlExplorer {
         validate_identifier(table, "table")?;
 
         let columns = self.describe_table(database, table).await?;
+        // CARDINALITY is one of information_schema's signed bigint columns
+        // (unlike TABLE_ROWS), so it must decode as i64 before widening,
+        // while SEQ_IN_INDEX arrives as INT UNSIGNED.
         let index_rows = tokio::time::timeout(
             QUERY_TIMEOUT,
-            sqlx::query_as::<_, (String, String, i64, String, i64)>(
+            sqlx::query_as::<_, (String, String, i64, String, u32, Option<i64>)>(
                 "SELECT CAST(index_name AS CHAR), CAST(column_name AS CHAR), non_unique, \
-                        CAST(index_type AS CHAR), seq_in_index \
+                        CAST(index_type AS CHAR), seq_in_index, cardinality \
                  FROM information_schema.statistics \
                  WHERE table_schema = ? AND table_name = ? \
                  ORDER BY index_name, seq_in_index",
@@ -354,25 +366,17 @@ impl MySqlExplorer {
 
         let row = tokio::time::timeout(
             QUERY_TIMEOUT,
-            sqlx::query_as::<
-                _,
-                (
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    Option<u64>,
-                    Option<u64>,
-                    Option<u64>,
-                    Option<String>,
-                    Option<String>,
-                ),
-            >(
-                "SELECT CAST(engine AS CHAR), CAST(table_collation AS CHAR), \
-                        CAST(table_comment AS CHAR), table_rows, \
-                        data_length, index_length, \
-                        CAST(create_time AS CHAR), CAST(update_time AS CHAR) \
-                 FROM information_schema.tables \
-                 WHERE table_schema = ? AND table_name = ? \
+            sqlx::query_as::<_, TableStatsRow>(
+                "SELECT CAST(t.engine AS CHAR), CAST(t.table_collation AS CHAR), \
+                        CAST(t.table_comment AS CHAR), t.table_rows, \
+                        t.data_length, t.index_length, t.data_free, t.avg_row_length, \
+                        CAST(t.row_format AS CHAR), t.auto_increment, \
+                        CAST(t.create_time AS CHAR), CAST(t.update_time AS CHAR), \
+                        CAST(c.character_set_name AS CHAR) \
+                 FROM information_schema.tables t \
+                 LEFT JOIN information_schema.collations c \
+                        ON c.collation_name = t.table_collation \
+                 WHERE t.table_schema = ? AND t.table_name = ? \
                  LIMIT 1",
             )
             .bind(database)
@@ -387,37 +391,7 @@ impl MySqlExplorer {
             operation: "describe table statistics",
         })?;
 
-        let stats = row.map_or_else(
-            || TableStats {
-                engine: None,
-                collation: None,
-                comment: None,
-                estimated_rows: None,
-                data_length: None,
-                index_length: None,
-                created_at: None,
-                updated_at: None,
-            },
-            |(
-                engine,
-                collation,
-                comment,
-                estimated_rows,
-                data_length,
-                index_length,
-                created_at,
-                updated_at,
-            )| TableStats {
-                engine,
-                collation,
-                comment,
-                estimated_rows,
-                data_length,
-                index_length,
-                created_at,
-                updated_at,
-            },
-        );
+        let stats = table_stats_from_row(row);
 
         Ok(TableOverview {
             columns,
@@ -1238,13 +1212,23 @@ fn column_descriptions(
         .collect()
 }
 
-fn group_index_rows(rows: Vec<(String, String, i64, String, i64)>) -> Vec<TableIndexDescription> {
+fn group_index_rows(
+    rows: Vec<(String, String, i64, String, u32, Option<i64>)>,
+) -> Vec<TableIndexDescription> {
     let mut indexes: Vec<TableIndexDescription> = Vec::new();
-    for (name, column, non_unique, index_type, _sequence) in rows {
+    for (name, column, non_unique, index_type, _sequence, cardinality) in rows {
         let is_primary = name.eq_ignore_ascii_case("PRIMARY");
         let is_unique = non_unique == 0;
+        let cardinality = cardinality.and_then(|value| u64::try_from(value).ok());
         if let Some(index) = indexes.iter_mut().find(|index| index.name == name) {
             index.columns.push(column);
+            if let Some(cardinality) = cardinality {
+                let aggregated = match index.cardinality {
+                    Some(existing) => existing.max(cardinality),
+                    None => cardinality,
+                };
+                index.cardinality = Some(aggregated);
+            }
         } else {
             indexes.push(TableIndexDescription {
                 name,
@@ -1252,10 +1236,79 @@ fn group_index_rows(rows: Vec<(String, String, i64, String, i64)>) -> Vec<TableI
                 is_unique,
                 is_primary,
                 index_type,
+                cardinality,
             });
         }
     }
     indexes
+}
+
+/// One raw `information_schema.tables` statistics row joined with its
+/// collation's character set. Every field stays optional because views and
+/// not-yet-analyzed tables report NULL.
+type TableStatsRow = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+    Option<String>,
+    Option<u64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn table_stats_from_row(row: Option<TableStatsRow>) -> TableStats {
+    row.map_or_else(
+        || TableStats {
+            engine: None,
+            collation: None,
+            comment: None,
+            estimated_rows: None,
+            data_length: None,
+            index_length: None,
+            created_at: None,
+            updated_at: None,
+            data_free: None,
+            avg_row_length: None,
+            row_format: None,
+            auto_increment_next: None,
+            charset: None,
+        },
+        |(
+            engine,
+            collation,
+            comment,
+            estimated_rows,
+            data_length,
+            index_length,
+            data_free,
+            avg_row_length,
+            row_format,
+            auto_increment_next,
+            created_at,
+            updated_at,
+            charset,
+        )| TableStats {
+            engine,
+            collation,
+            comment,
+            estimated_rows,
+            data_length,
+            index_length,
+            created_at,
+            updated_at,
+            data_free,
+            avg_row_length,
+            row_format,
+            auto_increment_next,
+            charset,
+        },
+    )
 }
 
 fn preview_projections(columns: &[ColumnDescription]) -> String {
@@ -2127,6 +2180,7 @@ mod tests {
                 0,
                 "BTREE".to_owned(),
                 1,
+                Some(40),
             ),
             (
                 "PRIMARY".to_owned(),
@@ -2134,6 +2188,7 @@ mod tests {
                 0,
                 "BTREE".to_owned(),
                 2,
+                Some(20),
             ),
             (
                 "idx_email".to_owned(),
@@ -2141,6 +2196,7 @@ mod tests {
                 0,
                 "BTREE".to_owned(),
                 1,
+                None,
             ),
         ]);
 
@@ -2149,9 +2205,86 @@ mod tests {
         assert!(indexes[0].is_primary);
         assert!(indexes[0].is_unique);
         assert_eq!(indexes[0].columns, ["tenant_id", "id"]);
+        assert_eq!(
+            indexes[0].cardinality,
+            Some(40),
+            "max of the per-column rows"
+        );
         assert_eq!(indexes[1].name, "idx_email");
         assert!(!indexes[1].is_primary);
         assert_eq!(indexes[1].columns, ["email"]);
+        assert_eq!(indexes[1].cardinality, None);
+    }
+
+    #[test]
+    fn index_cardinality_aggregates_max_of_non_null_values_and_tolerates_all_null() {
+        let indexes = group_index_rows(vec![
+            (
+                "idx_a".to_owned(),
+                "col_a".to_owned(),
+                1,
+                "BTREE".to_owned(),
+                1,
+                None,
+            ),
+            (
+                "idx_a".to_owned(),
+                "col_b".to_owned(),
+                1,
+                "BTREE".to_owned(),
+                2,
+                Some(7),
+            ),
+            (
+                "idx_b".to_owned(),
+                "col_c".to_owned(),
+                1,
+                "BTREE".to_owned(),
+                1,
+                Some(9),
+            ),
+            (
+                "idx_b".to_owned(),
+                "col_d".to_owned(),
+                1,
+                "BTREE".to_owned(),
+                2,
+                Some(4),
+            ),
+            (
+                "idx_b".to_owned(),
+                "col_e".to_owned(),
+                1,
+                "BTREE".to_owned(),
+                3,
+                Some(11),
+            ),
+        ]);
+        assert_eq!(indexes[0].cardinality, Some(7));
+        assert_eq!(indexes[1].cardinality, Some(11));
+
+        let all_null = group_index_rows(vec![
+            (
+                "idx_c".to_owned(),
+                "x".to_owned(),
+                1,
+                "BTREE".to_owned(),
+                1,
+                None,
+            ),
+            (
+                "idx_c".to_owned(),
+                "y".to_owned(),
+                1,
+                "BTREE".to_owned(),
+                2,
+                None,
+            ),
+        ]);
+        assert_eq!(
+            all_null[0].cardinality, None,
+            "an unanalyzed index must stay unreported instead of reporting zero"
+        );
     }
 
     #[test]
@@ -3720,6 +3853,7 @@ mod tests {
                 1,
                 "HASH".to_owned(),
                 1,
+                None,
             ),
             (
                 "PRIMARY".to_owned(),
@@ -3727,6 +3861,7 @@ mod tests {
                 0,
                 "BTREE".to_owned(),
                 1,
+                Some(3),
             ),
             (
                 "idx_a".to_owned(),
@@ -3734,6 +3869,7 @@ mod tests {
                 1,
                 "HASH".to_owned(),
                 2,
+                Some(5),
             ),
             (
                 "primary".to_owned(),
@@ -3741,6 +3877,7 @@ mod tests {
                 0,
                 "BTREE".to_owned(),
                 1,
+                Some(8),
             ),
         ]);
         assert_eq!(indexes.len(), 3);
@@ -3749,11 +3886,92 @@ mod tests {
         assert!(!indexes[0].is_unique);
         assert!(!indexes[0].is_primary);
         assert_eq!(indexes[0].index_type, "HASH");
+        assert_eq!(indexes[0].cardinality, Some(5));
+        assert_eq!(indexes[1].name, "PRIMARY");
+        assert_eq!(indexes[1].cardinality, Some(3));
         assert!(indexes[1].is_primary);
         assert!(indexes[1].is_unique);
         assert!(indexes[2].is_primary, "lowercase primary is still detected");
         assert_eq!(indexes[2].name, "primary");
+        assert_eq!(indexes[2].cardinality, Some(8));
         assert!(group_index_rows(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn stats_rows_map_every_field_and_missing_rows_stay_all_none() {
+        let full = super::table_stats_from_row(Some((
+            Some("InnoDB".to_owned()),
+            Some("utf8mb4_0900_ai_ci".to_owned()),
+            Some("tenant notes".to_owned()),
+            Some(12),
+            Some(16_384),
+            Some(4_096),
+            Some(0),
+            Some(128),
+            Some("Dynamic".to_owned()),
+            Some(13),
+            Some("2026-01-02 03:04:05".to_owned()),
+            None,
+            Some("utf8mb4".to_owned()),
+        )));
+        assert_eq!(
+            full,
+            super::TableStats {
+                engine: Some("InnoDB".to_owned()),
+                collation: Some("utf8mb4_0900_ai_ci".to_owned()),
+                comment: Some("tenant notes".to_owned()),
+                estimated_rows: Some(12),
+                data_length: Some(16_384),
+                index_length: Some(4_096),
+                created_at: Some("2026-01-02 03:04:05".to_owned()),
+                updated_at: None,
+                data_free: Some(0),
+                avg_row_length: Some(128),
+                row_format: Some("Dynamic".to_owned()),
+                auto_increment_next: Some(13),
+                charset: Some("utf8mb4".to_owned()),
+            }
+        );
+
+        let sparse = super::table_stats_from_row(Some((
+            Some("MEMORY".to_owned()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )));
+        assert_eq!(sparse.engine.as_deref(), Some("MEMORY"));
+        assert_eq!(sparse.charset, None, "a NULL collation yields no charset");
+        assert_eq!(sparse.auto_increment_next, None);
+        assert_eq!(sparse.row_format, None);
+
+        assert_eq!(
+            super::table_stats_from_row(None),
+            super::TableStats {
+                engine: None,
+                collation: None,
+                comment: None,
+                estimated_rows: None,
+                data_length: None,
+                index_length: None,
+                created_at: None,
+                updated_at: None,
+                data_free: None,
+                avg_row_length: None,
+                row_format: None,
+                auto_increment_next: None,
+                charset: None,
+            },
+            "a missing statistics row maps to an all-unreported snapshot"
+        );
     }
 
     #[test]

@@ -575,6 +575,7 @@ final class ExplorerViewModelTests: XCTestCase {
         XCTAssertEqual(overview.table, client.table)
         XCTAssertEqual(overview.indexes.first?.name, "PRIMARY")
         XCTAssertEqual(overview.stats.engine, "InnoDB")
+        XCTAssertEqual(overview.stats.totalSize, 5_120)
         XCTAssertEqual(viewModel.activeBrowseRequest, browseRequestBeforeOverview)
         XCTAssertEqual(viewModel.loadedSnapshot?.table, client.table)
     }

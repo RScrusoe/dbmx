@@ -16,7 +16,7 @@ use thiserror::Error;
 pub const COMPONENT_NAME: &str = "persistence";
 
 /// Latest schema owned by this crate.
-pub const CURRENT_SCHEMA_VERSION: u32 = 9;
+pub const CURRENT_SCHEMA_VERSION: u32 = 10;
 pub const MAX_RECENT_DATABASES_PER_PROFILE: usize = 5;
 const MAX_RECENT_DATABASES_PER_PROFILE_SQL: i64 = 5;
 
@@ -187,6 +187,12 @@ pub const APP_MIGRATIONS: &[Migration] = &[
                   cached_at INTEGER NOT NULL,
                   PRIMARY KEY(profile_id, database_name)
               );",
+    },
+    Migration {
+        version: 10,
+        name: "add overview stats and indexes to table schema cache",
+        sql: "ALTER TABLE table_schema_cache ADD COLUMN stats_json TEXT;
+              ALTER TABLE table_schema_cache ADD COLUMN indexes_json TEXT;",
     },
 ];
 
@@ -1273,6 +1279,45 @@ pub struct CachedColumn {
     pub is_auto_increment: bool,
 }
 
+/// One cached index definition, mirroring
+/// `my_dbms_connectors::TableIndexDescription`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CachedTableIndex {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub is_unique: bool,
+    pub is_primary: bool,
+    pub index_type: String,
+    pub cardinality: Option<u64>,
+}
+
+/// Cached table-level statistics, mirroring `my_dbms_connectors::TableStats`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CachedTableStats {
+    pub engine: Option<String>,
+    pub collation: Option<String>,
+    pub comment: Option<String>,
+    pub estimated_rows: Option<u64>,
+    pub data_length: Option<u64>,
+    pub index_length: Option<u64>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub data_free: Option<u64>,
+    pub avg_row_length: Option<u64>,
+    pub row_format: Option<String>,
+    pub auto_increment_next: Option<u64>,
+    pub charset: Option<String>,
+}
+
+/// One durable per-table schema-cache entry. Statistics and indexes ride the
+/// same row as the columns; both stay absent when only columns were written.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CachedTableSchema {
+    pub columns: Vec<CachedColumn>,
+    pub stats: Option<CachedTableStats>,
+    pub indexes: Vec<CachedTableIndex>,
+}
+
 /// Typed repository for the durable per-table column-metadata cache.
 ///
 /// Table schemas change rarely for this product's tenant databases, so a
@@ -1284,7 +1329,7 @@ pub struct TableSchemaCacheRepository<'a> {
 }
 
 impl TableSchemaCacheRepository<'_> {
-    /// Reads the cached columns for one table, or `None` on a cache miss.
+    /// Reads the cached schema for one table, or `None` on a cache miss.
     ///
     /// # Errors
     /// Returns a redacted error when the query fails or the stored row is corrupt.
@@ -1293,12 +1338,12 @@ impl TableSchemaCacheRepository<'_> {
         profile_id: &ConnectionProfileId,
         database_name: &str,
         table_name: &str,
-    ) -> Result<Option<Vec<CachedColumn>>, PersistenceError> {
+    ) -> Result<Option<CachedTableSchema>, PersistenceError> {
         let mut statement = self
             .store
             .connection
             .prepare(
-                "SELECT columns_json FROM table_schema_cache
+                "SELECT columns_json, stats_json, indexes_json FROM table_schema_cache
                  WHERE profile_id = ?1 AND database_name = ?2 AND table_name = ?3",
             )
             .map_err(PersistenceError::OperationFailed)?;
@@ -1307,14 +1352,11 @@ impl TableSchemaCacheRepository<'_> {
             .map_err(PersistenceError::OperationFailed)?;
         rows.next()
             .map_err(PersistenceError::OperationFailed)?
-            .map(|row| {
-                let columns_json: String = row.get(0).map_err(PersistenceError::OperationFailed)?;
-                decode_cached_columns(&columns_json)
-            })
+            .map(cached_table_schema_from_row)
             .transpose()
     }
 
-    /// Inserts or replaces the cached columns for one table.
+    /// Inserts or replaces the cached schema for one table.
     ///
     /// # Errors
     /// Returns [`PersistenceError::InvalidTableSchemaCache`] when
@@ -1325,27 +1367,34 @@ impl TableSchemaCacheRepository<'_> {
         profile_id: &ConnectionProfileId,
         database_name: &str,
         table_name: &str,
-        columns: &[CachedColumn],
+        schema: &CachedTableSchema,
     ) -> Result<(), PersistenceError> {
         validate_recent_database_name(database_name)
             .map_err(|_| PersistenceError::InvalidTableSchemaCache)?;
         validate_table_browse_table_name(table_name)
             .map_err(|_| PersistenceError::InvalidTableSchemaCache)?;
-        let columns_json = encode_cached_columns(columns);
+        let columns_json = encode_cached_columns(&schema.columns);
+        let stats_json = schema.stats.as_ref().map(encode_cached_table_stats);
+        let indexes_json = encode_cached_table_indexes(&schema.indexes);
         self.store
             .connection
             .execute(
                 "INSERT INTO table_schema_cache(
-                    profile_id, database_name, table_name, columns_json, cached_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                    profile_id, database_name, table_name,
+                    columns_json, stats_json, indexes_json, cached_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(profile_id, database_name, table_name) DO UPDATE SET
                     columns_json = excluded.columns_json,
+                    stats_json = excluded.stats_json,
+                    indexes_json = excluded.indexes_json,
                     cached_at = excluded.cached_at",
                 (
                     profile_id.as_str(),
                     database_name,
                     table_name,
                     columns_json,
+                    stats_json,
+                    indexes_json,
                     now_unix_seconds(),
                 ),
             )
@@ -1873,6 +1922,220 @@ fn decode_cached_columns(json: &str) -> Result<Vec<CachedColumn>, PersistenceErr
     parse_cached_columns(json).map_err(|JsonSyntaxError| PersistenceError::InvalidTableSchemaCache)
 }
 
+fn cached_table_schema_from_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<CachedTableSchema, PersistenceError> {
+    let columns_json: String = row.get(0).map_err(PersistenceError::OperationFailed)?;
+    let stats_json: Option<String> = row.get(1).map_err(PersistenceError::OperationFailed)?;
+    let indexes_json: Option<String> = row.get(2).map_err(PersistenceError::OperationFailed)?;
+    Ok(CachedTableSchema {
+        columns: decode_cached_columns(&columns_json)?,
+        stats: stats_json
+            .map(|json| decode_cached_table_stats(&json))
+            .transpose()?,
+        indexes: indexes_json
+            .map(|json| decode_cached_table_indexes(&json))
+            .transpose()?
+            .unwrap_or_default(),
+    })
+}
+
+fn encode_cached_table_stats(stats: &CachedTableStats) -> String {
+    let mut json = String::from("{");
+    push_json_optional_string_field(&mut json, "engine", stats.engine.as_ref());
+    push_json_optional_string_field(&mut json, "collation", stats.collation.as_ref());
+    push_json_optional_string_field(&mut json, "comment", stats.comment.as_ref());
+    push_json_optional_u64_field(&mut json, "estimated_rows", stats.estimated_rows);
+    push_json_optional_u64_field(&mut json, "data_length", stats.data_length);
+    push_json_optional_u64_field(&mut json, "index_length", stats.index_length);
+    push_json_optional_string_field(&mut json, "created_at", stats.created_at.as_ref());
+    push_json_optional_string_field(&mut json, "updated_at", stats.updated_at.as_ref());
+    push_json_optional_u64_field(&mut json, "data_free", stats.data_free);
+    push_json_optional_u64_field(&mut json, "avg_row_length", stats.avg_row_length);
+    push_json_optional_string_field(&mut json, "row_format", stats.row_format.as_ref());
+    push_json_optional_u64_field(&mut json, "auto_increment_next", stats.auto_increment_next);
+    push_json_optional_string_field(&mut json, "charset", stats.charset.as_ref());
+    json.push('}');
+    json
+}
+
+fn decode_cached_table_stats(json: &str) -> Result<CachedTableStats, PersistenceError> {
+    parse_cached_table_stats(json)
+        .map_err(|JsonSyntaxError| PersistenceError::InvalidTableSchemaCache)
+}
+
+fn parse_cached_table_stats(json: &str) -> Result<CachedTableStats, JsonSyntaxError> {
+    let mut reader = JsonReader::new(json);
+    reader.expect('{')?;
+    let mut engine = None;
+    let mut collation = None;
+    let mut comment = None;
+    let mut estimated_rows = None;
+    let mut data_length = None;
+    let mut index_length = None;
+    let mut created_at = None;
+    let mut updated_at = None;
+    let mut data_free = None;
+    let mut avg_row_length = None;
+    let mut row_format = None;
+    let mut auto_increment_next = None;
+    let mut charset = None;
+    loop {
+        let key = reader.read_string()?;
+        reader.expect(':')?;
+        match key.as_str() {
+            "engine" => engine = Some(reader.read_string_or_null()?),
+            "collation" => collation = Some(reader.read_string_or_null()?),
+            "comment" => comment = Some(reader.read_string_or_null()?),
+            "estimated_rows" => estimated_rows = Some(reader.read_u64_or_null()?),
+            "data_length" => data_length = Some(reader.read_u64_or_null()?),
+            "index_length" => index_length = Some(reader.read_u64_or_null()?),
+            "created_at" => created_at = Some(reader.read_string_or_null()?),
+            "updated_at" => updated_at = Some(reader.read_string_or_null()?),
+            "data_free" => data_free = Some(reader.read_u64_or_null()?),
+            "avg_row_length" => avg_row_length = Some(reader.read_u64_or_null()?),
+            "row_format" => row_format = Some(reader.read_string_or_null()?),
+            "auto_increment_next" => auto_increment_next = Some(reader.read_u64_or_null()?),
+            "charset" => charset = Some(reader.read_string_or_null()?),
+            _ => return Err(JsonSyntaxError),
+        }
+        match reader.peek_non_whitespace() {
+            Some(',') => reader.advance(),
+            Some('}') => break,
+            _ => return Err(JsonSyntaxError),
+        }
+    }
+    reader.expect('}')?;
+    Ok(CachedTableStats {
+        engine: engine.ok_or(JsonSyntaxError)?,
+        collation: collation.ok_or(JsonSyntaxError)?,
+        comment: comment.ok_or(JsonSyntaxError)?,
+        estimated_rows: estimated_rows.ok_or(JsonSyntaxError)?,
+        data_length: data_length.ok_or(JsonSyntaxError)?,
+        index_length: index_length.ok_or(JsonSyntaxError)?,
+        created_at: created_at.ok_or(JsonSyntaxError)?,
+        updated_at: updated_at.ok_or(JsonSyntaxError)?,
+        data_free: data_free.ok_or(JsonSyntaxError)?,
+        avg_row_length: avg_row_length.ok_or(JsonSyntaxError)?,
+        row_format: row_format.ok_or(JsonSyntaxError)?,
+        auto_increment_next: auto_increment_next.ok_or(JsonSyntaxError)?,
+        charset: charset.ok_or(JsonSyntaxError)?,
+    })
+}
+
+fn encode_cached_table_indexes(indexes: &[CachedTableIndex]) -> String {
+    let mut json = String::from("[");
+    for (index_position, index) in indexes.iter().enumerate() {
+        if index_position > 0 {
+            json.push(',');
+        }
+        json.push_str("{\"name\":");
+        push_json_string(&mut json, &index.name);
+        json.push_str(",\"columns\":");
+        json.push_str(&encode_string_list(&index.columns));
+        json.push_str(",\"is_unique\":");
+        json.push_str(if index.is_unique { "true" } else { "false" });
+        json.push_str(",\"is_primary\":");
+        json.push_str(if index.is_primary { "true" } else { "false" });
+        json.push_str(",\"index_type\":");
+        push_json_string(&mut json, &index.index_type);
+        json.push_str(",\"cardinality\":");
+        match index.cardinality {
+            Some(cardinality) => json.push_str(&cardinality.to_string()),
+            None => json.push_str("null"),
+        }
+        json.push('}');
+    }
+    json.push(']');
+    json
+}
+
+fn decode_cached_table_indexes(json: &str) -> Result<Vec<CachedTableIndex>, PersistenceError> {
+    parse_cached_table_indexes(json)
+        .map_err(|JsonSyntaxError| PersistenceError::InvalidTableSchemaCache)
+}
+
+fn parse_cached_table_indexes(json: &str) -> Result<Vec<CachedTableIndex>, JsonSyntaxError> {
+    let mut reader = JsonReader::new(json);
+    reader.expect('[')?;
+    let mut indexes = Vec::new();
+    if reader.peek_non_whitespace() == Some(']') {
+        reader.advance();
+        return Ok(indexes);
+    }
+    loop {
+        reader.expect('{')?;
+        let mut name = None;
+        let mut columns = None;
+        let mut is_unique = None;
+        let mut is_primary = None;
+        let mut index_type = None;
+        let mut cardinality = None;
+        loop {
+            let key = reader.read_string()?;
+            reader.expect(':')?;
+            match key.as_str() {
+                "name" => name = Some(reader.read_string()?),
+                "columns" => columns = Some(reader.read_string_list()?),
+                "is_unique" => is_unique = Some(reader.read_bool()?),
+                "is_primary" => is_primary = Some(reader.read_bool()?),
+                "index_type" => index_type = Some(reader.read_string()?),
+                "cardinality" => cardinality = Some(reader.read_u64_or_null()?),
+                _ => return Err(JsonSyntaxError),
+            }
+            match reader.peek_non_whitespace() {
+                Some(',') => reader.advance(),
+                Some('}') => break,
+                _ => return Err(JsonSyntaxError),
+            }
+        }
+        reader.expect('}')?;
+        indexes.push(CachedTableIndex {
+            name: name.ok_or(JsonSyntaxError)?,
+            columns: columns.ok_or(JsonSyntaxError)?,
+            is_unique: is_unique.ok_or(JsonSyntaxError)?,
+            is_primary: is_primary.ok_or(JsonSyntaxError)?,
+            index_type: index_type.ok_or(JsonSyntaxError)?,
+            cardinality: cardinality.ok_or(JsonSyntaxError)?,
+        });
+        match reader.peek_non_whitespace() {
+            Some(',') => reader.advance(),
+            Some(']') => {
+                reader.advance();
+                break;
+            }
+            _ => return Err(JsonSyntaxError),
+        }
+    }
+    Ok(indexes)
+}
+
+fn push_json_optional_string_field(json: &mut String, key: &str, value: Option<&String>) {
+    if !json.ends_with('{') {
+        json.push(',');
+    }
+    json.push('"');
+    json.push_str(key);
+    json.push_str("\":");
+    match value {
+        Some(value) => push_json_string(json, value),
+        None => json.push_str("null"),
+    }
+}
+
+fn push_json_optional_u64_field(json: &mut String, key: &str, value: Option<u64>) {
+    if !json.ends_with('{') {
+        json.push(',');
+    }
+    json.push('"');
+    json.push_str(key);
+    json.push_str("\":");
+    match value {
+        Some(value) => json.push_str(&value.to_string()),
+        None => json.push_str("null"),
+    }
+}
+
 fn parse_cached_columns(json: &str) -> Result<Vec<CachedColumn>, JsonSyntaxError> {
     let mut reader = JsonReader::new(json);
     reader.expect('[')?;
@@ -1938,25 +2201,7 @@ fn encode_string_list(values: &[String]) -> String {
 }
 
 fn decode_string_list(json: &str) -> Result<Vec<String>, JsonSyntaxError> {
-    let mut reader = JsonReader::new(json);
-    reader.expect('[')?;
-    let mut values = Vec::new();
-    if reader.peek_non_whitespace() == Some(']') {
-        reader.advance();
-        return Ok(values);
-    }
-    loop {
-        values.push(reader.read_string()?);
-        match reader.peek_non_whitespace() {
-            Some(',') => reader.advance(),
-            Some(']') => {
-                reader.advance();
-                break;
-            }
-            _ => return Err(JsonSyntaxError),
-        }
-    }
-    Ok(values)
+    JsonReader::new(json).read_string_list()
 }
 
 /// Marker error for malformed hand-rolled JSON. Callers map this to the
@@ -2071,6 +2316,46 @@ impl<'a> JsonReader<'a> {
         }
     }
 
+    fn read_u64_or_null(&mut self) -> Result<Option<u64>, JsonSyntaxError> {
+        if self.peek_non_whitespace() == Some('n') {
+            for expected in ['n', 'u', 'l', 'l'] {
+                if self.chars.next() != Some(expected) {
+                    return Err(JsonSyntaxError);
+                }
+            }
+            return Ok(None);
+        }
+        let mut digits = String::new();
+        while matches!(self.chars.peek(), Some(character) if character.is_ascii_digit()) {
+            digits.push(self.chars.next().ok_or(JsonSyntaxError)?);
+        }
+        if digits.is_empty() {
+            return Err(JsonSyntaxError);
+        }
+        digits.parse().map(Some).map_err(|_| JsonSyntaxError)
+    }
+
+    fn read_string_list(&mut self) -> Result<Vec<String>, JsonSyntaxError> {
+        self.expect('[')?;
+        let mut values = Vec::new();
+        if self.peek_non_whitespace() == Some(']') {
+            self.advance();
+            return Ok(values);
+        }
+        loop {
+            values.push(self.read_string()?);
+            match self.peek_non_whitespace() {
+                Some(',') => self.advance(),
+                Some(']') => {
+                    self.advance();
+                    break;
+                }
+                _ => return Err(JsonSyntaxError),
+            }
+        }
+        Ok(values)
+    }
+
     fn read_bool(&mut self) -> Result<bool, JsonSyntaxError> {
         match self.peek_non_whitespace() {
             Some('t') => {
@@ -2120,12 +2405,12 @@ mod tests {
             }]),
             Err(PersistenceError::InvalidMigrationPlan)
         ));
-        store.connection().pragma_update(None, "user_version", 10)?;
+        store.connection().pragma_update(None, "user_version", 11)?;
         assert!(matches!(
             store.migrate(APP_MIGRATIONS),
             Err(PersistenceError::UnsupportedSchema {
-                found: 10,
-                supported: 9
+                found: 11,
+                supported: 10
             })
         ));
         Ok(())
@@ -2888,6 +3173,53 @@ mod tests {
         }
     }
 
+    fn columns_only_schema(columns: &[CachedColumn]) -> CachedTableSchema {
+        CachedTableSchema {
+            columns: columns.to_vec(),
+            stats: None,
+            indexes: Vec::new(),
+        }
+    }
+
+    fn fixture_table_stats() -> CachedTableStats {
+        CachedTableStats {
+            engine: Some("InnoDB".to_owned()),
+            collation: Some("utf8mb4_0900_ai_ci".to_owned()),
+            comment: None,
+            estimated_rows: Some(6),
+            data_length: Some(16_384),
+            index_length: Some(32_768),
+            created_at: Some("2026-08-23 10:00:00".to_owned()),
+            updated_at: None,
+            data_free: Some(0),
+            avg_row_length: Some(128),
+            row_format: Some("Dynamic".to_owned()),
+            auto_increment_next: Some(7),
+            charset: Some("utf8mb4".to_owned()),
+        }
+    }
+
+    fn fixture_table_indexes() -> Vec<CachedTableIndex> {
+        vec![
+            CachedTableIndex {
+                name: "PRIMARY".to_owned(),
+                columns: ["id".to_owned()].to_vec(),
+                is_unique: true,
+                is_primary: true,
+                index_type: "BTREE".to_owned(),
+                cardinality: Some(6),
+            },
+            CachedTableIndex {
+                name: "idx_orders_grp".to_owned(),
+                columns: ["grp".to_owned(), "email".to_owned()].to_vec(),
+                is_unique: false,
+                is_primary: false,
+                index_type: "BTREE".to_owned(),
+                cardinality: None,
+            },
+        ]
+    }
+
     #[test]
     fn table_schema_cache_round_trips_columns() -> Result<(), PersistenceError> {
         let mut store = PersistentStore::open_in_memory()?;
@@ -2907,16 +3239,129 @@ mod tests {
             cached_column("id", "bigint", false, "PRI", true),
             cached_column("status", "varchar(32)", true, "", false),
         ];
-        store
-            .table_schema_cache()
-            .write(profile.id(), "tenant_a", "orders", &columns)?;
+        store.table_schema_cache().write(
+            profile.id(),
+            "tenant_a",
+            "orders",
+            &columns_only_schema(&columns),
+        )?;
 
         assert_eq!(
             store
                 .table_schema_cache()
                 .read(profile.id(), "tenant_a", "orders")?,
-            Some(columns)
+            Some(columns_only_schema(&columns))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn table_schema_cache_round_trips_stats_and_indexes_with_null_fields(
+    ) -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+
+        let schema = CachedTableSchema {
+            columns: vec![cached_column("id", "bigint", false, "PRI", true)],
+            stats: Some(fixture_table_stats()),
+            indexes: fixture_table_indexes(),
+        };
+        store
+            .table_schema_cache()
+            .write(profile.id(), "tenant_a", "orders", &schema)?;
+
+        assert_eq!(
+            store
+                .table_schema_cache()
+                .read(profile.id(), "tenant_a", "orders")?,
+            Some(schema),
+            "stats and indexes must survive the durable round trip"
+        );
+
+        let sparse = CachedTableSchema {
+            columns: vec![cached_column("id", "bigint", false, "PRI", true)],
+            stats: Some(CachedTableStats {
+                engine: None,
+                collation: None,
+                comment: None,
+                estimated_rows: None,
+                data_length: None,
+                index_length: None,
+                created_at: None,
+                updated_at: None,
+                data_free: None,
+                avg_row_length: None,
+                row_format: None,
+                auto_increment_next: None,
+                charset: None,
+            }),
+            indexes: Vec::new(),
+        };
+        store
+            .table_schema_cache()
+            .write(profile.id(), "tenant_a", "orders", &sparse)?;
+        assert_eq!(
+            store
+                .table_schema_cache()
+                .read(profile.id(), "tenant_a", "orders")?,
+            Some(sparse)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn table_schema_cache_rejects_corrupt_stats_and_indexes_json() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+        store.table_schema_cache().write(
+            profile.id(),
+            "tenant_a",
+            "orders",
+            &columns_only_schema(&[cached_column("id", "bigint", false, "PRI", true)]),
+        )?;
+
+        store
+            .with_transaction(|transaction| {
+                transaction.execute(
+                    "UPDATE table_schema_cache SET stats_json = '{\"engine\":' WHERE profile_id = ?1",
+                    [profile.id().as_str()],
+                )?;
+                Ok(())
+            })
+            .expect("corruption update applies");
+        assert!(
+            matches!(
+                store
+                    .table_schema_cache()
+                    .read(profile.id(), "tenant_a", "orders"),
+                Err(PersistenceError::InvalidTableSchemaCache)
+            ),
+            "malformed stats JSON must surface as a redacted invalid-entry error"
+        );
+
+        store
+            .with_transaction(|transaction| {
+                transaction.execute(
+                    "UPDATE table_schema_cache \
+                     SET stats_json = NULL, indexes_json = '[{\"name\":' \
+                     WHERE profile_id = ?1",
+                    [profile.id().as_str()],
+                )?;
+                Ok(())
+            })
+            .expect("second corruption update applies");
+        assert!(matches!(
+            store
+                .table_schema_cache()
+                .read(profile.id(), "tenant_a", "orders"),
+            Err(PersistenceError::InvalidTableSchemaCache)
+        ));
         Ok(())
     }
 
@@ -2932,12 +3377,16 @@ mod tests {
             profile.id(),
             "tenant_a",
             "orders",
-            &[cached_column("id", "bigint", false, "PRI", true)],
+            &columns_only_schema(&[cached_column("id", "bigint", false, "PRI", true)]),
         )?;
-        let second = vec![
-            cached_column("id", "bigint", false, "PRI", true),
-            cached_column("amount", "decimal(10,2)", true, "", false),
-        ];
+        let second = CachedTableSchema {
+            columns: vec![
+                cached_column("id", "bigint", false, "PRI", true),
+                cached_column("amount", "decimal(10,2)", true, "", false),
+            ],
+            stats: Some(fixture_table_stats()),
+            indexes: fixture_table_indexes(),
+        };
         store
             .table_schema_cache()
             .write(profile.id(), "tenant_a", "orders", &second)?;
@@ -2965,12 +3414,19 @@ mod tests {
         store
             .connection_profiles()
             .save(&profile, &CleartextCredential::new(""))?;
-        store.table_schema_cache().write(
-            profile.id(),
-            "tenant_a",
-            "orders",
-            &[cached_column("id", "bigint", false, "PRI", true)],
-        )?;
+        let full_row = CachedTableSchema {
+            columns: vec![cached_column("id", "bigint", false, "PRI", true)],
+            stats: Some(fixture_table_stats()),
+            indexes: fixture_table_indexes(),
+        };
+        store
+            .table_schema_cache()
+            .write(profile.id(), "tenant_a", "orders", &full_row)?;
+
+        assert!(store
+            .table_schema_cache()
+            .read(profile.id(), "tenant_a", "orders")?
+            .is_some_and(|cached| cached.stats.is_some() && !cached.indexes.is_empty()));
 
         assert!(store
             .table_schema_cache()
@@ -2979,7 +3435,8 @@ mod tests {
             store
                 .table_schema_cache()
                 .read(profile.id(), "tenant_a", "orders")?,
-            None
+            None,
+            "invalidation must clear columns, stats, and indexes together"
         );
         assert!(!store
             .table_schema_cache()
@@ -2994,18 +3451,16 @@ mod tests {
         store
             .connection_profiles()
             .save(&profile, &CleartextCredential::new(""))?;
-        store.table_schema_cache().write(
-            profile.id(),
-            "tenant_a",
-            "orders",
-            &[cached_column("id", "bigint", false, "PRI", true)],
-        )?;
-        store.table_schema_cache().write(
-            profile.id(),
-            "tenant_a",
-            "customers",
-            &[cached_column("id", "bigint", false, "PRI", true)],
-        )?;
+        let full_row = CachedTableSchema {
+            columns: vec![cached_column("id", "bigint", false, "PRI", true)],
+            stats: Some(fixture_table_stats()),
+            indexes: fixture_table_indexes(),
+        };
+        for table in ["orders", "customers"] {
+            store
+                .table_schema_cache()
+                .write(profile.id(), "tenant_a", table, &full_row)?;
+        }
 
         store
             .table_schema_cache()
@@ -3040,7 +3495,7 @@ mod tests {
                 profile.id(),
                 "tenant_a",
                 "orders",
-                &[cached_column("id", "bigint", false, "PRI", true)],
+                &columns_only_schema(&[cached_column("id", "bigint", false, "PRI", true)]),
             )?;
         }
 
@@ -3070,7 +3525,7 @@ mod tests {
                 profile.id(),
                 "tenant_a",
                 "  padded  ",
-                &[cached_column("id", "bigint", false, "PRI", true)],
+                &columns_only_schema(&[cached_column("id", "bigint", false, "PRI", true)]),
             )
             .expect_err("whitespace-padded table names must fail");
         assert_eq!(error.to_string(), "table schema cache entry is invalid");

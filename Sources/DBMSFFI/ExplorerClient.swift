@@ -186,13 +186,22 @@ public struct ExplorerTableIndex: Identifiable, Sendable, Equatable {
     public let isUnique: Bool
     public let isPrimary: Bool
     public let indexType: String
+    public let cardinality: UInt64?
 
-    public init(name: String, columns: [String], isUnique: Bool, isPrimary: Bool, indexType: String) {
+    public init(
+        name: String,
+        columns: [String],
+        isUnique: Bool,
+        isPrimary: Bool,
+        indexType: String,
+        cardinality: UInt64? = nil
+    ) {
         self.name = name
         self.columns = columns
         self.isUnique = isUnique
         self.isPrimary = isPrimary
         self.indexType = indexType
+        self.cardinality = cardinality
     }
     public var id: String { name }
 }
@@ -216,7 +225,8 @@ public struct ExplorerSQLCompletion: Sendable, Equatable, Hashable {
     }
 }
 
-public struct ExplorerTableStats: Sendable, Equatable {    public let engine: String?
+public struct ExplorerTableStats: Sendable, Equatable {
+    public let engine: String?
     public let collation: String?
     public let comment: String?
     public let estimatedRows: UInt64?
@@ -224,6 +234,11 @@ public struct ExplorerTableStats: Sendable, Equatable {    public let engine: St
     public let indexLength: UInt64?
     public let createdAt: String?
     public let updatedAt: String?
+    public let dataFree: UInt64?
+    public let avgRowLength: UInt64?
+    public let rowFormat: String?
+    public let charset: String?
+    public let autoIncrementNext: UInt64?
 
     public init(
         engine: String? = nil,
@@ -233,7 +248,12 @@ public struct ExplorerTableStats: Sendable, Equatable {    public let engine: St
         dataLength: UInt64? = nil,
         indexLength: UInt64? = nil,
         createdAt: String? = nil,
-        updatedAt: String? = nil
+        updatedAt: String? = nil,
+        dataFree: UInt64? = nil,
+        avgRowLength: UInt64? = nil,
+        rowFormat: String? = nil,
+        charset: String? = nil,
+        autoIncrementNext: UInt64? = nil
     ) {
         self.engine = engine
         self.collation = collation
@@ -243,6 +263,16 @@ public struct ExplorerTableStats: Sendable, Equatable {    public let engine: St
         self.indexLength = indexLength
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.dataFree = dataFree
+        self.avgRowLength = avgRowLength
+        self.rowFormat = rowFormat
+        self.charset = charset
+        self.autoIncrementNext = autoIncrementNext
+    }
+
+    public var totalSize: UInt64? {
+        guard let dataLength, let indexLength else { return nil }
+        return dataLength + indexLength
     }
 }
 

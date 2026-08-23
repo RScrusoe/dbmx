@@ -54,10 +54,18 @@ public struct TableOverviewView: View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 12)], spacing: 12) {
             OverviewStatCard(
                 title: "Estimated rows",
-                value: overview.stats.estimatedRows.map { $0.formatted() } ?? "—",
+                value: OverviewFormatting.count(overview.stats.estimatedRows),
                 detail: overview.stats.estimatedRows == nil ? "Not reported" : "Information schema estimate",
                 systemImage: "list.number"
             )
+            if overview.stats.autoIncrementNext != nil {
+                OverviewStatCard(
+                    title: "Auto-increment next",
+                    value: OverviewFormatting.count(overview.stats.autoIncrementNext),
+                    detail: "Next AUTO_INCREMENT value",
+                    systemImage: "increment"
+                )
+            }
             OverviewStatCard(
                 title: "Columns",
                 value: overview.columns.count.formatted(),
@@ -83,9 +91,19 @@ public struct TableOverviewView: View {
         OverviewSection(title: "Table properties", systemImage: "info.circle") {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), alignment: .leading)], alignment: .leading, spacing: 14) {
                 OverviewProperty(label: "Storage engine", value: overview.stats.engine)
-                OverviewProperty(label: "Collation", value: overview.stats.collation)
-                OverviewProperty(label: "Data size", value: formattedBytes(overview.stats.dataLength))
-                OverviewProperty(label: "Index size", value: formattedBytes(overview.stats.indexLength))
+                OverviewProperty(
+                    label: "Charset / collation",
+                    value: OverviewFormatting.characterSet(
+                        collation: overview.stats.collation,
+                        charset: overview.stats.charset
+                    )
+                )
+                OverviewProperty(label: "Row format", value: overview.stats.rowFormat)
+                OverviewProperty(label: "Data size", value: OverviewFormatting.bytes(overview.stats.dataLength))
+                OverviewProperty(label: "Index size", value: OverviewFormatting.bytes(overview.stats.indexLength))
+                OverviewProperty(label: "Total size", value: OverviewFormatting.bytes(overview.stats.totalSize))
+                OverviewProperty(label: "Avg row length", value: OverviewFormatting.bytes(overview.stats.avgRowLength))
+                OverviewProperty(label: "Data free (reclaimable)", value: OverviewFormatting.bytes(overview.stats.dataFree))
                 OverviewProperty(label: "Created", value: overview.stats.createdAt)
                 OverviewProperty(label: "Updated", value: overview.stats.updatedAt)
             }
@@ -153,6 +171,7 @@ public struct TableOverviewView: View {
                     Text("Name").frame(maxWidth: .infinity, alignment: .leading)
                     Text("Columns").frame(maxWidth: .infinity, alignment: .leading)
                     Text("Type").frame(width: 120, alignment: .leading)
+                    Text("Cardinality (est.)").frame(width: 150, alignment: .leading)
                 }
                 ForEach(overview.indexes) { index in
                     HStack(spacing: 12) {
@@ -176,6 +195,10 @@ public struct TableOverviewView: View {
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                             .frame(width: 120, alignment: .leading)
+                        Text(OverviewFormatting.count(index.cardinality))
+                            .font(.body.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 150, alignment: .leading)
                     }
                     .padding(.vertical, 8)
                     .overlay(alignment: .bottom) { Divider() }
@@ -183,11 +206,6 @@ public struct TableOverviewView: View {
             }
         }
         .accessibilityIdentifier("table-overview-indexes")
-    }
-
-    private func formattedBytes(_ value: UInt64?) -> String {
-        guard let value else { return "—" }
-        return ByteCountFormatter.string(fromByteCount: Int64(min(value, UInt64(Int64.max))), countStyle: .file)
     }
 }
 

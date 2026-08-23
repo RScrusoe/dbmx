@@ -18,9 +18,9 @@ use my_dbms_domain::{
     TlsMode,
 };
 use my_dbms_persistence::{
-    CachedColumn, CachedDatabaseCatalog, CachedTableCatalog, CleartextCredential,
-    ConnectionProfile, ConnectionProfileId, CredentialProfileId, PersistentStore, SettingKey,
-    SettingValue,
+    CachedColumn, CachedDatabaseCatalog, CachedTableCatalog, CachedTableIndex, CachedTableSchema,
+    CachedTableStats, CleartextCredential, ConnectionProfile, ConnectionProfileId,
+    CredentialProfileId, PersistentStore, SettingKey, SettingValue,
 };
 use tracing_subscriber::{
     filter::{LevelFilter, Targets},
@@ -225,6 +225,9 @@ pub struct TableIndexRecord {
     pub is_unique: bool,
     pub is_primary: bool,
     pub index_type: String,
+    /// `InnoDB` reports this as an estimate; it stays `None` until the server
+    /// has analyzed the table at least once.
+    pub cardinality: Option<u64>,
 }
 
 /// Table-level statistics and descriptive properties.
@@ -238,6 +241,12 @@ pub struct TableStatsRecord {
     pub index_length: Option<u64>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    pub data_free: Option<u64>,
+    pub avg_row_length: Option<u64>,
+    pub row_format: Option<String>,
+    pub charset: Option<String>,
+    /// The next value the auto-increment column will hand out.
+    pub auto_increment_next: Option<u64>,
 }
 
 /// Complete bounded metadata for one selected table.
@@ -1164,7 +1173,14 @@ impl ExplorerEngine {
                 .await
                 .map_err(|error| map_connector_error(&error))
         })?;
-        self.write_cached_columns(&profile_id, &database, &table, &overview.columns)?;
+        self.write_cached_schema(
+            &profile_id,
+            &database,
+            &table,
+            &overview.columns,
+            Some(&overview.stats),
+            &overview.indexes,
+        )?;
         Ok(table_overview_record(overview))
     }
 
@@ -1446,7 +1462,7 @@ impl ExplorerEngine {
                 .await
                 .map_err(|error| map_connector_error(&error))
         })?;
-        self.write_cached_columns(&profile_id, &database, &table, &columns)?;
+        self.write_cached_schema(&profile_id, &database, &table, &columns, None, &[])?;
         Ok(columns.into_iter().map(column_record).collect())
     }
 
@@ -1666,7 +1682,7 @@ impl ExplorerEngine {
                 .await
                 .map_err(|error| map_connector_error(&error))
         })?;
-        self.write_cached_columns(profile_id, database, table, &columns)?;
+        self.write_cached_schema(profile_id, database, table, &columns, None, &[])?;
         Ok(columns)
     }
 
@@ -1682,8 +1698,9 @@ impl ExplorerEngine {
             .read(&ConnectionProfileId::new(profile_id), database, table)
             .map_err(|_| ExplorerError::Persistence)
             .map(|cached| {
-                cached.map(|columns| {
-                    columns
+                cached.map(|schema| {
+                    schema
+                        .columns
                         .into_iter()
                         .map(column_description_from_cached)
                         .collect()
@@ -1691,15 +1708,20 @@ impl ExplorerEngine {
             })
     }
 
-    fn write_cached_columns(
+    fn write_cached_schema(
         &self,
         profile_id: &str,
         database: &str,
         table: &str,
         columns: &[ColumnDescription],
+        stats: Option<&TableStats>,
+        indexes: &[TableIndexDescription],
     ) -> Result<(), ExplorerError> {
-        let cached: Vec<CachedColumn> =
-            columns.iter().map(cached_column_from_description).collect();
+        let schema = CachedTableSchema {
+            columns: columns.iter().map(cached_column_from_description).collect(),
+            stats: stats.map(cached_table_stats),
+            indexes: indexes.iter().map(cached_table_index).collect(),
+        };
         let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
         store
             .table_schema_cache()
@@ -1707,7 +1729,7 @@ impl ExplorerEngine {
                 &ConnectionProfileId::new(profile_id),
                 database,
                 table,
-                &cached,
+                &schema,
             )
             .map_err(|_| ExplorerError::Persistence)
     }
@@ -1951,6 +1973,7 @@ fn table_index_record(index: TableIndexDescription) -> TableIndexRecord {
         is_unique: index.is_unique,
         is_primary: index.is_primary,
         index_type: index.index_type,
+        cardinality: index.cardinality,
     }
 }
 
@@ -1964,6 +1987,11 @@ fn table_stats_record(stats: TableStats) -> TableStatsRecord {
         index_length: stats.index_length,
         created_at: stats.created_at,
         updated_at: stats.updated_at,
+        data_free: stats.data_free,
+        avg_row_length: stats.avg_row_length,
+        row_format: stats.row_format,
+        charset: stats.charset,
+        auto_increment_next: stats.auto_increment_next,
     }
 }
 
@@ -1974,6 +2002,34 @@ fn cached_column_from_description(column: &ColumnDescription) -> CachedColumn {
         nullable: column.nullable,
         column_key: column.column_key.clone(),
         is_auto_increment: column.is_auto_increment,
+    }
+}
+fn cached_table_index(index: &TableIndexDescription) -> CachedTableIndex {
+    CachedTableIndex {
+        name: index.name.clone(),
+        columns: index.columns.clone(),
+        is_unique: index.is_unique,
+        is_primary: index.is_primary,
+        index_type: index.index_type.clone(),
+        cardinality: index.cardinality,
+    }
+}
+
+fn cached_table_stats(stats: &TableStats) -> CachedTableStats {
+    CachedTableStats {
+        engine: stats.engine.clone(),
+        collation: stats.collation.clone(),
+        comment: stats.comment.clone(),
+        estimated_rows: stats.estimated_rows,
+        data_length: stats.data_length,
+        index_length: stats.index_length,
+        created_at: stats.created_at.clone(),
+        updated_at: stats.updated_at.clone(),
+        data_free: stats.data_free,
+        avg_row_length: stats.avg_row_length,
+        row_format: stats.row_format.clone(),
+        auto_increment_next: stats.auto_increment_next,
+        charset: stats.charset.clone(),
     }
 }
 
@@ -2644,13 +2700,24 @@ mod tests {
                 column_key: "PRI".to_owned(),
                 is_auto_increment: true,
             }],
-            indexes: vec![my_dbms_connectors::TableIndexDescription {
-                name: "PRIMARY".to_owned(),
-                columns: vec!["id".to_owned()],
-                is_unique: true,
-                is_primary: true,
-                index_type: "BTREE".to_owned(),
-            }],
+            indexes: vec![
+                my_dbms_connectors::TableIndexDescription {
+                    name: "PRIMARY".to_owned(),
+                    columns: vec!["id".to_owned()],
+                    is_unique: true,
+                    is_primary: true,
+                    index_type: "BTREE".to_owned(),
+                    cardinality: Some(12),
+                },
+                my_dbms_connectors::TableIndexDescription {
+                    name: "idx_unanalyzed".to_owned(),
+                    columns: vec!["name".to_owned()],
+                    is_unique: false,
+                    is_primary: false,
+                    index_type: "BTREE".to_owned(),
+                    cardinality: None,
+                },
+            ],
             stats: my_dbms_connectors::TableStats {
                 engine: Some("InnoDB".to_owned()),
                 collation: Some("utf8mb4_0900_ai_ci".to_owned()),
@@ -2660,6 +2727,11 @@ mod tests {
                 index_length: Some(1_024),
                 created_at: None,
                 updated_at: None,
+                data_free: Some(0),
+                avg_row_length: Some(128),
+                row_format: Some("Dynamic".to_owned()),
+                auto_increment_next: Some(13),
+                charset: Some("utf8mb4".to_owned()),
             },
         };
 
@@ -2667,8 +2739,15 @@ mod tests {
 
         assert!(record.columns[0].is_auto_increment);
         assert_eq!(record.indexes[0].columns, ["id"]);
+        assert_eq!(record.indexes[0].cardinality, Some(12));
+        assert_eq!(record.indexes[1].cardinality, None);
         assert_eq!(record.stats.engine.as_deref(), Some("InnoDB"));
         assert_eq!(record.stats.estimated_rows, Some(12));
+        assert_eq!(record.stats.data_free, Some(0));
+        assert_eq!(record.stats.avg_row_length, Some(128));
+        assert_eq!(record.stats.row_format.as_deref(), Some("Dynamic"));
+        assert_eq!(record.stats.charset.as_deref(), Some("utf8mb4"));
+        assert_eq!(record.stats.auto_increment_next, Some(13));
     }
 
     #[test]
@@ -2907,7 +2986,7 @@ mod tests {
 
         let columns = fixture_columns();
         engine
-            .write_cached_columns(&profile.id, "tenant_a", "orders", &columns)
+            .write_cached_schema(&profile.id, "tenant_a", "orders", &columns, None, &[])
             .expect("cache write should succeed");
         assert_eq!(
             engine
@@ -2987,7 +3066,14 @@ mod tests {
         .expect("engine state should open");
         let profile = engine.save_profile(input("")).expect("profile saves");
         engine
-            .write_cached_columns(&profile.id, "tenant_a", "orders", &fixture_columns())
+            .write_cached_schema(
+                &profile.id,
+                "tenant_a",
+                "orders",
+                &fixture_columns(),
+                None,
+                &[],
+            )
             .expect("cache write should succeed");
         assert!(engine
             .read_cached_columns(&profile.id, "tenant_a", "orders")

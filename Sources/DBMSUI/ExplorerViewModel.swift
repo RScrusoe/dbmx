@@ -439,6 +439,7 @@ public final class ExplorerViewModel: ObservableObject {
         completeTableExportTask?.cancel()
         recentTablesSaveTask?.cancel()
         autoRefreshTimerTask?.cancel()
+        rowDetailResolutionTask?.cancel()
     }
 
     public var activeContext: ExplorerContextViewModel {
@@ -1392,6 +1393,107 @@ public final class ExplorerViewModel: ObservableObject {
         scratchpadRowSelectionRequest = nil
     }
 
+    // MARK: Row detail inspector
+
+    /// Page-relative index of the inspected row. Transient investigation
+    /// context: opening or walking reads only the retained snapshot and never
+    /// issues a database request.
+    @Published public private(set) var rowDetailRowIndex: Int?
+    /// Complete values resolved for the inspected row's truncated previews,
+    /// keyed by column index. Absent entries still show their preview.
+    @Published public private(set) var rowDetailResolvedCellValues: [Int: String] = [:]
+    private var rowDetailResolutionTask: Task<Void, Never>?
+    private var rowDetailResolutionGeneration = 0
+
+    public func openRowDetail(at rowIndex: Int) {
+        guard let snapshot = loadedSnapshot, snapshot.cells.indices.contains(rowIndex) else { return }
+        if rowDetailRowIndex != rowIndex {
+            cancelRowDetailResolution()
+            rowDetailResolvedCellValues = [:]
+        }
+        rowDetailRowIndex = rowIndex
+    }
+
+    public func closeRowDetail() {
+        cancelRowDetailResolution()
+        rowDetailResolvedCellValues = [:]
+        rowDetailRowIndex = nil
+    }
+
+    /// ↑↓ navigation within the retained page. Both ends clamp instead of
+    /// wrapping so repeated presses settle on the first or last visible row.
+    public func walkRowDetail(by delta: Int) {
+        guard
+            let current = rowDetailRowIndex,
+            let snapshot = loadedSnapshot,
+            !snapshot.cells.isEmpty
+        else { return }
+        let target = delta < 0
+            ? RowDetailModel.previousRowIndex(before: current, rowCount: snapshot.cells.count)
+            : RowDetailModel.nextRowIndex(after: current, rowCount: snapshot.cells.count)
+        openRowDetail(at: target ?? current)
+    }
+
+    /// Resolves the inspected row's truncated previews through the existing
+    /// PK-targeted bounded read. Only fields that are actually truncated are
+    /// read; a read failure degrades silently to the visible preview.
+    public func resolveTruncatedRowDetailFields() async {
+        guard
+            let rowIndex = rowDetailRowIndex,
+            let snapshot = loadedSnapshot,
+            snapshot.cells.indices.contains(rowIndex),
+            snapshot.columns.contains(where: \.isPrimaryKey)
+        else { return }
+        let targets = snapshot.columns.indices.filter { columnIndex in
+            rowDetailResolvedCellValues[columnIndex] == nil &&
+                snapshot.cells[rowIndex][columnIndex].isPreviewLikelyTruncated
+        }
+        guard !targets.isEmpty else { return }
+        cancelRowDetailResolution()
+        rowDetailResolutionGeneration &+= 1
+        let generation = rowDetailResolutionGeneration
+        let task = Task { [weak self] in
+            guard let self else { return }
+            for columnIndex in targets {
+                guard
+                    !Task.isCancelled,
+                    generation == self.rowDetailResolutionGeneration,
+                    self.rowDetailRowIndex == rowIndex,
+                    self.loadedSnapshot == snapshot
+                else { return }
+                do {
+                    let fullValue = try await self.readFullCellValue(row: rowIndex, column: columnIndex)
+                    guard
+                        !Task.isCancelled,
+                        generation == self.rowDetailResolutionGeneration,
+                        self.rowDetailRowIndex == rowIndex,
+                        self.loadedSnapshot == snapshot
+                    else { return }
+                    self.rowDetailResolvedCellValues[columnIndex] = fullValue
+                } catch {
+                    continue
+                }
+            }
+        }
+        rowDetailResolutionTask = task
+        await task.value
+    }
+
+    private func cancelRowDetailResolution() {
+        rowDetailResolutionGeneration &+= 1
+        rowDetailResolutionTask?.cancel()
+        rowDetailResolutionTask = nil
+    }
+
+    /// Any new page content invalidates a row identity the panel may hold.
+    /// Called from every snapshot-install path so no context change can leave
+    /// a stale panel behind.
+    private func resetRowDetailState() {
+        cancelRowDetailResolution()
+        rowDetailResolvedCellValues = [:]
+        rowDetailRowIndex = nil
+    }
+
     // MARK: Command palette
 
     @Published public private(set) var isCommandPalettePresented = false
@@ -1874,6 +1976,7 @@ public final class ExplorerViewModel: ObservableObject {
                 // The engine still holds this exact page and the UI already
                 // displays it: skip the FFI transfer and any state churn.
                 guard !Task.isCancelled else { return }
+                self.resetRowDetailState()
                 self.tableState = .loaded(retained)
                 return
             }
@@ -1925,6 +2028,7 @@ public final class ExplorerViewModel: ObservableObject {
     /// request produced both pages. The diff runs on the cooperative pool;
     /// only its small result crosses back to the main actor.
     private func installSnapshot(table: ExplorerTable, request: ExplorerTableBrowseRequest, snapshot: ExplorerTableSnapshot) {
+        resetRowDetailState()
         let previous = previousPageForDiff
         let diffBase = previous?.snapshot
         let canDiff = SnapshotDiffer.requestsMatch(
@@ -1994,6 +2098,7 @@ public final class ExplorerViewModel: ObservableObject {
         overviewTask?.cancel()
         cellUpdateGeneration &+= 1
         cellEditState = .idle
+        resetRowDetailState()
         selectedTable = nil
         tableState = .idle
         tableOverviewState = .idle
@@ -2012,6 +2117,7 @@ public final class ExplorerViewModel: ObservableObject {
 
     private func loadTableSession(table: ExplorerTable) {
         pageTask?.cancel()
+        resetRowDetailState()
         let sessionID = activeContext.id.uuidString
         pageTask = Task { [weak self, client] in
             guard let self else { return }

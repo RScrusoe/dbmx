@@ -379,6 +379,7 @@ async fn list_tables_returns_sorted_base_tables_only() {
             "export_heavy",
             "giant_cells",
             "no_pk",
+            "stats_kitchen",
             "types_kitchen",
             "weird names",
             "wide_rows",
@@ -460,6 +461,94 @@ async fn describe_composite_pk_reports_ordered_primary_key() {
     assert!(column_named(&columns, "note").nullable);
     assert!(column_named(&columns, "score").nullable);
     assert!(!column_named(&columns, "tenant_id").nullable);
+}
+
+/// `ANALYZE TABLE` runs out-of-band through its own pool: the explorer trait
+/// deliberately has no DDL path, and `InnoDB` leaves CARDINALITY NULL until the
+/// first analysis.
+async fn analyze_table(database: &str, table: &str) {
+    let username = env_or("MYSQL_TEST_USERNAME", "root");
+    let password = password();
+    let host = env_or("MYSQL_TEST_HOST", "127.0.0.1");
+    let options = sqlx::mysql::MySqlConnectOptions::new()
+        .host(&host)
+        .port(test_port())
+        .username(&username)
+        .password(&password)
+        .ssl_mode(sqlx::mysql::MySqlSslMode::Disabled);
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .expect("analysis pool connects");
+    let statement = format!("ANALYZE TABLE `{database}`.`{table}`");
+    sqlx::query(&statement)
+        .execute(&pool)
+        .await
+        .expect("analyze table succeeds");
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn table_overview_reports_rich_statistics_and_index_cardinality() {
+    let explorer = live_explorer().await;
+    analyze_table(FIXTURE_DB, "stats_kitchen").await;
+
+    let overview = explorer
+        .table_overview(FIXTURE_DB, "stats_kitchen")
+        .await
+        .expect("overview snapshot");
+
+    let stats = &overview.stats;
+    assert_eq!(stats.engine.as_deref(), Some("InnoDB"));
+    assert_eq!(stats.collation.as_deref(), Some("utf8mb4_0900_ai_ci"));
+    assert_eq!(stats.charset.as_deref(), Some("utf8mb4"));
+    assert_eq!(stats.row_format.as_deref(), Some("Dynamic"));
+    assert!(
+        stats.estimated_rows.unwrap_or(0) > 0,
+        "seeded rows must produce a positive estimate, got {:?}",
+        stats.estimated_rows
+    );
+    for (field, value) in [
+        ("data_length", stats.data_length),
+        ("index_length", stats.index_length),
+        ("data_free", stats.data_free),
+        ("avg_row_length", stats.avg_row_length),
+        ("auto_increment_next", stats.auto_increment_next),
+    ] {
+        assert!(value.is_some(), "{field} must be reported, got {value:?}");
+    }
+    assert!(stats.auto_increment_next.unwrap_or(0) > 1);
+
+    let find = |name: &str| {
+        overview
+            .indexes
+            .iter()
+            .find(|index| index.name == name)
+            .unwrap_or_else(|| panic!("missing index {name} in {:?}", overview.indexes))
+    };
+    assert_eq!(overview.indexes.len(), 4);
+    let primary = find("PRIMARY");
+    assert!(primary.is_primary && primary.is_unique);
+    assert_eq!(primary.columns, ["id"]);
+    let unique = find("uk_stats_email");
+    assert!(unique.is_unique && !unique.is_primary);
+    assert_eq!(unique.columns, ["email"]);
+    let plain = find("idx_stats_grp");
+    assert!(!plain.is_unique && !plain.is_primary);
+    assert_eq!(plain.columns, ["grp"]);
+    let composite = find("idx_stats_grp_email");
+    assert!(!composite.is_unique && !composite.is_primary);
+    assert_eq!(composite.columns, ["grp", "email"]);
+    for index in &overview.indexes {
+        assert_eq!(index.index_type, "BTREE", "index type for {}", index.name);
+        assert!(
+            index.cardinality.is_some(),
+            "analyzed index {} must report cardinality",
+            index.name
+        );
+    }
 }
 
 #[tokio::test]

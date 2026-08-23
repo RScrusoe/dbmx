@@ -142,6 +142,31 @@ VALUES ('test', '{"source": "seed", "enabled": true}'),
        ('other', NULL);
 
 -- ---------------------------------------------------------------------------
+-- stats_kitchen: rich-overview statistics fixture (F-067 / T-036). Four
+-- distinct indexes cover primary, unique, plain, and composite cardinality;
+-- InnoDB leaves CARDINALITY NULL until the first ANALYZE TABLE.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE stats_kitchen (
+    id      BIGINT       NOT NULL AUTO_INCREMENT,
+    email   VARCHAR(128) NOT NULL,
+    grp     INT          NOT NULL,
+    payload JSON         NULL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_stats_email (email),
+    KEY idx_stats_grp (grp),
+    KEY idx_stats_grp_email (grp, email)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+INSERT INTO stats_kitchen (email, grp, payload) VALUES
+    ('alpha@example.test',   1, '{"kind": "a", "total": 1}'),
+    ('beta@example.test',    1, NULL),
+    ('gamma@example.test',   2, '{"kind": "b"}'),
+    ('delta@example.test',   2, '[1, 2, 3]'),
+    ('epsilon@example.test', 3, NULL),
+    ('zeta@example.test',    3, '{"nested": {"ok": true}}');
+
+-- ---------------------------------------------------------------------------
 -- export_heavy: >10k-row fixture proving no read path can load an unbounded
 -- result set. Two small recursive sequences cross-joined stay far below
 -- cte_max_recursion_depth (1000); ORDER BY pins id = n so pagination
