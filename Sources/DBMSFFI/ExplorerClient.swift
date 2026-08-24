@@ -538,6 +538,18 @@ public struct ExplorerTableFilter: Sendable, Equatable, Hashable {
     }
 }
 
+/// A table's durable last-used filters and sort, restored on fresh opens so
+/// previously applied browse state survives relaunches.
+public struct ExplorerTableBrowsePreference: Sendable, Equatable {
+    public let filters: [ExplorerTableFilter]
+    public let sort: ExplorerTableSort?
+
+    public init(filters: [ExplorerTableFilter], sort: ExplorerTableSort?) {
+        self.filters = filters
+        self.sort = sort
+    }
+}
+
 /// One complete, cacheable browse request. Changing any value produces a
 /// distinct immutable page and never reuses rows from a different query.
 public struct ExplorerTableBrowseRequest: Sendable, Equatable, Hashable {
@@ -850,6 +862,19 @@ public protocol ExplorerClient: Sendable {
     /// Persists one durable, non-secret application setting. Callers batch
     /// writes off the UI path.
     func writeAppSetting(key: String, value: String) async throws
+    /// Loads the durable last-used filters and sort saved for one table.
+    func readTableBrowsePreference(
+        profileID: String,
+        database: String,
+        table: String
+    ) async throws -> ExplorerTableBrowsePreference?
+    /// Replaces the durable last-used filters and sort for one table.
+    func saveTableBrowsePreference(
+        profileID: String,
+        database: String,
+        table: String,
+        preference: ExplorerTableBrowsePreference
+    ) async throws
 }
 
 public extension ExplorerClient {
@@ -951,4 +976,17 @@ public extension ExplorerClient {
     func readAppSetting(key: String) async throws -> String? { nil }
 
     func writeAppSetting(key: String, value: String) async throws {}
+
+    func readTableBrowsePreference(
+        profileID: String,
+        database: String,
+        table: String
+    ) async throws -> ExplorerTableBrowsePreference? { nil }
+
+    func saveTableBrowsePreference(
+        profileID: String,
+        database: String,
+        table: String,
+        preference: ExplorerTableBrowsePreference
+    ) async throws {}
 }

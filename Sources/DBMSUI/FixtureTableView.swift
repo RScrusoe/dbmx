@@ -235,7 +235,7 @@ public struct TableGridView: NSViewRepresentable {
                 gridCell.wantsLayer = true
                 gridCell.layer?.backgroundColor = nil
             }
-            let isChangedCell = diff?.changedCells.contains { $0.row == row && $0.column == columnIndex } ?? false
+            let isChangedCell = diff?.changedCellSet.contains(SnapshotDiffCell(row: row, column: columnIndex)) ?? false
             textField.textColor = isChangedCell ? .systemGreen : .labelColor
             textField.font = isChangedCell ? .boldSystemFont(ofSize: NSFont.systemFontSize) : .systemFont(ofSize: NSFont.systemFontSize)
             gridCell.onDoubleClick = { [weak self] in
@@ -382,7 +382,7 @@ public struct TableGridView: NSViewRepresentable {
             displayGeneration: Int = 0,
             tableView: NSTableView
         ) {
-            let snapshotChanged = self.snapshot != snapshot
+            let snapshotChanged = !snapshot.isSameRenderedPage(as: self.snapshot)
             let diffChanged = self.diff != diff
             if self.snapshot.columns != snapshot.columns {
                 for column in tableView.tableColumns {

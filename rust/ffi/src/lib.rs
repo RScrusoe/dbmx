@@ -20,7 +20,7 @@ use my_dbms_domain::{
 use my_dbms_persistence::{
     CachedColumn, CachedDatabaseCatalog, CachedTableCatalog, CachedTableIndex, CachedTableSchema,
     CachedTableStats, CleartextCredential, ConnectionProfile, ConnectionProfileId,
-    CredentialProfileId, PersistentStore, SettingKey, SettingValue,
+    CredentialProfileId, PersistentStore, SettingKey, SettingValue, TableBrowsePreference,
 };
 use tracing_subscriber::{
     filter::{LevelFilter, Targets},
@@ -357,6 +357,16 @@ pub struct TableBrowseInput {
     pub default_sort: Option<TableSortInput>,
 }
 
+/// A table's durable last-used filters and sort.
+///
+/// Navigation preference only: restored on fresh table opens so previously
+/// debugged filters survive relaunches. Never contains credentials or rows.
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct TableBrowsePreferenceRecord {
+    pub filters: Vec<TableFilterInput>,
+    pub sort: Option<TableSortInput>,
+}
+
 /// One bounded page for the table grid.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct TablePageRecord {
@@ -491,10 +501,39 @@ pub struct ExplorerEngine {
     store: Mutex<PersistentStore>,
     explorers: Mutex<HashMap<String, MySqlExplorer>>,
     table_sessions: Mutex<TableSessionCache>,
+    /// Process-lifetime memo of per-table column metadata. The durable `SQLite`
+    /// schema cache already avoids the network query, but re-reading it (`SQLite`
+    /// round trip + JSON decode under the global store mutex) on every page
+    /// fetch is pure repetition; schemas rarely change within a session.
+    ///
+    /// Entries are coherent across engines and processes through
+    /// [`SchemaMemo::data_version`]: when another connection commits to the
+    /// shared store file, the whole memo is discarded before its next use.
+    schema_memo: Mutex<SchemaMemo>,
     runtime: tokio::runtime::Runtime,
 }
 
 const TABLE_SESSION_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+type SchemaMemoKey = (String, String, String);
+type SchemaMemoValue = Arc<Vec<ColumnDescription>>;
+
+/// In-process column-metadata memo plus the store epoch it is valid for.
+///
+/// `data_version` is `PRAGMA data_version` as seen by this engine's own
+/// connection; `SQLite` bumps it when some *other* connection commits to the
+/// same database file. A mismatch therefore means an external write (another
+/// engine or process) may have replaced cached schema rows, so every entry
+/// must be dropped before it can mask fresher durable data.
+#[derive(Default)]
+struct SchemaMemo {
+    data_version: i64,
+    entries: HashMap<SchemaMemoKey, SchemaMemoValue>,
+}
+
+/// Upper bound for the in-process column-metadata memo. Clearing wholesale on
+/// overflow keeps the code simple; entries are small and cheaply rebuilt.
+const SCHEMA_MEMO_MAX_ENTRIES: usize = 2048;
 
 /// Completion resolves columns for at most this many referenced tables per
 /// request, keeping the worst case bounded for wide statements.
@@ -792,6 +831,7 @@ impl ExplorerEngine {
             store: Mutex::new(store),
             explorers: Mutex::new(HashMap::new()),
             table_sessions: Mutex::new(TableSessionCache::default()),
+            schema_memo: Mutex::new(SchemaMemo::default()),
             runtime,
         });
         tracing::info!(
@@ -1097,6 +1137,111 @@ impl ExplorerEngine {
             .map_err(|_| ExplorerError::Persistence)
     }
 
+    /// Loads the durable last-used filters and sort saved for one table.
+    ///
+    /// Navigation preference only: no catalog metadata, rows, or credentials
+    /// cross this boundary and stored values are never logged.
+    pub fn read_table_browse_preference(
+        &self,
+        profile_id: String,
+        database: String,
+        table: String,
+    ) -> Result<Option<TableBrowsePreferenceRecord>, ExplorerError> {
+        let started = Instant::now();
+        tracing::info!(event = "table_browse_preference_read", phase = "start");
+        validate_profile_id(&profile_id)?;
+        validate_database_name(&database)?;
+        validate_table_name(&table)?;
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        if store
+            .connection_profiles()
+            .read(&ConnectionProfileId::new(&profile_id))
+            .map_err(|_| ExplorerError::Persistence)?
+            .is_none()
+        {
+            return Err(ExplorerError::ProfileNotFound);
+        }
+        let result = store
+            .table_browse_preferences()
+            .load(&ConnectionProfileId::new(profile_id), &database, &table)
+            .map_err(|_| ExplorerError::Persistence)
+            .map(|preference| preference.as_ref().map(table_browse_preference_record));
+        match &result {
+            Ok(preference) => tracing::info!(
+                event = "table_browse_preference_read",
+                phase = "end",
+                outcome = "success",
+                elapsed_ms = elapsed_ms(started),
+                present = preference.is_some()
+            ),
+            Err(error) => tracing::error!(
+                event = "table_browse_preference_read",
+                phase = "end",
+                outcome = "failure",
+                elapsed_ms = elapsed_ms(started),
+                error_kind = explorer_error_kind(error)
+            ),
+        }
+        result
+    }
+
+    /// Replaces the durable last-used filters and sort for one table.
+    pub fn save_table_browse_preference(
+        &self,
+        profile_id: String,
+        database: String,
+        table: String,
+        preference: TableBrowsePreferenceRecord,
+    ) -> Result<(), ExplorerError> {
+        let started = Instant::now();
+        tracing::info!(event = "table_browse_preference_save", phase = "start");
+        validate_profile_id(&profile_id)?;
+        validate_database_name(&database)?;
+        validate_table_name(&table)?;
+        let filters: Vec<TableFilter> = preference
+            .filters
+            .into_iter()
+            .map(table_filter_from_input)
+            .collect();
+        let sort = preference.sort.map(table_sort_from_input);
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        if store
+            .connection_profiles()
+            .read(&ConnectionProfileId::new(&profile_id))
+            .map_err(|_| ExplorerError::Persistence)?
+            .is_none()
+        {
+            return Err(ExplorerError::ProfileNotFound);
+        }
+        let result = store
+            .table_browse_preferences()
+            .save(
+                &ConnectionProfileId::new(profile_id),
+                &database,
+                &table,
+                &filters,
+                sort.as_ref(),
+            )
+            .map_err(|_| ExplorerError::Persistence);
+        match &result {
+            Ok(()) => tracing::info!(
+                event = "table_browse_preference_save",
+                phase = "end",
+                outcome = "success",
+                elapsed_ms = elapsed_ms(started),
+                count = filters.len()
+            ),
+            Err(error) => tracing::error!(
+                event = "table_browse_preference_save",
+                phase = "end",
+                outcome = "failure",
+                elapsed_ms = elapsed_ms(started),
+                error_kind = explorer_error_kind(error)
+            ),
+        }
+        result
+    }
+
     /// Lists a bounded table catalog without persisting the result.
     pub fn list_tables(
         &self,
@@ -1156,7 +1301,7 @@ impl ExplorerEngine {
     ) -> Result<Vec<TableColumnRecord>, ExplorerError> {
         let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
         let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
-        Ok(columns.into_iter().map(column_record).collect())
+        Ok(columns.iter().cloned().map(column_record).collect())
     }
 
     /// Fetches one bounded table metadata snapshot for the native overview.
@@ -1181,6 +1326,11 @@ impl ExplorerEngine {
             Some(&overview.stats),
             &overview.indexes,
         )?;
+        self.schema_memo
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?
+            .entries
+            .remove(&(profile_id, database, table));
         Ok(table_overview_record(overview))
     }
 
@@ -1254,8 +1404,8 @@ impl ExplorerEngine {
                         table: reference.table,
                         alias: reference.alias,
                         columns: columns
-                            .into_iter()
-                            .map(|column| (column.name, column.data_type))
+                            .iter()
+                            .map(|column| (column.name.clone(), column.data_type.clone()))
                             .collect(),
                     });
                 }
@@ -1434,7 +1584,7 @@ impl ExplorerEngine {
         };
         self.runtime.block_on(async {
             explorer
-                .fetch_page_with_columns(&database, &table, &columns, &request)
+                .fetch_page_with_columns(&database, &table, columns.as_slice(), &request)
                 .await
                 .map(|page| table_page_record(page, pool_reused, connection_ms))
                 .map_err(|error| map_connector_error(&error))
@@ -1544,7 +1694,7 @@ impl ExplorerEngine {
         let request = browse_request(input);
         self.runtime.block_on(async {
             explorer
-                .fetch_page_with_columns(database, table, &columns, &request)
+                .fetch_page_with_columns(database, table, columns.as_slice(), &request)
                 .await
                 .map(|page| table_page_record(page, pool_reused, connection_ms))
                 .map_err(|error| map_connector_error(&error))
@@ -1623,6 +1773,11 @@ impl ExplorerEngine {
             .lock()
             .map_err(|_| ExplorerError::Initialization)?
             .remove_profile(profile_id);
+        self.schema_memo
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?
+            .entries
+            .retain(|(memo_profile, _, _), _| memo_profile != profile_id);
         Ok(())
     }
 
@@ -1663,27 +1818,69 @@ impl ExplorerEngine {
             .map(|profile| profile.default_database().map(ToOwned::to_owned))
     }
 
-    /// Returns the columns for one table, preferring the durable schema
-    /// cache. On a cache miss, fetches fresh columns from `explorer` and
-    /// writes them through to the cache before returning.
+    /// Returns the columns for one table, preferring the in-process memo and
+    /// then the durable schema cache. On a cache miss, fetches fresh columns
+    /// from `explorer` and writes them through to the cache before returning.
     fn columns_for_table(
         &self,
         profile_id: &str,
         database: &str,
         table: &str,
         explorer: &MySqlExplorer,
-    ) -> Result<Vec<ColumnDescription>, ExplorerError> {
-        if let Some(columns) = self.read_cached_columns(profile_id, database, table)? {
-            return Ok(columns);
+    ) -> Result<Arc<Vec<ColumnDescription>>, ExplorerError> {
+        let key = (profile_id.to_owned(), database.to_owned(), table.to_owned());
+        {
+            let mut memo = self
+                .schema_memo
+                .lock()
+                .map_err(|_| ExplorerError::Initialization)?;
+            self.refresh_schema_memo_epoch(&mut memo)?;
+            if let Some(columns) = memo.entries.get(&key).cloned() {
+                return Ok(columns);
+            }
         }
-        let columns = self.runtime.block_on(async {
-            explorer
-                .describe_table(database, table)
-                .await
-                .map_err(|error| map_connector_error(&error))
-        })?;
-        self.write_cached_schema(profile_id, database, table, &columns, None, &[])?;
+        let columns = Arc::new(
+            if let Some(columns) = self.read_cached_columns(profile_id, database, table)? {
+                columns
+            } else {
+                let fetched = self.runtime.block_on(async {
+                    explorer
+                        .describe_table(database, table)
+                        .await
+                        .map_err(|error| map_connector_error(&error))
+                })?;
+                self.write_cached_schema(profile_id, database, table, &fetched, None, &[])?;
+                fetched
+            },
+        );
+        let mut memo = self
+            .schema_memo
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?;
+        if memo.entries.len() >= SCHEMA_MEMO_MAX_ENTRIES {
+            memo.entries.clear();
+        }
+        memo.entries.insert(key, Arc::clone(&columns));
         Ok(columns)
+    }
+
+    /// Discards every memoized schema entry when another connection has
+    /// committed to the shared store since the memo was last validated.
+    /// Own writes never bump this connection's `PRAGMA data_version`, so the
+    /// check is free of churn for this engine's own write-throughs; those are
+    /// handled by explicit invalidation instead.
+    fn refresh_schema_memo_epoch(&self, memo: &mut SchemaMemo) -> Result<(), ExplorerError> {
+        let data_version = {
+            let store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+            store
+                .data_version()
+                .map_err(|_| ExplorerError::Persistence)?
+        };
+        if memo.data_version != data_version {
+            memo.entries.clear();
+            memo.data_version = data_version;
+        }
+        Ok(())
     }
 
     fn read_cached_columns(
@@ -1740,6 +1937,11 @@ impl ExplorerEngine {
         database: &str,
         table: &str,
     ) -> Result<(), ExplorerError> {
+        self.schema_memo
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?
+            .entries
+            .remove(&(profile_id.to_owned(), database.to_owned(), table.to_owned()));
         let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
         store
             .table_schema_cache()
@@ -1930,6 +2132,14 @@ fn validate_database_name(database: &str) -> Result<(), ExplorerError> {
     }
 }
 
+fn validate_table_name(table: &str) -> Result<(), ExplorerError> {
+    if table.is_empty() || table.len() > 64 || table.contains('\0') || table.trim() != table {
+        Err(ExplorerError::InvalidProfile)
+    } else {
+        Ok(())
+    }
+}
+
 fn profile_record(profile: &ConnectionProfile) -> ConnectionProfileRecord {
     ConnectionProfileRecord {
         id: profile.id().as_str().to_owned(),
@@ -2074,6 +2284,50 @@ fn table_filter_operator(operator: TableFilterOperator) -> FilterOperator {
         TableFilterOperator::LessOrEqual => FilterOperator::LessOrEqual,
         TableFilterOperator::IsNull => FilterOperator::IsNull,
         TableFilterOperator::IsNotNull => FilterOperator::IsNotNull,
+    }
+}
+
+fn filter_operator_record(operator: FilterOperator) -> TableFilterOperator {
+    match operator {
+        FilterOperator::Contains => TableFilterOperator::Contains,
+        FilterOperator::Equal => TableFilterOperator::Equal,
+        FilterOperator::NotEqual => TableFilterOperator::NotEqual,
+        FilterOperator::GreaterThan => TableFilterOperator::GreaterThan,
+        FilterOperator::GreaterOrEqual => TableFilterOperator::GreaterOrEqual,
+        FilterOperator::LessThan => TableFilterOperator::LessThan,
+        FilterOperator::LessOrEqual => TableFilterOperator::LessOrEqual,
+        FilterOperator::IsNull => TableFilterOperator::IsNull,
+        FilterOperator::IsNotNull => TableFilterOperator::IsNotNull,
+    }
+}
+
+fn table_filter_from_input(filter: TableFilterInput) -> TableFilter {
+    TableFilter {
+        column: filter.column,
+        operator: table_filter_operator(filter.operator),
+        value: filter.value,
+    }
+}
+
+fn table_filter_record(filter: TableFilter) -> TableFilterInput {
+    TableFilterInput {
+        column: filter.column,
+        operator: filter_operator_record(filter.operator),
+        value: filter.value,
+    }
+}
+
+fn table_browse_preference_record(
+    preference: &TableBrowsePreference,
+) -> TableBrowsePreferenceRecord {
+    TableBrowsePreferenceRecord {
+        filters: preference
+            .filters()
+            .iter()
+            .cloned()
+            .map(table_filter_record)
+            .collect(),
+        sort: preference.sort().cloned().map(table_sort_record),
     }
 }
 
@@ -2613,9 +2867,10 @@ mod tests {
         validate_session_id, BrowsePageSize, CachedDatabaseCatalog, CellUpdateInput, ColumnChunk,
         ColumnDescription, ColumnKind, ConnectionProfileInput, EngineHealth, EngineHealthError,
         EngineStatus, ExplorerEngine, ExplorerError, PrimaryKeyValueInput, ProfileAccessMode,
-        ProfileTlsMode, TableBrowseInput, TableFilterInput, TableFilterOperator, TablePageRecord,
-        TableSessionCache, TableSessionKey, TableSortDirection, TableSortInput,
-        MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES, TABLE_SESSION_CACHE_MAX_BYTES,
+        ProfileTlsMode, TableBrowseInput, TableBrowsePreferenceRecord, TableFilterInput,
+        TableFilterOperator, TablePageRecord, TableSessionCache, TableSessionKey,
+        TableSortDirection, TableSortInput, MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES,
+        TABLE_SESSION_CACHE_MAX_BYTES,
     };
 
     #[test]
@@ -2942,6 +3197,211 @@ mod tests {
         );
         assert!(engine
             .record_recent_database(first.id, " invalid ".to_owned())
+            .is_err());
+    }
+
+    #[test]
+    fn table_browse_preference_ffi_round_trips_replaces_and_stays_durable() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let state_path = directory.path().join("state.sqlite");
+        let engine = ExplorerEngine::open(state_path.to_string_lossy().into_owned())
+            .expect("engine state should open");
+        let profile = engine.save_profile(input("")).expect("profile saves");
+        let database = "tenant_a".to_owned();
+        let table = "orders".to_owned();
+
+        assert!(engine
+            .read_table_browse_preference(profile.id.clone(), database.clone(), table.clone())
+            .expect("missing preference reads as none")
+            .is_none());
+
+        engine
+            .save_table_browse_preference(
+                profile.id.clone(),
+                database.clone(),
+                table.clone(),
+                TableBrowsePreferenceRecord {
+                    filters: vec![TableFilterInput {
+                        column: "status".to_owned(),
+                        operator: TableFilterOperator::Equal,
+                        value: Some("open".to_owned()),
+                    }],
+                    sort: Some(TableSortInput {
+                        column: "time_created".to_owned(),
+                        direction: TableSortDirection::Descending,
+                    }),
+                },
+            )
+            .expect("preference saves");
+
+        let loaded = engine
+            .read_table_browse_preference(profile.id.clone(), database.clone(), table.clone())
+            .expect("saved preference reads back")
+            .expect("preference is present");
+        assert_eq!(loaded.filters.len(), 1);
+        assert_eq!(loaded.filters[0].column, "status");
+        assert_eq!(loaded.filters[0].operator, TableFilterOperator::Equal);
+        assert_eq!(loaded.filters[0].value.as_deref(), Some("open"));
+        let sort = loaded.sort.expect("sort is present");
+        assert_eq!(sort.column, "time_created");
+        assert_eq!(sort.direction, TableSortDirection::Descending);
+
+        engine
+            .save_table_browse_preference(
+                profile.id.clone(),
+                database.clone(),
+                table.clone(),
+                TableBrowsePreferenceRecord {
+                    filters: Vec::new(),
+                    sort: None,
+                },
+            )
+            .expect("cleared preference saves");
+
+        let cleared = engine
+            .read_table_browse_preference(profile.id.clone(), database.clone(), table.clone())
+            .expect("cleared preference reads back")
+            .expect("cleared preference is present");
+        assert!(cleared.filters.is_empty());
+        assert!(cleared.sort.is_none());
+
+        drop(engine);
+        let reopened = ExplorerEngine::open(state_path.to_string_lossy().into_owned())
+            .expect("reopened engine state");
+        let durable = reopened
+            .read_table_browse_preference(profile.id.clone(), database.clone(), table.clone())
+            .expect("durable preference reads back after reopen")
+            .expect("preference survives reopen");
+        assert!(durable.filters.is_empty());
+        assert!(durable.sort.is_none());
+    }
+
+    #[test]
+    fn table_browse_preference_ffi_is_isolated_per_profile_database_and_table() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let first = engine.save_profile(input("")).expect("first profile saves");
+        let mut second_input = input("");
+        second_input.id = "profile-b".to_owned();
+        let second = engine
+            .save_profile(second_input)
+            .expect("second profile saves");
+
+        let preference = |column: &str| TableBrowsePreferenceRecord {
+            filters: vec![TableFilterInput {
+                column: column.to_owned(),
+                operator: TableFilterOperator::Contains,
+                value: Some("x".to_owned()),
+            }],
+            sort: None,
+        };
+        engine
+            .save_table_browse_preference(
+                first.id.clone(),
+                "tenant_a".to_owned(),
+                "orders".to_owned(),
+                preference("alpha"),
+            )
+            .expect("first save");
+        engine
+            .save_table_browse_preference(
+                first.id.clone(),
+                "tenant_a".to_owned(),
+                "customers".to_owned(),
+                preference("beta"),
+            )
+            .expect("second save");
+        engine
+            .save_table_browse_preference(
+                second.id.clone(),
+                "tenant_a".to_owned(),
+                "orders".to_owned(),
+                preference("gamma"),
+            )
+            .expect("third save");
+
+        let read = |profile_id: String, database: &str, table: &str| -> Option<String> {
+            engine
+                .read_table_browse_preference(profile_id, database.to_owned(), table.to_owned())
+                .expect("isolated read")?
+                .filters
+                .first()
+                .map(|filter| filter.column.clone())
+        };
+        assert_eq!(
+            read(first.id.clone(), "tenant_a", "orders").as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(
+            read(first.id.clone(), "tenant_a", "customers").as_deref(),
+            Some("beta")
+        );
+        assert_eq!(
+            read(second.id, "tenant_a", "orders").as_deref(),
+            Some("gamma")
+        );
+        assert!(read(first.id, "tenant_b", "orders").is_none());
+    }
+
+    #[test]
+    fn table_browse_preference_ffi_rejects_unknown_profiles_and_invalid_names() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+
+        assert!(matches!(
+            engine.read_table_browse_preference(
+                "missing-profile".to_owned(),
+                "tenant_a".to_owned(),
+                "orders".to_owned()
+            ),
+            Err(ExplorerError::ProfileNotFound)
+        ));
+        assert!(matches!(
+            engine.save_table_browse_preference(
+                "missing-profile".to_owned(),
+                "tenant_a".to_owned(),
+                "orders".to_owned(),
+                TableBrowsePreferenceRecord {
+                    filters: Vec::new(),
+                    sort: None,
+                },
+            ),
+            Err(ExplorerError::ProfileNotFound)
+        ));
+
+        let profile = engine.save_profile(input("")).expect("profile saves");
+        for bad_table in ["", " padded", "with\0nul", &"x".repeat(65)] {
+            assert!(
+                engine
+                    .save_table_browse_preference(
+                        profile.id.clone(),
+                        "tenant_a".to_owned(),
+                        bad_table.to_owned(),
+                        TableBrowsePreferenceRecord {
+                            filters: Vec::new(),
+                            sort: None,
+                        },
+                    )
+                    .is_err(),
+                "invalid table name must be rejected"
+            );
+        }
+        assert!(engine
+            .read_table_browse_preference(profile.id, " invalid ".to_owned(), "orders".to_owned())
             .is_err());
     }
 

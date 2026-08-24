@@ -251,6 +251,20 @@ impl PersistentStore {
             .map_err(PersistenceError::OperationFailed)
     }
 
+    /// Returns the current `PRAGMA data_version` value for this connection.
+    ///
+    /// The value differs between two reads on this connection when some other
+    /// connection committed changes to the same database file, which lets
+    /// in-process caches detect external writes cheaply.
+    ///
+    /// # Errors
+    /// Returns a redacted operation error when the value cannot be read.
+    pub fn data_version(&self) -> Result<i64, PersistenceError> {
+        self.connection
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .map_err(PersistenceError::OperationFailed)
+    }
+
     /// Applies every pending migration atomically. Down migrations are unsupported.
     ///
     /// # Errors

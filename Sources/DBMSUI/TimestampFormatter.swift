@@ -131,6 +131,28 @@ public struct TimestampFormatter: Sendable {
 
     // MARK: Parsing
 
+    private static let dateTimePattern = try! NSRegularExpression(
+        pattern: "^([0-9]{4})-([0-9]{2})-([0-9]{2})(?: ([0-9]{2}):([0-9]{2}):([0-9]{2})(\\.[0-9]+)?)?$"
+    )
+
+    private static let calendarLock = NSLock()
+    private nonisolated(unsafe) static var calendarCache: [TimeZone: Calendar] = [:]
+
+    /// Calendars are expensive to construct and this type parses one value per
+    /// rendered datetime cell, so instances are memoized per time zone.
+    private static func gregorian(in timeZone: TimeZone) -> Calendar {
+        calendarLock.lock()
+        defer { calendarLock.unlock() }
+        if let cached = calendarCache[timeZone] { return cached }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        if calendarCache.count >= 32 {
+            calendarCache.removeAll()
+        }
+        calendarCache[timeZone] = calendar
+        return calendar
+    }
+
     /// Zero-dates ("0000-00-00", "0000-00-00 00:00:00") are invalid in modern
     /// MySQL but can still exist in old data; they fail parsing and render raw.
     static func parse(_ rawValue: String, interpretation: Interpretation) -> Date? {
@@ -154,9 +176,8 @@ public struct TimestampFormatter: Sendable {
 
     private static func parseCalendarDateTime(_ value: String, in timeZone: TimeZone) -> Date? {
         // "YYYY-MM-DD[ HH:MM:SS[.ffffff]]" — MySQL canonical shapes.
-        let pattern = "^([0-9]{4})-([0-9]{2})-([0-9]{2})(?: ([0-9]{2}):([0-9]{2}):([0-9]{2})(\\.[0-9]+)?)?$"
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: value, range: NSRange(value.startIndex..., in: value))
+        let regex = dateTimePattern
+        guard let match = regex.firstMatch(in: value, range: NSRange(value.startIndex..., in: value))
         else { return nil }
 
         func group(_ index: Int) -> String? {
@@ -187,8 +208,7 @@ public struct TimestampFormatter: Sendable {
         components.hour = hour
         components.minute = minute
         components.second = second
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
+        let calendar = gregorian(in: timeZone)
         guard let date = calendar.date(from: components) else { return nil }
         // Reject rollover: e.g. Feb 30 must not become March 2.
         let verified = calendar.dateComponents([.year, .month, .day], from: date)
@@ -204,24 +224,44 @@ public struct TimestampFormatter: Sendable {
 
     // MARK: Formatting
 
-    private static func isoString(from date: Date, timeZone: TimeZone?) -> String {
-        let formatter = ISO8601TimestampFormatter(timeZone: timeZone)
-        return formatter.string(from: date)
-    }
-
-    private static func canonicalString(from date: Date) -> String {
+    private static let formatterLock = NSLock()
+    private nonisolated(unsafe) static var isoFormatters: [String: ISO8601TimestampFormatter] = [:]
+    private static let canonicalDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
         formatter.timeZone = TimeZone(identifier: "UTC")
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        return formatter.string(from: date)
-    }
-
-    private static func relativeLabel(from date: Date, to now: Date) -> String {
+        return formatter
+    }()
+    private nonisolated(unsafe) static let relativeFormatter: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .abbreviated
         formatter.dateTimeStyle = .numeric
-        return formatter.localizedString(for: date, relativeTo: now)
+        return formatter
+    }()
+
+    private static func isoFormatter(for timeZone: TimeZone) -> ISO8601TimestampFormatter {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        if let cached = isoFormatters[timeZone.identifier] { return cached }
+        let created = ISO8601TimestampFormatter(timeZone: timeZone)
+        if isoFormatters.count >= 32 {
+            isoFormatters.removeAll()
+        }
+        isoFormatters[timeZone.identifier] = created
+        return created
+    }
+
+    private static func isoString(from date: Date, timeZone: TimeZone?) -> String {
+        isoFormatter(for: timeZone ?? .current).string(from: date)
+    }
+
+    private static func canonicalString(from date: Date) -> String {
+        canonicalDateFormatter.string(from: date)
+    }
+
+    private static func relativeLabel(from date: Date, to now: Date) -> String {
+        relativeFormatter.localizedString(for: date, relativeTo: now)
     }
 }
 

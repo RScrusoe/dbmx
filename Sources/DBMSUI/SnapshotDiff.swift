@@ -2,7 +2,7 @@ import DBMSFFI
 import Foundation
 
 /// One highlighted cell of the new snapshot.
-public struct SnapshotDiffCell: Equatable, Sendable {
+public struct SnapshotDiffCell: Equatable, Hashable, Sendable {
     public let row: Int
     public let column: Int
 
@@ -20,10 +20,13 @@ public struct SnapshotDiff: Equatable, Sendable {
     public let addedRowIndexes: IndexSet
     /// Cells whose canonical value changed between the two pages.
     public let changedCells: [SnapshotDiffCell]
+    /// O(1) membership for the per-cell render path; derived from `changedCells`.
+    public let changedCellSet: Set<SnapshotDiffCell>
 
     public init(addedRowIndexes: IndexSet, changedCells: [SnapshotDiffCell] = []) {
         self.addedRowIndexes = addedRowIndexes
         self.changedCells = changedCells
+        self.changedCellSet = Set(changedCells)
     }
 }
 

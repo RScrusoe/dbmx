@@ -116,6 +116,27 @@ final class SnapshotDiffTests: XCTestCase {
         XCTAssertFalse(SnapshotDiffer.requestsMatch(request(), request(), table: sameTable, table: otherTable))
         XCTAssertFalse(SnapshotDiffer.requestsMatch(nil, request(), table: nil, table: sameTable))
     }
+
+    func testChangedCellSetMirrorsChangedCellsForConstantTimeLookup() {
+        let previous = snapshot(rows: [["1", "a", "10"], ["2", "b", ""], ["3", "c", ""]])
+        let current = snapshot(rows: [["1", "x", "10"], ["2", "b", "9"], ["3", "c", ""]])
+
+        let diff = SnapshotDiffer.diff(previous: previous, current: current)
+
+        XCTAssertEqual(diff?.changedCellSet.count, 2)
+        XCTAssertTrue(diff?.changedCellSet.contains(SnapshotDiffCell(row: 0, column: 1)) ?? false)
+        XCTAssertTrue(diff?.changedCellSet.contains(SnapshotDiffCell(row: 1, column: 2)) ?? false)
+        XCTAssertEqual(Set(diff?.changedCells ?? []), diff?.changedCellSet)
+    }
+
+    func testEmptyDiffHasEmptyChangedCellSet() {
+        let page = snapshot(rows: [["1", "a", ""]])
+
+        let diff = SnapshotDiffer.diff(previous: page, current: page)
+
+        XCTAssertEqual(diff?.changedCells, [])
+        XCTAssertEqual(diff?.changedCellSet, Set())
+    }
 }
 
 @MainActor

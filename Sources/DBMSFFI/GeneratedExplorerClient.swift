@@ -35,6 +35,8 @@ public struct GeneratedExplorerClient: ExplorerClient {
         public let completeSQL: @Sendable (String, String, String, Int) async throws -> [ExplorerSQLCompletion]
         public let readAppSetting: @Sendable (String) async throws -> String?
         public let writeAppSetting: @Sendable (String, String) async throws -> Void
+        public let readTableBrowsePreference: @Sendable (String, String, String) async throws -> ExplorerTableBrowsePreference?
+        public let saveTableBrowsePreference: @Sendable (String, String, String, ExplorerTableBrowsePreference) async throws -> Void
 
         public init(
             profiles: @escaping @Sendable () async throws -> [ExplorerProfile],
@@ -73,7 +75,9 @@ public struct GeneratedExplorerClient: ExplorerClient {
                 throw ExplorerClientError.bindingsUnavailable
             },
             readAppSetting: @escaping @Sendable (String) async throws -> String? = { _ in nil },
-            writeAppSetting: @escaping @Sendable (String, String) async throws -> Void = { _, _ in }
+            writeAppSetting: @escaping @Sendable (String, String) async throws -> Void = { _, _ in },
+            readTableBrowsePreference: @escaping @Sendable (String, String, String) async throws -> ExplorerTableBrowsePreference? = { _, _, _ in nil },
+            saveTableBrowsePreference: @escaping @Sendable (String, String, String, ExplorerTableBrowsePreference) async throws -> Void = { _, _, _, _ in }
         ) {
             self.profiles = profiles
             self.save = save
@@ -98,6 +102,8 @@ public struct GeneratedExplorerClient: ExplorerClient {
             self.completeSQL = completeSQL
             self.readAppSetting = readAppSetting
             self.writeAppSetting = writeAppSetting
+            self.readTableBrowsePreference = readTableBrowsePreference
+            self.saveTableBrowsePreference = saveTableBrowsePreference
         }
     }
 
@@ -229,6 +235,23 @@ public struct GeneratedExplorerClient: ExplorerClient {
 
     public func writeAppSetting(key: String, value: String) async throws {
         try await operations.writeAppSetting(key, value)
+    }
+
+    public func readTableBrowsePreference(
+        profileID: String,
+        database: String,
+        table: String
+    ) async throws -> ExplorerTableBrowsePreference? {
+        try await operations.readTableBrowsePreference(profileID, database, table)
+    }
+
+    public func saveTableBrowsePreference(
+        profileID: String,
+        database: String,
+        table: String,
+        preference: ExplorerTableBrowsePreference
+    ) async throws {
+        try await operations.saveTableBrowsePreference(profileID, database, table, preference)
     }
 }
 
@@ -422,6 +445,22 @@ public extension GeneratedExplorerClient {
             },
             writeAppSetting: { key, value in
                 try await holder.run { engine in try engine.writeAppSetting(key: key, value: value) }
+            },
+            readTableBrowsePreference: { profileID, database, table in
+                try await holder.run { engine in
+                    try engine.readTableBrowsePreference(profileId: profileID, database: database, table: table)
+                        .map(explorerTableBrowsePreference)
+                }
+            },
+            saveTableBrowsePreference: { profileID, database, table, preference in
+                try await holder.run { engine in
+                    try engine.saveTableBrowsePreference(
+                        profileId: profileID,
+                        database: database,
+                        table: table,
+                        preference: tableBrowsePreferenceInput(preference)
+                    )
+                }
             }
         ))
 #else
@@ -567,30 +606,28 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
     private var cacheGeneration: UInt64 = 0
 
     init() {
-        let resolvedStatePath: Result<String, ExplorerClientError>
-        do {
-            let directory = try FileManager.default.url(
-                for: .applicationSupportDirectory,
-                in: .userDomainMask,
-                appropriateFor: nil,
-                create: true
-            ).appendingPathComponent("MyDBMS", isDirectory: true)
-            try FileManager.default.createDirectory(
-                at: directory,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            try FileManager.default.setAttributes(
-                [.posixPermissions: 0o700],
-                ofItemAtPath: directory.path
-            )
-            resolvedStatePath = .success(directory.appendingPathComponent("state.sqlite").path)
-        } catch {
-            resolvedStatePath = .failure(.operation(message: "The local application state directory could not be prepared."))
-        }
+        // Directory preparation runs inside the lazy engine factory so no
+        // disk I/O precedes the app's first paint.
         executor = GeneratedExplorerConcurrentExecutor {
             do {
-                return try ExplorerEngine.open(statePath: resolvedStatePath.get())
+                let directory = try FileManager.default.url(
+                    for: .applicationSupportDirectory,
+                    in: .userDomainMask,
+                    appropriateFor: nil,
+                    create: true
+                ).appendingPathComponent("MyDBMS", isDirectory: true)
+                try FileManager.default.createDirectory(
+                    at: directory,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+                try FileManager.default.setAttributes(
+                    [.posixPermissions: 0o700],
+                    ofItemAtPath: directory.path
+                )
+                return try ExplorerEngine.open(
+                    statePath: directory.appendingPathComponent("state.sqlite").path
+                )
             } catch {
                 throw ExplorerClientError.operation(
                     message: "The local application state could not be opened."
@@ -1384,6 +1421,36 @@ private func tableBrowseInput(_ request: ExplorerTableBrowseRequest) -> TableBro
             )
         },
         defaultSort: nil
+    )
+}
+
+private func explorerTableBrowsePreference(_ record: TableBrowsePreferenceRecord) -> ExplorerTableBrowsePreference {
+    ExplorerTableBrowsePreference(
+        filters: record.filters.map {
+            ExplorerTableFilter(
+                column: $0.column,
+                operator: explorerFilterOperator($0.operator),
+                value: $0.value
+            )
+        },
+        sort: record.sort.map {
+            ExplorerTableSort(column: $0.column, direction: explorerSortDirection($0.direction))
+        }
+    )
+}
+
+private func tableBrowsePreferenceInput(_ preference: ExplorerTableBrowsePreference) -> TableBrowsePreferenceRecord {
+    TableBrowsePreferenceRecord(
+        filters: preference.filters.map {
+            TableFilterInput(
+                column: $0.column,
+                operator: tableFilterOperator($0.operator),
+                value: $0.operator.requiresValue ? $0.value : nil
+            )
+        },
+        sort: preference.sort.map {
+            TableSortInput(column: $0.column, direction: tableSortDirection($0.direction))
+        }
     )
 }
 

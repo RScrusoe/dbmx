@@ -165,9 +165,12 @@ public struct NativeShellView: View {
         .task {
             guard viewModel.profilesState == .idle else { return }
             await viewModel.loadProfiles()
-            await viewModel.loadRecentTables()
-            await viewModel.loadDefaultTimestampModePreference()
+            // Independent preference loads run alongside session restore so
+            // neither delays time-to-connected.
+            async let recentTables: Void = viewModel.loadRecentTables()
+            async let timestampPreference: Void = viewModel.loadDefaultTimestampModePreference()
             await viewModel.restoreLastSessionIfEnabled()
+            _ = await (recentTables, timestampPreference)
         }
         .sheet(isPresented: $viewModel.isProfileEditorPresented) {
             ProfileEditorView(viewModel: viewModel)
@@ -943,6 +946,7 @@ public struct NativeShellView: View {
             } else if tableDetailMode == .overview {
                 tableOverviewDetail(snapshot: snapshot)
             } else {
+                let timestampPlans = TimestampDisplayPlan.prepared(for: snapshot, viewModel: viewModel)
                 VStack(spacing: 0) {
                     tableToolbar(snapshot: snapshot)
                     TableGridView(
@@ -979,25 +983,8 @@ public struct NativeShellView: View {
                             makeCellContextMenu(snapshot: snapshot, row: row, column: column)
                         },
                         diff: viewModel.snapshotDiff,
-                        displayTextOverride: { [weak viewModel] column, cell in
-                            guard let viewModel,
-                                  let table = viewModel.loadedSnapshot?.table
-                            else { return nil }
-                            guard column < snapshot.columns.count else { return nil }
-                            guard let mode = viewModel.effectiveTimestampMode(forColumn: snapshot.columns[column].name, ofTable: table) else {
-                                return nil
-                            }
-                            let kind = TimestampFormatter.kind(ofColumnType: snapshot.columns[column].type)
-                            let interpretation = viewModel.effectiveTimestampInterpretation(
-                                forColumn: snapshot.columns[column].name,
-                                ofTable: table
-                            )
-                            return TimestampFormatter().render(
-                                cell: cell,
-                                columnKind: kind,
-                                interpretation: interpretation,
-                                mode: mode
-                            )
+                        displayTextOverride: { column, cell in
+                            (timestampPlans[safe: column] ?? nil)?.render(cell)
                         },
                         onHeaderContextMenu: { columnName in
                             makeHeaderContextMenu(snapshot: snapshot, columnName: columnName)
@@ -1647,6 +1634,40 @@ private final class ExportMenuActionTarget: NSObject {
 extension Array {
     subscript(safe index: Int) -> Element? {
         indices.contains(index) ? self[index] : nil
+    }
+}
+
+/// Per-column timestamp rendering resolved once per body evaluation instead of
+/// once per rendered cell. All inputs are `@Published`, so any mode,
+/// interpretation, or page change re-evaluates the body and rebuilds the plan.
+@MainActor
+private struct TimestampDisplayPlan {
+    private let kind: TimestampColumnKind
+    private let interpretation: TimestampFormatter.Interpretation
+    private let mode: TimestampDisplayMode
+    private let formatter = TimestampFormatter()
+
+    static func prepared(
+        for snapshot: ExplorerTableSnapshot,
+        viewModel: ExplorerViewModel
+    ) -> [TimestampDisplayPlan?] {
+        snapshot.columns.map { column in
+            guard let mode = viewModel.effectiveTimestampMode(forColumn: column.name, ofTable: snapshot.table),
+                  let kind = TimestampFormatter.kind(ofColumnType: column.type)
+            else { return nil }
+            return TimestampDisplayPlan(
+                kind: kind,
+                interpretation: viewModel.effectiveTimestampInterpretation(
+                    forColumn: column.name,
+                    ofTable: snapshot.table
+                ),
+                mode: mode
+            )
+        }
+    }
+
+    func render(_ cell: ExplorerTableCell) -> String? {
+        formatter.render(cell: cell, columnKind: kind, interpretation: interpretation, mode: mode)
     }
 }
 

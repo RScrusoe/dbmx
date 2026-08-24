@@ -224,4 +224,72 @@ final class TableGridRenderingTests: XCTestCase {
             "id,note\r\n7,\"hello, \"\"world\"\"\"\r\n8,\r\n"
         )
     }
+
+    private func liveSnapshot(loadedAt: Date) -> TableGridSnapshot {
+        let source = ExplorerTableSnapshot(
+            table: ExplorerTable(database: ExplorerDatabase(profileID: "p", name: "tenant"), name: "events"),
+            columns: [ExplorerColumn(name: "id", type: "BIGINT", isNullable: false)],
+            rows: [["1"], ["2"]],
+            offset: 0,
+            hasMore: false,
+            loadedAt: loadedAt
+        )
+        return TableGridSnapshot(snapshot: source)
+    }
+
+    func testRedeliveredLiveSnapshotCountsAsSameRenderedPage() {
+        let fetched = liveSnapshot(loadedAt: Date(timeIntervalSince1970: 1_000))
+
+        // SwiftUI re-delivers an identical page on unrelated state changes;
+        // the grid must treat the fresh copy as unchanged without comparing
+        // every cell.
+        XCTAssertTrue(fetched.isSameRenderedPage(as: TableGridSnapshot(snapshot: ExplorerTableSnapshot(
+            table: ExplorerTable(database: ExplorerDatabase(profileID: "p", name: "tenant"), name: "events"),
+            columns: [ExplorerColumn(name: "id", type: "BIGINT", isNullable: false)],
+            rows: [["1"], ["2"]],
+            offset: 0,
+            hasMore: false,
+            loadedAt: Date(timeIntervalSince1970: 1_000)
+        ))))
+    }
+
+    func testNewFetchOfSameShapeIsNotSameRenderedPage() {
+        let fetched = liveSnapshot(loadedAt: Date(timeIntervalSince1970: 1_000))
+        let refetched = liveSnapshot(loadedAt: Date(timeIntervalSince1970: 2_000))
+
+        XCTAssertFalse(fetched.isSameRenderedPage(as: refetched))
+    }
+
+    func testLivePagesFromDifferentTablesAreNeverSameRenderedPage() {
+        let date = Date(timeIntervalSince1970: 1_000)
+        let events = liveSnapshot(loadedAt: date)
+        let otherSource = ExplorerTableSnapshot(
+            table: ExplorerTable(database: ExplorerDatabase(profileID: "p", name: "tenant"), name: "orders"),
+            columns: [ExplorerColumn(name: "id", type: "BIGINT", isNullable: false)],
+            rows: [["1"], ["2"]],
+            offset: 0,
+            hasMore: false,
+            loadedAt: date
+        )
+
+        XCTAssertFalse(events.isSameRenderedPage(as: TableGridSnapshot(snapshot: otherSource)))
+    }
+
+    func testFixtureSnapshotsFallBackToDeepEquality() {
+        let first = TableGridSnapshot(
+            columns: [ExplorerColumn(name: "id", type: "BIGINT", isNullable: false)],
+            rows: [["1"], ["2"]]
+        )
+        let identical = TableGridSnapshot(
+            columns: [ExplorerColumn(name: "id", type: "BIGINT", isNullable: false)],
+            rows: [["1"], ["2"]]
+        )
+        let differentValues = TableGridSnapshot(
+            columns: [ExplorerColumn(name: "id", type: "BIGINT", isNullable: false)],
+            rows: [["1"], ["3"]]
+        )
+
+        XCTAssertTrue(first.isSameRenderedPage(as: identical))
+        XCTAssertFalse(first.isSameRenderedPage(as: differentValues))
+    }
 }

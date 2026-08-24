@@ -386,6 +386,7 @@ public final class ExplorerViewModel: ObservableObject {
     private var activeContextSubscription: AnyCancellable?
     private var pageTask: Task<Void, Never>?
     private var overviewTask: Task<Void, Never>?
+    private var preferenceWriteTask: Task<Void, Never>?
     private var queryTask: Task<Void, Never>?
     private var completeTableExportTask: Task<Void, Never>?
     private var pendingLargeTableExport: PendingCompleteTableExport?
@@ -1128,8 +1129,18 @@ public final class ExplorerViewModel: ObservableObject {
         loadPage(table: table, request: browseRequest(offset: loadedSnapshot?.offset ?? 0), refresh: true)
     }
     public func setBrowsePageSize(_ value: ExplorerBrowsePageSize) { guard browsePageSize != value else { return }; browsePageSize = value; reloadFirstPage() }
-    public func setSortColumn(_ value: String) { guard sortColumn != value else { return }; sortColumn = value; reloadFirstPage() }
-    public func setSortDirection(_ value: ExplorerTableSortDirection) { guard sortDirection != value else { return }; sortDirection = value; reloadFirstPage() }
+    public func setSortColumn(_ value: String) {
+        guard sortColumn != value else { return }
+        sortColumn = value
+        reloadFirstPage()
+        persistBrowsePreference()
+    }
+    public func setSortDirection(_ value: ExplorerTableSortDirection) {
+        guard sortDirection != value else { return }
+        sortDirection = value
+        reloadFirstPage()
+        persistBrowsePreference()
+    }
     public func cycleSort(column: String) {
         if sortColumn != column {
             sortColumn = column
@@ -1141,6 +1152,7 @@ public final class ExplorerViewModel: ObservableObject {
             sortDirection = .ascending
         }
         reloadFirstPage()
+        persistBrowsePreference()
     }
     /// Compatibility helpers target the first visible row. The native UI uses
     /// the explicit row methods below so multiple enabled rows stay ordered.
@@ -1267,6 +1279,7 @@ public final class ExplorerViewModel: ObservableObject {
         snapshotDiff = nil
         setAutoRefreshInterval(nil)
         reloadFirstPage()
+        persistBrowsePreference()
     }
     public func clearFilter() {
         activeFilters = []
@@ -1274,6 +1287,7 @@ public final class ExplorerViewModel: ObservableObject {
         selectedFilterRowID = autoSelectableFilterRowID
         filterValidationMessage = nil
         reloadFirstPage()
+        persistBrowsePreference()
     }
     public func retryCurrentLoad() {
         if let attempt = lastBrowseAttempt, selectedTable == attempt.table {
@@ -1918,8 +1932,17 @@ public final class ExplorerViewModel: ObservableObject {
         resetActiveBrowse()
         observeActiveContext()
 
-        for (index, context) in restored.enumerated() where !saved.tabs[index].isBlank {
-            await restore(tab: saved.tabs[index], into: context, isActive: index == saved.activeTabIndex)
+        // Tabs restore concurrently. Each tab's catalog waits and page load
+        // suspend off the main actor, so total ready time approaches the
+        // slowest tab instead of the sum of all tabs.
+        await withTaskGroup(of: Void.self) { group in
+            for (index, context) in restored.enumerated() where !saved.tabs[index].isBlank {
+                let tab = saved.tabs[index]
+                let isActive = index == saved.activeTabIndex
+                group.addTask { [weak self] in
+                    await self?.restore(tab: tab, into: context, isActive: isActive)
+                }
+            }
         }
     }
 
@@ -2045,10 +2068,12 @@ public final class ExplorerViewModel: ObservableObject {
             return
         }
         previousPageForDiff = (table, request, snapshot)
-        Task { [weak self] in
+        Task.detached { [weak self] in
             let computed = SnapshotDiffer.diff(previous: diffBase, current: snapshot)
-            guard let self, !Task.isCancelled, self.selectedTable == table else { return }
-            self.snapshotDiff = computed
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled, self.selectedTable == table else { return }
+                self.snapshotDiff = computed
+            }
         }
     }
 
@@ -2150,6 +2175,22 @@ public final class ExplorerViewModel: ObservableObject {
                     return
                 }
 
+                // Fresh open (no retained session): restore the durable
+                // per-table preference before issuing the first page so the
+                // request itself carries the previously applied filters and
+                // sort. A stored preference always suppresses the seeded
+                // default row and heuristic default sort for this open.
+                var restoredPreference = false
+                if let preference = try? await client.readTableBrowsePreference(
+                    profileID: table.database.profileID,
+                    database: table.database.name,
+                    table: table.name
+                ) {
+                    guard !Task.isCancelled, self.selectedTable == table else { return }
+                    self.applyDurablePreference(preference)
+                    restoredPreference = true
+                }
+
                 let request = self.browseRequest(offset: 0)
                 self.lastBrowseAttempt = BrowseAttempt(table: table, request: request, refresh: false)
                 let snapshot = try await client.browse(
@@ -2166,7 +2207,9 @@ public final class ExplorerViewModel: ObservableObject {
                 self.snapshotDiff = nil
                 self.tableState = .loaded(snapshot)
                 self.retainedSnapshots[table] = (request, snapshot)
-                self.installDefaultFilterRowIfNeeded(columns: snapshot.columns)
+                if !restoredPreference {
+                    self.installDefaultFilterRowIfNeeded(columns: snapshot.columns)
+                }
             } catch {
                 guard !Task.isCancelled, self.selectedTable == table else { return }
                 if let clientError = error as? ExplorerClientError, case .connection = clientError {
@@ -2192,6 +2235,45 @@ public final class ExplorerViewModel: ObservableObject {
         }
         selectedFilterRowID = autoSelectableFilterRowID
         filterValidationMessage = nil
+    }
+
+    /// Installs a durable per-table preference as the applied browse state.
+    private func applyDurablePreference(_ preference: ExplorerTableBrowsePreference) {
+        sortColumn = preference.sort?.column ?? ""
+        sortDirection = preference.sort?.direction ?? .ascending
+        activeFilters = preference.filters
+        filterRows = preference.filters.map {
+            ExplorerFilterRow(
+                isEnabled: true,
+                column: $0.column,
+                operator: $0.operator,
+                value: $0.value ?? ""
+            )
+        }
+        selectedFilterRowID = autoSelectableFilterRowID
+        filterValidationMessage = nil
+    }
+
+    /// Saves the applied filters and sort as the table's durable preference.
+    /// Writes are serialized so rapid successive applies cannot land out of
+    /// order; failures are silent because the session cache still covers this
+    /// session's revisits.
+    private func persistBrowsePreference() {
+        guard let table = selectedTable else { return }
+        let preference = ExplorerTableBrowsePreference(
+            filters: activeFilters,
+            sort: sortColumn.isEmpty ? nil : ExplorerTableSort(column: sortColumn, direction: sortDirection)
+        )
+        let previous = preferenceWriteTask
+        preferenceWriteTask = Task { [client] in
+            _ = await previous?.result
+            try? await client.saveTableBrowsePreference(
+                profileID: table.database.profileID,
+                database: table.database.name,
+                table: table.name,
+                preference: preference
+            )
+        }
     }
 
     private func resetBrowseControls() {
