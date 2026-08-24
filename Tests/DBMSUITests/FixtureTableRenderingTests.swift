@@ -292,4 +292,15 @@ final class TableGridRenderingTests: XCTestCase {
         XCTAssertTrue(first.isSameRenderedPage(as: identical))
         XCTAssertFalse(first.isSameRenderedPage(as: differentValues))
     }
+
+    func testFixtureAndLiveSnapshotsNeverCountAsSameRenderedPage() {
+        let live = liveSnapshot(loadedAt: Date(timeIntervalSince1970: 1_000))
+        let fixture = TableGridSnapshot(
+            columns: [ExplorerColumn(name: "id", type: "BIGINT", isNullable: false)],
+            rows: [["1"], ["2"]]
+        )
+
+        XCTAssertFalse(live.isSameRenderedPage(as: fixture))
+        XCTAssertFalse(fixture.isSameRenderedPage(as: live))
+    }
 }

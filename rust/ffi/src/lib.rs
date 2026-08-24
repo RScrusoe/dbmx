@@ -1829,30 +1829,54 @@ impl ExplorerEngine {
         explorer: &MySqlExplorer,
     ) -> Result<Arc<Vec<ColumnDescription>>, ExplorerError> {
         let key = (profile_id.to_owned(), database.to_owned(), table.to_owned());
-        {
+        if let Some(columns) = self.cached_columns(&key, profile_id, database, table)? {
+            return Ok(columns);
+        }
+        let fetched = self.runtime.block_on(async {
+            explorer
+                .describe_table(database, table)
+                .await
+                .map_err(|error| map_connector_error(&error))
+        })?;
+        self.write_cached_schema(profile_id, database, table, &fetched, None, &[])?;
+        let columns = Arc::new(fetched);
+        self.remember_columns(key, Arc::clone(&columns))?;
+        Ok(columns)
+    }
+
+    /// Resolves columns without touching the network: memo first (validated
+    /// against the current store epoch), then the durable schema cache with
+    /// memoization of whatever it returns.
+    fn cached_columns(
+        &self,
+        key: &(String, String, String),
+        profile_id: &str,
+        database: &str,
+        table: &str,
+    ) -> Result<Option<Arc<Vec<ColumnDescription>>>, ExplorerError> {
+        if let Some(columns) = {
             let mut memo = self
                 .schema_memo
                 .lock()
                 .map_err(|_| ExplorerError::Initialization)?;
             self.refresh_schema_memo_epoch(&mut memo)?;
-            if let Some(columns) = memo.entries.get(&key).cloned() {
-                return Ok(columns);
-            }
+            memo.entries.get(key).cloned()
+        } {
+            return Ok(Some(columns));
         }
-        let columns = Arc::new(
-            if let Some(columns) = self.read_cached_columns(profile_id, database, table)? {
-                columns
-            } else {
-                let fetched = self.runtime.block_on(async {
-                    explorer
-                        .describe_table(database, table)
-                        .await
-                        .map_err(|error| map_connector_error(&error))
-                })?;
-                self.write_cached_schema(profile_id, database, table, &fetched, None, &[])?;
-                fetched
-            },
-        );
+        if let Some(columns) = self.read_cached_columns(profile_id, database, table)? {
+            let columns = Arc::new(columns);
+            self.remember_columns(key.clone(), Arc::clone(&columns))?;
+            return Ok(Some(columns));
+        }
+        Ok(None)
+    }
+
+    fn remember_columns(
+        &self,
+        key: (String, String, String),
+        columns: Arc<Vec<ColumnDescription>>,
+    ) -> Result<(), ExplorerError> {
         let mut memo = self
             .schema_memo
             .lock()
@@ -1860,8 +1884,8 @@ impl ExplorerEngine {
         if memo.entries.len() >= SCHEMA_MEMO_MAX_ENTRIES {
             memo.entries.clear();
         }
-        memo.entries.insert(key, Arc::clone(&columns));
-        Ok(columns)
+        memo.entries.insert(key, columns);
+        Ok(())
     }
 
     /// Discards every memoized schema entry when another connection has
@@ -2870,8 +2894,9 @@ mod tests {
         ProfileTlsMode, TableBrowseInput, TableBrowsePreferenceRecord, TableFilterInput,
         TableFilterOperator, TablePageRecord, TableSessionCache, TableSessionKey,
         TableSortDirection, TableSortInput, MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES,
-        TABLE_SESSION_CACHE_MAX_BYTES,
+        SCHEMA_MEMO_MAX_ENTRIES, TABLE_SESSION_CACHE_MAX_BYTES,
     };
+    use std::sync::Arc;
 
     #[test]
     fn health_is_one_typed_bounded_record() {
@@ -3464,6 +3489,139 @@ mod tests {
                 .expect("cache read should succeed"),
             None
         );
+    }
+
+    #[test]
+    fn schema_memo_serves_repeat_reads_and_explicit_invalidation_refreshes() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let profile = engine.save_profile(input("")).expect("profile saves");
+
+        let columns_a = fixture_columns();
+        engine
+            .write_cached_schema(&profile.id, "tenant_a", "orders", &columns_a, None, &[])
+            .expect("cache write should succeed");
+        let key = (
+            profile.id.clone(),
+            "tenant_a".to_owned(),
+            "orders".to_owned(),
+        );
+
+        let first = engine
+            .cached_columns(&key, &profile.id, "tenant_a", "orders")
+            .expect("first read should succeed")
+            .expect("durable cache should resolve columns");
+        assert_eq!(first.as_slice(), &columns_a);
+        assert!(engine
+            .schema_memo
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&key));
+
+        // This engine's own rewrite never bumps its connection's data_version,
+        // so the memo must keep serving the first resolution.
+        let mut columns_b = fixture_columns();
+        columns_b[1].data_type = "varchar(64)".to_owned();
+        engine
+            .write_cached_schema(&profile.id, "tenant_a", "orders", &columns_b, None, &[])
+            .expect("cache rewrite should succeed");
+        let second = engine
+            .cached_columns(&key, &profile.id, "tenant_a", "orders")
+            .expect("second read should succeed")
+            .expect("memo hit should resolve without SQLite");
+        assert_eq!(second.as_slice(), &columns_a);
+
+        // Explicit invalidation drops both the memo entry and the durable row,
+        // so the next read reports a miss and a live fetch would run.
+        engine
+            .invalidate_cached_columns(&profile.id, "tenant_a", "orders")
+            .expect("invalidate should succeed");
+        assert_eq!(
+            engine
+                .cached_columns(&key, &profile.id, "tenant_a", "orders")
+                .expect("post-invalidation read should succeed"),
+            None
+        );
+    }
+
+    #[test]
+    fn schema_memo_discards_entries_after_another_connection_writes() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let state_path = directory.path().join("state.sqlite");
+        let path_string = state_path.to_string_lossy().into_owned();
+        let engine1 = ExplorerEngine::open(path_string.clone()).expect("first engine should open");
+        let engine2 = ExplorerEngine::open(path_string).expect("second engine should open");
+        let profile = engine1.save_profile(input("")).expect("profile saves");
+
+        let columns_a = fixture_columns();
+        engine1
+            .write_cached_schema(&profile.id, "tenant_a", "orders", &columns_a, None, &[])
+            .expect("cache write should succeed");
+        let key = (
+            profile.id.clone(),
+            "tenant_a".to_owned(),
+            "orders".to_owned(),
+        );
+        let first = engine1
+            .cached_columns(&key, &profile.id, "tenant_a", "orders")
+            .expect("first read should succeed")
+            .expect("durable cache should resolve columns");
+        assert_eq!(first.as_slice(), &columns_a);
+
+        // A separate connection committing to the same store file must be
+        // detected through PRAGMA data_version so stale memo entries can never
+        // mask fresher durable data written by another process or engine.
+        let mut columns_b = fixture_columns();
+        columns_b[0].data_type = "bigint unsigned".to_owned();
+        engine2
+            .write_cached_schema(&profile.id, "tenant_a", "orders", &columns_b, None, &[])
+            .expect("external cache write should succeed");
+
+        let second = engine1
+            .cached_columns(&key, &profile.id, "tenant_a", "orders")
+            .expect("second read should succeed")
+            .expect("refreshed durable cache should resolve columns");
+        assert_eq!(
+            second.as_slice(),
+            &columns_b,
+            "memo must not serve pre-external-write columns"
+        );
+    }
+
+    #[test]
+    fn schema_memo_caps_entry_count() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+
+        for index in 0..SCHEMA_MEMO_MAX_ENTRIES + 16 {
+            engine
+                .remember_columns(
+                    (
+                        format!("profile-{index}"),
+                        "tenant_a".to_owned(),
+                        "orders".to_owned(),
+                    ),
+                    Arc::new(Vec::new()),
+                )
+                .expect("memo insert should succeed");
+        }
+
+        assert!(engine.schema_memo.lock().unwrap().entries.len() <= SCHEMA_MEMO_MAX_ENTRIES);
     }
 
     #[test]
