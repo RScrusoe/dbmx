@@ -33,12 +33,16 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
     public let id: UUID
     @Published public private(set) var selectedProfileID: String?
     @Published public var databaseSearchText = ""
-    @Published public var tableSearchText = ""
+    @Published public var tableSearchText = "" {
+        didSet { filteredTablesCache = nil }
+    }
     @Published public private(set) var databasesState: ExplorerLoadState<[ExplorerDatabase]> = .idle
     @Published public private(set) var databaseCatalogHasMore = false
     @Published public private(set) var recentDatabases: [ExplorerDatabase] = []
     @Published public private(set) var selectedDatabase: ExplorerDatabase?
-    @Published public private(set) var tablesState: ExplorerLoadState<[ExplorerTable]> = .idle
+    @Published public private(set) var tablesState: ExplorerLoadState<[ExplorerTable]> = .idle {
+        didSet { filteredTablesCache = nil }
+    }
     @Published public private(set) var tableCatalogHasMore = false
     @Published public private(set) var selectedTable: ExplorerTable?
     @Published public private(set) var connectionStatus: ExplorerConnectionStatus = .disconnected
@@ -294,9 +298,21 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
         connectionStatus = .disconnected
     }
 
+    /// Cached result of `CatalogSearch.filter` over the loaded catalog. The
+    /// shell reads this property several times per body evaluation, so it is
+    /// recomputed only when the catalog or the search text actually changes.
+    private var filteredTablesCache: [ExplorerTable]?
+
     public var filteredTables: [ExplorerTable] {
-        guard case let .loaded(tables) = tablesState else { return [] }
-        return CatalogSearch.filter(tables, name: \.name, query: tableSearchText)
+        if let filteredTablesCache { return filteredTablesCache }
+        let filtered: [ExplorerTable]
+        if case let .loaded(tables) = tablesState {
+            filtered = CatalogSearch.filter(tables, name: \.name, query: tableSearchText)
+        } else {
+            filtered = []
+        }
+        filteredTablesCache = filtered
+        return filtered
     }
 
     public func title(profiles: [ExplorerProfile]) -> String {
@@ -349,7 +365,18 @@ public final class ExplorerViewModel: ObservableObject {
     @Published public private(set) var contexts: [ExplorerContextViewModel]
     @Published public private(set) var activeContextID: UUID
     @Published public private(set) var selectedTable: ExplorerTable?
-    @Published public private(set) var tableState: ExplorerLoadState<ExplorerTableSnapshot> = .idle
+    @Published public private(set) var tableState: ExplorerLoadState<ExplorerTableSnapshot> = .idle {
+        didSet {
+            guard case let .loaded(snapshot) = tableState else {
+                loadedColumnTypes = [:]
+                return
+            }
+            loadedColumnTypes = Dictionary(
+                snapshot.columns.map { ($0.name, $0.type) },
+                uniquingKeysWith: { first, _ in first }
+            )
+        }
+    }
     @Published public private(set) var tableOverviewState: ExplorerLoadState<ExplorerTableOverview> = .idle
     @Published public private(set) var browsePageSize: ExplorerBrowsePageSize = defaultPageSize
     @Published public private(set) var sortColumn = ""
@@ -375,10 +402,16 @@ public final class ExplorerViewModel: ObservableObject {
         didSet { syncAutoRefreshTimer() }
     }
     @Published public var isWindowVisible = true {
-        didSet { autoRefresh = autoRefresh.with(isWindowVisible: isWindowVisible) }
+        didSet {
+            guard autoRefresh.isWindowVisible != isWindowVisible else { return }
+            setAutoRefresh { $0.isWindowVisible = self.isWindowVisible }
+        }
     }
     @Published public var isCellEditorPresentedForAutoRefresh = false {
-        didSet { autoRefresh = autoRefresh.with(isCellEditorOpen: isCellEditorPresentedForAutoRefresh) }
+        didSet {
+            guard autoRefresh.isCellEditorOpen != isCellEditorPresentedForAutoRefresh else { return }
+            setAutoRefresh { $0.isCellEditorOpen = self.isCellEditorPresentedForAutoRefresh }
+        }
     }
 
     private let client: any ExplorerClient
@@ -393,12 +426,40 @@ public final class ExplorerViewModel: ObservableObject {
     private var cellUpdateGeneration = 0
     private var activeFilters: [ExplorerTableFilter] = []
     private var lastBrowseAttempt: BrowseAttempt?
+    /// Name → type for the installed snapshot's columns, so per-column
+    /// timestamp resolution avoids rescanning the column list every body eval.
+    private var loadedColumnTypes: [String: String] = [:]
     private var previousPageForDiff: (table: ExplorerTable, request: ExplorerTableBrowseRequest, snapshot: ExplorerTableSnapshot)?
     /// Recently displayed pages keyed by table, so a revisit can reuse the UI's
-    /// own snapshot when the engine probe confirms it is current. Bounded to
-    /// the same scale as a user's active table set; entries are snapshots the
-    /// engine also retains, so this adds no second copy of unbounded data.
+    /// own snapshot when the engine probe confirms it is current. Bounded by
+    /// an LRU cap: entries whose Rust counterpart was evicted can never hit
+    /// again, so the least recently used are dropped first.
     private var retainedSnapshots: [ExplorerTable: (request: ExplorerTableBrowseRequest, snapshot: ExplorerTableSnapshot)] = [:]
+    private var retainedSnapshotRecency: [ExplorerTable] = []
+    static let maximumRetainedSnapshots = 32
+
+    private func retainSnapshot(table: ExplorerTable, request: ExplorerTableBrowseRequest, snapshot: ExplorerTableSnapshot) {
+        retainedSnapshots[table] = (request, snapshot)
+        touchRetainedSnapshot(table)
+    }
+
+    private func touchRetainedSnapshot(_ table: ExplorerTable) {
+        retainedSnapshotRecency.removeAll { $0 == table }
+        retainedSnapshotRecency.insert(table, at: 0)
+        while retainedSnapshotRecency.count > Self.maximumRetainedSnapshots {
+            let evicted = retainedSnapshotRecency.removeLast()
+            retainedSnapshots.removeValue(forKey: evicted)
+        }
+    }
+
+    private func dropRetainedSnapshots(where isDead: (ExplorerTable) -> Bool) {
+        let deadTables = retainedSnapshots.keys.filter(isDead)
+        guard !deadTables.isEmpty else { return }
+        for table in deadTables {
+            retainedSnapshots.removeValue(forKey: table)
+        }
+        retainedSnapshotRecency.removeAll { deadTables.contains($0) }
+    }
     private var autoRefreshTimerTask: Task<Void, Never>?
     @Published public private(set) var tableNavigationHistory = TableNavigationHistory()
     /// Per-profile, per-database MRU of table names. Names resolve against the
@@ -409,6 +470,7 @@ public final class ExplorerViewModel: ObservableObject {
     private var isNavigatingTableHistory = false
     private var sessionSaveTask: Task<Void, Never>?
     private var lastPersistedSession: SavedSession?
+    private var lastPersistedRecentTables: RecentTablesSnapshot?
     private var isRestoringSession = false
     static let sessionSaveDebounceNanoseconds: UInt64 = 400_000_000
 
@@ -608,12 +670,18 @@ public final class ExplorerViewModel: ObservableObject {
     public func closeContext(_ id: UUID) {
         guard let index = contexts.firstIndex(where: { $0.id == id }) else { return }
         let wasActive = activeContextID == id
+        let closedProfileID = contexts[index].selectedProfileID
         contexts[index].cancelAllTasks()
         let sessionID = id.uuidString
         Task { [client] in
             try? await client.clearTableSession(sessionID: sessionID)
         }
         contexts.remove(at: index)
+        if let closedProfileID {
+            // The closed tab's Rust session is gone; its retained UI pages can
+            // never probe current again.
+            dropRetainedSnapshots { $0.database.profileID == closedProfileID }
+        }
         if contexts.isEmpty {
             let replacement = ExplorerContextViewModel(client: client)
             replacement.updateProfiles(profiles)
@@ -702,6 +770,7 @@ public final class ExplorerViewModel: ObservableObject {
         do {
             try await client.delete(profileID: profile.id)
             if activeContext.selectedProfileID == profile.id { resetActiveBrowse() }
+            dropRetainedSnapshots { $0.database.profileID == profile.id }
             for context in contexts where context.selectedProfileID == profile.id { context.resetSelection() }
             recentTableNames = recentTableNames.filter { $0.key.profileID != profile.id }
             scheduleRecentTablesSave()
@@ -741,13 +810,21 @@ public final class ExplorerViewModel: ObservableObject {
     public var filterValue: String { filterRows.first?.value ?? "" }
 
     public func select(profile: ExplorerProfile) {
+        let previousProfileID = activeContext.selectedProfileID
         resetActiveBrowse()
         activeContext.select(profile: profile)
+        if let previousProfileID, previousProfileID != profile.id {
+            dropRetainedSnapshots { $0.database.profileID == previousProfileID }
+        }
         scheduleSessionSave()
     }
     public func clearActiveContextSelection() {
+        let previousProfileID = activeContext.selectedProfileID
         resetActiveBrowse()
         activeContext.resetSelection()
+        if let previousProfileID {
+            dropRetainedSnapshots { $0.database.profileID == previousProfileID }
+        }
         scheduleSessionSave()
     }
     public func startDatabaseSearch(refresh: Bool, debounce: Bool = false) { activeContext.startDatabaseSearch(refresh: refresh, debounce: debounce) }
@@ -771,7 +848,11 @@ public final class ExplorerViewModel: ObservableObject {
             return
         }
         resetActiveBrowse()
+        let previousDatabase = activeContext.selectedDatabase
         activeContext.select(database: database)
+        if let previousDatabase, previousDatabase != database {
+            dropRetainedSnapshots { $0.database == previousDatabase }
+        }
         scheduleSessionSave()
         Self.logger.notice("context_stage database_selected")
     }
@@ -844,6 +925,8 @@ public final class ExplorerViewModel: ObservableObject {
                     RecentTablesEntry(profileID: key.profileID, databaseName: key.databaseName, tableNames: names)
                 }
             )
+            guard snapshot != self.lastPersistedRecentTables else { return }
+            self.lastPersistedRecentTables = snapshot
             guard let json = snapshot.encodedJSON() else { return }
             try? await client.writeAppSetting(key: AppSettingKey.recentTables, value: json)
         }
@@ -899,7 +982,7 @@ public final class ExplorerViewModel: ObservableObject {
         runningQuerySQL = sql
         queryState = .loading
         let profileID = selectedProfileID ?? ""
-        autoRefresh = autoRefresh.with(isQueryRunning: true)
+        setAutoRefresh { $0.isQueryRunning = true }
         queryTask = Task { [weak self, client] in
             guard let self else { return }
             do {
@@ -910,11 +993,11 @@ public final class ExplorerViewModel: ObservableObject {
                     rowLimit: rowLimit
                 )
                 guard !Task.isCancelled, generation == self.queryGeneration else { return }
-                self.autoRefresh = self.autoRefresh.with(isQueryRunning: false)
+                self.setAutoRefresh { $0.isQueryRunning = false }
                 self.queryState = snapshot.cells.isEmpty ? .empty : .loaded(snapshot)
             } catch {
                 guard !Task.isCancelled, generation == self.queryGeneration else { return }
-                self.autoRefresh = self.autoRefresh.with(isQueryRunning: false)
+                self.setAutoRefresh { $0.isQueryRunning = false }
                 self.queryState = .failed(self.message(for: error))
             }
         }
@@ -938,7 +1021,7 @@ public final class ExplorerViewModel: ObservableObject {
 
     public func cancelQuery() {
         queryTask?.cancel()
-        autoRefresh = autoRefresh.with(isQueryRunning: false)
+        setAutoRefresh { $0.isQueryRunning = false }
         if case .loading = queryState { queryState = .idle }
     }
 
@@ -1219,9 +1302,17 @@ public final class ExplorerViewModel: ObservableObject {
     }
     // MARK: Bounded auto-refresh
 
+    /// Applies an auto-refresh mutation only when it actually changes the
+    /// struct, so redundant suspension toggles never re-publish.
+    private func setAutoRefresh(_ transform: (inout TableAutoRefresh) -> Void) {
+        var updated = autoRefresh
+        transform(&updated)
+        guard updated != autoRefresh else { return }
+        autoRefresh = updated
+    }
+
     public func setAutoRefreshInterval(_ interval: AutoRefreshInterval?) {
-        guard autoRefresh.interval != interval else { return }
-        autoRefresh.interval = interval
+        setAutoRefresh { $0.interval = interval }
     }
 
     /// One auto-refresh tick. Suspended states skip silently; the timer keeps
@@ -1371,17 +1462,23 @@ public final class ExplorerViewModel: ObservableObject {
         let keys = entry.provenance.primaryKeyValues
         guard !keys.isEmpty else { return }
 
-        if let snapshot = loadedSnapshot, snapshot.table.name == entry.tableName,
-           let rowIndex = snapshot.rows.firstIndex(where: { row in
-               keys.allSatisfy { key in
-                   guard
-                       let columnIndex = snapshot.columns.firstIndex(where: { $0.name == key.column })
-                   else { return false }
-                   return row.indices.contains(columnIndex) && row[columnIndex] == key.value
-               }
-           }) {
-            scratchpadRowSelectionRequest = (tableName: entry.tableName, row: rowIndex)
-            return
+        if let snapshot = loadedSnapshot, snapshot.table.name == entry.tableName {
+            // Match against the typed cells directly and resolve each key's
+            // column index once; converting every cell of every page row just
+            // to compare primary keys is wasted work.
+            let keyColumns = keys.compactMap { key -> (value: String, index: Int)? in
+                guard let index = snapshot.columns.firstIndex(where: { $0.name == key.column }) else { return nil }
+                return (key.value, index)
+            }
+            if keyColumns.count == keys.count,
+               let rowIndex = snapshot.cells.firstIndex(where: { row in
+                   keyColumns.allSatisfy { key in
+                       row.indices.contains(key.index) && row[key.index].displayText == key.value
+                   }
+               }) {
+                scratchpadRowSelectionRequest = (tableName: entry.tableName, row: rowIndex)
+                return
+            }
         }
 
         // The exact page is not on screen. Filter to the primary-key values so
@@ -1706,7 +1803,7 @@ public final class ExplorerViewModel: ObservableObject {
     @Published public private(set) var timestampDisplayGeneration = 0
 
     private func columnType(of columnName: String) -> String {
-        loadedSnapshot?.columns.first(where: { $0.name == columnName })?.type ?? ""
+        loadedColumnTypes[columnName] ?? ""
     }
 
     fileprivate func cachedTableCatalog(
@@ -1890,6 +1987,7 @@ public final class ExplorerViewModel: ObservableObject {
             }
         )
         if let json = recentTables.encodedJSON() {
+            lastPersistedRecentTables = recentTables
             try? await client.writeAppSetting(key: AppSettingKey.recentTables, value: json)
         }
 
@@ -1909,10 +2007,12 @@ public final class ExplorerViewModel: ObservableObject {
     /// (the default). Connections, catalogs, and table pages are re-fetched
     /// from the server, so no stale records are ever displayed.
     public func restoreLastSessionIfEnabled() async {
-        let storedMode = try? await client.readAppSetting(key: AppSettingKey.startupMode)
+        async let storedModeRead = client.readAppSetting(key: AppSettingKey.startupMode)
+        async let savedSessionRead = client.readAppSetting(key: AppSettingKey.savedSession)
+        let storedMode = try? await storedModeRead
         let mode = storedMode.flatMap(StartupMode.init(rawValue:)) ?? StartupMode.standard
         guard mode == .resume else { return }
-        guard let json = try? await client.readAppSetting(key: AppSettingKey.savedSession),
+        guard let json = try? await savedSessionRead,
               let saved = SavedSession.decode(json)
         else { return }
 
@@ -2043,6 +2143,7 @@ public final class ExplorerViewModel: ObservableObject {
             request: request
         )
         guard let generation, generation == retained.snapshot.schemaGeneration else { return nil }
+        touchRetainedSnapshot(table)
         return retained.snapshot
     }
 
@@ -2061,7 +2162,7 @@ public final class ExplorerViewModel: ObservableObject {
             table: table
         )
         tableState = .loaded(snapshot)
-        retainedSnapshots[table] = (request, snapshot)
+        retainSnapshot(table: table, request: request, snapshot: snapshot)
         guard canDiff, let diffBase else {
             previousPageForDiff = (table, request, snapshot)
             snapshotDiff = nil
@@ -2170,7 +2271,7 @@ public final class ExplorerViewModel: ObservableObject {
                     self.previousPageForDiff = (table, cached.request, cached.snapshot)
                     self.snapshotDiff = nil
                     self.tableState = .loaded(cached.snapshot)
-                    self.retainedSnapshots[table] = (cached.request, cached.snapshot)
+                    self.retainSnapshot(table: table, request: cached.request, snapshot: cached.snapshot)
                     self.installDefaultFilterRowIfNeeded(columns: cached.snapshot.columns)
                     return
                 }
@@ -2206,7 +2307,7 @@ public final class ExplorerViewModel: ObservableObject {
                 self.previousPageForDiff = (table, request, snapshot)
                 self.snapshotDiff = nil
                 self.tableState = .loaded(snapshot)
-                self.retainedSnapshots[table] = (request, snapshot)
+                self.retainSnapshot(table: table, request: request, snapshot: snapshot)
                 if !restoredPreference {
                     self.installDefaultFilterRowIfNeeded(columns: snapshot.columns)
                 }

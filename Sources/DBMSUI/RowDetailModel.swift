@@ -203,14 +203,11 @@ public struct RowDetailModel: Equatable, Sendable {
         case let .text(preview, truncated), let .json(preview, truncated):
             let effectiveValue = resolvedValue ?? preview
             let isComplete = resolvedValue != nil || !truncated
-            let treeEligible = RowDetailJSONDetector.isTreeEligible(
+            let treeRoot = RowDetailJSONDetector.treeIfEligible(
                 columnType: column.type,
                 value: effectiveValue,
                 isComplete: isComplete
             )
-            let treeRoot = treeEligible
-                ? RowDetailJSONDetector.makeTree(from: effectiveValue)
-                : nil
             return makeField(
                 renderedText: effectiveValue,
                 caption: Self.characterCountCaption(

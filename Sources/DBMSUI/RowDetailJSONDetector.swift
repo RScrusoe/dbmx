@@ -61,6 +61,21 @@ public enum RowDetailJSONDetector {
         return isComplete && value.utf8.count <= maximumHeuristicValueBytes
     }
 
+    /// Single-parse form of `isTreeEligible` + `makeTree`: parses the value
+    /// once and returns the renderable tree only when eligibility holds.
+    /// The result matches `makeTree(from:)` when `isTreeEligible` is true,
+    /// and nil otherwise, without serializing the bytes twice.
+    public static func treeIfEligible(
+        columnType: String,
+        value: String,
+        isComplete: Bool
+    ) -> RowDetailJSONValue? {
+        guard let tree = convert(value), tree.isContainer else { return nil }
+        guard !isTypedJSONColumn(columnType) else { return tree }
+        guard isComplete, value.utf8.count <= maximumHeuristicValueBytes else { return nil }
+        return tree
+    }
+
     public static func isTypedJSONColumn(_ type: String) -> Bool {
         let normalized = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return normalized == "json" || normalized == "jsonb"

@@ -277,9 +277,11 @@ public struct NativeShellView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            guard !viewModel.isWindowVisible else { return }
             viewModel.isWindowVisible = true
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            guard viewModel.isWindowVisible else { return }
             viewModel.isWindowVisible = false
         }
         .focusedSceneValue(\.explorerCommandActions, ExplorerCommandActions(

@@ -1861,3 +1861,174 @@ async fn giant_cells_bounded_in_pages_and_capped_on_direct_reads() {
         other => panic!("over-cap read must be rejected with BoundExceeded, got {other:?}"),
     }
 }
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn execute_query_prepare_once_matches_describe_columns_and_full_values() {
+    let explorer = live_explorer().await;
+    let described = explorer
+        .describe_table(FIXTURE_DB, "types_kitchen")
+        .await
+        .expect("describe types_kitchen");
+    let request = QueryRequest {
+        sql: "SELECT id, short_text, long_text FROM types_kitchen ORDER BY id".to_owned(),
+        row_limit: 25,
+    };
+
+    let page = explorer
+        .execute_query(FIXTURE_DB, &request)
+        .await
+        .expect("ad-hoc query through the cached prepare");
+
+    let query_names: Vec<&str> = page.columns.iter().map(|c| c.name.as_str()).collect();
+    let described_names: Vec<&str> = described
+        .iter()
+        .filter(|column| matches!(column.name.as_str(), "id" | "short_text" | "long_text"))
+        .map(|column| column.name.as_str())
+        .collect();
+    assert_eq!(query_names, described_names);
+    let id_column = &page.columns[0];
+    assert_eq!(
+        id_column.data_type, "bigint unsigned",
+        "prepared-statement type names must keep the unsigned marker"
+    );
+    // Result columns intentionally keep the hardcoded non-null mapping from
+    // the previous describe-based path; pin it so a silent change surfaces.
+    assert!(page.columns.iter().all(|column| !column.nullable));
+
+    for cells in &page.rows {
+        let id = match &cells[0] {
+            TableCellValue::UnsignedInteger(value) => *value,
+            other => panic!("id must decode as unsigned, got {other:?}"),
+        };
+        let full_long_text = explorer
+            .read_cell(
+                FIXTURE_DB,
+                "types_kitchen",
+                &CellReadRequest {
+                    target_column: "long_text".to_owned(),
+                    primary_key_values: vec![pk("id", &id.to_string())],
+                },
+            )
+            .await
+            .expect("full long_text read");
+        match (&cells[2], full_long_text) {
+            (TableCellValue::Text { value, truncated }, Some(full)) => {
+                let full_head: String = full.chars().take(1_024).collect();
+                if *truncated {
+                    assert_eq!(*value, full_head);
+                } else {
+                    assert_eq!(*value, full);
+                }
+            }
+            (TableCellValue::Null, None) => {}
+            (cell, full) => {
+                panic!("decoded cell {cell:?} must agree with focused read result {full:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn execute_query_bounds_each_row_during_streaming() {
+    let explorer = live_explorer().await;
+    let request = QueryRequest {
+        sql: "SELECT id, long_text FROM types_kitchen".to_owned(),
+        row_limit: MAX_QUERY_ROWS,
+    };
+
+    let page = explorer
+        .execute_query(FIXTURE_DB, &request)
+        .await
+        .expect("streaming ad-hoc query");
+    let mut saw_truncated = false;
+    for cells in &page.rows {
+        match &cells[1] {
+            TableCellValue::Text { value, truncated } => {
+                assert!(
+                    value.chars().count() <= 1_024,
+                    "every streamed cell must be converted to its bounded preview"
+                );
+                saw_truncated |= *truncated;
+            }
+            TableCellValue::Null => {}
+            other => panic!("long_text must decode as text, got {other:?}"),
+        }
+    }
+    assert!(
+        saw_truncated,
+        "the fixture's over-bound long_text row must surface as truncated"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn update_cell_with_supplied_columns_updates_then_restores() {
+    let explorer = live_explorer().await;
+    let columns = explorer
+        .describe_table(EXTRA_DB, "lonely")
+        .await
+        .expect("describe lonely");
+    let identity = vec![pk("id", "2")];
+
+    let rename = CellUpdateRequest {
+        target_column: "note".to_owned(),
+        primary_key_values: identity.clone(),
+        new_value: Some("renamed-via-supplied-columns".to_owned()),
+    };
+    explorer
+        .update_cell_with_columns(EXTRA_DB, "lonely", &columns, &rename)
+        .await
+        .expect("supplied-columns update must apply");
+    let renamed = explorer
+        .read_cell_with_columns(
+            EXTRA_DB,
+            "lonely",
+            &columns,
+            &CellReadRequest {
+                target_column: "note".to_owned(),
+                primary_key_values: identity.clone(),
+            },
+        )
+        .await
+        .expect("read after rename")
+        .expect("renamed row must exist");
+    assert_eq!(renamed, "renamed-via-supplied-columns");
+
+    let restore = CellUpdateRequest {
+        target_column: "note".to_owned(),
+        primary_key_values: identity,
+        new_value: None,
+    };
+    explorer
+        .update_cell_with_columns(EXTRA_DB, "lonely", &columns, &restore)
+        .await
+        .expect("supplied-columns restore must apply");
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn read_cell_with_supplied_columns_returns_full_long_text() {
+    let explorer = live_explorer().await;
+    let columns = explorer
+        .describe_table(FIXTURE_DB, "types_kitchen")
+        .await
+        .expect("describe types_kitchen");
+
+    let value = explorer
+        .read_cell_with_columns(
+            FIXTURE_DB,
+            "types_kitchen",
+            &columns,
+            &CellReadRequest {
+                target_column: "long_text".to_owned(),
+                primary_key_values: vec![pk("id", "1")],
+            },
+        )
+        .await
+        .expect("supplied-columns cell read")
+        .expect("row must exist");
+    assert_eq!(value.chars().count(), 1_205);
+    assert!(value.starts_with("HEAD-"));
+}

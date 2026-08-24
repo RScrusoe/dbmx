@@ -343,9 +343,16 @@ public enum ExplorerTableCell: Sendable, Equatable, Hashable {
         }
     }
 
+    private static let lowercaseHexByteFragments: [String] = (0..<256).map { String(format: "%02x", $0) }
+
     private static func hexString(_ data: Data) -> String {
         guard !data.isEmpty else { return "0x" }
-        return "0x" + data.map { String(format: "%02x", $0) }.joined()
+        var utf8: [UInt8] = Array("0x".utf8)
+        utf8.reserveCapacity(2 + data.count * 2)
+        for byte in data {
+            utf8.append(contentsOf: lowercaseHexByteFragments[Int(byte)].utf8)
+        }
+        return String(decoding: utf8, as: UTF8.self)
     }
 }
 

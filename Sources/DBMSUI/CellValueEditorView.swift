@@ -32,6 +32,7 @@ struct CellValueEditorSheet: View {
     @State private var validationMessage: String?
     @State private var isLoadingFullValue = false
     @State private var fullValueLoadFailed = false
+    @State private var matchCount = 0
     @FocusState private var findFieldFocused: Bool
 
     init(
@@ -100,7 +101,6 @@ struct CellValueEditorSheet: View {
                     .focused($findFieldFocused)
                     .onSubmit { navigateFind(direction: .next) }
                     .accessibilityIdentifier("cell-editor-find")
-                let matchCount = CellEditorSupport.findMatchCount(in: editorText, query: findQuery)
                 Text(findQuery.isEmpty ? "" : "\(matchCount) match\(matchCount == 1 ? "" : "es")")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -128,7 +128,8 @@ struct CellValueEditorSheet: View {
                 navigationRequest: navigationRequest,
                 isEditable: !readOnly && !isLoadingFullValue && !fullValueLoadFailed,
                 onFind: { findFieldFocused = true },
-                onCopyAll: copyAll
+                onCopyAll: copyAll,
+                onMatchCountChange: { matchCount = $0 }
             )
             .padding(18)
             .accessibilityIdentifier("cell-editor-text")
@@ -272,6 +273,27 @@ private struct CellFindNavigationRequest: Equatable {
     }
 }
 
+/// Memo for the find-highlight pass. Rescanning megabyte editor text and
+/// rewriting storage attributes on every SwiftUI update is wasted work when
+/// neither the text nor the query changed; this decides when a recompute is
+/// genuinely needed and keeps the match ranges navigation reuses.
+@MainActor
+struct CellFindHighlightCache: Equatable {
+    private(set) var lastQuery: String?
+    private(set) var lastText: String?
+    private(set) var matchRanges: [NSRange] = []
+
+    func needsRecompute(query: String, text: String) -> Bool {
+        query != lastQuery || text != lastText
+    }
+
+    mutating func store(query: String, text: String, ranges: [NSRange]) {
+        lastQuery = query
+        lastText = text
+        matchRanges = ranges
+    }
+}
+
 /// AppKit text storage gives us native selection, editing, and the ability to
 /// paint all find matches at once. It also makes Command-F reliable while the
 /// cursor is inside a large JSON/text value.
@@ -283,6 +305,7 @@ private struct FindableCellTextView: NSViewRepresentable {
     let isEditable: Bool
     let onFind: () -> Void
     let onCopyAll: () -> Void
+    let onMatchCountChange: (Int) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -351,6 +374,7 @@ private struct FindableCellTextView: NSViewRepresentable {
         }
         (scrollView as? FindableCellScrollView)?.ensureDocumentFrame()
         context.coordinator.highlight(query: query)
+        context.coordinator.reportMatchCount()
         if context.coordinator.lastNavigationID != navigationRequest.id, !query.isEmpty {
             context.coordinator.lastNavigationID = navigationRequest.id
             context.coordinator.selectMatch(direction: navigationRequest.direction)
@@ -363,6 +387,8 @@ private struct FindableCellTextView: NSViewRepresentable {
         private weak var textView: FindableNSTextView?
         var lastNavigationID = 0
         private var selectedAllOnFirstInstall = false
+        var highlightCache = CellFindHighlightCache()
+        private var reportedMatchCount: Int?
 
         init(_ parent: FindableCellTextView) { self.parent = parent }
 
@@ -383,12 +409,16 @@ private struct FindableCellTextView: NSViewRepresentable {
 
         func highlight(query: String) {
             guard let textView else { return }
+            let text = textView.string
+            guard highlightCache.needsRecompute(query: query, text: text) else { return }
+            let ranges = CellEditorSupport.findMatchNSRanges(in: text, query: query)
+            highlightCache.store(query: query, text: text, ranges: ranges)
             guard let storage = textView.textStorage else { return }
             let fullRange = NSRange(location: 0, length: storage.length)
             storage.beginEditing()
             storage.removeAttribute(.backgroundColor, range: fullRange)
-            if !query.isEmpty {
-                for range in CellEditorSupport.findMatchNSRanges(in: textView.string, query: query) {
+            if !ranges.isEmpty {
+                for range in ranges {
                     storage.addAttribute(
                         .backgroundColor,
                         value: NSColor.systemYellow.withAlphaComponent(0.45),
@@ -399,9 +429,16 @@ private struct FindableCellTextView: NSViewRepresentable {
             storage.endEditing()
         }
 
+        func reportMatchCount() {
+            let count = highlightCache.matchRanges.count
+            guard count != reportedMatchCount ?? -1 else { return }
+            reportedMatchCount = count
+            parent.onMatchCountChange(count)
+        }
+
         func selectMatch(direction: CellFindDirection) {
             guard let textView else { return }
-            let ranges = CellEditorSupport.findMatchNSRanges(in: textView.string, query: parent.query)
+            let ranges = highlightCache.matchRanges
             guard !ranges.isEmpty else { return }
             let current = textView.selectedRange()
             let nextRange: NSRange?

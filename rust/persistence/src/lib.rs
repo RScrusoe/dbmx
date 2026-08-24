@@ -233,10 +233,15 @@ impl PersistentStore {
     }
 
     fn configure(&self) -> Result<(), PersistenceError> {
+        // WAL with synchronous = NORMAL stays durable across app crashes;
+        // only an OS or power loss may drop the latest transactions, an
+        // accepted trade-off for local-only prototype state.
         self.connection
             .execute_batch(
                 "PRAGMA foreign_keys = ON;
-                 PRAGMA busy_timeout = 5000;",
+                 PRAGMA busy_timeout = 5000;
+                 PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;",
             )
             .map_err(PersistenceError::OperationFailed)
     }
@@ -2502,6 +2507,72 @@ mod tests {
             Some(SettingValue::new("retained"))
         );
         settings_contract(&mut reopened)?;
+        Ok(())
+    }
+
+    #[test]
+    fn file_store_uses_wal_journaling_with_normal_synchronization() -> Result<(), PersistenceError>
+    {
+        let directory = tempfile::tempdir().map_err(|_| PersistenceError::InvalidMigrationPlan)?;
+        let path = directory.path().join("state.sqlite");
+        let store = PersistentStore::open_file(&path)?;
+        let journal_mode: String =
+            store
+                .connection()
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        assert_eq!(journal_mode, "wal");
+        let synchronous: i64 = store
+            .connection()
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+        assert_eq!(synchronous, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn wal_store_recovers_written_data_across_reopen() -> Result<(), PersistenceError> {
+        let directory = tempfile::tempdir().map_err(|_| PersistenceError::InvalidMigrationPlan)?;
+        let path = directory.path().join("state.sqlite");
+        {
+            let mut store = PersistentStore::open_file(&path)?;
+            store.settings().write(
+                &SettingKey::new("wal.recovery"),
+                &SettingValue::new("retained"),
+            )?;
+        }
+        let mut reopened = PersistentStore::open_file(&path)?;
+        assert_eq!(
+            reopened.settings().read(&SettingKey::new("wal.recovery"))?,
+            Some(SettingValue::new("retained"))
+        );
+        let journal_mode: String =
+            reopened
+                .connection()
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        assert_eq!(journal_mode, "wal", "WAL mode must persist across reopen");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wal_sidecar_files_are_owner_only() -> Result<(), PersistenceError> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().map_err(|_| PersistenceError::InvalidMigrationPlan)?;
+        let path = directory.path().join("state.sqlite");
+        let mut store = PersistentStore::open_file(&path)?;
+        store
+            .settings()
+            .write(&SettingKey::new("sidecar.check"), &SettingValue::new("1"))?;
+        for suffix in ["-wal", "-shm"] {
+            let sidecar_path = directory.path().join(format!("state.sqlite{suffix}"));
+            let metadata = fs::metadata(&sidecar_path)
+                .unwrap_or_else(|_| panic!("{suffix} sidecar should exist while open"));
+            assert_eq!(
+                metadata.permissions().mode() & 0o777,
+                0o600,
+                "{suffix} sidecar must be owner-only"
+            );
+        }
         Ok(())
     }
 

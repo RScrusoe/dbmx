@@ -2,6 +2,49 @@ import AppKit
 import DBMSFFI
 import SwiftUI
 
+/// Reference-type memo held in @State: mutating it during body evaluation
+/// is deliberate and untracked, so repeated body evals while walking or
+/// resolving fields reuse the built model instead of re-parsing every JSON
+/// field per pass. Any input change rebuilds synchronously.
+@MainActor
+final class RowDetailModelCache {
+    private(set) var buildCount = 0
+    private var model: RowDetailModel?
+    private var rowIndex: Int?
+    private var resolvedValues: [Int: String]?
+    private var displayGeneration = 0
+    private var loadedAt: Date?
+
+    func model(
+        snapshot: ExplorerTableSnapshot,
+        rowIndex: Int,
+        resolvedValues: [Int: String] = [:],
+        displayGeneration: Int = 0,
+        timestampRenderer: @escaping RowDetailModel.TimestampRenderer = { _, _ in nil }
+    ) -> RowDetailModel? {
+        if rowIndex == self.rowIndex,
+           resolvedValues == self.resolvedValues,
+           displayGeneration == self.displayGeneration,
+           loadedAt == snapshot.loadedAt,
+           let model {
+            return model
+        }
+        let built = RowDetailModel.build(
+            snapshot: snapshot,
+            rowIndex: rowIndex,
+            resolvedValues: resolvedValues,
+            timestampRenderer: timestampRenderer
+        )
+        buildCount += 1
+        self.model = built
+        self.rowIndex = rowIndex
+        self.resolvedValues = resolvedValues
+        self.displayGeneration = displayGeneration
+        self.loadedAt = snapshot.loadedAt
+        return built
+    }
+}
+
 /// Right-hand slide-in inspector for one retained snapshot row. Purely an
 /// overlay on the browse branch: presenting, walking, or closing never
 /// disturbs filters, sort, pagination, or the retained page.
@@ -11,6 +54,7 @@ struct RowDetailPanelView: View {
     let snapshot: ExplorerTableSnapshot
 
     @State private var keyMonitor: Any?
+    @State private var modelCache = RowDetailModelCache()
 
     var body: some View {
         Group {
@@ -22,10 +66,11 @@ struct RowDetailPanelView: View {
 
     private func content(rowIndex: Int) -> some View {
         Group {
-            if let model = RowDetailModel.build(
+            if let model = modelCache.model(
                 snapshot: snapshot,
                 rowIndex: rowIndex,
                 resolvedValues: viewModel.rowDetailResolvedCellValues,
+                displayGeneration: viewModel.timestampDisplayGeneration,
                 timestampRenderer: timestampRenderer
             ) {
                 VStack(spacing: 0) {

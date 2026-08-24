@@ -858,6 +858,7 @@ dependencies = [
  "futures-util",
  "my-dbms-domain",
  "sqlx",
+ "sqlx-core",
  "thiserror",
  "tokio",
  "tracing",

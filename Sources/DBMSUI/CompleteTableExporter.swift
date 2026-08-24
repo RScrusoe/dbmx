@@ -159,15 +159,11 @@ public enum CompleteTableExporter {
                     try await writer.write(objects)
                 }
             case .jsonLines:
-                let lines = try page.cells.indices.map { index in
-                    let content = try TableRowExporter.render(
-                        snapshot: page,
-                        selectedRows: IndexSet(integer: index),
-                        format: .json
-                    )
-                    return String(content.dropFirst().dropLast())
-                }.joined(separator: "\n") + "\n"
-                try await writer.write(lines)
+                let content = try TableRowExporter.renderJSONLines(
+                    snapshot: page,
+                    selectedRows: selectedRows
+                )
+                try await writer.write(content)
             case .sql:
                 let content = try TableRowExporter.render(
                     snapshot: page,

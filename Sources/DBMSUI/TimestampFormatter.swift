@@ -25,7 +25,7 @@ public enum TimestampDisplayMode: String, CaseIterable, Sendable, Equatable, Ide
 /// only renders presentation text.
 public struct TimestampFormatter: Sendable {
     /// How a datetime column should be *interpreted* before rendering.
-    public struct Interpretation: Sendable, Equatable {
+    public struct Interpretation: Sendable, Equatable, Hashable {
         /// IANA identifier applied to DATETIME values whose storage convention
         /// is not UTC (e.g. "America/New_York"). Nil means UTC.
         public var timeZoneIdentifier: String?
@@ -102,10 +102,15 @@ public struct TimestampFormatter: Sendable {
         case .raw:
             return rawValue
         case .utc:
-            return Self.isoString(from: instant, timeZone: TimeZone(identifier: "UTC"))
+            return Self.memoizedDisplay(
+                forKey: Self.DisplayMemoKey(rawValue: rawValue, kind: columnKind, interpretation: interpretation, mode: mode)
+            ) { Self.isoString(from: instant, timeZone: TimeZone(identifier: "UTC")) }
         case .local:
-            return Self.isoString(from: instant, timeZone: .current)
+            return Self.memoizedDisplay(
+                forKey: Self.DisplayMemoKey(rawValue: rawValue, kind: columnKind, interpretation: interpretation, mode: mode)
+            ) { Self.isoString(from: instant, timeZone: .current) }
         case .relative:
+            // Relative labels depend on `now`, so they stay uncached.
             return Self.relativeLabel(from: instant, to: now)
         }
     }
@@ -130,6 +135,51 @@ public struct TimestampFormatter: Sendable {
     }
 
     // MARK: Parsing
+
+    private struct DisplayMemoKey: Hashable {
+        let rawValue: String
+        let kind: TimestampColumnKind
+        let interpretation: Interpretation
+        let mode: TimestampDisplayMode
+    }
+
+    private static let displayMemoLock = NSLock()
+    private nonisolated(unsafe) static var displayMemo: [DisplayMemoKey: (generation: Int, value: String)] = [:]
+    private nonisolated(unsafe) static var displayMemoGeneration = 0
+    private static let displayMemoCapacity = 1024
+
+    /// UTC/local renderings are pure functions of the memo key, so a mode or
+    /// interpretation flip naturally misses. The generation exists for explicit
+    /// invalidation (e.g. tests); entries stamped with an older generation are
+    /// treated as absent.
+    public static func invalidateDisplayMemo() {
+        displayMemoLock.lock()
+        defer { displayMemoLock.unlock() }
+        displayMemo.removeAll()
+        displayMemoGeneration &+= 1
+    }
+
+    private static func memoizedDisplay(
+        forKey key: DisplayMemoKey,
+        producing render: () -> String
+    ) -> String {
+        displayMemoLock.lock()
+        if let entry = displayMemo[key], entry.generation == displayMemoGeneration {
+            displayMemoLock.unlock()
+            return entry.value
+        }
+        displayMemoLock.unlock()
+
+        let value = render()
+
+        displayMemoLock.lock()
+        if displayMemo.count >= displayMemoCapacity {
+            displayMemo.removeAll()
+        }
+        displayMemo[key] = (displayMemoGeneration, value)
+        displayMemoLock.unlock()
+        return value
+    }
 
     private static let dateTimePattern = try! NSRegularExpression(
         pattern: "^([0-9]{4})-([0-9]{2})-([0-9]{2})(?: ([0-9]{2}):([0-9]{2}):([0-9]{2})(\\.[0-9]+)?)?$"

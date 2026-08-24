@@ -16,7 +16,7 @@ use sqlx::{
         MySqlSslMode,
     },
     pool::PoolConnection,
-    Column as _, Executor as _, Row, TypeInfo as _,
+    Column as _, Executor as _, Row, Statement as _, TypeInfo as _,
 };
 use thiserror::Error;
 
@@ -240,12 +240,33 @@ pub trait DatabaseExplorer {
         table: &str,
         request: &CellUpdateRequest,
     ) -> Result<(), ConnectorError>;
+    /// Updates one cell using already-known columns, skipping the
+    /// `information_schema.columns` lookup entirely. Callers holding a cached
+    /// [`ColumnDescription`] list must prefer this over
+    /// [`DatabaseExplorer::update_cell`]; the primary-key component order is
+    /// still resolved live because ordinal columns cannot express it.
+    async fn update_cell_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &CellUpdateRequest,
+    ) -> Result<(), ConnectorError>;
     /// Reads one complete cell value using an ordered primary-key identity.
     /// The result is bounded by the same maximum accepted by cell updates.
     async fn read_cell(
         &self,
         database: &str,
         table: &str,
+        request: &CellReadRequest,
+    ) -> Result<Option<String>, ConnectorError>;
+    /// Reads one complete cell value using already-known columns, skipping
+    /// the `information_schema.columns` lookup entirely.
+    async fn read_cell_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
         request: &CellReadRequest,
     ) -> Result<Option<String>, ConnectorError>;
     /// Returns the server's exact bounded CREATE TABLE/VIEW definition.
@@ -478,10 +499,12 @@ impl DatabaseExplorer for MySqlExplorer {
             operation: "select database",
         })?;
 
-        // The prepared-statement description supplies result columns even
-        // when the statement matches zero rows.
-        let described =
-            tokio::time::timeout(QUERY_TIMEOUT, (&mut *connection).describe(&request.sql))
+        // One cached prepare supplies result columns even when the statement
+        // matches zero rows. Going through `prepare` (not `describe`) keeps
+        // the statement in the connection's statement cache, so the execution
+        // below reuses it instead of preparing the same SQL a second time.
+        let statement =
+            tokio::time::timeout(QUERY_TIMEOUT, (&mut *connection).prepare(&request.sql))
                 .await
                 .map_err(|_| ConnectorError::OperationTimedOut {
                     operation: "prepare query",
@@ -489,7 +512,7 @@ impl DatabaseExplorer for MySqlExplorer {
                 .map_err(|_| ConnectorError::DatabaseOperation {
                     operation: "prepare query",
                 })?;
-        let columns: Vec<ColumnDescription> = described
+        let columns: Vec<ColumnDescription> = statement
             .columns()
             .iter()
             .map(result_column_description)
@@ -500,17 +523,19 @@ impl DatabaseExplorer for MySqlExplorer {
         let query_started = Instant::now();
         // The row cap is enforced by the stream itself, independent of any
         // LIMIT the statement carries: at most `row_limit + 1` rows are ever
-        // decoded, and dropping the stream abandons the rest.
+        // decoded, and each raw row is converted to bounded cell values before
+        // the next one is pulled, so oversized TEXT/BLOB payloads can never
+        // accumulate across the page.
         let fetch_limit = request.row_limit.saturating_add(1);
-        let mut rows: Vec<MySqlRow> = Vec::new();
+        let mut rows: Vec<Vec<TableCellValue>> = Vec::new();
         let mut has_more = false;
         let collect = async {
-            let mut stream = sqlx::query(&request.sql).fetch(&mut *connection);
+            let mut stream = sqlx_core::query::query_statement(&statement).fetch(&mut *connection);
             while let Some(row) = stream.next().await {
                 let row = row.map_err(|_| ConnectorError::DatabaseOperation {
                     operation: "run query",
                 })?;
-                rows.push(row);
+                rows.push(decode_query_row(&row, &columns)?);
                 if rows.len() >= fetch_limit as usize {
                     has_more = true;
                     break;
@@ -525,11 +550,10 @@ impl DatabaseExplorer for MySqlExplorer {
             })??;
         drop(connection);
         rows.truncate(request.row_limit as usize);
-        let decoded_rows = decode_query_rows(&rows, &columns)?;
         let query_decode_ms = elapsed_ms(query_started);
         Ok(TablePage {
             columns,
-            rows: decoded_rows,
+            rows,
             offset: 0,
             page_size: request.row_limit,
             has_more,
@@ -767,17 +791,24 @@ impl DatabaseExplorer for MySqlExplorer {
         table: &str,
         request: &CellUpdateRequest,
     ) -> Result<(), ConnectorError> {
-        if self.access_mode == AccessMode::ReadOnly {
-            return Err(ConnectorError::ReadOnly);
-        }
-        validate_identifier(database, "database")?;
-        validate_identifier(table, "table")?;
-        validate_cell_update_request(request)?;
-
+        guard_cell_update(self.access_mode, database, table, request)?;
         let columns = self.describe_table(database, table).await?;
+        self.update_cell_with_columns(database, table, &columns, request)
+            .await
+    }
+
+    async fn update_cell_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &CellUpdateRequest,
+    ) -> Result<(), ConnectorError> {
+        guard_cell_update(self.access_mode, database, table, request)?;
+
         let primary_key_columns = fetch_primary_key_columns(&self.pool, database, table).await?;
         let query_plan =
-            build_cell_update_query(database, table, &columns, &primary_key_columns, request)?;
+            build_cell_update_query(database, table, columns, &primary_key_columns, request)?;
 
         let mut query = sqlx::query(&query_plan.sql).bind(request.new_value.as_deref());
         for primary_key in &request.primary_key_values {
@@ -800,14 +831,23 @@ impl DatabaseExplorer for MySqlExplorer {
         table: &str,
         request: &CellReadRequest,
     ) -> Result<Option<String>, ConnectorError> {
-        validate_identifier(database, "database")?;
-        validate_identifier(table, "table")?;
-        validate_cell_read_request(request)?;
-
+        guard_cell_read(database, table, request)?;
         let columns = self.describe_table(database, table).await?;
+        self.read_cell_with_columns(database, table, &columns, request)
+            .await
+    }
+
+    async fn read_cell_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &CellReadRequest,
+    ) -> Result<Option<String>, ConnectorError> {
+        guard_cell_read(database, table, request)?;
+
         let primary_key_columns = fetch_primary_key_columns(&self.pool, database, table).await?;
-        let query =
-            build_cell_read_query(database, table, &columns, &primary_key_columns, request)?;
+        let query = build_cell_read_query(database, table, columns, &primary_key_columns, request)?;
         // OCTET_LENGTH() is reported as a signed BIGINT by MySQL, so it must
         // decode into i64; sqlx rejects u64 without the UNSIGNED column flag.
         let mut statement = sqlx::query_as::<_, (Option<String>, i64)>(&query.sql);
@@ -1511,24 +1551,16 @@ fn decode_rows(
         .collect()
 }
 
-/// Ad-hoc query variant of [`decode_rows`] that tolerates unfaithful
-/// prepared-statement metadata through a per-cell fallback chain.
-fn decode_query_rows(
-    rows: &[MySqlRow],
+/// Ad-hoc query variant of [`decode_rows`] for one streamed row, tolerating
+/// unfaithful prepared-statement metadata through a per-cell fallback chain.
+fn decode_query_row(
+    row: &MySqlRow,
     columns: &[ColumnDescription],
-) -> Result<Vec<Vec<TableCellValue>>, ConnectorError> {
-    let kinds = columns
+) -> Result<Vec<TableCellValue>, ConnectorError> {
+    columns
         .iter()
-        .map(|column| mysql_column_kind(&column.data_type))
-        .collect::<Vec<_>>();
-    rows.iter()
-        .map(|row| {
-            kinds
-                .iter()
-                .enumerate()
-                .map(|(index, kind)| decode_query_cell(row, index, *kind))
-                .collect()
-        })
+        .enumerate()
+        .map(|(index, column)| decode_query_cell(row, index, mysql_column_kind(&column.data_type)))
         .collect()
 }
 
@@ -1804,6 +1836,32 @@ fn validate_cell_update_request(request: &CellUpdateRequest) -> Result<(), Conne
 fn validate_cell_read_request(request: &CellReadRequest) -> Result<(), ConnectorError> {
     validate_identifier(&request.target_column, "column")?;
     validate_cell_primary_key_values(&request.primary_key_values)
+}
+
+/// Policy gate shared by both update-cell entry points; read-only profiles
+/// are rejected before any validation or database work happens.
+fn guard_cell_update(
+    access_mode: AccessMode,
+    database: &str,
+    table: &str,
+    request: &CellUpdateRequest,
+) -> Result<(), ConnectorError> {
+    if access_mode == AccessMode::ReadOnly {
+        return Err(ConnectorError::ReadOnly);
+    }
+    validate_identifier(database, "database")?;
+    validate_identifier(table, "table")?;
+    validate_cell_update_request(request)
+}
+
+fn guard_cell_read(
+    database: &str,
+    table: &str,
+    request: &CellReadRequest,
+) -> Result<(), ConnectorError> {
+    validate_identifier(database, "database")?;
+    validate_identifier(table, "table")?;
+    validate_cell_read_request(request)
 }
 
 fn validate_cell_primary_key_values(

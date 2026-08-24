@@ -145,6 +145,11 @@ public struct TableGridView: NSViewRepresentable {
     public final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         static let defaultColumnWidth: CGFloat = 140
         static let minimumColumnWidth: CGFloat = 80
+        private static let normalFont = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        private static let changedFont = NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)
+        private static let addedRowBackgroundCGColor = NSColor.systemGreen.withAlphaComponent(0.14).cgColor
+        private static let ascendingIndicatorImage = NSImage(systemSymbolName: "chevron.up", accessibilityDescription: nil)
+        private static let descendingIndicatorImage = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)
 
         private var snapshot: TableGridSnapshot
         private var sortColumn: String
@@ -228,16 +233,14 @@ public struct TableGridView: NSViewRepresentable {
             // Refresh highlighting is purely visual. New rows get a green row
             // tint; changed cells highlight only the affected cell.
             if let diff, diff.addedRowIndexes.contains(row) {
-                gridCell.wantsLayer = true
-                gridCell.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.14).cgColor
+                gridCell.layer?.backgroundColor = Self.addedRowBackgroundCGColor
                 gridCell.layer?.cornerRadius = 0
             } else {
-                gridCell.wantsLayer = true
                 gridCell.layer?.backgroundColor = nil
             }
             let isChangedCell = diff?.changedCellSet.contains(SnapshotDiffCell(row: row, column: columnIndex)) ?? false
             textField.textColor = isChangedCell ? .systemGreen : .labelColor
-            textField.font = isChangedCell ? .boldSystemFont(ofSize: NSFont.systemFontSize) : .systemFont(ofSize: NSFont.systemFontSize)
+            textField.font = isChangedCell ? Self.changedFont : Self.normalFont
             gridCell.onDoubleClick = { [weak self] in
                 self?.activateCell(row: row, column: columnIndex)
             }
@@ -245,6 +248,10 @@ public struct TableGridView: NSViewRepresentable {
         }
 
         func installColumns(on tableView: NSTableView) {
+            // Rebuilt columns carry no indicator images, so the memo below
+            // must be dropped to force one reapply.
+            lastAppliedSortColumn = nil
+            lastAppliedSortDirection = nil
             // Keep the wider default readable instead of letting AppKit
             // redistribute it unpredictably. The enclosing scroll view owns
             // overflow, so wide tables scroll horizontally rather than
@@ -443,13 +450,22 @@ public struct TableGridView: NSViewRepresentable {
             NSPasteboard.general.setString(csv, forType: .string)
         }
 
+        private(set) var sortIndicatorApplicationCount = 0
+        private(set) var lastAppliedSortColumn: String?
+        private(set) var lastAppliedSortDirection: ExplorerTableSortDirection?
+
         func updateSortIndicator(on tableView: NSTableView) {
+            guard
+                lastAppliedSortColumn != sortColumn || lastAppliedSortDirection != sortDirection
+            else { return }
+            let symbol = sortDirection == .ascending ? Self.ascendingIndicatorImage : Self.descendingIndicatorImage
             for (index, column) in tableView.tableColumns.enumerated() {
                 let isSorted = snapshot.columns.indices.contains(index) && snapshot.columns[index].name == sortColumn
-                let symbol = sortDirection == .ascending ? "chevron.up" : "chevron.down"
-                let image = isSorted ? NSImage(systemSymbolName: symbol, accessibilityDescription: nil) : nil
-                tableView.setIndicatorImage(image, in: column)
+                tableView.setIndicatorImage(isSorted ? symbol : nil, in: column)
             }
+            lastAppliedSortColumn = sortColumn
+            lastAppliedSortDirection = sortDirection
+            sortIndicatorApplicationCount += 1
         }
 
         private func makeCell(identifier: NSUserInterfaceItemIdentifier) -> TableGridCellView {
@@ -473,6 +489,7 @@ final class TableGridCellView: NSTableCellView {
         gridTextField.isSelectable = false
         gridTextField.translatesAutoresizingMaskIntoConstraints = false
         textField = gridTextField
+        wantsLayer = true
         addSubview(gridTextField)
         NSLayoutConstraint.activate([
             gridTextField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),

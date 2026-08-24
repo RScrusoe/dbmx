@@ -9,6 +9,9 @@ rust-version.workspace = true
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 my-dbms-domain = { path = "../domain" }
 sqlx = { version = "=0.8.6", default-features = false, features = ["mysql", "runtime-tokio-rustls"] }
+# `query_statement` (execute an already-prepared statement) is public only in
+# sqlx-core, not re-exported by the `sqlx` facade.
+sqlx-core = "=0.8.6"
 thiserror = "2.0.16"
 tracing = "0.1.44"
 tokio = { version = "=1.47.1", features = ["macros", "rt", "time"] }

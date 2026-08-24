@@ -149,11 +149,15 @@ public struct FuzzyMatchResult: Equatable, Sendable {
 /// matches outrank scattered ones. Case-insensitive.
 public enum FuzzyMatcher {
     public static func match(query: String, target: String) -> FuzzyMatchResult? {
+        match(query: query, targetChars: Array(target.lowercased()))
+    }
+
+    /// Pre-lowered form for callers ranking many stable titles per keystroke.
+    public static func match(query: String, targetChars: [Character]) -> FuzzyMatchResult? {
         let queryChars = Array(query.lowercased())
         guard !queryChars.isEmpty else {
             return FuzzyMatchResult(score: 0, matchedIndexes: [])
         }
-        let targetChars = Array(target.lowercased())
 
         var score = 0
         var indexes: [Int] = []
@@ -211,7 +215,8 @@ public struct CommandPaletteModel: Equatable, Sendable {
             return rankedByRecency(items)
         }
         let scored: [(item: CommandPaletteItem, score: Int)] = items.compactMap { item in
-            FuzzyMatcher.match(query: query, target: item.title).map { (item, $0.score) }
+            FuzzyMatcher.match(query: query, targetChars: Self.loweredTargetChars(for: item.title))
+                .map { (item, $0.score) }
         }
         let sorted = sortedByRankingRules(scored)
         let capped = Array(sorted.prefix(Self.maximumResults))
@@ -219,12 +224,54 @@ public struct CommandPaletteModel: Equatable, Sendable {
     }
 
     private func rankedByRecency(_ items: [CommandPaletteItem]) -> RankedResults {
-        let sorted = items.sorted { lhs, rhs in
-            orderingKey(for: lhs) < orderingKey(for: rhs)
+        let limit = Self.maximumResults
+        // Never-used items and explicit Int.max recency share the maximal key,
+        // so they form one key-disjoint class: sorting each class separately
+        // with the same comparator and concatenating matches a full stable
+        // sort while only ranking the candidates that can reach the prefix.
+        let leading = items.filter { ($0.recencyRank ?? Int.max) != Int.max }
+        let trailing = items.filter { ($0.recencyRank ?? Int.max) == Int.max }
+        if leading.count >= limit {
+            return RankedResults(
+                items: Array(leading.sorted { orderingKey(for: $0) < orderingKey(for: $1) }.prefix(limit)),
+                isTruncated: true
+            )
         }
-        let capped = Array(sorted.prefix(Self.maximumResults))
-        return RankedResults(items: capped, isTruncated: sorted.count > Self.maximumResults)
+        let sortedLeading = leading.sorted { orderingKey(for: $0) < orderingKey(for: $1) }
+        let neededFromTrailing = limit - sortedLeading.count
+        let sortedTrailingPrefix = Array(
+            trailing.sorted { orderingKey(for: $0) < orderingKey(for: $1) }.prefix(neededFromTrailing)
+        )
+        return RankedResults(
+            items: sortedLeading + sortedTrailingPrefix,
+            isTruncated: trailing.count > neededFromTrailing
+        )
     }
+
+    /// Lowering every stable title per keystroke dominates match cost for
+    /// large catalogs; memoize the lowered character arrays instead.
+    private static func loweredTargetChars(for title: String) -> [Character] {
+        loweredTitleCacheLock.lock()
+        if let cached = loweredTitleCache[title] {
+            loweredTitleCacheLock.unlock()
+            return cached
+        }
+        loweredTitleCacheLock.unlock()
+
+        let lowered = Array(title.lowercased())
+
+        loweredTitleCacheLock.lock()
+        if loweredTitleCache.count >= loweredTitleCacheCapacity {
+            loweredTitleCache.removeAll()
+        }
+        loweredTitleCache[title] = lowered
+        loweredTitleCacheLock.unlock()
+        return lowered
+    }
+
+    private nonisolated(unsafe) static var loweredTitleCache: [String: [Character]] = [:]
+    private static let loweredTitleCacheCapacity = 4096
+    private static let loweredTitleCacheLock = NSLock()
 
     private func orderingKey(for item: CommandPaletteItem) -> (Int, Int) {
         let frequency = item.frequency ?? 0

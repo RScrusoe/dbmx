@@ -115,15 +115,43 @@ public enum TableRowExporter {
         columns: [(index: Int, column: ExplorerColumn)],
         rows: [[ExplorerTableCell]]
     ) throws -> String {
+        let keys = try columns.map { try jsonFragment($0.column.name) }
         let objects = try rows.map { row -> String in
-            let fields = try columns.map { index, column in
-                let key = try jsonFragment(column.name)
-                let value = try jsonFragment(jsonValue(cell: row[index], type: column.type))
-                return "\(key):\(value)"
+            let fields = try columns.enumerated().map { position, column in
+                "\(keys[position]):\(try jsonFragment(jsonValue(cell: row[column.index], type: column.column.type)))"
             }
             return "{\(fields.joined(separator: ","))}"
         }
         return "[\(objects.joined(separator: ","))]"
+    }
+
+    /// Newline-delimited JSON objects for one bounded page. Validation,
+    /// primary-key filtering, and column-key encoding happen once per call;
+    /// scalar fragments (null/bool/string) skip JSONSerialization entirely.
+    /// Output is byte-identical to rendering each row through `render(.json)`
+    /// and stripping its enclosing brackets.
+    public static func renderJSONLines(
+        snapshot: ExplorerTableSnapshot,
+        selectedRows: IndexSet,
+        options: TableExportOptions = .init()
+    ) throws -> String {
+        let rows = try selectedRowsInBounds(snapshot: snapshot, selectedRows: selectedRows)
+        let columns = exportColumns(snapshot: snapshot, options: options)
+        guard !columns.isEmpty else { throw TableExportError.noColumnsAfterPrimaryKeyExclusion }
+
+        let keys = try columns.map { try jsonFragment($0.column.name) }
+        var lines: [String] = []
+        lines.reserveCapacity(rows.count)
+        for row in rows {
+            var fields: [String] = []
+            fields.reserveCapacity(columns.count)
+            for (position, column) in columns.enumerated() {
+                let value = try scalarJSONFragment(jsonValue(cell: row[column.index], type: column.column.type))
+                fields.append("\(keys[position]):\(value)")
+            }
+            lines.append("{\(fields.joined(separator: ","))}")
+        }
+        return lines.joined(separator: "\n") + "\n"
     }
 
     private static func renderCSV(
@@ -227,6 +255,46 @@ public enum TableRowExporter {
             throw TableExportError.invalidSnapshot
         }
         return string
+    }
+
+    /// Fast fragment path for the scalar shapes `jsonValue` can produce.
+    /// Nulls, booleans, and strings are emitted directly; numbers and nested
+    /// containers keep the JSONSerialization byte format. The CFBoolean check
+    /// is required because `as? NSNumber` also matches plain numeric values.
+    private static func scalarJSONFragment(_ value: Any) throws -> String {
+        switch value {
+        case is NSNull:
+            return "null"
+        case let number as NSNumber where CFGetTypeID(number) == CFBooleanGetTypeID():
+            return number.boolValue ? "true" : "false"
+        case let string as String:
+            return jsonStringFragment(string)
+        default:
+            return try jsonFragment(value)
+        }
+    }
+
+    private static func jsonStringFragment(_ value: String) -> String {
+        var fragment = "\""
+        for scalar in value.unicodeScalars {
+            switch scalar {
+            case "\"": fragment += "\\\""
+            case "\\": fragment += "\\\\"
+            case "\n": fragment += "\\n"
+            case "\r": fragment += "\\r"
+            case "\t": fragment += "\\t"
+            case "\u{08}": fragment += "\\b"
+            case "\u{0C}": fragment += "\\f"
+            default:
+                if scalar.value < 0x20 {
+                    fragment += String(format: "\\u%04x", scalar.value)
+                } else {
+                    fragment.unicodeScalars.append(scalar)
+                }
+            }
+        }
+        fragment += "\""
+        return fragment
     }
 
     private static func sqlLiteral(cell: ExplorerTableCell, type: String) -> String {
