@@ -3,7 +3,10 @@
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex, Once},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, Once,
+    },
     time::Instant,
 };
 
@@ -499,7 +502,9 @@ pub enum ExplorerError {
 #[derive(uniffi::Object)]
 pub struct ExplorerEngine {
     store: Mutex<PersistentStore>,
-    explorers: Mutex<HashMap<String, MySqlExplorer>>,
+    /// Memoized connection pools keyed by profile, each stamped with the
+    /// profile-mutation epoch it was built from (see [`Self::pool_epoch`]).
+    explorers: Mutex<PoolMemo<MySqlExplorer>>,
     table_sessions: Mutex<TableSessionCache>,
     /// Process-lifetime memo of per-table column metadata. The durable `SQLite`
     /// schema cache already avoids the network query, but re-reading it (`SQLite`
@@ -515,7 +520,85 @@ pub struct ExplorerEngine {
     /// database's catalog on every keystroke burst, so the `SQLite` read +
     /// JSON decode must not repeat per call.
     table_catalog_memo: Mutex<TableCatalogMemo>,
+    /// Bumped while the store lock is held by every profile save or delete.
+    /// A pool build that started before a mutation must never publish its
+    /// explorer after the mutation: the config it read is already obsolete,
+    /// and caching it would resurrect stale credentials indefinitely.
+    pool_epoch: AtomicU64,
     runtime: tokio::runtime::Runtime,
+}
+
+/// Profile-keyed connection-pool memo guarded by a mutation epoch.
+///
+/// A pool may only be served or published while no profile save/delete has
+/// happened since its configuration was read. This closes the resurrection
+/// window where a slow `connect()` started before a profile edit would finish
+/// afterwards and permanently reinstall an obsolete pool.
+struct PoolMemo<E> {
+    entries: HashMap<String, PoolEntry<E>>,
+}
+
+impl<E> Default for PoolMemo<E> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+}
+
+impl<E> PoolMemo<E> {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+#[derive(Clone)]
+struct PoolEntry<E> {
+    value: E,
+    epoch: u64,
+}
+
+impl<E: Clone> PoolMemo<E> {
+    /// Returns the cached pool only when it was built for the current epoch.
+    /// A stale entry is evicted so failed reconnects cannot leave dead pools
+    /// behind.
+    fn get(&mut self, profile_id: &str, epoch: u64) -> Option<E> {
+        match self.entries.get(profile_id) {
+            Some(entry) if entry.epoch == epoch => Some(entry.value.clone()),
+            Some(_) => {
+                self.entries.remove(profile_id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Publishes a freshly built pool. When the profile mutated during the
+    /// connection handshake (`built_epoch != current_epoch`), the config is
+    /// already obsolete: nothing is cached and any stale entry is dropped.
+    fn publish(&mut self, profile_id: String, value: E, built_epoch: u64, current_epoch: u64) {
+        if built_epoch != current_epoch {
+            self.entries.remove(&profile_id);
+            return;
+        }
+        self.entries.insert(
+            profile_id,
+            PoolEntry {
+                value,
+                epoch: built_epoch,
+            },
+        );
+    }
+
+    fn remove(&mut self, profile_id: &str) {
+        self.entries.remove(profile_id);
+    }
 }
 
 const TABLE_SESSION_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
@@ -855,10 +938,11 @@ impl ExplorerEngine {
             })?;
         let engine = Arc::new(Self {
             store: Mutex::new(store),
-            explorers: Mutex::new(HashMap::new()),
+            explorers: Mutex::new(PoolMemo::default()),
             table_sessions: Mutex::new(TableSessionCache::default()),
             schema_memo: Mutex::new(SchemaMemo::default()),
             table_catalog_memo: Mutex::new(TableCatalogMemo::default()),
+            pool_epoch: AtomicU64::new(0),
             runtime,
         });
         tracing::info!(
@@ -942,6 +1026,10 @@ impl ExplorerEngine {
             .table_catalog_cache()
             .invalidate_profile(profile.id())
             .map_err(|_| ExplorerError::Persistence)?;
+        // The epoch bump shares the store critical section with the profile
+        // write so a concurrent pool build reads either the old profile with
+        // the old epoch or the new profile with the new epoch — never a mix.
+        self.pool_epoch.fetch_add(1, Ordering::AcqRel);
         drop(store);
         self.invalidate_explorer(profile.id().as_str())?;
         Ok(profile_record(&profile))
@@ -955,6 +1043,7 @@ impl ExplorerEngine {
             .connection_profiles()
             .delete(&ConnectionProfileId::new(&profile_id))
             .map_err(|_| ExplorerError::Persistence)?;
+        self.pool_epoch.fetch_add(1, Ordering::AcqRel);
         drop(store);
         self.invalidate_explorer(&profile_id)?;
         Ok(deleted)
@@ -1747,12 +1836,12 @@ impl ExplorerEngine {
     ) -> Result<(MySqlExplorer, bool, u64), ExplorerError> {
         validate_profile_id(profile_id)?;
         let started = Instant::now();
+        let epoch = self.pool_epoch.load(Ordering::Acquire);
         if let Some(explorer) = self
             .explorers
             .lock()
             .map_err(|_| ExplorerError::Initialization)?
-            .get(profile_id)
-            .cloned()
+            .get(profile_id, epoch)
         {
             tracing::debug!(
                 event = "pool_acquire",
@@ -1793,7 +1882,12 @@ impl ExplorerEngine {
         self.explorers
             .lock()
             .map_err(|_| ExplorerError::Initialization)?
-            .insert(profile_id.to_owned(), explorer.clone());
+            .publish(
+                profile_id.to_owned(),
+                explorer.clone(),
+                epoch,
+                self.pool_epoch.load(Ordering::Acquire),
+            );
         tracing::info!(
             event = "pool_acquire",
             phase = "end",
@@ -3036,14 +3130,14 @@ mod tests {
         test_draft_connection, validate_app_setting, validate_database_name, validate_profile_id,
         validate_session_id, BrowsePageSize, CachedDatabaseCatalog, CachedTableCatalog,
         CellUpdateInput, ColumnChunk, ColumnDescription, ColumnKind, ConnectionProfileInput,
-        EngineHealth, EngineHealthError, EngineStatus, ExplorerEngine, ExplorerError,
+        EngineHealth, EngineHealthError, EngineStatus, ExplorerEngine, ExplorerError, PoolMemo,
         PrimaryKeyValueInput, ProfileAccessMode, ProfileTlsMode, TableBrowseInput,
         TableBrowsePreferenceRecord, TableFilterInput, TableFilterOperator, TablePageRecord,
         TableSessionCache, TableSessionKey, TableSortDirection, TableSortInput,
         MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES, SCHEMA_MEMO_MAX_ENTRIES,
         TABLE_CATALOG_MEMO_MAX_ENTRIES, TABLE_SESSION_CACHE_MAX_BYTES,
     };
-    use std::sync::Arc;
+    use std::sync::{atomic::Ordering, Arc};
 
     #[test]
     fn health_is_one_typed_bounded_record() {
@@ -3325,6 +3419,75 @@ mod tests {
             )
             .expect_err("read-only profile must reject the command");
         assert!(matches!(error, ExplorerError::ReadOnly));
+    }
+
+    #[test]
+    fn pool_memo_serves_only_current_epoch_entries() {
+        let mut memo = PoolMemo::default();
+        assert!(memo.is_empty());
+
+        memo.publish("p1".to_owned(), "pool-v1", 0, 0);
+        assert_eq!(memo.get("p1", 0), Some("pool-v1"));
+        assert_eq!(memo.len(), 1);
+
+        // A profile mutation invalidates the entry: the stale pool is evicted
+        // on read instead of served, and a failed reconnect leaves no dead
+        // pool behind.
+        assert_eq!(memo.get("p1", 1), None);
+        assert!(memo.is_empty());
+    }
+
+    #[test]
+    fn pool_memo_never_publishes_a_pool_built_before_a_profile_mutation() {
+        let mut memo = PoolMemo::default();
+
+        // Simulates the resurrection race: a connect() started at epoch 0,
+        // a save/delete bumped the epoch to 1, then the handshake finished
+        // and tried to publish. The obsolete pool must not be cached — and
+        // any stale entry already present must be dropped.
+        memo.publish("p1".to_owned(), "pool-stale", 0, 0);
+        memo.publish("p1".to_owned(), "pool-late", 0, 1);
+        assert!(memo.is_empty());
+        assert_eq!(memo.get("p1", 1), None);
+
+        // A pool built and published within one epoch caches normally and is
+        // replaced by a newer build for the same epoch.
+        memo.publish("p1".to_owned(), "pool-current", 1, 1);
+        assert_eq!(memo.get("p1", 1), Some("pool-current"));
+        memo.publish("p1".to_owned(), "pool-rebuilt", 1, 1);
+        assert_eq!(memo.get("p1", 1), Some("pool-rebuilt"));
+
+        // Invalidation drops only the targeted profile's entry.
+        memo.publish("p2".to_owned(), "pool-p2", 1, 1);
+        memo.remove("p1");
+        assert_eq!(memo.len(), 1);
+        assert_eq!(memo.get("p2", 1), Some("pool-p2"));
+    }
+
+    #[test]
+    fn saving_and_deleting_a_profile_bumps_the_pool_epoch() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        assert_eq!(engine.pool_epoch.load(Ordering::Acquire), 0);
+
+        let profile = engine.save_profile(input("")).expect("profile saves");
+        let after_save = engine.pool_epoch.load(Ordering::Acquire);
+        assert_eq!(after_save, 1);
+
+        engine
+            .save_profile(input(""))
+            .expect("second save also bumps the epoch");
+        assert_eq!(engine.pool_epoch.load(Ordering::Acquire), 2);
+
+        engine.delete_profile(profile.id).expect("delete succeeds");
+        assert_eq!(engine.pool_epoch.load(Ordering::Acquire), 3);
     }
 
     #[test]

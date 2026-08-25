@@ -95,16 +95,24 @@ fn tokenize(text: &str) -> Vec<Token> {
             index += c.len_utf8();
             continue;
         }
-        // Comments are lexically irrelevant for completion.
+        // Comments are lexically irrelevant for completion. Advance by whole
+        // chars: byte-wise stepping would land on a UTF-8 continuation byte
+        // and panic the `text[index..]` slice on multibyte content.
         if c == '-' && bytes.get(index + 1) == Some(&b'-') {
-            while index < text.len() && !text[index..].starts_with('\n') {
-                index += 1;
+            while let Some(next) = text[index..].chars().next() {
+                if next == '\n' {
+                    break;
+                }
+                index += next.len_utf8();
             }
             continue;
         }
         if c == '#' {
-            while index < text.len() && !text[index..].starts_with('\n') {
-                index += 1;
+            while let Some(next) = text[index..].chars().next() {
+                if next == '\n' {
+                    break;
+                }
+                index += next.len_utf8();
             }
             continue;
         }
@@ -118,12 +126,11 @@ fn tokenize(text: &str) -> Vec<Token> {
         let start = index;
         if c == '`' {
             index += 1;
-            while index < text.len() {
-                if text[index..].starts_with('`') {
-                    index += 1;
+            while let Some(next) = text[index..].chars().next() {
+                index += next.len_utf8();
+                if next == '`' {
                     break;
                 }
-                index += 1;
             }
             let raw = &text[start.min(text.len())..index.min(text.len())];
             tokens.push(Token {
@@ -771,5 +778,28 @@ mod tests {
     fn from_context_with_empty_catalog_suggests_nothing() {
         let items = complete("SELECT * FROM ", 14, &[], &[]);
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn multibyte_text_in_dash_comment_does_not_panic() {
+        // Each multibyte char previously advanced the scanner by one byte,
+        // landing mid-char and slicing on a non-boundary.
+        let text = "SELECT id -- café ünïcode 日本語\nFROM users u";
+        let items = complete(text, text.len(), &["users".to_owned()], &[]);
+        assert!(!items.is_empty());
+        let references = referenced_tables(text, text.len());
+        assert_eq!(references, table_refs(&[("users", Some("u"))]));
+    }
+
+    #[test]
+    fn multibyte_text_in_hash_comment_and_backticks_does_not_panic() {
+        let text = "SELECT `合計` # コメント\nFROM 注文 o";
+        let items = complete(text, text.len(), &[], &[]);
+        let _ = items;
+        let references = referenced_tables("SELECT * FROM `表` t JOIN `注文` o", 8);
+        assert_eq!(
+            references,
+            table_refs(&[("表", Some("t")), ("注文", Some("o"))])
+        );
     }
 }

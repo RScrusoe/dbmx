@@ -191,4 +191,118 @@ final class AutoRefreshLogicTests: XCTestCase {
         XCTAssertNil(viewModel.snapshotDiff)
         XCTAssertNil(viewModel.autoRefresh.interval)
     }
+
+    /// Discarding highlighting takes effect synchronously: no matter what a
+    /// pending diff computation does later, the moment Apply runs the
+    /// workspace shows no leftover highlight. Once everything settles, only a
+    /// freshly computed diff for the newest page may be present — with the
+    /// fixture serving identical rows that diff is empty.
+    func testApplyFiltersDiscardsHighlightingImmediatelyAndSettlesToLatestPageOnly() async {
+        let client = CellFilterFakeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.profile)
+        viewModel.select(database: client.database)
+        try? await Task.sleep(for: .milliseconds(50))
+        if let table = viewModel.filteredTables.first {
+            viewModel.select(table: table)
+        }
+        try? await Task.sleep(for: .milliseconds(50))
+        guard viewModel.loadedSnapshot != nil else { return XCTFail("expected snapshot") }
+
+        // Schedule a diff computation, then discard before it can run.
+        viewModel.refreshTable()
+        viewModel.setAutoRefreshInterval(.fiveSeconds)
+        viewModel.applyFilters()
+
+        XCTAssertNil(viewModel.snapshotDiff)
+        XCTAssertNil(viewModel.autoRefresh.interval)
+
+        try? await Task.sleep(for: .milliseconds(100))
+        let emptyDiff = SnapshotDiff(addedRowIndexes: IndexSet(), changedCells: [])
+        XCTAssertTrue(
+            viewModel.snapshotDiff == nil || viewModel.snapshotDiff == emptyDiff,
+            "unexpected leftover highlight: \(String(describing: viewModel.snapshotDiff))"
+        )
+        XCTAssertNil(viewModel.autoRefresh.interval)
+    }
+
+    /// Returning to a visited table restores its retained page without any
+    /// leftover highlighting from the earlier visit.
+    func testRevisitingRetainedSessionShowsNoStaleHighlighting() async {
+        let client = TwoTableDiffFakeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.profile)
+        viewModel.select(database: client.database)
+        try? await Task.sleep(for: .milliseconds(50))
+        guard let events = viewModel.filteredTables.first(where: { $0.name == "events" }) else {
+            return XCTFail("expected events table")
+        }
+        guard let orders = viewModel.filteredTables.first(where: { $0.name == "orders" }) else {
+            return XCTFail("expected orders table")
+        }
+
+        viewModel.select(table: events)
+        try? await Task.sleep(for: .milliseconds(50))
+        // Same-request refresh installs an (empty) diff on the events page.
+        viewModel.refreshTable()
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(viewModel.selectedTable, events)
+
+        viewModel.select(table: orders)
+        try? await Task.sleep(for: .milliseconds(50))
+        viewModel.select(table: events)
+        try? await Task.sleep(for: .milliseconds(100))
+
+        XCTAssertEqual(viewModel.selectedTable, events)
+        XCTAssertNotNil(viewModel.loadedSnapshot)
+        // The retained-session restore path discards highlighting.
+        XCTAssertNil(viewModel.snapshotDiff)
+    }
+}
+
+/// Two tables with distinct rows so table switches and per-table diffs are
+/// observable through the standard browse path.
+private struct TwoTableDiffFakeClient: ExplorerClient {
+    let profile = ExplorerProfile(
+        id: "profile-diff", name: "Prod", host: "db.example.test", port: 3306,
+        username: "reader", accessMode: .readOnly, tlsMode: .required
+    )
+    let database = ExplorerDatabase(profileID: "profile-diff", name: "tenant")
+
+    private func snapshot(_ table: ExplorerTable, rows: [[String]]) -> ExplorerTableSnapshot {
+        ExplorerTableSnapshot(
+            table: table,
+            columns: [
+                ExplorerColumn(name: "id", type: "BIGINT", isNullable: false, isPrimaryKey: true, columnKey: "PRI"),
+                ExplorerColumn(name: "status", type: "VARCHAR", isNullable: true)
+            ],
+            rows: rows,
+            offset: 0,
+            hasMore: false
+        )
+    }
+
+    func profiles() async throws -> [ExplorerProfile] { [profile] }
+    func save(profile: ExplorerProfileDraft) async throws -> ExplorerProfile { self.profile }
+    func delete(profileID: String) async throws {}
+    func test(profile: ExplorerProfileDraft) async throws {}
+    func searchDatabases(profileID: String, query: String, refresh: Bool) async throws -> ExplorerCatalogResult<ExplorerDatabase> {
+        .init(items: [database], hasMore: false)
+    }
+    func resolveDatabase(profileID: String, database: String) async throws -> ExplorerDatabase? { self.database }
+    func tables(in database: ExplorerDatabase, refresh: Bool) async throws -> ExplorerCatalogResult<ExplorerTable> {
+        .init(items: [
+            ExplorerTable(database: database, name: "events"),
+            ExplorerTable(database: database, name: "orders"),
+        ], hasMore: false)
+    }
+
+    func browse(table: ExplorerTable, request: ExplorerTableBrowseRequest, refresh: Bool) async throws -> ExplorerTableSnapshot {
+        switch table.name {
+        case "events": snapshot(table, rows: [["1", "paid"], ["2", "open"]])
+        default: snapshot(table, rows: [["10", "shipped"]])
+        }
+    }
 }

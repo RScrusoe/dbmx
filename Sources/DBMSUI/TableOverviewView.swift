@@ -1,6 +1,13 @@
 import DBMSFFI
 import SwiftUI
 
+/// Shared copy for the overview destination's states.
+public enum TableOverviewCopy {
+    public static func idleDescription(tableName: String) -> String {
+        "Load schema, index, and table statistics for \(tableName)."
+    }
+}
+
 /// A read-only, bounded metadata screen for the selected table. Row data
 /// stays in the browse workspace; this view is deliberately schema-first so a
 /// user can understand a table before deciding how to inspect its rows.

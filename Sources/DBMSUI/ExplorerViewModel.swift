@@ -430,6 +430,11 @@ public final class ExplorerViewModel: ObservableObject {
     /// timestamp resolution avoids rescanning the column list every body eval.
     private var loadedColumnTypes: [String: String] = [:]
     private var previousPageForDiff: (table: ExplorerTable, request: ExplorerTableBrowseRequest, snapshot: ExplorerTableSnapshot)?
+    /// Bumped whenever a new page installs or highlighting is discarded. A
+    /// detached diff task checks it at apply time because `Task.isCancelled`
+    /// is never true inside `Task.detached`; without this, a slow diff from
+    /// an older page could repaint the newer one.
+    private var snapshotDiffGeneration = 0
     /// Recently displayed pages keyed by table, so a revisit can reuse the UI's
     /// own snapshot when the engine probe confirms it is current. Bounded by
     /// an LRU cap: entries whose Rust counterpart was evicted can never hit
@@ -1367,7 +1372,7 @@ public final class ExplorerViewModel: ObservableObject {
         filterValidationMessage = nil
         // A filter change is a workspace change: diff highlighting clears and
         // per-workspace auto-refresh resets to off.
-        snapshotDiff = nil
+        clearDiffHighlighting()
         setAutoRefreshInterval(nil)
         reloadFirstPage()
         persistBrowsePreference()
@@ -2165,14 +2170,22 @@ public final class ExplorerViewModel: ObservableObject {
         retainSnapshot(table: table, request: request, snapshot: snapshot)
         guard canDiff, let diffBase else {
             previousPageForDiff = (table, request, snapshot)
+            snapshotDiffGeneration &+= 1
             snapshotDiff = nil
             return
         }
         previousPageForDiff = (table, request, snapshot)
+        snapshotDiffGeneration &+= 1
+        let generation = snapshotDiffGeneration
         Task.detached { [weak self] in
             let computed = SnapshotDiffer.diff(previous: diffBase, current: snapshot)
             await MainActor.run { [weak self] in
-                guard let self, !Task.isCancelled, self.selectedTable == table else { return }
+                guard
+                    let self,
+                    generation == self.snapshotDiffGeneration,
+                    self.selectedTable == table,
+                    self.loadedSnapshot == snapshot
+                else { return }
                 self.snapshotDiff = computed
             }
         }
@@ -2230,7 +2243,7 @@ public final class ExplorerViewModel: ObservableObject {
         tableOverviewState = .idle
         lastBrowseAttempt = nil
         previousPageForDiff = nil
-        snapshotDiff = nil
+        clearDiffHighlighting()
         resetBrowseControls()
     }
 
@@ -2269,7 +2282,7 @@ public final class ExplorerViewModel: ObservableObject {
                         refresh: false
                     )
                     self.previousPageForDiff = (table, cached.request, cached.snapshot)
-                    self.snapshotDiff = nil
+                    self.clearDiffHighlighting()
                     self.tableState = .loaded(cached.snapshot)
                     self.retainSnapshot(table: table, request: cached.request, snapshot: cached.snapshot)
                     self.installDefaultFilterRowIfNeeded(columns: cached.snapshot.columns)
@@ -2305,7 +2318,7 @@ public final class ExplorerViewModel: ObservableObject {
                     self.activeContext.markConnected()
                 }
                 self.previousPageForDiff = (table, request, snapshot)
-                self.snapshotDiff = nil
+                self.clearDiffHighlighting()
                 self.tableState = .loaded(snapshot)
                 self.retainSnapshot(table: table, request: request, snapshot: snapshot)
                 if !restoredPreference {
@@ -2390,7 +2403,9 @@ public final class ExplorerViewModel: ObservableObject {
     }
 
     /// Highlighting is purely visual and never survives a control change.
+    /// The generation bump keeps an in-flight diff from repainting afterwards.
     private func clearDiffHighlighting() {
+        snapshotDiffGeneration &+= 1
         snapshotDiff = nil
     }
 

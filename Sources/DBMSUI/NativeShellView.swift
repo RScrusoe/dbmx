@@ -1049,7 +1049,7 @@ public struct NativeShellView: View {
             ContentUnavailableView {
                 Label("Table overview is ready", systemImage: "info.circle")
             } description: {
-                Text("Load schema, index, and table statistics for (snapshot.table.name).")
+                Text(TableOverviewCopy.idleDescription(tableName: snapshot.table.name))
             } actions: {
                 Button("Load Overview") { viewModel.loadTableOverview() }
             }

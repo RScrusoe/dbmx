@@ -267,7 +267,8 @@ public struct SQLEditorView: NSViewRepresentable {
 
         func applyHighlighting(in textView: SQLEditorTextView) {
             let tokens = SQLHighlighter.tokens(in: textView.string)
-            SQLHighlighter.apply(tokens, to: textView.textStorage!, base: SQLEditorView.baseAttributes)
+            guard let storage = textView.textStorage else { return }
+            SQLHighlighter.apply(tokens, to: storage, base: SQLEditorView.baseAttributes)
         }
 
         func scheduleCompletions() {

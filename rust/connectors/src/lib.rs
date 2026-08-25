@@ -1057,6 +1057,10 @@ fn validate_query_statement(sql: &str) -> Result<(), ConnectorError> {
 /// Removes comments while tracking quote state, and rejects any statement
 /// separator (`;`) outside quotes or comments unless only whitespace and
 /// comments follow it. Returns the comment-free statement text.
+///
+/// The trailing-content check is a separate linear scan, not recursion: a
+/// pasted wall of semicolons must cost one pass, not stack frames and
+/// quadratic copies.
 fn scan_read_statement(sql: &str) -> Option<String> {
     #[derive(PartialEq)]
     enum Quote {
@@ -1133,13 +1137,10 @@ fn scan_read_statement(sql: &str) -> Option<String> {
                 }
                 ';' => {
                     // Only a trailing terminator is allowed; everything after
-                    // it must be whitespace or comments. The recursive scan
-                    // strips comments, so an empty remainder means nothing
-                    // but comments followed the separator.
+                    // it must be whitespace or comments. Quotes never qualify:
+                    // even an empty string literal would be another statement.
                     let rest: String = chars.collect();
-                    let only_comments_or_space =
-                        scan_read_statement(&rest).is_some_and(|text| text.trim().is_empty());
-                    return if only_comments_or_space {
+                    return if is_only_comments_and_whitespace(&rest) {
                         Some(cleaned)
                     } else {
                         None
@@ -1150,6 +1151,41 @@ fn scan_read_statement(sql: &str) -> Option<String> {
         }
     }
     (quote == Quote::None).then_some(cleaned)
+}
+
+/// Reports whether `sql` contains nothing but whitespace and terminated
+/// comments. Any other character — including a quoted section, which would be
+/// a second statement's payload — disqualifies the remainder, so quote state
+/// never needs tracking: a quote reached outside a comment rejects at once.
+fn is_only_comments_and_whitespace(sql: &str) -> bool {
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' | '`' => return false,
+            '-' if chars.peek() == Some(&'-') => {
+                chars.next();
+                while chars.next_if(|&c| c != '\n').is_some() {}
+            }
+            '#' => while chars.next_if(|&c| c != '\n').is_some() {},
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut closed = false;
+                while let Some(inner) = chars.next() {
+                    if inner == '*' && chars.peek() == Some(&'/') {
+                        chars.next();
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            _ if c.is_whitespace() => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Builds browse-style column metadata from a prepared statement's result
@@ -2078,6 +2114,46 @@ mod tests {
         assert!(validate_query_statement("SELECT * FROM t WHERE name = 'a;b'").is_ok());
         assert!(validate_query_statement("SELECT '--' , \"#x\" FROM t").is_ok());
         assert!(validate_query_statement("SELECT 'it''s;' FROM t;").is_ok());
+    }
+
+    #[test]
+    fn query_statement_survives_a_wall_of_semicolons_without_recursing() {
+        // The previous recursive trailing-check built one heap copy per
+        // separator and one stack frame per separator: a large paste of `;`
+        // overflowed the stack. This must complete in a single linear pass
+        // and reject the multi-statement text.
+        let wall = format!("SELECT 1{}", ";".repeat(100_000));
+        assert!(validate_query_statement(&wall).is_err());
+
+        let leading_wall = format!("{}SELECT 1", ";".repeat(100_000));
+        assert!(validate_query_statement(&leading_wall).is_err());
+
+        let terminated = format!("SELECT {}", "1;".repeat(50_000));
+        assert!(validate_query_statement(&terminated).is_err());
+    }
+
+    #[test]
+    fn query_statement_trailing_comments_may_contain_semicolons_and_quotes() {
+        assert!(validate_query_statement("SELECT 1; -- it's fine ; really").is_ok());
+        assert!(validate_query_statement("SELECT 1; # hash ; note\n").is_ok());
+        assert!(validate_query_statement("SELECT 1; /* block ; with 'quotes' */").is_ok());
+        assert!(validate_query_statement("SELECT 1 -- comment ; without newline").is_ok());
+    }
+
+    #[test]
+    fn query_statement_rejects_payload_after_trailing_separator() {
+        for sql in [
+            "SELECT 1; ''",
+            "SELECT 1; ' '",
+            "SELECT 1; 'abc'",
+            "SELECT 1; /* open",
+            "SELECT 1; SELECT 2 -- note",
+        ] {
+            assert!(
+                validate_query_statement(sql).is_err(),
+                "expected reject: {sql}"
+            );
+        }
     }
 
     #[test]

@@ -178,6 +178,10 @@ struct RowDetailPanelView: View {
     /// Sheets run modal loops that already block this monitor; the palette is
     /// a plain overlay, so it needs the explicit guard.
     private func installKeyMonitor() {
+        // onAppear can run again for the same identity (for example after a
+        // parent re-layout). Removing any previous monitor first keeps a
+        // single active installation so arrow keys never walk two rows.
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             guard !viewModel.isCommandPalettePresented, !viewModel.isProfileEditorPresented else {
                 return event
