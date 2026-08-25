@@ -117,13 +117,9 @@ struct RowDetailPanelView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button {
+            CopyButton(accessibilityLabel: "Copy row as JSON") {
                 copyRowAsJSON(model)
-            } label: {
-                Image(systemName: "doc.on.doc")
             }
-            .buttonStyle(.borderless)
-            .help("Copy row as JSON")
             .accessibilityIdentifier("row-detail-copy-row")
             Button {
                 viewModel.closeRowDetail()
@@ -280,14 +276,10 @@ private struct RowDetailFieldView: View {
                 .fixedSize()
                 .help("Toggle tree rendering")
             }
-            Button {
+            CopyButton(accessibilityLabel: "Copy raw canonical value") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(field.copyValue, forType: .string)
-            } label: {
-                Image(systemName: "doc.on.doc")
             }
-            .buttonStyle(.borderless)
-            .help("Copy raw canonical value")
         }
     }
 

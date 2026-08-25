@@ -76,6 +76,63 @@ private struct ConnectionStatusBadge: View {
     }
 }
 
+private struct ContextTabItem: View {
+    let title: String
+    let isActive: Bool
+    let onSelect: () -> Void
+    let onClose: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "rectangle.on.rectangle")
+                .font(.caption2)
+                .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+            Button(action: onSelect) {
+                Text(title)
+                    .font(.subheadline.weight(isActive ? .medium : .regular))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .buttonStyle(.plain)
+            .help(title)
+
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .frame(width: 16, height: 16)
+                    .background(
+                        isHovered ? Color.primary.opacity(0.1) : .clear,
+                        in: Circle()
+                    )
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .opacity(isActive || isHovered ? 0.9 : 0)
+            .accessibilityLabel("Close \(title)")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            isActive ? Theme.selectionFill : (isHovered ? Theme.hoverFill : .clear),
+            in: RoundedRectangle(cornerRadius: Theme.Radius.control)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.Radius.control)
+                .stroke(
+                    isActive ? Color.accentColor.opacity(0.45) : Color.clear,
+                    lineWidth: 1
+                )
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            guard hovering != isHovered else { return }
+            withAnimation(Theme.Motion.quick) { isHovered = hovering }
+        }
+    }
+}
+
 private struct CellInspectorPresentation: Identifiable {
     let id = UUID()
     let row: Int
@@ -111,7 +168,6 @@ public struct NativeShellView: View {
     @State private var createTableSQLNotice: CompleteExportNotice?
     @State private var cellEditNotice: CompleteExportNotice?
     @State private var cellInspector: CellInspectorPresentation?
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openSettings) private var openSettings
 
     public init(viewModel: @autoclosure @escaping () -> ExplorerViewModel) {
@@ -134,7 +190,7 @@ public struct NativeShellView: View {
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
-            .animation(.easeOut(duration: 0.18), value: viewModel.isScratchpadPresented)
+            .animation(Theme.Motion.standard, value: viewModel.isScratchpadPresented)
         }
         .ignoresSafeArea(.container, edges: .top)
         .navigationTitle(Text(""))
@@ -152,7 +208,7 @@ public struct NativeShellView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.98)))
             }
         }
-        .animation(.easeOut(duration: 0.14), value: viewModel.isCommandPalettePresented)
+        .animation(Theme.Motion.quick, value: viewModel.isCommandPalettePresented)
         .onChange(of: viewModel.openSettingsRequest) { _, request in
             guard request > 0 else { return }
             openSettings()
@@ -304,38 +360,20 @@ public struct NativeShellView: View {
 
     private var contextTabStrip: some View {
         ScrollView(.horizontal) {
-            HStack(spacing: 4) {                ForEach(viewModel.contexts) { context in
-                    HStack(spacing: 6) {
-                        Button {
+            HStack(spacing: 4) {
+                ForEach(viewModel.contexts) { context in
+                    ContextTabItem(
+                        title: context.title(profiles: viewModel.profiles),
+                        isActive: context.id == viewModel.activeContextID,
+                        onSelect: {
                             isDatabaseChooserPresented = false
                             viewModel.activateContext(context.id)
-                        } label: {
-                            Label(context.title(profiles: viewModel.profiles), systemImage: "rectangle.on.rectangle")
-                                .lineLimit(1)
-                        }
-                        .buttonStyle(.plain)
-                        .help(context.title(profiles: viewModel.profiles))
-
-                        Button {
+                        },
+                        onClose: {
                             isDatabaseChooserPresented = false
                             viewModel.closeContext(context.id)
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Close \(context.title(profiles: viewModel.profiles))")
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(
-                        context.id == viewModel.activeContextID ? Color.accentColor.opacity(0.16) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 7)
                     )
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 7)
-                            .stroke(context.id == viewModel.activeContextID ? Color.accentColor.opacity(0.45) : Color.secondary.opacity(0.18))
-                    }
                     .accessibilityIdentifier("context-tab-\(context.id.uuidString)")
                 }
 
@@ -347,9 +385,11 @@ public struct NativeShellView: View {
                 }
                 .labelStyle(.iconOnly)
                 .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
                 .disabled(!viewModel.canAddContext)
-                .help(viewModel.canAddContext ? "New context tab" : "Maximum 8 tabs")
+                .help(viewModel.canAddContext ? "New context tab (⌘T)" : "Maximum 8 tabs")
                 .padding(6)
+                .hoverHighlight(cornerRadius: Theme.Radius.control)
                 .accessibilityIdentifier("add-context-tab")
             }
             .padding(.horizontal, 10)
@@ -390,26 +430,11 @@ public struct NativeShellView: View {
         .accessibilityIdentifier("app-sidebar")
     }
 
-    private var sidebarSurface: Color {
-        colorScheme == .dark
-            ? Color(white: 0.055)
-            : Color(nsColor: .windowBackgroundColor)
-    }
-
-    private var sidebarDivider: Color {
-        colorScheme == .dark
-            ? Color.white.opacity(0.12)
-            : Color.black.opacity(0.16)
-    }
-
     // Keep the detail column opaque even when the app is launched from an
     // older bundle or the window compositor is showing a translucent frame.
-    // This is the app surface, not a material/card overlay.
-    private var detailSurface: Color {
-        colorScheme == .dark
-            ? Color(white: 0.11)
-            : Color(white: 0.98)
-    }
+    private var sidebarSurface: Color { Theme.sidebarBackground }
+    private var sidebarDivider: Color { Theme.hairline }
+    private var detailSurface: Color { Theme.contentBackground }
 
     private var connectionSelectionSidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -511,6 +536,7 @@ public struct NativeShellView: View {
                                     .foregroundStyle(profile.accessMode == .readOnly ? .orange : .blue)
                             }
                             .tag(profile.id)
+                            .hoverHighlight(cornerRadius: 6)
                             .contextMenu {
                                 Button("Edit Connection") { viewModel.edit(profile: profile) }
                                 Button("Delete Connection", role: .destructive) {
@@ -809,6 +835,7 @@ public struct NativeShellView: View {
     private func tableRow(_ table: ExplorerTable) -> some View {
         Label(table.name, systemImage: "tablecells")
             .tag(table.id)
+            .hoverHighlight(cornerRadius: 6)
             .accessibilityIdentifier("table-\(table.id)")
             .help("⌘-click to open in a new tab")
             .contextMenu {
@@ -951,7 +978,11 @@ public struct NativeShellView: View {
                 let timestampPlans = TimestampDisplayPlan.prepared(for: snapshot, viewModel: viewModel)
                 VStack(spacing: 0) {
                     tableToolbar(snapshot: snapshot)
-                    TableGridView(
+                    if let retainedError = viewModel.retainedDataError {
+                        retainedDataBanner(message: retainedError)
+                    }
+                    ZStack(alignment: .top) {
+                        TableGridView(
                         snapshot: TableGridSnapshot(snapshot: snapshot),
                         sortColumn: viewModel.sortColumn,
                         sortDirection: viewModel.sortDirection,
@@ -995,7 +1026,18 @@ public struct NativeShellView: View {
                     )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .accessibilityIdentifier("live-table-grid")
+
+                        if viewModel.isTableRefreshInFlight {
+                            RefreshProgressStrip()
+                                .transition(.opacity)
+                        }
+                    }
+                    .animation(Theme.Motion.quick, value: viewModel.isTableRefreshInFlight)
+
+                    Divider()
+                    statusFooter(snapshot: snapshot)
                 }
+                .animation(Theme.Motion.standard, value: viewModel.retainedDataError)
                 .overlay(alignment: .trailing) {
                     if viewModel.rowDetailRowIndex != nil {
                         RowDetailPanelView(viewModel: viewModel, snapshot: snapshot)
@@ -1004,7 +1046,7 @@ public struct NativeShellView: View {
                             .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
                 }
-                .animation(.easeOut(duration: 0.18), value: viewModel.rowDetailRowIndex)
+                .animation(Theme.Motion.standard, value: viewModel.rowDetailRowIndex)
             }
         case .loading:
             ContentUnavailableView("Loading table…", systemImage: "tablecells")
@@ -1066,11 +1108,6 @@ public struct NativeShellView: View {
                 .padding(.bottom, 8)
 
             HStack(spacing: 10) {
-                Text(rowRangeLabel(snapshot))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                cellEditStatus
-                Spacer()
                 Menu {
                     Picker("Page size", selection: Binding(
                         get: { viewModel.browsePageSize },
@@ -1081,39 +1118,55 @@ public struct NativeShellView: View {
                         }
                     }
                 } label: {
-                    Text("\(viewModel.browsePageSize.rowCount)")
-                        .font(.caption.monospacedDigit())
+                    Text("\(viewModel.browsePageSize.rowCount) / page")
+                        .font(.callout.monospacedDigit())
                 }
                 .menuStyle(.borderedButton)
+                .fixedSize()
                 .accessibilityLabel("Rows per page")
                 .help("Rows per page")
-                Button {
-                    selectedRowIndexes.removeAll()
-                    viewModel.firstPage()
-                } label: {
-                    Label("First page", systemImage: "backward.end")
+
+                Divider()
+                    .frame(height: 16)
+
+                HStack(spacing: 6) {
+                    Button {
+                        selectedRowIndexes.removeAll()
+                        viewModel.firstPage()
+                    } label: {
+                        Label("First page", systemImage: "backward.end")
+                    }
+                    .disabled(snapshot.offset == 0)
+                    .help("First page")
+                    Button {
+                        selectedRowIndexes.removeAll()
+                        viewModel.previousPage()
+                    } label: {
+                        Label("Previous page", systemImage: "chevron.left")
+                    }
+                    .disabled(snapshot.offset == 0)
+                    .help("Previous page")
+                    Button {
+                        selectedRowIndexes.removeAll()
+                        viewModel.nextPage()
+                    } label: {
+                        Label("Next page", systemImage: "chevron.right")
+                    }
+                    .disabled(!snapshot.hasMore)
+                    .help("Next page")
                 }
-                .disabled(snapshot.offset == 0)
-                Button {
-                    selectedRowIndexes.removeAll()
-                    viewModel.previousPage()
-                } label: {
-                    Label("Previous page", systemImage: "chevron.left")
-                }
-                .disabled(snapshot.offset == 0)
-                Button {
-                    selectedRowIndexes.removeAll()
-                    viewModel.nextPage()
-                } label: {
-                    Label("Next page", systemImage: "chevron.right")
-                }
-                .disabled(!snapshot.hasMore)
+
+                Divider()
+                    .frame(height: 16)
+
                 Button {
                     selectedRowIndexes.removeAll()
                     viewModel.refreshTable()
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
+                .help("Reload the current page (⌘R)")
+
                 Menu {
                     Picker("Auto-refresh", selection: Binding(
                         get: { viewModel.autoRefresh.interval },
@@ -1126,24 +1179,29 @@ public struct NativeShellView: View {
                     }
                 } label: {
                     Label(
-                        viewModel.autoRefresh.interval.map { "Auto \($0.displayName)" } ?? "Auto",
+                        viewModel.autoRefresh.interval.map(\.displayName) ?? "Auto",
                         systemImage: "arrow.triangle.2.circlepath"
                     )
                 }
                 .menuStyle(.borderedButton)
+                .fixedSize()
                 .accessibilityLabel("Bounded auto-refresh interval")
                 .help("Refresh the current page automatically; suspends while editing or filtering")
                 .accessibilityIdentifier("auto-refresh-menu")
+
+                Spacer()
+
                 Button {
                     viewModel.toggleScratchpad()
                 } label: {
                     Label("Scratchpad", systemImage: "clipboard")
                 }
-                .help("Toggle investigation scratchpad")
+                .help("Toggle investigation scratchpad (⇧⌘Y)")
                 .accessibilityIdentifier("toggle-scratchpad")
                 exportMenu(snapshot: snapshot)
             }
             .labelStyle(.iconOnly)
+            .controlSize(.small)
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
         }
@@ -1180,6 +1238,109 @@ public struct NativeShellView: View {
         guard !snapshot.cells.isEmpty else { return "No matching rows" }
         return "Rows \(snapshot.offset + 1)–\(snapshot.offset + snapshot.cells.count)"
     }
+
+    private func retainedDataBanner(message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            Text(message)
+                .font(.footnote)
+                .lineLimit(2)
+            Spacer()
+            Button("Retry") { viewModel.retryCurrentLoad() }
+                .controlSize(.small)
+            Button {
+                viewModel.dismissRetainedDataError()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel("Dismiss error")
+            .help("Dismiss this error; the displayed page is kept.")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: Theme.Radius.field))
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .transition(.move(edge: .top).combined(with: .opacity))
+        .accessibilityIdentifier("retained-data-error-banner")
+    }
+
+    private func statusFooter(snapshot: ExplorerTableSnapshot) -> some View {
+        HStack(spacing: 12) {
+            Text(rowRangeLabel(snapshot))
+            if selectedRowIndexes.count > 1 {
+                Text("\(selectedRowIndexes.count) selected")
+            }
+            filterSummary
+            sortSummary
+            Spacer()
+            cellEditStatus
+            autoRefreshSummary
+            snapshotFreshness(snapshot.loadedAt)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 5)
+        .background(.bar)
+        .accessibilityIdentifier("status-footer")
+    }
+
+    @ViewBuilder
+    private var filterSummary: some View {
+        let enabledCount = viewModel.filterRows.filter(\.isEnabled).count
+        if enabledCount > 0 {
+            Label(
+                enabledCount == 1 ? "1 filter" : "\(enabledCount) filters",
+                systemImage: "line.3.horizontal.decrease.circle"
+            )
+            .help("Active filters narrow the displayed rows; edit them in the bar above the grid.")
+        }
+    }
+
+    @ViewBuilder
+    private var sortSummary: some View {
+        if !viewModel.sortColumn.isEmpty {
+            Label(
+                viewModel.sortColumn,
+                systemImage: viewModel.sortDirection == .ascending ? "arrow.up" : "arrow.down"
+            )
+            .help("Sorted by \(viewModel.sortColumn), \(viewModel.sortDirection == .ascending ? "ascending" : "descending")")
+        }
+    }
+
+    @ViewBuilder
+    private var autoRefreshSummary: some View {
+        if viewModel.autoRefresh.interval != nil {
+            Label("Auto-refresh on", systemImage: "arrow.triangle.2.circlepath")
+                .help("The current page reloads automatically while this is on.")
+        }
+    }
+
+    private func snapshotFreshness(_ loadedAt: Date?) -> some View {
+        TimelineView(.periodic(from: .now, by: 15)) { context in
+            Label(
+                freshnessText(from: loadedAt, now: context.date),
+                systemImage: "clock.arrow.circlepath"
+            )
+        }
+    }
+
+    private func freshnessText(from loadedAt: Date?, now: Date) -> String {
+        guard let loadedAt else { return "Snapshot unavailable" }
+        guard now.timeIntervalSince(loadedAt) >= 10 else { return "Updated just now" }
+        return "Updated \(Self.relativeFreshnessFormatter.localizedString(for: loadedAt, relativeTo: now))"
+    }
+
+    private static let relativeFreshnessFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .abbreviated
+        return formatter
+    }()
 
     @MainActor
     private func presentCellInspector(
@@ -1689,10 +1850,14 @@ private struct TableFilterBar: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Add filter", systemImage: "plus") { viewModel.addFilterRow() }
+                    .controlSize(.small)
                     .accessibilityIdentifier("add-filter-row")
                 Button("Clear filters", systemImage: "xmark.circle") { viewModel.clearFilter() }
+                    .controlSize(.small)
                     .accessibilityIdentifier("clear-filters")
                 Button("Apply filters", systemImage: "checkmark") { viewModel.applyFilters() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                     .keyboardShortcut(.defaultAction)
                     .accessibilityIdentifier("apply-filters")
             }
@@ -1769,18 +1934,20 @@ private struct TableFilterBar: View {
                 .padding(.horizontal, 4)
                 .background(
                     viewModel.selectedFilterRowID == row.id
-                        ? Color.accentColor.opacity(0.12)
-                        : Color.clear
+                        ? Theme.selectionFill
+                        : Color.clear,
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.field)
                 )
                 .overlay {
-                    Rectangle()
+                    RoundedRectangle(cornerRadius: Theme.Radius.field)
                         .stroke(
                             viewModel.selectedFilterRowID == row.id
-                                ? Color.accentColor.opacity(0.5)
+                                ? Color.accentColor.opacity(0.4)
                                 : Color.clear,
                             lineWidth: 1
                         )
                 }
+                .animation(Theme.Motion.quick, value: viewModel.selectedFilterRowID)
                 .contentShape(Rectangle())
                 .onTapGesture {
                     viewModel.selectFilterRow(row.id)
@@ -2069,6 +2236,17 @@ private struct ProfileEditorView: View {
         case let .failed(message):
             Label(message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
         }
+    }
+}
+
+private struct RefreshProgressStrip: View {
+    var body: some View {
+        ProgressView()
+            .progressViewStyle(.linear)
+            .tint(.accentColor)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 16)
+            .accessibilityIdentifier("table-refresh-progress")
     }
 }
 

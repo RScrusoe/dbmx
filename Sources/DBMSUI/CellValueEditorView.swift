@@ -127,6 +127,7 @@ struct CellValueEditorSheet: View {
                 query: findQuery,
                 navigationRequest: navigationRequest,
                 isEditable: !readOnly && !isLoadingFullValue && !fullValueLoadFailed,
+                isJSONMode: mode == .json,
                 onFind: { findFieldFocused = true },
                 onCopyAll: copyAll,
                 onMatchCountChange: { matchCount = $0 }
@@ -299,10 +300,13 @@ struct CellFindHighlightCache: Equatable {
 /// cursor is inside a large JSON/text value.
 @MainActor
 private struct FindableCellTextView: NSViewRepresentable {
+    private static let editorFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+
     @Binding var text: String
     let query: String
     let navigationRequest: CellFindNavigationRequest
     let isEditable: Bool
+    let isJSONMode: Bool
     let onFind: () -> Void
     let onCopyAll: () -> Void
     let onMatchCountChange: (Int) -> Void
@@ -324,7 +328,7 @@ private struct FindableCellTextView: NSViewRepresentable {
         textView.backgroundColor = NSColor.textBackgroundColor
         textView.textColor = NSColor.labelColor
         textView.insertionPointColor = NSColor.labelColor
-        textView.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        textView.font = Self.editorFont
         textView.textContainerInset = NSSize(width: 8, height: 8)
         textView.string = text
         textView.onFind = onFind
@@ -372,6 +376,9 @@ private struct FindableCellTextView: NSViewRepresentable {
         if textView.string != text {
             textView.string = text
         }
+        // JSON recoloring must precede the find pass: applying it resets all
+        // storage attributes, so match painting afterwards restores the yellow.
+        context.coordinator.applySyntaxHighlighting()
         (scrollView as? FindableCellScrollView)?.ensureDocumentFrame()
         context.coordinator.highlight(query: query)
         context.coordinator.reportMatchCount()
@@ -388,12 +395,14 @@ private struct FindableCellTextView: NSViewRepresentable {
         var lastNavigationID = 0
         private var selectedAllOnFirstInstall = false
         var highlightCache = CellFindHighlightCache()
+        private var highlightedText: String?
         private var reportedMatchCount: Int?
 
         init(_ parent: FindableCellTextView) { self.parent = parent }
 
         func install(textView: FindableNSTextView) {
             self.textView = textView
+            highlightedText = nil
             DispatchQueue.main.async { [weak self, weak textView] in
                 guard let self, let textView, !self.selectedAllOnFirstInstall else { return }
                 self.selectedAllOnFirstInstall = true
@@ -405,6 +414,23 @@ private struct FindableCellTextView: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView, textView.string != parent.text else { return }
             parent.text = textView.string
+            applySyntaxHighlighting()
+            highlight(query: parent.query)
+        }
+
+        /// Recolors the JSON surface on load and every edit, mirroring how the
+        /// SQL editor re-highlights. Text mode stays raw; overlong values and
+        /// invalid JSON remain plain by design.
+        func applySyntaxHighlighting() {
+            guard parent.isJSONMode else {
+                highlightedText = nil
+                return
+            }
+            guard let textView, let storage = textView.textStorage else { return }
+            let text = textView.string
+            guard text != highlightedText else { return }
+            JSONHighlighter.apply(text, to: storage, font: textView.font ?? FindableCellTextView.editorFont)
+            highlightedText = text
         }
 
         func highlight(query: String) {

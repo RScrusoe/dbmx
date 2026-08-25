@@ -100,6 +100,9 @@ public struct TableGridView: NSViewRepresentable {
         tableView.headerView = headerView
         tableView.setAccessibilityIdentifier("fixture-table")
         tableView.usesAlternatingRowBackgroundColors = true
+        tableView.gridStyleMask = .solidVerticalGridLineMask
+        tableView.intercellSpacing = NSSize(width: 1, height: tableView.intercellSpacing.height)
+        tableView.gridColor = NSColor.separatorColor.withAlphaComponent(0.35)
         tableView.allowsColumnReordering = false
         tableView.allowsMultipleSelection = true
         // A normal click must never turn a valid row selection into an empty
@@ -145,11 +148,30 @@ public struct TableGridView: NSViewRepresentable {
     public final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         static let defaultColumnWidth: CGFloat = 140
         static let minimumColumnWidth: CGFloat = 80
-        private static let normalFont = NSFont.systemFont(ofSize: NSFont.systemFontSize)
-        private static let changedFont = NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)
-        private static let addedRowBackgroundCGColor = NSColor.systemGreen.withAlphaComponent(0.14).cgColor
+        private static let normalFont = monoDataFont(weight: .regular)
+        private static let changedFont = monoDataFont(weight: .bold)
+        private static let nullFont = NSFontManager.shared.convert(normalFont, toHaveTrait: .italicFontMask)
+        private static let diffBackgroundCGColor = NSColor.systemGreen.withAlphaComponent(0.16).cgColor
         private static let ascendingIndicatorImage = NSImage(systemSymbolName: "chevron.up", accessibilityDescription: nil)
         private static let descendingIndicatorImage = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)
+
+        private static func monoDataFont(weight: NSFont.Weight) -> NSFont {
+            let base = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: weight)
+            guard let descriptor = base.fontDescriptor.withDesign(.monospaced) else { return base }
+            return NSFont(descriptor: descriptor, size: base.pointSize) ?? base
+        }
+
+        private static func fadeInDiffLayer(_ layer: CALayer) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.removeAnimation(forKey: "opacity")
+            layer.opacity = 0
+            CATransaction.commit()
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(Theme.Motion.standardDuration)
+            layer.opacity = 1
+            CATransaction.commit()
+        }
 
         private var snapshot: TableGridSnapshot
         private var sortColumn: String
@@ -231,16 +253,43 @@ public struct TableGridView: NSViewRepresentable {
             textField.isSelectable = false
             textField.stringValue = displayText
             // Refresh highlighting is purely visual. New rows get a green row
-            // tint; changed cells highlight only the affected cell.
-            if let diff, diff.addedRowIndexes.contains(row) {
-                gridCell.layer?.backgroundColor = Self.addedRowBackgroundCGColor
-                gridCell.layer?.cornerRadius = 0
-            } else {
-                gridCell.layer?.backgroundColor = nil
-            }
+            // tint; changed cells highlight only the affected cell. The flag
+            // tracks whether this reused view already carries the highlight so
+            // the fade-in runs once per insertion instead of per reload.
             let isChangedCell = diff?.changedCellSet.contains(SnapshotDiffCell(row: row, column: columnIndex)) ?? false
-            textField.textColor = isChangedCell ? .systemGreen : .labelColor
-            textField.font = isChangedCell ? Self.changedFont : Self.normalFont
+            let isHighlightedCell = isChangedCell || (diff?.addedRowIndexes.contains(row) ?? false)
+            if isHighlightedCell, let layer = gridCell.layer {
+                let isNewHighlight = !gridCell.showsDiffHighlight
+                layer.backgroundColor = Self.diffBackgroundCGColor
+                layer.cornerRadius = 4
+                if isNewHighlight {
+                    Self.fadeInDiffLayer(layer)
+                }
+                gridCell.showsDiffHighlight = true
+            } else if gridCell.showsDiffHighlight {
+                gridCell.showsDiffHighlight = false
+                if let layer = gridCell.layer {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    layer.removeAnimation(forKey: "opacity")
+                    layer.opacity = 1
+                    layer.backgroundColor = nil
+                    CATransaction.commit()
+                }
+            }
+            // Diff styling outranks null styling so a refresh flash stays
+            // legible even on NULL cells; copy paths read `cells` directly and
+            // are unaffected by either.
+            if isChangedCell {
+                textField.textColor = .systemGreen
+                textField.font = Self.changedFont
+            } else if tableCell.isNull {
+                textField.textColor = .tertiaryLabelColor
+                textField.font = Self.nullFont
+            } else {
+                textField.textColor = .labelColor
+                textField.font = Self.normalFont
+            }
             gridCell.onDoubleClick = { [weak self] in
                 self?.activateCell(row: row, column: columnIndex)
             }
@@ -479,6 +528,7 @@ public struct TableGridView: NSViewRepresentable {
 final class TableGridCellView: NSTableCellView {
     let gridTextField = NSTextField(labelWithString: "")
     var onDoubleClick: (() -> Void)?
+    var showsDiffHighlight = false
 
     init(identifier: NSUserInterfaceItemIdentifier) {
         super.init(frame: .zero)

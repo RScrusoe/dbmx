@@ -388,6 +388,13 @@ public final class ExplorerViewModel: ObservableObject {
     /// which filter is active.
     @Published public private(set) var selectedFilterRowID: UUID?
     @Published public private(set) var filterValidationMessage: String?
+    /// True while a refresh/filter/sort/paging request re-reads a table whose
+    /// page is already displayed. The shell keeps the old grid visible and
+    /// overlays progress instead of blanking the workspace.
+    @Published public private(set) var isTableRefreshInFlight = false
+    /// Failure message from a load that targeted an already-displayed page.
+    /// The retained data stays installed; the shell shows a dismissible banner.
+    @Published public private(set) var retainedDataError: String?
     @Published public var isProfileEditorPresented = false
     @Published public var profileDraft = ExplorerProfileDraft()
     @Published public private(set) var profileActionState: ExplorerActionState = .idle
@@ -2093,6 +2100,7 @@ public final class ExplorerViewModel: ObservableObject {
     private func loadPage(table: ExplorerTable, request: ExplorerTableBrowseRequest, refresh: Bool) {
         pageTask?.cancel()
         lastBrowseAttempt = BrowseAttempt(table: table, request: request, refresh: refresh)
+        retainedDataError = nil
         let sessionID = activeContext.id.uuidString
         pageTask = Task { [weak self, client] in
             guard let self else { return }
@@ -2108,7 +2116,11 @@ public final class ExplorerViewModel: ObservableObject {
                 self.tableState = .loaded(retained)
                 return
             }
-            self.tableState = .loading
+            if self.displaysSnapshotForTable(table) {
+                self.isTableRefreshInFlight = true
+            } else {
+                self.tableState = .loading
+            }
             do {
                 let snapshot = try await client.browse(
                     table: table,
@@ -2120,6 +2132,8 @@ public final class ExplorerViewModel: ObservableObject {
                 if self.activeContext.selectedProfileID != nil {
                     self.activeContext.markConnected()
                 }
+                self.isTableRefreshInFlight = false
+                self.retainedDataError = nil
                 self.installSnapshot(table: table, request: request, snapshot: snapshot)
                 self.installDefaultFilterRowIfNeeded(columns: snapshot.columns)
             } catch {
@@ -2127,9 +2141,30 @@ public final class ExplorerViewModel: ObservableObject {
                 if let clientError = error as? ExplorerClientError, case .connection = clientError {
                     self.activeContext.markDisconnected()
                 }
-                self.tableState = .failed(self.message(for: error))
+                self.finishFailedBrowse(table: table, message: self.message(for: error))
             }
         }
+    }
+
+    private func displaysSnapshotForTable(_ table: ExplorerTable) -> Bool {
+        guard case let .loaded(snapshot) = tableState else { return false }
+        return snapshot.table == table
+    }
+
+    /// A failed re-read of a displayed page keeps that page installed so the
+    /// investigation context is never destroyed by a transient error; the
+    /// shell surfaces `retainedDataError` as a banner instead.
+    private func finishFailedBrowse(table: ExplorerTable, message: String) {
+        isTableRefreshInFlight = false
+        if displaysSnapshotForTable(table) {
+            retainedDataError = message
+        } else {
+            tableState = .failed(message)
+        }
+    }
+
+    public func dismissRetainedDataError() {
+        retainedDataError = nil
     }
 
     /// Returns a retained snapshot when the engine's session cache confirms it
@@ -2237,6 +2272,8 @@ public final class ExplorerViewModel: ObservableObject {
         overviewTask?.cancel()
         cellUpdateGeneration &+= 1
         cellEditState = .idle
+        isTableRefreshInFlight = false
+        retainedDataError = nil
         resetRowDetailState()
         selectedTable = nil
         tableState = .idle
@@ -2256,6 +2293,8 @@ public final class ExplorerViewModel: ObservableObject {
 
     private func loadTableSession(table: ExplorerTable) {
         pageTask?.cancel()
+        isTableRefreshInFlight = false
+        retainedDataError = nil
         resetRowDetailState()
         let sessionID = activeContext.id.uuidString
         pageTask = Task { [weak self, client] in

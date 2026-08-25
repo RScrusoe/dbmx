@@ -29,6 +29,146 @@ final class SQLEditorTextView: NSTextView {
     override func didChangeText() {
         super.didChangeText()
         onTextChange?()
+        needsDisplay = true
+    }
+
+    override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting flag: Bool) {
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: flag)
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.textBackgroundColor.setFill()
+        dirtyRect.fill()
+        drawCurrentLineHighlight()
+        super.draw(dirtyRect)
+    }
+
+    /// Paints behind the glyphs from draw(_:) instead of using a text
+    /// attribute so the highlighter's setAttributes sweep can never drop it.
+    private func drawCurrentLineHighlight() {
+        guard let layoutManager else { return }
+        let glyphRange = layoutManager.glyphRange(
+            forCharacterRange: selectedRange(),
+            actualCharacterRange: nil
+        )
+        let lineRect: NSRect
+        if layoutManager.isValidGlyphIndex(glyphRange.location) {
+            lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphRange.location, effectiveRange: nil)
+        } else if layoutManager.extraLineFragmentTextContainer != nil {
+            lineRect = layoutManager.extraLineFragmentRect
+        } else {
+            return
+        }
+        let bandRect = NSRect(
+            x: 0,
+            y: lineRect.minY + textContainerInset.height,
+            width: max(bounds.width, 1),
+            height: lineRect.height
+        )
+        NSColor.labelColor.withAlphaComponent(0.05).setFill()
+        bandRect.fill()
+    }
+}
+
+/// Line-number ruler for the query editor. NSScrollView repaints rulers while
+/// scrolling; these observers cover edits and frame changes that no scroll
+/// event announces (including programmatic text swaps that bypass delegates).
+@MainActor
+final class SQLGutterRulerView: NSRulerView {
+    private weak var textView: NSTextView?
+
+    private static let rightPadding: CGFloat = 7
+    private static let newline: unichar = Character("\n").utf16.first ?? 0
+    private static let numberAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular),
+        .foregroundColor: NSColor.tertiaryLabelColor,
+    ]
+
+    init(textView: NSTextView) {
+        self.textView = textView
+        super.init(scrollView: nil, orientation: .verticalRuler)
+        ruleThickness = 40
+        textView.postsFrameChangedNotifications = true
+        let center = NotificationCenter.default
+        center.addObserver(
+            self,
+            selector: #selector(handleContentChange),
+            name: NSText.didChangeNotification,
+            object: textView
+        )
+        center.addObserver(
+            self,
+            selector: #selector(handleContentChange),
+            name: NSView.frameDidChangeNotification,
+            object: textView
+        )
+    }
+
+    required init(coder: NSCoder) {
+        self.textView = nil
+        super.init(coder: coder)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func handleContentChange() {
+        needsDisplay = true
+    }
+
+    override func drawHashMarksAndLabels(in rect: NSRect) {
+        guard let scrollView, let textView,
+              let layoutManager = textView.layoutManager,
+              let container = textView.textContainer else { return }
+
+        NSColor.textBackgroundColor.setFill()
+        bounds.fill()
+        NSColor.separatorColor.setFill()
+        NSRect(x: bounds.maxX - 1, y: bounds.minY, width: 1, height: bounds.height).fill()
+
+        let text = textView.string as NSString
+        guard text.length > 0 else { return }
+
+        let visibleRect = scrollView.contentView.bounds
+        let visibleGlyphs = layoutManager.glyphRange(forBoundingRect: visibleRect, in: container)
+        let firstVisibleCharacter = min(
+            layoutManager.characterIndexForGlyph(at: visibleGlyphs.location),
+            text.length
+        )
+
+        var lineNumber = 1
+        for position in 0..<firstVisibleCharacter where text.character(at: position) == Self.newline {
+            lineNumber += 1
+        }
+
+        // Walk one number per logical line; wrapped fragments share their
+        // line's number because only hard breaks advance the counter.
+        var lineStart = 0
+        var lineEnd = 0
+        text.getLineStart(&lineStart, end: &lineEnd, contentsEnd: nil, for: NSRange(location: firstVisibleCharacter, length: 0))
+        while true {
+            let glyphIndex = layoutManager.glyphIndexForCharacter(at: lineStart)
+            guard layoutManager.isValidGlyphIndex(glyphIndex) else { break }
+            let fragment = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
+            let y = fragment.minY + textView.textContainerInset.height
+            if y > visibleRect.maxY { break }
+            if y >= visibleRect.minY - fragment.height {
+                let label = "\(lineNumber)" as NSString
+                let labelSize = label.size(withAttributes: Self.numberAttributes)
+                label.draw(
+                    at: NSPoint(
+                        x: ruleThickness - labelSize.width - Self.rightPadding,
+                        y: y + (fragment.height - labelSize.height) / 2
+                    ),
+                    withAttributes: Self.numberAttributes
+                )
+            }
+            if lineEnd >= text.length { break }
+            text.getLineStart(&lineStart, end: &lineEnd, contentsEnd: nil, for: NSRange(location: lineEnd, length: 0))
+            lineNumber += 1
+        }
     }
 }
 
@@ -207,6 +347,7 @@ public struct SQLEditorView: NSViewRepresentable {
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
+        scrollView.backgroundColor = NSColor.textBackgroundColor
 
         let textView = SQLEditorTextView()
         textView.isRichText = false
@@ -215,6 +356,9 @@ public struct SQLEditorView: NSViewRepresentable {
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
+        // The editor paints its own background so the current-line band can
+        // sit underneath the glyphs without touching text attributes.
+        textView.drawsBackground = false
         textView.delegate = context.coordinator
         textView.onTextChange = { [weak coordinator = context.coordinator, weak textView] in
             guard let textView else { return }
@@ -230,6 +374,9 @@ public struct SQLEditorView: NSViewRepresentable {
         scrollView.documentView = textView
         context.coordinator.textView = textView
         context.coordinator.completionController = SQLCompletionController()
+        scrollView.hasVerticalRuler = true
+        scrollView.rulersVisible = true
+        scrollView.verticalRulerView = SQLGutterRulerView(textView: textView)
         return scrollView
     }
 

@@ -96,8 +96,35 @@ struct ScratchpadPanelView: View {
     }
 
     private func entryRow(_ entry: ScratchpadEntry) -> some View {
-        let isSelected = selectedEntryID == entry.id
-        return HStack(alignment: .top, spacing: 6) {
+        ScratchpadEntryRow(
+            entry: entry,
+            isSelected: selectedEntryID == entry.id,
+            onRemove: { viewModel.removeScratchpadEntry(id: entry.id) },
+            onSelect: {
+                selectedEntryID = entry.id
+                viewModel.navigateToScratchpadEntry(entry)
+            }
+        )
+    }
+
+    private func copySelectedEntry() {
+        guard let entry = selectedEntry else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(entry.copyValue, forType: .string)
+    }
+}
+
+@MainActor
+private struct ScratchpadEntryRow: View {
+    let entry: ScratchpadEntry
+    let isSelected: Bool
+    let onRemove: () -> Void
+    let onSelect: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 6) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("\(entry.tableName).\(entry.columnName)")
                     .font(.caption.weight(.semibold))
@@ -115,36 +142,29 @@ struct ScratchpadPanelView: View {
             }
             Spacer(minLength: 4)
             VStack(spacing: 4) {
-                Button {
+                CopyButton(accessibilityLabel: "Copy raw value") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(entry.copyValue, forType: .string)
-                } label: {
-                    Image(systemName: "doc.on.doc")
                 }
-                .buttonStyle(.borderless)
-                .help("Copy raw value")
                 Button(role: .destructive) {
-                    viewModel.removeScratchpadEntry(id: entry.id)
+                    onRemove()
                 } label: {
                     Image(systemName: "trash")
                 }
                 .buttonStyle(.borderless)
                 .help("Remove entry")
             }
+            .opacity(isHovered ? 1 : 0.55)
         }
         .padding(6)
-        .background(isSelected ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+        .background(isSelected ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: Theme.Radius.field))
+        .hoverHighlight(cornerRadius: Theme.Radius.field)
         .contentShape(Rectangle())
-        .onTapGesture {
-            selectedEntryID = entry.id
-            viewModel.navigateToScratchpadEntry(entry)
+        .onHover { hovering in
+            guard hovering != isHovered else { return }
+            withAnimation(Theme.Motion.quick) { isHovered = hovering }
         }
+        .onTapGesture(perform: onSelect)
         .accessibilityIdentifier("scratchpad-entry-\(entry.id.uuidString)")
-    }
-
-    private func copySelectedEntry() {
-        guard let entry = selectedEntry else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(entry.copyValue, forType: .string)
     }
 }

@@ -47,8 +47,8 @@ struct CommandPaletteView: View {
             }
             .frame(width: 620)
             .frame(maxHeight: 480)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card))
             .shadow(color: .black.opacity(0.3), radius: 24, y: 8)
             .padding(40)
         }
@@ -205,7 +205,7 @@ struct CommandPaletteView: View {
         .padding(.horizontal, 14)
         .frame(height: itemHeight)
         .contentShape(Rectangle())
-        .background(index == highlightedIndex ? Color.accentColor.opacity(0.16) : Color.clear)
+        .background(index == highlightedIndex ? Theme.selectionFill : Color.clear)
         .onHover { hovering in
             if hovering { highlightedIndex = index }
         }
@@ -233,7 +233,7 @@ struct CommandPaletteView: View {
         HStack(spacing: 3) {
             Text(key)
                 .padding(.horizontal, 4)
-                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 3))
+                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.Radius.field / 3))
             Text(meaning)
         }
     }
