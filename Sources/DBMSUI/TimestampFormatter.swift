@@ -1,5 +1,6 @@
 import DBMSFFI
 import Foundation
+import os
 
 /// How a datetime column's raw canonical value is rendered.
 public enum TimestampDisplayMode: String, CaseIterable, Sendable, Equatable, Identifiable {
@@ -143,9 +144,12 @@ public struct TimestampFormatter: Sendable {
         let mode: TimestampDisplayMode
     }
 
-    private static let displayMemoLock = NSLock()
-    private nonisolated(unsafe) static var displayMemo: [DisplayMemoKey: (generation: Int, value: String)] = [:]
-    private nonisolated(unsafe) static var displayMemoGeneration = 0
+    private struct DisplayMemoState {
+        var entries: [DisplayMemoKey: (generation: Int, value: String)] = [:]
+        var generation = 0
+    }
+
+    private static let displayMemo = OSAllocatedUnfairLock(initialState: DisplayMemoState())
     private static let displayMemoCapacity = 1024
 
     /// UTC/local renderings are pure functions of the memo key, so a mode or
@@ -153,31 +157,32 @@ public struct TimestampFormatter: Sendable {
     /// invalidation (e.g. tests); entries stamped with an older generation are
     /// treated as absent.
     public static func invalidateDisplayMemo() {
-        displayMemoLock.lock()
-        defer { displayMemoLock.unlock() }
-        displayMemo.removeAll()
-        displayMemoGeneration &+= 1
+        displayMemo.withLock { state in
+            state.entries.removeAll()
+            state.generation &+= 1
+        }
     }
 
     private static func memoizedDisplay(
         forKey key: DisplayMemoKey,
         producing render: () -> String
     ) -> String {
-        displayMemoLock.lock()
-        if let entry = displayMemo[key], entry.generation == displayMemoGeneration {
-            displayMemoLock.unlock()
+        let cached = displayMemo.withLock { state -> String? in
+            guard let entry = state.entries[key], entry.generation == state.generation else {
+                return nil
+            }
             return entry.value
         }
-        displayMemoLock.unlock()
+        if let cached { return cached }
 
         let value = render()
 
-        displayMemoLock.lock()
-        if displayMemo.count >= displayMemoCapacity {
-            displayMemo.removeAll()
+        displayMemo.withLock { state in
+            if state.entries.count >= displayMemoCapacity {
+                state.entries.removeAll()
+            }
+            state.entries[key] = (state.generation, value)
         }
-        displayMemo[key] = (displayMemoGeneration, value)
-        displayMemoLock.unlock()
         return value
     }
 
@@ -185,22 +190,21 @@ public struct TimestampFormatter: Sendable {
         pattern: "^([0-9]{4})-([0-9]{2})-([0-9]{2})(?: ([0-9]{2}):([0-9]{2}):([0-9]{2})(\\.[0-9]+)?)?$"
     )
 
-    private static let calendarLock = NSLock()
-    private nonisolated(unsafe) static var calendarCache: [TimeZone: Calendar] = [:]
+    private static let calendarCache = OSAllocatedUnfairLock<[TimeZone: Calendar]>(initialState: [:])
 
     /// Calendars are expensive to construct and this type parses one value per
     /// rendered datetime cell, so instances are memoized per time zone.
     private static func gregorian(in timeZone: TimeZone) -> Calendar {
-        calendarLock.lock()
-        defer { calendarLock.unlock() }
-        if let cached = calendarCache[timeZone] { return cached }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
-        if calendarCache.count >= 32 {
-            calendarCache.removeAll()
+        calendarCache.withLock { cache in
+            if let cached = cache[timeZone] { return cached }
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = timeZone
+            if cache.count >= 32 {
+                cache.removeAll()
+            }
+            cache[timeZone] = calendar
+            return calendar
         }
-        calendarCache[timeZone] = calendar
-        return calendar
     }
 
     /// Zero-dates ("0000-00-00", "0000-00-00 00:00:00") are invalid in modern
@@ -274,8 +278,9 @@ public struct TimestampFormatter: Sendable {
 
     // MARK: Formatting
 
-    private static let formatterLock = NSLock()
-    private nonisolated(unsafe) static var isoFormatters: [String: ISO8601TimestampFormatter] = [:]
+    private static let isoFormatterCache = OSAllocatedUnfairLock<[String: ISO8601TimestampFormatter]>(
+        initialState: [:]
+    )
     private static let canonicalDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
@@ -283,23 +288,40 @@ public struct TimestampFormatter: Sendable {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         return formatter
     }()
-    private nonisolated(unsafe) static let relativeFormatter: RelativeDateTimeFormatter = {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        formatter.dateTimeStyle = .numeric
-        return formatter
-    }()
+
+    /// RelativeDateTimeFormatter is not documented thread-safe (unlike
+    /// DateFormatter on modern OS releases), so its shared instance is used
+    /// only while holding the holder's lock.
+    private final class RelativeFormatterHolder: @unchecked Sendable {
+        private let formatter: RelativeDateTimeFormatter
+        private let lock = NSLock()
+
+        init() {
+            let formatter = RelativeDateTimeFormatter()
+            formatter.unitsStyle = .abbreviated
+            formatter.dateTimeStyle = .numeric
+            self.formatter = formatter
+        }
+
+        func label(from date: Date, to now: Date) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return formatter.localizedString(for: date, relativeTo: now)
+        }
+    }
+
+    private static let relativeFormatter = RelativeFormatterHolder()
 
     private static func isoFormatter(for timeZone: TimeZone) -> ISO8601TimestampFormatter {
-        formatterLock.lock()
-        defer { formatterLock.unlock() }
-        if let cached = isoFormatters[timeZone.identifier] { return cached }
-        let created = ISO8601TimestampFormatter(timeZone: timeZone)
-        if isoFormatters.count >= 32 {
-            isoFormatters.removeAll()
+        isoFormatterCache.withLock { cache in
+            if let cached = cache[timeZone.identifier] { return cached }
+            let created = ISO8601TimestampFormatter(timeZone: timeZone)
+            if cache.count >= 32 {
+                cache.removeAll()
+            }
+            cache[timeZone.identifier] = created
+            return created
         }
-        isoFormatters[timeZone.identifier] = created
-        return created
     }
 
     private static func isoString(from date: Date, timeZone: TimeZone?) -> String {
@@ -311,12 +333,16 @@ public struct TimestampFormatter: Sendable {
     }
 
     private static func relativeLabel(from date: Date, to now: Date) -> String {
-        relativeFormatter.localizedString(for: date, relativeTo: now)
+        relativeFormatter.label(from: date, to: now)
     }
 }
 
 /// POSIX-fixed ISO-8601 rendering with second precision.
-struct ISO8601TimestampFormatter {
+///
+/// The wrapped `ISO8601DateFormatter` is documented thread-safe for formatting,
+/// and this wrapper is immutable after initialization, so sharing it across
+/// threads is safe.
+struct ISO8601TimestampFormatter: @unchecked Sendable {
     private let formatter: ISO8601DateFormatter
 
     init(timeZone: TimeZone?) {

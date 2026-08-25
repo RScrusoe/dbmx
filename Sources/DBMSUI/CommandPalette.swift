@@ -1,5 +1,6 @@
 import DBMSFFI
 import Foundation
+import os
 
 /// One selectable palette row. The palette model produces these; the shell
 /// owns the actual navigation and action side effects.
@@ -251,27 +252,23 @@ public struct CommandPaletteModel: Equatable, Sendable {
     /// Lowering every stable title per keystroke dominates match cost for
     /// large catalogs; memoize the lowered character arrays instead.
     private static func loweredTargetChars(for title: String) -> [Character] {
-        loweredTitleCacheLock.lock()
-        if let cached = loweredTitleCache[title] {
-            loweredTitleCacheLock.unlock()
+        if let cached = loweredTitleCache.withLock({ $0[title] }) {
             return cached
         }
-        loweredTitleCacheLock.unlock()
 
         let lowered = Array(title.lowercased())
 
-        loweredTitleCacheLock.lock()
-        if loweredTitleCache.count >= loweredTitleCacheCapacity {
-            loweredTitleCache.removeAll()
+        loweredTitleCache.withLock { cache in
+            if cache.count >= loweredTitleCacheCapacity {
+                cache.removeAll()
+            }
+            cache[title] = lowered
         }
-        loweredTitleCache[title] = lowered
-        loweredTitleCacheLock.unlock()
         return lowered
     }
 
-    private nonisolated(unsafe) static var loweredTitleCache: [String: [Character]] = [:]
+    private static let loweredTitleCache = OSAllocatedUnfairLock<[String: [Character]]>(initialState: [:])
     private static let loweredTitleCacheCapacity = 4096
-    private static let loweredTitleCacheLock = NSLock()
 
     private func orderingKey(for item: CommandPaletteItem) -> (Int, Int) {
         let frequency = item.frequency ?? 0

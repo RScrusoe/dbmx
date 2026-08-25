@@ -126,6 +126,25 @@ final class CommandPaletteTests: XCTestCase {
         XCTAssertFalse(ranked.isTruncated)
     }
 
+    func testConcurrentRankingMatchesSequentialResults() {
+        let model = CommandPaletteModel()
+        let items = (0..<200).map { index in
+            item(
+                "tenant_table_\(index % 37)_\(index)",
+                rank: index % 11,
+                frequency: index % 5
+            )
+        }
+        let queries = ["tenant", "table_1", "t_3", ""]
+        let reference = queries.map { model.rank(items, matching: $0) }
+
+        // Repeated titles force the lowered-title cache to serve concurrent
+        // hits and inserts; results must stay identical to sequential runs.
+        DispatchQueue.concurrentPerform(iterations: 32) { iteration in
+            XCTAssertEqual(model.rank(items, matching: queries[iteration % queries.count]), reference[iteration % queries.count])
+        }
+    }
+
     // MARK: Navigation history recent entries
 
     func testRecentEntriesAreNewestFirstAndDeduplicatedByTable() {
