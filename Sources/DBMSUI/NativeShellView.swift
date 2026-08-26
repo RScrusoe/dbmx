@@ -219,14 +219,7 @@ public struct NativeShellView: View {
             viewModel.consumePaletteExportRequest()
         }
         .task {
-            guard viewModel.profilesState == .idle else { return }
-            await viewModel.loadProfiles()
-            // Independent preference loads run alongside session restore so
-            // neither delays time-to-connected.
-            async let recentTables: Void = viewModel.loadRecentTables()
-            async let timestampPreference: Void = viewModel.loadDefaultTimestampModePreference()
-            await viewModel.restoreLastSessionIfEnabled()
-            _ = await (recentTables, timestampPreference)
+            await loadInitialState()
         }
         .sheet(isPresented: $viewModel.isProfileEditorPresented) {
             ProfileEditorView(viewModel: viewModel)
@@ -356,6 +349,19 @@ public struct NativeShellView: View {
             goToNextTable: { viewModel.goToNextTable() },
             toggleScratchpad: { viewModel.toggleScratchpad() }
         ))
+    }
+
+    private func loadInitialState() async {
+        guard viewModel.profilesState == .idle else { return }
+        await viewModel.loadProfiles()
+
+        async let recentTables = viewModel.loadRecentTables()
+        async let quickConnects = viewModel.loadQuickConnects()
+        async let timestampMode = viewModel.loadDefaultTimestampModePreference()
+        await viewModel.restoreLastSessionIfEnabled()
+        await recentTables
+        await quickConnects
+        await timestampMode
     }
 
     private var contextTabStrip: some View {
@@ -1061,11 +1067,25 @@ public struct NativeShellView: View {
                 Button("Retry") { viewModel.retryCurrentLoad() }
             }
         case .idle:
-            ContentUnavailableView(
-                viewModel.selectedDatabase == nil ? "Choose a database" : "Choose a table",
-                systemImage: "tablecells",
-                description: Text("The sidebar keeps your active tenant visible while you browse its tables.")
-            )
+            if viewModel.selectedDatabase == nil, viewModel.selectedTable == nil {
+                QuickConnectLandingView(
+                    destinations: viewModel.availableQuickConnects,
+                    profiles: viewModel.profiles,
+                    isOpening: viewModel.quickConnectState == .opening,
+                    failureMessage: viewModel.quickConnectFailureMessage,
+                    onOpen: { destination in
+                        Task { await viewModel.openQuickConnect(destination) }
+                    },
+                    onChooseDatabase: { presentDatabaseChooser() },
+                    onAddConnection: { viewModel.startNewProfile() }
+                )
+            } else {
+                ContentUnavailableView(
+                    viewModel.selectedDatabase == nil ? "Choose a database" : "Choose a table",
+                    systemImage: "tablecells",
+                    description: Text("The sidebar keeps your active tenant visible while you browse its tables.")
+                )
+            }
         }
     }
 

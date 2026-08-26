@@ -20,6 +20,12 @@ public enum ExplorerActionState: Equatable {
     case failed(String)
 }
 
+public enum ExplorerQuickConnectState: Equatable {
+    case idle
+    case opening
+    case failed(String)
+}
+
 public enum ExplorerConnectionStatus: String, Equatable, Sendable {
     case connected
     case disconnected
@@ -474,10 +480,13 @@ public final class ExplorerViewModel: ObservableObject {
     }
     private var autoRefreshTimerTask: Task<Void, Never>?
     @Published public private(set) var tableNavigationHistory = TableNavigationHistory()
+    @Published public private(set) var quickConnects: [RecentQuickConnect] = []
+    @Published public private(set) var quickConnectState: ExplorerQuickConnectState = .idle
     /// Per-profile, per-database MRU of table names. Names resolve against the
     /// loaded catalog for display; stale names simply disappear until pruned.
     @Published public private(set) var recentTableNames: [RecentTablesKey: [String]] = [:]
     private var recentTablesSaveTask: Task<Void, Never>?
+    private var quickConnectSaveTask: Task<Void, Never>?
     private var lastTableLocation: TableHistoryEntry?
     private var isNavigatingTableHistory = false
     private var sessionSaveTask: Task<Void, Never>?
@@ -513,6 +522,7 @@ public final class ExplorerViewModel: ObservableObject {
         queryTask?.cancel()
         completeTableExportTask?.cancel()
         recentTablesSaveTask?.cancel()
+        quickConnectSaveTask?.cancel()
         autoRefreshTimerTask?.cancel()
         rowDetailResolutionTask?.cancel()
     }
@@ -522,6 +532,18 @@ public final class ExplorerViewModel: ObservableObject {
     }
 
     public var canAddContext: Bool { contexts.count < Self.maximumContextCount }
+
+    /// Quick-connect tiles are global across tabs and profiles, but a deleted
+    /// profile is never shown as an actionable destination.
+    public var availableQuickConnects: [RecentQuickConnect] {
+        let profileIDs = Set(profiles.map(\.id))
+        return quickConnects.filter { profileIDs.contains($0.profileID) }
+    }
+
+    public var quickConnectFailureMessage: String? {
+        guard case let .failed(message) = quickConnectState else { return nil }
+        return message
+    }
 
     public var existingFolderNames: [String] {
         Set(profiles.compactMap { profile in
@@ -540,6 +562,68 @@ public final class ExplorerViewModel: ObservableObject {
         resetActiveBrowse()
         observeActiveContext()
         Self.logger.notice("tab_create count=\(self.contexts.count, privacy: .public)")
+    }
+
+    /// Opens a recent destination in the active blank context. The route uses
+    /// the same profile/database selection semantics as the sidebar, resolves
+    /// names outside the bounded catalog when needed, and intentionally starts
+    /// a fresh table browse with default filters and sort.
+    public func openQuickConnect(_ destination: RecentQuickConnect) async {
+        quickConnectState = .opening
+        guard let profile = profiles.first(where: { $0.id == destination.profileID }) else {
+            quickConnectState = .failed("That connection is no longer available.")
+            return
+        }
+
+        resetActiveBrowse()
+        activeContext.rememberSelectedTable(nil)
+
+        if selectedProfileID != profile.id {
+            select(profile: profile)
+            await activeContext.waitForDatabaseCatalog()
+        }
+
+        let database: ExplorerDatabase?
+        if case let .loaded(databases) = activeContext.databasesState,
+           let catalogMatch = databases.first(where: { $0.name == destination.databaseName }) {
+            database = catalogMatch
+        } else {
+            database = try? await client.resolveDatabase(
+                profileID: destination.profileID,
+                database: destination.databaseName
+            )
+        }
+
+        guard let database else {
+            quickConnectState = .failed("The database \(destination.databaseName) could not be found.")
+            return
+        }
+
+        select(database: database)
+        let destinationContext = activeContext
+        resetActiveBrowse()
+        destinationContext.rememberSelectedTable(nil)
+        destinationContext.loadTables(in: database, refresh: false)
+        await destinationContext.waitForTableCatalog()
+
+        var table = destinationContext.selectTable(named: destination.tableName)
+        if table == nil {
+            destinationContext.loadTables(in: database, refresh: true)
+            await destinationContext.waitForTableCatalog()
+            table = destinationContext.selectTable(named: destination.tableName)
+        }
+
+        guard let table else {
+            quickConnectState = .failed("The table \(destination.tableName) could not be found in \(destination.databaseName).")
+            return
+        }
+
+        select(table: table)
+        quickConnectState = .idle
+    }
+
+    public func dismissQuickConnectError() {
+        if case .failed = quickConnectState { quickConnectState = .idle }
     }
 
     public var canDuplicateContext: Bool {
@@ -672,6 +756,9 @@ public final class ExplorerViewModel: ObservableObject {
     /// history transitions between different tables and keeps the last-viewed
     /// location fresh for whichever tab showed it.
     private func noteVisibleTableChange(to table: ExplorerTable) {
+        if !isRestoringSession {
+            recordRecentQuickConnect(table)
+        }
         let entry = TableHistoryEntry(contextID: activeContextID, table: table)
         if !isNavigatingTableHistory {
             tableNavigationHistory.recordVisit(entry, comingFrom: lastTableLocation)
@@ -786,6 +873,7 @@ public final class ExplorerViewModel: ObservableObject {
             for context in contexts where context.selectedProfileID == profile.id { context.resetSelection() }
             recentTableNames = recentTableNames.filter { $0.key.profileID != profile.id }
             scheduleRecentTablesSave()
+            quickConnects.removeAll { $0.profileID == profile.id }
             await loadProfiles()
             profileActionState = .succeeded("Deleted \(profile.name).")
         } catch { profileActionState = .failed(message(for: error)) }
@@ -925,6 +1013,42 @@ public final class ExplorerViewModel: ObservableObject {
                 (RecentTablesKey(profileID: entry.profileID, databaseName: entry.databaseName), entry.tableNames)
             }
         )
+    }
+
+    /// Loads the global, bounded quick-connect MRU from the Rust-owned state
+    /// store. The list is deliberately independent of the active tab.
+    public func loadQuickConnects() async {
+        guard let stored = try? await client.recentQuickConnects() else { return }
+        let loaded = stored.map {
+            RecentQuickConnect(
+                profileID: $0.profileID,
+                databaseName: $0.databaseName,
+                tableName: $0.tableName
+            )
+        }
+        let snapshot = RecentQuickConnectSnapshot(entries: loaded)
+        quickConnects = snapshot.entries
+    }
+
+    private func recordRecentQuickConnect(_ table: ExplorerTable) {
+        let destination = RecentQuickConnect(
+            profileID: table.database.profileID,
+            databaseName: table.database.name,
+            tableName: table.name
+        )
+        var snapshot = RecentQuickConnectSnapshot(entries: quickConnects)
+        snapshot.promote(destination)
+        guard snapshot.entries != quickConnects else { return }
+        quickConnects = snapshot.entries
+        let previous = quickConnectSaveTask
+        quickConnectSaveTask = Task { [client] in
+            _ = await previous?.result
+            try? await client.recordRecentQuickConnect(
+                profileID: destination.profileID,
+                database: destination.databaseName,
+                table: destination.tableName
+            )
+        }
     }
 
     private func scheduleRecentTablesSave() {
@@ -2002,6 +2126,8 @@ public final class ExplorerViewModel: ObservableObject {
             lastPersistedRecentTables = recentTables
             try? await client.writeAppSetting(key: AppSettingKey.recentTables, value: json)
         }
+
+        await quickConnectSaveTask?.value
 
         let session = currentSavedSession()
         if session != lastPersistedSession {

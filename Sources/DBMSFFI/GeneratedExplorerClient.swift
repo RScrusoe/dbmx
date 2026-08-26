@@ -22,6 +22,8 @@ public struct GeneratedExplorerClient: ExplorerClient {
         public let resolveDatabase: @Sendable (String, String) async throws -> ExplorerDatabase?
         public let recentDatabases: @Sendable (String) async throws -> [String]
         public let recordRecentDatabase: @Sendable (String, String) async throws -> Void
+        public let recentQuickConnects: @Sendable () async throws -> [ExplorerRecentQuickConnect]
+        public let recordRecentQuickConnect: @Sendable (String, String, String) async throws -> Void
         public let tables: @Sendable (ExplorerDatabase, Bool) async throws -> ExplorerCatalogResult<ExplorerTable>
         public let browse: @Sendable (ExplorerTable, ExplorerTableBrowseRequest, Bool) async throws -> ExplorerTableSnapshot
         public let browseInSession: @Sendable (ExplorerTable, ExplorerTableBrowseRequest, String, Bool) async throws -> ExplorerTableSnapshot
@@ -49,6 +51,8 @@ public struct GeneratedExplorerClient: ExplorerClient {
             resolveDatabase: @escaping @Sendable (String, String) async throws -> ExplorerDatabase?,
             recentDatabases: @escaping @Sendable (String) async throws -> [String] = { _ in [] },
             recordRecentDatabase: @escaping @Sendable (String, String) async throws -> Void = { _, _ in },
+            recentQuickConnects: @escaping @Sendable () async throws -> [ExplorerRecentQuickConnect] = { [] },
+            recordRecentQuickConnect: @escaping @Sendable (String, String, String) async throws -> Void = { _, _, _ in },
             tables: @escaping @Sendable (ExplorerDatabase, Bool) async throws -> ExplorerCatalogResult<ExplorerTable>,
             browse: @escaping @Sendable (ExplorerTable, ExplorerTableBrowseRequest, Bool) async throws -> ExplorerTableSnapshot,
             browseInSession: @escaping @Sendable (ExplorerTable, ExplorerTableBrowseRequest, String, Bool) async throws -> ExplorerTableSnapshot = { _, _, _, _ in
@@ -89,6 +93,8 @@ public struct GeneratedExplorerClient: ExplorerClient {
             self.resolveDatabase = resolveDatabase
             self.recentDatabases = recentDatabases
             self.recordRecentDatabase = recordRecentDatabase
+            self.recentQuickConnects = recentQuickConnects
+            self.recordRecentQuickConnect = recordRecentQuickConnect
             self.tables = tables
             self.browse = browse
             self.browseInSession = browseInSession
@@ -149,6 +155,14 @@ public struct GeneratedExplorerClient: ExplorerClient {
 
     public func recordRecentDatabase(profileID: String, database: String) async throws {
         try await operations.recordRecentDatabase(profileID, database)
+    }
+
+    public func recentQuickConnects() async throws -> [ExplorerRecentQuickConnect] {
+        try await operations.recentQuickConnects()
+    }
+
+    public func recordRecentQuickConnect(profileID: String, database: String, table: String) async throws {
+        try await operations.recordRecentQuickConnect(profileID, database, table)
     }
 
     public func tables(
@@ -314,6 +328,26 @@ public extension GeneratedExplorerClient {
             recordRecentDatabase: { profileID, database in
                 _ = try await holder.run { engine in
                     try engine.recordRecentDatabase(profileId: profileID, database: database)
+                }
+            },
+            recentQuickConnects: {
+                try await holder.run { engine in
+                    try engine.recentQuickConnects().map {
+                        ExplorerRecentQuickConnect(
+                            profileID: $0.profileId,
+                            databaseName: $0.databaseName,
+                            tableName: $0.tableName
+                        )
+                    }
+                }
+            },
+            recordRecentQuickConnect: { profileID, database, table in
+                _ = try await holder.run { engine in
+                    try engine.recordRecentQuickConnect(
+                        profileId: profileID,
+                        database: database,
+                        table: table
+                    )
                 }
             },
             tables: { database, refresh in

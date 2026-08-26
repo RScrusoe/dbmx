@@ -138,6 +138,21 @@ public struct ExplorerTable: Identifiable, Sendable, Equatable, Hashable {
     public var id: String { "\(database.id):\(name)" }
 }
 
+/// One durable quick-connect destination returned by the Rust navigation
+/// memory. The profile/database pair is unique; table is its latest landing
+/// point.
+public struct ExplorerRecentQuickConnect: Sendable, Equatable, Hashable {
+    public let profileID: String
+    public let databaseName: String
+    public let tableName: String
+
+    public init(profileID: String, databaseName: String, tableName: String) {
+        self.profileID = profileID
+        self.databaseName = databaseName
+        self.tableName = tableName
+    }
+}
+
 /// A bounded catalog snapshot. `hasMore` makes truncation explicit so the UI
 /// can guide the user to refine a search instead of implying an incomplete
 /// list is exhaustive.
@@ -801,6 +816,8 @@ public protocol ExplorerClient: Sendable {
     func resolveDatabase(profileID: String, database: String) async throws -> ExplorerDatabase?
     func recentDatabases(profileID: String) async throws -> [String]
     func recordRecentDatabase(profileID: String, database: String) async throws
+    func recentQuickConnects() async throws -> [ExplorerRecentQuickConnect]
+    func recordRecentQuickConnect(profileID: String, database: String, table: String) async throws
     func tables(
         in database: ExplorerDatabase,
         refresh: Bool
@@ -933,6 +950,8 @@ public extension ExplorerClient {
     ) -> ExplorerCatalogResult<ExplorerTable>? { nil }
     func recentDatabases(profileID: String) async throws -> [String] { [] }
     func recordRecentDatabase(profileID: String, database: String) async throws {}
+    func recentQuickConnects() async throws -> [ExplorerRecentQuickConnect] { [] }
+    func recordRecentQuickConnect(profileID: String, database: String, table: String) async throws {}
     func overview(table: ExplorerTable) async throws -> ExplorerTableOverview {
         let snapshot = try await browse(
             table: table,
