@@ -16,9 +16,11 @@ use thiserror::Error;
 pub const COMPONENT_NAME: &str = "persistence";
 
 /// Latest schema owned by this crate.
-pub const CURRENT_SCHEMA_VERSION: u32 = 10;
+pub const CURRENT_SCHEMA_VERSION: u32 = 11;
 pub const MAX_RECENT_DATABASES_PER_PROFILE: usize = 5;
 const MAX_RECENT_DATABASES_PER_PROFILE_SQL: i64 = 5;
+pub const MAX_RECENT_QUICK_CONNECTS: usize = 10;
+const MAX_RECENT_QUICK_CONNECTS_SQL: i64 = 10;
 
 /// Page-size presets the table grid allows, mirrored from
 /// `my_dbms_connectors::ALLOWED_PAGE_ROWS` since persistence must not depend
@@ -46,6 +48,8 @@ pub enum PersistenceError {
     UnsupportedSchema { found: u32, supported: u32 },
     #[error("recent database is invalid")]
     InvalidRecentDatabase,
+    #[error("recent quick connect is invalid")]
+    InvalidRecentQuickConnect,
     #[error("default page size is invalid")]
     InvalidDefaultPageSize,
     #[error("default sort is invalid")]
@@ -193,6 +197,19 @@ pub const APP_MIGRATIONS: &[Migration] = &[
         name: "add overview stats and indexes to table schema cache",
         sql: "ALTER TABLE table_schema_cache ADD COLUMN stats_json TEXT;
               ALTER TABLE table_schema_cache ADD COLUMN indexes_json TEXT;",
+    },
+    Migration {
+        version: 11,
+        name: "create global recent quick connects",
+        sql: "CREATE TABLE recent_quick_connects (
+                  profile_id TEXT NOT NULL REFERENCES connection_profiles(profile_id) ON DELETE CASCADE,
+                  database_name TEXT NOT NULL CHECK(length(database_name) BETWEEN 1 AND 64),
+                  table_name TEXT NOT NULL CHECK(length(table_name) BETWEEN 1 AND 64),
+                  recency INTEGER NOT NULL,
+                  PRIMARY KEY(profile_id, database_name)
+              );
+              CREATE INDEX recent_quick_connects_recency
+                  ON recent_quick_connects(recency DESC, profile_id ASC, database_name ASC);",
     },
 ];
 
@@ -347,6 +364,12 @@ impl PersistentStore {
     #[must_use]
     pub const fn recent_databases(&mut self) -> RecentDatabaseRepository<'_> {
         RecentDatabaseRepository { store: self }
+    }
+
+    /// Creates a typed repository for the global quick-connect destination MRU.
+    #[must_use]
+    pub const fn recent_quick_connects(&mut self) -> RecentQuickConnectRepository<'_> {
+        RecentQuickConnectRepository { store: self }
     }
 
     /// Creates a typed repository for the per-table browse preference snapshot.
@@ -902,6 +925,119 @@ fn validate_recent_database_name(database_name: &str) -> Result<(), PersistenceE
         Err(PersistenceError::InvalidRecentDatabase)
     } else {
         Ok(())
+    }
+}
+
+/// One durable quick-connect destination. The profile/database pair is the
+/// MRU identity; recording another table for that pair replaces `table_name`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecentQuickConnect {
+    pub profile_id: ConnectionProfileId,
+    pub database_name: String,
+    pub table_name: String,
+}
+
+/// Typed repository for the bounded, global quick-connect destination MRU.
+pub struct RecentQuickConnectRepository<'a> {
+    store: &'a mut PersistentStore,
+}
+
+impl RecentQuickConnectRepository<'_> {
+    /// Records a destination, promotes its profile/database pair, replaces
+    /// the pair's last table, and keeps only the ten newest distinct pairs.
+    ///
+    /// # Errors
+    /// Returns a redacted error when an input name is invalid or the atomic
+    /// update cannot be completed.
+    pub fn record(
+        &mut self,
+        profile_id: &ConnectionProfileId,
+        database_name: &str,
+        table_name: &str,
+    ) -> Result<(), PersistenceError> {
+        validate_recent_quick_connect(profile_id, database_name, table_name)?;
+        let transaction = self
+            .store
+            .connection
+            .transaction()
+            .map_err(PersistenceError::OperationFailed)?;
+        transaction
+            .execute(
+                "INSERT INTO recent_quick_connects(profile_id, database_name, table_name, recency)
+                 VALUES (?1, ?2, ?3, COALESCE((
+                     SELECT MAX(recency) + 1 FROM recent_quick_connects
+                 ), 1))
+                 ON CONFLICT(profile_id, database_name) DO UPDATE SET
+                     table_name = excluded.table_name,
+                     recency = excluded.recency",
+                (profile_id.as_str(), database_name, table_name),
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        transaction
+            .execute(
+                "DELETE FROM recent_quick_connects
+                 WHERE (profile_id, database_name) NOT IN (
+                     SELECT profile_id, database_name FROM recent_quick_connects
+                     ORDER BY recency DESC, profile_id ASC, database_name ASC
+                     LIMIT ?1
+                 )",
+                [MAX_RECENT_QUICK_CONNECTS_SQL],
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        transaction
+            .commit()
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Lists all global destinations in most-recent-first order.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the query cannot be completed.
+    pub fn list(&self) -> Result<Vec<RecentQuickConnect>, PersistenceError> {
+        let mut statement = self
+            .store
+            .connection
+            .prepare(
+                "SELECT profile_id, database_name, table_name FROM recent_quick_connects
+                 ORDER BY recency DESC, profile_id ASC, database_name ASC
+                 LIMIT ?1",
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        let destinations = statement
+            .query_map([MAX_RECENT_QUICK_CONNECTS_SQL], |row| {
+                Ok(RecentQuickConnect {
+                    profile_id: ConnectionProfileId::new(row.get::<_, String>(0)?),
+                    database_name: row.get(1)?,
+                    table_name: row.get(2)?,
+                })
+            })
+            .map_err(PersistenceError::OperationFailed)?
+            .collect::<Result<_, _>>()
+            .map_err(PersistenceError::OperationFailed)?;
+        Ok(destinations)
+    }
+}
+
+fn validate_recent_quick_connect(
+    profile_id: &ConnectionProfileId,
+    database_name: &str,
+    table_name: &str,
+) -> Result<(), PersistenceError> {
+    let valid_profile = !profile_id.as_str().is_empty()
+        && profile_id.as_str().len() <= 128
+        && !profile_id.as_str().contains('\0');
+    let valid_database = !database_name.is_empty()
+        && database_name.len() <= 64
+        && !database_name.contains('\0')
+        && database_name.trim() == database_name;
+    let valid_table = !table_name.is_empty()
+        && table_name.len() <= 64
+        && !table_name.contains('\0')
+        && table_name.trim() == table_name;
+    if valid_profile && valid_database && valid_table {
+        Ok(())
+    } else {
+        Err(PersistenceError::InvalidRecentQuickConnect)
     }
 }
 
@@ -2424,13 +2560,16 @@ mod tests {
             }]),
             Err(PersistenceError::InvalidMigrationPlan)
         ));
-        store.connection().pragma_update(None, "user_version", 11)?;
+        let unsupported_version = CURRENT_SCHEMA_VERSION + 1;
+        store
+            .connection()
+            .pragma_update(None, "user_version", unsupported_version)?;
         assert!(matches!(
             store.migrate(APP_MIGRATIONS),
             Err(PersistenceError::UnsupportedSchema {
-                found: 11,
-                supported: 10
-            })
+                found,
+                supported
+            }) if found == unsupported_version && supported == CURRENT_SCHEMA_VERSION
         ));
         Ok(())
     }
@@ -2604,6 +2743,7 @@ mod tests {
                 "credentials",
                 "database_catalog_cache",
                 "recent_databases",
+                "recent_quick_connects",
                 "table_browse_preferences",
                 "table_catalog_cache",
                 "table_schema_cache"
@@ -3012,6 +3152,106 @@ mod tests {
             .expect_err("whitespace-padded database names must fail");
         assert_eq!(error.to_string(), "recent database is invalid");
         assert!(!format!("{error:?}").contains(unsafe_name));
+        Ok(())
+    }
+
+    #[test]
+    fn recent_quick_connects_are_global_promoted_deduplicated_and_capped(
+    ) -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let first = recent_profile("profile-a");
+        let second = recent_profile("profile-b");
+        store
+            .connection_profiles()
+            .save(&first, &CleartextCredential::new(""))?;
+        store
+            .connection_profiles()
+            .save(&second, &CleartextCredential::new(""))?;
+
+        for index in 0..11 {
+            store.recent_quick_connects().record(
+                if index == 10 { second.id() } else { first.id() },
+                &format!("database_{index}"),
+                "orders",
+            )?;
+        }
+        store
+            .recent_quick_connects()
+            .record(first.id(), "database_2", "invoices")?;
+
+        let destinations = store.recent_quick_connects().list()?;
+        assert_eq!(destinations.len(), MAX_RECENT_QUICK_CONNECTS);
+        assert_eq!(destinations[0].profile_id, first.id().clone());
+        assert_eq!(destinations[0].database_name, "database_2");
+        assert_eq!(destinations[0].table_name, "invoices");
+        assert_eq!(
+            destinations
+                .iter()
+                .filter(|destination| destination.database_name == "database_2")
+                .count(),
+            1
+        );
+        assert!(destinations
+            .iter()
+            .all(|destination| destination.table_name == "orders"
+                || destination.table_name == "invoices"));
+        assert!(destinations
+            .iter()
+            .any(|destination| destination.profile_id.as_str() == second.id().as_str()));
+        assert!(!destinations
+            .iter()
+            .any(|destination| destination.database_name == "database_0"));
+        Ok(())
+    }
+
+    #[test]
+    fn recent_quick_connects_reopen_and_cascade_with_profile_deletion(
+    ) -> Result<(), PersistenceError> {
+        let directory = tempfile::tempdir().map_err(|_| PersistenceError::InvalidMigrationPlan)?;
+        let path = directory.path().join("state.sqlite");
+        let profile = recent_profile("profile-a");
+        {
+            let mut store = PersistentStore::open_file(&path)?;
+            store
+                .connection_profiles()
+                .save(&profile, &CleartextCredential::new(""))?;
+            store
+                .recent_quick_connects()
+                .record(profile.id(), "tenant_a", "orders")?;
+        }
+
+        let mut reopened = PersistentStore::open_file(&path)?;
+        let destinations = reopened.recent_quick_connects().list()?;
+        assert_eq!(destinations.len(), 1);
+        assert_eq!(destinations[0].profile_id, profile.id().clone());
+        assert_eq!(destinations[0].database_name, "tenant_a");
+        assert_eq!(destinations[0].table_name, "orders");
+        assert!(reopened.connection_profiles().delete(profile.id())?);
+        assert!(reopened.recent_quick_connects().list()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn recent_quick_connect_rejects_invalid_names_without_leaking_values(
+    ) -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+        let unsafe_name = " tenant-password-like-value ";
+        let error = store
+            .recent_quick_connects()
+            .record(profile.id(), unsafe_name, "orders")
+            .expect_err("whitespace-padded database names must fail");
+        assert_eq!(error.to_string(), "recent quick connect is invalid");
+        assert!(!format!("{error:?}").contains(unsafe_name));
+        assert!(matches!(
+            store
+                .recent_quick_connects()
+                .record(profile.id(), "tenant_a", " invalid "),
+            Err(PersistenceError::InvalidRecentQuickConnect)
+        ));
         Ok(())
     }
 

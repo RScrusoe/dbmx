@@ -1716,6 +1716,62 @@ fn recent_databases_are_bounded_newest_first_and_durable_across_reopen() {
     );
 }
 
+#[test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+fn recent_quick_connects_are_global_bounded_and_durable_across_reopen() {
+    let env = mysql_env();
+    let (_state_dir, state_path) = state_dir();
+    let engine = open_engine(&state_path);
+    let profile = engine
+        .save_profile(profile_input(
+            &env,
+            "quick-connects-main",
+            Some(&env.database),
+            ProfileAccessMode::ReadWrite,
+        ))
+        .expect("profile saves");
+
+    for index in 0..11 {
+        engine
+            .record_recent_quick_connect(
+                profile.id.clone(),
+                format!("tenant_{index}"),
+                format!("table_{index}"),
+            )
+            .expect("quick-connect records");
+    }
+    engine
+        .record_recent_quick_connect(
+            profile.id.clone(),
+            "tenant_2".to_owned(),
+            "latest_table".to_owned(),
+        )
+        .expect("duplicate promotes and updates table");
+
+    let destinations = engine
+        .recent_quick_connects()
+        .expect("quick-connect list succeeds");
+    assert_eq!(destinations.len(), 10);
+    assert_eq!(destinations[0].database_name, "tenant_2");
+    assert_eq!(destinations[0].table_name, "latest_table");
+    assert!(!destinations
+        .iter()
+        .any(|destination| destination.database_name == "tenant_0"));
+
+    let reopened = open_engine(&state_path);
+    assert_eq!(
+        reopened.recent_quick_connects().expect("reopened list"),
+        destinations
+    );
+    assert!(reopened
+        .delete_profile(profile.id)
+        .expect("profile deletes"));
+    assert!(reopened
+        .recent_quick_connects()
+        .expect("list after delete")
+        .is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // 13. Settings durability
 // ---------------------------------------------------------------------------

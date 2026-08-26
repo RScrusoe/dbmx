@@ -23,7 +23,8 @@ use my_dbms_domain::{
 use my_dbms_persistence::{
     CachedColumn, CachedDatabaseCatalog, CachedTableCatalog, CachedTableIndex, CachedTableSchema,
     CachedTableStats, CleartextCredential, ConnectionProfile, ConnectionProfileId,
-    CredentialProfileId, PersistentStore, SettingKey, SettingValue, TableBrowsePreference,
+    CredentialProfileId, PersistentStore, RecentQuickConnect, SettingKey, SettingValue,
+    TableBrowsePreference,
 };
 use tracing_subscriber::{
     filter::{LevelFilter, Targets},
@@ -466,6 +467,15 @@ pub struct DatabaseCatalogRecord {
 pub struct TableCatalogRecord {
     pub tables: Vec<String>,
     pub has_more: bool,
+}
+
+/// One durable global quick-connect destination. The profile/database pair is
+/// unique; `table_name` is the latest table recorded for that pair.
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct RecentQuickConnectRecord {
+    pub profile_id: String,
+    pub database_name: String,
+    pub table_name: String,
 }
 
 /// Stable, redacted errors from profile and explorer operations.
@@ -1251,6 +1261,89 @@ impl ExplorerEngine {
             .recent_databases()
             .record(&profile_id, &database)
             .map_err(|_| ExplorerError::Persistence)
+    }
+
+    /// Lists the at-most-ten durable quick-connect destinations globally,
+    /// newest first. No profile or database names are written to logs.
+    pub fn recent_quick_connects(&self) -> Result<Vec<RecentQuickConnectRecord>, ExplorerError> {
+        let started = Instant::now();
+        tracing::info!(event = "recent_quick_connects", phase = "start");
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        let result = store
+            .recent_quick_connects()
+            .list()
+            .map(|destinations| {
+                destinations
+                    .into_iter()
+                    .map(recent_quick_connect_record)
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|_| ExplorerError::Persistence);
+        match &result {
+            Ok(destinations) => tracing::info!(
+                event = "recent_quick_connects",
+                phase = "end",
+                outcome = "success",
+                elapsed_ms = elapsed_ms(started),
+                count = destinations.len()
+            ),
+            Err(error) => tracing::error!(
+                event = "recent_quick_connects",
+                phase = "end",
+                outcome = "failure",
+                elapsed_ms = elapsed_ms(started),
+                error_kind = explorer_error_kind(error)
+            ),
+        }
+        result
+    }
+
+    /// Records a quick-connect destination in the global durable MRU.
+    /// Recording the same profile/database pair promotes it and replaces its
+    /// saved table name.
+    pub fn record_recent_quick_connect(
+        &self,
+        profile_id: String,
+        database: String,
+        table: String,
+    ) -> Result<(), ExplorerError> {
+        let started = Instant::now();
+        tracing::info!(event = "record_recent_quick_connect", phase = "start");
+        let result = (|| {
+            validate_profile_id(&profile_id)?;
+            validate_database_name(&database)?;
+            validate_table_name(&table)?;
+            let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+            let profile_id = ConnectionProfileId::new(profile_id);
+            if store
+                .connection_profiles()
+                .read(&profile_id)
+                .map_err(|_| ExplorerError::Persistence)?
+                .is_none()
+            {
+                return Err(ExplorerError::ProfileNotFound);
+            }
+            store
+                .recent_quick_connects()
+                .record(&profile_id, &database, &table)
+                .map_err(|_| ExplorerError::Persistence)
+        })();
+        match &result {
+            Ok(()) => tracing::info!(
+                event = "record_recent_quick_connect",
+                phase = "end",
+                outcome = "success",
+                elapsed_ms = elapsed_ms(started)
+            ),
+            Err(error) => tracing::error!(
+                event = "record_recent_quick_connect",
+                phase = "end",
+                outcome = "failure",
+                elapsed_ms = elapsed_ms(started),
+                error_kind = explorer_error_kind(error)
+            ),
+        }
+        result
     }
 
     /// Loads the durable last-used filters and sort saved for one table.
@@ -2395,6 +2488,14 @@ fn profile_record(profile: &ConnectionProfile) -> ConnectionProfileRecord {
     }
 }
 
+fn recent_quick_connect_record(destination: RecentQuickConnect) -> RecentQuickConnectRecord {
+    RecentQuickConnectRecord {
+        profile_id: destination.profile_id.as_str().to_owned(),
+        database_name: destination.database_name,
+        table_name: destination.table_name,
+    }
+}
+
 fn column_record(column: ColumnDescription) -> TableColumnRecord {
     TableColumnRecord {
         name: column.name,
@@ -3131,9 +3232,9 @@ mod tests {
         validate_session_id, BrowsePageSize, CachedDatabaseCatalog, CachedTableCatalog,
         CellUpdateInput, ColumnChunk, ColumnDescription, ColumnKind, ConnectionProfileInput,
         EngineHealth, EngineHealthError, EngineStatus, ExplorerEngine, ExplorerError, PoolMemo,
-        PrimaryKeyValueInput, ProfileAccessMode, ProfileTlsMode, TableBrowseInput,
-        TableBrowsePreferenceRecord, TableFilterInput, TableFilterOperator, TablePageRecord,
-        TableSessionCache, TableSessionKey, TableSortDirection, TableSortInput,
+        PrimaryKeyValueInput, ProfileAccessMode, ProfileTlsMode, RecentQuickConnectRecord,
+        TableBrowseInput, TableBrowsePreferenceRecord, TableFilterInput, TableFilterOperator,
+        TablePageRecord, TableSessionCache, TableSessionKey, TableSortDirection, TableSortInput,
         MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES, SCHEMA_MEMO_MAX_ENTRIES,
         TABLE_CATALOG_MEMO_MAX_ENTRIES, TABLE_SESSION_CACHE_MAX_BYTES,
     };
@@ -3532,6 +3633,90 @@ mod tests {
         );
         assert!(engine
             .record_recent_database(first.id, " invalid ".to_owned())
+            .is_err());
+    }
+
+    #[test]
+    fn recent_quick_connect_ffi_is_global_bounded_and_durable() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let state_path = directory.path().join("state.sqlite");
+        let engine = ExplorerEngine::open(state_path.to_string_lossy().into_owned())
+            .expect("engine state should open");
+        let first = engine.save_profile(input("")).expect("first profile saves");
+        let mut second_input = input("");
+        second_input.id = "profile-b".to_owned();
+        let second = engine
+            .save_profile(second_input)
+            .expect("second profile saves");
+
+        for index in 0..11 {
+            engine
+                .record_recent_quick_connect(
+                    first.id.clone(),
+                    format!("database_{index}"),
+                    format!("table_{index}"),
+                )
+                .expect("quick-connect records");
+        }
+        engine
+            .record_recent_quick_connect(
+                first.id.clone(),
+                "database_2".to_owned(),
+                "invoices".to_owned(),
+            )
+            .expect("duplicate promotes and updates table");
+        engine
+            .record_recent_quick_connect(
+                second.id.clone(),
+                "database_b".to_owned(),
+                "orders".to_owned(),
+            )
+            .expect("second profile records");
+
+        let destinations = engine
+            .recent_quick_connects()
+            .expect("quick-connect list succeeds");
+        assert_eq!(destinations.len(), 10);
+        assert_eq!(
+            destinations[0],
+            RecentQuickConnectRecord {
+                profile_id: second.id.clone(),
+                database_name: "database_b".to_owned(),
+                table_name: "orders".to_owned(),
+            }
+        );
+        assert_eq!(
+            destinations
+                .iter()
+                .filter(|destination| destination.database_name == "database_2")
+                .count(),
+            1
+        );
+        assert_eq!(
+            destinations
+                .iter()
+                .find(|destination| destination.database_name == "database_2")
+                .expect("promoted destination remains")
+                .table_name,
+            "invoices"
+        );
+
+        let reopened = ExplorerEngine::open(state_path.to_string_lossy().into_owned())
+            .expect("reopened engine should open");
+        assert_eq!(
+            reopened.recent_quick_connects().expect("reopened list"),
+            destinations
+        );
+        assert!(reopened
+            .delete_profile(second.id)
+            .expect("second profile deletes"));
+        assert!(reopened
+            .recent_quick_connects()
+            .expect("list after profile deletion")
+            .iter()
+            .all(|destination| destination.profile_id == first.id));
+        assert!(reopened
+            .record_recent_quick_connect(first.id, " invalid ".to_owned(), "orders".to_owned(),)
             .is_err());
     }
 
