@@ -43,6 +43,42 @@ final class TableGridRenderingTests: XCTestCase {
         XCTAssertFalse(cell.gridTextField.isSelectable)
     }
 
+    func testDefaultColumnWidthIsReadable() {
+        let coordinator = TableGridView.Coordinator(snapshot: .sample)
+        let tableView = NSTableView()
+        tableView.dataSource = coordinator
+        coordinator.installColumns(on: tableView)
+
+        XCTAssertEqual(tableView.tableColumns.map(\.width), [180, 180, 180])
+    }
+
+    func testViewportCollapseAndExpansionDoNotCompressColumnWidths() {
+        let coordinator = TableGridView.Coordinator(snapshot: .sample)
+        let tableView = NSTableView(frame: NSRect(x: 0, y: 0, width: 900, height: 240))
+        tableView.dataSource = coordinator
+        coordinator.installColumns(on: tableView)
+
+        tableView.setFrameSize(NSSize(width: 300, height: 240))
+        tableView.setFrameSize(NSSize(width: 900, height: 240))
+
+        XCTAssertEqual(tableView.columnAutoresizingStyle, .noColumnAutoresizing)
+        XCTAssertEqual(tableView.tableColumns.map(\.width), [180, 180, 180])
+    }
+
+    func testUnchangedSnapshotUpdatePreservesUserColumnWidths() {
+        let coordinator = TableGridView.Coordinator(snapshot: .sample)
+        let tableView = NSTableView()
+        tableView.dataSource = coordinator
+        coordinator.installColumns(on: tableView)
+        tableView.tableColumns[0].width = 260
+        tableView.tableColumns[1].width = 145
+        tableView.tableColumns[2].width = 220
+
+        coordinator.update(snapshot: .sample, selectedRows: IndexSet(integer: 0), tableView: tableView)
+
+        XCTAssertEqual(tableView.tableColumns.map(\.width), [260, 145, 220])
+    }
+
     func testTableMouseDoubleClickRoutesToInspectorCallback() throws {
         let snapshot = TableGridSnapshot(
             columns: [ExplorerColumn(name: "name", type: "VARCHAR", isNullable: false)],
@@ -96,7 +132,7 @@ final class TableGridRenderingTests: XCTestCase {
         XCTAssertEqual(tableView.numberOfRows, grid.rows.count)
         XCTAssertEqual(tableView.tableColumns[0].title, "Tenant")
         XCTAssertEqual(tableView.columnAutoresizingStyle, .noColumnAutoresizing)
-        XCTAssertEqual(tableView.tableColumns.map(\.width), [140, 140, 140])
+        XCTAssertEqual(tableView.tableColumns.map(\.width), [180, 180, 180])
         XCTAssertEqual(tableView.tableColumns.map(\.minWidth), [80, 80, 80])
 
         let cell = coordinator.tableView(tableView, viewFor: tableView.tableColumns[0], row: 0)

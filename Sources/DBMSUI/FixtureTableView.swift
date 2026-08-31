@@ -146,7 +146,7 @@ public struct TableGridView: NSViewRepresentable {
 
     @MainActor
     public final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
-        static let defaultColumnWidth: CGFloat = 140
+        static let defaultColumnWidth: CGFloat = 180
         static let minimumColumnWidth: CGFloat = 80
         private static let normalFont = monoDataFont(weight: .regular)
         private static let changedFont = monoDataFont(weight: .bold)
