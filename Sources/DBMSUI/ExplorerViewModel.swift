@@ -448,22 +448,29 @@ public final class ExplorerViewModel: ObservableObject {
     /// is never true inside `Task.detached`; without this, a slow diff from
     /// an older page could repaint the newer one.
     private var snapshotDiffGeneration = 0
-    /// Recently displayed pages keyed by table, so a revisit can reuse the UI's
-    /// own snapshot when the engine probe confirms it is current. Bounded by
-    /// an LRU cap: entries whose Rust counterpart was evicted can never hit
-    /// again, so the least recently used are dropped first.
-    private var retainedSnapshots: [ExplorerTable: (request: ExplorerTableBrowseRequest, snapshot: ExplorerTableSnapshot)] = [:]
-    private var retainedSnapshotRecency: [ExplorerTable] = []
+    /// Recently displayed pages keyed by tab and table, so a revisit can reuse
+    /// the UI's own snapshot when the engine probe confirms it is current.
+    /// Bounded by an LRU cap: entries whose Rust counterpart was evicted can
+    /// never hit again, so the least recently used are dropped first.
+    private struct RetainedSnapshotKey: Hashable {
+        let contextID: UUID
+        let table: ExplorerTable
+    }
+
+    private var retainedSnapshots: [RetainedSnapshotKey: (request: ExplorerTableBrowseRequest, snapshot: ExplorerTableSnapshot)] = [:]
+    private var retainedSnapshotRecency: [RetainedSnapshotKey] = []
     static let maximumRetainedSnapshots = 32
 
     private func retainSnapshot(table: ExplorerTable, request: ExplorerTableBrowseRequest, snapshot: ExplorerTableSnapshot) {
-        retainedSnapshots[table] = (request, snapshot)
+        let key = RetainedSnapshotKey(contextID: activeContextID, table: table)
+        retainedSnapshots[key] = (request, snapshot)
         touchRetainedSnapshot(table)
     }
 
     private func touchRetainedSnapshot(_ table: ExplorerTable) {
-        retainedSnapshotRecency.removeAll { $0 == table }
-        retainedSnapshotRecency.insert(table, at: 0)
+        let key = RetainedSnapshotKey(contextID: activeContextID, table: table)
+        retainedSnapshotRecency.removeAll { $0 == key }
+        retainedSnapshotRecency.insert(key, at: 0)
         while retainedSnapshotRecency.count > Self.maximumRetainedSnapshots {
             let evicted = retainedSnapshotRecency.removeLast()
             retainedSnapshots.removeValue(forKey: evicted)
@@ -471,12 +478,12 @@ public final class ExplorerViewModel: ObservableObject {
     }
 
     private func dropRetainedSnapshots(where isDead: (ExplorerTable) -> Bool) {
-        let deadTables = retainedSnapshots.keys.filter(isDead)
-        guard !deadTables.isEmpty else { return }
-        for table in deadTables {
-            retainedSnapshots.removeValue(forKey: table)
+        let deadKeys = retainedSnapshots.keys.filter { isDead($0.table) }
+        guard !deadKeys.isEmpty else { return }
+        for key in deadKeys {
+            retainedSnapshots.removeValue(forKey: key)
         }
-        retainedSnapshotRecency.removeAll { deadTables.contains($0) }
+        retainedSnapshotRecency.removeAll { deadKeys.contains($0) }
     }
     private var autoRefreshTimerTask: Task<Void, Never>?
     @Published public private(set) var tableNavigationHistory = TableNavigationHistory()
@@ -679,9 +686,17 @@ public final class ExplorerViewModel: ObservableObject {
     public func activateContext(_ id: UUID) {
         guard id != activeContextID, contexts.contains(where: { $0.id == id }) else { return }
         activeContextID = id
-        resetActiveBrowse()
+        // Keep the currently rendered page installed until the destination
+        // tab's page can be restored synchronously from its own UI cache.
+        // `resetActiveBrowse` would publish `.idle` here and create a visible
+        // blank/loading frame between two cached tab views.
+        resetActiveBrowse(preservingTableState: true)
         observeActiveContext()
-        restoreActiveTable()
+        if activeContext.selectedTable == nil {
+            tableState = .idle
+        } else {
+            restoreActiveTable()
+        }
     }
 
     public var canCycleContexts: Bool { contexts.count > 1 }
@@ -2393,7 +2408,7 @@ public final class ExplorerViewModel: ObservableObject {
         )
     }
 
-    private func resetActiveBrowse() {
+    private func resetActiveBrowse(preservingTableState: Bool = false) {
         pageTask?.cancel()
         overviewTask?.cancel()
         cellUpdateGeneration &+= 1
@@ -2402,7 +2417,9 @@ public final class ExplorerViewModel: ObservableObject {
         retainedDataError = nil
         resetRowDetailState()
         selectedTable = nil
-        tableState = .idle
+        if !preservingTableState {
+            tableState = .idle
+        }
         tableOverviewState = .idle
         lastBrowseAttempt = nil
         previousPageForDiff = nil
@@ -2423,23 +2440,56 @@ public final class ExplorerViewModel: ObservableObject {
         retainedDataError = nil
         resetRowDetailState()
         let sessionID = activeContext.id.uuidString
+        // A tab revisit already has the last page in the UI-owned retention
+        // cache. Install it before starting the async session probe so the
+        // tab switch never passes through `.idle`/`.loading` just to redraw
+        // data we already have. The probe below still verifies that the Rust
+        // session is current; a stale hit is refreshed in place.
+        let retainedKey = RetainedSnapshotKey(contextID: activeContextID, table: table)
+        let locallyRetained = retainedSnapshots[retainedKey]
+        if let locallyRetained {
+            restoreBrowseControls(from: locallyRetained.request)
+            lastBrowseAttempt = BrowseAttempt(
+                table: table,
+                request: locallyRetained.request,
+                refresh: false
+            )
+            previousPageForDiff = (table, locallyRetained.request, locallyRetained.snapshot)
+            clearDiffHighlighting()
+            if tableState != .loaded(locallyRetained.snapshot) {
+                tableState = .loaded(locallyRetained.snapshot)
+            }
+            touchRetainedSnapshot(table)
+        } else {
+            // There is no UI-owned page for this tab. Replace any page left
+            // by the previous tab immediately so it cannot be mistaken for
+            // the destination table while the async restore/fetch runs.
+            tableState = .loading
+        }
+        let retainedRequest = locallyRetained?.request
         pageTask = Task { [weak self, client] in
             guard let self else { return }
-            if let retained = await self.retainedSnapshotIfCurrent(
-                table: table,
-                request: self.browseRequest(offset: 0),
-                sessionID: sessionID
-            ) {
+            if let retainedRequest,
+               let retained = await self.retainedSnapshotIfCurrent(
+                   table: table,
+                   request: retainedRequest,
+                   sessionID: sessionID
+               ) {
                 // The engine confirms the displayed snapshot is still the exact
                 // first page for the current controls: no transfer needed.
                 guard !Task.isCancelled else { return }
-                self.tableState = .loaded(retained)
+                if self.tableState != .loaded(retained) {
+                    self.tableState = .loaded(retained)
+                }
                 return
             }
-            self.tableState = .loading
+            if locallyRetained != nil, self.displaysSnapshotForTable(table) {
+                self.isTableRefreshInFlight = true
+            }
             do {
                 if let cached = try await client.restoreTableSession(sessionID: sessionID, table: table) {
                     guard !Task.isCancelled, self.selectedTable == table else { return }
+                    self.isTableRefreshInFlight = false
                     self.restoreBrowseControls(from: cached.request)
                     self.lastBrowseAttempt = BrowseAttempt(
                         table: table,

@@ -1,4 +1,5 @@
 @testable import DBMSUI
+import Combine
 import DBMSFFI
 import Foundation
 import XCTest
@@ -130,6 +131,121 @@ final class SessionProbeFastPathTests: XCTestCase {
             "a matching generation must skip the full page browse"
         )
         XCTAssertEqual(viewModel.loadedSnapshot?.table, client.users)
+    }
+
+    func testSwitchingBackToAVisitedTabKeepsItsPageVisibleSynchronously() async {
+        let client = ProbeFakeClient()
+        let viewModel = ExplorerViewModel(client: client)
+
+        viewModel.select(database: client.tenant)
+        await settle()
+        viewModel.select(table: client.users)
+        await settle()
+        let firstTabID = viewModel.activeContextID
+        let usersSnapshot = try! XCTUnwrap(viewModel.loadedSnapshot)
+
+        viewModel.openTable(inNewTab: client.auditEvents)
+        await settle()
+        let secondTabID = viewModel.activeContextID
+        XCTAssertNotEqual(secondTabID, firstTabID)
+
+        viewModel.activateContext(firstTabID)
+
+        XCTAssertEqual(
+            viewModel.tableState,
+            .loaded(usersSnapshot),
+            "switching to a visited tab must keep its retained page installed before async work runs"
+        )
+        XCTAssertFalse(viewModel.isTableRefreshInFlight)
+    }
+
+    func testSwitchingBackRestoresRetainedBrowseControlsBeforeProbe() async throws {
+        let client = ProbeFakeClient()
+        let viewModel = ExplorerViewModel(client: client)
+
+        viewModel.select(database: client.tenant)
+        await settle()
+        viewModel.select(table: client.users)
+        await settle()
+        viewModel.setBrowsePageSize(.fifty)
+        viewModel.setSortColumn("id")
+        viewModel.setSortDirection(.descending)
+        await settle()
+        let firstTabID = viewModel.activeContextID
+        let retainedSnapshot = try XCTUnwrap(viewModel.loadedSnapshot)
+        let retainedRequest = viewModel.activeBrowseRequest
+
+        viewModel.openTable(inNewTab: client.auditEvents)
+        await settle()
+        viewModel.activateContext(firstTabID)
+
+        XCTAssertEqual(viewModel.tableState, .loaded(retainedSnapshot))
+        XCTAssertEqual(viewModel.activeBrowseRequest, retainedRequest)
+        XCTAssertEqual(viewModel.browsePageSize, .fifty)
+        XCTAssertEqual(viewModel.sortColumn, "id")
+        XCTAssertEqual(viewModel.sortDirection, .descending)
+    }
+
+    func testStaleRetainedTabPageRefreshesInPlaceWithoutLoadingTransition() async throws {
+        let client = ProbeFakeClient()
+        let viewModel = ExplorerViewModel(client: client)
+
+        viewModel.select(database: client.tenant)
+        await settle()
+        viewModel.select(table: client.users)
+        await settle()
+        let firstTabID = viewModel.activeContextID
+        let retainedSnapshot = try XCTUnwrap(viewModel.loadedSnapshot)
+
+        viewModel.openTable(inNewTab: client.auditEvents)
+        await settle()
+
+        var stateEvents: [ExplorerLoadState<ExplorerTableSnapshot>] = []
+        var cancellables = Set<AnyCancellable>()
+        viewModel.$tableState.sink { stateEvents.append($0) }.store(in: &cancellables)
+        let eventCountBeforeSwitch = stateEvents.count
+        let browseCountBeforeSwitch = client.recorder.browseCount
+        client.recorder.outcome = .mismatched
+
+        viewModel.activateContext(firstTabID)
+
+        XCTAssertEqual(viewModel.tableState, .loaded(retainedSnapshot))
+        await settle()
+
+        XCTAssertGreaterThan(client.recorder.browseCount, browseCountBeforeSwitch)
+        XCTAssertEqual(viewModel.loadedSnapshot?.table, client.users)
+        let switchEvents = stateEvents.dropFirst(eventCountBeforeSwitch)
+        XCTAssertFalse(
+            switchEvents.contains { state in
+                switch state {
+                case .idle, .loading: return true
+                case .loaded, .empty, .failed: return false
+                }
+            },
+            "a stale cached page should refresh in place instead of publishing a full-pane loading state"
+        )
+    }
+
+    func testSwitchingToBlankTabDoesNotKeepThePreviousTabPage() async throws {
+        let client = ProbeFakeClient()
+        let viewModel = ExplorerViewModel(client: client)
+
+        viewModel.select(database: client.tenant)
+        await settle()
+        viewModel.select(table: client.users)
+        await settle()
+        let populatedTabID = viewModel.activeContextID
+        XCTAssertNotNil(viewModel.loadedSnapshot)
+
+        viewModel.addContext()
+        let blankTabID = viewModel.activeContextID
+        viewModel.activateContext(populatedTabID)
+        XCTAssertEqual(viewModel.loadedSnapshot?.table, client.users)
+
+        viewModel.activateContext(blankTabID)
+
+        XCTAssertNil(viewModel.selectedTable)
+        XCTAssertEqual(viewModel.tableState, .idle)
     }
 
     func testProbeWithoutMatchFallsBackToBrowse() async {
