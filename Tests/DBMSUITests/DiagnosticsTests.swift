@@ -1,0 +1,294 @@
+import DBMSFFI
+import XCTest
+@testable import DBMSUI
+
+final class DiagnosticsBufferTests: XCTestCase {
+    private func event(
+        id: UInt64 = 0,
+        duration: UInt64 = 10_000_000,
+        outcome: DiagnosticsOutcome = .success,
+        operation: DiagnosticsOperationKind = .query,
+        sql: String = "SELECT 1"
+    ) -> DiagnosticsEvent {
+        DiagnosticsEvent(
+            id: id,
+            operation: operation,
+            databaseName: "tenant_a",
+            tableName: "events",
+            durationNanoseconds: duration,
+            outcome: outcome,
+            rowsReturned: 3,
+            bytesReturned: 120,
+            cache: .hit,
+            cacheBytes: 256,
+            poolReused: true,
+            sql: sql,
+            parameters: "(?)",
+            sensitiveParameters: "('secret')"
+        )
+    }
+
+    func testCaptureOffHasNoRetainedEvents() {
+        let buffer = DiagnosticsBuffer(maximumEvents: 10, maximumBytes: 16_000)
+        buffer.record(event())
+
+        let batch = buffer.snapshot(limit: 10)
+        XCTAssertTrue(batch.events.isEmpty)
+        XCTAssertEqual(batch.totalRecordedCount, 0)
+        XCTAssertEqual(batch.captureState, .off)
+    }
+
+    func testPauseStopsRecordingAndResumeContinues() {
+        let buffer = DiagnosticsBuffer(maximumEvents: 10, maximumBytes: 16_000)
+        buffer.setCaptureEnabled(true)
+        buffer.record(event(id: 1))
+        buffer.setCapturePaused(true)
+        buffer.record(event(id: 2))
+        buffer.setCapturePaused(false)
+        buffer.record(event(id: 3))
+
+        XCTAssertEqual(buffer.snapshot(limit: 10).events.map(\.id), [1, 3])
+    }
+
+    func testRingBufferBoundsByEventCountAndReportsEvictions() {
+        let buffer = DiagnosticsBuffer(maximumEvents: 2, maximumBytes: 16_000)
+        buffer.setCaptureEnabled(true)
+        (1...3).forEach { buffer.record(event(id: UInt64($0))) }
+
+        let batch = buffer.snapshot(limit: 10)
+        XCTAssertEqual(batch.events.map(\.id), [2, 3])
+        XCTAssertEqual(batch.evictedCount, 1)
+        XCTAssertEqual(batch.totalRecordedCount, 3)
+    }
+
+    func testOversizedEventIsDroppedWithoutBreakingByteBound() {
+        let buffer = DiagnosticsBuffer(maximumEvents: 10, maximumBytes: 300)
+        buffer.setCaptureEnabled(true)
+        buffer.record(event(sql: String(repeating: "x", count: 1_000)))
+
+        let batch = buffer.snapshot(limit: 10)
+        XCTAssertTrue(batch.events.isEmpty)
+        XCTAssertEqual(batch.droppedCount, 1)
+        XCTAssertLessThanOrEqual(batch.retainedByteCount, 300)
+    }
+}
+
+final class DiagnosticsSummaryTests: XCTestCase {
+    private func event(_ duration: UInt64, outcome: DiagnosticsOutcome = .success) -> DiagnosticsEvent {
+        DiagnosticsEvent(
+            id: duration,
+            operation: .query,
+            durationNanoseconds: duration,
+            outcome: outcome,
+            rowsReturned: 2,
+            bytesReturned: 10,
+            cache: .miss,
+            cacheEvictions: 1,
+            poolReused: true,
+            sql: "SELECT 1"
+        )
+    }
+
+    func testSummaryComputesLatencyAndOperationalHealth() {
+        let summary = DiagnosticsSummary(events: [
+            event(10), event(20), event(30), event(40), event(100, outcome: .failure)
+        ])
+
+        XCTAssertEqual(summary.operationCount, 5)
+        XCTAssertEqual(summary.queryCount, 5)
+        XCTAssertEqual(summary.failureCount, 1)
+        XCTAssertEqual(summary.totalRows, 10)
+        XCTAssertEqual(summary.totalBytes, 50)
+        XCTAssertEqual(summary.cacheMisses, 5)
+        XCTAssertEqual(summary.cacheEvictions, 5)
+        XCTAssertEqual(summary.poolReuses, 5)
+        XCTAssertEqual(summary.p50Nanoseconds, 30)
+        XCTAssertEqual(summary.p95Nanoseconds, 40)
+        XCTAssertEqual(summary.maxNanoseconds, 100)
+    }
+
+    func testFilterSearchesContextAndSQLAndSupportsSlowFailures() {
+        let error = DiagnosticsEvent(
+            id: 1,
+            operation: .browse,
+            databaseName: "tenant_a",
+            durationNanoseconds: 900_000_000,
+            outcome: .failure,
+            sql: "SELECT * FROM orders"
+        )
+        let other = DiagnosticsEvent(
+            id: 2,
+            operation: .query,
+            databaseName: "tenant_b",
+            durationNanoseconds: 1_000,
+            sql: "SELECT 1"
+        )
+
+        var filter = DiagnosticsFilter(text: "orders", failuresOnly: true, slowOnly: true)
+        XCTAssertTrue(filter.matches(error))
+        XCTAssertFalse(filter.matches(other))
+        filter = DiagnosticsFilter(operation: .query)
+        XCTAssertFalse(filter.matches(error))
+        XCTAssertTrue(filter.matches(other))
+    }
+
+    func testCacheSignalClassificationPrecedesPageAndCatalogClassification() {
+        XCTAssertEqual(
+            DiagnosticsOperationKind.classifyEngineLabel("table page cache hit"),
+            .cache
+        )
+        XCTAssertEqual(
+            DiagnosticsOperationKind.classifyEngineLabel("catalog cache miss"),
+            .cache
+        )
+    }
+
+    func testRawSQLCopyRequiresExplicitConfirmation() {
+        let sql = "SELECT * FROM users WHERE email = 'person@example.com'"
+        XCTAssertTrue(DiagnosticsSQLCopyPolicy.rawCopyRequiresConfirmation)
+        XCTAssertNil(DiagnosticsSQLCopyPolicy.rawSQL(sql, confirmed: false))
+        XCTAssertEqual(DiagnosticsSQLCopyPolicy.rawSQL(sql, confirmed: true), sql)
+    }
+
+    func testSummaryUsesEngineAggregateWhenOlderEventsAreNotRetained() {
+        let aggregate = DiagnosticsAggregate(
+            enabled: true,
+            eventCount: 2_500,
+            retainedBytes: 8_000,
+            droppedEvents: 500,
+            statementCount: 2_500,
+            errorCount: 4,
+            timeoutCount: 2,
+            cancelledCount: 3,
+            rowsReturned: 9_000,
+            columnsReturned: 12_000,
+            bytesReturned: 700_000,
+            cacheHits: 2_000,
+            cacheMisses: 500,
+            cacheEvictions: 7,
+            poolReusedCount: 2_200,
+            poolNewCount: 300,
+            maximumDurationNanoseconds: 400_000_000,
+            p50DurationNanoseconds: 20_000_000,
+            p95DurationNanoseconds: 90_000_000,
+            operationCounts: [DiagnosticsOperationCount(operation: "query", count: 2_300)]
+        )
+
+        let summary = DiagnosticsSummary(events: [], aggregate: aggregate)
+        XCTAssertEqual(summary.operationCount, 2_500)
+        XCTAssertEqual(summary.retainedEventCount, 2_500)
+        XCTAssertEqual(summary.statementCount, 2_500)
+        XCTAssertEqual(summary.queryCount, 2_500)
+        XCTAssertEqual(summary.failureCount, 6)
+        XCTAssertEqual(summary.cacheHits, 2_000)
+        XCTAssertEqual(summary.cacheEvictions, 7)
+        XCTAssertEqual(summary.poolAcquisitions, 2_500)
+        XCTAssertEqual(summary.p95Nanoseconds, 90_000_000)
+    }
+
+    func testUnknownAggregateBytesAreNotPresentedAsKnownZero() {
+        let aggregate = DiagnosticsAggregate(
+            enabled: true,
+            eventCount: 1,
+            retainedBytes: 100,
+            droppedEvents: 0,
+            statementCount: 1,
+            errorCount: 0,
+            timeoutCount: 0,
+            cancelledCount: 0,
+            rowsReturned: 0,
+            columnsReturned: 0,
+            bytesReturned: nil,
+            cacheHits: 0,
+            cacheMisses: 0,
+            cacheEvictions: 0,
+            poolReusedCount: 0,
+            poolNewCount: 0
+        )
+
+        let summary = DiagnosticsSummary(events: [], aggregate: aggregate)
+        XCTAssertFalse(summary.totalBytesAvailable)
+        XCTAssertFalse(summary.cacheBytesAvailable)
+        XCTAssertEqual(summary.totalBytes, 0)
+    }
+
+    func testStatementCountExcludesEngineSignals() {
+        let signal = DiagnosticsEvent(
+            id: 1,
+            operation: .cache,
+            durationNanoseconds: 1,
+            sql: "(engine signal: table page cache hit)"
+        )
+        let statement = DiagnosticsEvent(
+            id: 2,
+            operation: .query,
+            durationNanoseconds: 1,
+            sql: "SELECT 1"
+        )
+
+        let summary = DiagnosticsSummary(events: [signal, statement])
+        XCTAssertEqual(summary.retainedEventCount, 2)
+        XCTAssertEqual(summary.statementCount, 1)
+    }
+}
+
+@MainActor
+final class DiagnosticsStoreTests: XCTestCase {
+    func testBoundValuesAreVisibleWhileCaptureIsEnabledAndDisableHidesThem() {
+        let buffer = DiagnosticsBuffer()
+        let store = DiagnosticsStore(buffer: buffer)
+        store.enableCapture()
+        buffer.record(
+            DiagnosticsEvent(
+                id: 1,
+                operation: .query,
+                durationNanoseconds: 1,
+                sql: "SELECT ?",
+                parameters: "(?)",
+                sensitiveParameters: "('secret')"
+            )
+        )
+        store.windowDidAppear()
+        XCTAssertTrue(store.revealsSensitiveValues)
+        XCTAssertEqual(store.events.first?.parameterDisplay(revealingSensitiveValues: store.revealsSensitiveValues), "('secret')")
+
+        store.disableCapture()
+        XCTAssertFalse(store.revealsSensitiveValues)
+        XCTAssertEqual(store.captureState, .off)
+    }
+
+    func testEngineEventExplanationsDistinguishCacheFromSQL() {
+        let cache = DiagnosticsEvent(
+            id: 1,
+            operation: .cache,
+            operationName: "table_page_cache",
+            durationNanoseconds: 1,
+            sql: "(engine signal: table_page_cache)"
+        )
+        XCTAssertTrue(cache.explanation.contains("no SQL statement"))
+        XCTAssertTrue(cache.explanation.contains("Rust"))
+
+        let page = DiagnosticsEvent(
+            id: 2,
+            operation: .browse,
+            operationName: "fetch table page",
+            durationNanoseconds: 1,
+            sql: "SELECT * FROM `items` LIMIT ?"
+        )
+        XCTAssertTrue(page.explanation.contains("UI → Rust → MySQL"))
+    }
+
+    func testClearResetsTimelineAndCountersButKeepsCaptureState() {
+        let buffer = DiagnosticsBuffer()
+        let store = DiagnosticsStore(buffer: buffer)
+        store.enableCapture()
+        buffer.record(DiagnosticsEvent(id: 1, operation: .browse, durationNanoseconds: 1, sql: "SELECT 1"))
+        store.windowDidAppear()
+        XCTAssertEqual(store.events.count, 1)
+
+        store.clear()
+        XCTAssertTrue(store.events.isEmpty)
+        XCTAssertEqual(store.totalRecordedCount, 0)
+        XCTAssertEqual(store.captureState, .capturing)
+    }
+}

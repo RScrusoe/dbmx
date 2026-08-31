@@ -16,5 +16,9 @@ thiserror = "2.0.16"
 tracing = "0.1.44"
 tokio = { version = "=1.47.1", features = ["macros", "rt", "time"] }
 
+[[bench]]
+name = "diagnostics_disabled"
+harness = false
+
 [lints]
 workspace = true

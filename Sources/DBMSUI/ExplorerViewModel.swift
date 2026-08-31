@@ -1857,6 +1857,8 @@ public final class ExplorerViewModel: ObservableObject {
             exportRequestedFromPalette = loadedSnapshot?.table
         case .openSettings:
             openSettingsRequest += 1
+        case .openDiagnostics:
+            openDiagnosticsRequest += 1
         }
     }
 
@@ -1865,6 +1867,9 @@ public final class ExplorerViewModel: ObservableObject {
     @Published public private(set) var exportRequestedFromPalette: ExplorerTable?
     /// Bumped when the palette asks for Settings; the app scene observes it.
     @Published public private(set) var openSettingsRequest = 0
+    /// Bumped when the palette asks for the separate Diagnostics window; the
+    /// app scene owns opening that window because it is a scene concern.
+    @Published public private(set) var openDiagnosticsRequest = 0
 
     public func consumePaletteExportRequest() {
         exportRequestedFromPalette = nil

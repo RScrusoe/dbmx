@@ -48,6 +48,7 @@ public enum CommandPaletteAction: String, CaseIterable, Sendable, Equatable {
     case clearFilters
     case exportTable
     case openSettings
+    case openDiagnostics
 
     public var title: String {
         switch self {
@@ -59,6 +60,7 @@ public enum CommandPaletteAction: String, CaseIterable, Sendable, Equatable {
         case .clearFilters: "Clear filters"
         case .exportTable: "Export full table…"
         case .openSettings: "Open Settings"
+        case .openDiagnostics: "Open Diagnostics"
         }
     }
 
@@ -72,6 +74,7 @@ public enum CommandPaletteAction: String, CaseIterable, Sendable, Equatable {
         case .clearFilters: "Remove all filter rows from this table"
         case .exportTable: "Save every row of this table to a file"
         case .openSettings: "Show application settings"
+        case .openDiagnostics: "Inspect SQL, latency, cache, and connection activity"
         }
     }
 }

@@ -12,6 +12,14 @@ use std::{
 
 use my_dbms_connectors::{
     completion::{self, CompletionKind, ReferencedTableColumns},
+    diagnostics::{
+        DiagnosticCacheState as ConnectorDiagnosticCacheState,
+        DiagnosticDetails as ConnectorDiagnosticDetails,
+        DiagnosticEvent as ConnectorDiagnosticEvent,
+        DiagnosticOutcome as ConnectorDiagnosticOutcome,
+        DiagnosticSnapshot as ConnectorDiagnosticSnapshot,
+        DiagnosticStats as ConnectorDiagnosticStats, DiagnosticsRecorder,
+    },
     ColumnDescription, ConnectorError, DatabaseExplorer, MySqlExplorer, TableCellValue,
     TableIndexDescription, TableOverview, TablePage, TableStats, MAX_LIST_RESULTS,
 };
@@ -75,6 +83,95 @@ pub struct EngineHealth {
     pub status: EngineStatus,
     /// Version of the embedded Rust engine.
     pub version: String,
+}
+
+/// Outcome of one captured diagnostic operation at the generated boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
+pub enum DiagnosticsEventOutcome {
+    Success,
+    Error,
+    Timeout,
+}
+
+/// Cache relationship attached to a captured diagnostic signal at the
+/// generated boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
+pub enum DiagnosticsEventCacheState {
+    Hit,
+    Miss,
+    Eviction,
+}
+
+/// One captured database statement or engine signal.
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct DiagnosticsEventRecord {
+    pub sequence: u64,
+    pub timestamp_ms: u64,
+    pub operation: String,
+    pub database: Option<String>,
+    pub table: Option<String>,
+    pub sql: Option<String>,
+    pub parameter_count: u32,
+    /// Ordered, bounded display values captured only while diagnostics is on.
+    pub parameters: Vec<String>,
+    pub outcome: DiagnosticsEventOutcome,
+    pub duration_us: u64,
+    pub rows: Option<u64>,
+    pub columns: Option<u64>,
+    pub bytes: Option<u64>,
+    pub error_kind: Option<String>,
+    pub cache_state: Option<DiagnosticsEventCacheState>,
+    /// Reuse of the FFI explorer memo. This is not physical `MySQL` connection
+    /// reuse; that lower-level signal is intentionally absent.
+    pub explorer_reused: Option<bool>,
+}
+
+/// Bounded aggregate diagnostics for the current engine session.
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct DiagnosticsStatsRecord {
+    pub enabled: bool,
+    /// Number of events currently retained in the bounded timeline.
+    pub event_count: u32,
+    pub retained_bytes: u64,
+    /// Lifetime counters since the last explicit clear.
+    pub recorded_events: u64,
+    pub evicted_events: u64,
+    pub oversize_dropped_events: u64,
+    pub contention_dropped_events: u64,
+    pub dropped_events: u64,
+    pub statement_count: u64,
+    pub success_count: u64,
+    pub error_count: u64,
+    pub timeout_count: u64,
+    pub total_duration_us: u64,
+    pub minimum_duration_us: Option<u64>,
+    pub maximum_duration_us: Option<u64>,
+    pub average_duration_us: Option<u64>,
+    pub p50_duration_us: Option<u64>,
+    pub p95_duration_us: Option<u64>,
+    pub rows_returned: u64,
+    pub columns_returned: u64,
+    pub bytes_returned: Option<u64>,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_evictions: u64,
+    pub explorer_reused_count: u64,
+    pub explorer_new_count: u64,
+    pub operation_counts: Vec<DiagnosticsOperationCountRecord>,
+}
+
+/// Count of captured events by operation name.
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct DiagnosticsOperationCountRecord {
+    pub operation: String,
+    pub count: u64,
+}
+
+/// One batch transfer for the diagnostics window.
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct DiagnosticsSnapshotRecord {
+    pub events: Vec<DiagnosticsEventRecord>,
+    pub stats: DiagnosticsStatsRecord,
 }
 
 /// Errors produced while reading engine health metadata.
@@ -512,6 +609,8 @@ pub enum ExplorerError {
 #[derive(uniffi::Object)]
 pub struct ExplorerEngine {
     store: Mutex<PersistentStore>,
+    /// Memory-only recorder shared by every pool owned by this engine.
+    diagnostics: Arc<DiagnosticsRecorder>,
     /// Memoized connection pools keyed by profile, each stamped with the
     /// profile-mutation epoch it was built from (see [`Self::pool_epoch`]).
     explorers: Mutex<PoolMemo<MySqlExplorer>>,
@@ -715,12 +814,13 @@ impl TableSessionCache {
         key: TableSessionKey,
         input: TableBrowseInput,
         page: Arc<TablePageRecord>,
-    ) {
+    ) -> usize {
         self.remove(&key);
         let byte_count = estimate_table_session_bytes(&key, &input, &page);
         if byte_count > TABLE_SESSION_CACHE_MAX_BYTES {
-            return;
+            return 0;
         }
+        let mut evictions = 0;
         while self.stored_bytes.saturating_add(byte_count) > TABLE_SESSION_CACHE_MAX_BYTES {
             let Some(victim) = self
                 .entries
@@ -731,6 +831,7 @@ impl TableSessionCache {
                 break;
             };
             self.remove(&victim);
+            evictions += 1;
         }
         let last_used = self.next_usage();
         self.entries.insert(
@@ -743,6 +844,7 @@ impl TableSessionCache {
             },
         );
         self.stored_bytes = self.stored_bytes.saturating_add(byte_count);
+        evictions
     }
 
     fn remove(&mut self, key: &TableSessionKey) {
@@ -948,6 +1050,7 @@ impl ExplorerEngine {
             })?;
         let engine = Arc::new(Self {
             store: Mutex::new(store),
+            diagnostics: Arc::new(DiagnosticsRecorder::new()),
             explorers: Mutex::new(PoolMemo::default()),
             table_sessions: Mutex::new(TableSessionCache::default()),
             schema_memo: Mutex::new(SchemaMemo::default()),
@@ -963,6 +1066,23 @@ impl ExplorerEngine {
             schema_version
         );
         Ok(engine)
+    }
+
+    /// Enables or disables memory-only session diagnostics. Disabled mode is
+    /// the default for every engine launch.
+    pub fn diagnostics_set_enabled(&self, enabled: bool) {
+        self.diagnostics.set_enabled(enabled);
+    }
+
+    /// Returns one bounded diagnostics batch containing newest events and
+    /// aggregate query/cache/latency statistics.
+    pub fn diagnostics_snapshot(&self, limit: u32) -> DiagnosticsSnapshotRecord {
+        diagnostics_snapshot_record(self.diagnostics.snapshot(limit as usize))
+    }
+
+    /// Clears all retained diagnostics and aggregate counters.
+    pub fn diagnostics_clear(&self) {
+        self.diagnostics.clear();
     }
 
     /// Lists the saved profiles without their credentials.
@@ -1108,9 +1228,10 @@ impl ExplorerEngine {
         };
         let default_database = profile.default_database().map(ToOwned::to_owned);
         self.runtime.block_on(async {
-            let explorer = MySqlExplorer::connect(&config)
-                .await
-                .map_err(|error| map_connection_error(&error))?;
+            let explorer =
+                MySqlExplorer::connect_with_diagnostics(&config, Arc::clone(&self.diagnostics))
+                    .await
+                    .map_err(|error| map_connection_error(&error))?;
             explorer
                 .test_connection()
                 .await
@@ -1163,10 +1284,41 @@ impl ExplorerEngine {
         let result = (|| {
             validate_profile_id(&profile_id)?;
             let full_catalog = if refresh {
+                self.diagnostics.record_signal(
+                    "database_catalog_cache",
+                    None,
+                    None,
+                    ConnectorDiagnosticOutcome::Success,
+                    ConnectorDiagnosticDetails {
+                        cache_state: Some(ConnectorDiagnosticCacheState::Miss),
+                        ..ConnectorDiagnosticDetails::default()
+                    },
+                );
                 self.fetch_and_cache_database_catalog(&profile_id)?
             } else if let Some(cached) = self.read_cached_database_catalog(&profile_id)? {
+                self.diagnostics.record_signal(
+                    "database_catalog_cache",
+                    None,
+                    None,
+                    ConnectorDiagnosticOutcome::Success,
+                    ConnectorDiagnosticDetails {
+                        cache_state: Some(ConnectorDiagnosticCacheState::Hit),
+                        rows: Some(cached.databases.len() as u64),
+                        ..ConnectorDiagnosticDetails::default()
+                    },
+                );
                 cached
             } else {
+                self.diagnostics.record_signal(
+                    "database_catalog_cache",
+                    None,
+                    None,
+                    ConnectorDiagnosticOutcome::Success,
+                    ConnectorDiagnosticDetails {
+                        cache_state: Some(ConnectorDiagnosticCacheState::Miss),
+                        ..ConnectorDiagnosticDetails::default()
+                    },
+                );
                 self.fetch_and_cache_database_catalog(&profile_id)?
             };
             Ok(filter_database_catalog(&full_catalog, search.as_deref()))
@@ -1484,10 +1636,41 @@ impl ExplorerEngine {
             validate_profile_id(&profile_id)?;
             let cached = if refresh {
                 self.invalidate_cached_table_catalog(&profile_id, &database)?;
+                self.diagnostics.record_signal(
+                    "table_catalog_cache",
+                    Some(&database),
+                    None,
+                    ConnectorDiagnosticOutcome::Success,
+                    ConnectorDiagnosticDetails {
+                        cache_state: Some(ConnectorDiagnosticCacheState::Miss),
+                        ..ConnectorDiagnosticDetails::default()
+                    },
+                );
                 Arc::new(self.fetch_and_cache_table_catalog(&profile_id, &database)?)
             } else if let Some(cached) = self.cached_table_catalog(&profile_id, &database)? {
+                self.diagnostics.record_signal(
+                    "table_catalog_cache",
+                    Some(&database),
+                    None,
+                    ConnectorDiagnosticOutcome::Success,
+                    ConnectorDiagnosticDetails {
+                        cache_state: Some(ConnectorDiagnosticCacheState::Hit),
+                        rows: Some(cached.tables.len() as u64),
+                        ..ConnectorDiagnosticDetails::default()
+                    },
+                );
                 cached
             } else {
+                self.diagnostics.record_signal(
+                    "table_catalog_cache",
+                    Some(&database),
+                    None,
+                    ConnectorDiagnosticOutcome::Success,
+                    ConnectorDiagnosticDetails {
+                        cache_state: Some(ConnectorDiagnosticCacheState::Miss),
+                        ..ConnectorDiagnosticDetails::default()
+                    },
+                );
                 let fetched = Arc::new(self.fetch_and_cache_table_catalog(&profile_id, &database)?);
                 self.remember_table_catalog(
                     profile_id.clone(),
@@ -1703,8 +1886,30 @@ impl ExplorerEngine {
                     elapsed_us = elapsed_us(cache_started),
                     cells = page.row_count.saturating_mul(page.column_count)
                 );
+                self.diagnostics.record_signal(
+                    "table_page_cache",
+                    Some(&database),
+                    Some(&table),
+                    ConnectorDiagnosticOutcome::Success,
+                    ConnectorDiagnosticDetails {
+                        cache_state: Some(ConnectorDiagnosticCacheState::Hit),
+                        rows: Some(u64::from(page.row_count)),
+                        columns: Some(u64::from(page.column_count)),
+                        ..ConnectorDiagnosticDetails::default()
+                    },
+                );
                 return Ok(shared_page_for_known_schema(page, known_schema_generation));
             }
+            self.diagnostics.record_signal(
+                "table_page_cache",
+                Some(&database),
+                Some(&table),
+                ConnectorDiagnosticOutcome::Success,
+                ConnectorDiagnosticDetails {
+                    cache_state: Some(ConnectorDiagnosticCacheState::Miss),
+                    ..ConnectorDiagnosticDetails::default()
+                },
+            );
         }
 
         let started = Instant::now();
@@ -1712,10 +1917,23 @@ impl ExplorerEngine {
         let result = match self.fetch_browse_page(&profile_id, &database, &table, input.clone()) {
             Ok(record) => {
                 let shared = Arc::new(record);
-                self.table_sessions
+                let evictions = self
+                    .table_sessions
                     .lock()
                     .map_err(|_| ExplorerError::Initialization)?
                     .insert(key, input, Arc::clone(&shared));
+                if evictions > 0 {
+                    self.diagnostics.record_signal(
+                        "table_page_cache",
+                        Some(&database),
+                        Some(&table),
+                        ConnectorDiagnosticOutcome::Success,
+                        ConnectorDiagnosticDetails {
+                            cache_state: Some(ConnectorDiagnosticCacheState::Eviction),
+                            ..ConnectorDiagnosticDetails::default()
+                        },
+                    );
+                }
                 Ok(shared)
             }
             Err(error) => Err(error),
@@ -1937,36 +2155,56 @@ impl ExplorerEngine {
             .get(profile_id, epoch)
         {
             tracing::debug!(
-                event = "pool_acquire",
+                event = "explorer_pool_acquire",
                 phase = "end",
                 outcome = "success",
-                pool_reused = true,
+                explorer_reused = true,
                 elapsed_ms = elapsed_ms(started)
+            );
+            self.diagnostics.record_signal(
+                "explorer_pool_acquire",
+                None,
+                None,
+                ConnectorDiagnosticOutcome::Success,
+                ConnectorDiagnosticDetails {
+                    explorer_reused: Some(true),
+                    ..ConnectorDiagnosticDetails::default()
+                },
             );
             return Ok((explorer, true, elapsed_ms(started)));
         }
 
-        tracing::info!(event = "pool_acquire", phase = "start", pool_reused = false);
+        tracing::info!(
+            event = "explorer_pool_acquire",
+            phase = "start",
+            explorer_reused = false
+        );
         let config = match self.connection_config(profile_id) {
             Ok(config) => config,
             Err(error) => {
                 tracing::error!(
-                    event = "pool_acquire",
+                    event = "explorer_pool_acquire",
                     phase = "end",
                     outcome = "failure",
-                    pool_reused = false,
+                    explorer_reused = false,
                     elapsed_ms = elapsed_ms(started),
                     error_kind = explorer_error_kind(&error)
                 );
                 return Err(error);
             }
         };
-        let Ok(explorer) = self.runtime.block_on(MySqlExplorer::connect(&config)) else {
+        let Ok(explorer) = self
+            .runtime
+            .block_on(MySqlExplorer::connect_with_diagnostics(
+                &config,
+                Arc::clone(&self.diagnostics),
+            ))
+        else {
             tracing::error!(
-                event = "pool_acquire",
+                event = "explorer_pool_acquire",
                 phase = "end",
                 outcome = "failure",
-                pool_reused = false,
+                explorer_reused = false,
                 elapsed_ms = elapsed_ms(started),
                 error_kind = "connection"
             );
@@ -1982,11 +2220,21 @@ impl ExplorerEngine {
                 self.pool_epoch.load(Ordering::Acquire),
             );
         tracing::info!(
-            event = "pool_acquire",
+            event = "explorer_pool_acquire",
             phase = "end",
             outcome = "success",
-            pool_reused = false,
+            explorer_reused = false,
             elapsed_ms = elapsed_ms(started)
+        );
+        self.diagnostics.record_signal(
+            "explorer_pool_acquire",
+            None,
+            None,
+            ConnectorDiagnosticOutcome::Success,
+            ConnectorDiagnosticDetails {
+                explorer_reused: Some(false),
+                ..ConnectorDiagnosticDetails::default()
+            },
         );
         Ok((explorer, false, elapsed_ms(started)))
     }
@@ -2062,8 +2310,29 @@ impl ExplorerEngine {
     ) -> Result<Arc<Vec<ColumnDescription>>, ExplorerError> {
         let key = (profile_id.to_owned(), database.to_owned(), table.to_owned());
         if let Some(columns) = self.cached_columns(&key, profile_id, database, table)? {
+            self.diagnostics.record_signal(
+                "schema_cache",
+                Some(database),
+                Some(table),
+                ConnectorDiagnosticOutcome::Success,
+                ConnectorDiagnosticDetails {
+                    cache_state: Some(ConnectorDiagnosticCacheState::Hit),
+                    columns: Some(columns.len() as u64),
+                    ..ConnectorDiagnosticDetails::default()
+                },
+            );
             return Ok(columns);
         }
+        self.diagnostics.record_signal(
+            "schema_cache",
+            Some(database),
+            Some(table),
+            ConnectorDiagnosticOutcome::Success,
+            ConnectorDiagnosticDetails {
+                cache_state: Some(ConnectorDiagnosticCacheState::Miss),
+                ..ConnectorDiagnosticDetails::default()
+            },
+        );
         let fetched = self.runtime.block_on(async {
             explorer
                 .describe_table(database, table)
@@ -2113,10 +2382,24 @@ impl ExplorerEngine {
             .schema_memo
             .lock()
             .map_err(|_| ExplorerError::Initialization)?;
-        if memo.entries.len() >= SCHEMA_MEMO_MAX_ENTRIES {
+        let evicted = memo.entries.len() >= SCHEMA_MEMO_MAX_ENTRIES;
+        if evicted {
             memo.entries.clear();
         }
         memo.entries.insert(key, columns);
+        drop(memo);
+        if evicted {
+            self.diagnostics.record_signal(
+                "schema_cache",
+                None,
+                None,
+                ConnectorDiagnosticOutcome::Success,
+                ConnectorDiagnosticDetails {
+                    cache_state: Some(ConnectorDiagnosticCacheState::Eviction),
+                    ..ConnectorDiagnosticDetails::default()
+                },
+            );
+        }
         Ok(())
     }
 
@@ -2190,10 +2473,24 @@ impl ExplorerEngine {
             .table_catalog_memo
             .lock()
             .map_err(|_| ExplorerError::Initialization)?;
-        if memo.entries.len() >= TABLE_CATALOG_MEMO_MAX_ENTRIES {
+        let evicted = memo.entries.len() >= TABLE_CATALOG_MEMO_MAX_ENTRIES;
+        if evicted {
             memo.entries.clear();
         }
         memo.entries.insert((profile_id, database), catalog);
+        drop(memo);
+        if evicted {
+            self.diagnostics.record_signal(
+                "table_catalog_cache",
+                None,
+                None,
+                ConnectorDiagnosticOutcome::Success,
+                ConnectorDiagnosticDetails {
+                    cache_state: Some(ConnectorDiagnosticCacheState::Eviction),
+                    ..ConnectorDiagnosticDetails::default()
+                },
+            );
+        }
         Ok(())
     }
 
@@ -3194,6 +3491,95 @@ fn tls_mode_to_ffi(value: TlsMode) -> ProfileTlsMode {
     }
 }
 
+fn diagnostics_outcome_to_ffi(value: ConnectorDiagnosticOutcome) -> DiagnosticsEventOutcome {
+    match value {
+        ConnectorDiagnosticOutcome::Success => DiagnosticsEventOutcome::Success,
+        ConnectorDiagnosticOutcome::Error => DiagnosticsEventOutcome::Error,
+        ConnectorDiagnosticOutcome::Timeout => DiagnosticsEventOutcome::Timeout,
+    }
+}
+
+fn diagnostics_cache_state_to_ffi(
+    value: ConnectorDiagnosticCacheState,
+) -> DiagnosticsEventCacheState {
+    match value {
+        ConnectorDiagnosticCacheState::Hit => DiagnosticsEventCacheState::Hit,
+        ConnectorDiagnosticCacheState::Miss => DiagnosticsEventCacheState::Miss,
+        ConnectorDiagnosticCacheState::Eviction => DiagnosticsEventCacheState::Eviction,
+    }
+}
+
+fn diagnostics_event_record(event: ConnectorDiagnosticEvent) -> DiagnosticsEventRecord {
+    DiagnosticsEventRecord {
+        sequence: event.sequence,
+        timestamp_ms: event.timestamp_ms,
+        operation: event.operation,
+        database: event.database,
+        table: event.table,
+        sql: event.sql,
+        parameter_count: event.parameter_count,
+        parameters: event.parameters,
+        outcome: diagnostics_outcome_to_ffi(event.outcome),
+        duration_us: event.duration_us,
+        rows: event.rows,
+        columns: event.columns,
+        bytes: event.bytes,
+        error_kind: event.error_kind,
+        cache_state: event.cache_state.map(diagnostics_cache_state_to_ffi),
+        explorer_reused: event.explorer_reused,
+    }
+}
+
+fn diagnostics_stats_record(stats: ConnectorDiagnosticStats) -> DiagnosticsStatsRecord {
+    DiagnosticsStatsRecord {
+        enabled: stats.enabled,
+        event_count: stats.event_count,
+        retained_bytes: stats.retained_bytes,
+        recorded_events: stats.recorded_events,
+        evicted_events: stats.evicted_events,
+        oversize_dropped_events: stats.oversize_dropped_events,
+        contention_dropped_events: stats.contention_dropped_events,
+        dropped_events: stats.dropped_events,
+        statement_count: stats.statement_count,
+        success_count: stats.success_count,
+        error_count: stats.error_count,
+        timeout_count: stats.timeout_count,
+        total_duration_us: stats.total_duration_us,
+        minimum_duration_us: stats.minimum_duration_us,
+        maximum_duration_us: stats.maximum_duration_us,
+        average_duration_us: stats.average_duration_us,
+        p50_duration_us: stats.p50_duration_us,
+        p95_duration_us: stats.p95_duration_us,
+        rows_returned: stats.rows_returned,
+        columns_returned: stats.columns_returned,
+        bytes_returned: stats.bytes_returned,
+        cache_hits: stats.cache_hits,
+        cache_misses: stats.cache_misses,
+        cache_evictions: stats.cache_evictions,
+        explorer_reused_count: stats.explorer_reused_count,
+        explorer_new_count: stats.explorer_new_count,
+        operation_counts: stats
+            .operation_counts
+            .into_iter()
+            .map(|item| DiagnosticsOperationCountRecord {
+                operation: item.operation,
+                count: item.count,
+            })
+            .collect(),
+    }
+}
+
+fn diagnostics_snapshot_record(snapshot: ConnectorDiagnosticSnapshot) -> DiagnosticsSnapshotRecord {
+    DiagnosticsSnapshotRecord {
+        events: snapshot
+            .events
+            .into_iter()
+            .map(diagnostics_event_record)
+            .collect(),
+        stats: diagnostics_stats_record(snapshot.stats),
+    }
+}
+
 fn engine_health_for_version(version: &str) -> Result<EngineHealth, EngineHealthError> {
     if version.is_empty() {
         return Err(EngineHealthError::VersionUnavailable);
@@ -3225,20 +3611,24 @@ uniffi::setup_scaffolding!();
 mod tests {
     use super::{
         browse_request, cell_read_request, cell_update_request, column_chunks, column_record,
-        engine_health_for_version, estimate_table_session_bytes, explorer_error_kind,
-        filter_database_catalog, page_for_known_schema, profile_from_input, table_filter_operator,
-        table_overview_record, table_page_record, table_schema_generation, table_sort_from_input,
-        test_draft_connection, validate_app_setting, validate_database_name, validate_profile_id,
-        validate_session_id, BrowsePageSize, CachedDatabaseCatalog, CachedTableCatalog,
-        CellUpdateInput, ColumnChunk, ColumnDescription, ColumnKind, ConnectionProfileInput,
-        EngineHealth, EngineHealthError, EngineStatus, ExplorerEngine, ExplorerError, PoolMemo,
-        PrimaryKeyValueInput, ProfileAccessMode, ProfileTlsMode, RecentQuickConnectRecord,
-        TableBrowseInput, TableBrowsePreferenceRecord, TableFilterInput, TableFilterOperator,
-        TablePageRecord, TableSessionCache, TableSessionKey, TableSortDirection, TableSortInput,
-        MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES, SCHEMA_MEMO_MAX_ENTRIES,
-        TABLE_CATALOG_MEMO_MAX_ENTRIES, TABLE_SESSION_CACHE_MAX_BYTES,
+        diagnostics_snapshot_record, engine_health_for_version, estimate_table_session_bytes,
+        explorer_error_kind, filter_database_catalog, page_for_known_schema, profile_from_input,
+        table_filter_operator, table_overview_record, table_page_record, table_schema_generation,
+        table_sort_from_input, test_draft_connection, validate_app_setting, validate_database_name,
+        validate_profile_id, validate_session_id, BrowsePageSize, CachedDatabaseCatalog,
+        CachedTableCatalog, CellUpdateInput, ColumnChunk, ColumnDescription, ColumnKind,
+        ConnectionProfileInput, EngineHealth, EngineHealthError, EngineStatus, ExplorerEngine,
+        ExplorerError, PoolMemo, PrimaryKeyValueInput, ProfileAccessMode, ProfileTlsMode,
+        RecentQuickConnectRecord, TableBrowseInput, TableBrowsePreferenceRecord, TableFilterInput,
+        TableFilterOperator, TablePageRecord, TableSessionCache, TableSessionKey,
+        TableSortDirection, TableSortInput, MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES,
+        SCHEMA_MEMO_MAX_ENTRIES, TABLE_CATALOG_MEMO_MAX_ENTRIES, TABLE_SESSION_CACHE_MAX_BYTES,
     };
     use std::sync::{atomic::Ordering, Arc};
+
+    use my_dbms_connectors::diagnostics::{
+        DiagnosticDetails, DiagnosticOutcome, DiagnosticsRecorder,
+    };
 
     #[test]
     fn health_is_one_typed_bounded_record() {
@@ -3249,6 +3639,31 @@ mod tests {
                 version: "1.2.3".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn diagnostics_ffi_mapping_preserves_optional_bytes_and_drop_causes() {
+        let recorder = DiagnosticsRecorder::new();
+        recorder.set_enabled(true);
+        let span = recorder
+            .begin_statement("run query", None, None, "SELECT 1", 0)
+            .expect("diagnostics should be enabled");
+        recorder.finish(
+            span,
+            DiagnosticOutcome::Success,
+            None,
+            DiagnosticDetails::default(),
+        );
+
+        let record = diagnostics_snapshot_record(recorder.snapshot(10));
+        assert_eq!(record.stats.recorded_events, 1);
+        assert_eq!(record.stats.event_count, 1);
+        assert_eq!(record.stats.bytes_returned, None);
+        assert_eq!(record.stats.evicted_events, 0);
+        assert_eq!(record.stats.oversize_dropped_events, 0);
+        assert_eq!(record.stats.contention_dropped_events, 0);
+        assert_eq!(record.stats.dropped_events, 0);
+        assert_eq!(record.events[0].explorer_reused, None);
     }
 
     fn catalog(names: &[&str]) -> CachedDatabaseCatalog {

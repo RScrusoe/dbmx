@@ -269,11 +269,19 @@ public struct GeneratedExplorerClient: ExplorerClient {
     }
 }
 
+extension GeneratedExplorerClient {
+    /// One process-local holder backs both the explorer and diagnostics
+    /// adapters. The Rust recorder belongs to this engine, so constructing a
+    /// second holder would make the Diagnostics window observe a different
+    /// session than the live workspace.
+    static let sharedLiveHolder = GeneratedExplorerEngineHolder()
+}
+
 public extension GeneratedExplorerClient {
     /// The live adapter opens one application-support-backed Rust engine.
     static var live: Self {
 #if canImport(my_dbms_ffi)
-        let holder = GeneratedExplorerEngineHolder()
+        let holder = sharedLiveHolder
         return Self(operations: .init(
             profiles: {
                 try await holder.run { engine in

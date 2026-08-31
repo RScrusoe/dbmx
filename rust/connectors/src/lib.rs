@@ -21,6 +21,9 @@ use sqlx::{
 use thiserror::Error;
 
 pub mod completion;
+pub mod diagnostics;
+
+use diagnostics::{DiagnosticDetails, DiagnosticOutcome, DiagnosticsRecorder};
 
 /// Stable identifier for this workspace component.
 pub const COMPONENT_NAME: &str = "connectors";
@@ -286,6 +289,7 @@ pub trait DatabaseExplorer {
 pub struct MySqlExplorer {
     pool: MySqlPool,
     access_mode: AccessMode,
+    diagnostics: std::sync::Arc<DiagnosticsRecorder>,
 }
 
 impl MySqlExplorer {
@@ -295,6 +299,22 @@ impl MySqlExplorer {
     ///
     /// Returns a stable error when validation, timeout, or connection fails.
     pub async fn connect(config: &ConnectionConfig) -> Result<Self, ConnectorError> {
+        Self::connect_with_diagnostics(config, std::sync::Arc::new(DiagnosticsRecorder::new()))
+            .await
+    }
+
+    /// Opens a pool using a caller-owned diagnostics recorder. The recorder is
+    /// off by default; cloning this shared handle occurs only during pool
+    /// construction, never per query.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable connector error when validation, timeout, or
+    /// connection fails.
+    pub async fn connect_with_diagnostics(
+        config: &ConnectionConfig,
+        diagnostics: std::sync::Arc<DiagnosticsRecorder>,
+    ) -> Result<Self, ConnectorError> {
         if config.host.trim().is_empty() {
             return Err(ConnectorError::InvalidIdentifier { kind: "host" });
         }
@@ -326,6 +346,7 @@ impl MySqlExplorer {
         Ok(Self {
             pool,
             access_mode: config.access_mode,
+            diagnostics,
         })
     }
 
@@ -335,13 +356,24 @@ impl MySqlExplorer {
         Self {
             pool,
             access_mode: AccessMode::ReadWrite,
+            diagnostics: std::sync::Arc::new(DiagnosticsRecorder::new()),
         }
     }
 
     /// Builds an explorer around a test-controlled pool and explicit policy.
     #[must_use]
     pub fn from_pool_with_access_mode(pool: MySqlPool, access_mode: AccessMode) -> Self {
-        Self { pool, access_mode }
+        Self {
+            pool,
+            access_mode,
+            diagnostics: std::sync::Arc::new(DiagnosticsRecorder::new()),
+        }
+    }
+
+    /// Returns the recorder shared by this explorer's pool.
+    #[must_use]
+    pub fn diagnostics(&self) -> &DiagnosticsRecorder {
+        self.diagnostics.as_ref()
     }
 
     /// Fetches one bounded table metadata snapshot without loading table rows.
@@ -362,33 +394,48 @@ impl MySqlExplorer {
         // CARDINALITY is one of information_schema's signed bigint columns
         // (unlike TABLE_ROWS), so it must decode as i64 before widening,
         // while SEQ_IN_INDEX arrives as INT UNSIGNED.
-        let index_rows = tokio::time::timeout(
-            QUERY_TIMEOUT,
-            sqlx::query_as::<_, (String, String, i64, String, u32, Option<i64>)>(
-                "SELECT CAST(index_name AS CHAR), CAST(column_name AS CHAR), non_unique, \
+        let index_sql = "SELECT CAST(index_name AS CHAR), CAST(column_name AS CHAR), non_unique, \
                         CAST(index_type AS CHAR), seq_in_index, cardinality \
                  FROM information_schema.statistics \
                  WHERE table_schema = ? AND table_name = ? \
-                 ORDER BY index_name, seq_in_index",
-            )
-            .bind(database)
-            .bind(table)
-            .fetch_all(&self.pool),
+                 ORDER BY index_name, seq_in_index";
+        let mut index_span = self.diagnostics.begin_statement(
+            "describe table indexes",
+            Some(database),
+            Some(table),
+            index_sql,
+            2,
+        );
+        if let Some(span) = index_span.as_mut() {
+            self.diagnostics.set_parameters(span, [database, table]);
+        }
+        let index_rows = tokio::time::timeout(
+            QUERY_TIMEOUT,
+            sqlx::query_as::<_, (String, String, i64, String, u32, Option<i64>)>(index_sql)
+                .bind(database)
+                .bind(table)
+                .fetch_all(&self.pool),
         )
         .await
         .map_err(|_| ConnectorError::OperationTimedOut {
             operation: "describe table indexes",
-        })?
-        .map_err(|_| ConnectorError::DatabaseOperation {
-            operation: "describe table indexes",
+        })
+        .and_then(|rows| {
+            rows.map_err(|_| ConnectorError::DatabaseOperation {
+                operation: "describe table indexes",
+            })
+        });
+        let index_rows = complete_diagnostic(&self.diagnostics, index_span, index_rows, |rows| {
+            DiagnosticDetails {
+                rows: Some(rows.len() as u64),
+                columns: Some(6),
+                ..DiagnosticDetails::default()
+            }
         })?;
 
         let indexes = group_index_rows(index_rows);
 
-        let row = tokio::time::timeout(
-            QUERY_TIMEOUT,
-            sqlx::query_as::<_, TableStatsRow>(
-                "SELECT CAST(t.engine AS CHAR), CAST(t.table_collation AS CHAR), \
+        let stats_sql = "SELECT CAST(t.engine AS CHAR), CAST(t.table_collation AS CHAR), \
                         CAST(t.table_comment AS CHAR), t.table_rows, \
                         t.data_length, t.index_length, t.data_free, t.avg_row_length, \
                         CAST(t.row_format AS CHAR), t.auto_increment, \
@@ -398,18 +445,39 @@ impl MySqlExplorer {
                  LEFT JOIN information_schema.collations c \
                         ON c.collation_name = t.table_collation \
                  WHERE t.table_schema = ? AND t.table_name = ? \
-                 LIMIT 1",
-            )
-            .bind(database)
-            .bind(table)
-            .fetch_optional(&self.pool),
+                 LIMIT 1";
+        let mut stats_span = self.diagnostics.begin_statement(
+            "describe table statistics",
+            Some(database),
+            Some(table),
+            stats_sql,
+            2,
+        );
+        if let Some(span) = stats_span.as_mut() {
+            self.diagnostics.set_parameters(span, [database, table]);
+        }
+        let row = tokio::time::timeout(
+            QUERY_TIMEOUT,
+            sqlx::query_as::<_, TableStatsRow>(stats_sql)
+                .bind(database)
+                .bind(table)
+                .fetch_optional(&self.pool),
         )
         .await
         .map_err(|_| ConnectorError::OperationTimedOut {
             operation: "describe table statistics",
-        })?
-        .map_err(|_| ConnectorError::DatabaseOperation {
-            operation: "describe table statistics",
+        })
+        .and_then(|row| {
+            row.map_err(|_| ConnectorError::DatabaseOperation {
+                operation: "describe table statistics",
+            })
+        });
+        let row = complete_diagnostic(&self.diagnostics, stats_span, row, |row| {
+            DiagnosticDetails {
+                rows: Some(u64::from(row.is_some())),
+                columns: Some(13),
+                ..DiagnosticDetails::default()
+            }
         })?;
 
         let stats = table_stats_from_row(row);
@@ -424,18 +492,29 @@ impl MySqlExplorer {
 
 impl DatabaseExplorer for MySqlExplorer {
     async fn test_connection(&self) -> Result<(), ConnectorError> {
-        tokio::time::timeout(
+        let sql = "SELECT 1";
+        let span = self
+            .diagnostics
+            .begin_statement("test connection", None, None, sql, 0);
+        let result = tokio::time::timeout(
             QUERY_TIMEOUT,
-            sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&self.pool),
+            sqlx::query_scalar::<_, i32>(sql).fetch_one(&self.pool),
         )
         .await
         .map_err(|_| ConnectorError::OperationTimedOut {
             operation: "test connection",
-        })?
-        .map(|_| ())
-        .map_err(|_| ConnectorError::DatabaseOperation {
-            operation: "test connection",
         })
+        .and_then(|value| {
+            value.map_err(|_| ConnectorError::DatabaseOperation {
+                operation: "test connection",
+            })
+        });
+        complete_diagnostic(&self.diagnostics, span, result, |_| DiagnosticDetails {
+            rows: Some(1),
+            columns: Some(1),
+            ..DiagnosticDetails::default()
+        })
+        .map(|_| ())
     }
 
     async fn create_table_sql(
@@ -444,17 +523,32 @@ impl DatabaseExplorer for MySqlExplorer {
         table: &str,
     ) -> Result<String, ConnectorError> {
         let query = build_create_table_sql_query(database, table)?;
-        let (_, create_sql) = tokio::time::timeout(
+        let span = self.diagnostics.begin_statement(
+            "show create table",
+            Some(database),
+            Some(table),
+            &query,
+            0,
+        );
+        let result = tokio::time::timeout(
             QUERY_TIMEOUT,
             sqlx::query_as::<_, (String, String)>(&query).fetch_one(&self.pool),
         )
         .await
         .map_err(|_| ConnectorError::OperationTimedOut {
             operation: "show create table",
-        })?
-        .map_err(|_| ConnectorError::DatabaseOperation {
-            operation: "show create table",
-        })?;
+        })
+        .and_then(|row| {
+            row.map_err(|_| ConnectorError::DatabaseOperation {
+                operation: "show create table",
+            })
+        });
+        let (_, create_sql) =
+            complete_diagnostic(&self.diagnostics, span, result, |_| DiagnosticDetails {
+                rows: Some(1),
+                columns: Some(2),
+                ..DiagnosticDetails::default()
+            })?;
 
         if create_sql.len() > MAX_CREATE_TABLE_SQL_BYTES as usize {
             return Err(ConnectorError::BoundExceeded {
@@ -465,6 +559,7 @@ impl DatabaseExplorer for MySqlExplorer {
         Ok(create_sql)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn execute_query(
         &self,
         database: &str,
@@ -487,31 +582,61 @@ impl DatabaseExplorer for MySqlExplorer {
         let use_database = format!("USE {}", quote_identifier(database));
         // `USE` is rejected by the prepared-statement protocol (MySQL error
         // 1295), so it must go out as an unprepared COM_QUERY statement.
-        tokio::time::timeout(
+        let use_span = self.diagnostics.begin_statement(
+            "select database",
+            Some(database),
+            None,
+            &use_database,
+            0,
+        );
+        let use_result = tokio::time::timeout(
             QUERY_TIMEOUT,
             sqlx::raw_sql(&use_database).execute(&mut *connection),
         )
         .await
         .map_err(|_| ConnectorError::OperationTimedOut {
             operation: "select database",
-        })?
-        .map_err(|_| ConnectorError::DatabaseOperation {
-            operation: "select database",
+        })
+        .and_then(|result| {
+            result.map_err(|_| ConnectorError::DatabaseOperation {
+                operation: "select database",
+            })
+        });
+        complete_diagnostic(&self.diagnostics, use_span, use_result, |_| {
+            DiagnosticDetails::default()
         })?;
 
         // One cached prepare supplies result columns even when the statement
         // matches zero rows. Going through `prepare` (not `describe`) keeps
         // the statement in the connection's statement cache, so the execution
         // below reuses it instead of preparing the same SQL a second time.
-        let statement =
+        let prepare_span = self.diagnostics.begin_statement(
+            "prepare query",
+            Some(database),
+            None,
+            &request.sql,
+            0,
+        );
+        let statement_result =
             tokio::time::timeout(QUERY_TIMEOUT, (&mut *connection).prepare(&request.sql))
                 .await
                 .map_err(|_| ConnectorError::OperationTimedOut {
                     operation: "prepare query",
-                })?
-                .map_err(|_| ConnectorError::DatabaseOperation {
-                    operation: "prepare query",
-                })?;
+                })
+                .and_then(|result| {
+                    result.map_err(|_| ConnectorError::DatabaseOperation {
+                        operation: "prepare query",
+                    })
+                });
+        let statement = complete_diagnostic(
+            &self.diagnostics,
+            prepare_span,
+            statement_result,
+            |statement| DiagnosticDetails {
+                columns: Some(statement.columns().len() as u64),
+                ..DiagnosticDetails::default()
+            },
+        )?;
         let columns: Vec<ColumnDescription> = statement
             .columns()
             .iter()
@@ -541,13 +666,24 @@ impl DatabaseExplorer for MySqlExplorer {
                     break;
                 }
             }
-            Ok::<(), ConnectorError>(())
+            Ok::<(usize, bool), ConnectorError>((rows.len(), has_more))
         };
-        tokio::time::timeout(QUERY_TIMEOUT, collect)
+        let run_span =
+            self.diagnostics
+                .begin_statement("run query", Some(database), None, &request.sql, 0);
+        let run_result = tokio::time::timeout(QUERY_TIMEOUT, collect)
             .await
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "run query",
-            })??;
+            })
+            .and_then(|result| result);
+        let _ = complete_diagnostic(&self.diagnostics, run_span, run_result, |(row_count, _)| {
+            DiagnosticDetails {
+                rows: Some(*row_count as u64),
+                columns: Some(columns.len() as u64),
+                ..DiagnosticDetails::default()
+            }
+        })?;
         drop(connection);
         rows.truncate(request.row_limit as usize);
         let query_decode_ms = elapsed_ms(query_started);
@@ -592,13 +728,48 @@ impl DatabaseExplorer for MySqlExplorer {
             .bind(i64::from(fetch_limit))
             .fetch_all(&self.pool)
         };
-        let mut names = tokio::time::timeout(QUERY_TIMEOUT, names)
+        let sql = if search.is_some_and(|value| !value.is_empty()) {
+            "SELECT CAST(schema_name AS CHAR) FROM information_schema.schemata \
+                 WHERE schema_name LIKE CONCAT('%', ?, '%') \
+                 ORDER BY schema_name LIMIT ?"
+        } else {
+            "SELECT CAST(schema_name AS CHAR) FROM information_schema.schemata \
+                 ORDER BY schema_name LIMIT ?"
+        };
+        let mut span = self.diagnostics.begin_statement(
+            "list databases",
+            None,
+            None,
+            sql,
+            if search.is_some_and(|value| !value.is_empty()) {
+                2
+            } else {
+                1
+            },
+        );
+        if let Some(enabled_span) = span.as_mut() {
+            let mut values = Vec::with_capacity(2);
+            if let Some(search) = search.filter(|value| !value.is_empty()) {
+                values.push(search.to_owned());
+            }
+            values.push(fetch_limit.to_string());
+            self.diagnostics.set_parameters(enabled_span, values);
+        }
+        let names = tokio::time::timeout(QUERY_TIMEOUT, names)
             .await
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "list databases",
-            })?
-            .map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "list databases",
+            })
+            .and_then(|result| {
+                result.map_err(|_| ConnectorError::DatabaseOperation {
+                    operation: "list databases",
+                })
+            });
+        let mut names =
+            complete_diagnostic(&self.diagnostics, span, names, |names| DiagnosticDetails {
+                rows: Some(names.len() as u64),
+                columns: Some(1),
+                ..DiagnosticDetails::default()
             })?;
         let has_more = names.len() > limit as usize;
         names.truncate(limit as usize);
@@ -613,44 +784,72 @@ impl DatabaseExplorer for MySqlExplorer {
         database: &str,
     ) -> Result<Option<DatabaseName>, ConnectorError> {
         validate_identifier(database, "database")?;
-        tokio::time::timeout(
+        let sql = "SELECT CAST(schema_name AS CHAR) FROM information_schema.schemata \
+                 WHERE schema_name = ? LIMIT 1";
+        let mut span =
+            self.diagnostics
+                .begin_statement("resolve database", Some(database), None, sql, 1);
+        if let Some(enabled_span) = span.as_mut() {
+            self.diagnostics.set_parameters(enabled_span, [database]);
+        }
+        let result = tokio::time::timeout(
             QUERY_TIMEOUT,
-            sqlx::query_scalar::<_, String>(
-                "SELECT CAST(schema_name AS CHAR) FROM information_schema.schemata \
-                 WHERE schema_name = ? LIMIT 1",
-            )
-            .bind(database)
-            .fetch_optional(&self.pool),
+            sqlx::query_scalar::<_, String>(sql)
+                .bind(database)
+                .fetch_optional(&self.pool),
         )
         .await
         .map_err(|_| ConnectorError::OperationTimedOut {
             operation: "resolve database",
-        })?
-        .map(|name| name.map(DatabaseName))
-        .map_err(|_| ConnectorError::DatabaseOperation {
-            operation: "resolve database",
         })
+        .and_then(|result| {
+            result.map_err(|_| ConnectorError::DatabaseOperation {
+                operation: "resolve database",
+            })
+        });
+        complete_diagnostic(&self.diagnostics, span, result, |name| DiagnosticDetails {
+            rows: Some(u64::from(name.is_some())),
+            columns: Some(1),
+            ..DiagnosticDetails::default()
+        })
+        .map(|name| name.map(DatabaseName))
     }
 
     async fn list_tables(&self, database: &str) -> Result<CatalogPage<TableName>, ConnectorError> {
         validate_identifier(database, "database")?;
-        let mut tables = tokio::time::timeout(
-            QUERY_TIMEOUT,
-            sqlx::query_scalar::<_, String>(
-                "SELECT CAST(table_name AS CHAR) FROM information_schema.tables \
+        let sql = "SELECT CAST(table_name AS CHAR) FROM information_schema.tables \
                  WHERE table_schema = ? AND table_type = 'BASE TABLE' \
-                 ORDER BY table_name LIMIT ?",
-            )
-            .bind(database)
-            .bind(i64::from(MAX_LIST_RESULTS.saturating_add(1)))
-            .fetch_all(&self.pool),
+                 ORDER BY table_name LIMIT ?";
+        let mut span =
+            self.diagnostics
+                .begin_statement("list tables", Some(database), None, sql, 2);
+        if let Some(enabled_span) = span.as_mut() {
+            let limit_value = MAX_LIST_RESULTS.saturating_add(1).to_string();
+            self.diagnostics
+                .set_parameters(enabled_span, [database, limit_value.as_str()]);
+        }
+        let tables = tokio::time::timeout(
+            QUERY_TIMEOUT,
+            sqlx::query_scalar::<_, String>(sql)
+                .bind(database)
+                .bind(i64::from(MAX_LIST_RESULTS.saturating_add(1)))
+                .fetch_all(&self.pool),
         )
         .await
         .map_err(|_| ConnectorError::OperationTimedOut {
             operation: "list tables",
-        })?
-        .map_err(|_| ConnectorError::DatabaseOperation {
-            operation: "list tables",
+        })
+        .and_then(|result| {
+            result.map_err(|_| ConnectorError::DatabaseOperation {
+                operation: "list tables",
+            })
+        });
+        let mut tables = complete_diagnostic(&self.diagnostics, span, tables, |tables| {
+            DiagnosticDetails {
+                rows: Some(tables.len() as u64),
+                columns: Some(1),
+                ..DiagnosticDetails::default()
+            }
         })?;
         let has_more = tables.len() > MAX_LIST_RESULTS as usize;
         tables.truncate(MAX_LIST_RESULTS as usize);
@@ -667,27 +866,44 @@ impl DatabaseExplorer for MySqlExplorer {
     ) -> Result<Vec<ColumnDescription>, ConnectorError> {
         validate_identifier(database, "database")?;
         validate_identifier(table, "table")?;
-        tokio::time::timeout(
-            QUERY_TIMEOUT,
-            sqlx::query_as::<_, (String, String, String, String, String)>(
-                "SELECT CAST(column_name AS CHAR), CAST(column_type AS CHAR), \
+        let sql = "SELECT CAST(column_name AS CHAR), CAST(column_type AS CHAR), \
                         CAST(is_nullable AS CHAR), CAST(column_key AS CHAR), CAST(extra AS CHAR) \
                  FROM information_schema.columns \
                  WHERE table_schema = ? AND table_name = ? \
-                 ORDER BY ordinal_position",
-            )
-            .bind(database)
-            .bind(table)
-            .fetch_all(&self.pool),
+                 ORDER BY ordinal_position";
+        let mut span =
+            self.diagnostics
+                .begin_statement("describe table", Some(database), Some(table), sql, 2);
+        if let Some(enabled_span) = span.as_mut() {
+            self.diagnostics
+                .set_parameters(enabled_span, [database, table]);
+        }
+        let result = tokio::time::timeout(
+            QUERY_TIMEOUT,
+            sqlx::query_as::<_, (String, String, String, String, String)>(sql)
+                .bind(database)
+                .bind(table)
+                .fetch_all(&self.pool),
         )
         .await
         .map_err(|_| ConnectorError::OperationTimedOut {
             operation: "describe table",
-        })?
-        .map(column_descriptions)
-        .map_err(|_| ConnectorError::DatabaseOperation {
-            operation: "describe table",
         })
+        .and_then(|result| {
+            result.map_err(|_| ConnectorError::DatabaseOperation {
+                operation: "describe table",
+            })
+        });
+        complete_diagnostic(
+            &self.diagnostics,
+            span,
+            result.map(column_descriptions),
+            |columns| DiagnosticDetails {
+                rows: Some(columns.len() as u64),
+                columns: Some(5),
+                ..DiagnosticDetails::default()
+            },
+        )
     }
 
     async fn fetch_page(
@@ -711,27 +927,44 @@ impl DatabaseExplorer for MySqlExplorer {
         let connection_acquire_ms = elapsed_ms(acquire_started);
 
         let metadata_started = Instant::now();
-        let columns = tokio::time::timeout(
-            QUERY_TIMEOUT,
-            sqlx::query_as::<_, (String, String, String, String, String)>(
-                "SELECT CAST(column_name AS CHAR), CAST(column_type AS CHAR), \
+        let sql = "SELECT CAST(column_name AS CHAR), CAST(column_type AS CHAR), \
                         CAST(is_nullable AS CHAR), CAST(column_key AS CHAR), CAST(extra AS CHAR) \
                  FROM information_schema.columns \
                  WHERE table_schema = ? AND table_name = ? \
-                 ORDER BY ordinal_position",
-            )
-            .bind(database)
-            .bind(table)
-            .fetch_all(&mut *connection),
+                 ORDER BY ordinal_position";
+        let mut span =
+            self.diagnostics
+                .begin_statement("describe table", Some(database), Some(table), sql, 2);
+        if let Some(enabled_span) = span.as_mut() {
+            self.diagnostics
+                .set_parameters(enabled_span, [database, table]);
+        }
+        let columns = tokio::time::timeout(
+            QUERY_TIMEOUT,
+            sqlx::query_as::<_, (String, String, String, String, String)>(sql)
+                .bind(database)
+                .bind(table)
+                .fetch_all(&mut *connection),
         )
         .await
         .map_err(|_| ConnectorError::OperationTimedOut {
             operation: "describe table",
-        })?
-        .map(column_descriptions)
-        .map_err(|_| ConnectorError::DatabaseOperation {
-            operation: "describe table",
-        })?;
+        })
+        .and_then(|result| {
+            result.map_err(|_| ConnectorError::DatabaseOperation {
+                operation: "describe table",
+            })
+        });
+        let columns = complete_diagnostic(
+            &self.diagnostics,
+            span,
+            columns.map(column_descriptions),
+            |columns| DiagnosticDetails {
+                rows: Some(columns.len() as u64),
+                columns: Some(5),
+                ..DiagnosticDetails::default()
+            },
+        )?;
         let metadata_ms = elapsed_ms(metadata_started);
 
         fetch_page_rows(
@@ -745,6 +978,7 @@ impl DatabaseExplorer for MySqlExplorer {
                 metadata_ms,
                 metadata_query_count: 1,
             },
+            &self.diagnostics,
         )
         .await
     }
@@ -781,6 +1015,7 @@ impl DatabaseExplorer for MySqlExplorer {
                 metadata_ms: 0,
                 metadata_query_count: 0,
             },
+            &self.diagnostics,
         )
         .await
     }
@@ -806,7 +1041,8 @@ impl DatabaseExplorer for MySqlExplorer {
     ) -> Result<(), ConnectorError> {
         guard_cell_update(self.access_mode, database, table, request)?;
 
-        let primary_key_columns = fetch_primary_key_columns(&self.pool, database, table).await?;
+        let primary_key_columns =
+            fetch_primary_key_columns(&self.pool, database, table, &self.diagnostics).await?;
         let query_plan =
             build_cell_update_query(database, table, columns, &primary_key_columns, request)?;
 
@@ -814,14 +1050,40 @@ impl DatabaseExplorer for MySqlExplorer {
         for primary_key in &request.primary_key_values {
             query = query.bind(primary_key.value.as_str());
         }
-        tokio::time::timeout(QUERY_TIMEOUT, query.execute(&self.pool))
+        let mut span = self.diagnostics.begin_statement(
+            "update table cell",
+            Some(database),
+            Some(table),
+            &query_plan.sql,
+            primary_key_columns.len().saturating_add(1),
+        );
+        if let Some(enabled_span) = span.as_mut() {
+            let mut values = Vec::with_capacity(request.primary_key_values.len() + 1);
+            values.push(request.new_value.as_deref().unwrap_or("NULL").to_owned());
+            values.extend(
+                request
+                    .primary_key_values
+                    .iter()
+                    .map(|key| key.value.clone()),
+            );
+            self.diagnostics.set_parameters(enabled_span, values);
+        }
+        let result = tokio::time::timeout(QUERY_TIMEOUT, query.execute(&self.pool))
             .await
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "update table cell",
-            })?
-            .map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "update table cell",
-            })?;
+            })
+            .and_then(|result| {
+                result.map_err(|_| ConnectorError::DatabaseOperation {
+                    operation: "update table cell",
+                })
+            });
+        complete_diagnostic(&self.diagnostics, span, result, |result| {
+            DiagnosticDetails {
+                rows: Some(result.rows_affected()),
+                ..DiagnosticDetails::default()
+            }
+        })?;
         Ok(())
     }
 
@@ -846,7 +1108,8 @@ impl DatabaseExplorer for MySqlExplorer {
     ) -> Result<Option<String>, ConnectorError> {
         guard_cell_read(database, table, request)?;
 
-        let primary_key_columns = fetch_primary_key_columns(&self.pool, database, table).await?;
+        let primary_key_columns =
+            fetch_primary_key_columns(&self.pool, database, table, &self.diagnostics).await?;
         let query = build_cell_read_query(database, table, columns, &primary_key_columns, request)?;
         // OCTET_LENGTH() is reported as a signed BIGINT by MySQL, so it must
         // decode into i64; sqlx rejects u64 without the UNSIGNED column flag.
@@ -854,14 +1117,37 @@ impl DatabaseExplorer for MySqlExplorer {
         for primary_key in &request.primary_key_values {
             statement = statement.bind(primary_key.value.as_str());
         }
+        let mut span = self.diagnostics.begin_statement(
+            "read table cell",
+            Some(database),
+            Some(table),
+            &query.sql,
+            primary_key_columns.len(),
+        );
+        if let Some(enabled_span) = span.as_mut() {
+            self.diagnostics.set_parameters(
+                enabled_span,
+                request
+                    .primary_key_values
+                    .iter()
+                    .map(|key| key.value.as_str()),
+            );
+        }
         let row = tokio::time::timeout(QUERY_TIMEOUT, statement.fetch_optional(&self.pool))
             .await
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "read table cell",
-            })?
-            .map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "read table cell",
-            })?;
+            })
+            .and_then(|result| {
+                result.map_err(|_| ConnectorError::DatabaseOperation {
+                    operation: "read table cell",
+                })
+            });
+        let row = complete_diagnostic(&self.diagnostics, span, row, |row| DiagnosticDetails {
+            rows: Some(u64::from(row.is_some())),
+            columns: Some(2),
+            ..DiagnosticDetails::default()
+        })?;
         let Some((value, value_bytes)) = row else {
             return Ok(None);
         };
@@ -879,25 +1165,37 @@ async fn fetch_primary_key_columns(
     pool: &MySqlPool,
     database: &str,
     table: &str,
+    diagnostics: &DiagnosticsRecorder,
 ) -> Result<Vec<String>, ConnectorError> {
-    let columns = tokio::time::timeout(
-        QUERY_TIMEOUT,
-        sqlx::query_scalar::<_, String>(
-            "SELECT CAST(column_name AS CHAR) \
+    let sql = "SELECT CAST(column_name AS CHAR) \
              FROM information_schema.statistics \
              WHERE table_schema = ? AND table_name = ? AND index_name = 'PRIMARY' \
-             ORDER BY seq_in_index",
-        )
-        .bind(database)
-        .bind(table)
-        .fetch_all(pool),
+             ORDER BY seq_in_index";
+    let mut span =
+        diagnostics.begin_statement("describe primary key", Some(database), Some(table), sql, 2);
+    if let Some(enabled_span) = span.as_mut() {
+        diagnostics.set_parameters(enabled_span, [database, table]);
+    }
+    let columns = tokio::time::timeout(
+        QUERY_TIMEOUT,
+        sqlx::query_scalar::<_, String>(sql)
+            .bind(database)
+            .bind(table)
+            .fetch_all(pool),
     )
     .await
     .map_err(|_| ConnectorError::OperationTimedOut {
         operation: "describe primary key",
-    })?
-    .map_err(|_| ConnectorError::DatabaseOperation {
-        operation: "describe primary key",
+    })
+    .and_then(|result| {
+        result.map_err(|_| ConnectorError::DatabaseOperation {
+            operation: "describe primary key",
+        })
+    });
+    let columns = complete_diagnostic(diagnostics, span, columns, |columns| DiagnosticDetails {
+        rows: Some(columns.len() as u64),
+        columns: Some(1),
+        ..DiagnosticDetails::default()
     })?;
     if columns.is_empty() {
         return Err(ConnectorError::TableHasNoPrimaryKey);
@@ -926,6 +1224,7 @@ async fn fetch_page_rows(
     columns: Vec<ColumnDescription>,
     request: &TableBrowseRequest,
     timing: FetchedMetadataTiming,
+    diagnostics: &DiagnosticsRecorder,
 ) -> Result<TablePage, ConnectorError> {
     validate_visible_columns(&columns)?;
     let projections = preview_projections(&columns);
@@ -936,7 +1235,24 @@ async fn fetch_page_rows(
         query = query.bind(*value);
     }
     let fetch_limit = request.page_size.saturating_add(1);
-    let mut query_rows = tokio::time::timeout(
+    let mut statement = diagnostics.begin_statement(
+        "fetch table page",
+        Some(database),
+        Some(table),
+        &query_plan.sql,
+        query_plan.filter_values.len().saturating_add(2),
+    );
+    if let Some(enabled_span) = statement.as_mut() {
+        let mut values: Vec<String> = query_plan
+            .filter_values
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect();
+        values.push(fetch_limit.to_string());
+        values.push(request.offset.to_string());
+        diagnostics.set_parameters(enabled_span, values);
+    }
+    let query_result = tokio::time::timeout(
         QUERY_TIMEOUT,
         query
             .bind(i64::from(fetch_limit))
@@ -949,6 +1265,13 @@ async fn fetch_page_rows(
     })?
     .map_err(|_| ConnectorError::DatabaseOperation {
         operation: "fetch table page",
+    });
+    let mut query_rows = complete_diagnostic(diagnostics, statement, query_result, |rows| {
+        DiagnosticDetails {
+            rows: Some(rows.len() as u64),
+            columns: Some(columns.len() as u64),
+            ..DiagnosticDetails::default()
+        }
     })?;
     let has_more = query_rows.len() > request.page_size as usize;
     query_rows.truncate(request.page_size as usize);
@@ -969,6 +1292,55 @@ async fn fetch_page_rows(
         },
         effective_sort: query_plan.effective_sort,
     })
+}
+
+fn complete_diagnostic<T, F>(
+    diagnostics: &DiagnosticsRecorder,
+    span: Option<diagnostics::DiagnosticSpan>,
+    result: Result<T, ConnectorError>,
+    details: F,
+) -> Result<T, ConnectorError>
+where
+    F: FnOnce(&T) -> DiagnosticDetails,
+{
+    if let Some(span) = span {
+        let (outcome, error_kind) = match &result {
+            Ok(_) => (DiagnosticOutcome::Success, None),
+            Err(error) => (
+                diagnostic_outcome(error),
+                Some(diagnostic_error_kind(error)),
+            ),
+        };
+        let details = result
+            .as_ref()
+            .map_or_else(|_| DiagnosticDetails::default(), details);
+        diagnostics.finish(span, outcome, error_kind, details);
+    }
+    result
+}
+
+fn diagnostic_outcome(error: &ConnectorError) -> DiagnosticOutcome {
+    if matches!(error, ConnectorError::OperationTimedOut { .. }) {
+        DiagnosticOutcome::Timeout
+    } else {
+        DiagnosticOutcome::Error
+    }
+}
+
+const fn diagnostic_error_kind(error: &ConnectorError) -> &'static str {
+    match error {
+        ConnectorError::InvalidIdentifier { .. } => "invalid_identifier",
+        ConnectorError::BoundExceeded { .. } => "bound_exceeded",
+        ConnectorError::InvalidBrowseRequest => "invalid_browse_request",
+        ConnectorError::DatabaseOperation { operation }
+        | ConnectorError::OperationTimedOut { operation } => operation,
+        ConnectorError::TableHasNoColumns => "table_has_no_columns",
+        ConnectorError::ReadOnly => "read_only",
+        ConnectorError::InvalidCellUpdate => "invalid_cell_update",
+        ConnectorError::TableHasNoPrimaryKey => "table_has_no_primary_key",
+        ConnectorError::CellDecode => "cell_decode",
+        ConnectorError::InvalidQuery => "invalid_query",
+    }
 }
 
 fn to_sqlx_tls_mode(mode: TlsMode) -> MySqlSslMode {

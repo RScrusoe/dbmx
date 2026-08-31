@@ -1,4 +1,5 @@
 import DBMSUI
+import DBMSFFI
 import AppKit
 import SwiftUI
 
@@ -6,23 +7,57 @@ import SwiftUI
 struct MyDBMSApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var explorerViewModel = ExplorerViewModel.live()
+    @StateObject private var diagnosticsStore = DiagnosticsStore.shared
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
         WindowGroup {
-            NativeShellView(
-                viewModel: explorerViewModel
-            )
-            .frame(minWidth: 900, minHeight: 620)
-            .onAppear { appDelegate.attach(viewModel: explorerViewModel) }
+            ZStack(alignment: .topTrailing) {
+                NativeShellView(viewModel: explorerViewModel)
+                    .frame(minWidth: 900, minHeight: 620)
+                DiagnosticsCaptureIndicator(state: diagnosticsStore.captureState) {
+                    openWindow(id: "diagnostics")
+                }
+                .padding(.top, 10)
+                .padding(.trailing, 14)
+            }
+            .onAppear {
+                appDelegate.attach(viewModel: explorerViewModel)
+                diagnosticsStore.attach(transport: GeneratedDiagnosticsClient.live)
+            }
+            .onChange(of: explorerViewModel.openDiagnosticsRequest) { _, request in
+                guard request > 0 else { return }
+                openWindow(id: "diagnostics")
+            }
         }
         .defaultSize(width: 1280, height: 800)
         .windowResizability(.contentMinSize)
         .commands {
             ExplorerTabCommands()
+            DiagnosticsCommands()
         }
+
+        Window("Diagnostics", id: "diagnostics") {
+            DiagnosticsWindowView(store: diagnosticsStore)
+        }
+        .defaultSize(width: 1_180, height: 760)
+        .windowResizability(.contentMinSize)
 
         Settings {
             AppSettingsView(viewModel: explorerViewModel)
+        }
+    }
+}
+
+private struct DiagnosticsCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(after: .windowArrangement) {
+            Button("Diagnostics") {
+                openWindow(id: "diagnostics")
+            }
+            .keyboardShortcut("d", modifiers: [.command, .shift])
         }
     }
 }
