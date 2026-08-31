@@ -711,6 +711,27 @@ public final class ExplorerViewModel: ObservableObject {
         activateContext(contexts[(index - 1 + contexts.count) % contexts.count].id)
     }
 
+    /// Moves one tab relative to another without changing the active tab or
+    /// any context-owned investigation state. A tab dragged from the left is
+    /// placed after its destination; a tab dragged from the right is placed
+    /// before it, matching the natural left-to-right movement of the strip.
+    @discardableResult
+    public func moveContext(sourceID: UUID, relativeTo destinationID: UUID) -> Bool {
+        guard
+            sourceID != destinationID,
+            let sourceIndex = contexts.firstIndex(where: { $0.id == sourceID }),
+            let destinationIndex = contexts.firstIndex(where: { $0.id == destinationID })
+        else { return false }
+
+        let insertionOffset = sourceIndex < destinationIndex
+            ? destinationIndex + 1
+            : destinationIndex
+        contexts.move(fromOffsets: IndexSet(integer: sourceIndex), toOffset: insertionOffset)
+        scheduleSessionSave()
+        Self.logger.notice("tab_reorder count=\(self.contexts.count, privacy: .public)")
+        return true
+    }
+
     // MARK: Back/forward table navigation
 
     public var canGoToPreviousTable: Bool { tableNavigationHistory.canGoBack }
@@ -1520,7 +1541,12 @@ public final class ExplorerViewModel: ObservableObject {
         // per-workspace auto-refresh resets to off.
         clearDiffHighlighting()
         setAutoRefreshInterval(nil)
-        reloadFirstPage()
+        // Apply is an explicit user request for current database truth, just
+        // like Cmd-R. Even when the effective request is byte-for-byte the
+        // same as the displayed page, do not serve that page from the
+        // retained session cache: rows may have changed externally while the
+        // user was waiting for them.
+        reloadFirstPage(refresh: true)
         persistBrowsePreference()
     }
     public func clearFilter() {
@@ -1528,7 +1554,9 @@ public final class ExplorerViewModel: ObservableObject {
         filterRows = defaultFilterRows
         selectedFilterRowID = autoSelectableFilterRowID
         filterValidationMessage = nil
-        reloadFirstPage()
+        // Clearing filters is also an explicit Apply-style action and must
+        // observe rows inserted or changed outside this application.
+        reloadFirstPage(refresh: true)
         persistBrowsePreference()
     }
     public func retryCurrentLoad() {
@@ -2322,7 +2350,8 @@ public final class ExplorerViewModel: ObservableObject {
         request: ExplorerTableBrowseRequest,
         sessionID: String
     ) async -> ExplorerTableSnapshot? {
-        guard let retained = retainedSnapshots[table], retained.request == request else { return nil }
+        let key = RetainedSnapshotKey(contextID: activeContextID, table: table)
+        guard let retained = retainedSnapshots[key], retained.request == request else { return nil }
         let generation = try? await client.probeTableSession(
             sessionID: sessionID,
             table: table,
@@ -2372,10 +2401,10 @@ public final class ExplorerViewModel: ObservableObject {
         }
     }
 
-    private func reloadFirstPage() {
+    private func reloadFirstPage(refresh: Bool = false) {
         guard let table = selectedTable else { return }
         clearDiffHighlighting()
-        loadPage(table: table, request: browseRequest(offset: 0), refresh: false)
+        loadPage(table: table, request: browseRequest(offset: 0), refresh: refresh)
     }
 
     private func browseRequest(offset: Int) -> ExplorerTableBrowseRequest {

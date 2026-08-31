@@ -79,6 +79,7 @@ private struct ConnectionStatusBadge: View {
 private struct ContextTabItem: View {
     let title: String
     let isActive: Bool
+    let isDropTarget: Bool
     let onSelect: () -> Void
     let onClose: () -> Void
 
@@ -121,7 +122,9 @@ private struct ContextTabItem: View {
         .overlay {
             RoundedRectangle(cornerRadius: Theme.Radius.control)
                 .stroke(
-                    isActive ? Color.accentColor.opacity(0.45) : Color.clear,
+                    isDropTarget
+                        ? Color.accentColor.opacity(0.8)
+                        : (isActive ? Color.accentColor.opacity(0.45) : Color.clear),
                     lineWidth: 1
                 )
         }
@@ -168,6 +171,7 @@ public struct NativeShellView: View {
     @State private var createTableSQLNotice: CompleteExportNotice?
     @State private var cellEditNotice: CompleteExportNotice?
     @State private var cellInspector: CellInspectorPresentation?
+    @State private var targetedContextID: UUID?
     @Environment(\.openSettings) private var openSettings
 
     public init(viewModel: @autoclosure @escaping () -> ExplorerViewModel) {
@@ -371,6 +375,7 @@ public struct NativeShellView: View {
                     ContextTabItem(
                         title: context.title(profiles: viewModel.profiles),
                         isActive: context.id == viewModel.activeContextID,
+                        isDropTarget: targetedContextID == context.id,
                         onSelect: {
                             isDatabaseChooserPresented = false
                             viewModel.activateContext(context.id)
@@ -381,6 +386,21 @@ public struct NativeShellView: View {
                         }
                     )
                     .accessibilityIdentifier("context-tab-\(context.id.uuidString)")
+                    .draggable(context.id.uuidString)
+                    .dropDestination(for: String.self) { values, _ in
+                        guard
+                            let sourceID = values.lazy.compactMap(UUID.init(uuidString:)).first,
+                            viewModel.moveContext(sourceID: sourceID, relativeTo: context.id)
+                        else { return false }
+                        targetedContextID = nil
+                        return true
+                    } isTargeted: { isTargeted in
+                        if isTargeted {
+                            targetedContextID = context.id
+                        } else if targetedContextID == context.id {
+                            targetedContextID = nil
+                        }
+                    }
                 }
 
                 Button {
@@ -1046,7 +1066,11 @@ public struct NativeShellView: View {
                 .animation(Theme.Motion.standard, value: viewModel.retainedDataError)
                 .overlay(alignment: .trailing) {
                     if viewModel.rowDetailRowIndex != nil {
-                        RowDetailPanelView(viewModel: viewModel, snapshot: snapshot)
+                        RowDetailPanelView(
+                            viewModel: viewModel,
+                            snapshot: snapshot,
+                            cellInspectorPresented: cellInspector != nil
+                        )
                             .padding(.vertical, 12)
                             .padding(.trailing, 12)
                             .transition(.move(edge: .trailing).combined(with: .opacity))

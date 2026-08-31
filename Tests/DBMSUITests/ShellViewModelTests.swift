@@ -798,6 +798,62 @@ final class ExplorerViewModelTests: XCTestCase {
         ))
     }
 
+    func testApplyingIdenticalFiltersTwiceAlwaysFetchesFreshPages() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+
+        let initialBrowseCount = client.browseRecorder.all.count
+        viewModel.applyFilters()
+        await settle()
+        viewModel.applyFilters()
+        await settle()
+
+        XCTAssertEqual(client.browseRecorder.all.count, initialBrowseCount + 2)
+        XCTAssertEqual(Array(client.browseRefreshRecorder.all.suffix(2)), [true, true])
+    }
+
+    func testChangingFiltersAndApplyingAlwaysFetchesFreshPage() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+
+        viewModel.setFilterColumn("id")
+        viewModel.setFilterOperator(.equal)
+        viewModel.setFilterValue("42")
+        let beforeFirstApply = client.browseRecorder.all.count
+        viewModel.applyFilters()
+        await settle()
+        XCTAssertEqual(client.browseRecorder.all.count, beforeFirstApply + 1)
+        XCTAssertEqual(client.browseRefreshRecorder.all.last, true)
+
+        viewModel.setFilterValue("43")
+        let beforeSecondApply = client.browseRecorder.all.count
+        viewModel.applyFilters()
+        await settle()
+        XCTAssertEqual(client.browseRecorder.all.count, beforeSecondApply + 1)
+        XCTAssertEqual(client.browseRefreshRecorder.all.last, true)
+    }
+
+    func testCellFilterApplyAlwaysFetchesFreshPage() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+
+        let beforeApply = client.browseRecorder.all.count
+        viewModel.addCellFilter(CellFilterRowAction(column: "id", operator: .equal, value: "42"))
+        await settle()
+
+        XCTAssertEqual(client.browseRecorder.all.count, beforeApply + 1)
+        XCTAssertEqual(client.browseRefreshRecorder.all.last, true)
+        XCTAssertEqual(viewModel.activeBrowseRequest.filters, [
+            .init(column: "id", operator: .equal, value: "42")
+        ])
+    }
+
     func testClearingPersistentFilterRowsReloadsWithoutFilters() async {
         let client = makeClient()
         let viewModel = ExplorerViewModel(client: client)
@@ -809,9 +865,12 @@ final class ExplorerViewModelTests: XCTestCase {
         viewModel.setFilterRowValue(row.id, value: "42")
         viewModel.applyFilters()
         await settle()
+        let beforeClear = client.browseRecorder.all.count
         viewModel.clearFilter()
         await settle()
 
+        XCTAssertEqual(client.browseRecorder.all.count, beforeClear + 1)
+        XCTAssertEqual(client.browseRefreshRecorder.all.last, true)
         XCTAssertEqual(client.browseRecorder.last?.filters, [])
         XCTAssertEqual(viewModel.filterRows.count, 1)
         XCTAssertFalse(viewModel.filterRows[0].isEnabled)
@@ -1189,6 +1248,32 @@ final class ExplorerViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.activeContextID, third)
         viewModel.activatePreviousContext()
         XCTAssertEqual(viewModel.activeContextID, second)
+    }
+
+    func testMovingContextPreservesActiveIdentityAndFullContextOrder() {
+        let viewModel = ExplorerViewModel(client: makeClient())
+        let first = viewModel.activeContextID
+        let firstContext = viewModel.contexts[0]
+        viewModel.addContext()
+        let second = viewModel.activeContextID
+        let secondContext = viewModel.contexts[1]
+        viewModel.addContext()
+        let third = viewModel.activeContextID
+        let thirdContext = viewModel.contexts[2]
+
+        XCTAssertTrue(viewModel.moveContext(sourceID: first, relativeTo: third))
+
+        XCTAssertEqual(viewModel.contexts.map(\.id), [second, third, first])
+        XCTAssertTrue(viewModel.contexts[0] === secondContext)
+        XCTAssertTrue(viewModel.contexts[1] === thirdContext)
+        XCTAssertTrue(viewModel.contexts[2] === firstContext)
+        XCTAssertEqual(viewModel.activeContextID, third)
+        XCTAssertFalse(viewModel.moveContext(sourceID: third, relativeTo: third))
+        XCTAssertEqual(viewModel.contexts.map(\.id), [second, third, first])
+
+        XCTAssertTrue(viewModel.moveContext(sourceID: first, relativeTo: second))
+        XCTAssertEqual(viewModel.contexts.map(\.id), [first, second, third])
+        XCTAssertEqual(viewModel.activeContextID, third)
     }
 
     func testDatabaseCommitRecordsAndPromotesRecentSelection() async {

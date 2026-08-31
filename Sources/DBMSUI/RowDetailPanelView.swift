@@ -45,6 +45,18 @@ final class RowDetailModelCache {
     }
 }
 
+enum RowDetailEscapeTarget: Equatable {
+    case cellInspector
+    case rowDetail
+    case none
+
+    static func resolve(cellInspectorPresented: Bool, rowDetailPresented: Bool) -> Self {
+        if cellInspectorPresented { return .cellInspector }
+        if rowDetailPresented { return .rowDetail }
+        return .none
+    }
+}
+
 /// Right-hand slide-in inspector for one retained snapshot row. Purely an
 /// overlay on the browse branch: presenting, walking, or closing never
 /// disturbs filters, sort, pagination, or the retained page.
@@ -52,6 +64,10 @@ final class RowDetailModelCache {
 struct RowDetailPanelView: View {
     @ObservedObject var viewModel: ExplorerViewModel
     let snapshot: ExplorerTableSnapshot
+    /// Passed from the shell because the cell inspector is a sibling sheet.
+    /// Keeping this as a value also lets SwiftUI reinstall the monitor when
+    /// the sheet changes presentation state.
+    let cellInspectorPresented: Bool
 
     @State private var keyMonitor: Any?
     @State private var modelCache = RowDetailModelCache()
@@ -99,6 +115,9 @@ struct RowDetailPanelView: View {
             installKeyMonitor()
             Task { await viewModel.resolveTruncatedRowDetailFields() }
         }
+        .onChange(of: cellInspectorPresented) { _, _ in
+            installKeyMonitor()
+        }
         .onDisappear {
             if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
             keyMonitor = nil
@@ -128,7 +147,6 @@ struct RowDetailPanelView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .keyboardShortcut(.escape, modifiers: [])
             .help("Close row detail")
             .accessibilityIdentifier("row-detail-close")
         }
@@ -171,8 +189,10 @@ struct RowDetailPanelView: View {
 
     /// Arrows and Escape must win over the scroll view's default handling, so
     /// they run through a local event monitor while the panel is presented.
-    /// Sheets run modal loops that already block this monitor; the palette is
-    /// a plain overlay, so it needs the explicit guard.
+    /// A sibling sheet does not remove this monitor from the window's event
+    /// path, therefore Escape is explicitly forwarded while the cell
+    /// inspector is presented. The sheet then dismisses itself, and a later
+    /// Escape reaches the panel.
     private func installKeyMonitor() {
         // onAppear can run again for the same identity (for example after a
         // parent re-layout). Removing any previous monitor first keeps a
@@ -189,9 +209,22 @@ struct RowDetailPanelView: View {
             case 126: // up arrow
                 viewModel.walkRowDetail(by: -1)
                 return nil
-            case 53: // escape — the keyboardShortcut on close also fires; keep for safety
-                viewModel.closeRowDetail()
-                return nil
+            case 53: // escape
+                switch RowDetailEscapeTarget.resolve(
+                    cellInspectorPresented: cellInspectorPresented,
+                    rowDetailPresented: viewModel.rowDetailRowIndex != nil
+                ) {
+                case .cellInspector:
+                    // Let the presented sheet's cancel action consume this
+                    // event. Returning it is important: swallowing it here
+                    // would leave the modal open while the panel closes.
+                    return event
+                case .rowDetail:
+                    viewModel.closeRowDetail()
+                    return nil
+                case .none:
+                    return event
+                }
             default:
                 return event
             }
