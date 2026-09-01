@@ -215,9 +215,12 @@ public struct DiagnosticsFilter: Sendable, Equatable {
 public struct DiagnosticsSummary: Sendable, Equatable {
     public let operationCount: Int
     public let queryCount: Int
+    public let successCount: Int
     public let failureCount: Int
+    public let timeoutCount: Int
     public let cancellationCount: Int
     public let totalRows: UInt64
+    public let columnsReturned: UInt64
     public let totalBytes: UInt64
     public let totalBytesAvailable: Bool
     public let cacheHits: Int
@@ -231,6 +234,7 @@ public struct DiagnosticsSummary: Sendable, Equatable {
     public let p50Nanoseconds: UInt64?
     public let p95Nanoseconds: UInt64?
     public let maxNanoseconds: UInt64?
+    public let operationCounts: [DiagnosticsOperationCount]
 
     /// Honest names for the two different populations represented by the
     /// recorder. The aliases above remain source-compatible with existing
@@ -243,9 +247,12 @@ public struct DiagnosticsSummary: Sendable, Equatable {
         if let aggregate {
             operationCount = Int(min(aggregate.eventCount, UInt64(Int.max)))
             queryCount = Int(min(aggregate.statementCount, UInt64(Int.max)))
+            successCount = Int(min(aggregate.successCount, UInt64(Int.max)))
             failureCount = Int(min(aggregate.errorCount + aggregate.timeoutCount, UInt64(Int.max)))
+            timeoutCount = Int(min(aggregate.timeoutCount, UInt64(Int.max)))
             cancellationCount = Int(min(aggregate.cancelledCount, UInt64(Int.max)))
             totalRows = aggregate.rowsReturned
+            columnsReturned = aggregate.columnsReturned
             totalBytes = aggregate.bytesReturned ?? events.compactMap(\.bytesReturned).reduce(0, &+)
             cacheHits = Int(min(aggregate.cacheHits, UInt64(Int.max)))
             cacheMisses = Int(min(aggregate.cacheMisses, UInt64(Int.max)))
@@ -262,14 +269,18 @@ public struct DiagnosticsSummary: Sendable, Equatable {
             p50Nanoseconds = aggregate.p50DurationNanoseconds
             p95Nanoseconds = aggregate.p95DurationNanoseconds
             maxNanoseconds = aggregate.maximumDurationNanoseconds
+            operationCounts = Self.stableOperationCounts(aggregate.operationCounts)
             return
         }
 
         operationCount = events.count
         queryCount = events.filter(\.isSQLStatement).count
+        successCount = events.filter { $0.outcome == .success }.count
         failureCount = events.filter { $0.outcome == .failure || $0.outcome == .timeout }.count
+        timeoutCount = events.filter { $0.outcome == .timeout }.count
         cancellationCount = events.filter { $0.outcome == .cancelled }.count
         totalRows = events.compactMap(\.rowsReturned).reduce(0, &+)
+        columnsReturned = events.compactMap(\.columnsReturned).reduce(0, &+)
         totalBytes = events.compactMap(\.bytesReturned).reduce(0, &+)
         totalBytesAvailable = events.contains { $0.bytesReturned != nil }
         cacheHits = events.filter { $0.cache == .hit || $0.cache == .retainedSnapshot }.count
@@ -285,6 +296,24 @@ public struct DiagnosticsSummary: Sendable, Equatable {
         p50Nanoseconds = Self.percentile(durations, percentage: 50)
         p95Nanoseconds = Self.percentile(durations, percentage: 95)
         maxNanoseconds = durations.last
+        operationCounts = Self.operationCounts(from: events)
+    }
+
+    private static func operationCounts(from events: [DiagnosticsEvent]) -> [DiagnosticsOperationCount] {
+        let counts = events.reduce(into: [String: UInt64]()) { counts, event in
+            counts[event.operation.rawValue, default: 0] &+= 1
+        }
+        return counts.map { DiagnosticsOperationCount(operation: $0.key, count: $0.value) }
+            .sorted { $0.operation < $1.operation }
+    }
+
+    private static func stableOperationCounts(_ counts: [DiagnosticsOperationCount]) -> [DiagnosticsOperationCount] {
+        counts.sorted { lhs, rhs in
+            if lhs.operation == rhs.operation {
+                return lhs.count < rhs.count
+            }
+            return lhs.operation < rhs.operation
+        }
     }
 
     private static func percentile(_ values: [UInt64], percentage: Int) -> UInt64? {

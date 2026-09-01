@@ -157,6 +157,7 @@ final class DiagnosticsSummaryTests: XCTestCase {
             retainedBytes: 8_000,
             droppedEvents: 500,
             statementCount: 2_500,
+            successCount: 2_491,
             errorCount: 4,
             timeoutCount: 2,
             cancelledCount: 3,
@@ -179,11 +180,47 @@ final class DiagnosticsSummaryTests: XCTestCase {
         XCTAssertEqual(summary.retainedEventCount, 2_500)
         XCTAssertEqual(summary.statementCount, 2_500)
         XCTAssertEqual(summary.queryCount, 2_500)
+        XCTAssertEqual(summary.successCount, 2_491)
         XCTAssertEqual(summary.failureCount, 6)
+        XCTAssertEqual(summary.timeoutCount, 2)
         XCTAssertEqual(summary.cacheHits, 2_000)
         XCTAssertEqual(summary.cacheEvictions, 7)
         XCTAssertEqual(summary.poolAcquisitions, 2_500)
         XCTAssertEqual(summary.p95Nanoseconds, 90_000_000)
+        XCTAssertEqual(summary.columnsReturned, 12_000)
+        XCTAssertEqual(summary.operationCounts, aggregate.operationCounts)
+    }
+
+    func testEventOnlySummaryPreservesOutcomesColumnsAndStableOperationMix() {
+        func event(_ id: UInt64, operation: DiagnosticsOperationKind, outcome: DiagnosticsOutcome, columns: UInt64) -> DiagnosticsEvent {
+            DiagnosticsEvent(
+                id: id,
+                operation: operation,
+                durationNanoseconds: id,
+                outcome: outcome,
+                columnsReturned: columns,
+                sql: "SELECT 1"
+            )
+        }
+
+        let events = [
+            event(1, operation: .query, outcome: .success, columns: 3),
+            event(2, operation: .browse, outcome: .timeout, columns: 2),
+            event(3, operation: .query, outcome: .failure, columns: 1),
+            event(4, operation: .cache, outcome: .cancelled, columns: 0)
+        ]
+        let summary = DiagnosticsSummary(events: events)
+        let reorderedSummary = DiagnosticsSummary(events: events.reversed())
+
+        XCTAssertEqual(summary.successCount, 1)
+        XCTAssertEqual(summary.timeoutCount, 1)
+        XCTAssertEqual(summary.columnsReturned, 6)
+        XCTAssertEqual(summary.operationCounts, [
+            DiagnosticsOperationCount(operation: "browse", count: 1),
+            DiagnosticsOperationCount(operation: "cache", count: 1),
+            DiagnosticsOperationCount(operation: "query", count: 2)
+        ])
+        XCTAssertEqual(summary.operationCounts, reorderedSummary.operationCounts)
     }
 
     func testUnknownAggregateBytesAreNotPresentedAsKnownZero() {

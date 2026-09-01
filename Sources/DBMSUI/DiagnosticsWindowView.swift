@@ -187,10 +187,22 @@ public struct DiagnosticsWindowView: View {
                     systemImage: "speedometer"
                 )
                 DiagnosticsMetricCard(
-                    title: "Rows / bytes",
-                    value: "\(summary.totalRows.formatted()) / \(totalBytes)",
-                    detail: "bytes shown only when reported",
+                    title: "Rows / columns",
+                    value: "\(summary.totalRows.formatted()) / \(summary.columnsReturned.formatted())",
+                    detail: "\(totalBytes) total bytes",
                     systemImage: "arrow.down.doc"
+                )
+                DiagnosticsMetricCard(
+                    title: "Outcomes",
+                    value: "\(summary.successCount.formatted()) successes",
+                    detail: "\(summary.failureCount.formatted()) failed · \(summary.timeoutCount.formatted()) timed out · \(summary.cancellationCount.formatted()) cancelled",
+                    systemImage: "checkmark.circle"
+                )
+                DiagnosticsMetricCard(
+                    title: "Operation mix",
+                    value: summary.operationCounts.isEmpty ? "—" : "\(summary.operationCounts.count) kinds",
+                    detail: operationMixDetail(summary.operationCounts),
+                    systemImage: "chart.bar.xaxis"
                 )
                 DiagnosticsMetricCard(
                     title: "Cache",
@@ -216,6 +228,13 @@ public struct DiagnosticsWindowView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Diagnostics summary")
+    }
+
+    private func operationMixDetail(_ counts: [DiagnosticsOperationCount]) -> String {
+        guard !counts.isEmpty else { return "operation mix unavailable" }
+        let visible = counts.prefix(3).map { "\($0.operation) \($0.count.formatted())" }.joined(separator: " · ")
+        let remaining = counts.count - min(counts.count, 3)
+        return remaining > 0 ? "\(visible) · +\(remaining) more" : visible
     }
 
     private var timeline: some View {
