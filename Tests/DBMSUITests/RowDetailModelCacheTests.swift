@@ -72,7 +72,7 @@ final class RowDetailModelCacheTests: XCTestCase {
         var renderCalls = 0
         let renderer: RowDetailModel.TimestampRenderer = { _, _ in
             renderCalls += 1
-            return "rendered"
+            return .init(text: "rendered")
         }
 
         _ = cache.model(snapshot: snapshot, rowIndex: 0, timestampRenderer: renderer)

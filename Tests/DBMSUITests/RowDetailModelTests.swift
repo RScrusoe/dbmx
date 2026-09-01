@@ -125,6 +125,44 @@ final class RowDetailModelTests: XCTestCase {
         return field
     }
 
+    // MARK: Column filter
+
+    private func filterModel() -> RowDetailModel {
+        try! XCTUnwrap(RowDetailModel.build(snapshot: makeSnapshot(columns: allKindColumns, cells: [allKindRow]), rowIndex: 0))
+    }
+
+    func testFieldFilterWithBlankQueryKeepsEveryFieldInOrder() {
+        let model = filterModel()
+        XCTAssertEqual(RowDetailModel.fields(model.fields, matching: ""), model.fields)
+        XCTAssertEqual(RowDetailModel.fields(model.fields, matching: "   \n "), model.fields, "whitespace-only queries count as blank")
+    }
+
+    func testFieldFilterMatchesColumnNamesCaseInsensitivelyAsSubstring() {
+        let model = filterModel()
+
+        XCTAssertEqual(
+            RowDetailModel.fields(model.fields, matching: "CREATED").map(\.columnName),
+            ["created_at"],
+            "uppercase queries match lowercase column names"
+        )
+        XCTAssertEqual(
+            RowDetailModel.fields(model.fields, matching: "taken").map(\.columnName),
+            ["taken_on"]
+        )
+    }
+
+    func testFieldFilterWithNoMatchesReturnsEmpty() {
+        let model = filterModel()
+        XCTAssertTrue(RowDetailModel.fields(model.fields, matching: "zzz_nothing").isEmpty)
+    }
+
+    func testFieldFilterPreservesOriginalFieldOrder() {
+        let model = filterModel()
+        let allNames = model.fields.map(\.columnName)
+        let filteredNames = RowDetailModel.fields(model.fields, matching: "_").map(\.columnName)
+        XCTAssertEqual(filteredNames, allNames.filter { $0.contains("_") })
+    }
+
     func testNullFieldRendersEmDashAndCopiesSQLNULL() {
         let snapshot = makeSnapshot(columns: [ExplorerColumn(name: "missing", type: "VARCHAR(50)", isNullable: true)], cells: [[.null]])
         let model = try! XCTUnwrap(RowDetailModel.build(snapshot: snapshot, rowIndex: 0))
@@ -185,17 +223,19 @@ final class RowDetailModelTests: XCTestCase {
         let renderedModel = try! XCTUnwrap(RowDetailModel.build(snapshot: snapshot, rowIndex: 0) { cell, column in
             guard column.name == "created_at" else { return nil }
             guard case let .dateTime(value) = cell else { return nil }
-            return value == raw ? rewritten : nil
+            return value == raw ? .init(text: rewritten, modeLabel: "Local") : nil
         })
         let createdAt = field(named: "created_at", in: renderedModel)
         XCTAssertEqual(createdAt.renderedText, rewritten)
         XCTAssertEqual(createdAt.secondaryText, raw)
+        XCTAssertEqual(createdAt.timestampModeLabel, "Local")
         XCTAssertEqual(createdAt.copyValue, raw)
 
         let rawModeModel = try! XCTUnwrap(RowDetailModel.build(snapshot: snapshot, rowIndex: 0) { _, _ in nil })
         let rawCreatedAt = field(named: "created_at", in: rawModeModel)
         XCTAssertEqual(rawCreatedAt.renderedText, raw)
         XCTAssertNil(rawCreatedAt.secondaryText)
+        XCTAssertNil(rawCreatedAt.timestampModeLabel)
 
         let dateField = field(named: "taken_on", in: rawModeModel)
         XCTAssertEqual(dateField.renderedText, "2024-01-02")

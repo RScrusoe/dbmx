@@ -118,6 +118,109 @@ final class RowDetailViewModelTests: XCTestCase {
         XCTAssertNil(fixture.viewModel.rowDetailRowIndex)
     }
 
+    func testClearingSelectionKeepsPanelOpenUntilExplicitClose() async {
+        let fixture = await makeFixture()
+        fixture.viewModel.updateRowDetail(for: [0])
+        XCTAssertEqual(fixture.viewModel.rowDetailRowIndex, 0)
+
+        fixture.viewModel.updateRowDetail(for: [])
+        await settle()
+
+        XCTAssertEqual(fixture.viewModel.rowDetailRowIndex, 0, "deselecting rows must not close the docked panel")
+
+        fixture.viewModel.closeRowDetail()
+        XCTAssertNil(fixture.viewModel.rowDetailRowIndex, "only the explicit close dismisses the panel")
+    }
+
+    func testMultiSelectionKeepsPanelContentUnchanged() async {
+        let fixture = await makeFixture()
+        fixture.viewModel.updateRowDetail(for: [0])
+        XCTAssertEqual(fixture.viewModel.rowDetailRowIndex, 0)
+
+        fixture.viewModel.updateRowDetail(for: [0, 1])
+        XCTAssertEqual(fixture.viewModel.rowDetailRowIndex, 0, "multi-selection must not retarget or close the panel")
+    }
+
+    func testSingleSelectionRetargetsPanelContent() async {
+        let fixture = await makeFixture()
+        fixture.viewModel.updateRowDetail(for: [0])
+        XCTAssertEqual(fixture.viewModel.rowDetailRowIndex, 0)
+
+        fixture.viewModel.updateRowDetail(for: [1])
+        XCTAssertEqual(fixture.viewModel.rowDetailRowIndex, 1)
+        XCTAssertTrue(fixture.viewModel.rowDetailResolvedCellValues.isEmpty, "retargeting drops the previous row's resolutions")
+    }
+
+    func testSingleSelectionOpensPanelWhenClosed() async {
+        let fixture = await makeFixture()
+        XCTAssertNil(fixture.viewModel.rowDetailRowIndex)
+
+        fixture.viewModel.updateRowDetail(for: [1])
+        XCTAssertEqual(fixture.viewModel.rowDetailRowIndex, 1)
+    }
+
+    func testPanelWidthDefaultsToFractionOfContainerClampedToBounds() {
+        let viewModel = makeIdleViewModel()
+        XCTAssertNil(viewModel.rowDetailPanelWidth, "no user width until the divider is dragged")
+
+        XCTAssertEqual(
+            viewModel.resolvedRowDetailPanelWidth(containerWidth: 1000),
+            280,
+            "18% of 1000 sits below the minimum and clamps up to it"
+        )
+        XCTAssertEqual(viewModel.resolvedRowDetailPanelWidth(containerWidth: 2000), 360)
+        XCTAssertEqual(
+            viewModel.resolvedRowDetailPanelWidth(containerWidth: 4000),
+            520,
+            "18% of 4000 sits above the maximum and clamps down to it"
+        )
+    }
+
+    func testSetPanelWidthClampsToBounds() {
+        let viewModel = makeIdleViewModel()
+
+        viewModel.setRowDetailPanelWidth(100)
+        XCTAssertEqual(viewModel.resolvedRowDetailPanelWidth(containerWidth: 2000), 280)
+
+        viewModel.setRowDetailPanelWidth(900)
+        XCTAssertEqual(viewModel.resolvedRowDetailPanelWidth(containerWidth: 2000), 520)
+
+        viewModel.setRowDetailPanelWidth(400)
+        XCTAssertEqual(viewModel.resolvedRowDetailPanelWidth(containerWidth: 2000), 400)
+    }
+
+    func testUserPanelWidthOverridesFractionAndPersistsAcrossTables() async {
+        let fixture = await makeFixture()
+        fixture.viewModel.setRowDetailPanelWidth(450)
+
+        fixture.viewModel.select(table: otherTable)
+        await settle()
+
+        XCTAssertEqual(
+            fixture.viewModel.resolvedRowDetailPanelWidth(containerWidth: 4000),
+            450,
+            "the dragged width must survive table switches instead of falling back to the fraction default"
+        )
+    }
+
+    func testColumnFilterSurvivesRowWalkButResetsWithContextChange() async {
+        let fixture = await makeFixture()
+        fixture.viewModel.updateRowDetail(for: [0])
+        fixture.viewModel.rowDetailColumnFilter = "time"
+
+        fixture.viewModel.walkRowDetail(by: 1)
+        XCTAssertEqual(fixture.viewModel.rowDetailColumnFilter, "time", "walking rows must keep the filter")
+
+        fixture.viewModel.nextPage()
+        await settle()
+        XCTAssertEqual(fixture.viewModel.rowDetailColumnFilter, "", "a new page context clears the filter")
+
+        fixture.viewModel.rowDetailColumnFilter = "id"
+        fixture.viewModel.select(table: otherTable)
+        await settle()
+        XCTAssertEqual(fixture.viewModel.rowDetailColumnFilter, "", "a table switch clears the filter")
+    }
+
     func testResolveReadsExactlyOneFullCellWithPrimaryKeyTargeting() async {
         let fixture = await makeFixture()
         fixture.viewModel.openRowDetail(at: 0)
@@ -274,6 +377,25 @@ final class RowDetailViewModelTests: XCTestCase {
         XCTAssertEqual(fixture.viewModel.filterRows, filterRowsBefore)
         XCTAssertEqual(fixture.viewModel.sortColumn, "")
         XCTAssertEqual(fixture.viewModel.loadedSnapshot?.offset, 0)
+    }
+
+    private func makeIdleViewModel() -> ExplorerViewModel {
+        let table = self.table
+        let emptyPage = ExplorerTableSnapshot(table: table, columns: [], cells: [], offset: 0, hasMore: false)
+        let client = GeneratedExplorerClient(operations: .init(
+            profiles: { [] },
+            save: { _ in throw ExplorerClientError.bindingsUnavailable },
+            delete: { _ in },
+            test: { _ in },
+            searchDatabases: { _, _, _ in .init(items: [], hasMore: false) },
+            resolveDatabase: { _, _ in nil },
+            tables: { _, _ in .init(items: [], hasMore: false) },
+            browse: { _, _, _ in emptyPage },
+            browseInSession: { _, _, _, _ in emptyPage },
+            updateCell: { _, _, _ in },
+            readCell: { _, _, _, _ in nil }
+        ))
+        return ExplorerViewModel(client: client)
     }
 
     private func settle() async {

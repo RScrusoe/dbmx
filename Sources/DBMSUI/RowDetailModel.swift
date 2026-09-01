@@ -8,6 +8,18 @@ public enum RowDetailFieldTint: Equatable, Sendable {
     case negative
 }
 
+/// Display-mode rendering of one datetime cell plus the mode label shown
+/// beside the rewritten primary text, so interpreted vs raw stays obvious.
+public struct RenderedTimestamp: Equatable, Sendable {
+    public let text: String
+    public let modeLabel: String?
+
+    public init(text: String, modeLabel: String? = nil) {
+        self.text = text
+        self.modeLabel = modeLabel
+    }
+}
+
 /// One column of the inspected row, already resolved into presentation-ready
 /// values. The panel renders this directly; building it never touches a view
 /// or the database.
@@ -32,6 +44,7 @@ public struct RowDetailField: Identifiable, Equatable, Sendable {
     /// True while only the bounded preview is known and resolution has not
     /// produced (or failed to produce) the complete value yet.
     public let isTruncatedPreview: Bool
+    public let timestampModeLabel: String?
     public let copyValue: String
 }
 
@@ -50,7 +63,7 @@ public struct RowDetailModel: Equatable, Sendable {
 
     /// Returns nil for non-datetime cells; a non-nil result replaces the raw
     /// display text as the field's primary rendering (F-039 modes).
-    public typealias TimestampRenderer = (ExplorerTableCell, ExplorerColumn) -> String?
+    public typealias TimestampRenderer = (ExplorerTableCell, ExplorerColumn) -> RenderedTimestamp?
 
     public static func build(
         snapshot: ExplorerTableSnapshot,
@@ -91,6 +104,14 @@ public struct RowDetailModel: Equatable, Sendable {
     public static func previousRowIndex(before index: Int, rowCount: Int) -> Int? {
         guard rowCount > 0 else { return nil }
         return max(min(index, rowCount - 1) - 1, 0)
+    }
+
+    /// Case-insensitive substring filter over column names. A blank query
+    /// keeps every field so the panel's empty state is always "all columns".
+    public static func fields(_ fields: [RowDetailField], matching query: String) -> [RowDetailField] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return fields }
+        return fields.filter { $0.columnName.localizedCaseInsensitiveContains(trimmed) }
     }
 
     /// `TableRowExporter.render` always emits a top-level array; the header
@@ -146,7 +167,8 @@ public struct RowDetailModel: Equatable, Sendable {
             isJSONTreeEligible: Bool = false,
             jsonTreeRoot: RowDetailJSONValue? = nil,
             copyValue: String,
-            isTruncatedPreview: Bool = false
+            isTruncatedPreview: Bool = false,
+            timestampModeLabel: String? = nil
         ) -> RowDetailField {
             RowDetailField(
                 id: index,
@@ -162,6 +184,7 @@ public struct RowDetailModel: Equatable, Sendable {
                 isJSONTreeEligible: isJSONTreeEligible,
                 jsonTreeRoot: jsonTreeRoot,
                 isTruncatedPreview: isTruncatedPreview,
+                timestampModeLabel: timestampModeLabel,
                 copyValue: copyValue
             )
         }
@@ -193,11 +216,13 @@ public struct RowDetailModel: Equatable, Sendable {
             )
 
         case let .date(raw), let .dateTime(raw), let .time(raw):
-            let rendered = timestampRenderer(cell, column) ?? raw
+            let rendered = timestampRenderer(cell, column)
+            let isRewritten = rendered?.text != nil && rendered?.text != raw
             return makeField(
-                renderedText: rendered,
-                secondaryText: rendered == raw ? nil : raw,
-                copyValue: raw
+                renderedText: rendered?.text ?? raw,
+                secondaryText: isRewritten ? raw : nil,
+                copyValue: raw,
+                timestampModeLabel: isRewritten ? rendered?.modeLabel : nil
             )
 
         case let .text(preview, truncated), let .json(preview, truncated):

@@ -45,6 +45,9 @@ final class RowDetailModelCache {
     }
 }
 
+/// The row panel and the cell inspector share the window's key-event path.
+/// Resolve Escape explicitly so a modal presented above the panel gets the
+/// first dismissal, while a later Escape can close the panel itself.
 enum RowDetailEscapeTarget: Equatable {
     case cellInspector
     case rowDetail
@@ -57,9 +60,9 @@ enum RowDetailEscapeTarget: Equatable {
     }
 }
 
-/// Right-hand slide-in inspector for one retained snapshot row. Purely an
-/// overlay on the browse branch: presenting, walking, or closing never
-/// disturbs filters, sort, pagination, or the retained page.
+/// Right-hand docked inspector for one retained snapshot row. It takes real
+/// layout space beside the grid, and once opened it persists for the table
+/// view until explicitly closed; row selection only changes its content.
 @MainActor
 struct RowDetailPanelView: View {
     @ObservedObject var viewModel: ExplorerViewModel
@@ -75,12 +78,12 @@ struct RowDetailPanelView: View {
     var body: some View {
         Group {
             if let rowIndex = viewModel.rowDetailRowIndex {
-                content(rowIndex: rowIndex)
+                panelContent(rowIndex: rowIndex)
             }
         }
     }
 
-    private func content(rowIndex: Int) -> some View {
+    private func panelContent(rowIndex: Int) -> some View {
         Group {
             if let model = modelCache.model(
                 snapshot: snapshot,
@@ -89,38 +92,41 @@ struct RowDetailPanelView: View {
                 displayGeneration: viewModel.timestampDisplayGeneration,
                 timestampRenderer: timestampRenderer
             ) {
+                let visibleFields = RowDetailModel.fields(model.fields, matching: viewModel.rowDetailColumnFilter)
                 VStack(spacing: 0) {
                     header(model: model)
                     Divider()
-                    fieldList(model: model)
+                    filterField(total: model.fields.count, visibleCount: visibleFields.count)
+                    Divider()
+                    if visibleFields.isEmpty {
+                        emptyFilterResult
+                    } else {
+                        fieldList(fields: visibleFields)
+                    }
                     Divider()
                     footer
                 }
-                .frame(width: 360)
-                .frame(maxHeight: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(.bar)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(Color.secondary.opacity(0.35))
-                }
-                .shadow(color: .black.opacity(0.18), radius: 14, y: 4)
                 .accessibilityIdentifier("row-detail-panel")
+                .onAppear {
+                    installKeyMonitor()
+                    Task { await viewModel.resolveTruncatedRowDetailFields() }
+                }
+                .onChange(of: viewModel.rowDetailRowIndex) { _, _ in
+                    Task { await viewModel.resolveTruncatedRowDetailFields() }
+                }
+                .onChange(of: cellInspectorPresented) { _, _ in
+                    // The local monitor is installed while the panel is
+                    // visible, so refresh its captured presentation state as
+                    // the sibling cell sheet opens or dismisses.
+                    installKeyMonitor()
+                }
+                .onDisappear {
+                    if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+                    keyMonitor = nil
+                }
             }
-        }
-        // Per-row UI state (tree toggles, disclosure state, scroll position)
-        // resets with the row so a walk always lands on a clean view.
-        .id(rowIndex)
-        .onAppear {
-            installKeyMonitor()
-            Task { await viewModel.resolveTruncatedRowDetailFields() }
-        }
-        .onChange(of: cellInspectorPresented) { _, _ in
-            installKeyMonitor()
-        }
-        .onDisappear {
-            if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
-            keyMonitor = nil
         }
     }
 
@@ -154,16 +160,56 @@ struct RowDetailPanelView: View {
         .padding(.vertical, 10)
     }
 
-    private func fieldList(model: RowDetailModel) -> some View {
+    private func filterField(total: Int, visibleCount: Int) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+            TextField("Filter columns", text: $viewModel.rowDetailColumnFilter)
+                .textFieldStyle(.plain)
+                .font(.caption)
+                .accessibilityIdentifier("row-detail-filter")
+            if !viewModel.rowDetailColumnFilter.isEmpty {
+                Text("\(visibleCount) of \(total)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                Button {
+                    viewModel.rowDetailColumnFilter = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Clear column filter")
+                .accessibilityIdentifier("row-detail-filter-clear")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+    }
+
+    private var emptyFilterResult: some View {
+        Text("No columns match")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func fieldList(fields: [RowDetailField]) -> some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 6) {
-                ForEach(model.fields) { field in
+            LazyVStack(alignment: .leading, spacing: 8) {
+                ForEach(fields) { field in
                     RowDetailFieldView(field: field)
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.vertical, 10)
         }
+        // Per-row UI state (tree toggles, disclosure state, scroll position)
+        // resets with the row so a walk always lands on a clean view. The
+        // filter field above deliberately sits outside this identity so the
+        // query and its focus survive row walks.
+        .id(viewModel.rowDetailRowIndex)
     }
 
     private var footer: some View {
@@ -231,7 +277,7 @@ struct RowDetailPanelView: View {
         }
     }
 
-    private func timestampRenderer(_ cell: ExplorerTableCell, _ column: ExplorerColumn) -> String? {
+    private func timestampRenderer(_ cell: ExplorerTableCell, _ column: ExplorerColumn) -> RenderedTimestamp? {
         guard
             let table = viewModel.loadedSnapshot?.table,
             let kind = TimestampFormatter.kind(ofColumnType: column.type),
@@ -242,12 +288,13 @@ struct RowDetailPanelView: View {
             forColumn: column.name,
             ofTable: table
         )
-        return TimestampFormatter().render(
+        let text = TimestampFormatter().render(
             cell: cell,
             columnKind: kind,
             interpretation: interpretation,
             mode: mode
         )
+        return .init(text: text, modeLabel: mode.displayName)
     }
 
     private func copyRowAsJSON(_ model: RowDetailModel) {
@@ -272,14 +319,18 @@ private struct RowDetailFieldView: View {
     @State private var collapsedPaths: Set<String> = []
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             headerRow
             valueArea
             captionArea
         }
-        .padding(8)
+        .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+        .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color.primary.opacity(0.07))
+        }
         .accessibilityIdentifier("row-detail-field-\(field.id)")
     }
 
@@ -287,6 +338,7 @@ private struct RowDetailFieldView: View {
         HStack(spacing: 6) {
             Text(field.columnName)
                 .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
             if field.isPrimaryKey {
@@ -297,6 +349,11 @@ private struct RowDetailFieldView: View {
                     .background(Color.accentColor.opacity(0.14), in: Capsule())
                     .foregroundStyle(Color.accentColor)
             }
+            Text(field.columnType)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+                .truncationMode(.tail)
             Spacer(minLength: 4)
             if field.isJSONTreeEligible {
                 Picker("Rendering", selection: $showsTree) {
@@ -309,10 +366,11 @@ private struct RowDetailFieldView: View {
                 .fixedSize()
                 .help("Toggle tree rendering")
             }
-            CopyButton(accessibilityLabel: "Copy raw canonical value") {
+            CopyButton(accessibilityLabel: "Copy raw database value") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(field.copyValue, forType: .string)
             }
+            .help("Copies the raw database value")
         }
     }
 
@@ -326,14 +384,24 @@ private struct RowDetailFieldView: View {
                     .fill(tint == .positive ? Color.green : Color.red)
                     .frame(width: 7, height: 7)
                 Text(field.renderedText)
-                    .font(.caption.weight(.medium).monospaced())
+                    .font(.callout.weight(.medium).monospaced())
             }
         } else {
-            Text(field.renderedText)
-                .font(field.usesMonospacedDigits ? .caption.monospaced() : .caption)
-                .foregroundStyle(field.isNull ? Color.secondary : Color.primary)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 6) {
+                if let modeLabel = field.timestampModeLabel {
+                    Text(modeLabel.uppercased())
+                        .font(.caption2.weight(.semibold).monospaced())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 3))
+                }
+                Text(field.renderedText)
+                    .font(.callout.monospaced())
+                    .foregroundStyle(field.isNull ? Color.secondary : Color.primary)
+                    .textSelection(.enabled)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -342,12 +410,20 @@ private struct RowDetailFieldView: View {
         if field.secondaryText != nil || field.caption != nil || field.isTruncatedPreview {
             VStack(alignment: .leading, spacing: 2) {
                 if let secondary = field.secondaryText {
-                    Text(secondary)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    HStack(spacing: 6) {
+                        Text("DB")
+                            .font(.caption2.weight(.semibold).monospaced())
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 3))
+                        Text(secondary)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                 }
                 if let caption = field.caption {
                     Text(caption)
@@ -361,6 +437,43 @@ private struct RowDetailFieldView: View {
                 }
             }
         }
+    }
+}
+
+/// Draggable boundary between the grid and the docked row detail panel.
+/// Nothing re-renders while dragging: the new width is computed once from
+/// the total translation and applied on release.
+@MainActor
+struct RowDetailPanelDivider: View {
+    /// Signed width delta on release: positive means the user dragged left
+    /// and the panel should get wider.
+    let onDragCompleted: (CGFloat) -> Void
+
+    @GestureState private var isDragging = false
+    @State private var isHovering = false
+
+    var body: some View {
+        Rectangle()
+            .fill(.clear)
+            .frame(width: 7)
+            .contentShape(Rectangle())
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(Color.primary.opacity(isDragging || isHovering ? 0.35 : 0.12))
+                    .frame(width: 1)
+            }
+            .onHover { hovering in
+                isHovering = hovering
+                (hovering ? NSCursor.resizeLeftRight : NSCursor.arrow).set()
+            }
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .updating($isDragging) { _, state, _ in state = true }
+                    .onEnded { value in
+                        onDragCompleted(-value.translation.width)
+                    }
+            )
+            .accessibilityIdentifier("row-detail-divider")
     }
 }
 

@@ -141,6 +141,52 @@ final class SnapshotDiffTests: XCTestCase {
 
 @MainActor
 final class AutoRefreshLogicTests: XCTestCase {
+    @MainActor
+    private final class ManualScheduler: AutoRefreshScheduler, @unchecked Sendable {
+        final class CancellationBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+
+            var isCancelled: Bool { lock.withLock { value } }
+            func cancel() { lock.withLock { value = true } }
+        }
+
+        struct Entry {
+            let interval: AutoRefreshInterval
+            let action: @MainActor () -> Void
+            let cancellation: CancellationBox
+        }
+
+        private(set) var entries: [Int: Entry] = [:]
+        private var nextID = 0
+
+        func schedule(
+            interval: AutoRefreshInterval,
+            action: @escaping @MainActor () -> Void
+        ) -> AutoRefreshTimerHandle {
+            let id = nextID
+            nextID += 1
+            let cancellation = CancellationBox()
+            entries[id] = Entry(interval: interval, action: action, cancellation: cancellation)
+            return AutoRefreshTimerHandle { cancellation.cancel() }
+        }
+
+        var scheduledIntervals: [AutoRefreshInterval] {
+            entries.values.map(\.interval).sorted { $0.rawValue < $1.rawValue }
+        }
+
+        func fire(id: Int) {
+            guard let entry = entries[id], !entry.cancellation.isCancelled else { return }
+            entry.action()
+        }
+
+        func fireAllIncludingCancelled() {
+            for entry in entries.values { entry.action() }
+        }
+
+        var latestID: Int? { entries.keys.max() }
+    }
+
     func testOffByDefaultAndNeverFiresWithoutInterval() {
         XCTAssertFalse(TableAutoRefresh().isActive)
         XCTAssertFalse(TableAutoRefresh().shouldFire)
@@ -185,11 +231,12 @@ final class AutoRefreshLogicTests: XCTestCase {
         let emptyDiff = SnapshotDiff(addedRowIndexes: IndexSet(), changedCells: [])
         XCTAssertEqual(viewModel.snapshotDiff, emptyDiff)
 
-        // Any filter change clears highlighting and resets auto-refresh off.
+        // Apply is a forced refresh but does not disable an interval the user
+        // explicitly enabled.
         viewModel.setAutoRefreshInterval(.fiveSeconds)
         viewModel.applyFilters()
         XCTAssertNil(viewModel.snapshotDiff)
-        XCTAssertNil(viewModel.autoRefresh.interval)
+        XCTAssertEqual(viewModel.autoRefresh.interval, .fiveSeconds)
     }
 
     /// Discarding highlighting takes effect synchronously: no matter what a
@@ -216,7 +263,7 @@ final class AutoRefreshLogicTests: XCTestCase {
         viewModel.applyFilters()
 
         XCTAssertNil(viewModel.snapshotDiff)
-        XCTAssertNil(viewModel.autoRefresh.interval)
+        XCTAssertEqual(viewModel.autoRefresh.interval, .fiveSeconds)
 
         try? await Task.sleep(for: .milliseconds(100))
         let emptyDiff = SnapshotDiff(addedRowIndexes: IndexSet(), changedCells: [])
@@ -224,6 +271,101 @@ final class AutoRefreshLogicTests: XCTestCase {
             viewModel.snapshotDiff == nil || viewModel.snapshotDiff == emptyDiff,
             "unexpected leftover highlight: \(String(describing: viewModel.snapshotDiff))"
         )
+        XCTAssertEqual(viewModel.autoRefresh.interval, .fiveSeconds)
+    }
+
+    func testTimerUsesSelectedIntervalAndAutomaticTickForcesBrowseRefresh() async {
+        let client = CellFilterFakeClient()
+        let scheduler = ManualScheduler()
+        let viewModel = ExplorerViewModel(client: client, autoRefreshScheduler: scheduler)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.profile)
+        viewModel.select(database: client.database)
+        try? await Task.sleep(for: .milliseconds(50))
+        guard let table = viewModel.filteredTables.first else { return XCTFail("expected table") }
+        viewModel.select(table: table)
+        try? await Task.sleep(for: .milliseconds(50))
+
+        for interval in AutoRefreshInterval.allCases {
+            viewModel.setAutoRefreshInterval(interval)
+            XCTAssertEqual(viewModel.autoRefresh.interval, interval)
+        }
+        guard let scheduleID = scheduler.latestID else { return XCTFail("expected timer") }
+        XCTAssertEqual(scheduler.entries[scheduler.latestID ?? -1]?.interval, .thirtySeconds)
+
+        let before = client.autoRefreshBrowseRecorder.all.count
+        scheduler.fire(id: scheduler.latestID ?? scheduleID)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(client.autoRefreshBrowseRecorder.all.count, before + 1)
+        XCTAssertEqual(client.autoRefreshBrowseRecorder.all.last, true)
+        XCTAssertEqual(viewModel.autoRefreshReloadCount, 1)
+    }
+
+    func testApplyFilterRemainsEnabledAndIsAlsoForcedRefresh() async {
+        let client = CellFilterFakeClient()
+        let scheduler = ManualScheduler()
+        let viewModel = ExplorerViewModel(client: client, autoRefreshScheduler: scheduler)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.profile)
+        viewModel.select(database: client.database)
+        try? await Task.sleep(for: .milliseconds(50))
+        guard let table = viewModel.filteredTables.first else { return XCTFail("expected table") }
+        viewModel.select(table: table)
+        try? await Task.sleep(for: .milliseconds(50))
+        viewModel.setAutoRefreshInterval(.tenSeconds)
+        let before = client.autoRefreshBrowseRecorder.all.count
+        viewModel.applyFilters()
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(viewModel.autoRefresh.interval, .tenSeconds)
+        XCTAssertEqual(client.autoRefreshBrowseRecorder.all.count, before + 1)
+        XCTAssertEqual(client.autoRefreshBrowseRecorder.all.last, true)
+    }
+
+    func testSuspendedTickKeepsIntervalAndResumesWithoutRescheduling() async {
+        let client = CellFilterFakeClient()
+        let scheduler = ManualScheduler()
+        let viewModel = ExplorerViewModel(client: client, autoRefreshScheduler: scheduler)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.profile)
+        viewModel.select(database: client.database)
+        try? await Task.sleep(for: .milliseconds(50))
+        guard let table = viewModel.filteredTables.first else { return XCTFail("expected table") }
+        viewModel.select(table: table)
+        try? await Task.sleep(for: .milliseconds(50))
+        viewModel.setAutoRefreshInterval(.fiveSeconds)
+        guard let scheduleID = scheduler.latestID else { return XCTFail("expected timer") }
+        let before = client.autoRefreshBrowseRecorder.all.count
+
+        viewModel.isWindowVisible = false
+        scheduler.fire(id: scheduleID)
+        XCTAssertEqual(client.autoRefreshBrowseRecorder.all.count, before)
+        XCTAssertEqual(viewModel.autoRefresh.interval, .fiveSeconds)
+
+        viewModel.isWindowVisible = true
+        scheduler.fire(id: scheduleID)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(client.autoRefreshBrowseRecorder.all.count, before + 1)
+    }
+
+    func testReplacingOrDisablingIntervalRejectsStaleTimerCallbacks() async {
+        let client = CellFilterFakeClient()
+        let scheduler = ManualScheduler()
+        let viewModel = ExplorerViewModel(client: client, autoRefreshScheduler: scheduler)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.profile)
+        viewModel.select(database: client.database)
+        try? await Task.sleep(for: .milliseconds(50))
+        guard let table = viewModel.filteredTables.first else { return XCTFail("expected table") }
+        viewModel.select(table: table)
+        try? await Task.sleep(for: .milliseconds(50))
+        viewModel.setAutoRefreshInterval(.fiveSeconds)
+        viewModel.setAutoRefreshInterval(.tenSeconds)
+        viewModel.setAutoRefreshInterval(nil)
+
+        scheduler.fireAllIncludingCancelled()
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(client.autoRefreshBrowseRecorder.all.last, false, "initial load is non-refresh")
+        XCTAssertEqual(viewModel.autoRefreshReloadCount, 0)
         XCTAssertNil(viewModel.autoRefresh.interval)
     }
 

@@ -12,7 +12,8 @@ public enum AutoRefreshInterval: Int, CaseIterable, Sendable, Identifiable, Equa
 
 /// Pure suspension logic for the per-table-workspace auto-refresh. The view
 /// model owns the timer; this type decides whether a tick may fire and what
-/// the toggle should display. Off by default, resets when filters change.
+/// the toggle should display. Off by default; explicit filter application is
+/// a forced refresh but does not discard an interval the user enabled.
 public struct TableAutoRefresh: Equatable {
     public var interval: AutoRefreshInterval?
     public var isCellEditorOpen: Bool
@@ -59,5 +60,53 @@ public struct TableAutoRefresh: Equatable {
         updated.hasUnappliedFilterEdits = hasUnappliedFilterEdits ?? self.hasUnappliedFilterEdits
         updated.isWindowVisible = isWindowVisible ?? self.isWindowVisible
         return updated
+    }
+}
+
+/// A cancellable handle returned by the auto-refresh scheduler. Keeping this
+/// as a tiny closure-backed value lets tests drive ticks deterministically
+/// without waiting on wall-clock time, while production still uses a sleeping
+/// task.
+struct AutoRefreshTimerHandle: Sendable {
+    private let cancellation: @Sendable () -> Void
+
+    init(cancellation: @escaping @Sendable () -> Void) {
+        self.cancellation = cancellation
+    }
+
+    func cancel() {
+        cancellation()
+    }
+}
+
+@MainActor
+protocol AutoRefreshScheduler {
+    func schedule(
+        interval: AutoRefreshInterval,
+        action: @escaping @MainActor () -> Void
+    ) -> AutoRefreshTimerHandle
+}
+
+/// The application scheduler. It deliberately invokes the refresh action on
+/// the main actor, where ExplorerViewModel owns its state, while the sleep
+/// itself suspends without blocking the UI thread.
+@MainActor
+struct TaskAutoRefreshScheduler: AutoRefreshScheduler {
+    func schedule(
+        interval: AutoRefreshInterval,
+        action: @escaping @MainActor () -> Void
+    ) -> AutoRefreshTimerHandle {
+        let task = Task { @MainActor in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(interval.rawValue) * 1_000_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                action()
+            }
+        }
+        return AutoRefreshTimerHandle(cancellation: { task.cancel() })
     }
 }

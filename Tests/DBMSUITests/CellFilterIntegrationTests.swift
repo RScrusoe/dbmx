@@ -3,6 +3,19 @@ import DBMSFFI
 import Foundation
 import XCTest
 
+final class AutoRefreshBrowseRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Bool] = []
+
+    func append(_ refresh: Bool) {
+        lock.withLock { values.append(refresh) }
+    }
+
+    var all: [Bool] {
+        lock.withLock { values }
+    }
+}
+
 /// Minimal client serving one table so filter application through the normal
 /// Apply path can be observed without a live database.
 struct CellFilterFakeClient: ExplorerClient {
@@ -12,6 +25,7 @@ struct CellFilterFakeClient: ExplorerClient {
     )
     let database = ExplorerDatabase(profileID: "profile-f", name: "tenant")
     var table: ExplorerTable { ExplorerTable(database: database, name: "events") }
+    let autoRefreshBrowseRecorder = AutoRefreshBrowseRecorder()
 
     func profiles() async throws -> [ExplorerProfile] { [profile] }
     func save(profile: ExplorerProfileDraft) async throws -> ExplorerProfile { self.profile }
@@ -26,7 +40,8 @@ struct CellFilterFakeClient: ExplorerClient {
     }
 
     func browse(table: ExplorerTable, request: ExplorerTableBrowseRequest, refresh: Bool) async throws -> ExplorerTableSnapshot {
-        ExplorerTableSnapshot(
+        autoRefreshBrowseRecorder.append(refresh)
+        return ExplorerTableSnapshot(
             table: table,
             columns: [
                 ExplorerColumn(name: "id", type: "BIGINT", isNullable: false, isPrimaryKey: true, columnKey: "PRI"),

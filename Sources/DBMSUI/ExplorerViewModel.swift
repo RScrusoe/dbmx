@@ -412,8 +412,19 @@ public final class ExplorerViewModel: ObservableObject {
     /// swap reused the identical browse request. Nil means "no highlighting".
     @Published public private(set) var snapshotDiff: SnapshotDiff?
     @Published public private(set) var autoRefresh = TableAutoRefresh() {
-        didSet { syncAutoRefreshTimer() }
+        didSet {
+            // Suspension flags (window visibility, editor/query state, draft
+            // filters) only gate a tick. They must not tear down and recreate
+            // the repeating timer; changing cadence is the only event that
+            // needs a new schedule.
+            guard oldValue.interval != autoRefresh.interval else { return }
+            syncAutoRefreshTimer()
+        }
     }
+    /// Increments only when an automatic tick actually starts an explicit
+    /// refresh. The shell uses this as a lightweight animation trigger so a
+    /// suspended tick is never presented as a completed reload.
+    @Published public private(set) var autoRefreshReloadCount = 0
     @Published public var isWindowVisible = true {
         didSet {
             guard autoRefresh.isWindowVisible != isWindowVisible else { return }
@@ -485,7 +496,12 @@ public final class ExplorerViewModel: ObservableObject {
         }
         retainedSnapshotRecency.removeAll { deadKeys.contains($0) }
     }
-    private var autoRefreshTimerTask: Task<Void, Never>?
+    private let autoRefreshScheduler: any AutoRefreshScheduler
+    private var autoRefreshTimer: AutoRefreshTimerHandle?
+    /// Invalidates a callback that was already queued when an interval was
+    /// replaced or switched off. Task cancellation alone cannot prevent such
+    /// a callback from reaching the main actor.
+    private var autoRefreshGeneration = 0
     @Published public private(set) var tableNavigationHistory = TableNavigationHistory()
     @Published public private(set) var quickConnects: [RecentQuickConnect] = []
     @Published public private(set) var quickConnectState: ExplorerQuickConnectState = .idle
@@ -515,6 +531,22 @@ public final class ExplorerViewModel: ObservableObject {
     }
 
     public init(client: any ExplorerClient) {
+        self.autoRefreshScheduler = TaskAutoRefreshScheduler()
+        self.client = client
+        let context = ExplorerContextViewModel(client: client)
+        contexts = [context]
+        activeContextID = context.id
+        selectedTable = nil
+        observeActiveContext()
+    }
+
+    /// Test seam for driving timer ticks without wall-clock sleeps. The
+    /// production initializer above always uses the real scheduler.
+    init(
+        client: any ExplorerClient,
+        autoRefreshScheduler: any AutoRefreshScheduler
+    ) {
+        self.autoRefreshScheduler = autoRefreshScheduler
         self.client = client
         let context = ExplorerContextViewModel(client: client)
         contexts = [context]
@@ -530,7 +562,7 @@ public final class ExplorerViewModel: ObservableObject {
         completeTableExportTask?.cancel()
         recentTablesSaveTask?.cancel()
         quickConnectSaveTask?.cancel()
-        autoRefreshTimerTask?.cancel()
+        autoRefreshTimer?.cancel()
         rowDetailResolutionTask?.cancel()
     }
 
@@ -1496,6 +1528,8 @@ public final class ExplorerViewModel: ObservableObject {
         let drafts = (try? preparedFiltersForSuspensionCheck()) ?? nil
         if drafts != activeFilters { return }
         guard autoRefresh.isWindowVisible, !autoRefresh.isCellEditorOpen, !autoRefresh.isQueryRunning else { return }
+        guard selectedTable != nil else { return }
+        autoRefreshReloadCount &+= 1
         refreshTable()
     }
 
@@ -1505,15 +1539,14 @@ public final class ExplorerViewModel: ObservableObject {
     }
 
     private func syncAutoRefreshTimer() {
-        autoRefreshTimerTask?.cancel()
+        autoRefreshGeneration &+= 1
+        let generation = autoRefreshGeneration
+        autoRefreshTimer?.cancel()
+        autoRefreshTimer = nil
         guard let interval = autoRefresh.interval else { return }
-        autoRefreshTimerTask = Task { [weak self] in
-            while !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds: UInt64(interval.rawValue) * 1_000_000_000) } catch { return }
-                await MainActor.run { [weak self] in
-                    self?.autoRefreshTick()
-                }
-            }
+        autoRefreshTimer = autoRefreshScheduler.schedule(interval: interval) { [weak self] in
+            guard let self, self.autoRefreshGeneration == generation else { return }
+            self.autoRefreshTick()
         }
     }
 
@@ -1537,10 +1570,10 @@ public final class ExplorerViewModel: ObservableObject {
         guard let filters = preparedFilters() else { return }
         activeFilters = filters
         filterValidationMessage = nil
-        // A filter change is a workspace change: diff highlighting clears and
-        // per-workspace auto-refresh resets to off.
+        // A filter change is a workspace change: diff highlighting clears.
+        // Apply is also an explicit user refresh, but it must not silently
+        // turn off an interval the user deliberately enabled.
         clearDiffHighlighting()
-        setAutoRefreshInterval(nil)
         // Apply is an explicit user request for current database truth, just
         // like Cmd-R. Even when the effective request is byte-for-byte the
         // same as the displayed page, do not serve that page from the
@@ -1710,6 +1743,47 @@ public final class ExplorerViewModel: ObservableObject {
         rowDetailRowIndex = nil
     }
 
+    /// Grid selection policy for the docked panel: a single selected row
+    /// opens or retargets it. Clearing or extending the selection never
+    /// closes it — only an explicit close (button or Esc) does.
+    public func updateRowDetail(for selectedIndexes: IndexSet) {
+        guard selectedIndexes.count == 1, let single = selectedIndexes.first else { return }
+        openRowDetail(at: single)
+    }
+
+    // MARK: Row detail panel sizing and column filter
+
+    public static let rowDetailPanelMinimumWidth: CGFloat = 280
+    public static let rowDetailPanelMaximumWidth: CGFloat = 520
+    /// Initial panel width as a fraction of the browse container until the
+    /// user drags the divider once.
+    public static let rowDetailPanelDefaultFraction: CGFloat = 0.18
+
+    /// Width the user set by dragging the divider. Nil falls back to the
+    /// fraction-of-container default. Deliberately carried across tables,
+    /// pages, and refreshes for the whole session.
+    @Published public private(set) var rowDetailPanelWidth: CGFloat?
+    /// Column-name filter text for the row detail panel. Context-scoped:
+    /// survives row walks, resets with the table/page context.
+    @Published public var rowDetailColumnFilter: String = ""
+
+    public func setRowDetailPanelWidth(_ width: CGFloat) {
+        rowDetailPanelWidth = Self.clampedRowDetailPanelWidth(width)
+    }
+
+    public static func clampedRowDetailPanelWidth(_ width: CGFloat) -> CGFloat {
+        min(max(width, rowDetailPanelMinimumWidth), rowDetailPanelMaximumWidth)
+    }
+
+    /// The user's dragged width when set; otherwise a fraction of the browse
+    /// container so the panel starts proportional to the window size.
+    public func resolvedRowDetailPanelWidth(containerWidth: CGFloat) -> CGFloat {
+        guard let rowDetailPanelWidth else {
+            return Self.clampedRowDetailPanelWidth(containerWidth * Self.rowDetailPanelDefaultFraction)
+        }
+        return rowDetailPanelWidth
+    }
+
     /// ↑↓ navigation within the retained page. Both ends clamp instead of
     /// wrapping so repeated presses settle on the first or last visible row.
     public func walkRowDetail(by delta: Int) {
@@ -1781,6 +1855,7 @@ public final class ExplorerViewModel: ObservableObject {
     private func resetRowDetailState() {
         cancelRowDetailResolution()
         rowDetailResolvedCellValues = [:]
+        rowDetailColumnFilter = ""
         rowDetailRowIndex = nil
     }
 

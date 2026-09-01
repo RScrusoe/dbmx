@@ -164,6 +164,7 @@ public struct NativeShellView: View {
     @StateObject private var viewModel: ExplorerViewModel
     @State private var isDatabaseChooserPresented = false
     @State private var selectedRowIndexes = IndexSet()
+    @State private var browseContainerWidth: CGFloat = 0
     @State private var tableDetailMode: TableDetailMode = .browse
     @State private var completeExportNotice: CompleteExportNotice?
     @State private var isLargeTableExportConfirmationPresented = false
@@ -176,6 +177,18 @@ public struct NativeShellView: View {
 
     public init(viewModel: @autoclosure @escaping () -> ExplorerViewModel) {
         _viewModel = StateObject(wrappedValue: viewModel())
+    }
+
+    /// Recent rows are the canonical presentation for tables already visited
+    /// in this database. Keeping those IDs out of the catalog section avoids
+    /// duplicate selection tags, which would make SwiftUI paint two blue
+    /// selections for one logical table.
+    static func catalogRowsExcludingRecent(
+        allTables: [ExplorerTable],
+        recentTables: [ExplorerTable]
+    ) -> [ExplorerTable] {
+        let recentIDs = Set(recentTables.map(\.id))
+        return allTables.filter { !recentIDs.contains($0.id) }
     }
 
     public var body: some View {
@@ -840,7 +853,13 @@ public struct NativeShellView: View {
                                 }
                             }
                             Section("All Tables") {
-                                ForEach(viewModel.filteredTables) { table in
+                                // A table can belong to both collections, but
+                                // rendering it twice gives SwiftUI two rows
+                                // with the same selection tag and highlights
+                                // both rows. Recent is the canonical visible
+                                // row; the catalog section contains only the
+                                // remaining tables.
+                                ForEach(tableCatalogRowsExcludingRecent) { table in
                                     tableRow(table)
                                 }
                             }
@@ -869,6 +888,13 @@ public struct NativeShellView: View {
                 Divider()
                 completeTableExportSection(for: table)
             }
+    }
+
+    private var tableCatalogRowsExcludingRecent: [ExplorerTable] {
+        Self.catalogRowsExcludingRecent(
+            allTables: viewModel.filteredTables,
+            recentTables: viewModel.recentTables
+        )
     }
 
     private var selectedTableBinding: Binding<String?> {
@@ -1007,75 +1033,78 @@ public struct NativeShellView: View {
                     if let retainedError = viewModel.retainedDataError {
                         retainedDataBanner(message: retainedError)
                     }
-                    ZStack(alignment: .top) {
-                        TableGridView(
-                        snapshot: TableGridSnapshot(snapshot: snapshot),
-                        sortColumn: viewModel.sortColumn,
-                        sortDirection: viewModel.sortDirection,
-                        onHeaderClick: { viewModel.cycleSort(column: $0) },
-                        onSelectionChange: { selectedIndexes in
-                            selectedRowIndexes = selectedIndexes
-                            if selectedIndexes.count == 1, let single = selectedIndexes.first {
-                                viewModel.openRowDetail(at: single)
-                            } else if selectedIndexes.isEmpty {
-                                viewModel.closeRowDetail()
-                            }
-                        },
-                        onContextMenu: { rows in
-                            makeExportContextMenu(snapshot: snapshot, selectedRows: rows)
-                        },
-                        selectedRows: selectedRowIndexes,
-                        onCellDoubleClick: { row, column in
-                            let hasPrimaryKey = snapshot.columns.contains(where: \.isPrimaryKey)
-                            let readOnly = !viewModel.isCellEditingAllowed || !hasPrimaryKey
-                            presentCellInspector(
-                                snapshot: snapshot,
-                                row: row,
-                                column: column,
-                                readOnly: readOnly,
-                                readOnlyMessage: !viewModel.isCellEditingAllowed
-                                    ? "Editing is disabled for this read-only connection."
-                                    : (hasPrimaryKey ? nil : "This table has no primary key, so editing is disabled.")
-                            )
-                        },
-                        onCellContextMenu: { row, column in
-                            makeCellContextMenu(snapshot: snapshot, row: row, column: column)
-                        },
-                        diff: viewModel.snapshotDiff,
-                        displayTextOverride: { column, cell in
-                            (timestampPlans[safe: column] ?? nil)?.render(cell)
-                        },
-                        onHeaderContextMenu: { columnName in
-                            makeHeaderContextMenu(snapshot: snapshot, columnName: columnName)
-                        },
-                        displayGeneration: viewModel.timestampDisplayGeneration
-                    )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .accessibilityIdentifier("live-table-grid")
+                    HStack(spacing: 0) {
+                        ZStack(alignment: .top) {
+                            TableGridView(
+                            snapshot: TableGridSnapshot(snapshot: snapshot),
+                            sortColumn: viewModel.sortColumn,
+                            sortDirection: viewModel.sortDirection,
+                            onHeaderClick: { viewModel.cycleSort(column: $0) },
+                            onSelectionChange: { selectedIndexes in
+                                selectedRowIndexes = selectedIndexes
+                                viewModel.updateRowDetail(for: selectedIndexes)
+                            },
+                            onContextMenu: { rows in
+                                makeExportContextMenu(snapshot: snapshot, selectedRows: rows)
+                            },
+                            selectedRows: selectedRowIndexes,
+                            onCellDoubleClick: { row, column in
+                                let hasPrimaryKey = snapshot.columns.contains(where: \.isPrimaryKey)
+                                let readOnly = !viewModel.isCellEditingAllowed || !hasPrimaryKey
+                                presentCellInspector(
+                                    snapshot: snapshot,
+                                    row: row,
+                                    column: column,
+                                    readOnly: readOnly,
+                                    readOnlyMessage: !viewModel.isCellEditingAllowed
+                                        ? "Editing is disabled for this read-only connection."
+                                        : (hasPrimaryKey ? nil : "This table has no primary key, so editing is disabled.")
+                                )
+                            },
+                            onCellContextMenu: { row, column in
+                                makeCellContextMenu(snapshot: snapshot, row: row, column: column)
+                            },
+                            diff: viewModel.snapshotDiff,
+                            displayTextOverride: { column, cell in
+                                (timestampPlans[safe: column] ?? nil)?.render(cell)
+                            },
+                            onHeaderContextMenu: { columnName in
+                                makeHeaderContextMenu(snapshot: snapshot, columnName: columnName)
+                            },
+                            displayGeneration: viewModel.timestampDisplayGeneration
+                        )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .accessibilityIdentifier("live-table-grid")
 
-                        if viewModel.isTableRefreshInFlight {
-                            RefreshProgressStrip()
-                                .transition(.opacity)
+                            if viewModel.isTableRefreshInFlight {
+                                RefreshProgressStrip()
+                                    .transition(.opacity)
+                            }
+                        }
+                        .animation(Theme.Motion.quick, value: viewModel.isTableRefreshInFlight)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        if viewModel.rowDetailRowIndex != nil {
+                            RowDetailPanelDivider { delta in
+                                viewModel.setRowDetailPanelWidth(
+                                    viewModel.resolvedRowDetailPanelWidth(containerWidth: browseContainerWidth) + delta
+                                )
+                            }
+                            RowDetailPanelView(
+                                viewModel: viewModel,
+                                snapshot: snapshot,
+                                cellInspectorPresented: cellInspector != nil
+                            )
+                                .frame(width: viewModel.resolvedRowDetailPanelWidth(containerWidth: browseContainerWidth))
+                                .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
                     }
-                    .animation(Theme.Motion.quick, value: viewModel.isTableRefreshInFlight)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { browseContainerWidth = $0 }
 
                     Divider()
                     statusFooter(snapshot: snapshot)
                 }
                 .animation(Theme.Motion.standard, value: viewModel.retainedDataError)
-                .overlay(alignment: .trailing) {
-                    if viewModel.rowDetailRowIndex != nil {
-                        RowDetailPanelView(
-                            viewModel: viewModel,
-                            snapshot: snapshot,
-                            cellInspectorPresented: cellInspector != nil
-                        )
-                            .padding(.vertical, 12)
-                            .padding(.trailing, 12)
-                            .transition(.move(edge: .trailing).combined(with: .opacity))
-                    }
-                }
                 .animation(Theme.Motion.standard, value: viewModel.rowDetailRowIndex)
             }
         case .loading:
@@ -1212,25 +1241,31 @@ public struct NativeShellView: View {
                 .help("Reload the current page (⌘R)")
 
                 Menu {
-                    Picker("Auto-refresh", selection: Binding(
-                        get: { viewModel.autoRefresh.interval },
-                        set: { viewModel.setAutoRefreshInterval($0) }
-                    )) {
-                        Text("Off").tag(AutoRefreshInterval?.none)
-                        ForEach(AutoRefreshInterval.allCases) { interval in
-                            Text(interval.displayName).tag(AutoRefreshInterval?.some(interval))
+                    Button {
+                        viewModel.setAutoRefreshInterval(nil)
+                    } label: {
+                        autoRefreshMenuItem(title: "Off", selected: viewModel.autoRefresh.interval == nil)
+                    }
+                    ForEach(AutoRefreshInterval.allCases) { interval in
+                        Button {
+                            viewModel.setAutoRefreshInterval(interval)
+                        } label: {
+                            autoRefreshMenuItem(
+                                title: interval.displayName,
+                                selected: viewModel.autoRefresh.interval == interval
+                            )
                         }
                     }
                 } label: {
-                    Label(
-                        viewModel.autoRefresh.interval.map(\.displayName) ?? "Auto",
-                        systemImage: "arrow.triangle.2.circlepath"
-                    )
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                        Text("Auto-reload · \(viewModel.autoRefresh.interval?.displayName ?? "Off")")
+                    }
                 }
                 .menuStyle(.borderedButton)
                 .fixedSize()
-                .accessibilityLabel("Bounded auto-refresh interval")
-                .help("Refresh the current page automatically; suspends while editing or filtering")
+                .accessibilityLabel("Auto-reload interval")
+                .help("Reload the current page automatically; pauses while editing, querying, or the window is hidden")
                 .accessibilityIdentifier("auto-refresh-menu")
 
                 Spacer()
@@ -1323,7 +1358,7 @@ public struct NativeShellView: View {
             sortSummary
             Spacer()
             cellEditStatus
-            autoRefreshSummary
+            autoRefreshSummary(snapshot: snapshot)
             snapshotFreshness(snapshot.loadedAt)
         }
         .font(.caption)
@@ -1358,10 +1393,23 @@ public struct NativeShellView: View {
     }
 
     @ViewBuilder
-    private var autoRefreshSummary: some View {
-        if viewModel.autoRefresh.interval != nil {
-            Label("Auto-refresh on", systemImage: "arrow.triangle.2.circlepath")
-                .help("The current page reloads automatically while this is on.")
+    private func autoRefreshSummary(snapshot: ExplorerTableSnapshot) -> some View {
+        if let interval = viewModel.autoRefresh.interval {
+            ReloadFeedbackView(
+                interval: interval,
+                isInFlight: viewModel.isTableRefreshInFlight,
+                loadedAt: snapshot.loadedAt
+            )
+            .help("The current page reloads every \(interval.displayName) while this is on.")
+        }
+    }
+
+    @ViewBuilder
+    private func autoRefreshMenuItem(title: String, selected: Bool) -> some View {
+        HStack {
+            Text(title)
+            Spacer(minLength: 18)
+            if selected { Image(systemName: "checkmark") }
         }
     }
 
@@ -2280,6 +2328,47 @@ private struct ProfileEditorView: View {
         case let .failed(message):
             Label(message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
         }
+    }
+}
+
+private struct ReloadFeedbackView: View {
+    let interval: AutoRefreshInterval
+    let isInFlight: Bool
+    let loadedAt: Date?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        // Re-evaluate the short-lived completion state without a timer owned
+        // by the view model. This keeps feedback presentation-only and lets
+        // the next successful snapshot naturally age back to the interval
+        // label.
+        TimelineView(.periodic(from: .now, by: 0.5)) { context in
+            let justReloaded = loadedAt.map {
+                context.date.timeIntervalSince($0) < 3
+            } ?? false
+            let symbol = isInFlight
+                ? "arrow.clockwise"
+                : (justReloaded ? "checkmark.circle.fill" : "arrow.triangle.2.circlepath")
+            let title = isInFlight
+                ? "Reloading…"
+                : (justReloaded ? "Reloaded just now" : "Auto-reload · \(interval.displayName)")
+
+            Label(title, systemImage: symbol)
+                .foregroundStyle(isInFlight ? Color.accentColor : (justReloaded ? Color.green : Color.secondary))
+                .rotationEffect(.degrees(isInFlight && !reduceMotion ? 360 : 0))
+                .animation(
+                    isInFlight && !reduceMotion
+                        ? .linear(duration: 0.8).repeatForever(autoreverses: false)
+                        : Theme.Motion.quick,
+                    value: isInFlight
+                )
+                .contentTransition(.opacity)
+                .animation(reduceMotion ? nil : Theme.Motion.quick, value: justReloaded)
+                .accessibilityValue(isInFlight ? "Reload in progress" : (justReloaded ? "Reload completed" : "Every \(interval.displayName)"))
+        }
+        .font(.caption)
+        .accessibilityIdentifier("auto-refresh-status")
     }
 }
 
