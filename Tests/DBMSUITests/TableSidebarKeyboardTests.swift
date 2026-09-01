@@ -28,6 +28,27 @@ final class TableSidebarKeyboardTests: XCTestCase {
         )
     }
 
+    func testFirstArrowFromSearchUsesFilteredTableSequence() {
+        let filtered = tables.filter { $0.name != "events" }
+
+        XCTAssertEqual(
+            TableSidebarKeyboardNavigation.movedSelection(
+                currentID: nil,
+                in: filtered,
+                direction: .down
+            ),
+            filtered.first?.id
+        )
+        XCTAssertEqual(
+            TableSidebarKeyboardNavigation.movedSelection(
+                currentID: nil,
+                in: filtered,
+                direction: .up
+            ),
+            filtered.last?.id
+        )
+    }
+
     func testArrowMovementAdvancesAndClampsAtBothEnds() {
         XCTAssertEqual(
             TableSidebarKeyboardNavigation.movedSelection(

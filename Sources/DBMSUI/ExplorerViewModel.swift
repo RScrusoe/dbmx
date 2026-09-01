@@ -103,7 +103,11 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
         autoSelectDefaultDatabase = false
     }
 
-    func select(profile: ExplorerProfile, force: Bool = false) {
+    func select(
+        profile: ExplorerProfile,
+        force: Bool = false,
+        loadDatabaseCatalog: Bool = true
+    ) {
         guard force || selectedProfileID != profile.id else { return }
         cancelAllTasks()
         selectedProfileID = profile.id
@@ -119,7 +123,9 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
         tableCatalogHasMore = false
         recentDatabases = []
         loadRecentDatabases(profileID: profile.id)
-        startDatabaseSearch(refresh: false)
+        if loadDatabaseCatalog {
+            startDatabaseSearch(refresh: false)
+        }
     }
 
     func resetSelection() {
@@ -1874,12 +1880,16 @@ public final class ExplorerViewModel: ObservableObject {
     @Published public private(set) var commandPaletteResults: CommandPaletteModel.RankedResults = .empty
     private var commandPaletteModel = CommandPaletteModel()
     private var commandPaletteQueryText = ""
+    private var commandPaletteCatalogLoadTask: Task<Void, Never>?
+    private var isCommandPaletteCatalogLoading = false
+    private var commandPaletteCatalogLoadError: String?
     /// Databases the user picked in the palette whose table catalogs were not
     /// warm yet. The next palette open offers their tables directly.
     private var pendingTableLayerDatabase: ExplorerDatabase?
 
     public func showCommandPalette() {
         isCommandPalettePresented = true
+        commandPaletteCatalogLoadError = nil
         if let database = pendingTableLayerDatabase, cachedTableCatalog(for: database) != nil {
             pendingTableLayerDatabase = nil
             commandPaletteLayer = .tables(database: database)
@@ -1892,6 +1902,10 @@ public final class ExplorerViewModel: ObservableObject {
     }
 
     public func dismissCommandPalette() {
+        commandPaletteCatalogLoadTask?.cancel()
+        commandPaletteCatalogLoadTask = nil
+        isCommandPaletteCatalogLoading = false
+        commandPaletteCatalogLoadError = nil
         isCommandPalettePresented = false
         commandPaletteLayer = .default
         commandPaletteResults = .empty
@@ -1912,6 +1926,7 @@ public final class ExplorerViewModel: ObservableObject {
         guard let exited = CommandPaletteQuery.exit(layer: commandPaletteLayer) else { return false }
         commandPaletteLayer = exited
         commandPaletteQueryText = ""
+        commandPaletteCatalogLoadError = nil
         updateCommandPaletteResults(query: "")
         return true
     }
@@ -1919,24 +1934,52 @@ public final class ExplorerViewModel: ObservableObject {
     /// Tab accepts the highlighted item without closing so the user can chain,
     /// e.g. db: pick then table pick.
     public func acceptCommandPaletteItemWithoutClosing(_ item: CommandPaletteItem) {
+        guard commandPaletteResults.items.contains(item) else { return }
         performCommandPaletteSelection(item, closeAfter: false)
     }
 
     public func selectCommandPaletteItem(_ item: CommandPaletteItem) {
+        // A query update can replace the list between an arrow move and a
+        // confirmation. Never allow a stale, no-longer-visible row to route
+        // the user into another connection or catalog.
+        guard commandPaletteResults.items.contains(item) else { return }
         performCommandPaletteSelection(item, closeAfter: true)
     }
 
     private func performCommandPaletteSelection(_ item: CommandPaletteItem, closeAfter: Bool) {
         switch item.destination {
         case let .table(table):
-            if closeAfter { dismissCommandPalette() }
-            select(table: table)
+            if case .browseTables = commandPaletteLayer {
+                dismissCommandPalette()
+                openTableFromCommandPalette(table)
+            } else {
+                if closeAfter { dismissCommandPalette() }
+                select(table: table)
+            }
         case let .database(database):
-            if closeAfter { dismissCommandPalette() }
-            select(database: database)
-            // Remember the destination so reopening ⌘K lands in its table
-            // layer once navigation has warmed the catalog.
-            pendingTableLayerDatabase = cachedTableCatalog(for: database)?.items.isEmpty == false ? nil : database
+            if case .browseDatabases = commandPaletteLayer {
+                commandPaletteLayer = .browseTables(database: database)
+                commandPaletteQueryText = ""
+                commandPaletteCatalogLoadError = nil
+                updateCommandPaletteResults(query: "")
+            } else {
+                if closeAfter { dismissCommandPalette() }
+                select(database: database)
+                // Remember the destination so reopening ⌘K lands in its table
+                // layer once navigation has warmed the catalog.
+                pendingTableLayerDatabase = cachedTableCatalog(for: database)?.items.isEmpty == false ? nil : database
+            }
+        case let .connection(profile):
+            // Browse preview must never alter the active context or begin a
+            // catalog request. The next stage is built solely from its cache.
+            commandPaletteLayer = .browseDatabases(profileID: profile.id)
+            commandPaletteQueryText = ""
+            commandPaletteCatalogLoadError = nil
+            updateCommandPaletteResults(query: "")
+        case let .loadDatabaseCatalog(profileID):
+            loadCommandPaletteDatabaseCatalog(profileID: profileID)
+        case let .loadTableCatalog(database):
+            loadCommandPaletteTableCatalog(database: database)
         case let .tab(contextID, _):
             if closeAfter { dismissCommandPalette() }
             activateContext(contextID)
@@ -1945,13 +1988,109 @@ public final class ExplorerViewModel: ObservableObject {
             if contextID != activeContextID { activateContext(contextID) }
             select(table: table)
         case let .action(action):
-            if closeAfter { dismissCommandPalette() }
-            runCommandPaletteAction(action)
+            if action == .browseTable {
+                beginCommandPaletteBrowse()
+            } else {
+                if closeAfter { dismissCommandPalette() }
+                runCommandPaletteAction(action)
+            }
         }
+    }
+
+    /// Enters the explicit Connection → Database → Table route. It is usable
+    /// with no selected profile and does not perform network or FFI work.
+    private func beginCommandPaletteBrowse() {
+        commandPaletteLayer = .connections
+        commandPaletteQueryText = ""
+        commandPaletteCatalogLoadError = nil
+        updateCommandPaletteResults(query: "")
+    }
+
+    /// A cold catalog is loaded only by selecting its explicit palette row.
+    /// The production client writes the result into the same bounded catalog
+    /// cache that the next stage reads; no search/filter keystroke can reach
+    /// this path.
+    private func loadCommandPaletteDatabaseCatalog(profileID: String) {
+        guard
+            commandPaletteLayer == .browseDatabases(profileID: profileID),
+            !isCommandPaletteCatalogLoading
+        else { return }
+        isCommandPaletteCatalogLoading = true
+        commandPaletteCatalogLoadError = nil
+        updateCommandPaletteResults(query: commandPaletteQueryText)
+        commandPaletteCatalogLoadTask = Task { [weak self, client] in
+            do {
+                _ = try await client.searchDatabases(profileID: profileID, query: "", refresh: false)
+                guard let self, !Task.isCancelled,
+                      self.commandPaletteLayer == .browseDatabases(profileID: profileID) else { return }
+                self.isCommandPaletteCatalogLoading = false
+                self.updateCommandPaletteResults(query: self.commandPaletteQueryText)
+            } catch {
+                guard let self, !Task.isCancelled,
+                      self.commandPaletteLayer == .browseDatabases(profileID: profileID) else { return }
+                self.isCommandPaletteCatalogLoading = false
+                self.commandPaletteCatalogLoadError = self.message(for: error)
+                self.updateCommandPaletteResults(query: self.commandPaletteQueryText)
+            }
+        }
+    }
+
+    private func loadCommandPaletteTableCatalog(database: ExplorerDatabase) {
+        guard
+            commandPaletteLayer == .browseTables(database: database),
+            !isCommandPaletteCatalogLoading
+        else { return }
+        isCommandPaletteCatalogLoading = true
+        commandPaletteCatalogLoadError = nil
+        updateCommandPaletteResults(query: commandPaletteQueryText)
+        commandPaletteCatalogLoadTask = Task { [weak self, client] in
+            do {
+                _ = try await client.tables(in: database, refresh: false)
+                guard let self, !Task.isCancelled,
+                      self.commandPaletteLayer == .browseTables(database: database) else { return }
+                self.isCommandPaletteCatalogLoading = false
+                self.updateCommandPaletteResults(query: self.commandPaletteQueryText)
+            } catch {
+                guard let self, !Task.isCancelled,
+                      self.commandPaletteLayer == .browseTables(database: database) else { return }
+                self.isCommandPaletteCatalogLoading = false
+                self.commandPaletteCatalogLoadError = self.message(for: error)
+                self.updateCommandPaletteResults(query: self.commandPaletteQueryText)
+            }
+        }
+    }
+
+    /// Commits a fully cache-validated browse route in one operation. Unlike
+    /// normal connection selection it deliberately suppresses the redundant
+    /// database-catalog load: the palette could not have reached this table
+    /// without its database and table catalogs already being warm.
+    private func openTableFromCommandPalette(_ table: ExplorerTable) {
+        guard let profile = profiles.first(where: { $0.id == table.database.profileID }) else { return }
+
+        if let existing = contexts.first(where: {
+            $0.selectedProfileID == profile.id && $0.selectedDatabase == table.database
+        }) {
+            activateContext(existing.id)
+            select(table: table)
+            return
+        }
+
+        let previousProfileID = activeContext.selectedProfileID
+        resetActiveBrowse()
+        activeContext.select(profile: profile, loadDatabaseCatalog: false)
+        if let previousProfileID, previousProfileID != profile.id {
+            dropRetainedSnapshots { $0.database.profileID == previousProfileID }
+        }
+        activeContext.select(database: table.database)
+        scheduleSessionSave()
+        Self.logger.notice("context_stage palette_table_open")
+        select(table: table)
     }
 
     private func runCommandPaletteAction(_ action: CommandPaletteAction) {
         switch action {
+        case .browseTable:
+            beginCommandPaletteBrowse()
         case .refreshPage:
             refreshTable()
         case .reloadTables:
@@ -2089,6 +2228,12 @@ public final class ExplorerViewModel: ObservableObject {
         switch commandPaletteLayer {
         case .default:
             commandPaletteResults = defaultLayerResults(matching: text)
+        case .connections:
+            commandPaletteResults = connectionLayerResults(matching: text)
+        case let .browseDatabases(profileID):
+            commandPaletteResults = browseDatabaseLayerResults(profileID: profileID, matching: text)
+        case let .browseTables(database):
+            commandPaletteResults = browseTableLayerResults(for: database, matching: text)
         case .databases:
             commandPaletteResults = databaseLayerResults(matching: text)
         case let .tables(database):
@@ -2099,8 +2244,20 @@ public final class ExplorerViewModel: ObservableObject {
     }
 
     private func defaultLayerResults(matching query: String) -> CommandPaletteModel.RankedResults {
-        guard selectedProfileID != nil else { return .empty }
-        var items: [CommandPaletteItem] = []
+        var items: [CommandPaletteItem] = [
+            CommandPaletteItem(
+                id: "action:browseTable",
+                title: CommandPaletteAction.browseTable.title,
+                subtitle: CommandPaletteAction.browseTable.subtitle,
+                destination: .action(.browseTable),
+                recencyRank: -2,
+                frequency: nil
+            )
+        ]
+
+        guard selectedProfileID != nil else {
+            return commandPaletteModel.rank(items, matching: query)
+        }
 
         // Recent destinations come straight from F-017 history, newest first.
         for (rank, entry) in tableNavigationHistory.recentEntries().enumerated() where entry.contextID == activeContextID {
@@ -2124,6 +2281,86 @@ public final class ExplorerViewModel: ObservableObject {
                 recencyRank: context.id == activeContextID ? -1 : nil,
                 frequency: nil
             ))
+        }
+        return commandPaletteModel.rank(items, matching: query)
+    }
+
+    private func connectionLayerResults(matching query: String) -> CommandPaletteModel.RankedResults {
+        let items = profiles.map { profile in
+            CommandPaletteItem(
+                id: "connection:\(profile.id)",
+                title: profile.name,
+                subtitle: "\(profile.host):\(profile.port) · \(profile.accessMode.displayName)",
+                destination: .connection(profile)
+            )
+        }
+        return commandPaletteModel.rank(items, matching: query)
+    }
+
+    private func browseDatabaseLayerResults(
+        profileID: String,
+        matching query: String
+    ) -> CommandPaletteModel.RankedResults {
+        guard let cached = cachedDatabaseCatalog(profileID: profileID) else {
+            let title = isCommandPaletteCatalogLoading ? "Loading database catalog…" : "Load database catalog…"
+            let subtitle: String
+            if let error = commandPaletteCatalogLoadError {
+                subtitle = "\(error) Select to try again."
+            } else {
+                subtitle = "Uses the saved catalog if available; otherwise queries this server once."
+            }
+            return CommandPaletteModel.RankedResults(items: [
+                CommandPaletteItem(
+                    id: "load-databases:\(profileID)",
+                    title: title,
+                    subtitle: subtitle,
+                    destination: .loadDatabaseCatalog(profileID: profileID)
+                )
+            ], isTruncated: false)
+        }
+        let items = cached.items.map { database in
+            CommandPaletteItem(
+                id: "browse-db:\(database.id)",
+                title: database.name,
+                subtitle: "Database",
+                destination: .database(database)
+            )
+        }
+        var ranked = commandPaletteModel.rank(items, matching: query)
+        if cached.hasMore && !ranked.isTruncated && query.isEmpty {
+            ranked = CommandPaletteModel.RankedResults(items: ranked.items, isTruncated: true)
+        }
+        return ranked
+    }
+
+    private func browseTableLayerResults(
+        for database: ExplorerDatabase,
+        matching query: String
+    ) -> CommandPaletteModel.RankedResults {
+        guard let cached = cachedTableCatalog(for: database) else {
+            let title = isCommandPaletteCatalogLoading ? "Loading table catalog…" : "Load table catalog…"
+            let subtitle: String
+            if let error = commandPaletteCatalogLoadError {
+                subtitle = "\(error) Select to try again."
+            } else {
+                subtitle = "Queries this database once and keeps its table list in this session."
+            }
+            return CommandPaletteModel.RankedResults(items: [
+                CommandPaletteItem(
+                    id: "load-tables:\(database.id)",
+                    title: title,
+                    subtitle: subtitle,
+                    destination: .loadTableCatalog(database)
+                )
+            ], isTruncated: false)
+        }
+        let items = cached.items.map { table in
+            CommandPaletteItem(
+                id: "browse-table:\(table.id)",
+                title: table.name,
+                subtitle: "Table · \(database.name)",
+                destination: .table(table)
+            )
         }
         return commandPaletteModel.rank(items, matching: query)
     }

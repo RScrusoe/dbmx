@@ -8,6 +8,11 @@ public struct CommandPaletteItem: Equatable, Identifiable, Sendable {
     public enum Destination: Equatable, Sendable {
         case table(ExplorerTable)
         case database(ExplorerDatabase)
+        case connection(ExplorerProfile)
+        /// An explicit user request to fill a cold cache. Merely entering or
+        /// filtering a browse stage never creates one of these requests.
+        case loadDatabaseCatalog(profileID: String)
+        case loadTableCatalog(ExplorerDatabase)
         case tab(contextID: UUID, title: String)
         case recentDestination(table: ExplorerTable, contextID: UUID)
         case action(CommandPaletteAction)
@@ -40,6 +45,7 @@ public struct CommandPaletteItem: Equatable, Identifiable, Sendable {
 }
 
 public enum CommandPaletteAction: String, CaseIterable, Sendable, Equatable {
+    case browseTable
     case refreshPage
     case reloadTables
     case refreshDatabaseCatalog
@@ -52,6 +58,7 @@ public enum CommandPaletteAction: String, CaseIterable, Sendable, Equatable {
 
     public var title: String {
         switch self {
+        case .browseTable: "Browse a table…"
         case .refreshPage: "Refresh page"
         case .reloadTables: "Reload tables"
         case .refreshDatabaseCatalog: "Refresh database catalog"
@@ -66,6 +73,7 @@ public enum CommandPaletteAction: String, CaseIterable, Sendable, Equatable {
 
     public var subtitle: String {
         switch self {
+        case .browseTable: "Choose a connection, database, and table"
         case .refreshPage: "Refetch the current page with diff highlighting"
         case .reloadTables: "Refetch this database's table catalog"
         case .refreshDatabaseCatalog: "Refetch the profile's database catalog"
@@ -81,6 +89,12 @@ public enum CommandPaletteAction: String, CaseIterable, Sendable, Equatable {
 
 public enum CommandPaletteLayer: Equatable, Sendable {
     case `default`
+    /// Direct browse flow. These states intentionally carry no mutable UI
+    /// selection: every result is derived from the existing catalog cache.
+    case connections
+    case browseDatabases(profileID: String)
+    case browseTables(database: ExplorerDatabase)
+    /// `db:` remains the compact, current-profile shortcut.
     case databases
     case tables(database: ExplorerDatabase)
     case actions
@@ -88,6 +102,9 @@ public enum CommandPaletteLayer: Equatable, Sendable {
     public var label: String {
         switch self {
         case .default: "Search"
+        case .connections: "Browse · Connection"
+        case .browseDatabases: "Browse · Database"
+        case .browseTables: "Browse · Table"
         case .databases: "Databases"
         case .tables: "Tables"
         case .actions: "Actions"
@@ -96,7 +113,10 @@ public enum CommandPaletteLayer: Equatable, Sendable {
 
     public var hint: String {
         switch self {
-        case .default: "Type db: for databases, > for actions"
+        case .default: "Browse a table, type db: for databases, > for actions"
+        case .connections: "Search connections — Enter chooses one"
+        case .browseDatabases: "Search cached databases — Enter chooses one"
+        case .browseTables(let database): "Search cached tables in \(database.name)"
         case .databases: "Search databases — Enter opens its tables"
         case .tables(let database): "Tables in \(database.name)"
         case .actions: "Run an action"
@@ -109,18 +129,31 @@ public struct CommandPaletteQuery: Equatable, Sendable {
     public let layer: CommandPaletteLayer
     public let text: String
 
-    /// Routes raw input through prefix rules. `db:` enters the database layer
-    /// from any layer except tables; `>` enters actions. Inside the table
-    /// layer all input searches tables — prefixes have no deeper layer to go.
+    /// Routes raw input through prefix rules. `db:` is the current-profile
+    /// shortcut; `conn:` enters the explicit cache-only browse flow. Once in
+    /// a browse stage, all input filters that stage rather than changing it.
     public static func parse(_ rawText: String, currentLayer: CommandPaletteLayer) -> CommandPaletteQuery {
         switch currentLayer {
-        case .tables:
+        case .connections, .browseDatabases, .browseTables, .tables:
             return CommandPaletteQuery(layer: currentLayer, text: rawText)
         case .default, .databases, .actions:
             if rawText.hasPrefix(">") {
                 return CommandPaletteQuery(layer: .actions, text: String(rawText.dropFirst()))
             }
-            if rawText.lowercased().hasPrefix("db:") {
+            let lowercased = rawText.lowercased()
+            if lowercased.hasPrefix("connection:") {
+                return CommandPaletteQuery(
+                    layer: .connections,
+                    text: String(rawText.dropFirst("connection:".count))
+                )
+            }
+            if lowercased.hasPrefix("conn:") {
+                return CommandPaletteQuery(
+                    layer: .connections,
+                    text: String(rawText.dropFirst("conn:".count))
+                )
+            }
+            if lowercased.hasPrefix("db:") {
                 let rest = String(rawText.dropFirst(3))
                 if currentLayer == .databases || !rest.isEmpty {
                     return CommandPaletteQuery(layer: .databases, text: rest)
@@ -138,7 +171,9 @@ public struct CommandPaletteQuery: Equatable, Sendable {
     public static func exit(layer: CommandPaletteLayer) -> CommandPaletteLayer? {
         switch layer {
         case .default: nil
-        case .databases, .actions, .tables: .default
+        case .connections, .databases, .actions, .tables: .default
+        case .browseDatabases: .connections
+        case let .browseTables(database): .browseDatabases(profileID: database.profileID)
         }
     }
 }

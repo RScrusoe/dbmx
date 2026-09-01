@@ -144,6 +144,12 @@ struct CommandPaletteView: View {
         switch viewModel.commandPaletteLayer {
         case .default:
             "No recent destinations or open tabs yet"
+        case .connections:
+            "No connections found"
+        case .browseDatabases:
+            "No cached databases match"
+        case let .browseTables(database):
+            "No cached tables match \(database.name)"
         case .databases:
             "Database catalog not loaded for this connection — open it through normal navigation first"
         case let .tables(database):
@@ -209,7 +215,12 @@ struct CommandPaletteView: View {
         .onHover { hovering in
             if hovering { highlightedIndex = index }
         }
-        .onTapGesture { commitSelection(closeAfter: true) }
+        .onTapGesture {
+            // A click commits the row under the pointer, even if the pointer
+            // entered and clicked before SwiftUI delivered its hover update.
+            highlightedIndex = index
+            commitSelection(item, closeAfter: true)
+        }
     }
 
     private var footer: some View {
@@ -242,6 +253,8 @@ struct CommandPaletteView: View {
         switch item.destination {
         case .table: "tablecells"
         case .database: "cylinder"
+        case .connection: "externaldrive.connected.to.line.below"
+        case .loadDatabaseCatalog, .loadTableCatalog: "arrow.down.circle"
         case .tab: "rectangle.on.rectangle"
         case .recentDestination: "clock.arrow.circlepath"
         case .action: "bolt.horizontal"
@@ -250,6 +263,10 @@ struct CommandPaletteView: View {
 
     private func commitSelection(closeAfter: Bool) {
         guard let item = viewModel.commandPaletteResults.items[safe: highlightedIndex] else { return }
+        commitSelection(item, closeAfter: closeAfter)
+    }
+
+    private func commitSelection(_ item: CommandPaletteItem, closeAfter: Bool) {
         if closeAfter {
             viewModel.selectCommandPaletteItem(item)
             query = ""

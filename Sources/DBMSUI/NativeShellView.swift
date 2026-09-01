@@ -258,6 +258,8 @@ public struct NativeShellView: View {
     @State private var targetedContextID: UUID?
     @FocusState private var focusedTableRegion: TableSidebarFocus?
     @State private var highlightedTableID: String?
+    @FocusState private var focusedConnectionRegion: ConnectionSidebarFocus?
+    @State private var highlightedConnectionID: String?
     @Environment(\.openSettings) private var openSettings
 
     public init(viewModel: @autoclosure @escaping () -> ExplorerViewModel) {
@@ -640,43 +642,11 @@ public struct NativeShellView: View {
             }
             Spacer()
         case .loaded:
-            List(selection: Binding(
-                get: { viewModel.selectedProfileID },
-                set: { id in
-                    guard let id, let profile = viewModel.profiles.first(where: { $0.id == id }) else { return }
-                    viewModel.select(profile: profile)
-                    presentDatabaseChooser()
-                }
-            )) {
+            List(selection: connectionHighlightBinding) {
                 ForEach(connectionGroups) { group in
                     Section(group.name) {
                         ForEach(group.profiles) { profile in
-                            HStack(spacing: 8) {
-                                Label(profile.name, systemImage: "externaldrive.connected.to.line.below")
-                                    .lineLimit(1)
-                                Spacer()
-                                if profile.id == viewModel.selectedProfileID {
-                                    ConnectionStatusBadge(status: viewModel.connectionStatus)
-                                }
-                                Text(profile.accessMode.displayName)
-                                    .font(.caption2.weight(.medium))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(
-                                        profile.accessMode == .readOnly ? Color.orange.opacity(0.18) : Color.blue.opacity(0.18),
-                                        in: Capsule()
-                                    )
-                                    .foregroundStyle(profile.accessMode == .readOnly ? .orange : .blue)
-                            }
-                            .tag(profile.id)
-                            .hoverHighlight(cornerRadius: 6)
-                            .contextMenu {
-                                Button("Edit Connection") { viewModel.edit(profile: profile) }
-                                Button("Delete Connection", role: .destructive) {
-                                    Task { await viewModel.delete(profile: profile) }
-                                }
-                            }
-                            .accessibilityIdentifier("connection-\(profile.id)")
+                            connectionRow(profile)
                         }
                     }
                 }
@@ -684,8 +654,99 @@ public struct NativeShellView: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .background(.clear)
+            .focusable()
+            .focused($focusedConnectionRegion, equals: .list)
+            .onKeyPress(.return) {
+                guard focusedConnectionRegion == .list else { return .ignored }
+                commitHighlightedConnection()
+                return .handled
+            }
+            .onAppear {
+                highlightedConnectionID = viewModel.selectedProfileID
+            }
+            .onChange(of: connectionProfileIDs) { _, ids in
+                if let highlightedConnectionID, !ids.contains(highlightedConnectionID) {
+                    self.highlightedConnectionID = nil
+                }
+            }
+            .onChange(of: viewModel.selectedProfileID) { _, _ in
+                highlightedConnectionID = nil
+            }
+            .onMoveCommand { direction in
+                guard let direction = ConnectionSidebarMoveDirection(direction) else { return }
+                moveConnectionHighlight(direction)
+            }
             .accessibilityIdentifier("connection-list")
         }
+    }
+
+    private func connectionRow(_ profile: ExplorerProfile) -> some View {
+        HStack(spacing: 8) {
+            Label(profile.name, systemImage: "externaldrive.connected.to.line.below")
+                .lineLimit(1)
+            Spacer()
+            if profile.id == viewModel.selectedProfileID {
+                ConnectionStatusBadge(status: viewModel.connectionStatus)
+            }
+            Text(profile.accessMode.displayName)
+                .font(.caption2.weight(.medium))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(
+                    profile.accessMode == .readOnly ? Color.orange.opacity(0.18) : Color.blue.opacity(0.18),
+                    in: Capsule()
+                )
+                .foregroundStyle(profile.accessMode == .readOnly ? .orange : .blue)
+        }
+        .contentShape(Rectangle())
+        .tag(profile.id)
+        .onTapGesture {
+            highlightedConnectionID = profile.id
+            commit(profile)
+        }
+        .hoverHighlight(cornerRadius: 6)
+        .contextMenu {
+            Button("Edit Connection") { viewModel.edit(profile: profile) }
+            Button("Delete Connection", role: .destructive) {
+                Task { await viewModel.delete(profile: profile) }
+            }
+        }
+        .accessibilityIdentifier("connection-\(profile.id)")
+    }
+
+    private var connectionHighlightBinding: Binding<String?> {
+        Binding(
+            get: { highlightedConnectionID ?? viewModel.selectedProfileID },
+            set: { highlightedConnectionID = $0 }
+        )
+    }
+
+    private var connectionProfileIDs: [String] {
+        ConnectionSidebarKeyboardNavigation.orderedProfiles(viewModel.profiles).map(\.id)
+    }
+
+    private func moveConnectionHighlight(_ direction: ConnectionSidebarMoveDirection) {
+        guard let nextID = ConnectionSidebarKeyboardNavigation.movedSelection(
+            currentID: highlightedConnectionID,
+            in: ConnectionSidebarKeyboardNavigation.orderedProfiles(viewModel.profiles),
+            direction: direction
+        ) else { return }
+        highlightedConnectionID = nextID
+        focusedConnectionRegion = .list
+    }
+
+    private func commitHighlightedConnection() {
+        guard let profile = ConnectionSidebarKeyboardNavigation.profile(
+            withID: highlightedConnectionID,
+            in: ConnectionSidebarKeyboardNavigation.orderedProfiles(viewModel.profiles)
+        ) else { return }
+        commit(profile)
+    }
+
+    private func commit(_ profile: ExplorerProfile) {
+        viewModel.select(profile: profile)
+        presentDatabaseChooser()
+        highlightedConnectionID = nil
     }
 
     private var compactContext: some View {
@@ -887,6 +948,20 @@ public struct NativeShellView: View {
                 TextField("Filter tables", text: $viewModel.tableSearchText)
                     .textFieldStyle(.roundedBorder)
                     .focused($focusedTableRegion, equals: .search)
+                    // TextField normally reserves the arrows for caret
+                    // movement. Route the first arrow into the same visible
+                    // table sequence used by the list, matching the database
+                    // chooser's search behavior.
+                    .onKeyPress(.upArrow) {
+                        guard focusedTableRegion == .search else { return .ignored }
+                        moveTableHighlight(.up)
+                        return .handled
+                    }
+                    .onKeyPress(.downArrow) {
+                        guard focusedTableRegion == .search else { return .ignored }
+                        moveTableHighlight(.down)
+                        return .handled
+                    }
                     .padding(.horizontal, 12)
                     .accessibilityIdentifier("table-search")
             }
@@ -973,7 +1048,7 @@ public struct NativeShellView: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
                     }
-                    List(selection: selectedTableBinding) {
+                    List(selection: tableHighlightBinding) {
                         if viewModel.tableSearchText.isEmpty, !viewModel.recentTables.isEmpty {
                             Section("Recent") {
                                 ForEach(viewModel.recentTables) { table in
@@ -1017,6 +1092,11 @@ public struct NativeShellView: View {
         Label(table.name, systemImage: "tablecells")
             .tag(table.id)
             .padding(.vertical, 1)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                highlightedTableID = table.id
+                commitHighlightedTable()
+            }
             .background(
                 highlightedTableID == table.id
                     ? Theme.selectionFill.opacity(0.7)
@@ -1073,21 +1153,10 @@ public struct NativeShellView: View {
         highlightedTableID = nil
     }
 
-    private var selectedTableBinding: Binding<String?> {
+    private var tableHighlightBinding: Binding<String?> {
         Binding(
-            get: { viewModel.selectedTable?.id },
-            set: { id in
-                guard
-                    let id,
-                    let table = viewModel.filteredTables.first(where: { $0.id == id }),
-                    table != viewModel.selectedTable
-                else { return }
-                if NSEvent.modifierFlags.contains(.command) {
-                    viewModel.openTable(inNewTab: table)
-                } else {
-                    viewModel.select(table: table)
-                }
-            }
+            get: { highlightedTableID ?? viewModel.selectedTable?.id },
+            set: { highlightedTableID = $0 }
         )
     }
 
@@ -2255,7 +2324,7 @@ private struct TableFilterBar: View {
 }
 
 @MainActor
-private struct DatabaseChooserView: View {
+struct DatabaseChooserView: View {
     @ObservedObject var viewModel: ExplorerViewModel
     @Binding var isPresented: Bool
     @FocusState private var focusedRegion: DatabaseChooserFocus?
@@ -2480,6 +2549,10 @@ private enum DatabaseChooserFocus: Hashable {
 
 private enum TableSidebarFocus: Hashable {
     case search
+    case list
+}
+
+private enum ConnectionSidebarFocus: Hashable {
     case list
 }
 
