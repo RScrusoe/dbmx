@@ -191,6 +191,8 @@ struct QuickConnectTile: View {
 
     @State private var isHovered = false
 
+    static let interactionHint = "Double-click anywhere on this card to open a fresh table view"
+
     private var accessibilityID: String { "quick-connect-\(destination.id)" }
     private var helpText: String {
         "Double-click to open \(destination.databaseName).\(destination.tableName) with fresh browse controls"
@@ -235,10 +237,11 @@ struct QuickConnectTile: View {
             guard !isDisabled else { return }
             onOpen()
         }
+        .disabled(isDisabled)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
         .accessibilityLabel("\(profile.name), \(destination.databaseName), \(destination.tableName)")
-        .accessibilityHint("Double-click to open a fresh table view")
+        .accessibilityHint(Self.interactionHint)
         .accessibilityAction {
             guard !isDisabled else { return }
             onOpen()
@@ -309,11 +312,9 @@ struct QuickConnectTile: View {
 
     private var openHint: some View {
         HStack(spacing: 6) {
-            Image(systemName: "arrow.turn.down.right")
-            Text("Open fresh table view")
+            Image(systemName: "cursorarrow.click.2")
+            Text(Self.interactionHint)
             Spacer()
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.bold))
         }
         .font(.caption.weight(.medium))
         .foregroundStyle(isHovered ? Color.accentColor : Color.secondary)

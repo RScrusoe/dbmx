@@ -58,4 +58,11 @@ final class QuickConnectViewTests: XCTestCase {
         XCTAssertGreaterThan(hostingView.fittingSize.height, 0)
         XCTAssertEqual(openCount, 0, "a tile must not open on first render; opening is a double-click/accessibility action")
     }
+
+    func testTileInteractionHintDescribesOneCardAction() {
+        XCTAssertEqual(
+            QuickConnectTile.interactionHint,
+            "Double-click anywhere on this card to open a fresh table view"
+        )
+    }
 }
