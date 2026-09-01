@@ -34,6 +34,9 @@ public final class DiagnosticsBuffer: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         state = enabled ? .capturing : .off
+        if !enabled {
+            clearLocked()
+        }
     }
 
     public func setCapturePaused(_ paused: Bool) {
@@ -90,6 +93,10 @@ public final class DiagnosticsBuffer: @unchecked Sendable {
     public func clear() {
         lock.lock()
         defer { lock.unlock() }
+        clearLocked()
+    }
+
+    private func clearLocked() {
         events.removeAll(keepingCapacity: true)
         droppedCount = 0
         evictedCount = 0
@@ -295,6 +302,7 @@ public final class DiagnosticsStore: ObservableObject {
     private var transport: (any DiagnosticsClient)?
     private var lastEventID: UInt64?
     private var isWindowVisible = false
+    private var lifecycleGeneration: UInt64 = 0
 
     @Published public private(set) var captureState: DiagnosticsCaptureState = .off
     @Published public private(set) var events: [DiagnosticsEvent] = []
@@ -339,6 +347,7 @@ public final class DiagnosticsStore: ObservableObject {
     }
 
     public func enableCapture() {
+        lifecycleGeneration &+= 1
         captureState = .capturing
         revealsSensitiveValues = true
         buffer.setCaptureEnabled(true)
@@ -348,11 +357,18 @@ public final class DiagnosticsStore: ObservableObject {
     }
 
     public func disableCapture() {
+        lifecycleGeneration &+= 1
         captureState = .off
         buffer.setCaptureEnabled(false)
+        clearLocalState()
         revealsSensitiveValues = false
         Task { [transport] in
-            try? await transport?.setCaptureEnabled(false)
+            guard let transport else { return }
+            // Stopping capture is also the privacy boundary: clear the Rust
+            // recorder after disabling it so in-flight producer spans cannot
+            // repopulate the retained session trace.
+            try? await transport.setCaptureEnabled(false)
+            try? await transport.clearDiagnostics()
         }
     }
 
@@ -369,6 +385,14 @@ public final class DiagnosticsStore: ObservableObject {
     }
 
     public func clear() {
+        lifecycleGeneration &+= 1
+        clearLocalState()
+        Task { [transport] in
+            try? await transport?.clearDiagnostics()
+        }
+    }
+
+    private func clearLocalState() {
         buffer.clear()
         events.removeAll(keepingCapacity: true)
         droppedCount = 0
@@ -380,9 +404,6 @@ public final class DiagnosticsStore: ObservableObject {
         selectedEventID = nil
         revealsSensitiveValues = false
         transportError = nil
-        Task { [transport] in
-            try? await transport?.clearDiagnostics()
-        }
     }
 
     public func revealSensitiveValuesAfterConfirmation() {
@@ -406,24 +427,29 @@ public final class DiagnosticsStore: ObservableObject {
     /// The view owns this task through its `.task` modifier. It polls only
     /// while the window is visible and is bounded to one small batch per tick.
     public func pollWhileVisible() async {
-        while !Task.isCancelled && isWindowVisible {
-            // Capture-off remains a true idle state: the diagnostics window
-            // may stay open without scheduling batches or touching the
-            // transport. A visible window alone is not enough to poll.
-            if captureState != .off {
-                await pollOnce()
-            }
+        // Capture-off (and paused capture, whose engine bit is also off) is a
+        // true idle state. The view keys this task by capture state so a later
+        // enable/resume starts a fresh polling task without a timer waking in
+        // the meantime.
+        guard isWindowVisible, captureState == .capturing else { return }
+        while !Task.isCancelled, isWindowVisible, captureState == .capturing {
+            await pollOnce()
             try? await Task.sleep(for: .milliseconds(250))
         }
     }
 
     public func pollOnce() async {
-        guard isWindowVisible else { return }
+        guard isWindowVisible, captureState == .capturing else { return }
+        let generation = lifecycleGeneration
         if let transport {
             do {
                 let batch = try await transport.snapshotDiagnostics(limit: 250)
+                guard isWindowVisible, captureState == .capturing, lifecycleGeneration == generation else {
+                    return
+                }
                 apply(batch, append: true)
             } catch {
+                guard lifecycleGeneration == generation else { return }
                 transportError = error.localizedDescription
             }
         } else if captureState != .off {

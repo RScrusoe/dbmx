@@ -238,6 +238,12 @@ impl DiagnosticsRecorder {
 
     pub fn set_enabled(&self, enabled: bool) {
         self.advance_capture_state(enabled);
+        if !enabled {
+            // Capture-off is the privacy boundary. Retained events and
+            // aggregate counters must not survive a stop, even when the
+            // caller only uses the generated enable/disable seam.
+            self.reset_state();
+        }
     }
 
     /// Clears retained events and aggregates while preserving the enabled
@@ -246,6 +252,10 @@ impl DiagnosticsRecorder {
         // Clearing also invalidates spans that were started against the
         // previous snapshot. Preserve whether capture is currently enabled.
         self.advance_capture_state(self.is_enabled());
+        self.reset_state();
+    }
+
+    fn reset_state(&self) {
         if let Ok(mut state) = self.state.lock() {
             *state = RecorderState::default();
             self.contention_dropped_events.store(0, Ordering::Relaxed);
@@ -647,7 +657,10 @@ fn elapsed_us(started: Instant) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
+    use std::{
+        sync::{atomic::Ordering, Arc, Barrier},
+        thread,
+    };
 
     use super::{
         DiagnosticCacheState, DiagnosticDetails, DiagnosticEvent, DiagnosticOutcome,
@@ -824,6 +837,28 @@ mod tests {
     }
 
     #[test]
+    fn disabling_capture_clears_retained_events_and_aggregate_counters() {
+        let recorder = DiagnosticsRecorder::new();
+        recorder.set_enabled(true);
+        record(&recorder, 1, "SELECT 1");
+        assert_eq!(recorder.snapshot(10).stats.statement_count, 1);
+
+        recorder.set_enabled(false);
+        let stopped = recorder.snapshot(10);
+        assert!(!stopped.stats.enabled);
+        assert!(stopped.events.is_empty());
+        assert_eq!(stopped.stats.recorded_events, 0);
+        assert_eq!(stopped.stats.statement_count, 0);
+
+        // Re-enabling starts a fresh session trace rather than reviving the
+        // data captured before the stop.
+        recorder.set_enabled(true);
+        let restarted = recorder.snapshot(10);
+        assert!(restarted.events.is_empty());
+        assert_eq!(restarted.stats.recorded_events, 0);
+    }
+
+    #[test]
     fn clear_invalidates_in_flight_spans_and_resets_lifetime_counters() {
         let recorder = DiagnosticsRecorder::new();
         recorder.set_enabled(true);
@@ -929,5 +964,110 @@ mod tests {
             },
         );
         assert_eq!(recorder.snapshot(10).stats.bytes_returned, Some(42));
+    }
+
+    #[test]
+    fn concurrent_producers_snapshots_and_clears_stay_bounded() {
+        const PRODUCER_COUNT: usize = 4;
+        const EVENTS_PER_PRODUCER: usize = 600;
+        const SNAPSHOT_COUNT: usize = 256;
+        const CLEAR_COUNT: usize = 32;
+
+        let recorder = Arc::new(DiagnosticsRecorder::new());
+        recorder.set_enabled(true);
+        let start = Arc::new(Barrier::new(PRODUCER_COUNT + 2));
+        let mut workers = Vec::with_capacity(PRODUCER_COUNT + 2);
+
+        for producer_id in 0..PRODUCER_COUNT {
+            let recorder = Arc::clone(&recorder);
+            let start = Arc::clone(&start);
+            workers.push(thread::spawn(move || {
+                start.wait();
+                for event_id in 0..EVENTS_PER_PRODUCER {
+                    let Some(span) = recorder.begin_statement(
+                        "stress query",
+                        Some("tenant"),
+                        Some("events"),
+                        "SELECT ?",
+                        1,
+                    ) else {
+                        panic!("capture remains enabled during the stress run");
+                    };
+                    recorder.finish(
+                        span,
+                        DiagnosticOutcome::Success,
+                        None,
+                        DiagnosticDetails {
+                            rows: Some((producer_id * EVENTS_PER_PRODUCER + event_id) as u64),
+                            ..DiagnosticDetails::default()
+                        },
+                    );
+                    if event_id % 32 == 0 {
+                        thread::yield_now();
+                    }
+                }
+            }));
+        }
+
+        let recorder_for_snapshots = Arc::clone(&recorder);
+        let start_for_snapshots = Arc::clone(&start);
+        workers.push(thread::spawn(move || {
+            start_for_snapshots.wait();
+            for _ in 0..SNAPSHOT_COUNT {
+                let snapshot = recorder_for_snapshots.snapshot(MAX_DIAGNOSTIC_EVENTS);
+                assert_snapshot_invariants(&snapshot);
+                thread::yield_now();
+            }
+        }));
+
+        let recorder_for_clears = Arc::clone(&recorder);
+        let start_for_clears = Arc::clone(&start);
+        workers.push(thread::spawn(move || {
+            start_for_clears.wait();
+            for _ in 0..CLEAR_COUNT {
+                recorder_for_clears.clear();
+                thread::yield_now();
+            }
+        }));
+
+        for worker in workers {
+            worker.join().expect("diagnostics worker should not panic");
+        }
+
+        let final_snapshot = recorder.snapshot(MAX_DIAGNOSTIC_EVENTS);
+        assert_snapshot_invariants(&final_snapshot);
+        recorder.clear();
+        let cleared = recorder.snapshot(MAX_DIAGNOSTIC_EVENTS);
+        assert!(cleared.events.is_empty());
+        assert_eq!(cleared.stats.event_count, 0);
+        assert_eq!(cleared.stats.recorded_events, 0);
+        assert_eq!(cleared.stats.dropped_events, 0);
+    }
+
+    fn assert_snapshot_invariants(snapshot: &super::DiagnosticSnapshot) {
+        assert!(snapshot.events.len() <= MAX_DIAGNOSTIC_EVENTS);
+        assert_eq!(snapshot.stats.event_count as usize, snapshot.events.len());
+        assert!(snapshot.stats.retained_bytes <= MAX_DIAGNOSTIC_BYTES as u64);
+        assert!(snapshot.stats.recorded_events >= u64::from(snapshot.stats.event_count));
+        assert_eq!(
+            snapshot.stats.dropped_events,
+            snapshot
+                .stats
+                .evicted_events
+                .saturating_add(snapshot.stats.oversize_dropped_events)
+                .saturating_add(snapshot.stats.contention_dropped_events)
+        );
+        assert!(snapshot.stats.statement_count >= snapshot.stats.recorded_events);
+
+        // Sequence allocation is atomic, but lock acquisition can commit
+        // events in a different order. Verify uniqueness without assuming
+        // that concurrent commit order is the sequence order.
+        let mut sequences = snapshot
+            .events
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>();
+        sequences.sort_unstable();
+        assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }

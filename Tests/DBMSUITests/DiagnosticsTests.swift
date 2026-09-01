@@ -234,6 +234,34 @@ final class DiagnosticsSummaryTests: XCTestCase {
 
 @MainActor
 final class DiagnosticsStoreTests: XCTestCase {
+    private actor TransportProbe {
+        var enabledValues: [Bool] = []
+        var snapshotCount = 0
+        var clearCount = 0
+
+        func setEnabled(_ enabled: Bool) {
+            enabledValues.append(enabled)
+        }
+
+        func snapshot() -> DiagnosticsBatch {
+            snapshotCount += 1
+            return DiagnosticsBatch(events: [], captureState: .capturing)
+        }
+
+        func clear() {
+            clearCount += 1
+        }
+    }
+
+    private func waitForTransportToSettle() async {
+        // Lifecycle methods intentionally launch detached-from-the-view
+        // transport work. Yield a bounded amount of time for this test seam.
+        for _ in 0..<20 {
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+    }
+
     func testBoundValuesAreVisibleWhileCaptureIsEnabledAndDisableHidesThem() {
         let buffer = DiagnosticsBuffer()
         let store = DiagnosticsStore(buffer: buffer)
@@ -255,6 +283,49 @@ final class DiagnosticsStoreTests: XCTestCase {
         store.disableCapture()
         XCTAssertFalse(store.revealsSensitiveValues)
         XCTAssertEqual(store.captureState, .off)
+    }
+
+    func testDisableCaptureClearsSwiftTraceAndTransportTrace() async {
+        let probe = TransportProbe()
+        let transport = ClosureDiagnosticsClient(
+            setEnabled: { enabled in await probe.setEnabled(enabled) },
+            snapshot: { _ in await probe.snapshot() },
+            clear: { await probe.clear() }
+        )
+        let buffer = DiagnosticsBuffer()
+        let store = DiagnosticsStore(buffer: buffer)
+        store.enableCapture()
+        buffer.record(DiagnosticsEvent(id: 1, operation: .query, durationNanoseconds: 1, sql: "SELECT 1"))
+        store.windowDidAppear()
+        store.attach(transport: transport)
+
+        store.disableCapture()
+        await waitForTransportToSettle()
+
+        XCTAssertEqual(store.captureState, .off)
+        XCTAssertTrue(store.events.isEmpty)
+        XCTAssertEqual(store.totalRecordedCount, 0)
+        XCTAssertTrue(buffer.snapshot(limit: 10).events.isEmpty)
+        let enabledValues = await probe.enabledValues
+        let clearCount = await probe.clearCount
+        XCTAssertEqual(enabledValues, [false])
+        XCTAssertEqual(clearCount, 1)
+    }
+
+    func testVisiblePollingReturnsImmediatelyWhenCaptureIsOff() async {
+        let probe = TransportProbe()
+        let transport = ClosureDiagnosticsClient(
+            setEnabled: { _ in },
+            snapshot: { _ in await probe.snapshot() },
+            clear: { }
+        )
+        let store = DiagnosticsStore(transport: transport)
+        store.windowDidAppear()
+
+        await store.pollWhileVisible()
+
+        let snapshotCount = await probe.snapshotCount
+        XCTAssertEqual(snapshotCount, 0)
     }
 
     func testEngineEventExplanationsDistinguishCacheFromSQL() {

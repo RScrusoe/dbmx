@@ -3666,6 +3666,51 @@ mod tests {
         assert_eq!(record.events[0].explorer_reused, None);
     }
 
+    #[test]
+    fn diagnostics_engine_lifecycle_enables_clears_and_disables_capture() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let state_path = directory.path().join("state.sqlite");
+        let engine = ExplorerEngine::open(state_path.to_string_lossy().into_owned())
+            .expect("engine should open");
+
+        let initially_disabled = engine.diagnostics_snapshot(10);
+        assert!(!initially_disabled.stats.enabled);
+        assert!(initially_disabled.events.is_empty());
+
+        engine.diagnostics_set_enabled(true);
+        engine.diagnostics.record_signal(
+            "lifecycle_signal",
+            Some("tenant"),
+            Some("events"),
+            DiagnosticOutcome::Success,
+            DiagnosticDetails::default(),
+        );
+        let captured = engine.diagnostics_snapshot(10);
+        assert!(captured.stats.enabled);
+        assert_eq!(captured.stats.recorded_events, 1);
+        assert_eq!(captured.events.len(), 1);
+        assert_eq!(captured.events[0].operation, "lifecycle_signal");
+
+        engine.diagnostics_clear();
+        let cleared = engine.diagnostics_snapshot(10);
+        assert!(cleared.stats.enabled, "clear preserves enabled state");
+        assert!(cleared.events.is_empty());
+        assert_eq!(cleared.stats.recorded_events, 0);
+
+        engine.diagnostics_set_enabled(false);
+        engine.diagnostics.record_signal(
+            "ignored_signal",
+            None,
+            None,
+            DiagnosticOutcome::Success,
+            DiagnosticDetails::default(),
+        );
+        let disabled = engine.diagnostics_snapshot(10);
+        assert!(!disabled.stats.enabled);
+        assert!(disabled.events.is_empty());
+        assert_eq!(disabled.stats.recorded_events, 0);
+    }
+
     fn catalog(names: &[&str]) -> CachedDatabaseCatalog {
         CachedDatabaseCatalog {
             databases: names.iter().map(|name| (*name).to_owned()).collect(),

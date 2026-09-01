@@ -75,7 +75,7 @@ public struct DiagnosticsWindowView: View {
         .background(Theme.contentBackground)
         .onAppear { store.windowDidAppear() }
         .onDisappear { store.windowDidDisappear() }
-        .task { await store.pollWhileVisible() }
+        .task(id: store.captureState) { await store.pollWhileVisible() }
         .alert("Capture can include sensitive SQL", isPresented: $showsCaptureWarning) {
             Button("Start Capture") { store.enableCapture() }
             Button("Cancel", role: .cancel) {}
