@@ -371,7 +371,6 @@ private struct FindableCellTextView: NSViewRepresentable {
         textView.onFind = onFind
         textView.onCopyAll = onCopyAll
         textView.isEditable = isEditable
-        textView.textColor = NSColor.labelColor
         textView.insertionPointColor = NSColor.labelColor
         if textView.string != text {
             textView.string = text

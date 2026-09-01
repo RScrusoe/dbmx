@@ -145,6 +145,29 @@ final class JSONHighlighterTests: XCTestCase {
         XCTAssertEqual(color(of: attributed, at: nsSource.range(of: "{").location), .labelColor)
     }
 
+    @MainActor
+    func testApplyingJSONStyleRestoresColorsAfterTextViewDefaultColorUpdate() throws {
+        let source = #"{"name":"Ada","count":3}"#
+        let textView = NSTextView(frame: .zero)
+        textView.string = source
+        let storage = try XCTUnwrap(textView.textStorage)
+
+        JSONHighlighter.apply(source, to: storage, font: editorFont)
+        let keyLocation = (source as NSString).range(of: "\"name\"").location
+        let valueLocation = (source as NSString).range(of: "\"Ada\"").location
+        XCTAssertEqual(color(of: storage, at: keyLocation), .systemBlue)
+        XCTAssertEqual(color(of: storage, at: valueLocation), .systemGreen)
+
+        // NSTextView.textColor is a default-color update that resets the
+        // storage's foreground attributes. Reapplying the JSON style must
+        // restore token colors for the next editor update.
+        textView.textColor = NSColor.labelColor
+        JSONHighlighter.apply(source, to: storage, font: editorFont)
+
+        XCTAssertEqual(color(of: storage, at: keyLocation), .systemBlue)
+        XCTAssertEqual(color(of: storage, at: valueLocation), .systemGreen)
+    }
+
     func testObjectKeysRenderSemiboldAtEditorSize() throws {
         let source = #"{"k":1}"#
         let attributed = try XCTUnwrap(JSONHighlighter.highlighted(source, font: editorFont))
