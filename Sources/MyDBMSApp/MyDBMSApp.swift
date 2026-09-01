@@ -93,6 +93,16 @@ private struct ExplorerTabCommands: Commands {
             .keyboardShortcut(.tab, modifiers: [.control, .shift])
             .disabled(actions?.canCycleTabs != true)
 
+            Divider()
+
+            ForEach(0..<8, id: \.self) { index in
+                Button("Tab \(index + 1)") {
+                    actions?.selectTab(index)
+                }
+                .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
+                .disabled(index >= (actions?.tabCount ?? 0))
+            }
+
             Button("Refresh Table") {
                 actions?.refreshTable()
             }

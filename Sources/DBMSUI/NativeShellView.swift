@@ -11,6 +11,10 @@ public struct ExplorerCommandActions {
     public let canCycleTabs: Bool
     public let nextTab: () -> Void
     public let previousTab: () -> Void
+    /// Activates a tab by its current left-to-right position. The command
+    /// layer supplies zero-based indices so ⌘1 maps to index 0.
+    public let selectTab: (Int) -> Void
+    public let tabCount: Int
     public let canRefreshTable: Bool
     public let refreshTable: () -> Void
     public let canGoToPreviousTable: Bool
@@ -252,6 +256,8 @@ public struct NativeShellView: View {
     @State private var cellEditNotice: CompleteExportNotice?
     @State private var cellInspector: CellInspectorPresentation?
     @State private var targetedContextID: UUID?
+    @FocusState private var focusedTableRegion: TableSidebarFocus?
+    @State private var highlightedTableID: String?
     @Environment(\.openSettings) private var openSettings
 
     public init(viewModel: @autoclosure @escaping () -> ExplorerViewModel) {
@@ -444,6 +450,8 @@ public struct NativeShellView: View {
             canCycleTabs: viewModel.canCycleContexts,
             nextTab: { viewModel.activateNextContext() },
             previousTab: { viewModel.activatePreviousContext() },
+            selectTab: { index in viewModel.activateContext(at: index) },
+            tabCount: viewModel.contexts.count,
             canRefreshTable: viewModel.selectedTable != nil,
             refreshTable: { viewModel.refreshTable() },
             canGoToPreviousTable: viewModel.canGoToPreviousTable,
@@ -878,11 +886,45 @@ public struct NativeShellView: View {
             if viewModel.selectedDatabase != nil {
                 TextField("Filter tables", text: $viewModel.tableSearchText)
                     .textFieldStyle(.roundedBorder)
+                    .focused($focusedTableRegion, equals: .search)
                     .padding(.horizontal, 12)
                     .accessibilityIdentifier("table-search")
             }
 
             tableList
+        }
+        .onMoveCommand { direction in
+            guard let direction = TableSidebarMoveDirection(direction) else { return }
+            moveTableHighlight(direction)
+        }
+        .onSubmit {
+            guard focusedTableRegion == .list else { return }
+            commitHighlightedTable()
+        }
+        .onExitCommand {
+            if !viewModel.tableSearchText.isEmpty {
+                viewModel.tableSearchText = ""
+                highlightedTableID = nil
+                focusedTableRegion = .search
+            } else {
+                highlightedTableID = nil
+                focusedTableRegion = nil
+            }
+        }
+        .onChange(of: viewModel.tableSearchText) { _, _ in
+            // A search edit invalidates the old row identity. The next arrow
+            // intentionally enters at the relevant edge of the new results.
+            highlightedTableID = nil
+        }
+        .onChange(of: keyboardTableIDs) { _, ids in
+            if let highlightedTableID, !ids.contains(highlightedTableID) {
+                self.highlightedTableID = nil
+            }
+        }
+        .onChange(of: viewModel.selectedTable?.id) { _, _ in
+            // A click or Return commits the row; the pending keyboard preview
+            // should not remain as a second visual selection.
+            highlightedTableID = nil
         }
     }
 
@@ -958,6 +1000,14 @@ public struct NativeShellView: View {
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
                     .background(.clear)
+                    .focusable()
+                    .focused($focusedTableRegion, equals: .list)
+                    .onKeyPress(.return) {
+                        guard focusedTableRegion == .list else { return .ignored }
+                        commitHighlightedTable()
+                        return .handled
+                    }
+                    .accessibilityIdentifier("table-list")
                 }
             }
         }
@@ -966,6 +1016,13 @@ public struct NativeShellView: View {
     private func tableRow(_ table: ExplorerTable) -> some View {
         Label(table.name, systemImage: "tablecells")
             .tag(table.id)
+            .padding(.vertical, 1)
+            .background(
+                highlightedTableID == table.id
+                    ? Theme.selectionFill.opacity(0.7)
+                    : Color.clear,
+                in: RoundedRectangle(cornerRadius: Theme.Radius.field)
+            )
             .hoverHighlight(cornerRadius: 6)
             .accessibilityIdentifier("table-\(table.id)")
             .help("⌘-click to open in a new tab")
@@ -981,6 +1038,39 @@ public struct NativeShellView: View {
             allTables: viewModel.filteredTables,
             recentTables: viewModel.recentTables
         )
+    }
+
+    private var keyboardTables: [ExplorerTable] {
+        TableSidebarKeyboardNavigation.visibleTables(
+            filteredTables: viewModel.filteredTables,
+            recentTables: viewModel.recentTables,
+            searchText: viewModel.tableSearchText
+        )
+    }
+
+    private var keyboardTableIDs: [String] { keyboardTables.map(\.id) }
+
+    private func moveTableHighlight(_ direction: TableSidebarMoveDirection) {
+        guard let nextID = TableSidebarKeyboardNavigation.movedSelection(
+            currentID: highlightedTableID,
+            in: keyboardTables,
+            direction: direction
+        ) else { return }
+        highlightedTableID = nextID
+        focusedTableRegion = .list
+    }
+
+    private func commitHighlightedTable() {
+        guard let table = TableSidebarKeyboardNavigation.table(
+            withID: highlightedTableID,
+            in: keyboardTables
+        ) else { return }
+        if NSEvent.modifierFlags.contains(.command) {
+            viewModel.openTable(inNewTab: table)
+        } else {
+            viewModel.select(table: table)
+        }
+        highlightedTableID = nil
     }
 
     private var selectedTableBinding: Binding<String?> {
@@ -2168,7 +2258,7 @@ private struct TableFilterBar: View {
 private struct DatabaseChooserView: View {
     @ObservedObject var viewModel: ExplorerViewModel
     @Binding var isPresented: Bool
-    @FocusState private var isSearchFocused: Bool
+    @FocusState private var focusedRegion: DatabaseChooserFocus?
     @State private var highlightedDatabaseID: String?
 
     var body: some View {
@@ -2194,7 +2284,7 @@ private struct DatabaseChooserView: View {
             HStack(spacing: 8) {
                 TextField("Search databases", text: $viewModel.databaseSearchText)
                     .textFieldStyle(.roundedBorder)
-                    .focused($isSearchFocused)
+                    .focused($focusedRegion, equals: .search)
                     .onChange(of: viewModel.databaseSearchText) { _, _ in
                         viewModel.startDatabaseSearch(refresh: false, debounce: true)
                     }
@@ -2212,9 +2302,28 @@ private struct DatabaseChooserView: View {
             databaseResults
         }
         .frame(minWidth: 520, idealWidth: 640, minHeight: 460, idealHeight: 620)
+        .onMoveCommand { direction in
+            guard let direction = DatabaseChooserMoveDirection(direction) else { return }
+            moveHighlight(direction)
+        }
+        .onSubmit {
+            // Return in the search field keeps editing/search behavior intact.
+            // Once an arrow has moved focus into the list, Return connects the
+            // highlighted database just like pressing the Done button.
+            guard focusedRegion == .list else { return }
+            commitHighlightedDatabase()
+        }
+        .onChange(of: keyboardDatabaseIDs) { _, _ in
+            // A debounced search can replace the catalog while the chooser is
+            // open. Do not leave a preview pointing at an invisible database.
+            highlightedDatabaseID = DatabaseChooserKeyboardNavigation.retainedSelection(
+                currentID: highlightedDatabaseID,
+                in: chooserDatabases
+            )
+        }
         .onAppear {
             highlightedDatabaseID = viewModel.selectedDatabase?.id
-            isSearchFocused = true
+            focusedRegion = .search
             if viewModel.databasesState == .idle {
                 viewModel.startDatabaseSearch(refresh: false)
             }
@@ -2276,6 +2385,14 @@ private struct DatabaseChooserView: View {
             }
         }
         .listStyle(.inset)
+        .focusable()
+        .focused($focusedRegion, equals: .list)
+        .onKeyPress(.return) {
+            guard focusedRegion == .list else { return .ignored }
+            commitHighlightedDatabase()
+            return .handled
+        }
+        .accessibilityIdentifier("database-list")
     }
 
     private func databaseRow(_ database: ExplorerDatabase) -> some View {
@@ -2297,8 +2414,10 @@ private struct DatabaseChooserView: View {
 
     private func commitHighlightedDatabase() {
         guard
-            let highlightedDatabaseID,
-            let database = chooserDatabases.first(where: { $0.id == highlightedDatabaseID })
+            let database = DatabaseChooserKeyboardNavigation.database(
+                withID: highlightedDatabaseID,
+                in: chooserDatabases
+            )
         else {
             isPresented = false
             return
@@ -2317,12 +2436,37 @@ private struct DatabaseChooserView: View {
     }
 
     private var chooserDatabases: [ExplorerDatabase] {
-        viewModel.recentDatabases + loadedDatabases.filter { !viewModel.recentDatabases.contains($0) }
+        DatabaseChooserKeyboardNavigation.orderedDatabases(
+            recent: viewModel.recentDatabases,
+            catalog: loadedDatabases
+        )
+    }
+
+    private var keyboardDatabaseIDs: [String] { chooserDatabases.map(\.id) }
+
+    private func moveHighlight(_ direction: DatabaseChooserMoveDirection) {
+        guard let nextID = DatabaseChooserKeyboardNavigation.movedSelection(
+            currentID: highlightedDatabaseID,
+            in: chooserDatabases,
+            direction: direction
+        ) else { return }
+        highlightedDatabaseID = nextID
+        focusedRegion = .list
     }
 
     private var selectedProfile: ExplorerProfile? {
         viewModel.profiles.first { $0.id == viewModel.selectedProfileID }
     }
+}
+
+private enum DatabaseChooserFocus: Hashable {
+    case search
+    case list
+}
+
+private enum TableSidebarFocus: Hashable {
+    case search
+    case list
 }
 
 @MainActor

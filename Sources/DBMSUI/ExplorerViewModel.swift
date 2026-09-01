@@ -731,6 +731,14 @@ public final class ExplorerViewModel: ObservableObject {
         }
     }
 
+    /// Activates a tab by its visible left-to-right position. Keyboard
+    /// commands use this stable snapshot of tab order rather than trying to
+    /// synthesize a tab identifier in the app command layer.
+    public func activateContext(at index: Int) {
+        guard contexts.indices.contains(index) else { return }
+        activateContext(contexts[index].id)
+    }
+
     public var canCycleContexts: Bool { contexts.count > 1 }
 
     public func activateNextContext() {

@@ -1276,6 +1276,27 @@ final class ExplorerViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.activeContextID, third)
     }
 
+    func testActivatingContextByTabPositionUsesCurrentOrderAndIgnoresInvalidPositions() {
+        let viewModel = ExplorerViewModel(client: makeClient())
+        let first = viewModel.activeContextID
+        viewModel.addContext()
+        let second = viewModel.activeContextID
+        viewModel.addContext()
+        let third = viewModel.activeContextID
+
+        viewModel.activateContext(at: 0)
+        XCTAssertEqual(viewModel.activeContextID, first)
+        viewModel.activateContext(at: 2)
+        XCTAssertEqual(viewModel.activeContextID, third)
+        viewModel.activateContext(at: 1)
+        XCTAssertEqual(viewModel.activeContextID, second)
+
+        viewModel.activateContext(at: -1)
+        XCTAssertEqual(viewModel.activeContextID, second)
+        viewModel.activateContext(at: 3)
+        XCTAssertEqual(viewModel.activeContextID, second)
+    }
+
     func testDatabaseCommitRecordsAndPromotesRecentSelection() async {
         let base = makeClient()
         let client = FakeExplorerClient(
