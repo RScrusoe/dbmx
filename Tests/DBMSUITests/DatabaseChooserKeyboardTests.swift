@@ -52,6 +52,8 @@ final class DatabaseChooserKeyboardTests: XCTestCase {
     }
 
     func testArrowNavigationEntersListAndClampsAtBothEnds() {
+        // This is the path used by the search field's first arrow press: no
+        // prior Tab/focus transfer is needed to choose the relevant edge.
         XCTAssertEqual(
             DatabaseChooserKeyboardNavigation.movedSelection(
                 currentID: nil,
@@ -99,6 +101,27 @@ final class DatabaseChooserKeyboardTests: XCTestCase {
                 direction: .up
             ),
             databases[0].id
+        )
+    }
+
+    func testFirstArrowFromSearchTargetsFilteredDatabaseInDirection() {
+        let filtered = databases.filter { $0.name != "tenant_b" }
+
+        XCTAssertEqual(
+            DatabaseChooserKeyboardNavigation.movedSelection(
+                currentID: nil,
+                in: filtered,
+                direction: .down
+            ),
+            filtered.first?.id
+        )
+        XCTAssertEqual(
+            DatabaseChooserKeyboardNavigation.movedSelection(
+                currentID: nil,
+                in: filtered,
+                direction: .up
+            ),
+            filtered.last?.id
         )
     }
 

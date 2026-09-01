@@ -2285,6 +2285,20 @@ private struct DatabaseChooserView: View {
                 TextField("Search databases", text: $viewModel.databaseSearchText)
                     .textFieldStyle(.roundedBorder)
                     .focused($focusedRegion, equals: .search)
+                    // TextField consumes arrow keys for caret movement before
+                    // the container's onMoveCommand can see them. Handle the
+                    // chooser's two navigation keys at the focused control so
+                    // the first arrow immediately enters the database list.
+                    .onKeyPress(.upArrow) {
+                        guard focusedRegion == .search else { return .ignored }
+                        moveHighlight(.up)
+                        return .handled
+                    }
+                    .onKeyPress(.downArrow) {
+                        guard focusedRegion == .search else { return .ignored }
+                        moveHighlight(.down)
+                        return .handled
+                    }
                     .onChange(of: viewModel.databaseSearchText) { _, _ in
                         viewModel.startDatabaseSearch(refresh: false, debounce: true)
                     }
