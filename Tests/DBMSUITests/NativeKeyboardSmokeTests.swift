@@ -87,12 +87,25 @@ final class NativeKeyboardSmokeTests: XCTestCase {
         XCTAssertEqual(viewModel.selectedProfileID, profile.id)
     }
 
-    func testTableMouseClickStillCommitsImmediatelyThroughViewModelSeam() async throws {
+    func testDatabasePrimaryActivationTargetConnectsImmediately() async throws {
+        let client = NativeKeyboardSmokeClient(
+            profiles: [profile],
+            databases: [database, secondDatabase],
+            tables: [table, secondTable]
+        )
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.activeContext.select(profile: profile, loadDatabaseCatalog: false)
+
+        // Both Return and the full-row Button converge on this operation.
+        viewModel.select(database: database)
+        XCTAssertEqual(viewModel.selectedDatabase, database)
+    }
+
+    func testTablePrimaryActivationTargetOpensImmediately() async throws {
         let viewModel = try await makeTableViewModel()
 
-        // SwiftUI's List click path is intentionally kept as a separate
-        // interaction from keyboard preview. This seam verifies the same
-        // single-click result without depending on OS-specific row geometry.
+        // Both Return and the full-row Button converge on this operation.
         viewModel.select(table: table)
         XCTAssertEqual(viewModel.selectedTable, table)
     }

@@ -1048,7 +1048,10 @@ public struct NativeShellView: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
                     }
-                    List(selection: tableHighlightBinding) {
+                    // Row buttons own mouse activation. Keeping List selection
+                    // here makes the first click a selection gesture on some
+                    // AppKit paths instead of opening the table.
+                    List {
                         if viewModel.tableSearchText.isEmpty, !viewModel.recentTables.isEmpty {
                             Section("Recent") {
                                 ForEach(viewModel.recentTables) { table in
@@ -1093,13 +1096,15 @@ public struct NativeShellView: View {
             highlightedTableID = table.id
             commitHighlightedTable()
         } label: {
-            Label(table.name, systemImage: "tablecells")
+            HStack(spacing: 8) {
+                Label(table.name, systemImage: "tablecells")
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .tag(table.id)
-        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 1)
-        .contentShape(Rectangle())
         .background(
             highlightedTableID == table.id
                 ? Theme.selectionFill.opacity(0.7)
@@ -1154,13 +1159,6 @@ public struct NativeShellView: View {
             viewModel.select(table: table)
         }
         highlightedTableID = nil
-    }
-
-    private var tableHighlightBinding: Binding<String?> {
-        Binding(
-            get: { highlightedTableID ?? viewModel.selectedTable?.id },
-            set: { highlightedTableID = $0 }
-        )
     }
 
     @ViewBuilder
@@ -2454,7 +2452,9 @@ struct DatabaseChooserView: View {
     }
 
     private func databaseList(normalDatabases: [ExplorerDatabase]) -> some View {
-        List(selection: $highlightedDatabaseID) {
+        // Database rows are controls, not selection-only list rows. This keeps
+        // mouse and trackpad activation identical to Return.
+        List {
             if !viewModel.recentDatabases.isEmpty {
                 Section("Recently Used") {
                     ForEach(viewModel.recentDatabases) { database in
@@ -2482,20 +2482,29 @@ struct DatabaseChooserView: View {
     }
 
     private func databaseRow(_ database: ExplorerDatabase) -> some View {
-        HStack {
-            Label(database.name, systemImage: "cylinder")
-            Spacer()
-            if database == viewModel.selectedDatabase {
-                Image(systemName: "checkmark")
-                    .foregroundStyle(.tint)
-            }
-        }
-        .contentShape(Rectangle())
-        .tag(database.id)
-        .onTapGesture(count: 2) {
+        Button {
             highlightedDatabaseID = database.id
-            commit(database)
+            commitHighlightedDatabase()
+        } label: {
+            HStack {
+                Label(database.name, systemImage: "cylinder")
+                Spacer()
+                if database == viewModel.selectedDatabase {
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(.tint)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .background(
+            highlightedDatabaseID == database.id
+                ? Theme.selectionFill.opacity(0.7)
+                : Color.clear,
+            in: RoundedRectangle(cornerRadius: Theme.Radius.field)
+        )
+        .accessibilityIdentifier("database-\(database.id)")
     }
 
     private func commitHighlightedDatabase() {
