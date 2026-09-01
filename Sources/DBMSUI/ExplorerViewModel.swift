@@ -2215,7 +2215,24 @@ public final class ExplorerViewModel: ObservableObject {
     fileprivate func cachedTableCatalog(
         for database: ExplorerDatabase
     ) -> ExplorerCatalogResult<ExplorerTable>? {
-        client.cachedTables(in: database)
+        if let cached = client.cachedTables(in: database) { return cached }
+
+        // A context can already be showing this database's table list even if
+        // the shared catalog cache was evicted or an adapter did not retain
+        // it. The palette must treat that visible, bounded list as warm too;
+        // this fallback is synchronous and never turns a search or arrow key
+        // into a database request.
+        guard let context = contexts.first(where: { $0.selectedDatabase == database }) else {
+            return nil
+        }
+        switch context.tablesState {
+        case let .loaded(tables):
+            return ExplorerCatalogResult(items: tables, hasMore: context.tableCatalogHasMore)
+        case .empty:
+            return ExplorerCatalogResult(items: [], hasMore: false)
+        case .idle, .loading, .failed:
+            return nil
+        }
     }
 
     private func cachedDatabaseCatalog(
