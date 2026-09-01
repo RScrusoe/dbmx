@@ -148,6 +148,85 @@ private struct CellInspectorPresentation: Identifiable {
     let timestampPreview: ((String) -> String?)?
 }
 
+/// Presentation-only state for the auto-reload toolbar menu. Keeping the
+/// option list and selection rule separate from the SwiftUI menu makes the
+/// user-visible label and its single-selection invariant deterministic to
+/// verify without hosting the whole shell.
+struct AutoReloadMenuPresentation: Equatable, Sendable {
+    struct Option: Equatable, Identifiable, Sendable {
+        let interval: AutoRefreshInterval?
+        let title: String
+        let isSelected: Bool
+
+        var id: String { interval.map { String($0.rawValue) } ?? "off" }
+    }
+
+    let label: String
+    let options: [Option]
+
+    init(interval: AutoRefreshInterval?) {
+        label = "Auto-reload · \(interval?.displayName ?? "Off")"
+        let intervals: [AutoRefreshInterval?] = [nil] + AutoRefreshInterval.allCases.map(Optional.some)
+        options = intervals.map { option in
+            Option(
+                interval: option,
+                title: option?.displayName ?? "Off",
+                isSelected: option == interval
+            )
+        }
+    }
+}
+
+/// Presentation-only state for the footer's short-lived auto-reload status.
+/// The view supplies `now` from its TimelineView, while tests can choose an
+/// exact timestamp to pin the completion boundary.
+struct ReloadFeedbackPresentation: Equatable, Sendable {
+    let title: String
+    let symbol: String
+    let accessibilityValue: String
+    let isInFlight: Bool
+    let justReloaded: Bool
+
+    static func resolve(
+        interval: AutoRefreshInterval,
+        isInFlight: Bool,
+        loadedAt: Date?,
+        now: Date
+    ) -> Self {
+        let justReloaded = loadedAt.map {
+            now.timeIntervalSince($0) < 3
+        } ?? false
+
+        if isInFlight {
+            return Self(
+                title: "Reloading…",
+                symbol: "arrow.clockwise",
+                accessibilityValue: "Reload in progress",
+                isInFlight: true,
+                justReloaded: false
+            )
+        }
+
+        if justReloaded {
+            return Self(
+                title: "Reloaded just now",
+                symbol: "checkmark.circle.fill",
+                accessibilityValue: "Reload completed",
+                isInFlight: false,
+                justReloaded: true
+            )
+        }
+
+        return Self(
+            title: "Auto-reload · \(interval.displayName)",
+            symbol: "arrow.triangle.2.circlepath",
+            accessibilityValue: "Every \(interval.displayName)",
+            isInFlight: false,
+            justReloaded: false
+        )
+    }
+}
+
 public extension FocusedValues {
     var explorerCommandActions: ExplorerCommandActions? {
         get { self[ExplorerCommandActionsKey.self] }
@@ -189,6 +268,13 @@ public struct NativeShellView: View {
     ) -> [ExplorerTable] {
         let recentIDs = Set(recentTables.map(\.id))
         return allTables.filter { !recentIDs.contains($0.id) }
+    }
+
+    /// Decodes the first valid tab identifier supplied by SwiftUI's drop
+    /// destination. Invalid payloads are rejected without changing context
+    /// order; `moveContext` still owns the self-drop and identity checks.
+    static func contextID(fromDropValues values: [String]) -> UUID? {
+        values.lazy.compactMap(UUID.init(uuidString:)).first
     }
 
     public var body: some View {
@@ -402,7 +488,7 @@ public struct NativeShellView: View {
                     .draggable(context.id.uuidString)
                     .dropDestination(for: String.self) { values, _ in
                         guard
-                            let sourceID = values.lazy.compactMap(UUID.init(uuidString:)).first,
+                            let sourceID = Self.contextID(fromDropValues: values),
                             viewModel.moveContext(sourceID: sourceID, relativeTo: context.id)
                         else { return false }
                         targetedContextID = nil
@@ -1174,7 +1260,9 @@ public struct NativeShellView: View {
     }
 
     private func tableToolbar(snapshot: ExplorerTableSnapshot) -> some View {
-        VStack(spacing: 0) {
+        let autoReloadPresentation = AutoReloadMenuPresentation(interval: viewModel.autoRefresh.interval)
+
+        return VStack(spacing: 0) {
             TableFilterBar(viewModel: viewModel, columns: snapshot.columns)
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
@@ -1241,25 +1329,20 @@ public struct NativeShellView: View {
                 .help("Reload the current page (⌘R)")
 
                 Menu {
-                    Button {
-                        viewModel.setAutoRefreshInterval(nil)
-                    } label: {
-                        autoRefreshMenuItem(title: "Off", selected: viewModel.autoRefresh.interval == nil)
-                    }
-                    ForEach(AutoRefreshInterval.allCases) { interval in
+                    ForEach(autoReloadPresentation.options) { option in
                         Button {
-                            viewModel.setAutoRefreshInterval(interval)
+                            viewModel.setAutoRefreshInterval(option.interval)
                         } label: {
                             autoRefreshMenuItem(
-                                title: interval.displayName,
-                                selected: viewModel.autoRefresh.interval == interval
+                                title: option.title,
+                                selected: option.isSelected
                             )
                         }
                     }
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.triangle.2.circlepath")
-                        Text("Auto-reload · \(viewModel.autoRefresh.interval?.displayName ?? "Off")")
+                        Text(autoReloadPresentation.label)
                     }
                 }
                 .menuStyle(.borderedButton)
@@ -2344,28 +2427,25 @@ private struct ReloadFeedbackView: View {
         // the next successful snapshot naturally age back to the interval
         // label.
         TimelineView(.periodic(from: .now, by: 0.5)) { context in
-            let justReloaded = loadedAt.map {
-                context.date.timeIntervalSince($0) < 3
-            } ?? false
-            let symbol = isInFlight
-                ? "arrow.clockwise"
-                : (justReloaded ? "checkmark.circle.fill" : "arrow.triangle.2.circlepath")
-            let title = isInFlight
-                ? "Reloading…"
-                : (justReloaded ? "Reloaded just now" : "Auto-reload · \(interval.displayName)")
+            let presentation = ReloadFeedbackPresentation.resolve(
+                interval: interval,
+                isInFlight: isInFlight,
+                loadedAt: loadedAt,
+                now: context.date
+            )
 
-            Label(title, systemImage: symbol)
-                .foregroundStyle(isInFlight ? Color.accentColor : (justReloaded ? Color.green : Color.secondary))
-                .rotationEffect(.degrees(isInFlight && !reduceMotion ? 360 : 0))
+            Label(presentation.title, systemImage: presentation.symbol)
+                .foregroundStyle(presentation.isInFlight ? Color.accentColor : (presentation.justReloaded ? Color.green : Color.secondary))
+                .rotationEffect(.degrees(presentation.isInFlight && !reduceMotion ? 360 : 0))
                 .animation(
-                    isInFlight && !reduceMotion
+                    presentation.isInFlight && !reduceMotion
                         ? .linear(duration: 0.8).repeatForever(autoreverses: false)
                         : Theme.Motion.quick,
-                    value: isInFlight
+                    value: presentation.isInFlight
                 )
                 .contentTransition(.opacity)
-                .animation(reduceMotion ? nil : Theme.Motion.quick, value: justReloaded)
-                .accessibilityValue(isInFlight ? "Reload in progress" : (justReloaded ? "Reload completed" : "Every \(interval.displayName)"))
+                .animation(reduceMotion ? nil : Theme.Motion.quick, value: presentation.justReloaded)
+                .accessibilityValue(presentation.accessibilityValue)
         }
         .font(.caption)
         .accessibilityIdentifier("auto-refresh-status")

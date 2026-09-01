@@ -1,5 +1,6 @@
 @testable import DBMSUI
 import DBMSFFI
+import Foundation
 import XCTest
 
 @MainActor
@@ -48,5 +49,105 @@ final class NativeShellPresentationTests: XCTestCase {
             ),
             [other]
         )
+    }
+
+    func testContextDropPayloadAcceptsFirstValidUUIDAndRejectsInvalidValues() {
+        let expected = UUID()
+        XCTAssertEqual(
+            NativeShellView.contextID(fromDropValues: ["not-a-uuid", expected.uuidString]),
+            expected
+        )
+        XCTAssertNil(NativeShellView.contextID(fromDropValues: ["not-a-uuid", "still-invalid"]))
+        XCTAssertNil(NativeShellView.contextID(fromDropValues: []))
+    }
+
+    func testAutoReloadMenuPresentationLabelsEveryIntervalAndSelectsExactlyOneOption() {
+        let states: [(AutoRefreshInterval?, String)] = [
+            (nil, "Auto-reload · Off"),
+            (.fiveSeconds, "Auto-reload · 5s"),
+            (.tenSeconds, "Auto-reload · 10s"),
+            (.thirtySeconds, "Auto-reload · 30s")
+        ]
+
+        for (interval, expectedLabel) in states {
+            let presentation = AutoReloadMenuPresentation(interval: interval)
+
+            XCTAssertEqual(presentation.label, expectedLabel)
+            XCTAssertEqual(
+                presentation.options.map(\.title),
+                ["Off", "5s", "10s", "30s"]
+            )
+            XCTAssertEqual(
+                presentation.options.filter(\.isSelected).count,
+                1,
+                "exactly one menu option must be selected for \(String(describing: interval))"
+            )
+            XCTAssertEqual(presentation.options.first(where: \.isSelected)?.interval, interval)
+        }
+    }
+
+    func testReloadFeedbackInFlightTakesPrecedenceOverRecentCompletion() {
+        let now = Date(timeIntervalSinceReferenceDate: 10_000)
+        let presentation = ReloadFeedbackPresentation.resolve(
+            interval: .tenSeconds,
+            isInFlight: true,
+            loadedAt: now.addingTimeInterval(-1),
+            now: now
+        )
+
+        XCTAssertEqual(presentation.title, "Reloading…")
+        XCTAssertEqual(presentation.symbol, "arrow.clockwise")
+        XCTAssertEqual(presentation.accessibilityValue, "Reload in progress")
+        XCTAssertTrue(presentation.isInFlight)
+        XCTAssertFalse(presentation.justReloaded)
+    }
+
+    func testReloadFeedbackShowsCompletionBeforeThreeSeconds() {
+        let now = Date(timeIntervalSinceReferenceDate: 10_000)
+        let presentation = ReloadFeedbackPresentation.resolve(
+            interval: .fiveSeconds,
+            isInFlight: false,
+            loadedAt: now.addingTimeInterval(-2),
+            now: now
+        )
+
+        XCTAssertEqual(presentation.title, "Reloaded just now")
+        XCTAssertEqual(presentation.symbol, "checkmark.circle.fill")
+        XCTAssertEqual(presentation.accessibilityValue, "Reload completed")
+        XCTAssertFalse(presentation.isInFlight)
+        XCTAssertTrue(presentation.justReloaded)
+    }
+
+    func testReloadFeedbackReturnsToIntervalLabelAtExactlyThreeSeconds() {
+        let now = Date(timeIntervalSinceReferenceDate: 10_000)
+        let presentation = ReloadFeedbackPresentation.resolve(
+            interval: .thirtySeconds,
+            isInFlight: false,
+            loadedAt: now.addingTimeInterval(-3),
+            now: now
+        )
+
+        XCTAssertEqual(presentation.title, "Auto-reload · 30s")
+        XCTAssertEqual(presentation.symbol, "arrow.triangle.2.circlepath")
+        XCTAssertEqual(presentation.accessibilityValue, "Every 30s")
+        XCTAssertFalse(presentation.isInFlight)
+        XCTAssertFalse(presentation.justReloaded)
+    }
+
+    func testReloadFeedbackWithNoLoadedSnapshotUsesIntervalLabelForEveryChoice() {
+        for interval in AutoRefreshInterval.allCases {
+            let presentation = ReloadFeedbackPresentation.resolve(
+                interval: interval,
+                isInFlight: false,
+                loadedAt: nil,
+                now: Date(timeIntervalSinceReferenceDate: 10_000)
+            )
+
+            XCTAssertEqual(presentation.title, "Auto-reload · \(interval.displayName)")
+            XCTAssertEqual(presentation.symbol, "arrow.triangle.2.circlepath")
+            XCTAssertEqual(presentation.accessibilityValue, "Every \(interval.displayName)")
+            XCTAssertFalse(presentation.isInFlight)
+            XCTAssertFalse(presentation.justReloaded)
+        }
     }
 }

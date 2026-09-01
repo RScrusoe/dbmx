@@ -227,6 +227,29 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertEqual(decoded?.activeTabIndex, 0)
     }
 
+    func testReorderingTabsPersistsOrderAndActiveTabIndex() async throws {
+        let (client, firstDatabase, firstTable, secondTable) = makeFixtures()
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+
+        viewModel.select(profile: profile)
+        viewModel.select(database: firstDatabase)
+        viewModel.select(table: firstTable)
+        viewModel.addContext()
+        let secondContextID = viewModel.activeContextID
+        viewModel.select(profile: profile)
+        viewModel.select(database: secondTable.database)
+        viewModel.select(table: secondTable)
+
+        let firstContextID = viewModel.contexts.first!.id
+        XCTAssertTrue(viewModel.moveContext(sourceID: firstContextID, relativeTo: secondContextID))
+        await viewModel.flushPendingSaves()
+
+        let saved = SavedSession.decode(try XCTUnwrap(client.storedSetting(AppSettingKey.savedSession)))
+        XCTAssertEqual(saved?.tabs.map(\.tableName), [secondTable.name, firstTable.name])
+        XCTAssertEqual(saved?.activeTabIndex, 0)
+    }
+
     func testSavedSessionDecodeNormalizesMalformedSnapshots() throws {
         XCTAssertNil(SavedSession.decode("not json"))
         XCTAssertNil(SavedSession.decode(SavedSession(tabs: [], activeTabIndex: 0).encodedJSON().unsafelyUnwrapped))

@@ -319,6 +319,13 @@ final class AutoRefreshLogicTests: XCTestCase {
         XCTAssertEqual(viewModel.autoRefresh.interval, .tenSeconds)
         XCTAssertEqual(client.autoRefreshBrowseRecorder.all.count, before + 1)
         XCTAssertEqual(client.autoRefreshBrowseRecorder.all.last, true)
+
+        let beforeClear = client.autoRefreshBrowseRecorder.all.count
+        viewModel.clearFilter()
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(viewModel.autoRefresh.interval, .tenSeconds)
+        XCTAssertEqual(client.autoRefreshBrowseRecorder.all.count, beforeClear + 1)
+        XCTAssertEqual(client.autoRefreshBrowseRecorder.all.last, true)
     }
 
     func testSuspendedTickKeepsIntervalAndResumesWithoutRescheduling() async {
@@ -336,15 +343,25 @@ final class AutoRefreshLogicTests: XCTestCase {
         guard let scheduleID = scheduler.latestID else { return XCTFail("expected timer") }
         let before = client.autoRefreshBrowseRecorder.all.count
 
-        viewModel.isWindowVisible = false
+        viewModel.isCellEditorPresentedForAutoRefresh = true
         scheduler.fire(id: scheduleID)
         XCTAssertEqual(client.autoRefreshBrowseRecorder.all.count, before)
+
+        viewModel.isCellEditorPresentedForAutoRefresh = false
+        scheduler.fire(id: scheduleID)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(client.autoRefreshBrowseRecorder.all.count, before + 1)
+
+        viewModel.isWindowVisible = false
+        scheduler.fire(id: scheduleID)
+        let beforeHidden = client.autoRefreshBrowseRecorder.all.count
+        XCTAssertEqual(client.autoRefreshBrowseRecorder.all.count, beforeHidden)
         XCTAssertEqual(viewModel.autoRefresh.interval, .fiveSeconds)
 
         viewModel.isWindowVisible = true
         scheduler.fire(id: scheduleID)
         try? await Task.sleep(for: .milliseconds(30))
-        XCTAssertEqual(client.autoRefreshBrowseRecorder.all.count, before + 1)
+        XCTAssertEqual(client.autoRefreshBrowseRecorder.all.count, beforeHidden + 1)
     }
 
     func testReplacingOrDisablingIntervalRejectsStaleTimerCallbacks() async {
