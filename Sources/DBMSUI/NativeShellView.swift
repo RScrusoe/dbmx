@@ -1089,28 +1089,31 @@ public struct NativeShellView: View {
     }
 
     private func tableRow(_ table: ExplorerTable) -> some View {
-        Label(table.name, systemImage: "tablecells")
-            .tag(table.id)
-            .padding(.vertical, 1)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                highlightedTableID = table.id
-                commitHighlightedTable()
-            }
-            .background(
-                highlightedTableID == table.id
-                    ? Theme.selectionFill.opacity(0.7)
-                    : Color.clear,
-                in: RoundedRectangle(cornerRadius: Theme.Radius.field)
-            )
-            .hoverHighlight(cornerRadius: 6)
-            .accessibilityIdentifier("table-\(table.id)")
-            .help("⌘-click to open in a new tab")
-            .contextMenu {
-                copyCreateTableSQLSection(for: table)
-                Divider()
-                completeTableExportSection(for: table)
-            }
+        Button {
+            highlightedTableID = table.id
+            commitHighlightedTable()
+        } label: {
+            Label(table.name, systemImage: "tablecells")
+        }
+        .buttonStyle(.plain)
+        .tag(table.id)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 1)
+        .contentShape(Rectangle())
+        .background(
+            highlightedTableID == table.id
+                ? Theme.selectionFill.opacity(0.7)
+                : Color.clear,
+            in: RoundedRectangle(cornerRadius: Theme.Radius.field)
+        )
+        .hoverHighlight(cornerRadius: 6)
+        .accessibilityIdentifier("table-\(table.id)")
+        .help("⌘-click to open in a new tab")
+        .contextMenu {
+            copyCreateTableSQLSection(for: table)
+            Divider()
+            completeTableExportSection(for: table)
+        }
     }
 
     private var tableCatalogRowsExcludingRecent: [ExplorerTable] {
