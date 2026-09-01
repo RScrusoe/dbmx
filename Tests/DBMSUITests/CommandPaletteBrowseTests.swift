@@ -3,6 +3,45 @@ import XCTest
 @testable import DBMSUI
 import DBMSFFI
 
+/// Coordinates a catalog call without sleeping. Tests can observe the exact
+/// point where the sidebar request is in flight, then release it deliberately.
+private actor CommandPaletteCatalogGate {
+    private var isOpen = false
+    private var hasEntered = false
+    private var entryWaiters: [CheckedContinuation<Void, Never>] = []
+    private var openWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func markEntered() {
+        guard !hasEntered else { return }
+        hasEntered = true
+        let pending = entryWaiters
+        entryWaiters.removeAll()
+        pending.forEach { $0.resume() }
+    }
+
+    func waitUntilEntered() async {
+        guard !hasEntered else { return }
+        await withCheckedContinuation { continuation in
+            entryWaiters.append(continuation)
+        }
+    }
+
+    func waitUntilOpen() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { continuation in
+            openWaiters.append(continuation)
+        }
+    }
+
+    func open() {
+        guard !isOpen else { return }
+        isOpen = true
+        let pending = openWaiters
+        openWaiters.removeAll()
+        pending.forEach { $0.resume() }
+    }
+}
+
 /// Cache-aware test adapter for the explicit palette browse route. Its
 /// counters distinguish ordinary cache reads from the only operations that
 /// could contact a server: a cold catalog load and the final table browse.
@@ -20,22 +59,31 @@ final class CommandPaletteBrowseClient: ExplorerClient, @unchecked Sendable {
     private var warmDatabaseProfileIDs: Set<String>
     private var warmTableDatabaseIDs: Set<String>
     private let cachedTableMissDatabaseIDs: Set<String>
+    private let cachedTableOverrides: [String: [ExplorerTable]]
     private let emptyTableCatalogDatabaseIDs: Set<String>
     private var databaseCatalogLoadCount = 0
     private var tableCatalogLoadCount = 0
     private var tableCatalogRequestCount = 0
     private var pageBrowseCount = 0
+    private let tableCatalogGate: CommandPaletteCatalogGate?
+    private let tableCatalogFailure: ExplorerClientError?
 
-    init(
+    fileprivate init(
         warmDatabases: Set<String> = [],
         warmTables: Set<String> = [],
         cachedTableMisses: Set<String> = [],
-        emptyTableCatalogs: Set<String> = []
+        cachedTableOverrides: [String: [ExplorerTable]] = [:],
+        emptyTableCatalogs: Set<String> = [],
+        tableCatalogGate: CommandPaletteCatalogGate? = nil,
+        tableCatalogFailure: ExplorerClientError? = nil
     ) {
         warmDatabaseProfileIDs = warmDatabases
         warmTableDatabaseIDs = warmTables
         cachedTableMissDatabaseIDs = cachedTableMisses
+        self.cachedTableOverrides = cachedTableOverrides
         emptyTableCatalogDatabaseIDs = emptyTableCatalogs
+        self.tableCatalogGate = tableCatalogGate
+        self.tableCatalogFailure = tableCatalogFailure
     }
 
     var prodDatabase: ExplorerDatabase { ExplorerDatabase(profileID: prod.id, name: "tenant_prod") }
@@ -96,6 +144,9 @@ final class CommandPaletteBrowseClient: ExplorerClient, @unchecked Sendable {
                 warmTableDatabaseIDs.insert(database.id)
             }
         }
+        await tableCatalogGate?.markEntered()
+        await tableCatalogGate?.waitUntilOpen()
+        if let tableCatalogFailure { throw tableCatalogFailure }
         return ExplorerCatalogResult(items: tables(for: database), hasMore: false)
     }
 
@@ -104,7 +155,7 @@ final class CommandPaletteBrowseClient: ExplorerClient, @unchecked Sendable {
             !cachedTableMissDatabaseIDs.contains(database.id),
             lock.withLock({ warmTableDatabaseIDs.contains(database.id) })
         else { return nil }
-        return ExplorerCatalogResult(items: tables(for: database), hasMore: false)
+        return ExplorerCatalogResult(items: cachedTableOverrides[database.id] ?? tables(for: database), hasMore: false)
     }
 
     func browse(
@@ -146,13 +197,19 @@ final class CommandPaletteBrowseTests: XCTestCase {
         warmDatabases: Set<String> = ["prod", "staging"],
         warmTables: Set<String> = ["prod:tenant_prod", "staging:tenant_staging"],
         cachedTableMisses: Set<String> = [],
-        emptyTableCatalogs: Set<String> = []
+        cachedTableOverrides: [String: [ExplorerTable]] = [:],
+        emptyTableCatalogs: Set<String> = [],
+        tableCatalogGate: CommandPaletteCatalogGate? = nil,
+        tableCatalogFailure: ExplorerClientError? = nil
     ) async -> (ExplorerViewModel, CommandPaletteBrowseClient) {
         let client = CommandPaletteBrowseClient(
             warmDatabases: warmDatabases,
             warmTables: warmTables,
             cachedTableMisses: cachedTableMisses,
-            emptyTableCatalogs: emptyTableCatalogs
+            cachedTableOverrides: cachedTableOverrides,
+            emptyTableCatalogs: emptyTableCatalogs,
+            tableCatalogGate: tableCatalogGate,
+            tableCatalogFailure: tableCatalogFailure
         )
         let viewModel = ExplorerViewModel(client: client)
         await viewModel.loadProfiles()
@@ -168,6 +225,53 @@ final class CommandPaletteBrowseTests: XCTestCase {
 
     private func settle() async {
         try? await Task.sleep(for: .milliseconds(50))
+    }
+
+    private func waitForTableState(
+        _ viewModel: ExplorerViewModel,
+        _ expected: ExplorerLoadState<[ExplorerTable]>,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async {
+        // Yield until the explicitly gated client call has delivered its
+        // result. This has no timing assumption and keeps failures bounded.
+        for _ in 0..<10_000 {
+            if viewModel.tablesState == expected { return }
+            await Task.yield()
+        }
+        XCTFail("timed out waiting for table state \(expected)", file: file, line: line)
+    }
+
+    private func enterPaletteTableLayer(
+        _ viewModel: ExplorerViewModel,
+        client: CommandPaletteBrowseClient
+    ) throws {
+        viewModel.showCommandPalette()
+        viewModel.selectCommandPaletteItem(try item(viewModel) {
+            if case .action(.browseTable) = $0 { return true }
+            return false
+        })
+        viewModel.selectCommandPaletteItem(try item(viewModel) {
+            if case let .connection(profile) = $0 { return profile.id == client.prod.id }
+            return false
+        })
+        viewModel.selectCommandPaletteItem(try item(viewModel) {
+            if case let .database(database) = $0 { return database == client.prodDatabase }
+            return false
+        })
+    }
+
+    private func assertOnlyExplicitTableLoadRow(
+        _ viewModel: ExplorerViewModel,
+        database: ExplorerDatabase,
+        title: String = "Load table catalog…"
+    ) throws {
+        XCTAssertEqual(viewModel.commandPaletteResults.items.map(\.title), [title])
+        let row = try XCTUnwrap(viewModel.commandPaletteResults.items.first)
+        guard case let .loadTableCatalog(rowDatabase) = row.destination else {
+            return XCTFail("expected the explicit table-catalog load row")
+        }
+        XCTAssertEqual(rowDatabase, database)
     }
 
     func testBrowseIsAvailableWithoutAnActiveConnectionAndArrowsWouldOnlyPreview() async throws {
@@ -299,6 +403,149 @@ final class CommandPaletteBrowseTests: XCTestCase {
         XCTAssertEqual(client.tableLoads, 1)
     }
 
+    func testPaletteTableLayerWithIdleSidebarStateOffersOnlyExplicitLoadRow() async throws {
+        let (viewModel, client) = await makeViewModel(
+            warmTables: [],
+            cachedTableMisses: ["prod:tenant_prod"]
+        )
+        XCTAssertEqual(viewModel.tablesState, .idle)
+
+        try enterPaletteTableLayer(viewModel, client: client)
+        XCTAssertEqual(viewModel.tablesState, .idle, "palette preview must not mutate the sidebar state")
+        try assertOnlyExplicitTableLoadRow(viewModel, database: client.prodDatabase)
+
+        viewModel.setCommandPaletteText("events")
+        try assertOnlyExplicitTableLoadRow(viewModel, database: client.prodDatabase)
+        XCTAssertEqual(client.databaseLoads, 0, "palette entry/filtering must not request databases")
+        XCTAssertEqual(client.tableRequests, 0, "an idle sidebar must not trigger a table request")
+        XCTAssertEqual(client.pageBrowses, 0)
+    }
+
+    func testPaletteTableLayerWithLoadingSidebarStateStaysOnExplicitLoadRow() async throws {
+        let gate = CommandPaletteCatalogGate()
+        let (viewModel, client) = await makeViewModel(
+            warmTables: [],
+            cachedTableMisses: ["prod:tenant_prod"],
+            tableCatalogGate: gate
+        )
+        viewModel.select(profile: client.prod)
+        viewModel.select(database: client.prodDatabase)
+        await gate.waitUntilEntered()
+        XCTAssertEqual(viewModel.tablesState, .loading)
+
+        let tableRequestsBeforePalette = client.tableRequests
+        let tableLoadsBeforePalette = client.tableLoads
+        try enterPaletteTableLayer(viewModel, client: client)
+        XCTAssertEqual(viewModel.tablesState, .loading, "palette preview must not replace an in-flight sidebar load")
+        try assertOnlyExplicitTableLoadRow(viewModel, database: client.prodDatabase)
+
+        viewModel.setCommandPaletteText("events")
+        try assertOnlyExplicitTableLoadRow(viewModel, database: client.prodDatabase)
+        XCTAssertEqual(client.databaseLoads, 0, "palette entry/filtering must not request databases")
+        XCTAssertEqual(client.tableRequests, tableRequestsBeforePalette, "palette entry/filtering must not duplicate the sidebar request")
+        XCTAssertEqual(client.tableLoads, tableLoadsBeforePalette, "palette entry/filtering must not start another catalog load")
+        XCTAssertEqual(client.pageBrowses, 0)
+
+        await gate.open()
+        await waitForTableState(viewModel, .loaded(client.prodTables))
+    }
+
+    func testPaletteTableLayerWithFailedSidebarStateStaysOnExplicitLoadRow() async throws {
+        let gate = CommandPaletteCatalogGate()
+        let failure = ExplorerClientError.connection(message: "sidebar catalog unavailable")
+        let (viewModel, client) = await makeViewModel(
+            warmTables: [],
+            cachedTableMisses: ["prod:tenant_prod"],
+            tableCatalogGate: gate,
+            tableCatalogFailure: failure
+        )
+        viewModel.select(profile: client.prod)
+        viewModel.select(database: client.prodDatabase)
+        await gate.waitUntilEntered()
+        XCTAssertEqual(viewModel.tablesState, .loading)
+
+        await gate.open()
+        await waitForTableState(viewModel, .failed("sidebar catalog unavailable"))
+        let tableRequestsBeforePalette = client.tableRequests
+        let tableLoadsBeforePalette = client.tableLoads
+
+        try enterPaletteTableLayer(viewModel, client: client)
+        XCTAssertEqual(viewModel.tablesState, .failed("sidebar catalog unavailable"))
+        try assertOnlyExplicitTableLoadRow(viewModel, database: client.prodDatabase)
+
+        viewModel.setCommandPaletteText("events")
+        try assertOnlyExplicitTableLoadRow(viewModel, database: client.prodDatabase)
+        XCTAssertEqual(client.databaseLoads, 0, "palette entry/filtering must not request databases")
+        XCTAssertEqual(client.tableRequests, tableRequestsBeforePalette, "palette entry/filtering must not retry a failed sidebar request")
+        XCTAssertEqual(client.tableLoads, tableLoadsBeforePalette, "palette entry/filtering must not retry the catalog load")
+        XCTAssertEqual(client.pageBrowses, 0)
+    }
+
+    func testPaletteUsesInactiveProdContextWhenActiveSidebarShowsLoadedStaging() async throws {
+        let (viewModel, client) = await makeViewModel(
+            warmTables: [],
+            cachedTableMisses: ["prod:tenant_prod", "staging:tenant_staging"]
+        )
+        viewModel.select(profile: client.prod)
+        viewModel.select(database: client.prodDatabase)
+        await waitForTableState(viewModel, .loaded(client.prodTables))
+        let prodContextID = viewModel.activeContextID
+
+        viewModel.addContext()
+        viewModel.select(profile: client.staging)
+        viewModel.select(database: client.stagingDatabase)
+        await waitForTableState(viewModel, .loaded(client.stagingTables))
+        XCTAssertNotEqual(viewModel.activeContextID, prodContextID)
+        XCTAssertEqual(viewModel.selectedDatabase, client.stagingDatabase)
+        XCTAssertEqual(viewModel.tablesState, .loaded(client.stagingTables))
+
+        let tableRequestsBeforePalette = client.tableRequests
+        let tableLoadsBeforePalette = client.tableLoads
+        try enterPaletteTableLayer(viewModel, client: client)
+        XCTAssertEqual(viewModel.selectedDatabase, client.stagingDatabase, "palette preview must not switch the active context")
+        XCTAssertEqual(viewModel.commandPaletteResults.items.map(\.title), ["events", "users"])
+        XCTAssertFalse(viewModel.commandPaletteResults.items.contains {
+            if case .loadTableCatalog = $0.destination { return true }
+            return false
+        })
+        XCTAssertFalse(viewModel.commandPaletteResults.items.contains { $0.title == "audit_log" }, "palette must not leak active staging tables")
+        XCTAssertEqual(client.databaseLoads, 0)
+        XCTAssertEqual(client.tableRequests, tableRequestsBeforePalette, "palette must reuse the inactive prod context")
+        XCTAssertEqual(client.tableLoads, tableLoadsBeforePalette)
+        XCTAssertEqual(client.pageBrowses, 0)
+    }
+
+    func testFilteringInactiveContextFallbackToNoMatchesStaysEmptyWithoutRequests() async throws {
+        let (viewModel, client) = await makeViewModel(
+            warmTables: [],
+            cachedTableMisses: ["prod:tenant_prod", "staging:tenant_staging"]
+        )
+        viewModel.select(profile: client.prod)
+        viewModel.select(database: client.prodDatabase)
+        await waitForTableState(viewModel, .loaded(client.prodTables))
+
+        viewModel.addContext()
+        viewModel.select(profile: client.staging)
+        viewModel.select(database: client.stagingDatabase)
+        await waitForTableState(viewModel, .loaded(client.stagingTables))
+        let tableRequestsBeforePalette = client.tableRequests
+        let tableLoadsBeforePalette = client.tableLoads
+
+        try enterPaletteTableLayer(viewModel, client: client)
+        XCTAssertEqual(viewModel.commandPaletteResults.items.map(\.title), ["events", "users"])
+        viewModel.setCommandPaletteText("does-not-exist")
+
+        XCTAssertTrue(viewModel.commandPaletteResults.items.isEmpty)
+        XCTAssertFalse(viewModel.commandPaletteResults.items.contains {
+            if case .loadTableCatalog = $0.destination { return true }
+            return false
+        })
+        XCTAssertEqual(client.databaseLoads, 0)
+        XCTAssertEqual(client.tableRequests, tableRequestsBeforePalette, "filtering a fallback catalog must stay in memory")
+        XCTAssertEqual(client.tableLoads, tableLoadsBeforePalette)
+        XCTAssertEqual(client.pageBrowses, 0)
+    }
+
     func testPaletteImmediatelyListsTableCatalogLoadedByNormalDatabaseSelection() async throws {
         let (viewModel, client) = await makeViewModel(warmTables: [])
 
@@ -335,6 +582,50 @@ final class CommandPaletteBrowseTests: XCTestCase {
         XCTAssertEqual(client.tableLoads, 1, "opening a warm palette table layer must not fetch the catalog again")
     }
 
+    func testPaletteCacheTakesPrecedenceOverDifferentVisibleSidebarCatalogAndFilteringStaysLocal() async throws {
+        let cachedTable = ExplorerTable(database: ExplorerDatabase(profileID: "prod", name: "tenant_prod"), name: "cached_events")
+        let (viewModel, client) = await makeViewModel(
+            warmTables: [],
+            cachedTableOverrides: ["prod:tenant_prod": [cachedTable]]
+        )
+        viewModel.select(profile: client.prod)
+        viewModel.select(database: client.prodDatabase)
+        await settle()
+
+        // The visible sidebar has a deliberately different catalog. The
+        // shared cache must win whenever it is available.
+        XCTAssertEqual(viewModel.tablesState, .loaded(client.prodTables))
+        XCTAssertEqual(client.tableRequests, 1)
+        XCTAssertEqual(client.tableLoads, 1)
+
+        viewModel.showCommandPalette()
+        viewModel.selectCommandPaletteItem(try item(viewModel) {
+            if case .action(.browseTable) = $0 { return true }
+            return false
+        })
+        viewModel.selectCommandPaletteItem(try item(viewModel) {
+            if case let .connection(profile) = $0 { return profile.id == client.prod.id }
+            return false
+        })
+        viewModel.selectCommandPaletteItem(try item(viewModel) {
+            if case let .database(database) = $0 { return database == client.prodDatabase }
+            return false
+        })
+
+        XCTAssertEqual(viewModel.commandPaletteResults.items.map(\.title), ["cached_events"])
+        XCTAssertFalse(viewModel.commandPaletteResults.items.contains {
+            if case .loadTableCatalog = $0.destination { return true }
+            return false
+        })
+
+        // Filtering is an in-memory operation over the winning cache and
+        // cannot turn a keystroke into another catalog request.
+        viewModel.setCommandPaletteText("cached")
+        XCTAssertEqual(viewModel.commandPaletteResults.items.map(\.title), ["cached_events"])
+        XCTAssertEqual(client.tableRequests, 1)
+        XCTAssertEqual(client.tableLoads, 1)
+    }
+
     func testPaletteUsesLoadedSidebarTablesWhenClientCatalogCacheWasEvicted() async throws {
         let (viewModel, client) = await makeViewModel(
             warmTables: [],
@@ -368,6 +659,62 @@ final class CommandPaletteBrowseTests: XCTestCase {
         })
         XCTAssertEqual(client.tableRequests, 1, "palette must reuse the loaded sidebar state after an engine-cache eviction")
         XCTAssertEqual(client.tableLoads, 1)
+    }
+
+    func testPaletteReusesMatchingNonActiveContextTableCatalogWithoutRequest() async throws {
+        let (viewModel, client) = await makeViewModel(
+            warmTables: [],
+            cachedTableMisses: ["prod:tenant_prod"]
+        )
+        viewModel.select(profile: client.prod)
+        viewModel.select(database: client.prodDatabase)
+        await settle()
+        let loadedContextID = viewModel.activeContextID
+        XCTAssertEqual(viewModel.tablesState, .loaded(client.prodTables))
+        XCTAssertEqual(client.tableRequests, 1)
+        XCTAssertEqual(client.tableLoads, 1)
+
+        // Put the matching database in a background tab. The palette is now
+        // opened from a blank active tab, so only the non-active context can
+        // satisfy the fallback.
+        viewModel.addContext()
+        XCTAssertNotEqual(viewModel.activeContextID, loadedContextID)
+        XCTAssertNil(viewModel.selectedProfileID)
+        XCTAssertEqual(client.tableRequests, 1)
+
+        viewModel.showCommandPalette()
+        viewModel.selectCommandPaletteItem(try item(viewModel) {
+            if case .action(.browseTable) = $0 { return true }
+            return false
+        })
+        viewModel.selectCommandPaletteItem(try item(viewModel) {
+            if case let .connection(profile) = $0 { return profile.id == client.prod.id }
+            return false
+        })
+        viewModel.selectCommandPaletteItem(try item(viewModel) {
+            if case let .database(database) = $0 { return database == client.prodDatabase }
+            return false
+        })
+
+        XCTAssertEqual(viewModel.commandPaletteResults.items.map(\.title), ["events", "users"])
+        viewModel.setCommandPaletteText("users")
+        XCTAssertEqual(viewModel.commandPaletteResults.items.map(\.title), ["users"])
+        XCTAssertEqual(client.tableRequests, 1, "filtering a non-active context fallback must not request its catalog")
+
+        let table = try item(viewModel) {
+            if case let .table(table) = $0 { return table.name == "users" }
+            return false
+        }
+        viewModel.selectCommandPaletteItem(table)
+        await settle()
+
+        XCTAssertFalse(viewModel.isCommandPalettePresented)
+        XCTAssertEqual(viewModel.activeContextID, loadedContextID)
+        XCTAssertEqual(viewModel.contexts.count, 2)
+        XCTAssertEqual(viewModel.selectedTable?.name, "users")
+        XCTAssertEqual(client.tableRequests, 1, "opening from the fallback must not duplicate the table catalog request")
+        XCTAssertEqual(client.tableLoads, 1)
+        XCTAssertEqual(client.pageBrowses, 1)
     }
 
     func testPaletteKeepsAnEmptyLoadedSidebarCatalogEmptyAfterClientCacheEviction() async throws {
