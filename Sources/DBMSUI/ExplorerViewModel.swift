@@ -2307,9 +2307,8 @@ public final class ExplorerViewModel: ObservableObject {
         await withTaskGroup(of: Void.self) { group in
             for (index, context) in restored.enumerated() where !saved.tabs[index].isBlank {
                 let tab = saved.tabs[index]
-                let isActive = index == saved.activeTabIndex
                 group.addTask { [weak self] in
-                    await self?.restore(tab: tab, into: context, isActive: isActive)
+                    await self?.restore(tab: tab, into: context)
                 }
             }
         }
@@ -2329,15 +2328,21 @@ public final class ExplorerViewModel: ObservableObject {
     /// Reconnects one restored tab: waits for its already-started catalog
     /// loads, then re-selects the saved database and table. All tabs' network
     /// work overlaps because each context started fetching when it was built.
-    private func restore(tab: SavedSessionTab, into context: ExplorerContextViewModel, isActive: Bool) async {
+    private func restore(tab: SavedSessionTab, into context: ExplorerContextViewModel) async {
         await context.waitForDatabaseCatalog()
         guard context.selectDatabase(named: tab.databaseName ?? "") else { return }
         await context.waitForTableCatalog()
         guard let table = context.selectTable(named: tab.tableName ?? "") else { return }
-        if isActive {
+        // A user can switch tabs while restoration is waiting on a catalog.
+        // Decide which presentation path to use at completion time, not only
+        // from the startup active index. Otherwise a tab activated during its
+        // restore keeps the blank “Choose a table” state after its context has
+        // selected the saved table.
+        if activeContextID == context.id {
             // Loads the page through the normal retained-session path; the
             // Rust session cache is empty after a restart, so this runs a
-            // fresh query.
+            // fresh query. This check is deliberately dynamic: the user may
+            // have switched tabs while this tab's catalogs were loading.
             restoreActiveTable()
         } else {
             warmRestoredTable(table: table, contextID: context.id)

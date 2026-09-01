@@ -3,6 +3,26 @@ import DBMSFFI
 import Foundation
 import XCTest
 
+private actor RestoreCatalogGate {
+    private var isOpen = false
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        pending.forEach { $0.resume() }
+    }
+
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+}
+
 private final class SessionRestoreFixtureClient: ExplorerClient, @unchecked Sendable {
     struct BrowseCall: Equatable {
         let sessionID: String
@@ -17,17 +37,20 @@ private final class SessionRestoreFixtureClient: ExplorerClient, @unchecked Send
     private let profile: ExplorerProfile
     private let databases: [ExplorerDatabase]
     private let tables: [ExplorerTable]
+    private let tableCatalogGate: RestoreCatalogGate?
 
     init(
         profile: ExplorerProfile,
         databases: [ExplorerDatabase],
         tables: [ExplorerTable],
-        settings: [String: String] = [:]
+        settings: [String: String] = [:],
+        tableCatalogGate: RestoreCatalogGate? = nil
     ) {
         self.profile = profile
         self.databases = databases
         self.tables = tables
         self.settings = settings
+        self.tableCatalogGate = tableCatalogGate
     }
 
     func storedSetting(_ key: String) -> String? {
@@ -63,7 +86,8 @@ private final class SessionRestoreFixtureClient: ExplorerClient, @unchecked Send
         in database: ExplorerDatabase,
         refresh: Bool
     ) async throws -> ExplorerCatalogResult<ExplorerTable> {
-        .init(items: tables.filter { $0.database == database }, hasMore: false)
+        await tableCatalogGate?.wait()
+        return .init(items: tables.filter { $0.database == database }, hasMore: false)
     }
 
     func browse(
@@ -120,7 +144,9 @@ final class SessionRestoreTests: XCTestCase {
         tlsMode: .preferred
     )
 
-    private func makeFixtures() -> (SessionRestoreFixtureClient, ExplorerDatabase, ExplorerTable, ExplorerTable) {
+    private func makeFixtures(
+        tableCatalogGate: RestoreCatalogGate? = nil
+    ) -> (SessionRestoreFixtureClient, ExplorerDatabase, ExplorerTable, ExplorerTable) {
         let firstDatabase = ExplorerDatabase(profileID: profile.id, name: "tenant_a")
         let secondDatabase = ExplorerDatabase(profileID: profile.id, name: "tenant_b")
         let firstTable = ExplorerTable(database: firstDatabase, name: "orders")
@@ -128,7 +154,8 @@ final class SessionRestoreTests: XCTestCase {
         let client = SessionRestoreFixtureClient(
             profile: profile,
             databases: [firstDatabase, secondDatabase],
-            tables: [firstTable, secondTable]
+            tables: [firstTable, secondTable],
+            tableCatalogGate: tableCatalogGate
         )
         return (client, firstDatabase, firstTable, secondTable)
     }
@@ -157,14 +184,62 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertEqual(viewModel.contexts.count, 2)
         XCTAssertEqual(viewModel.contexts.firstIndex(where: { $0.id == viewModel.activeContextID }), 1)
         XCTAssertEqual(viewModel.activeContext.selectedTable, secondTable)
+        XCTAssertEqual(viewModel.selectedTable, secondTable)
 
         let expectedTables = Set([firstTable.id, secondTable.id])
         let calls = try await Self.waitUntil { () -> [SessionRestoreFixtureClient.BrowseCall]? in
             let all = client.allBrowseCalls
             return Set(all.map(\.tableID)) == expectedTables ? all : nil
         }
+        let activeSnapshot = try await Self.waitUntil { () -> ExplorerTableSnapshot? in
+            guard case let .loaded(snapshot) = viewModel.tableState else { return nil }
+            return snapshot
+        }
+        XCTAssertEqual(activeSnapshot.table, secondTable)
         XCTAssertTrue(calls.allSatisfy { $0.refresh == false && $0.offset == 0 })
         XCTAssertEqual(calls.first(where: { $0.tableID == secondTable.id })?.sessionID, viewModel.activeContextID.uuidString)
+    }
+
+    func testActivatingTabDuringRestoreInstallsItsSavedTableAndPage() async throws {
+        let gate = RestoreCatalogGate()
+        let (client, firstDatabase, firstTable, secondTable) = makeFixtures(tableCatalogGate: gate)
+        client.seedSetting(
+            AppSettingKey.savedSession,
+            savedSessionJSON(
+                tabs: [
+                    SavedSessionTab(profileID: profile.id, databaseName: firstDatabase.name, tableName: firstTable.name),
+                    SavedSessionTab(profileID: profile.id, databaseName: secondTable.database.name, tableName: secondTable.name),
+                ],
+                activeIndex: 1
+            )
+        )
+        let viewModel = ExplorerViewModel(client: client)
+
+        await viewModel.loadProfiles()
+        let restoreTask = Task { @MainActor in
+            await viewModel.restoreLastSessionIfEnabled()
+        }
+        _ = try await Self.waitUntil { () -> Bool? in
+            guard viewModel.contexts.count == 2,
+                  viewModel.contexts.allSatisfy({ $0.tablesState == .loading })
+            else { return nil }
+            return true
+        }
+
+        // The first tab is still resolving its catalog when the user opens
+        // it. Its completion must update the shell, not only its context.
+        viewModel.activateContext(at: 0)
+        await gate.open()
+        await restoreTask.value
+
+        XCTAssertEqual(viewModel.activeContext.selectedTable, firstTable)
+        XCTAssertEqual(viewModel.selectedTable, firstTable)
+        let snapshot = try await Self.waitUntil { () -> ExplorerTableSnapshot? in
+            guard case let .loaded(snapshot) = viewModel.tableState else { return nil }
+            return snapshot
+        }
+        XCTAssertEqual(snapshot.table, firstTable)
+        XCTAssertEqual(snapshot.rows, [["1"]])
     }
 
     func testFreshModeKeepsSingleBlankTab() async throws {
