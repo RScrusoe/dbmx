@@ -376,6 +376,7 @@ final class AutoRefreshLogicTests: XCTestCase {
         viewModel.select(table: table)
         try? await Task.sleep(for: .milliseconds(50))
         viewModel.setAutoRefreshInterval(.fiveSeconds)
+        XCTAssertNotNil(viewModel.autoRefreshCycleStartedAt)
         viewModel.setAutoRefreshInterval(.tenSeconds)
         viewModel.setAutoRefreshInterval(nil)
 
@@ -384,6 +385,7 @@ final class AutoRefreshLogicTests: XCTestCase {
         XCTAssertEqual(client.autoRefreshBrowseRecorder.all.last, false, "initial load is non-refresh")
         XCTAssertEqual(viewModel.autoRefreshReloadCount, 0)
         XCTAssertNil(viewModel.autoRefresh.interval)
+        XCTAssertNil(viewModel.autoRefreshCycleStartedAt)
     }
 
     /// Returning to a visited table restores its retained page without any

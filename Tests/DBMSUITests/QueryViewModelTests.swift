@@ -157,6 +157,20 @@ final class QueryViewModelTests: XCTestCase {
         XCTAssertEqual(snapshot.cells.count, 2)
     }
 
+    func testRunEntireFileExecutesStatementsInOrderAndShowsLastResult() async throws {
+        let (viewModel, client) = makeViewModel()
+
+        viewModel.runQueryFile(sql: "SELECT 1;\nSELECT 2;", rowLimit: 50)
+        await settle()
+
+        XCTAssertEqual(client.recordedQueries.map(\.sql), ["SELECT 1", "SELECT 2"])
+        guard case let .loaded(snapshot) = viewModel.queryState else {
+            return XCTFail("Expected the final statement's result")
+        }
+        XCTAssertEqual(snapshot.cells.count, 2)
+        XCTAssertEqual(viewModel.runningQuerySQL, "SELECT 1;\nSELECT 2;")
+    }
+
     func testRunQueryFailureSurfacesActionableMessage() async {
         let (viewModel, client) = makeViewModel()
         client.failNext()
@@ -176,6 +190,8 @@ final class QueryViewModelTests: XCTestCase {
         client.slowBy(nanoseconds: 200_000_000)
 
         viewModel.runQuery(sql: "SELECT 'slow'", rowLimit: 25)
+        // Ensure the slow request has entered the client before superseding it.
+        await settle()
         client.respondImmediately()
         viewModel.runQuery(sql: "SELECT 'fast'", rowLimit: 25)
         await settle()

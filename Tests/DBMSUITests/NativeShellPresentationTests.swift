@@ -5,6 +5,25 @@ import XCTest
 
 @MainActor
 final class NativeShellPresentationTests: XCTestCase {
+    func testCloseCommandTargetsTabOnlyWhenMultipleTabsExist() {
+        XCTAssertEqual(
+            ExplorerCloseCommandAction.resolve(tabCount: 2),
+            .closeTab
+        )
+        XCTAssertEqual(
+            ExplorerCloseCommandAction.resolve(tabCount: 8),
+            .closeTab
+        )
+        XCTAssertEqual(
+            ExplorerCloseCommandAction.resolve(tabCount: 1),
+            .terminateApplication
+        )
+        XCTAssertEqual(
+            ExplorerCloseCommandAction.resolve(tabCount: 0),
+            .terminateApplication
+        )
+    }
+
     func testTableCatalogRowsExcludeRecentTablesToKeepOneSelectionRow() {
         let database = ExplorerDatabase(profileID: "profile", name: "database")
         let recent = ExplorerTable(database: database, name: "archived_activity")
@@ -48,6 +67,33 @@ final class NativeShellPresentationTests: XCTestCase {
                 recentTables: [secondInstance]
             ),
             [other]
+        )
+    }
+
+    func testSelectedTableRemainsActiveAfterKeyboardHighlightIsCleared() {
+        XCTAssertTrue(
+            NativeShellView.isTableRowActive(
+                tableID: "events",
+                selectedTableID: "events",
+                highlightedTableID: nil
+            )
+        )
+        XCTAssertFalse(
+            NativeShellView.isTableRowActive(
+                tableID: "users",
+                selectedTableID: "events",
+                highlightedTableID: nil
+            )
+        )
+    }
+
+    func testPendingTableHighlightAlsoMarksRowActiveBeforeCommit() {
+        XCTAssertTrue(
+            NativeShellView.isTableRowActive(
+                tableID: "events",
+                selectedTableID: nil,
+                highlightedTableID: "events"
+            )
         )
     }
 
@@ -149,5 +195,36 @@ final class NativeShellPresentationTests: XCTestCase {
             XCTAssertFalse(presentation.isInFlight)
             XCTAssertFalse(presentation.justReloaded)
         }
+    }
+
+    func testReloadFeedbackShowsCountdownProgressBetweenReloads() {
+        let start = Date(timeIntervalSinceReferenceDate: 10_000)
+        let presentation = ReloadFeedbackPresentation.resolve(
+            interval: .tenSeconds,
+            isInFlight: false,
+            loadedAt: start.addingTimeInterval(-4),
+            now: start.addingTimeInterval(4),
+            cycleStartedAt: start
+        )
+
+        XCTAssertEqual(presentation.title, "Next reload in 6s")
+        XCTAssertEqual(presentation.progress ?? -1, 0.4, accuracy: 0.0001)
+        XCTAssertEqual(presentation.accessibilityValue, "Next reload in 6 seconds")
+    }
+
+    func testReloadFeedbackExplainsSuspendedAutoReload() {
+        let now = Date(timeIntervalSinceReferenceDate: 10_000)
+        let presentation = ReloadFeedbackPresentation.resolve(
+            interval: .fiveSeconds,
+            isInFlight: false,
+            loadedAt: now,
+            now: now,
+            cycleStartedAt: now,
+            isSuspended: true
+        )
+
+        XCTAssertEqual(presentation.title, "Auto-reload paused")
+        XCTAssertNil(presentation.progress)
+        XCTAssertEqual(presentation.accessibilityValue, "Auto-reload paused; every 5s")
     }
 }

@@ -113,6 +113,23 @@ struct CommandPaletteView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             Spacer()
+            if canRefreshCatalog {
+                Button {
+                    viewModel.refreshCommandPaletteCatalog()
+                } label: {
+                    if viewModel.commandPaletteCatalogIsLoading {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("Refresh catalog")
+                .accessibilityLabel("Refresh catalog")
+                .accessibilityIdentifier("command-palette-refresh-catalog")
+            }
             Button {
                 viewModel.dismissCommandPalette()
             } label: {
@@ -129,12 +146,23 @@ struct CommandPaletteView: View {
 
     @ViewBuilder
     private var emptyResults: some View {
-        VStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.title2)
-                .foregroundStyle(.secondary)
-            Text(emptyMessage)
-                .foregroundStyle(.secondary)
+        VStack(spacing: 8) {
+            if viewModel.commandPaletteCatalogIsLoading {
+                ProgressView("Loading catalog…")
+            } else if let error = viewModel.commandPaletteCatalogFailureMessage {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.title2)
+                    .foregroundStyle(.orange)
+                Text(error)
+                    .foregroundStyle(.secondary)
+                Button("Retry") { viewModel.refreshCommandPaletteCatalog() }
+            } else {
+                Image(systemName: "magnifyingglass")
+                    .font(.title2)
+                    .foregroundStyle(.secondary)
+                Text(emptyMessage)
+                    .foregroundStyle(.secondary)
+            }
         }
         .frame(maxWidth: .infinity, minHeight: 120)
         .accessibilityIdentifier("command-palette-empty")
@@ -147,15 +175,22 @@ struct CommandPaletteView: View {
         case .connections:
             "No connections found"
         case .browseDatabases:
-            "No cached databases match"
+            "No databases match"
         case let .browseTables(database):
-            "No cached tables match \(database.name)"
+            "No tables match \(database.name)"
         case .databases:
-            "Database catalog not loaded for this connection — open it through normal navigation first"
+            "No databases match"
         case let .tables(database):
-            "Table catalog for \(database.name) not loaded yet"
+            "No tables match \(database.name)"
         case .actions:
             "No matching action"
+        }
+    }
+
+    private var canRefreshCatalog: Bool {
+        switch viewModel.commandPaletteLayer {
+        case .browseDatabases, .databases, .browseTables, .tables: true
+        default: false
         }
     }
 

@@ -7,6 +7,7 @@ public struct QueryDetailView: View {
     @ObservedObject var viewModel: ExplorerViewModel
     @State private var sql = ""
     @State private var rowLimit = 200
+    @State private var caretUTF16Offset = 0
 
     public init(viewModel: ExplorerViewModel) {
         self.viewModel = viewModel
@@ -27,13 +28,26 @@ public struct QueryDetailView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Button {
-                    viewModel.runQuery(sql: sql, rowLimit: rowLimit)
+                    runStatement()
                 } label: {
                     Label("Run", systemImage: "play.fill")
                 }
                 .keyboardShortcut(.return, modifiers: .command)
-                .disabled(!viewModel.canRunQuery || sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!canRunCurrentSQL)
                 .accessibilityIdentifier("run-query")
+
+                Menu {
+                    Button("Run Statement") { runStatement() }
+                        .disabled(!canRunCurrentSQL)
+                        .accessibilityIdentifier("run-statement")
+                    Button("Run Entire File") { runEntireFile() }
+                        .disabled(!canRunAnySQL)
+                        .accessibilityIdentifier("run-entire-file")
+                } label: {
+                    Image(systemName: "chevron.down")
+                }
+                .menuStyle(.borderlessButton)
+                .accessibilityLabel("Run options")
 
                 Menu {
                     Picker("Row limit", selection: $rowLimit) {
@@ -67,7 +81,7 @@ public struct QueryDetailView: View {
 
             SQLEditorView(
                 text: $sql,
-                onRunQuery: { viewModel.runQuery(sql: sql, rowLimit: rowLimit) },
+                onRunQuery: runStatement,
                 fetchCompletions: { sqlText, caret in
                     guard
                         let profileID = viewModel.selectedProfileID,
@@ -79,12 +93,40 @@ public struct QueryDetailView: View {
                         sql: sqlText,
                         caretUTF8Offset: caret
                     )) ?? []
-                }
+                },
+                onCaretChange: { caretUTF16Offset = $0 }
             )
             .padding(.horizontal, 12)
             .padding(.bottom, 10)
         }
         .background(.bar)
+    }
+
+    private var executableStatements: [SQLStatementSegment] {
+        SQLStatementSplitter.statements(in: sql)
+    }
+
+    private var canRunAnySQL: Bool {
+        viewModel.canRunQuery && !executableStatements.isEmpty
+    }
+
+    private var canRunCurrentSQL: Bool {
+        canRunAnySQL && SQLStatementSplitter.statement(
+            containingUTF16Offset: caretUTF16Offset,
+            in: sql
+        ) != nil
+    }
+
+    private func runStatement() {
+        guard let statement = SQLStatementSplitter.statement(
+            containingUTF16Offset: caretUTF16Offset,
+            in: sql
+        ) else { return }
+        viewModel.runQuery(sql: statement.text, rowLimit: rowLimit)
+    }
+
+    private func runEntireFile() {
+        viewModel.runQueryFile(sql: sql, rowLimit: rowLimit)
     }
 
     @ViewBuilder

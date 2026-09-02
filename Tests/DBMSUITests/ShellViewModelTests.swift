@@ -1117,6 +1117,27 @@ final class ExplorerViewModelTests: XCTestCase {
         XCTAssertNil(viewModel.selectedProfileID)
     }
 
+    func testCloseActiveTabOnlyClosesWhenAnotherTabRemains() {
+        let viewModel = ExplorerViewModel(client: makeClient())
+        let onlyID = viewModel.activeContextID
+
+        XCTAssertFalse(viewModel.canCloseActiveTab)
+        viewModel.closeActiveTab()
+        XCTAssertEqual(viewModel.contexts.count, 1)
+        XCTAssertEqual(viewModel.activeContextID, onlyID)
+
+        viewModel.addContext()
+        let secondID = viewModel.activeContextID
+        XCTAssertTrue(viewModel.canCloseActiveTab)
+
+        viewModel.closeActiveTab()
+
+        XCTAssertEqual(viewModel.contexts.count, 1)
+        XCTAssertEqual(viewModel.activeContextID, onlyID)
+        XCTAssertNotEqual(viewModel.activeContextID, secondID)
+        XCTAssertFalse(viewModel.canCloseActiveTab)
+    }
+
     func testContextCountIsBoundedAtEight() {
         let viewModel = ExplorerViewModel(client: makeClient())
 

@@ -319,6 +319,7 @@ public struct SQLEditorView: NSViewRepresentable {
 
     @Binding var text: String
     var onRunQuery: () -> Void
+    var onCaretChange: (Int) -> Void
     /// Fetches suggestions for the current text and caret. Runs off the main
     /// actor; the result is applied only if the caret has not moved.
     var fetchCompletions: (_ sql: String, _ caretUTF8: Int) async -> [ExplorerSQLCompletion]
@@ -331,11 +332,13 @@ public struct SQLEditorView: NSViewRepresentable {
     public init(
         text: Binding<String>,
         onRunQuery: @escaping () -> Void,
-        fetchCompletions: @escaping (_ sql: String, _ caretUTF8: Int) async -> [ExplorerSQLCompletion]
+        fetchCompletions: @escaping (_ sql: String, _ caretUTF8: Int) async -> [ExplorerSQLCompletion],
+        onCaretChange: @escaping (Int) -> Void = { _ in }
     ) {
         _text = text
         self.onRunQuery = onRunQuery
         self.fetchCompletions = fetchCompletions
+        self.onCaretChange = onCaretChange
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -404,6 +407,11 @@ public struct SQLEditorView: NSViewRepresentable {
         public func textDidChange(_ notification: Notification) {
             guard let textView else { return }
             handleManualTextChange(textView)
+        }
+
+        public func textViewDidChangeSelection(_ notification: Notification) {
+            guard let textView else { return }
+            parent.onCaretChange(textView.selectedRange().location)
         }
 
         func handleManualTextChange(_ textView: SQLEditorTextView) {

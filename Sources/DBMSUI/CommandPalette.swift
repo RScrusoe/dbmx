@@ -46,6 +46,8 @@ public struct CommandPaletteItem: Equatable, Identifiable, Sendable {
 
 public enum CommandPaletteAction: String, CaseIterable, Sendable, Equatable {
     case browseTable
+    case changeDatabase
+    case changeTable
     case refreshPage
     case reloadTables
     case refreshDatabaseCatalog
@@ -58,7 +60,9 @@ public enum CommandPaletteAction: String, CaseIterable, Sendable, Equatable {
 
     public var title: String {
         switch self {
-        case .browseTable: "Browse a table…"
+        case .browseTable: "Quick Jump…"
+        case .changeDatabase: "Change database…"
+        case .changeTable: "Change table…"
         case .refreshPage: "Refresh page"
         case .reloadTables: "Reload tables"
         case .refreshDatabaseCatalog: "Refresh database catalog"
@@ -73,7 +77,9 @@ public enum CommandPaletteAction: String, CaseIterable, Sendable, Equatable {
 
     public var subtitle: String {
         switch self {
-        case .browseTable: "Choose a connection, database, and table"
+        case .browseTable: "Open a connection, database, and table in a new tab"
+        case .changeDatabase: "Switch this tab to another database on the current connection"
+        case .changeTable: "Choose another table in the current database"
         case .refreshPage: "Refetch the current page with diff highlighting"
         case .reloadTables: "Refetch this database's table catalog"
         case .refreshDatabaseCatalog: "Refetch the profile's database catalog"
@@ -90,7 +96,8 @@ public enum CommandPaletteAction: String, CaseIterable, Sendable, Equatable {
 public enum CommandPaletteLayer: Equatable, Sendable {
     case `default`
     /// Direct browse flow. These states intentionally carry no mutable UI
-    /// selection: every result is derived from the existing catalog cache.
+    /// selection: warm results are cache-only; cold catalogs are loaded once
+    /// on entry and then read from the same cache.
     case connections
     case browseDatabases(profileID: String)
     case browseTables(database: ExplorerDatabase)

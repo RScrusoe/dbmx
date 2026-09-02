@@ -87,6 +87,7 @@ final class CommandPaletteBrowseClient: ExplorerClient, @unchecked Sendable {
     }
 
     var prodDatabase: ExplorerDatabase { ExplorerDatabase(profileID: prod.id, name: "tenant_prod") }
+    var archiveDatabase: ExplorerDatabase { ExplorerDatabase(profileID: prod.id, name: "archive") }
     var stagingDatabase: ExplorerDatabase { ExplorerDatabase(profileID: staging.id, name: "tenant_staging") }
     var prodTables: [ExplorerTable] {
         [ExplorerTable(database: prodDatabase, name: "events"), ExplorerTable(database: prodDatabase, name: "users")]
@@ -175,7 +176,7 @@ final class CommandPaletteBrowseClient: ExplorerClient, @unchecked Sendable {
 
     private func databases(for profileID: String) -> [ExplorerDatabase] {
         switch profileID {
-        case prod.id: [prodDatabase]
+        case prod.id: [prodDatabase, archiveDatabase]
         case staging.id: [stagingDatabase]
         default: []
         }
@@ -185,6 +186,7 @@ final class CommandPaletteBrowseClient: ExplorerClient, @unchecked Sendable {
         if emptyTableCatalogDatabaseIDs.contains(database.id) { return [] }
         return switch database {
         case prodDatabase: prodTables
+        case archiveDatabase: [ExplorerTable(database: archiveDatabase, name: "events")]
         case stagingDatabase: stagingTables
         default: []
         }
@@ -259,19 +261,6 @@ final class CommandPaletteBrowseTests: XCTestCase {
             if case let .database(database) = $0 { return database == client.prodDatabase }
             return false
         })
-    }
-
-    private func assertOnlyExplicitTableLoadRow(
-        _ viewModel: ExplorerViewModel,
-        database: ExplorerDatabase,
-        title: String = "Load table catalog…"
-    ) throws {
-        XCTAssertEqual(viewModel.commandPaletteResults.items.map(\.title), [title])
-        let row = try XCTUnwrap(viewModel.commandPaletteResults.items.first)
-        guard case let .loadTableCatalog(rowDatabase) = row.destination else {
-            return XCTFail("expected the explicit table-catalog load row")
-        }
-        XCTAssertEqual(rowDatabase, database)
     }
 
     func testBrowseIsAvailableWithoutAnActiveConnectionAndArrowsWouldOnlyPreview() async throws {
@@ -366,7 +355,7 @@ final class CommandPaletteBrowseTests: XCTestCase {
         XCTAssertFalse(viewModel.commandPaletteBackspaceOnEmpty())
     }
 
-    func testColdCatalogsDoNotLoadUntilTheirExplicitRowsAreCommitted() async throws {
+    func testColdCatalogsLoadAutomaticallyWhenEachPaletteLayerIsEntered() async throws {
         let (viewModel, client) = await makeViewModel(warmDatabases: [], warmTables: [])
         viewModel.showCommandPalette()
         viewModel.selectCommandPaletteItem(try item(viewModel) {
@@ -377,51 +366,43 @@ final class CommandPaletteBrowseTests: XCTestCase {
             if case let .connection(profile) = $0 { return profile.id == client.prod.id }
             return false
         })
+        await settle()
 
         viewModel.setCommandPaletteText("tenant")
-        XCTAssertEqual(client.databaseLoads, 0)
-        let loadDatabases = try item(viewModel) {
-            if case let .loadDatabaseCatalog(profileID) = $0 { return profileID == client.prod.id }
-            return false
-        }
-        viewModel.selectCommandPaletteItem(loadDatabases)
-        await settle()
         XCTAssertEqual(client.databaseLoads, 1)
+        XCTAssertEqual(viewModel.commandPaletteResults.items.map(\.title), ["tenant_prod"])
 
         viewModel.selectCommandPaletteItem(try item(viewModel) {
             if case let .database(database) = $0 { return database == client.prodDatabase }
             return false
         })
+        await settle()
         viewModel.setCommandPaletteText("events")
-        XCTAssertEqual(client.tableLoads, 0)
-        let loadTables = try item(viewModel) {
-            if case let .loadTableCatalog(database) = $0 { return database == client.prodDatabase }
-            return false
-        }
-        viewModel.selectCommandPaletteItem(loadTables)
         await settle()
         XCTAssertEqual(client.tableLoads, 1)
+        XCTAssertEqual(viewModel.commandPaletteResults.items.map(\.title), ["events"])
     }
 
-    func testPaletteTableLayerWithIdleSidebarStateOffersOnlyExplicitLoadRow() async throws {
+    func testPaletteTableLayerWithIdleSidebarStateLoadsWithoutMutatingSidebar() async throws {
         let (viewModel, client) = await makeViewModel(
-            warmTables: [],
-            cachedTableMisses: ["prod:tenant_prod"]
+            warmTables: []
         )
         XCTAssertEqual(viewModel.tablesState, .idle)
 
         try enterPaletteTableLayer(viewModel, client: client)
         XCTAssertEqual(viewModel.tablesState, .idle, "palette preview must not mutate the sidebar state")
-        try assertOnlyExplicitTableLoadRow(viewModel, database: client.prodDatabase)
+        await settle()
+        XCTAssertEqual(viewModel.commandPaletteResults.items.map(\.title), ["events", "users"])
 
         viewModel.setCommandPaletteText("events")
-        try assertOnlyExplicitTableLoadRow(viewModel, database: client.prodDatabase)
+        XCTAssertEqual(viewModel.commandPaletteResults.items.map(\.title), ["events"])
         XCTAssertEqual(client.databaseLoads, 0, "palette entry/filtering must not request databases")
-        XCTAssertEqual(client.tableRequests, 0, "an idle sidebar must not trigger a table request")
+        XCTAssertEqual(client.tableRequests, 1, "a cold palette table catalog should load automatically")
+        XCTAssertEqual(client.tableLoads, 1)
         XCTAssertEqual(client.pageBrowses, 0)
     }
 
-    func testPaletteTableLayerWithLoadingSidebarStateStaysOnExplicitLoadRow() async throws {
+    func testPaletteTableLayerWithLoadingSidebarStateJoinsExistingLoad() async throws {
         let gate = CommandPaletteCatalogGate()
         let (viewModel, client) = await makeViewModel(
             warmTables: [],
@@ -437,10 +418,10 @@ final class CommandPaletteBrowseTests: XCTestCase {
         let tableLoadsBeforePalette = client.tableLoads
         try enterPaletteTableLayer(viewModel, client: client)
         XCTAssertEqual(viewModel.tablesState, .loading, "palette preview must not replace an in-flight sidebar load")
-        try assertOnlyExplicitTableLoadRow(viewModel, database: client.prodDatabase)
+        XCTAssertTrue(viewModel.commandPaletteCatalogIsLoading)
 
         viewModel.setCommandPaletteText("events")
-        try assertOnlyExplicitTableLoadRow(viewModel, database: client.prodDatabase)
+        XCTAssertTrue(viewModel.commandPaletteResults.items.isEmpty)
         XCTAssertEqual(client.databaseLoads, 0, "palette entry/filtering must not request databases")
         XCTAssertEqual(client.tableRequests, tableRequestsBeforePalette, "palette entry/filtering must not duplicate the sidebar request")
         XCTAssertEqual(client.tableLoads, tableLoadsBeforePalette, "palette entry/filtering must not start another catalog load")
@@ -448,9 +429,12 @@ final class CommandPaletteBrowseTests: XCTestCase {
 
         await gate.open()
         await waitForTableState(viewModel, .loaded(client.prodTables))
+        await settle()
+        XCTAssertFalse(viewModel.commandPaletteCatalogIsLoading)
+        XCTAssertEqual(viewModel.commandPaletteResults.items.map(\.title), ["events"])
     }
 
-    func testPaletteTableLayerWithFailedSidebarStateStaysOnExplicitLoadRow() async throws {
+    func testPaletteTableLayerWithFailedSidebarStateRetriesAndShowsError() async throws {
         let gate = CommandPaletteCatalogGate()
         let failure = ExplorerClientError.connection(message: "sidebar catalog unavailable")
         let (viewModel, client) = await makeViewModel(
@@ -471,13 +455,16 @@ final class CommandPaletteBrowseTests: XCTestCase {
 
         try enterPaletteTableLayer(viewModel, client: client)
         XCTAssertEqual(viewModel.tablesState, .failed("sidebar catalog unavailable"))
-        try assertOnlyExplicitTableLoadRow(viewModel, database: client.prodDatabase)
+        await settle()
+        XCTAssertEqual(client.tableRequests, tableRequestsBeforePalette + 1)
+        XCTAssertEqual(client.tableLoads, tableLoadsBeforePalette)
+        XCTAssertEqual(viewModel.commandPaletteCatalogFailureMessage, "sidebar catalog unavailable")
 
         viewModel.setCommandPaletteText("events")
-        try assertOnlyExplicitTableLoadRow(viewModel, database: client.prodDatabase)
+        XCTAssertTrue(viewModel.commandPaletteResults.items.isEmpty)
         XCTAssertEqual(client.databaseLoads, 0, "palette entry/filtering must not request databases")
-        XCTAssertEqual(client.tableRequests, tableRequestsBeforePalette, "palette entry/filtering must not retry a failed sidebar request")
-        XCTAssertEqual(client.tableLoads, tableLoadsBeforePalette, "palette entry/filtering must not retry the catalog load")
+        XCTAssertEqual(client.tableRequests, tableRequestsBeforePalette + 1)
+        XCTAssertEqual(client.tableLoads, tableLoadsBeforePalette)
         XCTAssertEqual(client.pageBrowses, 0)
     }
 
@@ -709,10 +696,10 @@ final class CommandPaletteBrowseTests: XCTestCase {
         await settle()
 
         XCTAssertFalse(viewModel.isCommandPalettePresented)
-        XCTAssertEqual(viewModel.activeContextID, loadedContextID)
-        XCTAssertEqual(viewModel.contexts.count, 2)
+        XCTAssertNotEqual(viewModel.activeContextID, loadedContextID, "Quick Jump opens a fresh tab")
+        XCTAssertEqual(viewModel.contexts.count, 3)
         XCTAssertEqual(viewModel.selectedTable?.name, "users")
-        XCTAssertEqual(client.tableRequests, 1, "opening from the fallback must not duplicate the table catalog request")
+        XCTAssertEqual(client.tableRequests, 2, "the new tab owns its table catalog load")
         XCTAssertEqual(client.tableLoads, 1)
         XCTAssertEqual(client.pageBrowses, 1)
     }
@@ -773,7 +760,113 @@ final class CommandPaletteBrowseTests: XCTestCase {
         XCTAssertEqual(client.tableLoads, 0)
     }
 
-    func testFinalBrowseActivatesAnExistingDatabaseContextInsteadOfDuplicatingIt() async throws {
+    func testContextActionsAreHiddenUntilConnectionAndDatabaseAreSelected() async throws {
+        let (viewModel, client) = await makeViewModel()
+        viewModel.showCommandPalette()
+        viewModel.setCommandPaletteText(">change")
+        XCTAssertFalse(viewModel.commandPaletteResults.items.contains {
+            if case .action(.changeDatabase) = $0.destination { return true }
+            if case .action(.changeTable) = $0.destination { return true }
+            return false
+        })
+
+        viewModel.dismissCommandPalette()
+        viewModel.select(profile: client.prod)
+        viewModel.select(database: client.prodDatabase)
+        await settle()
+        viewModel.showCommandPalette()
+        viewModel.setCommandPaletteText(">change")
+        XCTAssertTrue(viewModel.commandPaletteResults.items.contains {
+            if case .action(.changeDatabase) = $0.destination { return true }
+            return false
+        })
+        XCTAssertTrue(viewModel.commandPaletteResults.items.contains {
+            if case .action(.changeTable) = $0.destination { return true }
+            return false
+        })
+    }
+
+    func testChangeTableUsesCurrentDatabaseAndKeepsTheSameTab() async throws {
+        let (viewModel, client) = await makeViewModel()
+        viewModel.select(profile: client.prod)
+        viewModel.select(database: client.prodDatabase)
+        await settle()
+        viewModel.select(table: client.prodTables[0])
+        await settle()
+        let contextID = viewModel.activeContextID
+
+        viewModel.showCommandPalette()
+        viewModel.setCommandPaletteText(">change table")
+        viewModel.selectCommandPaletteItem(try item(viewModel) {
+            if case .action(.changeTable) = $0 { return true }
+            return false
+        })
+        XCTAssertEqual(viewModel.commandPaletteLayer, .tables(database: client.prodDatabase))
+        XCTAssertEqual(viewModel.commandPaletteResults.items.map(\.title), ["events", "users"])
+        viewModel.selectCommandPaletteItem(try item(viewModel) {
+            if case let .table(table) = $0 { return table.name == "users" }
+            return false
+        })
+        await settle()
+        XCTAssertEqual(viewModel.activeContextID, contextID)
+        XCTAssertEqual(viewModel.selectedTable?.name, "users")
+        XCTAssertEqual(viewModel.contexts.count, 1)
+    }
+
+    func testChangeDatabaseReopensSameNamedTableAndKeepsTheSameTab() async throws {
+        let (viewModel, client) = await makeViewModel()
+        viewModel.select(profile: client.prod)
+        viewModel.select(database: client.prodDatabase)
+        await settle()
+        viewModel.select(table: client.prodTables[0])
+        await settle()
+        let contextID = viewModel.activeContextID
+
+        viewModel.showCommandPalette()
+        viewModel.setCommandPaletteText(">change database")
+        viewModel.selectCommandPaletteItem(try item(viewModel) {
+            if case .action(.changeDatabase) = $0 { return true }
+            return false
+        })
+        XCTAssertEqual(viewModel.commandPaletteLayer, .databases)
+        viewModel.selectCommandPaletteItem(try item(viewModel) {
+            if case let .database(database) = $0 { return database == client.archiveDatabase }
+            return false
+        })
+        await settle()
+        XCTAssertEqual(viewModel.activeContextID, contextID)
+        XCTAssertEqual(viewModel.selectedDatabase, client.archiveDatabase)
+        XCTAssertEqual(viewModel.selectedTable?.name, "events")
+        XCTAssertEqual(viewModel.contexts.count, 1)
+    }
+
+    func testChangeDatabaseLeavesBlankTableWhenNameIsMissing() async throws {
+        let (viewModel, client) = await makeViewModel(
+            emptyTableCatalogs: ["prod:archive"]
+        )
+        viewModel.select(profile: client.prod)
+        viewModel.select(database: client.prodDatabase)
+        await settle()
+        viewModel.select(table: client.prodTables[0])
+        await settle()
+
+        viewModel.showCommandPalette()
+        viewModel.setCommandPaletteText(">change database")
+        viewModel.selectCommandPaletteItem(try item(viewModel) {
+            if case .action(.changeDatabase) = $0 { return true }
+            return false
+        })
+        viewModel.selectCommandPaletteItem(try item(viewModel) {
+            if case let .database(database) = $0 { return database == client.archiveDatabase }
+            return false
+        })
+        await settle()
+        XCTAssertEqual(viewModel.selectedDatabase, client.archiveDatabase)
+        XCTAssertNil(viewModel.selectedTable)
+        XCTAssertEqual(viewModel.tablesState, .empty)
+    }
+
+    func testFinalBrowseOpensAnExistingDatabaseContextInANewTab() async throws {
         let (viewModel, client) = await makeViewModel()
         viewModel.select(profile: client.prod)
         viewModel.select(database: client.prodDatabase)
@@ -801,8 +894,8 @@ final class CommandPaletteBrowseTests: XCTestCase {
         })
         await settle()
 
-        XCTAssertEqual(viewModel.activeContextID, existingContextID)
-        XCTAssertEqual(viewModel.contexts.count, 2)
+        XCTAssertNotEqual(viewModel.activeContextID, existingContextID)
+        XCTAssertEqual(viewModel.contexts.count, 3)
         XCTAssertEqual(viewModel.selectedTable?.name, "users")
         XCTAssertEqual(client.pageBrowses, 1)
     }

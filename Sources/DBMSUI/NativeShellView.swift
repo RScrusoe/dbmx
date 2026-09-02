@@ -8,6 +8,8 @@ public struct ExplorerCommandActions {
     public let canDuplicateTab: Bool
     public let createTab: () -> Void
     public let duplicateTab: () -> Void
+    public let canCloseTab: Bool
+    public let closeTab: () -> Void
     public let canCycleTabs: Bool
     public let nextTab: () -> Void
     public let previousTab: () -> Void
@@ -22,6 +24,15 @@ public struct ExplorerCommandActions {
     public let canGoToNextTable: Bool
     public let goToNextTable: () -> Void
     public let toggleScratchpad: () -> Void
+}
+
+public enum ExplorerCloseCommandAction: Equatable {
+    case closeTab
+    case terminateApplication
+
+    public static func resolve(tabCount: Int) -> Self {
+        tabCount > 1 ? .closeTab : .terminateApplication
+    }
 }
 
 private enum TableDetailMode: String, CaseIterable, Identifiable, Equatable {
@@ -190,12 +201,15 @@ struct ReloadFeedbackPresentation: Equatable, Sendable {
     let accessibilityValue: String
     let isInFlight: Bool
     let justReloaded: Bool
+    let progress: Double?
 
     static func resolve(
         interval: AutoRefreshInterval,
         isInFlight: Bool,
         loadedAt: Date?,
-        now: Date
+        now: Date,
+        cycleStartedAt: Date? = nil,
+        isSuspended: Bool = false
     ) -> Self {
         let justReloaded = loadedAt.map {
             now.timeIntervalSince($0) < 3
@@ -207,7 +221,19 @@ struct ReloadFeedbackPresentation: Equatable, Sendable {
                 symbol: "arrow.clockwise",
                 accessibilityValue: "Reload in progress",
                 isInFlight: true,
-                justReloaded: false
+                justReloaded: false,
+                progress: nil
+            )
+        }
+
+        if isSuspended {
+            return Self(
+                title: "Auto-reload paused",
+                symbol: "pause.circle",
+                accessibilityValue: "Auto-reload paused; every \(interval.displayName)",
+                isInFlight: false,
+                justReloaded: false,
+                progress: nil
             )
         }
 
@@ -217,7 +243,23 @@ struct ReloadFeedbackPresentation: Equatable, Sendable {
                 symbol: "checkmark.circle.fill",
                 accessibilityValue: "Reload completed",
                 isInFlight: false,
-                justReloaded: true
+                justReloaded: true,
+                progress: nil
+            )
+        }
+
+        if let cycleStartedAt {
+            let elapsed = max(0, now.timeIntervalSince(cycleStartedAt))
+            let duration = TimeInterval(interval.rawValue)
+            let remaining = max(0, duration - elapsed)
+            let seconds = max(1, Int(remaining.rounded(.up)))
+            return Self(
+                title: "Next reload in \(seconds)s",
+                symbol: "arrow.triangle.2.circlepath",
+                accessibilityValue: "Next reload in \(seconds) seconds",
+                isInFlight: false,
+                justReloaded: false,
+                progress: min(1, elapsed / duration)
             )
         }
 
@@ -226,7 +268,8 @@ struct ReloadFeedbackPresentation: Equatable, Sendable {
             symbol: "arrow.triangle.2.circlepath",
             accessibilityValue: "Every \(interval.displayName)",
             isInFlight: false,
-            justReloaded: false
+            justReloaded: false,
+            progress: nil
         )
     }
 }
@@ -276,6 +319,14 @@ public struct NativeShellView: View {
     ) -> [ExplorerTable] {
         let recentIDs = Set(recentTables.map(\.id))
         return allTables.filter { !recentIDs.contains($0.id) }
+    }
+
+    static func isTableRowActive(
+        tableID: String,
+        selectedTableID: String?,
+        highlightedTableID: String?
+    ) -> Bool {
+        tableID == selectedTableID || tableID == highlightedTableID
     }
 
     /// Decodes the first valid tab identifier supplied by SwiftUI's drop
@@ -449,6 +500,8 @@ public struct NativeShellView: View {
             canDuplicateTab: viewModel.canDuplicateContext,
             createTab: { viewModel.addContext() },
             duplicateTab: { viewModel.duplicateActiveContext() },
+            canCloseTab: viewModel.canCloseActiveTab,
+            closeTab: { viewModel.closeActiveTab() },
             canCycleTabs: viewModel.canCycleContexts,
             nextTab: { viewModel.activateNextContext() },
             previousTab: { viewModel.activatePreviousContext() },
@@ -1106,7 +1159,11 @@ public struct NativeShellView: View {
         .buttonStyle(.plain)
         .padding(.vertical, 1)
         .background(
-            highlightedTableID == table.id
+            Self.isTableRowActive(
+                tableID: table.id,
+                selectedTableID: viewModel.selectedTable?.id,
+                highlightedTableID: highlightedTableID
+            )
                 ? Theme.selectionFill.opacity(0.7)
                 : Color.clear,
             in: RoundedRectangle(cornerRadius: Theme.Radius.field)
@@ -1641,7 +1698,9 @@ public struct NativeShellView: View {
             ReloadFeedbackView(
                 interval: interval,
                 isInFlight: viewModel.isTableRefreshInFlight,
-                loadedAt: snapshot.loadedAt
+                loadedAt: snapshot.loadedAt,
+                cycleStartedAt: viewModel.autoRefreshCycleStartedAt,
+                isSuspended: viewModel.autoRefresh.isSuspended
             )
             .help("The current page reloads every \(interval.displayName) while this is on.")
         }
@@ -2661,6 +2720,8 @@ private struct ReloadFeedbackView: View {
     let interval: AutoRefreshInterval
     let isInFlight: Bool
     let loadedAt: Date?
+    let cycleStartedAt: Date?
+    let isSuspended: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -2674,21 +2735,31 @@ private struct ReloadFeedbackView: View {
                 interval: interval,
                 isInFlight: isInFlight,
                 loadedAt: loadedAt,
-                now: context.date
+                now: context.date,
+                cycleStartedAt: cycleStartedAt,
+                isSuspended: isSuspended
             )
 
-            Label(presentation.title, systemImage: presentation.symbol)
-                .foregroundStyle(presentation.isInFlight ? Color.accentColor : (presentation.justReloaded ? Color.green : Color.secondary))
-                .rotationEffect(.degrees(presentation.isInFlight && !reduceMotion ? 360 : 0))
-                .animation(
-                    presentation.isInFlight && !reduceMotion
-                        ? .linear(duration: 0.8).repeatForever(autoreverses: false)
-                        : Theme.Motion.quick,
-                    value: presentation.isInFlight
-                )
-                .contentTransition(.opacity)
-                .animation(reduceMotion ? nil : Theme.Motion.quick, value: presentation.justReloaded)
-                .accessibilityValue(presentation.accessibilityValue)
+            HStack(spacing: 6) {
+                if let progress = presentation.progress {
+                    ProgressView(value: progress)
+                        .progressViewStyle(.linear)
+                        .frame(width: 52)
+                        .accessibilityHidden(true)
+                }
+                Label(presentation.title, systemImage: presentation.symbol)
+                    .foregroundStyle(presentation.isInFlight ? Color.accentColor : (presentation.justReloaded ? Color.green : Color.secondary))
+                    .rotationEffect(.degrees(presentation.isInFlight && !reduceMotion ? 360 : 0))
+                    .animation(
+                        presentation.isInFlight && !reduceMotion
+                            ? .linear(duration: 0.8).repeatForever(autoreverses: false)
+                            : Theme.Motion.quick,
+                        value: presentation.isInFlight
+                    )
+                    .contentTransition(.opacity)
+                    .animation(reduceMotion ? nil : Theme.Motion.quick, value: presentation.justReloaded)
+                    .accessibilityValue(presentation.accessibilityValue)
+            }
         }
         .font(.caption)
         .accessibilityIdentifier("auto-refresh-status")
