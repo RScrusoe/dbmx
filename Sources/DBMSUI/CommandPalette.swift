@@ -143,7 +143,11 @@ public struct CommandPaletteQuery: Equatable, Sendable {
         switch currentLayer {
         case .connections, .browseDatabases, .browseTables, .tables:
             return CommandPaletteQuery(layer: currentLayer, text: rawText)
-        case .default, .databases, .actions:
+        case .actions:
+            // Clearing the field after an action selection must not collapse
+            // the action layer before its destination can run.
+            return CommandPaletteQuery(layer: .actions, text: rawText)
+        case .default, .databases:
             if rawText.hasPrefix(">") {
                 return CommandPaletteQuery(layer: .actions, text: String(rawText.dropFirst()))
             }

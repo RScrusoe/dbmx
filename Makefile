@@ -15,9 +15,10 @@ open:
 check:
 	./scripts/check.sh
 
-# Full-cycle integration tests: Docker MySQL, seed fixtures, cargo --ignored tests.
+# Full-cycle integration tests: Docker MySQL, seed fixtures, cargo --ignored tests,
+# and the opt-in Swift -> generated FFI -> Rust -> MySQL boundary tests.
 test-integration:
-	./scripts/test-integration.sh
+	./scripts/test-integration.sh --swift
 
 logs:
 	/usr/bin/log stream --style compact --level debug --predicate 'subsystem == "dev.mydbms.prototype"'

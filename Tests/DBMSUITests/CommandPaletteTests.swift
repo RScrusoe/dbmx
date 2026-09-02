@@ -43,6 +43,12 @@ final class CommandPaletteTests: XCTestCase {
         XCTAssertEqual(typed.layer, .databases)
     }
 
+    func testClearingActionsQueryKeepsActionsLayerOpen() {
+        let parsed = CommandPaletteQuery.parse("", currentLayer: .actions)
+        XCTAssertEqual(parsed.layer, .actions)
+        XCTAssertEqual(parsed.text, "")
+    }
+
     func testTableLayerIgnoresPrefixes() {
         let database = ExplorerDatabase(profileID: "p1", name: "tenant_a")
         let parsed = CommandPaletteQuery.parse(">whatever", currentLayer: .tables(database: database))

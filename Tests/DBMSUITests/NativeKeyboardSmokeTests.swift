@@ -110,6 +110,74 @@ final class NativeKeyboardSmokeTests: XCTestCase {
         XCTAssertEqual(viewModel.selectedTable, table)
     }
 
+    func testClickingTableRowCommitsSelection() async throws {
+        let viewModel = try await makeTableViewModel()
+        let (window, host) = makeWindow(NativeShellView(viewModel: viewModel))
+        defer { window.orderOut(nil) }
+
+        let row = try XCTUnwrap(listRows(in: host).first)
+        try click(row, in: window)
+
+        for _ in 0..<40 {
+            if viewModel.selectedTable == table { return }
+            await Task.yield()
+        }
+        XCTAssertEqual(viewModel.selectedTable, table)
+    }
+
+    func testCommandReturnRunsStatementAtCaretThroughNativeEditor() async throws {
+        let client = NativeKeyboardSmokeClient(
+            profiles: [profile],
+            databases: [database],
+            tables: [table]
+        )
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.activeContext.select(profile: profile, loadDatabaseCatalog: false)
+        viewModel.select(database: database)
+        let (window, host) = makeWindow(QueryDetailView(viewModel: viewModel))
+        defer { window.orderOut(nil) }
+
+        let editor = try XCTUnwrap(descendant(of: host) { $0 is SQLEditorTextView } as? SQLEditorTextView)
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        editor.insertText("SELECT 1; SELECT 2;", replacementRange: NSRange(location: 0, length: 0))
+        editor.setSelectedRange(NSRange(location: 2, length: 0))
+        try sendKey(.return, modifiers: .command, to: window)
+
+        for _ in 0..<40 {
+            if !client.queryRecorder.recorded.isEmpty { break }
+            await Task.yield()
+        }
+        XCTAssertEqual(client.queryRecorder.recorded.map(\.sql), ["SELECT 1"])
+    }
+
+    func testQuickJumpKeyboardRouteOpensTableInNewTab() async throws {
+        let client = NativeKeyboardSmokeClient(
+            profiles: [profile],
+            databases: [database],
+            tables: [table]
+        )
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.showCommandPalette()
+        let (window, host) = makeWindow(NativeShellView(viewModel: viewModel))
+        defer { window.orderOut(nil) }
+        try focus(accessibilityID: "command-palette-field", in: host, window: window)
+
+        try sendKey(.return, to: window, throughApplication: true)
+        try sendKey(.return, to: window, throughApplication: true)
+        try sendKey(.return, to: window, throughApplication: true)
+        try sendKey(.return, to: window, throughApplication: true)
+
+        for _ in 0..<40 {
+            if viewModel.selectedTable == table { break }
+            await Task.yield()
+        }
+        XCTAssertEqual(viewModel.contexts.count, 2)
+        XCTAssertEqual(viewModel.selectedTable, table)
+        XCTAssertFalse(viewModel.isCommandPalettePresented)
+    }
+
     private func makeTableViewModel() async throws -> ExplorerViewModel {
         let client = NativeKeyboardSmokeClient(
             profiles: [profile],
@@ -150,11 +218,16 @@ final class NativeKeyboardSmokeTests: XCTestCase {
         }
     }
 
-    private func sendKey(_ key: SmokeKey, to window: NSWindow) throws {
+    private func sendKey(
+        _ key: SmokeKey,
+        modifiers: NSEvent.ModifierFlags = [],
+        to window: NSWindow,
+        throughApplication: Bool = false
+    ) throws {
         let event = try XCTUnwrap(NSEvent.keyEvent(
             with: .keyDown,
             location: .zero,
-            modifierFlags: [],
+            modifierFlags: modifiers,
             timestamp: ProcessInfo.processInfo.systemUptime,
             windowNumber: window.windowNumber,
             context: nil,
@@ -163,7 +236,7 @@ final class NativeKeyboardSmokeTests: XCTestCase {
             isARepeat: false,
             keyCode: key.keyCode
         ))
-        window.sendEvent(event)
+        if throughApplication { NSApp.sendEvent(event) } else { window.sendEvent(event) }
         pumpRunLoop()
     }
 
@@ -197,6 +270,38 @@ final class NativeKeyboardSmokeTests: XCTestCase {
         pumpRunLoop()
     }
 
+    private func click(_ view: NSView, in window: NSWindow) throws {
+        let location = view.convert(
+            NSPoint(x: view.bounds.midX, y: view.bounds.midY),
+            to: nil
+        )
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(
+                with: type,
+                location: location,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            ) else {
+                throw NSError(domain: "NativeKeyboardSmokeTests", code: 3)
+            }
+            window.sendEvent(event)
+        }
+        pumpRunLoop()
+    }
+
+    /// SwiftUI's List rows are hosted by an AppKit outline but do not expose
+    /// their SwiftUI accessibility identifiers through the package test host.
+    /// Click the rendered row boundary instead of guessing screen coordinates.
+    private func listRows(in view: NSView) -> [NSView] {
+        let ownRows = String(describing: type(of: view)) == "ListTableRowView" ? [view] : []
+        return ownRows + view.subviews.flatMap { listRows(in: $0) }
+    }
+
     private func preferredFirstResponder(in view: NSView) -> NSView {
         if view is NSTextField || view is NSTableView { return view }
         for child in view.subviews.reversed() {
@@ -216,6 +321,14 @@ final class NativeKeyboardSmokeTests: XCTestCase {
         return nil
     }
 
+    private func descendant(of view: NSView, where predicate: (NSView) -> Bool) -> NSView? {
+        if predicate(view) { return view }
+        for child in view.subviews {
+            if let match = descendant(of: child, where: predicate) { return match }
+        }
+        return nil
+    }
+
     private func semanticTarget(for accessibilityID: String, in view: NSView) -> NSView? {
         if accessibilityID == "connection-list", view is NSTableView { return view }
         if accessibilityID == "database-search",
@@ -226,6 +339,11 @@ final class NativeKeyboardSmokeTests: XCTestCase {
         if accessibilityID == "table-search",
            let field = view as? NSTextField,
            field.placeholderString == "Filter tables" {
+            return field
+        }
+        if accessibilityID == "command-palette-field",
+           let field = view as? NSTextField,
+           field.placeholderString == "Search…" {
             return field
         }
         for child in view.subviews {
@@ -258,10 +376,26 @@ final class NativeKeyboardSmokeTests: XCTestCase {
     }
 }
 
+private final class NativeQueryRecorder: @unchecked Sendable {
+    struct Call: Equatable {
+        let profileID: String
+        let database: String
+        let sql: String
+        let rowLimit: Int
+    }
+
+    private let lock = NSLock()
+    private var calls: [Call] = []
+
+    func append(_ call: Call) { lock.withLock { calls.append(call) } }
+    var recorded: [Call] { lock.withLock { calls } }
+}
+
 private struct NativeKeyboardSmokeClient: ExplorerClient {
     let profilesFixture: [ExplorerProfile]
     let databasesFixture: [ExplorerDatabase]
     let tablesFixture: [ExplorerTable]
+    let queryRecorder = NativeQueryRecorder()
 
     init(profiles: [ExplorerProfile], databases: [ExplorerDatabase], tables: [ExplorerTable]) {
         profilesFixture = profiles
@@ -316,5 +450,25 @@ private struct NativeKeyboardSmokeClient: ExplorerClient {
             offset: request.offset,
             hasMore: false
         )
+    }
+
+    func executeQuery(
+        profileID: String,
+        database: String,
+        sql: String,
+        rowLimit: Int
+    ) async throws -> ExplorerTableSnapshot {
+        queryRecorder.append(.init(profileID: profileID, database: database, sql: sql, rowLimit: rowLimit))
+        return ExplorerTableSnapshot(
+            table: ExplorerTable(database: self.databaseFixture, name: "query"),
+            columns: [ExplorerColumn(name: "id", type: "BIGINT", isNullable: false)],
+            rows: [["1"]],
+            offset: 0,
+            hasMore: false
+        )
+    }
+
+    private var databaseFixture: ExplorerDatabase {
+        databasesFixture[0]
     }
 }

@@ -81,9 +81,26 @@ done
 echo "mysql is ready."
 
 echo "seeding deterministic fixtures from tests/support/mysql_seed.sql ..."
-docker exec -i "$container_name" mysql -uroot -p"$root_password" <"$seed_file" >/dev/null
+seed_attempt=0
+seed_max_attempts=10
+while :; do
+    if docker exec -i "$container_name" mysql -uroot -p"$root_password" <"$seed_file" >/dev/null; then
+        break
+    fi
+    seed_attempt=$((seed_attempt + 1))
+    if [ "$seed_attempt" -ge "$seed_max_attempts" ]; then
+        echo "error: MySQL fixture seeding failed after $seed_max_attempts attempts." >&2
+        docker logs --tail 40 "$container_name" >&2 || true
+        exit 1
+    fi
+    echo "fixture seed was not accepted yet; retrying ($seed_attempt/$seed_max_attempts) ..." >&2
+    sleep 1
+done
 
 export MYDBMS_TEST_MYSQL_URL="mysql://root:${root_password}@127.0.0.1:${host_port}/${database}"
+# Swift live tests use the same disposable endpoint but open their own state
+# file, so the generated bindings exercise the real engine boundary.
+export MYDBMS_IT_ENGINE_URL="$MYDBMS_TEST_MYSQL_URL"
 # Legacy discrete-variable contract used by older #[ignore] tests.
 export MYSQL_TEST_HOST="127.0.0.1"
 export MYSQL_TEST_PORT="$host_port"

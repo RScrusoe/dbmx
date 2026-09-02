@@ -203,6 +203,47 @@ final class EngineClientTests: XCTestCase {
         XCTAssertEqual(snapshot, expected)
     }
 
+    func testExplorerAdapterRoutesBoundedAdHocQuery() async throws {
+        let expected = ExplorerTableSnapshot(
+            table: ExplorerTable(
+                database: ExplorerDatabase(profileID: "profile-a", name: "tenant_a"),
+                name: ""
+            ),
+            columns: [ExplorerColumn(name: "id", type: "BIGINT", isNullable: false)],
+            rows: [["1"]],
+            offset: 0,
+            hasMore: false
+        )
+        let received = LockedValue<(String, String, String, Int)>()
+        let client = GeneratedExplorerClient(operations: .init(
+            profiles: { [] },
+            save: { _ in throw ExplorerClientError.bindingsUnavailable },
+            delete: { _ in },
+            test: { _ in },
+            searchDatabases: { _, _, _ in .init(items: [], hasMore: false) },
+            resolveDatabase: { _, _ in nil },
+            tables: { _, _ in .init(items: [], hasMore: false) },
+            browse: { _, _, _ in throw ExplorerClientError.bindingsUnavailable },
+            executeQuery: { profileID, database, sql, rowLimit in
+                received.set((profileID, database, sql, rowLimit))
+                return expected
+            }
+        ))
+
+        let snapshot = try await client.executeQuery(
+            profileID: "profile-a",
+            database: "tenant_a",
+            sql: "SELECT 'a;b'",
+            rowLimit: 25
+        )
+
+        XCTAssertEqual(snapshot, expected)
+        XCTAssertEqual(received.value?.0, "profile-a")
+        XCTAssertEqual(received.value?.1, "tenant_a")
+        XCTAssertEqual(received.value?.2, "SELECT 'a;b'")
+        XCTAssertEqual(received.value?.3, 25)
+    }
+
     func testExplorerAdapterRoutesTypedCellUpdate() async throws {
         let database = ExplorerDatabase(profileID: "profile-a", name: "tenant_a")
         let table = ExplorerTable(database: database, name: "users")
