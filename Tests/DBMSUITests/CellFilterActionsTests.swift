@@ -7,28 +7,78 @@ final class CellFilterActionsTests: XCTestCase {
         ExplorerColumn(name: name, type: type, isNullable: true)
     }
 
-    func testTextColumnOffersEqualNotEqualContains() {
+    func testTextColumnOffersCompleteTextOperatorSet() {
         let operators = CellFilterActions.availableOperators(for: column("note", "varchar(255)"))
-        XCTAssertEqual(operators, [.equal, .notEqual, .contains])
+        XCTAssertEqual(operators, [
+            .contains, .doesNotContain,
+            .startsWith, .doesNotStartWith,
+            .endsWith, .doesNotEndWith,
+            .equal, .notEqual,
+            .matchesRegex, .doesNotMatchRegex,
+            .isEmpty, .isNotEmpty,
+            .isNull, .isNotNull,
+        ])
     }
 
-    func testOrderedColumnExcludesContains() {
-        XCTAssertEqual(
-            CellFilterActions.availableOperators(for: column("amount", "decimal(10,2)")),
-            [.equal, .notEqual]
-        )
-        XCTAssertEqual(
-            CellFilterActions.availableOperators(for: column("created", "datetime(6)")),
-            [.equal, .notEqual]
-        )
-        XCTAssertEqual(
-            CellFilterActions.availableOperators(for: column("id", "bigint unsigned")),
-            [.equal, .notEqual]
-        )
+    func testOrderedColumnsOfferNativeComparisonsAndRanges() {
+        let expected: [ExplorerTableFilterOperator] = [
+            .equal, .notEqual, .greaterThan, .greaterOrEqual,
+            .lessThan, .lessOrEqual, .between, .notBetween, .isNull, .isNotNull,
+        ]
+        for type in ["decimal(10,2)", "datetime(6)", "bigint unsigned", "year"] {
+            XCTAssertEqual(CellFilterActions.availableOperators(for: column("value", type)), expected)
+        }
     }
 
-    func testMissingColumnStillOffersTextOperators() {
-        XCTAssertEqual(CellFilterActions.availableOperators(for: nil), [.equal, .notEqual, .contains])
+    func testBooleanJsonBinaryAndMissingColumnsUseTypeSpecificOperators() {
+        XCTAssertEqual(
+            CellFilterActions.availableOperators(for: column("enabled", "tinyint(1)")),
+            [.isTrue, .isFalse, .equal, .notEqual, .isNull, .isNotNull]
+        )
+        XCTAssertEqual(
+            CellFilterActions.availableOperators(for: column("payload", "json")),
+            [.jsonContains, .jsonDoesNotContain, .hasJsonPath, .doesNotHaveJsonPath, .equal, .notEqual, .isNull, .isNotNull]
+        )
+        XCTAssertEqual(
+            CellFilterActions.availableOperators(for: column("payload", "longblob")),
+            [.equal, .notEqual, .isNull, .isNotNull]
+        )
+        XCTAssertEqual(CellFilterActions.availableOperators(for: nil), [.equal, .notEqual, .isNull, .isNotNull])
+    }
+
+    func testNonNullableColumnOmitsNullOperators() {
+        let required = ExplorerColumn(name: "name", type: "text", isNullable: false)
+        XCTAssertFalse(CellFilterActions.availableOperators(for: required).contains(.isNull))
+        XCTAssertFalse(CellFilterActions.availableOperators(for: required).contains(.isNotNull))
+    }
+
+    func testCellValueOperatorsExcludeNoValueAndRangeOperators() {
+        let text = CellFilterActions.cellValueOperators(for: column("note", "varchar(255)"))
+        XCTAssertTrue(text.contains(.contains))
+        XCTAssertTrue(text.contains(.matchesRegex))
+        XCTAssertFalse(text.contains(.isEmpty))
+        XCTAssertFalse(text.contains(.isNotEmpty))
+        XCTAssertFalse(text.contains(.isNull))
+        XCTAssertFalse(text.contains(.between))
+        XCTAssertFalse(text.contains(.notBetween))
+
+        let ordered = CellFilterActions.cellValueOperators(for: column("amount", "decimal(10,2)"))
+        XCTAssertTrue(ordered.contains(.equal))
+        XCTAssertFalse(ordered.contains(.between))
+    }
+
+    func testDefaultOperatorAndSecondValueRequirements() {
+        XCTAssertEqual(CellFilterActions.defaultOperator(for: column("note", "text")), .contains)
+        XCTAssertEqual(CellFilterActions.defaultOperator(for: column("amount", "int")), .equal)
+        XCTAssertEqual(CellFilterActions.defaultOperator(for: column("flag", "tinyint(1)")), .isTrue)
+        XCTAssertEqual(CellFilterActions.defaultOperator(for: column("doc", "json")), .jsonContains)
+        XCTAssertEqual(CellFilterActions.defaultOperator(for: nil), .equal)
+        XCTAssertTrue(ExplorerTableFilterOperator.between.requiresSecondValue)
+        XCTAssertTrue(ExplorerTableFilterOperator.notBetween.requiresSecondValue)
+        XCTAssertFalse(ExplorerTableFilterOperator.equal.requiresSecondValue)
+        XCTAssertFalse(ExplorerTableFilterOperator.isNull.requiresValue)
+        XCTAssertFalse(ExplorerTableFilterOperator.isEmpty.requiresValue)
+        XCTAssertTrue(ExplorerTableFilterOperator.matchesRegex.requiresValue)
     }
 
     func testNullCellProducesNullOperatorRowsWithoutValue() {

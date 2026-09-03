@@ -1231,6 +1231,7 @@ fn probe_base_request() -> TableBrowseInput {
             column: "label".to_owned(),
             operator: TableFilterOperator::Equal,
             value: Some("oldest".to_owned()),
+            second_value: None,
         }],
         default_sort: Some(TableSortInput {
             column: "updated_at".to_owned(),
@@ -1434,6 +1435,7 @@ fn session_cache_holds_many_tab_entries_and_replaces_in_place_through_engine_api
             column: "grp".to_owned(),
             operator: TableFilterOperator::Equal,
             value: Some("1".to_owned()),
+            second_value: None,
         }],
         ..browse_input(0)
     };

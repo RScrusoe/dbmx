@@ -417,12 +417,29 @@ pub enum TableSortDirection {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
 pub enum TableFilterOperator {
     Contains,
+    DoesNotContain,
+    StartsWith,
+    DoesNotStartWith,
+    EndsWith,
+    DoesNotEndWith,
+    MatchesRegex,
+    DoesNotMatchRegex,
     Equal,
     NotEqual,
     GreaterThan,
     GreaterOrEqual,
     LessThan,
     LessOrEqual,
+    Between,
+    NotBetween,
+    IsEmpty,
+    IsNotEmpty,
+    IsTrue,
+    IsFalse,
+    JsonContains,
+    JsonDoesNotContain,
+    HasJsonPath,
+    DoesNotHaveJsonPath,
     IsNull,
     IsNotNull,
 }
@@ -441,6 +458,7 @@ pub struct TableFilterInput {
     pub column: String,
     pub operator: TableFilterOperator,
     pub value: Option<String>,
+    pub second_value: Option<String>,
 }
 
 /// One bounded offset-page request.
@@ -958,7 +976,8 @@ fn estimate_table_session_bytes(
     for filter in &input.filters {
         bytes = bytes
             .saturating_add(string_bytes(&filter.column))
-            .saturating_add(filter.value.as_deref().map_or(32, string_bytes));
+            .saturating_add(filter.value.as_deref().map_or(32, string_bytes))
+            .saturating_add(filter.second_value.as_deref().map_or(32, string_bytes));
     }
     if let Some(sort) = &input.sort {
         bytes = bytes.saturating_add(string_bytes(&sort.column));
@@ -2915,12 +2934,29 @@ fn table_sort_record(sort: TableSort) -> TableSortInput {
 fn table_filter_operator(operator: TableFilterOperator) -> FilterOperator {
     match operator {
         TableFilterOperator::Contains => FilterOperator::Contains,
+        TableFilterOperator::DoesNotContain => FilterOperator::DoesNotContain,
+        TableFilterOperator::StartsWith => FilterOperator::StartsWith,
+        TableFilterOperator::DoesNotStartWith => FilterOperator::DoesNotStartWith,
+        TableFilterOperator::EndsWith => FilterOperator::EndsWith,
+        TableFilterOperator::DoesNotEndWith => FilterOperator::DoesNotEndWith,
+        TableFilterOperator::MatchesRegex => FilterOperator::MatchesRegex,
+        TableFilterOperator::DoesNotMatchRegex => FilterOperator::DoesNotMatchRegex,
         TableFilterOperator::Equal => FilterOperator::Equal,
         TableFilterOperator::NotEqual => FilterOperator::NotEqual,
         TableFilterOperator::GreaterThan => FilterOperator::GreaterThan,
         TableFilterOperator::GreaterOrEqual => FilterOperator::GreaterOrEqual,
         TableFilterOperator::LessThan => FilterOperator::LessThan,
         TableFilterOperator::LessOrEqual => FilterOperator::LessOrEqual,
+        TableFilterOperator::Between => FilterOperator::Between,
+        TableFilterOperator::NotBetween => FilterOperator::NotBetween,
+        TableFilterOperator::IsEmpty => FilterOperator::IsEmpty,
+        TableFilterOperator::IsNotEmpty => FilterOperator::IsNotEmpty,
+        TableFilterOperator::IsTrue => FilterOperator::IsTrue,
+        TableFilterOperator::IsFalse => FilterOperator::IsFalse,
+        TableFilterOperator::JsonContains => FilterOperator::JsonContains,
+        TableFilterOperator::JsonDoesNotContain => FilterOperator::JsonDoesNotContain,
+        TableFilterOperator::HasJsonPath => FilterOperator::HasJsonPath,
+        TableFilterOperator::DoesNotHaveJsonPath => FilterOperator::DoesNotHaveJsonPath,
         TableFilterOperator::IsNull => FilterOperator::IsNull,
         TableFilterOperator::IsNotNull => FilterOperator::IsNotNull,
     }
@@ -2929,12 +2965,29 @@ fn table_filter_operator(operator: TableFilterOperator) -> FilterOperator {
 fn filter_operator_record(operator: FilterOperator) -> TableFilterOperator {
     match operator {
         FilterOperator::Contains => TableFilterOperator::Contains,
+        FilterOperator::DoesNotContain => TableFilterOperator::DoesNotContain,
+        FilterOperator::StartsWith => TableFilterOperator::StartsWith,
+        FilterOperator::DoesNotStartWith => TableFilterOperator::DoesNotStartWith,
+        FilterOperator::EndsWith => TableFilterOperator::EndsWith,
+        FilterOperator::DoesNotEndWith => TableFilterOperator::DoesNotEndWith,
+        FilterOperator::MatchesRegex => TableFilterOperator::MatchesRegex,
+        FilterOperator::DoesNotMatchRegex => TableFilterOperator::DoesNotMatchRegex,
         FilterOperator::Equal => TableFilterOperator::Equal,
         FilterOperator::NotEqual => TableFilterOperator::NotEqual,
         FilterOperator::GreaterThan => TableFilterOperator::GreaterThan,
         FilterOperator::GreaterOrEqual => TableFilterOperator::GreaterOrEqual,
         FilterOperator::LessThan => TableFilterOperator::LessThan,
         FilterOperator::LessOrEqual => TableFilterOperator::LessOrEqual,
+        FilterOperator::Between => TableFilterOperator::Between,
+        FilterOperator::NotBetween => TableFilterOperator::NotBetween,
+        FilterOperator::IsEmpty => TableFilterOperator::IsEmpty,
+        FilterOperator::IsNotEmpty => TableFilterOperator::IsNotEmpty,
+        FilterOperator::IsTrue => TableFilterOperator::IsTrue,
+        FilterOperator::IsFalse => TableFilterOperator::IsFalse,
+        FilterOperator::JsonContains => TableFilterOperator::JsonContains,
+        FilterOperator::JsonDoesNotContain => TableFilterOperator::JsonDoesNotContain,
+        FilterOperator::HasJsonPath => TableFilterOperator::HasJsonPath,
+        FilterOperator::DoesNotHaveJsonPath => TableFilterOperator::DoesNotHaveJsonPath,
         FilterOperator::IsNull => TableFilterOperator::IsNull,
         FilterOperator::IsNotNull => TableFilterOperator::IsNotNull,
     }
@@ -2945,6 +2998,7 @@ fn table_filter_from_input(filter: TableFilterInput) -> TableFilter {
         column: filter.column,
         operator: table_filter_operator(filter.operator),
         value: filter.value,
+        second_value: filter.second_value,
     }
 }
 
@@ -2953,6 +3007,7 @@ fn table_filter_record(filter: TableFilter) -> TableFilterInput {
         column: filter.column,
         operator: filter_operator_record(filter.operator),
         value: filter.value,
+        second_value: filter.second_value,
     }
 }
 
@@ -2987,6 +3042,7 @@ fn browse_request(input: TableBrowseInput) -> TableBrowseRequest {
                 column: filter.column,
                 operator: table_filter_operator(filter.operator),
                 value: filter.value,
+                second_value: filter.second_value,
             })
             .collect(),
         default_sort: input.default_sort.map(table_sort_from_input),
@@ -4205,6 +4261,7 @@ mod tests {
                         column: "status".to_owned(),
                         operator: TableFilterOperator::Equal,
                         value: Some("open".to_owned()),
+                        second_value: None,
                     }],
                     sort: Some(TableSortInput {
                         column: "time_created".to_owned(),
@@ -4279,6 +4336,7 @@ mod tests {
                 column: column.to_owned(),
                 operator: TableFilterOperator::Contains,
                 value: Some("x".to_owned()),
+                second_value: None,
             }],
             sort: None,
         };
@@ -4831,6 +4889,7 @@ mod tests {
                 column: "email".to_owned(),
                 operator: TableFilterOperator::Contains,
                 value: Some("example".to_owned()),
+                second_value: None,
             }],
             default_sort: None,
         });
@@ -4860,6 +4919,7 @@ mod tests {
                 column: "status".to_owned(),
                 operator: TableFilterOperator::Equal,
                 value: Some("open".to_owned()),
+                second_value: None,
             }],
             default_sort: None,
         };
@@ -4937,6 +4997,7 @@ mod tests {
                         column: first_column.clone(),
                         operator: TableFilterOperator::IsNotNull,
                         value: None,
+                        second_value: None,
                     }],
                     default_sort: None,
                 },
@@ -5337,6 +5398,7 @@ mod tests {
                 column: "status".to_owned(),
                 operator: TableFilterOperator::Equal,
                 value: Some("open".to_owned()),
+                second_value: None,
             }],
             default_sort: Some(TableSortInput {
                 column: "created_at".to_owned(),
@@ -5639,6 +5701,7 @@ mod tests {
             column: "status".to_owned(),
             operator: TableFilterOperator::Equal,
             value: Some("open".to_owned()),
+            second_value: None,
         }];
         assert!(
             estimate_table_session_bytes(&key, &filtered_input, &small) > baseline,
@@ -5836,11 +5899,13 @@ mod tests {
                     column: "deleted_at".to_owned(),
                     operator: TableFilterOperator::IsNull,
                     value: None,
+                    second_value: None,
                 },
                 TableFilterInput {
                     column: "email".to_owned(),
                     operator: TableFilterOperator::Contains,
                     value: Some("example".to_owned()),
+                    second_value: None,
                 },
             ],
             default_sort: Some(TableSortInput {
@@ -5884,11 +5949,40 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn table_filter_operator_maps_every_variant() {
         for (ffi_operator, domain_operator) in [
             (
                 TableFilterOperator::Contains,
                 my_dbms_domain::FilterOperator::Contains,
+            ),
+            (
+                TableFilterOperator::DoesNotContain,
+                my_dbms_domain::FilterOperator::DoesNotContain,
+            ),
+            (
+                TableFilterOperator::StartsWith,
+                my_dbms_domain::FilterOperator::StartsWith,
+            ),
+            (
+                TableFilterOperator::DoesNotStartWith,
+                my_dbms_domain::FilterOperator::DoesNotStartWith,
+            ),
+            (
+                TableFilterOperator::EndsWith,
+                my_dbms_domain::FilterOperator::EndsWith,
+            ),
+            (
+                TableFilterOperator::DoesNotEndWith,
+                my_dbms_domain::FilterOperator::DoesNotEndWith,
+            ),
+            (
+                TableFilterOperator::MatchesRegex,
+                my_dbms_domain::FilterOperator::MatchesRegex,
+            ),
+            (
+                TableFilterOperator::DoesNotMatchRegex,
+                my_dbms_domain::FilterOperator::DoesNotMatchRegex,
             ),
             (
                 TableFilterOperator::Equal,
@@ -5913,6 +6007,46 @@ mod tests {
             (
                 TableFilterOperator::LessOrEqual,
                 my_dbms_domain::FilterOperator::LessOrEqual,
+            ),
+            (
+                TableFilterOperator::Between,
+                my_dbms_domain::FilterOperator::Between,
+            ),
+            (
+                TableFilterOperator::NotBetween,
+                my_dbms_domain::FilterOperator::NotBetween,
+            ),
+            (
+                TableFilterOperator::IsEmpty,
+                my_dbms_domain::FilterOperator::IsEmpty,
+            ),
+            (
+                TableFilterOperator::IsNotEmpty,
+                my_dbms_domain::FilterOperator::IsNotEmpty,
+            ),
+            (
+                TableFilterOperator::IsTrue,
+                my_dbms_domain::FilterOperator::IsTrue,
+            ),
+            (
+                TableFilterOperator::IsFalse,
+                my_dbms_domain::FilterOperator::IsFalse,
+            ),
+            (
+                TableFilterOperator::JsonContains,
+                my_dbms_domain::FilterOperator::JsonContains,
+            ),
+            (
+                TableFilterOperator::JsonDoesNotContain,
+                my_dbms_domain::FilterOperator::JsonDoesNotContain,
+            ),
+            (
+                TableFilterOperator::HasJsonPath,
+                my_dbms_domain::FilterOperator::HasJsonPath,
+            ),
+            (
+                TableFilterOperator::DoesNotHaveJsonPath,
+                my_dbms_domain::FilterOperator::DoesNotHaveJsonPath,
             ),
             (
                 TableFilterOperator::IsNull,

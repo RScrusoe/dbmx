@@ -85,6 +85,21 @@ fn filter(column: &str, operator: FilterOperator, value: Option<&str>) -> TableF
         column: column.to_owned(),
         operator,
         value: value.map(str::to_owned),
+        second_value: None,
+    }
+}
+
+fn filter2(
+    column: &str,
+    operator: FilterOperator,
+    value: Option<&str>,
+    second_value: Option<&str>,
+) -> TableFilter {
+    TableFilter {
+        column: column.to_owned(),
+        operator,
+        value: value.map(str::to_owned),
+        second_value: second_value.map(str::to_owned),
     }
 }
 
@@ -93,6 +108,16 @@ fn pk(column: &str, value: &str) -> PrimaryKeyValue {
         column: column.to_owned(),
         value: value.to_owned(),
     }
+}
+
+async fn wide_page(explorer: &MySqlExplorer, filters: Vec<TableFilter>) -> TablePage {
+    let mut request = browse(100);
+    request.sort = Some(table_sort("id", SortDirection::Ascending));
+    request.filters = filters;
+    explorer
+        .fetch_page(FIXTURE_DB, "wide_rows", &request)
+        .await
+        .expect("advanced filter must run")
 }
 
 fn expect_unsigned(cell: &TableCellValue) -> u64 {
@@ -640,6 +665,107 @@ async fn contains_filter_matches_literal_substring() {
         expected_ids_matching(|n| (10..=19).contains(&n))
     );
     assert!(!page.has_more);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn advanced_text_range_bool_empty_filters_match_mysql_semantics() {
+    let explorer = live_explorer().await;
+
+    let page = wide_page(
+        &explorer,
+        vec![filter("name", FilterOperator::StartsWith, Some("row-01"))],
+    )
+    .await;
+    assert_eq!(
+        page_ids(&page),
+        expected_ids_matching(|n| (10..=19).contains(&n))
+    );
+
+    let page = wide_page(
+        &explorer,
+        vec![filter(
+            "name",
+            FilterOperator::DoesNotContain,
+            Some("row-01"),
+        )],
+    )
+    .await;
+    assert_eq!(
+        page_ids(&page),
+        expected_ids_matching(|n| !(10..=19).contains(&n))
+    );
+
+    let page = wide_page(
+        &explorer,
+        vec![filter("name", FilterOperator::EndsWith, Some("5"))],
+    )
+    .await;
+    assert_eq!(page_ids(&page), expected_ids_matching(|n| n % 10 == 5));
+
+    let page = wide_page(
+        &explorer,
+        vec![filter(
+            "name",
+            FilterOperator::MatchesRegex,
+            Some("row-01[0-9]"),
+        )],
+    )
+    .await;
+    assert_eq!(
+        page_ids(&page),
+        expected_ids_matching(|n| (10..=19).contains(&n))
+    );
+
+    let page = wide_page(
+        &explorer,
+        vec![filter2(
+            "id",
+            FilterOperator::Between,
+            Some("10"),
+            Some("20"),
+        )],
+    )
+    .await;
+    assert_eq!(page_ids(&page), (10..=20).collect::<Vec<_>>());
+
+    let page = wide_page(
+        &explorer,
+        vec![filter2(
+            "id",
+            FilterOperator::NotBetween,
+            Some("10"),
+            Some("20"),
+        )],
+    )
+    .await;
+    assert_eq!(
+        page_ids(&page),
+        expected_ids_matching(|n| !(10..=20).contains(&n))
+    );
+
+    let mut kitchen = browse(25);
+    kitchen.sort = Some(table_sort("id", SortDirection::Ascending));
+    kitchen.filters = vec![filter("flag", FilterOperator::IsTrue, None)];
+    let page = explorer
+        .fetch_page(FIXTURE_DB, "types_kitchen", &kitchen)
+        .await
+        .expect("is-true must run");
+    assert_eq!(page_ids(&page), [1, 3]);
+
+    kitchen.filters = vec![filter("short_text", FilterOperator::IsEmpty, None)];
+    let page = explorer
+        .fetch_page(FIXTURE_DB, "types_kitchen", &kitchen)
+        .await
+        .expect("is-empty must run");
+    assert_eq!(page_ids(&page), [3]);
+
+    kitchen.filters = vec![filter("doc", FilterOperator::HasJsonPath, Some("$.kind"))];
+    let page = explorer
+        .fetch_page(FIXTURE_DB, "types_kitchen", &kitchen)
+        .await
+        .expect("json path must run");
+    assert_eq!(page_ids(&page), [1]);
 }
 
 #[tokio::test]

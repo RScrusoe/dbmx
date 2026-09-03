@@ -772,6 +772,80 @@ final class ExplorerViewModelTests: XCTestCase {
         XCTAssertTrue(viewModel.filterRows.last?.isEnabled == true)
     }
 
+    func testChangingColumnReplacesAnIncompatibleOperator() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+
+        let row = try! XCTUnwrap(viewModel.filterRows.first)
+        viewModel.setFilterRowColumn(row.id, column: "email")
+        viewModel.setFilterRowOperator(row.id, operator: .matchesRegex)
+        viewModel.setFilterRowValue(row.id, value: "@example\\.com$")
+        viewModel.setFilterRowColumn(row.id, column: "id")
+
+        XCTAssertEqual(viewModel.filterRows.first?.operator, .equal)
+        XCTAssertEqual(viewModel.filterRows.first?.value, "")
+    }
+
+    func testBetweenRequiresAndSendsBothValues() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+
+        let row = try! XCTUnwrap(viewModel.filterRows.first)
+        viewModel.setFilterRowEnabled(row.id, enabled: true)
+        viewModel.setFilterRowOperator(row.id, operator: .between)
+        viewModel.setFilterRowValue(row.id, value: "10")
+        viewModel.applyFilters()
+        XCTAssertEqual(viewModel.filterValidationMessage, "Enter both range values.")
+
+        viewModel.setFilterRowSecondValue(row.id, value: "20")
+        viewModel.applyFilters()
+        await settle()
+        XCTAssertEqual(
+            client.browseRecorder.last?.filters,
+            [.init(column: "id", operator: .between, value: "10", secondValue: "20")]
+        )
+    }
+
+    func testNotBetweenSendsBothValuesAndSwitchingOperatorClearsSecondValue() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+
+        let row = try! XCTUnwrap(viewModel.filterRows.first)
+        viewModel.setFilterRowEnabled(row.id, enabled: true)
+        viewModel.setFilterRowOperator(row.id, operator: .notBetween)
+        viewModel.setFilterRowValue(row.id, value: "10")
+        viewModel.setFilterRowSecondValue(row.id, value: "20")
+        viewModel.applyFilters()
+        await settle()
+        XCTAssertEqual(
+            client.browseRecorder.last?.filters,
+            [.init(column: "id", operator: .notBetween, value: "10", secondValue: "20")]
+        )
+
+        viewModel.setFilterRowOperator(row.id, operator: .equal)
+        XCTAssertEqual(viewModel.filterRows.first?.secondValue, "")
+    }
+
+    func testIncompatibleOperatorIsRejectedWithActionableMessage() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+
+        let row = try! XCTUnwrap(viewModel.filterRows.first)
+        viewModel.setFilterRowEnabled(row.id, enabled: true)
+        viewModel.setFilterRowOperator(row.id, operator: .matchesRegex)
+        viewModel.setFilterRowValue(row.id, value: "row-.*")
+        viewModel.applyFilters()
+        XCTAssertEqual(viewModel.filterValidationMessage, "Choose an operator supported by this column.")
+    }
+
     func testRefreshAppliesLatestDraftFilterAndSortState() async {
         let client = makeClient()
         let viewModel = ExplorerViewModel(client: client)

@@ -1929,12 +1929,29 @@ fn decode_default_sort(value: &str) -> Result<TableSort, PersistenceError> {
 fn filter_operator_to_storage(value: FilterOperator) -> &'static str {
     match value {
         FilterOperator::Contains => "contains",
+        FilterOperator::DoesNotContain => "does_not_contain",
+        FilterOperator::StartsWith => "starts_with",
+        FilterOperator::DoesNotStartWith => "does_not_start_with",
+        FilterOperator::EndsWith => "ends_with",
+        FilterOperator::DoesNotEndWith => "does_not_end_with",
+        FilterOperator::MatchesRegex => "matches_regex",
+        FilterOperator::DoesNotMatchRegex => "does_not_match_regex",
         FilterOperator::Equal => "equal",
         FilterOperator::NotEqual => "not_equal",
         FilterOperator::GreaterThan => "greater_than",
         FilterOperator::GreaterOrEqual => "greater_or_equal",
         FilterOperator::LessThan => "less_than",
         FilterOperator::LessOrEqual => "less_or_equal",
+        FilterOperator::Between => "between",
+        FilterOperator::NotBetween => "not_between",
+        FilterOperator::IsEmpty => "is_empty",
+        FilterOperator::IsNotEmpty => "is_not_empty",
+        FilterOperator::IsTrue => "is_true",
+        FilterOperator::IsFalse => "is_false",
+        FilterOperator::JsonContains => "json_contains",
+        FilterOperator::JsonDoesNotContain => "json_does_not_contain",
+        FilterOperator::HasJsonPath => "has_json_path",
+        FilterOperator::DoesNotHaveJsonPath => "does_not_have_json_path",
         FilterOperator::IsNull => "is_null",
         FilterOperator::IsNotNull => "is_not_null",
     }
@@ -1943,12 +1960,29 @@ fn filter_operator_to_storage(value: FilterOperator) -> &'static str {
 fn filter_operator_from_storage(value: &str) -> Option<FilterOperator> {
     match value {
         "contains" => Some(FilterOperator::Contains),
+        "does_not_contain" => Some(FilterOperator::DoesNotContain),
+        "starts_with" => Some(FilterOperator::StartsWith),
+        "does_not_start_with" => Some(FilterOperator::DoesNotStartWith),
+        "ends_with" => Some(FilterOperator::EndsWith),
+        "does_not_end_with" => Some(FilterOperator::DoesNotEndWith),
+        "matches_regex" => Some(FilterOperator::MatchesRegex),
+        "does_not_match_regex" => Some(FilterOperator::DoesNotMatchRegex),
         "equal" => Some(FilterOperator::Equal),
         "not_equal" => Some(FilterOperator::NotEqual),
         "greater_than" => Some(FilterOperator::GreaterThan),
         "greater_or_equal" => Some(FilterOperator::GreaterOrEqual),
         "less_than" => Some(FilterOperator::LessThan),
         "less_or_equal" => Some(FilterOperator::LessOrEqual),
+        "between" => Some(FilterOperator::Between),
+        "not_between" => Some(FilterOperator::NotBetween),
+        "is_empty" => Some(FilterOperator::IsEmpty),
+        "is_not_empty" => Some(FilterOperator::IsNotEmpty),
+        "is_true" => Some(FilterOperator::IsTrue),
+        "is_false" => Some(FilterOperator::IsFalse),
+        "json_contains" => Some(FilterOperator::JsonContains),
+        "json_does_not_contain" => Some(FilterOperator::JsonDoesNotContain),
+        "has_json_path" => Some(FilterOperator::HasJsonPath),
+        "does_not_have_json_path" => Some(FilterOperator::DoesNotHaveJsonPath),
         "is_null" => Some(FilterOperator::IsNull),
         "is_not_null" => Some(FilterOperator::IsNotNull),
         _ => None,
@@ -1967,6 +2001,11 @@ fn encode_table_filters(filters: &[TableFilter]) -> String {
         push_json_string(&mut json, filter_operator_to_storage(filter.operator));
         json.push_str(",\"value\":");
         match &filter.value {
+            Some(value) => push_json_string(&mut json, value),
+            None => json.push_str("null"),
+        }
+        json.push_str(",\"second_value\":");
+        match &filter.second_value {
             Some(value) => push_json_string(&mut json, value),
             None => json.push_str("null"),
         }
@@ -2012,6 +2051,7 @@ fn parse_table_filters(json: &str) -> Result<Vec<TableFilter>, JsonSyntaxError> 
         let mut column = None;
         let mut operator = None;
         let mut value = None;
+        let mut second_value = None;
         loop {
             let key = reader.read_string()?;
             reader.expect(':')?;
@@ -2019,6 +2059,7 @@ fn parse_table_filters(json: &str) -> Result<Vec<TableFilter>, JsonSyntaxError> 
                 "column" => column = Some(reader.read_string()?),
                 "operator" => operator = Some(reader.read_string()?),
                 "value" => value = reader.read_string_or_null()?,
+                "second_value" => second_value = reader.read_string_or_null()?,
                 _ => return Err(JsonSyntaxError),
             }
             match reader.peek_non_whitespace() {
@@ -2034,6 +2075,7 @@ fn parse_table_filters(json: &str) -> Result<Vec<TableFilter>, JsonSyntaxError> 
             column,
             operator: filter_operator_from_storage(&operator).ok_or(JsonSyntaxError)?,
             value,
+            second_value,
         });
         match reader.peek_non_whitespace() {
             Some(',') => reader.advance(),
@@ -3289,6 +3331,7 @@ mod tests {
             column: column.to_owned(),
             operator,
             value: value.map(str::to_owned),
+            second_value: None,
         }
     }
 
@@ -4155,6 +4198,18 @@ mod tests {
             browse_filter("amount", FilterOperator::GreaterOrEqual, Some("100")),
             browse_filter("amount", FilterOperator::LessThan, Some("100")),
             browse_filter("amount", FilterOperator::LessOrEqual, Some("100")),
+            TableFilter {
+                column: "amount".to_owned(),
+                operator: FilterOperator::Between,
+                value: Some("100".to_owned()),
+                second_value: Some("200".to_owned()),
+            },
+            TableFilter {
+                column: "amount".to_owned(),
+                operator: FilterOperator::NotBetween,
+                value: Some("100".to_owned()),
+                second_value: Some("200".to_owned()),
+            },
             browse_filter("deleted_at", FilterOperator::IsNull, None),
             browse_filter("updated_at", FilterOperator::IsNotNull, None),
             browse_filter(
@@ -4171,8 +4226,14 @@ mod tests {
             encode_table_filters(&[browse_filter("a\u{1}b", FilterOperator::Equal, None)]);
         assert_eq!(
             encoded,
-            "[{\"column\":\"a\\u0001b\",\"operator\":\"equal\",\"value\":null}]"
+            "[{\"column\":\"a\\u0001b\",\"operator\":\"equal\",\"value\":null,\"second_value\":null}]"
         );
+
+        let old = parse_table_filters(
+            "[{\"column\":\"amount\",\"operator\":\"between\",\"value\":\"100\"}]",
+        )
+        .expect("old filters without a second value remain readable");
+        assert_eq!(old[0].second_value, None);
     }
 
     #[test]
@@ -4462,12 +4523,32 @@ mod tests {
         }
         let operators = [
             (FilterOperator::Contains, "contains"),
+            (FilterOperator::DoesNotContain, "does_not_contain"),
+            (FilterOperator::StartsWith, "starts_with"),
+            (FilterOperator::DoesNotStartWith, "does_not_start_with"),
+            (FilterOperator::EndsWith, "ends_with"),
+            (FilterOperator::DoesNotEndWith, "does_not_end_with"),
+            (FilterOperator::MatchesRegex, "matches_regex"),
+            (FilterOperator::DoesNotMatchRegex, "does_not_match_regex"),
             (FilterOperator::Equal, "equal"),
             (FilterOperator::NotEqual, "not_equal"),
             (FilterOperator::GreaterThan, "greater_than"),
             (FilterOperator::GreaterOrEqual, "greater_or_equal"),
             (FilterOperator::LessThan, "less_than"),
             (FilterOperator::LessOrEqual, "less_or_equal"),
+            (FilterOperator::Between, "between"),
+            (FilterOperator::NotBetween, "not_between"),
+            (FilterOperator::IsEmpty, "is_empty"),
+            (FilterOperator::IsNotEmpty, "is_not_empty"),
+            (FilterOperator::IsTrue, "is_true"),
+            (FilterOperator::IsFalse, "is_false"),
+            (FilterOperator::JsonContains, "json_contains"),
+            (FilterOperator::JsonDoesNotContain, "json_does_not_contain"),
+            (FilterOperator::HasJsonPath, "has_json_path"),
+            (
+                FilterOperator::DoesNotHaveJsonPath,
+                "does_not_have_json_path",
+            ),
             (FilterOperator::IsNull, "is_null"),
             (FilterOperator::IsNotNull, "is_not_null"),
         ];

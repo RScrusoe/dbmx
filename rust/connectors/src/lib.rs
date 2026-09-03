@@ -8,7 +8,7 @@ use std::{
 use futures_util::StreamExt;
 use my_dbms_domain::{
     AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator, QueryRequest,
-    SortDirection, TableBrowseRequest, TableSort, TlsMode,
+    SortDirection, TableBrowseRequest, TableFilter, TableSort, TlsMode,
 };
 use sqlx::{
     mysql::{
@@ -1367,19 +1367,44 @@ fn validate_page_request(request: &TableBrowseRequest) -> Result<(), ConnectorEr
         let value_too_long = filter
             .value
             .as_ref()
-            .is_some_and(|value| value.chars().count() > MAX_FILTER_CHARACTERS);
+            .is_some_and(|value| value.chars().count() > MAX_FILTER_CHARACTERS)
+            || filter
+                .second_value
+                .as_ref()
+                .is_some_and(|value| value.chars().count() > MAX_FILTER_CHARACTERS);
         if value_too_long {
             return Err(ConnectorError::InvalidBrowseRequest);
         }
         let value_shape_is_valid = match filter.operator {
             FilterOperator::Contains
+            | FilterOperator::DoesNotContain
+            | FilterOperator::StartsWith
+            | FilterOperator::DoesNotStartWith
+            | FilterOperator::EndsWith
+            | FilterOperator::DoesNotEndWith
+            | FilterOperator::MatchesRegex
+            | FilterOperator::DoesNotMatchRegex
             | FilterOperator::Equal
             | FilterOperator::NotEqual
             | FilterOperator::GreaterThan
             | FilterOperator::GreaterOrEqual
             | FilterOperator::LessThan
-            | FilterOperator::LessOrEqual => filter.value.is_some(),
-            FilterOperator::IsNull | FilterOperator::IsNotNull => filter.value.is_none(),
+            | FilterOperator::LessOrEqual
+            | FilterOperator::JsonContains
+            | FilterOperator::JsonDoesNotContain
+            | FilterOperator::HasJsonPath
+            | FilterOperator::DoesNotHaveJsonPath => {
+                filter.value.is_some() && filter.second_value.is_none()
+            }
+            FilterOperator::Between | FilterOperator::NotBetween => {
+                filter.value.is_some() && filter.second_value.is_some()
+            }
+            FilterOperator::IsEmpty
+            | FilterOperator::IsNotEmpty
+            | FilterOperator::IsTrue
+            | FilterOperator::IsFalse
+            | FilterOperator::IsNull
+            | FilterOperator::IsNotNull => filter.value.is_none() && filter.second_value.is_none(),
         };
         if !value_shape_is_valid {
             return Err(ConnectorError::InvalidBrowseRequest);
@@ -1867,46 +1892,15 @@ fn build_page_query<'a>(
         quote_identifier(database),
         quote_identifier(table)
     );
-    let mut filter_values = Vec::with_capacity(request.filters.len());
+    let mut filter_values = Vec::with_capacity(request.filters.len() * 2);
     let mut conditions = Vec::with_capacity(request.filters.len());
     for filter in &request.filters {
         let column = validated_column(columns, &filter.column)?;
+        if !filter_operator_supports_column(filter.operator, &column.data_type) {
+            return Err(ConnectorError::InvalidBrowseRequest);
+        }
         let quoted = quote_identifier(&column.name);
-        // Ordered comparisons deliberately compare the column natively
-        // (never `CAST(col AS CHAR)`) so a numeric/date/time column keeps
-        // both its comparison semantics and, when indexed, its index.
-        let condition = match filter.operator {
-            FilterOperator::Contains => {
-                filter_values.push(filter.value.as_deref().unwrap_or_default());
-                format!("LOCATE(?, {quoted}) > 0")
-            }
-            FilterOperator::Equal => {
-                filter_values.push(filter.value.as_deref().unwrap_or_default());
-                format!("{quoted} = ?")
-            }
-            FilterOperator::NotEqual => {
-                filter_values.push(filter.value.as_deref().unwrap_or_default());
-                format!("{quoted} <> ?")
-            }
-            FilterOperator::GreaterThan => {
-                filter_values.push(filter.value.as_deref().unwrap_or_default());
-                format!("{quoted} > ?")
-            }
-            FilterOperator::GreaterOrEqual => {
-                filter_values.push(filter.value.as_deref().unwrap_or_default());
-                format!("{quoted} >= ?")
-            }
-            FilterOperator::LessThan => {
-                filter_values.push(filter.value.as_deref().unwrap_or_default());
-                format!("{quoted} < ?")
-            }
-            FilterOperator::LessOrEqual => {
-                filter_values.push(filter.value.as_deref().unwrap_or_default());
-                format!("{quoted} <= ?")
-            }
-            FilterOperator::IsNull => format!("{quoted} IS NULL"),
-            FilterOperator::IsNotNull => format!("{quoted} IS NOT NULL"),
-        };
+        let condition = filter_predicate(filter, &quoted, &mut filter_values);
         conditions.push(condition);
     }
     if !conditions.is_empty() {
@@ -1938,6 +1932,127 @@ fn build_page_query<'a>(
         filter_values,
         effective_sort,
     })
+}
+
+fn filter_operator_supports_column(operator: FilterOperator, data_type: &str) -> bool {
+    let kind = mysql_column_kind(data_type);
+    match operator {
+        FilterOperator::Contains
+        | FilterOperator::DoesNotContain
+        | FilterOperator::StartsWith
+        | FilterOperator::DoesNotStartWith
+        | FilterOperator::EndsWith
+        | FilterOperator::DoesNotEndWith
+        | FilterOperator::MatchesRegex
+        | FilterOperator::DoesNotMatchRegex
+        | FilterOperator::IsEmpty
+        | FilterOperator::IsNotEmpty => kind == ColumnKind::Text,
+        FilterOperator::IsTrue | FilterOperator::IsFalse => kind == ColumnKind::Boolean,
+        FilterOperator::JsonContains
+        | FilterOperator::JsonDoesNotContain
+        | FilterOperator::HasJsonPath
+        | FilterOperator::DoesNotHaveJsonPath => kind == ColumnKind::Json,
+        _ => true,
+    }
+}
+
+/// Builds one parameterized predicate. Ordered comparisons intentionally keep
+/// the native column expression so `MySQL` retains its type and index semantics.
+fn filter_predicate<'a>(
+    filter: &'a TableFilter,
+    quoted: &str,
+    filter_values: &mut Vec<&'a str>,
+) -> String {
+    let value = filter.value.as_deref().unwrap_or_default();
+    match filter.operator {
+        FilterOperator::Contains | FilterOperator::DoesNotContain => {
+            filter_values.push(value);
+            let comparison = if filter.operator == FilterOperator::Contains {
+                "> 0"
+            } else {
+                "= 0"
+            };
+            format!("LOCATE(?, {quoted}) {comparison}")
+        }
+        FilterOperator::StartsWith | FilterOperator::DoesNotStartWith => {
+            filter_values.extend([value, value]);
+            let comparison = if filter.operator == FilterOperator::StartsWith {
+                "="
+            } else {
+                "<>"
+            };
+            format!("LEFT({quoted}, CHAR_LENGTH(?)) {comparison} ?")
+        }
+        FilterOperator::EndsWith | FilterOperator::DoesNotEndWith => {
+            filter_values.extend([value, value]);
+            let comparison = if filter.operator == FilterOperator::EndsWith {
+                "="
+            } else {
+                "<>"
+            };
+            format!("RIGHT({quoted}, CHAR_LENGTH(?)) {comparison} ?")
+        }
+        FilterOperator::MatchesRegex | FilterOperator::DoesNotMatchRegex => {
+            filter_values.push(value);
+            let prefix = if filter.operator == FilterOperator::MatchesRegex {
+                ""
+            } else {
+                "NOT "
+            };
+            format!("{prefix}REGEXP_LIKE({quoted}, ?)")
+        }
+        FilterOperator::Equal
+        | FilterOperator::NotEqual
+        | FilterOperator::GreaterThan
+        | FilterOperator::GreaterOrEqual
+        | FilterOperator::LessThan
+        | FilterOperator::LessOrEqual => {
+            filter_values.push(value);
+            let comparison = match filter.operator {
+                FilterOperator::Equal => "=",
+                FilterOperator::NotEqual => "<>",
+                FilterOperator::GreaterThan => ">",
+                FilterOperator::GreaterOrEqual => ">=",
+                FilterOperator::LessThan => "<",
+                FilterOperator::LessOrEqual => "<=",
+                _ => unreachable!("grouped ordered filter operator"),
+            };
+            format!("{quoted} {comparison} ?")
+        }
+        FilterOperator::Between | FilterOperator::NotBetween => {
+            filter_values.extend([value, filter.second_value.as_deref().unwrap_or_default()]);
+            let negation = if filter.operator == FilterOperator::Between {
+                ""
+            } else {
+                "NOT "
+            };
+            format!("{quoted} {negation}BETWEEN ? AND ?")
+        }
+        FilterOperator::IsEmpty => format!("CAST({quoted} AS CHAR) = ''"),
+        FilterOperator::IsNotEmpty => format!("CAST({quoted} AS CHAR) <> ''"),
+        FilterOperator::IsTrue => format!("{quoted} IS TRUE"),
+        FilterOperator::IsFalse => format!("{quoted} IS FALSE"),
+        FilterOperator::JsonContains | FilterOperator::JsonDoesNotContain => {
+            filter_values.push(value);
+            let prefix = if filter.operator == FilterOperator::JsonContains {
+                ""
+            } else {
+                "NOT "
+            };
+            format!("{prefix}JSON_CONTAINS({quoted}, CAST(? AS JSON))")
+        }
+        FilterOperator::HasJsonPath | FilterOperator::DoesNotHaveJsonPath => {
+            filter_values.push(value);
+            let prefix = if filter.operator == FilterOperator::HasJsonPath {
+                ""
+            } else {
+                "NOT "
+            };
+            format!("{prefix}JSON_CONTAINS_PATH({quoted}, 'one', ?)")
+        }
+        FilterOperator::IsNull => format!("{quoted} IS NULL"),
+        FilterOperator::IsNotNull => format!("{quoted} IS NOT NULL"),
+    }
 }
 
 fn decode_rows(
@@ -2828,6 +2943,7 @@ mod tests {
                 column: "display`name".to_owned(),
                 operator: FilterOperator::Contains,
                 value: Some("needle' OR 1=1".to_owned()),
+                second_value: None,
             }],
             default_sort: None,
         };
@@ -3031,11 +3147,13 @@ mod tests {
                     column: "id".to_owned(),
                     operator: FilterOperator::GreaterThan,
                     value: Some("10".to_owned()),
+                    second_value: None,
                 },
                 TableFilter {
                     column: "display`name".to_owned(),
                     operator: FilterOperator::Contains,
                     value: Some("needle".to_owned()),
+                    second_value: None,
                 },
             ],
             default_sort: None,
@@ -3240,6 +3358,7 @@ mod tests {
                     column: "id".to_owned(),
                     operator,
                     value: value.map(ToOwned::to_owned),
+                    second_value: None,
                 }],
                 default_sort: None,
             };
@@ -3247,6 +3366,318 @@ mod tests {
                 .expect("valid filter should build");
             assert!(plan.sql.contains(fragment));
             assert_eq!(plan.filter_values, value.into_iter().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn advanced_filters_bind_values_and_enforce_column_kinds() {
+        let mut typed_columns = columns();
+        typed_columns.extend([
+            ColumnDescription {
+                name: "active".to_owned(),
+                data_type: "boolean".to_owned(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "payload".to_owned(),
+                data_type: "json".to_owned(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ]);
+        let plan_for = |column: &str,
+                        operator: FilterOperator,
+                        value: Option<&str>,
+                        second_value: Option<&str>| {
+            build_page_query(
+                "tenant",
+                "people",
+                &typed_columns,
+                &TableBrowseRequest {
+                    offset: 0,
+                    page_size: 25,
+                    sort: None,
+                    filters: vec![TableFilter {
+                        column: column.to_owned(),
+                        operator,
+                        value: value.map(str::to_owned),
+                        second_value: second_value.map(str::to_owned),
+                    }],
+                    default_sort: None,
+                },
+                "`id`",
+            )
+            .map(|plan| {
+                (
+                    plan.sql,
+                    plan.filter_values
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                )
+            })
+        };
+
+        let contains = plan_for(
+            "display`name",
+            FilterOperator::DoesNotContain,
+            Some("?"),
+            None,
+        )
+        .expect("text filter builds");
+        assert!(contains.0.contains("LOCATE(?, `display``name`) = 0"));
+        assert_eq!(contains.1, vec!["?"]);
+        let starts = plan_for("display`name", FilterOperator::StartsWith, Some("ab"), None)
+            .expect("starts-with builds");
+        assert!(starts
+            .0
+            .contains("LEFT(`display``name`, CHAR_LENGTH(?)) = ?"));
+        assert_eq!(starts.1, vec!["ab", "ab"]);
+        let ends = plan_for(
+            "display`name",
+            FilterOperator::DoesNotEndWith,
+            Some("z"),
+            None,
+        )
+        .expect("ends-with builds");
+        assert!(ends
+            .0
+            .contains("RIGHT(`display``name`, CHAR_LENGTH(?)) <> ?"));
+        assert_eq!(ends.1, vec!["z", "z"]);
+        for (operator, fragment, bound_values) in [
+            (
+                FilterOperator::DoesNotStartWith,
+                "LEFT(`display``name`, CHAR_LENGTH(?)) <> ?",
+                2,
+            ),
+            (
+                FilterOperator::EndsWith,
+                "RIGHT(`display``name`, CHAR_LENGTH(?)) = ?",
+                2,
+            ),
+            (
+                FilterOperator::MatchesRegex,
+                "REGEXP_LIKE(`display``name`, ?)",
+                1,
+            ),
+            (
+                FilterOperator::DoesNotMatchRegex,
+                "NOT REGEXP_LIKE(`display``name`, ?)",
+                1,
+            ),
+        ] {
+            let plan = plan_for("display`name", operator, Some("needle"), None)
+                .expect("text operator builds");
+            assert!(plan.0.contains(fragment));
+            assert_eq!(plan.1.len(), bound_values);
+        }
+        for (operator, fragment) in [
+            (
+                FilterOperator::IsEmpty,
+                "CAST(`display``name` AS CHAR) = ''",
+            ),
+            (
+                FilterOperator::IsNotEmpty,
+                "CAST(`display``name` AS CHAR) <> ''",
+            ),
+        ] {
+            assert!(plan_for("display`name", operator, None, None)
+                .expect("empty text operator builds")
+                .0
+                .contains(fragment));
+        }
+        let between = plan_for("id", FilterOperator::Between, Some("10"), Some("20"))
+            .expect("native range builds");
+        assert!(between.0.contains("`id` BETWEEN ? AND ?"));
+        assert_eq!(between.1, vec!["10", "20"]);
+        assert!(
+            plan_for("id", FilterOperator::NotBetween, Some("10"), Some("20"))
+                .expect("native negative range builds")
+                .0
+                .contains("`id` NOT BETWEEN ? AND ?")
+        );
+        let json = plan_for(
+            "payload",
+            FilterOperator::JsonContains,
+            Some("{\"x\":1}"),
+            None,
+        )
+        .expect("JSON filter builds");
+        assert!(json.0.contains("JSON_CONTAINS(`payload`, CAST(? AS JSON))"));
+        assert_eq!(json.1, vec!["{\"x\":1}"]);
+        for (operator, fragment) in [
+            (
+                FilterOperator::JsonDoesNotContain,
+                "NOT JSON_CONTAINS(`payload`, CAST(? AS JSON))",
+            ),
+            (
+                FilterOperator::HasJsonPath,
+                "JSON_CONTAINS_PATH(`payload`, 'one', ?)",
+            ),
+            (
+                FilterOperator::DoesNotHaveJsonPath,
+                "NOT JSON_CONTAINS_PATH(`payload`, 'one', ?)",
+            ),
+        ] {
+            assert!(plan_for("payload", operator, Some("$.x"), None)
+                .expect("JSON operator builds")
+                .0
+                .contains(fragment));
+        }
+        assert!(plan_for("active", FilterOperator::IsTrue, None, None)
+            .expect("boolean filter builds")
+            .0
+            .contains("`active` IS TRUE"));
+        assert!(plan_for("active", FilterOperator::IsFalse, None, None)
+            .expect("boolean negative filter builds")
+            .0
+            .contains("`active` IS FALSE"));
+
+        assert!(matches!(
+            plan_for("id", FilterOperator::Contains, Some("1"), None),
+            Err(ConnectorError::InvalidBrowseRequest)
+        ));
+        assert!(matches!(
+            plan_for("display`name", FilterOperator::IsTrue, None, None),
+            Err(ConnectorError::InvalidBrowseRequest)
+        ));
+        assert!(matches!(
+            plan_for("id", FilterOperator::Between, Some("1"), None),
+            Err(ConnectorError::InvalidBrowseRequest)
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn advanced_filter_shapes_caps_and_kind_matrix_are_rejected() {
+        let shape = |operator: FilterOperator, value: Option<&str>, second_value: Option<&str>| {
+            let mut invalid = request(25);
+            invalid.filters = vec![TableFilter {
+                column: "id".to_owned(),
+                operator,
+                value: value.map(str::to_owned),
+                second_value: second_value.map(str::to_owned),
+            }];
+            validate_page_request(&invalid)
+        };
+        for operator in [
+            FilterOperator::DoesNotContain,
+            FilterOperator::StartsWith,
+            FilterOperator::DoesNotStartWith,
+            FilterOperator::EndsWith,
+            FilterOperator::DoesNotEndWith,
+            FilterOperator::MatchesRegex,
+            FilterOperator::DoesNotMatchRegex,
+            FilterOperator::JsonContains,
+            FilterOperator::JsonDoesNotContain,
+            FilterOperator::HasJsonPath,
+            FilterOperator::DoesNotHaveJsonPath,
+        ] {
+            assert_eq!(
+                shape(operator, None, None),
+                Err(ConnectorError::InvalidBrowseRequest),
+                "{operator:?} requires a value"
+            );
+            assert_eq!(
+                shape(operator, Some("x"), Some("y")),
+                Err(ConnectorError::InvalidBrowseRequest),
+                "{operator:?} rejects a second value"
+            );
+        }
+        for operator in [
+            FilterOperator::IsEmpty,
+            FilterOperator::IsNotEmpty,
+            FilterOperator::IsTrue,
+            FilterOperator::IsFalse,
+        ] {
+            assert_eq!(
+                shape(operator, Some("x"), None),
+                Err(ConnectorError::InvalidBrowseRequest),
+                "{operator:?} takes no value"
+            );
+            assert_eq!(
+                shape(operator, None, Some("y")),
+                Err(ConnectorError::InvalidBrowseRequest),
+                "{operator:?} rejects a second value"
+            );
+        }
+        assert_eq!(
+            shape(FilterOperator::Between, Some("1"), None),
+            Err(ConnectorError::InvalidBrowseRequest)
+        );
+        assert_eq!(
+            shape(FilterOperator::NotBetween, None, Some("2")),
+            Err(ConnectorError::InvalidBrowseRequest)
+        );
+        assert_eq!(
+            shape(FilterOperator::Equal, Some("1"), Some("2")),
+            Err(ConnectorError::InvalidBrowseRequest)
+        );
+        let mut overlong = request(25);
+        overlong.filters = vec![TableFilter {
+            column: "id".to_owned(),
+            operator: FilterOperator::Between,
+            value: Some("1".to_owned()),
+            second_value: Some("x".repeat(super::MAX_FILTER_CHARACTERS + 1)),
+        }];
+        assert_eq!(
+            validate_page_request(&overlong),
+            Err(ConnectorError::InvalidBrowseRequest)
+        );
+
+        let mut typed_columns = columns();
+        typed_columns.extend([
+            ColumnDescription {
+                name: "active".to_owned(),
+                data_type: "tinyint(1)".to_owned(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "payload".to_owned(),
+                data_type: "json".to_owned(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ]);
+        let mismatched = [
+            (FilterOperator::StartsWith, "id"),
+            (FilterOperator::EndsWith, "id"),
+            (FilterOperator::MatchesRegex, "id"),
+            (FilterOperator::IsEmpty, "id"),
+            (FilterOperator::JsonContains, "display`name"),
+            (FilterOperator::HasJsonPath, "id"),
+            (FilterOperator::IsTrue, "display`name"),
+            (FilterOperator::IsFalse, "id"),
+        ];
+        for (operator, column) in mismatched {
+            let unknown = TableBrowseRequest {
+                offset: 0,
+                page_size: 25,
+                sort: None,
+                filters: vec![TableFilter {
+                    column: column.to_owned(),
+                    operator,
+                    value: match operator {
+                        FilterOperator::IsTrue
+                        | FilterOperator::IsFalse
+                        | FilterOperator::IsEmpty => None,
+                        _ => Some("x".to_owned()),
+                    },
+                    second_value: None,
+                }],
+                default_sort: None,
+            };
+            assert!(
+                build_page_query("tenant", "people", &typed_columns, &unknown, "`id`").is_err(),
+                "{operator:?} on {column} must be rejected"
+            );
         }
     }
 
@@ -3278,6 +3709,7 @@ mod tests {
                 column: "id".to_owned(),
                 operator,
                 value,
+                second_value: None,
             }];
             assert_eq!(
                 validate_page_request(&invalid),
@@ -3587,6 +4019,7 @@ mod tests {
                             column: page.columns[0].name.clone(),
                             operator: FilterOperator::IsNotNull,
                             value: None,
+                            second_value: None,
                         }],
                         default_sort: None,
                     },
@@ -3681,6 +4114,7 @@ mod tests {
             column: "ghost".to_owned(),
             operator: FilterOperator::Equal,
             value: Some("1".to_owned()),
+            second_value: None,
         }];
         assert!(matches!(
             build_page_query("tenant", "people", &columns(), &unknown_filter, "`id`"),
@@ -3695,6 +4129,7 @@ mod tests {
             column: "id".to_owned(),
             operator: FilterOperator::GreaterOrEqual,
             value: Some("42".to_owned()),
+            second_value: None,
         }];
         let plan = build_page_query("tenant", "people", &columns(), &ordered, "`id`")
             .expect("ordered filter should build");
@@ -4153,6 +4588,7 @@ mod tests {
             column: "id".to_owned(),
             operator: FilterOperator::Contains,
             value: Some("\u{1F600}".repeat(super::MAX_FILTER_CHARACTERS)),
+            second_value: None,
         }];
         assert!(validate_page_request(&request).is_ok());
         request.filters[0].value = Some("x".repeat(super::MAX_FILTER_CHARACTERS));

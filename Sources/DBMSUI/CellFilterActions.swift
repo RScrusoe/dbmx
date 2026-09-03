@@ -7,13 +7,40 @@ import Foundation
 /// possibly truncated display preview — so resolution of complete values is
 /// part of the action flow rather than menu construction.
 public enum CellFilterActions {
-    /// Operators offered for a column, respecting its type-scoped set.
-    /// Ordered columns exclude the text-only `contains` operator.
     public static func availableOperators(for column: ExplorerColumn?) -> [ExplorerTableFilterOperator] {
-        guard isOrdered(column) else {
-            return [.equal, .notEqual, .contains]
+        guard let column else { return [.equal, .notEqual, .isNull, .isNotNull] }
+        let nulls: [ExplorerTableFilterOperator] = column.isNullable ? [.isNull, .isNotNull] : []
+        let type = column.type.lowercased()
+        if type == "bool" || type == "boolean" || type.hasPrefix("tinyint(1)") {
+            return [.isTrue, .isFalse, .equal, .notEqual] + nulls
         }
-        return [.equal, .notEqual]
+        if type == "json" {
+            return [.jsonContains, .jsonDoesNotContain, .hasJsonPath, .doesNotHaveJsonPath, .equal, .notEqual] + nulls
+        }
+        if ["int", "decimal", "numeric", "float", "double", "real", "date", "time", "year", "bit"]
+            .contains(where: type.contains) {
+            return [.equal, .notEqual, .greaterThan, .greaterOrEqual, .lessThan, .lessOrEqual, .between, .notBetween] + nulls
+        }
+        if ["binary", "blob", "geometry", "point", "linestring", "polygon"]
+            .contains(where: type.contains) {
+            return [.equal, .notEqual] + nulls
+        }
+        return [
+            .contains, .doesNotContain,
+            .startsWith, .doesNotStartWith,
+            .endsWith, .doesNotEndWith,
+            .equal, .notEqual,
+            .matchesRegex, .doesNotMatchRegex,
+            .isEmpty, .isNotEmpty,
+        ] + nulls
+    }
+
+    public static func cellValueOperators(for column: ExplorerColumn?) -> [ExplorerTableFilterOperator] {
+        availableOperators(for: column).filter { $0.requiresValue && !$0.requiresSecondValue }
+    }
+
+    public static func defaultOperator(for column: ExplorerColumn?) -> ExplorerTableFilterOperator {
+        availableOperators(for: column).first ?? .equal
     }
 
     /// Builds the filter-row mutation for one clicked cell. Returns nil when
@@ -26,7 +53,7 @@ public enum CellFilterActions {
     ) -> CellFilterRowAction? {
         guard let column else { return nil }
         switch chosenOperator {
-        case .isNull, .isNotNull:
+        case .isNull, .isNotNull, .isEmpty, .isNotEmpty, .isTrue, .isFalse:
             return CellFilterRowAction(
                 column: column.name,
                 operator: chosenOperator,
@@ -63,11 +90,6 @@ public enum CellFilterActions {
             .replacingOccurrences(of: "'", with: "''") + "'"
     }
 
-    private static func isOrdered(_ column: ExplorerColumn?) -> Bool {
-        guard let type = column?.type.lowercased() else { return false }
-        return ["int", "decimal", "numeric", "float", "double", "date", "time", "year"]
-            .contains { type.contains($0) }
-    }
 }
 
 /// One append-only filter-row request produced by a cell action. The caller

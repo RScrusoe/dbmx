@@ -1459,7 +1459,8 @@ private func tableBrowseInput(_ request: ExplorerTableBrowseRequest) -> TableBro
             TableFilterInput(
                 column: $0.column,
                 operator: tableFilterOperator($0.operator),
-                value: $0.operator.requiresValue ? $0.value : nil
+                value: $0.operator.requiresValue ? $0.value : nil,
+                secondValue: $0.operator.requiresSecondValue ? $0.secondValue : nil
             )
         },
         defaultSort: nil
@@ -1472,7 +1473,8 @@ private func explorerTableBrowsePreference(_ record: TableBrowsePreferenceRecord
             ExplorerTableFilter(
                 column: $0.column,
                 operator: explorerFilterOperator($0.operator),
-                value: $0.value
+                value: $0.value,
+                secondValue: $0.secondValue
             )
         },
         sort: record.sort.map {
@@ -1487,7 +1489,8 @@ private func tableBrowsePreferenceInput(_ preference: ExplorerTableBrowsePrefere
             TableFilterInput(
                 column: $0.column,
                 operator: tableFilterOperator($0.operator),
-                value: $0.operator.requiresValue ? $0.value : nil
+                value: $0.operator.requiresValue ? $0.value : nil,
+                secondValue: $0.operator.requiresSecondValue ? $0.secondValue : nil
             )
         },
         sort: preference.sort.map {
@@ -1529,7 +1532,8 @@ private func explorerTableBrowseRequest(_ input: TableBrowseInput) -> ExplorerTa
             ExplorerTableFilter(
                 column: $0.column,
                 operator: explorerFilterOperator($0.operator),
-                value: $0.value
+                value: $0.value,
+                secondValue: $0.secondValue
             )
         }
     )
@@ -1554,12 +1558,29 @@ private func explorerSortDirection(_ value: TableSortDirection) -> ExplorerTable
 private func explorerFilterOperator(_ value: TableFilterOperator) -> ExplorerTableFilterOperator {
     switch value {
     case .contains: .contains
+    case .doesNotContain: .doesNotContain
+    case .startsWith: .startsWith
+    case .doesNotStartWith: .doesNotStartWith
+    case .endsWith: .endsWith
+    case .doesNotEndWith: .doesNotEndWith
+    case .matchesRegex: .matchesRegex
+    case .doesNotMatchRegex: .doesNotMatchRegex
     case .equal: .equal
     case .notEqual: .notEqual
     case .greaterThan: .greaterThan
     case .greaterOrEqual: .greaterOrEqual
     case .lessThan: .lessThan
     case .lessOrEqual: .lessOrEqual
+    case .between: .between
+    case .notBetween: .notBetween
+    case .isEmpty: .isEmpty
+    case .isNotEmpty: .isNotEmpty
+    case .isTrue: .isTrue
+    case .isFalse: .isFalse
+    case .jsonContains: .jsonContains
+    case .jsonDoesNotContain: .jsonDoesNotContain
+    case .hasJsonPath: .hasJsonPath
+    case .doesNotHaveJsonPath: .doesNotHaveJsonPath
     case .isNull: .isNull
     case .isNotNull: .isNotNull
     }
@@ -1584,12 +1605,29 @@ private func tableSortDirection(_ value: ExplorerTableSortDirection) -> TableSor
 private func tableFilterOperator(_ value: ExplorerTableFilterOperator) -> TableFilterOperator {
     switch value {
     case .contains: .contains
+    case .doesNotContain: .doesNotContain
+    case .startsWith: .startsWith
+    case .doesNotStartWith: .doesNotStartWith
+    case .endsWith: .endsWith
+    case .doesNotEndWith: .doesNotEndWith
+    case .matchesRegex: .matchesRegex
+    case .doesNotMatchRegex: .doesNotMatchRegex
     case .equal: .equal
     case .notEqual: .notEqual
     case .greaterThan: .greaterThan
     case .greaterOrEqual: .greaterOrEqual
     case .lessThan: .lessThan
     case .lessOrEqual: .lessOrEqual
+    case .between: .between
+    case .notBetween: .notBetween
+    case .isEmpty: .isEmpty
+    case .isNotEmpty: .isNotEmpty
+    case .isTrue: .isTrue
+    case .isFalse: .isFalse
+    case .jsonContains: .jsonContains
+    case .jsonDoesNotContain: .jsonDoesNotContain
+    case .hasJsonPath: .hasJsonPath
+    case .doesNotHaveJsonPath: .doesNotHaveJsonPath
     case .isNull: .isNull
     case .isNotNull: .isNotNull
     }

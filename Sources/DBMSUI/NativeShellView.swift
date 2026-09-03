@@ -1961,7 +1961,7 @@ public struct NativeShellView: View {
             addCellFilterItem(to: menu, row: row, column: column, title: "Filter: Is null", action: .isNull)
             addCellFilterItem(to: menu, row: row, column: column, title: "Filter: Is not null", action: .isNotNull)
         } else {
-            for filterOperator in CellFilterActions.availableOperators(for: explorerColumn) {
+            for filterOperator in CellFilterActions.cellValueOperators(for: explorerColumn) {
                 let title: String
                 switch filterOperator {
                 case .equal: title = "Filter = this value"
@@ -2271,14 +2271,24 @@ private struct TableFilterBar: View {
                     .frame(minWidth: 135, maxWidth: 190)
 
                     if row.operator.requiresValue {
-                            VStack(alignment: .leading, spacing: 2) {
-                            TextField("Value", text: Binding(
-                                get: { row.value },
-                                set: { viewModel.setFilterRowValue(row.id, value: $0) }
-                            ))
-                            .textFieldStyle(.roundedBorder)
-                            .focused($focusedFilterRowID, equals: row.id)
-                            .onSubmit { viewModel.applyFilters() }
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                TextField(row.operator.requiresSecondValue ? "From" : "Value", text: Binding(
+                                    get: { row.value },
+                                    set: { viewModel.setFilterRowValue(row.id, value: $0) }
+                                ))
+                                .textFieldStyle(.roundedBorder)
+                                .focused($focusedFilterRowID, equals: row.id)
+                                .onSubmit { viewModel.applyFilters() }
+                                if row.operator.requiresSecondValue {
+                                    TextField("To", text: Binding(
+                                        get: { row.secondValue },
+                                        set: { viewModel.setFilterRowSecondValue(row.id, value: $0) }
+                                    ))
+                                    .textFieldStyle(.roundedBorder)
+                                    .onSubmit { viewModel.applyFilters() }
+                                }
+                            }
                             if isDatetimeFilterColumn(row.column), !row.value.isEmpty {
                                 Text("Entered in local · applied as UTC")
                                     .font(.caption2)
@@ -2352,14 +2362,7 @@ private struct TableFilterBar: View {
     }
 
     private func operators(for row: ExplorerFilterRow) -> [ExplorerTableFilterOperator] {
-        guard let column = columns.first(where: { $0.name == row.column }) else {
-            return ExplorerTableFilterOperator.allCases
-        }
-        let type = column.type.lowercased()
-        let ordered = ["int", "decimal", "numeric", "float", "double", "date", "time", "year"]
-            .contains { type.contains($0) }
-        if ordered { return ExplorerTableFilterOperator.allCases.filter { $0 != .contains } }
-        return [.contains, .equal, .notEqual, .isNull, .isNotNull]
+        CellFilterActions.availableOperators(for: columns.first { $0.name == row.column })
     }
 
     private func isDatetimeFilterColumn(_ name: String) -> Bool {

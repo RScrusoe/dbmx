@@ -351,19 +351,22 @@ public struct ExplorerFilterRow: Identifiable, Sendable, Equatable {
     public var column: String
     public var `operator`: ExplorerTableFilterOperator
     public var value: String
+    public var secondValue: String
 
     public init(
         id: UUID = UUID(),
         isEnabled: Bool = false,
         column: String = "",
         operator: ExplorerTableFilterOperator = .contains,
-        value: String = ""
+        value: String = "",
+        secondValue: String = ""
     ) {
         self.id = id
         self.isEnabled = isEnabled
         self.column = column
         self.`operator` = `operator`
         self.value = value
+        self.secondValue = secondValue
     }
 }
 
@@ -1491,6 +1494,13 @@ public final class ExplorerViewModel: ObservableObject {
         updateFirstFilterRow {
             $0.column = value
             $0.isEnabled = true
+            let column = loadedSnapshot?.columns.first { $0.name == value }
+            let available = CellFilterActions.availableOperators(for: column)
+            if !available.contains($0.operator) {
+                $0.operator = CellFilterActions.defaultOperator(for: column)
+                $0.value = ""
+                $0.secondValue = ""
+            }
         }
     }
     public func setFilterOperator(_ value: ExplorerTableFilterOperator) { updateFirstFilterRow { $0.operator = value } }
@@ -1531,6 +1541,13 @@ public final class ExplorerViewModel: ObservableObject {
         updateFilterRow(id) {
             $0.column = column
             $0.isEnabled = !column.isEmpty
+            let selectedColumn = loadedSnapshot?.columns.first { $0.name == column }
+            let available = CellFilterActions.availableOperators(for: selectedColumn)
+            if !available.contains($0.operator) {
+                $0.operator = CellFilterActions.defaultOperator(for: selectedColumn)
+                $0.value = ""
+                $0.secondValue = ""
+            }
         }
     }
     public func setFilterRowOperator(_ id: UUID, operator value: ExplorerTableFilterOperator) {
@@ -1539,12 +1556,20 @@ public final class ExplorerViewModel: ObservableObject {
             $0.operator = value
             $0.isEnabled = !$0.column.isEmpty
             if !value.requiresValue { $0.value = "" }
+            if !value.requiresSecondValue { $0.secondValue = "" }
         }
     }
     public func setFilterRowValue(_ id: UUID, value: String) {
         selectedFilterRowID = id
         updateFilterRow(id) {
             $0.value = value
+            $0.isEnabled = !$0.column.isEmpty
+        }
+    }
+    public func setFilterRowSecondValue(_ id: UUID, value: String) {
+        selectedFilterRowID = id
+        updateFilterRow(id) {
+            $0.secondValue = value
             $0.isEnabled = !$0.column.isEmpty
         }
     }
@@ -2917,10 +2942,22 @@ public final class ExplorerViewModel: ObservableObject {
         var filters: [ExplorerTableFilter] = []
         for row in filterRows where row.isEnabled {
             guard !row.column.isEmpty else { filterValidationMessage = "Choose a column to filter."; return nil }
+            let column = loadedSnapshot?.columns.first { $0.name == row.column }
+            guard CellFilterActions.availableOperators(for: column).contains(row.operator) else {
+                filterValidationMessage = "Choose an operator supported by this column."; return nil
+            }
             let value = row.value.trimmingCharacters(in: .whitespacesAndNewlines)
             if row.operator.requiresValue, value.isEmpty { filterValidationMessage = "Enter a filter value."; return nil }
+            let secondValue = row.secondValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if row.operator.requiresSecondValue, secondValue.isEmpty { filterValidationMessage = "Enter both range values."; return nil }
             let executedValue = timestampFilterValue(forColumn: row.column, enteredValue: value)
-            filters.append(ExplorerTableFilter(column: row.column, operator: row.operator, value: row.operator.requiresValue ? executedValue : nil))
+            let executedSecondValue = timestampFilterValue(forColumn: row.column, enteredValue: secondValue)
+            filters.append(ExplorerTableFilter(
+                column: row.column,
+                operator: row.operator,
+                value: row.operator.requiresValue ? executedValue : nil,
+                secondValue: row.operator.requiresSecondValue ? executedSecondValue : nil
+            ))
         }
         return filters
     }
@@ -3090,7 +3127,8 @@ public final class ExplorerViewModel: ObservableObject {
                 isEnabled: true,
                 column: $0.column,
                 operator: $0.operator,
-                value: $0.value ?? ""
+                value: $0.value ?? "",
+                secondValue: $0.secondValue ?? ""
             )
         }
         selectedFilterRowID = autoSelectableFilterRowID
@@ -3107,7 +3145,8 @@ public final class ExplorerViewModel: ObservableObject {
                 isEnabled: true,
                 column: $0.column,
                 operator: $0.operator,
-                value: $0.value ?? ""
+                value: $0.value ?? "",
+                secondValue: $0.secondValue ?? ""
             )
         }
         selectedFilterRowID = autoSelectableFilterRowID
@@ -3166,13 +3205,10 @@ public final class ExplorerViewModel: ObservableObject {
         }
         let usedColumns = Set(filterRows.map(\.column))
         let column = columns.first(where: { !usedColumns.contains($0.name) }) ?? columns[0]
-        let type = column.type.lowercased()
-        let isOrdered = ["int", "decimal", "numeric", "float", "double", "date", "time", "year"]
-            .contains { type.contains($0) }
         return ExplorerFilterRow(
             isEnabled: true,
             column: column.name,
-            operator: isOrdered ? .equal : .contains
+            operator: CellFilterActions.defaultOperator(for: column)
         )
     }
 
@@ -3190,10 +3226,7 @@ public final class ExplorerViewModel: ObservableObject {
 
     private func defaultFilterRow(columns: [ExplorerColumn]) -> ExplorerFilterRow? {
         guard let column = columns.first(where: \.isPrimaryKey) ?? columns.first else { return nil }
-        let type = column.type.lowercased()
-        let isOrdered = ["int", "decimal", "numeric", "float", "double", "date", "time", "year"]
-            .contains { type.contains($0) }
-        return ExplorerFilterRow(column: column.name, operator: isOrdered ? .equal : .contains)
+        return ExplorerFilterRow(column: column.name, operator: CellFilterActions.defaultOperator(for: column))
     }
 
     private func updateFirstFilterRow(_ update: (inout ExplorerFilterRow) -> Void) {

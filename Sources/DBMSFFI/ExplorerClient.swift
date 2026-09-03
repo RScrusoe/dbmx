@@ -506,12 +506,29 @@ public enum ExplorerTableSortDirection: String, CaseIterable, Sendable, Equatabl
 
 public enum ExplorerTableFilterOperator: String, CaseIterable, Sendable, Equatable, Hashable, Identifiable {
     case contains
+    case doesNotContain
+    case startsWith
+    case doesNotStartWith
+    case endsWith
+    case doesNotEndWith
+    case matchesRegex
+    case doesNotMatchRegex
     case equal
     case notEqual
     case greaterThan
     case greaterOrEqual
     case lessThan
     case lessOrEqual
+    case between
+    case notBetween
+    case isEmpty
+    case isNotEmpty
+    case isTrue
+    case isFalse
+    case jsonContains
+    case jsonDoesNotContain
+    case hasJsonPath
+    case doesNotHaveJsonPath
     case isNull
     case isNotNull
 
@@ -519,12 +536,29 @@ public enum ExplorerTableFilterOperator: String, CaseIterable, Sendable, Equatab
     public var displayName: String {
         switch self {
         case .contains: "Contains"
+        case .doesNotContain: "Does not contain"
+        case .startsWith: "Starts with"
+        case .doesNotStartWith: "Does not start with"
+        case .endsWith: "Ends with"
+        case .doesNotEndWith: "Does not end with"
+        case .matchesRegex: "Matches regular expression"
+        case .doesNotMatchRegex: "Does not match regular expression"
         case .equal: "Equals"
         case .notEqual: "Does not equal"
         case .greaterThan: "Greater than"
         case .greaterOrEqual: "Greater than or equal"
         case .lessThan: "Less than"
         case .lessOrEqual: "Less than or equal"
+        case .between: "Between"
+        case .notBetween: "Not between"
+        case .isEmpty: "Is empty"
+        case .isNotEmpty: "Is not empty"
+        case .isTrue: "Is true"
+        case .isFalse: "Is false"
+        case .jsonContains: "Contains JSON value"
+        case .jsonDoesNotContain: "Does not contain JSON value"
+        case .hasJsonPath: "Has JSON path"
+        case .doesNotHaveJsonPath: "Does not have JSON path"
         case .isNull: "Is null"
         case .isNotNull: "Is not null"
         }
@@ -532,10 +566,12 @@ public enum ExplorerTableFilterOperator: String, CaseIterable, Sendable, Equatab
 
     public var requiresValue: Bool {
         switch self {
-        case .isNull, .isNotNull: false
-        case .contains, .equal, .notEqual, .greaterThan, .greaterOrEqual, .lessThan, .lessOrEqual: true
+        case .isNull, .isNotNull, .isEmpty, .isNotEmpty, .isTrue, .isFalse: false
+        default: true
         }
     }
+
+    public var requiresSecondValue: Bool { self == .between || self == .notBetween }
 }
 
 public struct ExplorerTableSort: Sendable, Equatable, Hashable {
@@ -552,11 +588,13 @@ public struct ExplorerTableFilter: Sendable, Equatable, Hashable {
     public let column: String
     public let `operator`: ExplorerTableFilterOperator
     public let value: String?
+    public let secondValue: String?
 
-    public init(column: String, operator: ExplorerTableFilterOperator, value: String?) {
+    public init(column: String, operator: ExplorerTableFilterOperator, value: String?, secondValue: String? = nil) {
         self.column = column
         self.`operator` = `operator`
         self.value = value
+        self.secondValue = secondValue
     }
 }
 
