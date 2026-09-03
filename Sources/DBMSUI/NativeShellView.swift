@@ -312,14 +312,6 @@ public struct NativeShellView: View {
         return allTables.filter { !recentIDs.contains($0.id) }
     }
 
-    static func isTableRowActive(
-        tableID: String,
-        selectedTableID: String?,
-        highlightedTableID: String?
-    ) -> Bool {
-        tableID == selectedTableID || tableID == highlightedTableID
-    }
-
     /// Decodes the first valid tab identifier supplied by SwiftUI's drop
     /// destination. Invalid payloads are rejected without changing context
     /// order; `moveContext` still owns the self-drop and identity checks.
@@ -1141,7 +1133,8 @@ public struct NativeShellView: View {
     }
 
     private func tableRow(_ table: ExplorerTable) -> some View {
-        Button {
+        let isSelected = table.id == viewModel.selectedTable?.id
+        return Button {
             highlightedTableID = table.id
             commitHighlightedTable()
         } label: {
@@ -1151,17 +1144,14 @@ public struct NativeShellView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
+            .foregroundStyle(isSelected ? Color.white : Color.primary)
         }
         .buttonStyle(.plain)
         .padding(.vertical, 1)
         .background(
-            Self.isTableRowActive(
-                tableID: table.id,
-                selectedTableID: viewModel.selectedTable?.id,
-                highlightedTableID: highlightedTableID
-            )
-                ? Theme.selectionFill.opacity(0.7)
-                : Color.clear,
+            isSelected
+                ? Color(nsColor: .selectedContentBackgroundColor)
+                : (highlightedTableID == table.id ? Theme.selectionFill.opacity(0.7) : Color.clear),
             in: RoundedRectangle(cornerRadius: Theme.Radius.field)
         )
         .hoverHighlight(cornerRadius: 6)

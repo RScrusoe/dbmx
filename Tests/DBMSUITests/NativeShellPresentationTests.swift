@@ -51,33 +51,6 @@ final class NativeShellPresentationTests: XCTestCase {
         )
     }
 
-    func testSelectedTableRemainsActiveAfterKeyboardHighlightIsCleared() {
-        XCTAssertTrue(
-            NativeShellView.isTableRowActive(
-                tableID: "events",
-                selectedTableID: "events",
-                highlightedTableID: nil
-            )
-        )
-        XCTAssertFalse(
-            NativeShellView.isTableRowActive(
-                tableID: "users",
-                selectedTableID: "events",
-                highlightedTableID: nil
-            )
-        )
-    }
-
-    func testPendingTableHighlightAlsoMarksRowActiveBeforeCommit() {
-        XCTAssertTrue(
-            NativeShellView.isTableRowActive(
-                tableID: "events",
-                selectedTableID: nil,
-                highlightedTableID: "events"
-            )
-        )
-    }
-
     func testContextDropPayloadAcceptsFirstValidUUIDAndRejectsInvalidValues() {
         let expected = UUID()
         XCTAssertEqual(
