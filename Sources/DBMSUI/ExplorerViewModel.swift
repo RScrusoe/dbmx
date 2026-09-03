@@ -679,13 +679,7 @@ public final class ExplorerViewModel: ObservableObject {
         canAddContext && selectedProfileID != nil && selectedDatabase != nil
     }
 
-    /// Cmd-W closes a tab only when another tab can remain as the window's
-    /// document. With one tab, the command is omitted so the native Window
-    /// menu keeps its normal close-window/app behavior.
-    public var canCloseActiveTab: Bool { contexts.count > 1 }
-
     public func closeActiveTab() {
-        guard canCloseActiveTab else { return }
         closeContext(activeContextID)
     }
 
@@ -889,6 +883,7 @@ public final class ExplorerViewModel: ObservableObject {
         observeActiveContext()
         tableNavigationHistory.pruneContexts(notIn: Set(contexts.map(\.id)))
         if wasActive { restoreActiveTable() }
+        scheduleSessionSave()
         Self.logger.notice("tab_close count=\(self.contexts.count, privacy: .public)")
     }
 
@@ -2656,6 +2651,10 @@ public final class ExplorerViewModel: ObservableObject {
         sessionSaveTask?.cancel()
         timestampModeSaveTask?.cancel()
         startupModeSaveTask?.cancel()
+        await recentTablesSaveTask?.value
+        await sessionSaveTask?.value
+        await timestampModeSaveTask?.value
+        await startupModeSaveTask?.value
 
         let recentTables = RecentTablesSnapshot(
             entries: recentTableNames.map { key, names in
@@ -2685,6 +2684,7 @@ public final class ExplorerViewModel: ObservableObject {
     /// (the default). Connections, catalogs, and table pages are re-fetched
     /// from the server, so no stale records are ever displayed.
     public func restoreLastSessionIfEnabled() async {
+        if case .failed = profilesState { return }
         async let storedModeRead = client.readAppSetting(key: AppSettingKey.startupMode)
         async let savedSessionRead = client.readAppSetting(key: AppSettingKey.savedSession)
         let storedMode = try? await storedModeRead

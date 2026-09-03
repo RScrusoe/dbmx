@@ -8,7 +8,6 @@ public struct ExplorerCommandActions {
     public let canDuplicateTab: Bool
     public let createTab: () -> Void
     public let duplicateTab: () -> Void
-    public let canCloseTab: Bool
     public let closeTab: () -> Void
     public let canCycleTabs: Bool
     public let nextTab: () -> Void
@@ -24,15 +23,6 @@ public struct ExplorerCommandActions {
     public let canGoToNextTable: Bool
     public let goToNextTable: () -> Void
     public let toggleScratchpad: () -> Void
-}
-
-public enum ExplorerCloseCommandAction: Equatable {
-    case closeTab
-    case terminateApplication
-
-    public static func resolve(tabCount: Int) -> Self {
-        tabCount > 1 ? .closeTab : .terminateApplication
-    }
 }
 
 private enum TableDetailMode: String, CaseIterable, Identifiable, Equatable {
@@ -287,6 +277,7 @@ public extension FocusedValues {
 /// to scan and mismatched to the usual "work in one tenant" workflow.
 @MainActor
 public struct NativeShellView: View {
+    @State private var didLoadInitialState = false
     @StateObject private var viewModel: ExplorerViewModel
     @State private var isDatabaseChooserPresented = false
     @State private var selectedRowIndexes = IndexSet()
@@ -500,7 +491,6 @@ public struct NativeShellView: View {
             canDuplicateTab: viewModel.canDuplicateContext,
             createTab: { viewModel.addContext() },
             duplicateTab: { viewModel.duplicateActiveContext() },
-            canCloseTab: viewModel.canCloseActiveTab,
             closeTab: { viewModel.closeActiveTab() },
             canCycleTabs: viewModel.canCycleContexts,
             nextTab: { viewModel.activateNextContext() },
@@ -518,8 +508,12 @@ public struct NativeShellView: View {
     }
 
     private func loadInitialState() async {
-        guard viewModel.profilesState == .idle else { return }
-        await viewModel.loadProfiles()
+        guard !didLoadInitialState else { return }
+        if viewModel.profilesState == .idle {
+            await viewModel.loadProfiles()
+        }
+        guard !Task.isCancelled else { return }
+        if case .failed = viewModel.profilesState { return }
 
         async let recentTables = viewModel.loadRecentTables()
         async let quickConnects = viewModel.loadQuickConnects()
@@ -528,6 +522,8 @@ public struct NativeShellView: View {
         await recentTables
         await quickConnects
         await timestampMode
+        guard !Task.isCancelled else { return }
+        didLoadInitialState = true
     }
 
     private var contextTabStrip: some View {

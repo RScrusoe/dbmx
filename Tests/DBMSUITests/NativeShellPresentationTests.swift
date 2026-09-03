@@ -5,25 +5,6 @@ import XCTest
 
 @MainActor
 final class NativeShellPresentationTests: XCTestCase {
-    func testCloseCommandTargetsTabOnlyWhenMultipleTabsExist() {
-        XCTAssertEqual(
-            ExplorerCloseCommandAction.resolve(tabCount: 2),
-            .closeTab
-        )
-        XCTAssertEqual(
-            ExplorerCloseCommandAction.resolve(tabCount: 8),
-            .closeTab
-        )
-        XCTAssertEqual(
-            ExplorerCloseCommandAction.resolve(tabCount: 1),
-            .terminateApplication
-        )
-        XCTAssertEqual(
-            ExplorerCloseCommandAction.resolve(tabCount: 0),
-            .terminateApplication
-        )
-    }
-
     func testTableCatalogRowsExcludeRecentTablesToKeepOneSelectionRow() {
         let database = ExplorerDatabase(profileID: "profile", name: "database")
         let recent = ExplorerTable(database: database, name: "archived_activity")

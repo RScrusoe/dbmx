@@ -79,18 +79,11 @@ private struct ExplorerTabCommands: Commands {
             .keyboardShortcut("d", modifiers: .command)
             .disabled(actions?.canDuplicateTab != true)
 
-            Button(actions?.canCloseTab == true ? "Close Tab" : "Quit MyDBMS") {
-                guard let actions else { return }
-                switch ExplorerCloseCommandAction.resolve(tabCount: actions.tabCount) {
-                case .closeTab:
-                    actions.closeTab()
-                case .terminateApplication:
-                    // AppDelegate.applicationShouldTerminate performs the
-                    // pending-save flush before the process exits.
-                    NSApp.terminate(nil)
-                }
+            Button("Close Tab") {
+                actions?.closeTab()
             }
             .keyboardShortcut("w", modifiers: .command)
+            .disabled(actions == nil)
 
             Divider()
 

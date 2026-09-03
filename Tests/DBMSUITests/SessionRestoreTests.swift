@@ -38,19 +38,22 @@ private final class SessionRestoreFixtureClient: ExplorerClient, @unchecked Send
     private let databases: [ExplorerDatabase]
     private let tables: [ExplorerTable]
     private let tableCatalogGate: RestoreCatalogGate?
+    private let profileLoadFails: Bool
 
     init(
         profile: ExplorerProfile,
         databases: [ExplorerDatabase],
         tables: [ExplorerTable],
         settings: [String: String] = [:],
-        tableCatalogGate: RestoreCatalogGate? = nil
+        tableCatalogGate: RestoreCatalogGate? = nil,
+        profileLoadFails: Bool = false
     ) {
         self.profile = profile
         self.databases = databases
         self.tables = tables
         self.settings = settings
         self.tableCatalogGate = tableCatalogGate
+        self.profileLoadFails = profileLoadFails
     }
 
     func storedSetting(_ key: String) -> String? {
@@ -65,7 +68,10 @@ private final class SessionRestoreFixtureClient: ExplorerClient, @unchecked Send
         lock.withLock { browseCalls }
     }
 
-    func profiles() async throws -> [ExplorerProfile] { [profile] }
+    func profiles() async throws -> [ExplorerProfile] {
+        if profileLoadFails { throw ExplorerClientError.operation(message: "profile load failed") }
+        return [profile]
+    }
     func save(profile draft: ExplorerProfileDraft) async throws -> ExplorerProfile { profile }
     func delete(profileID: String) async throws {}
     func test(profile: ExplorerProfileDraft) async throws {}
@@ -283,6 +289,28 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertTrue(client.allBrowseCalls.isEmpty)
     }
 
+    func testProfileLoadFailureDoesNotOverwriteSavedSession() async throws {
+        let savedJSON = savedSessionJSON(
+            tabs: [SavedSessionTab(profileID: profile.id, databaseName: "tenant_a", tableName: "orders")],
+            activeIndex: 0
+        )
+        let client = SessionRestoreFixtureClient(
+            profile: profile,
+            databases: [],
+            tables: [],
+            settings: [AppSettingKey.savedSession: savedJSON],
+            profileLoadFails: true
+        )
+        let viewModel = ExplorerViewModel(client: client)
+
+        await viewModel.loadProfiles()
+        await viewModel.restoreLastSessionIfEnabled()
+
+        XCTAssertEqual(client.storedSetting(AppSettingKey.savedSession), savedJSON)
+        XCTAssertEqual(viewModel.contexts.count, 1)
+        XCTAssertNil(viewModel.selectedProfileID)
+    }
+
     func testScheduleSessionSaveWritesDebouncedSnapshot() async throws {
         let (client, firstDatabase, firstTable, _) = makeFixtures()
         let viewModel = ExplorerViewModel(client: client)
@@ -300,6 +328,21 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertEqual(decoded?.tabs.first?.databaseName, firstDatabase.name)
         XCTAssertEqual(decoded?.tabs.first?.tableName, firstTable.name)
         XCTAssertEqual(decoded?.activeTabIndex, 0)
+    }
+
+    func testClosingFinalTabPersistsItsBlankReplacement() async throws {
+        let (client, firstDatabase, firstTable, _) = makeFixtures()
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: profile)
+        viewModel.select(database: firstDatabase)
+        viewModel.select(table: firstTable)
+
+        viewModel.closeActiveTab()
+
+        let written = try await Self.waitUntil { client.storedSetting(AppSettingKey.savedSession) }
+        let saved = try XCTUnwrap(SavedSession.decode(written))
+        XCTAssertEqual(saved.tabs, [SavedSessionTab(profileID: "", databaseName: nil, tableName: nil)])
     }
 
     func testReorderingTabsPersistsOrderAndActiveTabIndex() async throws {
