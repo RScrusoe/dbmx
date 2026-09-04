@@ -110,6 +110,22 @@ INSERT INTO created_ts (id, label, timecreated, updated_at) VALUES
     (2, 'middle', '2022-06-15 12:30:00', '2023-01-01 00:00:00'),
     (3, 'newest', '2030-12-31 23:59:59', '2024-07-04 16:20:00');
 
+-- event_time is the preferred generic event timestamp when multiple indexed
+-- timestamp-like columns are available; created_at deliberately sorts opposite.
+CREATE TABLE event_time_ts (
+    id          INT NOT NULL,
+    event_time  DATETIME    NULL,
+    created_at  DATETIME    NULL,
+    PRIMARY KEY (id),
+    KEY idx_event_time (event_time),
+    KEY idx_event_time_ts_created_at (created_at)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+INSERT INTO event_time_ts (id, event_time, created_at) VALUES
+    (1, '2020-01-01 00:00:00', '2030-12-31 23:59:59'),
+    (2, '2022-06-15 12:30:00', '2022-06-15 12:30:00'),
+    (3, '2030-12-31 23:59:59', '2020-01-01 00:00:00');
+
 -- Timestamp-like column intentionally has no index: it must not be chosen as
 -- an implicit sort, but callers can still request it explicitly.
 CREATE TABLE unindexed_created_ts (

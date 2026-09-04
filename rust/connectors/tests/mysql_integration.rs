@@ -401,6 +401,7 @@ async fn list_tables_returns_sorted_base_tables_only() {
             "composite_pk",
             "created_ts",
             "dup_keys",
+            "event_time_ts",
             "export_heavy",
             "giant_cells",
             "no_pk",
@@ -831,6 +832,23 @@ async fn created_ts_default_sort_uses_timestamp_heuristic() {
         page.effective_sort,
         Some(table_sort("timecreated", SortDirection::Descending)),
         "with no AI PK and no caller rule, the timestamp-name heuristic picks timecreated DESC"
+    );
+    assert_eq!(page_signed_ids(&page), [3, 2, 1]);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn event_time_default_sort_takes_priority_over_indexed_creation_timestamp() {
+    let explorer = live_explorer().await;
+
+    let page = explorer
+        .fetch_page(FIXTURE_DB, "event_time_ts", &browse(25))
+        .await
+        .expect("event_time default-sort browse must run");
+    assert_eq!(
+        page.effective_sort,
+        Some(table_sort("event_time", SortDirection::Descending)),
+        "event_time must outrank another indexed timestamp-like column"
     );
     assert_eq!(page_signed_ids(&page), [3, 2, 1]);
 }

@@ -1418,8 +1418,14 @@ fn validate_page_request(request: &TableBrowseRequest) -> Result<(), ConnectorEr
 /// alphanumerics so `time_created`, `created_at`, and `createdAt` all match
 /// the same candidate regardless of underscore or camelCase style. Order sets
 /// priority when a table happens to have more than one candidate column.
-const HEURISTIC_SORT_CANDIDATES: [&str; 5] =
-    ["timecreated", "createdat", "createdtime", "createdon", "ts"];
+const HEURISTIC_SORT_CANDIDATES: [&str; 6] = [
+    "eventtime",
+    "timecreated",
+    "createdat",
+    "createdtime",
+    "createdon",
+    "ts",
+];
 
 /// Read-statement keywords accepted for ad-hoc queries. Everything else,
 /// including writes and utility statements, is rejected before any database
@@ -3734,6 +3740,8 @@ mod tests {
     #[test]
     fn heuristic_default_sort_matches_known_timestamp_like_columns() {
         for (column_name, expected_match) in [
+            ("event_time", true),
+            ("eventTime", true),
             ("time_created", true),
             ("timeCreated", true),
             ("created_at", true),
@@ -3771,14 +3779,16 @@ mod tests {
 
     #[test]
     fn heuristic_default_sort_ignores_unindexed_timestamp_like_columns() {
-        let candidate = ColumnDescription {
-            name: "time_created".to_owned(),
-            data_type: "datetime".to_owned(),
-            nullable: false,
-            column_key: String::new(),
-            is_auto_increment: false,
-        };
-        assert_eq!(super::heuristic_default_sort(&[candidate]), None);
+        for name in ["event_time", "eventTime", "time_created"] {
+            let candidate = ColumnDescription {
+                name: name.to_owned(),
+                data_type: "datetime".to_owned(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            };
+            assert_eq!(super::heuristic_default_sort(&[candidate]), None);
+        }
     }
 
     #[test]
@@ -4730,6 +4740,15 @@ mod tests {
         assert_eq!(
             super::heuristic_default_sort(&both_styles).map(|sort| sort.column),
             Some("time_created".to_owned())
+        );
+
+        let event_time_first = vec![
+            indexed_typed_column("created_at", "datetime"),
+            indexed_typed_column("eventTime", "datetime"),
+        ];
+        assert_eq!(
+            super::heuristic_default_sort(&event_time_first).map(|sort| sort.column),
+            Some("eventTime".to_owned())
         );
 
         let only_updated = vec![typed_column("updated_at", "datetime")];
