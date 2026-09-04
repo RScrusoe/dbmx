@@ -47,6 +47,7 @@ pub const MAX_QUERY_ROWS: u32 = MAX_PAGE_ROWS;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+const EXPLICIT_SORT_QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 const POOL_MAX_LIFETIME: Duration = Duration::from_secs(1_800);
 const STATEMENT_CACHE_CAPACITY: usize = 300;
 
@@ -1253,7 +1254,7 @@ async fn fetch_page_rows(
         diagnostics.set_parameters(enabled_span, values);
     }
     let query_result = tokio::time::timeout(
-        QUERY_TIMEOUT,
+        table_page_query_timeout(request),
         query
             .bind(i64::from(fetch_limit))
             .bind(i64::try_from(request.offset).map_err(|_| ConnectorError::InvalidBrowseRequest)?)
@@ -1605,15 +1606,17 @@ fn normalize_column_name(name: &str) -> String {
         .collect()
 }
 
-/// Picks a reverse-chronological default sort by column-name heuristic. Only
-/// exercised when the caller supplied no explicit sort, no applicable
-/// default-sort-rule column, and the table has no single auto-increment
-/// primary key column.
+/// Picks a reverse-chronological default sort by column-name heuristic, but
+/// only for columns whose metadata confirms an index. Only exercised when the
+/// caller supplied no explicit sort, no applicable default-sort-rule column,
+/// and the table has no single auto-increment primary key column.
 fn heuristic_default_sort(columns: &[ColumnDescription]) -> Option<TableSort> {
     HEURISTIC_SORT_CANDIDATES.iter().find_map(|candidate| {
         columns
             .iter()
-            .find(|column| normalize_column_name(&column.name) == *candidate)
+            .find(|column| {
+                !column.column_key.is_empty() && normalize_column_name(&column.name) == *candidate
+            })
             .map(|column| TableSort {
                 column: column.name.clone(),
                 direction: SortDirection::Descending,
@@ -1659,6 +1662,14 @@ fn resolve_effective_sort(
         return Some(sort);
     }
     heuristic_default_sort(columns)
+}
+
+fn table_page_query_timeout(request: &TableBrowseRequest) -> Duration {
+    if request.sort.is_some() {
+        EXPLICIT_SORT_QUERY_TIMEOUT
+    } else {
+        QUERY_TIMEOUT
+    }
 }
 
 fn validate_visible_columns(columns: &[ColumnDescription]) -> Result<(), ConnectorError> {
@@ -2520,6 +2531,8 @@ pub const fn domain_component() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use my_dbms_domain::{
         AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
         PrimaryKeyValue, SortDirection, TableBrowseRequest, TableFilter, TableSort, TlsMode,
@@ -3258,7 +3271,7 @@ mod tests {
                 name: "created_at".to_owned(),
                 data_type: "datetime(6)".to_owned(),
                 nullable: false,
-                column_key: String::new(),
+                column_key: "MUL".to_owned(),
                 is_auto_increment: false,
             },
             ColumnDescription {
@@ -3736,7 +3749,11 @@ mod tests {
                 name: column_name.to_owned(),
                 data_type: "datetime".to_owned(),
                 nullable: false,
-                column_key: String::new(),
+                column_key: if expected_match {
+                    "MUL".to_owned()
+                } else {
+                    String::new()
+                },
                 is_auto_increment: false,
             };
             let resolved = super::heuristic_default_sort(std::slice::from_ref(&candidate));
@@ -3750,6 +3767,18 @@ mod tests {
                 assert_eq!(sort.direction, SortDirection::Descending);
             }
         }
+    }
+
+    #[test]
+    fn heuristic_default_sort_ignores_unindexed_timestamp_like_columns() {
+        let candidate = ColumnDescription {
+            name: "time_created".to_owned(),
+            data_type: "datetime".to_owned(),
+            nullable: false,
+            column_key: String::new(),
+            is_auto_increment: false,
+        };
+        assert_eq!(super::heuristic_default_sort(&[candidate]), None);
     }
 
     #[test]
@@ -3836,7 +3865,7 @@ mod tests {
                 name: "created_at".to_owned(),
                 data_type: "datetime".to_owned(),
                 nullable: false,
-                column_key: String::new(),
+                column_key: "MUL".to_owned(),
                 is_auto_increment: false,
             },
         ];
@@ -3903,6 +3932,31 @@ mod tests {
                 column: "id".to_owned(),
                 direction: SortDirection::Ascending,
             })
+        );
+    }
+
+    #[test]
+    fn table_page_query_timeout_extends_only_for_explicit_sort() {
+        assert_eq!(
+            super::table_page_query_timeout(&request(25)),
+            Duration::from_secs(15)
+        );
+
+        let mut explicit = request(25);
+        explicit.sort = Some(TableSort {
+            column: "time_created".to_owned(),
+            direction: SortDirection::Descending,
+        });
+        assert_eq!(
+            super::table_page_query_timeout(&explicit),
+            Duration::from_secs(60)
+        );
+
+        let mut defaulted = request(25);
+        defaulted.default_sort = explicit.sort;
+        assert_eq!(
+            super::table_page_query_timeout(&defaulted),
+            Duration::from_secs(15)
         );
     }
 
@@ -4058,6 +4112,13 @@ mod tests {
             nullable: false,
             column_key: String::new(),
             is_auto_increment: false,
+        }
+    }
+
+    fn indexed_typed_column(name: &str, data_type: &str) -> ColumnDescription {
+        ColumnDescription {
+            column_key: "MUL".to_owned(),
+            ..typed_column(name, data_type)
         }
     }
 
@@ -4644,9 +4705,9 @@ mod tests {
     #[test]
     fn heuristic_candidates_rank_before_column_order() {
         let ranked = vec![
-            typed_column("ts", "datetime"),
+            indexed_typed_column("ts", "datetime"),
             typed_column("updated_at", "datetime"),
-            typed_column("created_at", "datetime"),
+            indexed_typed_column("created_at", "datetime"),
         ];
         assert_eq!(
             super::heuristic_default_sort(&ranked).map(|sort| sort.column),
@@ -4655,7 +4716,7 @@ mod tests {
 
         let reversed = vec![
             typed_column("updated_at", "datetime"),
-            typed_column("ts", "datetime"),
+            indexed_typed_column("ts", "datetime"),
         ];
         assert_eq!(
             super::heuristic_default_sort(&reversed).map(|sort| sort.column),
@@ -4663,8 +4724,8 @@ mod tests {
         );
 
         let both_styles = vec![
-            typed_column("created_at", "datetime"),
-            typed_column("time_created", "datetime"),
+            indexed_typed_column("created_at", "datetime"),
+            indexed_typed_column("time_created", "datetime"),
         ];
         assert_eq!(
             super::heuristic_default_sort(&both_styles).map(|sort| sort.column),

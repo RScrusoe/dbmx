@@ -406,6 +406,7 @@ async fn list_tables_returns_sorted_base_tables_only() {
             "no_pk",
             "stats_kitchen",
             "types_kitchen",
+            "unindexed_created_ts",
             "weird names",
             "wide_rows",
         ],
@@ -868,6 +869,30 @@ async fn created_ts_explicit_sort_overrides_heuristic() {
         .await
         .expect("descending time sort must run");
     assert_eq!(page.effective_sort, by_time_desc.sort);
+    assert_eq!(page_signed_ids(&page), [3, 2, 1]);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn unindexed_timestamp_like_column_skips_default_but_allows_manual_sort() {
+    let explorer = live_explorer().await;
+
+    let page = explorer
+        .fetch_page(FIXTURE_DB, "unindexed_created_ts", &browse(25))
+        .await
+        .expect("unindexed timestamp browse must run");
+    assert_eq!(
+        page.effective_sort, None,
+        "an unindexed timestamp-like column must not become an implicit sort"
+    );
+
+    let mut manually_sorted = browse(25);
+    manually_sorted.sort = Some(table_sort("time_created", SortDirection::Descending));
+    let page = explorer
+        .fetch_page(FIXTURE_DB, "unindexed_created_ts", &manually_sorted)
+        .await
+        .expect("manual timestamp sort must run");
+    assert_eq!(page.effective_sort, manually_sorted.sort);
     assert_eq!(page_signed_ids(&page), [3, 2, 1]);
 }
 

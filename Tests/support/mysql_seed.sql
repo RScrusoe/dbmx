@@ -101,13 +101,28 @@ CREATE TABLE created_ts (
     label       VARCHAR(50) NULL,
     timecreated DATETIME    NULL,
     updated_at  DATETIME    NULL,
-    PRIMARY KEY (id)
+    PRIMARY KEY (id),
+    KEY idx_created_ts_timecreated (timecreated)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
 
 INSERT INTO created_ts (id, label, timecreated, updated_at) VALUES
     (1, 'oldest', '2020-01-01 00:00:00', '2021-01-01 00:00:00'),
     (2, 'middle', '2022-06-15 12:30:00', '2023-01-01 00:00:00'),
     (3, 'newest', '2030-12-31 23:59:59', '2024-07-04 16:20:00');
+
+-- Timestamp-like column intentionally has no index: it must not be chosen as
+-- an implicit sort, but callers can still request it explicitly.
+CREATE TABLE unindexed_created_ts (
+    id           INT NOT NULL,
+    label        VARCHAR(50) NULL,
+    time_created DATETIME    NULL,
+    PRIMARY KEY (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+INSERT INTO unindexed_created_ts (id, label, time_created) VALUES
+    (1, 'oldest', '2020-01-01 00:00:00'),
+    (2, 'middle', '2022-06-15 12:30:00'),
+    (3, 'newest', '2030-12-31 23:59:59');
 
 CREATE TABLE wide_rows (
     id    BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
