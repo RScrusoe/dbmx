@@ -2,6 +2,17 @@ import DBMSFFI
 import XCTest
 @testable import DBMSUI
 
+final class ApplicationLogSnapshotTests: XCTestCase {
+    func testSnapshotUsesTheSecretSafeAppSubsystemAndBoundedRecentWindow() {
+        XCTAssertEqual(ApplicationLogSnapshot.logExecutable.path, "/usr/bin/log")
+        XCTAssertEqual(ApplicationLogSnapshot.commandArguments.first, "show")
+        XCTAssertTrue(ApplicationLogSnapshot.commandArguments.contains("--last"))
+        XCTAssertTrue(ApplicationLogSnapshot.commandArguments.contains("1h"))
+        XCTAssertTrue(ApplicationLogSnapshot.commandArguments.contains("subsystem == \"dev.mydbms.prototype\""))
+        XCTAssertFalse(ApplicationLogSnapshot.commandArguments.contains("--process"))
+    }
+}
+
 final class DiagnosticsBufferTests: XCTestCase {
     private func event(
         id: UInt64 = 0,

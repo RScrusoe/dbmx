@@ -1,6 +1,7 @@
 import AppKit
 import DBMSFFI
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Compact status control shared by the workspace and Diagnostics window. It
 /// uses both a symbol and text so the state is never communicated by color
@@ -54,6 +55,8 @@ public struct DiagnosticsWindowView: View {
     @State private var showsRawSQLWarning = false
     @State private var showsClearConfirmation = false
     @State private var pendingRawSQL: String?
+    @State private var isOpeningLogs = false
+    @State private var logError: String?
 
     public init(store: DiagnosticsStore) {
         _store = ObservedObject(wrappedValue: store)
@@ -110,6 +113,14 @@ public struct DiagnosticsWindowView: View {
         } message: {
             Text("The in-memory timeline and its counters will be removed. Capture state is unchanged.")
         }
+        .alert("Unable to Open App Logs", isPresented: Binding(
+            get: { logError != nil },
+            set: { if !$0 { logError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(logError ?? "Try again.")
+        }
     }
 
     private var header: some View {
@@ -117,7 +128,7 @@ public struct DiagnosticsWindowView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Diagnostics")
                     .font(.title2.weight(.semibold))
-                Text("Session-only query and performance trace")
+                Text("Session-only query and performance trace · app logs use macOS Unified Logging")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -131,6 +142,8 @@ public struct DiagnosticsWindowView: View {
                     store.disableCapture()
                 }
             }
+
+            logsMenu
 
             if store.captureState != .off {
                 Button {
@@ -166,6 +179,78 @@ public struct DiagnosticsWindowView: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
+    }
+
+    private var logsMenu: some View {
+        Menu {
+            Button("Open in Default App") {
+                createAndOpenLogs()
+            }
+            Button("Choose Application…") {
+                chooseApplicationAndOpenLogs()
+            }
+            Divider()
+            Button("Reveal Log Folder in Finder") {
+                revealLogFolder()
+            }
+        } label: {
+            Label(isOpeningLogs ? "Preparing Logs…" : "Open Logs…", systemImage: "doc.text.magnifyingglass")
+        }
+        .disabled(isOpeningLogs)
+        .accessibilityIdentifier("open-application-logs")
+        .help("Create a recent app log snapshot and open it in the default or chosen app")
+    }
+
+    private func chooseApplicationAndOpenLogs() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose an App for MyDBMS Logs"
+        panel.message = "Choose Cursor, Zed, TextEdit, or another text editor."
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let applicationURL = panel.url else { return }
+        createAndOpenLogs(with: applicationURL)
+    }
+
+    private func createAndOpenLogs(with applicationURL: URL? = nil) {
+        guard !isOpeningLogs else { return }
+        isOpeningLogs = true
+        logError = nil
+        Task { @MainActor in
+            defer { isOpeningLogs = false }
+            do {
+                let logURL = try await ApplicationLogSnapshot.create()
+                if let applicationURL {
+                    _ = try await NSWorkspace.shared.open(
+                        [logURL],
+                        withApplicationAt: applicationURL,
+                        configuration: NSWorkspace.OpenConfiguration()
+                    )
+                } else {
+                    guard NSWorkspace.shared.open(logURL) else {
+                        throw ApplicationLogSnapshotError.unableToOpen
+                    }
+                }
+            } catch {
+                logError = error.localizedDescription
+            }
+        }
+    }
+
+    private func revealLogFolder() {
+        do {
+            try FileManager.default.createDirectory(
+                at: ApplicationLogSnapshot.logDirectory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            NSWorkspace.shared.selectFile(
+                nil,
+                inFileViewerRootedAtPath: ApplicationLogSnapshot.logDirectory.path
+            )
+        } catch {
+            logError = error.localizedDescription
+        }
     }
 
     private var summaryStrip: some View {

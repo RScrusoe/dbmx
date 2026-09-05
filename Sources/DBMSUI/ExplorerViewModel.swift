@@ -729,7 +729,7 @@ public final class ExplorerViewModel: ObservableObject {
         observeActiveContext()
         context.recordRecentSelection(database)
         restoreActiveTable()
-        Self.logger.notice("tab_open_table count=\(self.contexts.count, privacy: .public) table=\(table.name, privacy: .public)")
+        Self.logger.notice("tab_open_table count=\(self.contexts.count, privacy: .public) has_table=true")
     }
 
     public func activateContext(_ id: UUID) {

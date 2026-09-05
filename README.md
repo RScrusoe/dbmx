@@ -96,6 +96,8 @@ make logs      # stream secret-safe app events from Unified Logging
 make metrics   # report RSS/VSZ for the running app
 ```
 
+The app writes telemetry to macOS Unified Logging rather than a live text file. In Diagnostics, **Open Logs…** creates a secret-safe snapshot of the last hour at `~/Library/Logs/MyDBMS/` and opens it in the default app or an app you choose. This is separate from the in-memory SQL/parameter trace, which is never exported.
+
 Events report only fixed event names, outcomes, phase durations, pool/cache use, schema version, estimated cache bytes, and bounded counts; they never log connection details, database/table names, SQL, credentials, or row values.
 
 ## Toolchain baseline
