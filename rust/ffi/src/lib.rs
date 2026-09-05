@@ -204,6 +204,14 @@ pub fn engine_health() -> Result<EngineHealth, EngineHealthError> {
 #[allow(clippy::missing_errors_doc, clippy::needless_pass_by_value)]
 pub fn test_draft_connection(input: ConnectionProfileInput) -> Result<(), ExplorerError> {
     let profile = profile_from_input(&input)?;
+    let started = Instant::now();
+    let default_database_present = profile.default_database().is_some();
+    tracing::info!(
+        event = "connection_test",
+        phase = "start",
+        source = "draft",
+        default_database_present
+    );
     let config = ConnectionConfig {
         host: profile.host().to_owned(),
         port: profile.port(),
@@ -217,7 +225,7 @@ pub fn test_draft_connection(input: ConnectionProfileInput) -> Result<(), Explor
         .enable_time()
         .build()
         .map_err(|_| ExplorerError::Initialization)?;
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
         let explorer = MySqlExplorer::connect(&config)
             .await
             .map_err(|error| map_connection_error(&error))?;
@@ -235,7 +243,9 @@ pub fn test_draft_connection(input: ConnectionProfileInput) -> Result<(), Explor
             }
         }
         Ok(())
-    })
+    });
+    log_connection_test_result(&result, started, "draft");
+    result
 }
 
 /// Client-side access level stored in and returned by a connection profile.
@@ -1202,7 +1212,15 @@ impl ExplorerEngine {
     pub fn test_profile(&self, profile_id: String) -> Result<(), ExplorerError> {
         let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
         let default_database = self.default_database_for_profile(&profile_id)?;
-        self.runtime.block_on(async {
+        let default_database_present = default_database.is_some();
+        let started = Instant::now();
+        tracing::info!(
+            event = "connection_test",
+            phase = "start",
+            source = "saved",
+            default_database_present
+        );
+        let result = self.runtime.block_on(async {
             explorer
                 .test_connection()
                 .await
@@ -1218,12 +1236,22 @@ impl ExplorerEngine {
                 }
             }
             Ok(())
-        })
+        });
+        log_connection_test_result(&result, started, "saved");
+        result
     }
 
     /// Tests a draft profile without writing it to persistent state.
     pub fn test_connection(&self, input: ConnectionProfileInput) -> Result<(), ExplorerError> {
         let profile = profile_from_input(&input)?;
+        let started = Instant::now();
+        let default_database_present = profile.default_database().is_some();
+        tracing::info!(
+            event = "connection_test",
+            phase = "start",
+            source = "input",
+            default_database_present
+        );
         let password = if input.replace_saved_password {
             input.password
         } else {
@@ -1246,7 +1274,7 @@ impl ExplorerEngine {
             tls_mode: profile.tls_mode(),
         };
         let default_database = profile.default_database().map(ToOwned::to_owned);
-        self.runtime.block_on(async {
+        let result = self.runtime.block_on(async {
             let explorer =
                 MySqlExplorer::connect_with_diagnostics(&config, Arc::clone(&self.diagnostics))
                     .await
@@ -1266,7 +1294,9 @@ impl ExplorerEngine {
                 }
             }
             Ok(())
-        })
+        });
+        log_connection_test_result(&result, started, "input");
+        result
     }
 
     /// Searches a bounded database catalog without persisting the result.
@@ -3498,6 +3528,30 @@ fn log_table_page_result(result: &Result<TablePageRecord, ExplorerError>, starte
             event = "table_page",
             phase = "end",
             outcome = "failure",
+            elapsed_ms = elapsed_ms(started),
+            error_kind = explorer_error_kind(error)
+        ),
+    }
+}
+
+fn log_connection_test_result(
+    result: &Result<(), ExplorerError>,
+    started: Instant,
+    source: &'static str,
+) {
+    match result {
+        Ok(()) => tracing::info!(
+            event = "connection_test",
+            phase = "end",
+            outcome = "success",
+            source,
+            elapsed_ms = elapsed_ms(started)
+        ),
+        Err(error) => tracing::error!(
+            event = "connection_test",
+            phase = "end",
+            outcome = "failure",
+            source,
             elapsed_ms = elapsed_ms(started),
             error_kind = explorer_error_kind(error)
         ),

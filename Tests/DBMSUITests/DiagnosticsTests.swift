@@ -1,3 +1,4 @@
+import Foundation
 import DBMSFFI
 import XCTest
 @testable import DBMSUI
@@ -10,6 +11,30 @@ final class ApplicationLogSnapshotTests: XCTestCase {
         XCTAssertTrue(ApplicationLogSnapshot.commandArguments.contains("1h"))
         XCTAssertTrue(ApplicationLogSnapshot.commandArguments.contains("subsystem == \"dev.mydbms.prototype\""))
         XCTAssertFalse(ApplicationLogSnapshot.commandArguments.contains("--process"))
+    }
+
+    func testSnapshotRetentionKeepsOnlyTheNewestBoundedSet() throws {
+        let fileManager = FileManager.default
+        let directory = fileManager.temporaryDirectory
+            .appendingPathComponent("mydbms-log-retention-\(UUID().uuidString)")
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: directory) }
+
+        for index in 0..<(ApplicationLogSnapshot.maximumSnapshotCount + 2) {
+            let url = directory.appendingPathComponent("mydbms-\(String(format: "%02d", index)).log")
+            try Data("log".utf8).write(to: url)
+        }
+
+        ApplicationLogSnapshot.pruneSnapshots(in: directory, fileManager: fileManager)
+
+        let remaining = try fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )
+        XCTAssertEqual(remaining.count, ApplicationLogSnapshot.maximumSnapshotCount)
+        XCTAssertFalse(remaining.contains { $0.lastPathComponent == "mydbms-00.log" })
+        XCTAssertFalse(remaining.contains { $0.lastPathComponent == "mydbms-01.log" })
     }
 }
 

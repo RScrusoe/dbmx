@@ -19,6 +19,8 @@ public enum ApplicationLogSnapshotError: LocalizedError, Sendable, Equatable {
 public enum ApplicationLogSnapshot {
     public static let subsystem = "dev.mydbms.prototype"
     public static let logExecutable = URL(fileURLWithPath: "/usr/bin/log")
+    public static let maximumSnapshotCount = 10
+    public static let maximumSnapshotBytes = 25 * 1024 * 1024
     public static let commandArguments = [
         "show",
         "--style", "compact",
@@ -45,7 +47,7 @@ public enum ApplicationLogSnapshot {
         )
 
         let url = logDirectory.appendingPathComponent(
-            "mydbms-\(UUID().uuidString.lowercased()).log",
+            "mydbms-\(Int(Date().timeIntervalSince1970 * 1_000))-\(UUID().uuidString.lowercased()).log",
             isDirectory: false
         )
         let temporaryURL = logDirectory.appendingPathComponent(
@@ -83,10 +85,41 @@ public enum ApplicationLogSnapshot {
                 throw ApplicationLogSnapshotError.commandFailed(terminationStatus)
             }
             try fileManager.moveItem(at: temporaryURL, to: url)
+            pruneSnapshots(in: logDirectory, fileManager: fileManager)
             return url
         } catch {
             try? fileManager.removeItem(at: temporaryURL)
             throw error
+        }
+    }
+
+    static func pruneSnapshots(in directory: URL, fileManager: FileManager = .default) {
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        let snapshots = urls
+            .filter { $0.lastPathComponent.hasPrefix("mydbms-") && $0.pathExtension == "log" }
+            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+            .map { url in
+                let attributes = try? fileManager.attributesOfItem(atPath: url.path)
+                let bytes = (attributes?[.size] as? NSNumber)?.intValue ?? 0
+                return (url, bytes)
+            }
+
+        var keptCount = 0
+        var keptBytes = 0
+        for snapshot in snapshots {
+            if keptCount < maximumSnapshotCount,
+               keptBytes + snapshot.1 <= maximumSnapshotBytes
+            {
+                keptCount += 1
+                keptBytes += snapshot.1
+            } else {
+                try? fileManager.removeItem(at: snapshot.0)
+            }
         }
     }
 }

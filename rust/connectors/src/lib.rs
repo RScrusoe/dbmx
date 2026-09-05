@@ -2,6 +2,7 @@
 
 use std::{
     fmt::Write as _,
+    io::ErrorKind,
     time::{Duration, Instant},
 };
 
@@ -12,8 +13,8 @@ use my_dbms_domain::{
 };
 use sqlx::{
     mysql::{
-        MySql, MySqlColumn, MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow,
-        MySqlSslMode,
+        MySql, MySqlColumn, MySqlConnectOptions, MySqlDatabaseError, MySqlPool, MySqlPoolOptions,
+        MySqlRow, MySqlSslMode,
     },
     pool::PoolConnection,
     Column as _, Executor as _, Row, Statement as _, TypeInfo as _,
@@ -316,7 +317,28 @@ impl MySqlExplorer {
         config: &ConnectionConfig,
         diagnostics: std::sync::Arc<DiagnosticsRecorder>,
     ) -> Result<Self, ConnectorError> {
+        let started = Instant::now();
+        let tls_mode = match config.tls_mode {
+            TlsMode::Disabled => "disabled",
+            TlsMode::Preferred => "preferred",
+            TlsMode::Required => "required",
+        };
+        tracing::info!(
+            target: "my_dbms_ffi",
+            event = "mysql_connect",
+            phase = "start",
+            tls_mode,
+            has_password = !config.password.is_empty()
+        );
         if config.host.trim().is_empty() {
+            tracing::error!(
+                target: "my_dbms_ffi",
+                event = "mysql_connect",
+                phase = "end",
+                outcome = "failure",
+                elapsed_ms = elapsed_ms(started),
+                failure_kind = "invalid_host"
+            );
             return Err(ConnectorError::InvalidIdentifier { kind: "host" });
         }
 
@@ -336,14 +358,43 @@ impl MySqlExplorer {
             .acquire_timeout(ACQUIRE_TIMEOUT)
             .test_before_acquire(false)
             .max_lifetime(Some(POOL_MAX_LIFETIME));
-        let pool = tokio::time::timeout(CONNECT_TIMEOUT, pool_options.connect_with(options))
-            .await
-            .map_err(|_| ConnectorError::OperationTimedOut {
-                operation: "connect",
-            })?
-            .map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "connect",
-            })?;
+        let pool =
+            match tokio::time::timeout(CONNECT_TIMEOUT, pool_options.connect_with(options)).await {
+                Ok(Ok(pool)) => pool,
+                Ok(Err(error)) => {
+                    tracing::error!(
+                        target: "my_dbms_ffi",
+                        event = "mysql_connect",
+                        phase = "end",
+                        outcome = "failure",
+                        elapsed_ms = elapsed_ms(started),
+                        failure_kind = mysql_connection_failure_kind(&error)
+                    );
+                    return Err(ConnectorError::DatabaseOperation {
+                        operation: "connect",
+                    });
+                }
+                Err(_) => {
+                    tracing::error!(
+                        target: "my_dbms_ffi",
+                        event = "mysql_connect",
+                        phase = "end",
+                        outcome = "timeout",
+                        elapsed_ms = elapsed_ms(started),
+                        failure_kind = "timeout"
+                    );
+                    return Err(ConnectorError::OperationTimedOut {
+                        operation: "connect",
+                    });
+                }
+            };
+        tracing::info!(
+            target: "my_dbms_ffi",
+            event = "mysql_connect",
+            phase = "end",
+            outcome = "success",
+            elapsed_ms = elapsed_ms(started)
+        );
         Ok(Self {
             pool,
             access_mode: config.access_mode,
@@ -1341,6 +1392,41 @@ const fn diagnostic_error_kind(error: &ConnectorError) -> &'static str {
         ConnectorError::TableHasNoPrimaryKey => "table_has_no_primary_key",
         ConnectorError::CellDecode => "cell_decode",
         ConnectorError::InvalidQuery => "invalid_query",
+    }
+}
+
+fn mysql_connection_failure_kind(error: &sqlx::Error) -> &'static str {
+    match error {
+        sqlx::Error::Configuration(_) => "configuration",
+        sqlx::Error::Io(error) => match error.kind() {
+            ErrorKind::TimedOut => "network_timeout",
+            ErrorKind::ConnectionRefused => "connection_refused",
+            ErrorKind::NotFound => "host_not_found",
+            ErrorKind::AddrNotAvailable => "network_unavailable",
+            _ => "network",
+        },
+        sqlx::Error::Database(error) => {
+            if let Some(mysql_error) = error.as_error().downcast_ref::<MySqlDatabaseError>() {
+                return match mysql_error.number() {
+                    1044 | 1130 => "authorization",
+                    1045 => "authentication",
+                    1040 => "server_busy",
+                    2002 | 2003 => "connection_refused",
+                    2005 => "host_not_found",
+                    3159 => "tls_required",
+                    _ => "database_rejected",
+                };
+            }
+            match error.code().as_deref() {
+                Some("08S01") => "network",
+                Some("28000") => "authentication",
+                _ => "database_rejected",
+            }
+        }
+        sqlx::Error::Tls(_) => "tls",
+        sqlx::Error::Protocol(_) => "protocol",
+        sqlx::Error::PoolTimedOut => "pool_timeout",
+        _ => "database_error",
     }
 }
 
@@ -3994,6 +4080,31 @@ mod tests {
             }
             .to_string(),
             "database operation timed out: fetch table page"
+        );
+    }
+
+    #[test]
+    fn connection_failure_logging_uses_stable_network_categories() {
+        assert_eq!(
+            super::mysql_connection_failure_kind(&sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "db.example.test:3306",
+            ))),
+            "connection_refused"
+        );
+        assert_eq!(
+            super::mysql_connection_failure_kind(&sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "db.example.test",
+            ))),
+            "host_not_found"
+        );
+        assert_eq!(
+            super::mysql_connection_failure_kind(&sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "secret endpoint",
+            ))),
+            "network_timeout"
         );
     }
 
