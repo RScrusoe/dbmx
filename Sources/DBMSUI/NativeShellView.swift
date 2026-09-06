@@ -1808,6 +1808,8 @@ public struct NativeShellView: View {
             }
             .disabled(selectedRowIndexes.isEmpty)
             Divider()
+            copyCurrentViewSQLSection()
+            Divider()
             copyCreateTableSQLSection(for: snapshot.table)
             Divider()
             completeTableExportSection(for: snapshot.table)
@@ -1829,6 +1831,38 @@ public struct NativeShellView: View {
                 copyCreateTableSQL(table: table)
             }
             .accessibilityIdentifier("copy-create-table-sql-\(table.id)")
+        }
+    }
+
+    @ViewBuilder
+    private func copyCurrentViewSQLSection() -> some View {
+        Section("Current view") {
+            Button("Copy SQL for current view") {
+                copyCurrentViewSQL()
+            }
+            .accessibilityIdentifier("copy-current-view-sql")
+        }
+    }
+
+    @MainActor
+    private func copyCurrentViewSQL() {
+        Task { @MainActor in
+            do {
+                guard let sql = try await viewModel.currentViewSQL() else { return }
+                NSPasteboard.general.clearContents()
+                guard NSPasteboard.general.setString(sql, forType: .string) else {
+                    throw ExplorerClientError.operation(message: "The current-view SQL could not be copied to the clipboard.")
+                }
+                createTableSQLNotice = CompleteExportNotice(
+                    title: "Current-view SQL copied",
+                    message: "Copied the SQL for the current table view to the clipboard."
+                )
+            } catch {
+                createTableSQLNotice = CompleteExportNotice(
+                    title: "Couldn’t copy current-view SQL",
+                    message: error.localizedDescription
+                )
+            }
         }
     }
 

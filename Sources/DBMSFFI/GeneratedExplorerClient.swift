@@ -26,6 +26,7 @@ public struct GeneratedExplorerClient: ExplorerClient {
         public let recordRecentQuickConnect: @Sendable (String, String, String) async throws -> Void
         public let tables: @Sendable (ExplorerDatabase, Bool) async throws -> ExplorerCatalogResult<ExplorerTable>
         public let browse: @Sendable (ExplorerTable, ExplorerTableBrowseRequest, Bool) async throws -> ExplorerTableSnapshot
+        public let browseSQL: @Sendable (ExplorerTable, ExplorerTableBrowseRequest, [ExplorerColumn]) async throws -> String
         public let browseInSession: @Sendable (ExplorerTable, ExplorerTableBrowseRequest, String, Bool) async throws -> ExplorerTableSnapshot
         public let restoreTableSession: @Sendable (String, ExplorerTable) async throws -> ExplorerTableSessionState?
         public let clearTableSession: @Sendable (String) async throws -> Void
@@ -55,6 +56,9 @@ public struct GeneratedExplorerClient: ExplorerClient {
             recordRecentQuickConnect: @escaping @Sendable (String, String, String) async throws -> Void = { _, _, _ in },
             tables: @escaping @Sendable (ExplorerDatabase, Bool) async throws -> ExplorerCatalogResult<ExplorerTable>,
             browse: @escaping @Sendable (ExplorerTable, ExplorerTableBrowseRequest, Bool) async throws -> ExplorerTableSnapshot,
+            browseSQL: @escaping @Sendable (ExplorerTable, ExplorerTableBrowseRequest, [ExplorerColumn]) async throws -> String = { _, _, _ in
+                throw ExplorerClientError.bindingsUnavailable
+            },
             browseInSession: @escaping @Sendable (ExplorerTable, ExplorerTableBrowseRequest, String, Bool) async throws -> ExplorerTableSnapshot = { _, _, _, _ in
                 throw ExplorerClientError.bindingsUnavailable
             },
@@ -97,6 +101,7 @@ public struct GeneratedExplorerClient: ExplorerClient {
             self.recordRecentQuickConnect = recordRecentQuickConnect
             self.tables = tables
             self.browse = browse
+            self.browseSQL = browseSQL
             self.browseInSession = browseInSession
             self.restoreTableSession = restoreTableSession
             self.clearTableSession = clearTableSession
@@ -178,6 +183,14 @@ public struct GeneratedExplorerClient: ExplorerClient {
         refresh: Bool
     ) async throws -> ExplorerTableSnapshot {
         try await operations.browse(table, request, refresh)
+    }
+
+    public func browseSQL(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest,
+        columns: [ExplorerColumn]
+    ) async throws -> String {
+        try await operations.browseSQL(table, request, columns)
     }
 
     public func browse(
@@ -367,6 +380,20 @@ public extension GeneratedExplorerClient {
                     request: request,
                     refresh: refresh
                 )
+            },
+            browseSQL: { table, request, columns in
+                do {
+                    return try await holder.run { engine in
+                        try engine.renderBrowseSql(
+                            database: table.database.name,
+                            table: table.name,
+                            columns: columns.map(tableColumnRecord),
+                            input: tableBrowseInput(request)
+                        )
+                    }
+                } catch let error as ExplorerError {
+                    throw tableLoadError(error)
+                }
             },
             browseInSession: { table, request, sessionID, refresh in
                 try await holder.browseInSession(
@@ -1293,6 +1320,16 @@ private func explorerColumn(_ record: TableColumnRecord) -> ExplorerColumn {
         isPrimaryKey: record.columnKey == "PRI",
         columnKey: record.columnKey,
         isAutoIncrement: record.isAutoIncrement
+    )
+}
+
+private func tableColumnRecord(_ column: ExplorerColumn) -> TableColumnRecord {
+    TableColumnRecord(
+        name: column.name,
+        dataType: column.type,
+        nullable: column.isNullable,
+        columnKey: column.columnKey,
+        isAutoIncrement: column.isAutoIncrement
     )
 }
 

@@ -244,6 +244,38 @@ final class EngineClientTests: XCTestCase {
         XCTAssertEqual(received.value?.3, 25)
     }
 
+    func testExplorerAdapterRoutesCurrentViewSQL() async throws {
+        let database = ExplorerDatabase(profileID: "profile-a", name: "tenant_a")
+        let table = ExplorerTable(database: database, name: "users")
+        let request = ExplorerTableBrowseRequest(
+            offset: 25,
+            pageSize: .fifty,
+            sort: .init(column: "id", direction: .descending),
+            filter: .init(column: "id", operator: .greaterThan, value: "10")
+        )
+        let columns = [ExplorerColumn(name: "id", type: "BIGINT", isNullable: false)]
+        let client = GeneratedExplorerClient(operations: .init(
+            profiles: { [] },
+            save: { _ in throw ExplorerClientError.bindingsUnavailable },
+            delete: { _ in },
+            test: { _ in },
+            searchDatabases: { _, _, _ in .init(items: [], hasMore: false) },
+            resolveDatabase: { _, _ in nil },
+            tables: { _, _ in .init(items: [], hasMore: false) },
+            browse: { _, _, _ in throw ExplorerClientError.bindingsUnavailable },
+            browseSQL: { receivedTable, receivedRequest, receivedColumns in
+                XCTAssertEqual(receivedTable, table)
+                XCTAssertEqual(receivedRequest, request)
+                XCTAssertEqual(receivedColumns, columns)
+                return "SELECT ..."
+            }
+        ))
+
+        let sql = try await client.browseSQL(table: table, request: request, columns: columns)
+
+        XCTAssertEqual(sql, "SELECT ...")
+    }
+
     func testExplorerAdapterRoutesTypedCellUpdate() async throws {
         let database = ExplorerDatabase(profileID: "profile-a", name: "tenant_a")
         let table = ExplorerTable(database: database, name: "users")

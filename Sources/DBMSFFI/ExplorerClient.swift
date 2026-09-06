@@ -865,6 +865,13 @@ public protocol ExplorerClient: Sendable {
         request: ExplorerTableBrowseRequest,
         refresh: Bool
     ) async throws -> ExplorerTableSnapshot
+    /// Renders the bounded SQL for the currently displayed browse page,
+    /// including its filters, ordering, limit, and offset.
+    func browseSQL(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest,
+        columns: [ExplorerColumn]
+    ) async throws -> String
     /// Loads a page through the Rust process cache for one tab. Implementations
     /// that do not have a native session cache fall back to the ordinary browse
     /// operation, which keeps fixture clients source-compatible.
@@ -940,6 +947,14 @@ public protocol ExplorerClient: Sendable {
 }
 
 public extension ExplorerClient {
+    func browseSQL(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest,
+        columns: [ExplorerColumn]
+    ) async throws -> String {
+        throw ExplorerClientError.bindingsUnavailable
+    }
+
     func browse(
         table: ExplorerTable,
         request: ExplorerTableBrowseRequest,

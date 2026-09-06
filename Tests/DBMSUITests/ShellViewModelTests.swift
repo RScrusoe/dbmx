@@ -754,6 +754,16 @@ final class ExplorerViewModelTests: XCTestCase {
             .init(column: "id", operator: .equal, value: "42"),
             .init(column: "id", operator: .greaterThan, value: "10")
         ])
+
+        viewModel.setFilterRowEnabled(first.id, enabled: false)
+        viewModel.applyFilters()
+        await settle()
+
+        XCTAssertEqual(viewModel.filterRows.count, 2)
+        XCTAssertFalse(viewModel.filterRows.first(where: { $0.id == first.id })?.isEnabled == true)
+        XCTAssertEqual(client.browseRecorder.last?.filters, [
+            .init(column: "id", operator: .greaterThan, value: "10")
+        ])
     }
 
     func testFilterEditsSelectAndEnableTheTouchedRow() async {

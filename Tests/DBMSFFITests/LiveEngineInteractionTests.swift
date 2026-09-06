@@ -155,5 +155,42 @@ final class LiveEngineInteractionTests: XCTestCase {
             "explicit refresh must bypass the retained page rather than report a cache hit"
         )
     }
+
+    func testGeneratedBrowseSQLIncludesCurrentViewControls() throws {
+        let fixture = try fixture()
+        let input = TableBrowseInput(
+            offset: 25,
+            pageSize: .twentyFive,
+            sort: TableSortInput(column: "id", direction: .descending),
+            filters: [
+                TableFilterInput(
+                    column: "id",
+                    operator: .greaterThan,
+                    value: "10",
+                    secondValue: nil
+                )
+            ],
+            defaultSort: nil
+        )
+        let page = try fixture.engine.browsePage(
+            profileId: fixture.profileID,
+            database: fixture.database,
+            table: "wide_rows",
+            input: input,
+            knownSchemaGeneration: nil
+        )
+
+        let sql = try fixture.engine.renderBrowseSql(
+            database: fixture.database,
+            table: "wide_rows",
+            columns: page.columns ?? [],
+            input: input
+        )
+
+        XCTAssertFalse(sql.contains("?"))
+        XCTAssertTrue(sql.contains("`id` > '10'"))
+        XCTAssertTrue(sql.contains("ORDER BY `wide_rows`.`id` DESC"))
+        XCTAssertTrue(sql.hasSuffix("LIMIT 25 OFFSET 25"))
+    }
 }
 #endif

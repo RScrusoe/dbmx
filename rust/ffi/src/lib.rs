@@ -20,8 +20,8 @@ use my_dbms_connectors::{
         DiagnosticSnapshot as ConnectorDiagnosticSnapshot,
         DiagnosticStats as ConnectorDiagnosticStats, DiagnosticsRecorder,
     },
-    ColumnDescription, ConnectorError, DatabaseExplorer, MySqlExplorer, TableCellValue,
-    TableIndexDescription, TableOverview, TablePage, TableStats, MAX_LIST_RESULTS,
+    render_page_sql, ColumnDescription, ConnectorError, DatabaseExplorer, MySqlExplorer,
+    TableCellValue, TableIndexDescription, TableOverview, TablePage, TableStats, MAX_LIST_RESULTS,
 };
 use my_dbms_domain::{
     AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
@@ -1897,6 +1897,24 @@ impl ExplorerEngine {
         result
     }
 
+    /// Renders the exact bounded browse query for the already-loaded schema.
+    /// This is pure and does not contact `MySQL`; it exists for the user's
+    /// explicit "Copy SQL" action.
+    pub fn render_browse_sql(
+        &self,
+        database: String,
+        table: String,
+        columns: Vec<TableColumnRecord>,
+        input: TableBrowseInput,
+    ) -> Result<String, ExplorerError> {
+        let columns: Vec<ColumnDescription> = columns
+            .into_iter()
+            .map(column_description_from_record)
+            .collect();
+        render_page_sql(&database, &table, &columns, &browse_request(input))
+            .map_err(|error| map_connector_error(&error))
+    }
+
     /// Fetches or restores one table page inside a tab-scoped process cache.
     ///
     /// The cache stores only the latest successful request and page for each
@@ -2932,6 +2950,16 @@ fn cached_table_stats(stats: &TableStats) -> CachedTableStats {
 }
 
 fn column_description_from_cached(column: CachedColumn) -> ColumnDescription {
+    ColumnDescription {
+        name: column.name,
+        data_type: column.data_type,
+        nullable: column.nullable,
+        column_key: column.column_key,
+        is_auto_increment: column.is_auto_increment,
+    }
+}
+
+fn column_description_from_record(column: TableColumnRecord) -> ColumnDescription {
     ColumnDescription {
         name: column.name,
         data_type: column.data_type,

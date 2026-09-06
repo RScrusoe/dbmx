@@ -999,6 +999,15 @@ public final class ExplorerViewModel: ObservableObject {
     }
     public var filteredTables: [ExplorerTable] { activeContext.filteredTables }
     public var activeBrowseRequest: ExplorerTableBrowseRequest { browseRequest(offset: loadedSnapshot?.offset ?? 0) }
+    public var currentViewBrowseRequest: ExplorerTableBrowseRequest? {
+        guard let snapshot = loadedSnapshot else { return nil }
+        guard let displayed = previousPageForDiff,
+              displayed.table == snapshot.table,
+              displayed.snapshot.offset == snapshot.offset else {
+            return activeBrowseRequest
+        }
+        return displayed.request
+    }
     public var filterColumn: String { filterRows.first?.column ?? "" }
     public var filterOperator: ExplorerTableFilterOperator { filterRows.first?.operator ?? .contains }
     public var filterValue: String { filterRows.first?.value ?? "" }
@@ -1189,6 +1198,11 @@ public final class ExplorerViewModel: ObservableObject {
     /// context-menu action without changing the active browse workspace.
     public func createTableSQL(for table: ExplorerTable) async throws -> String {
         try await client.createTableSQL(table: table)
+    }
+
+    public func currentViewSQL() async throws -> String? {
+        guard let snapshot = loadedSnapshot, let request = currentViewBrowseRequest else { return nil }
+        return try await client.browseSQL(table: snapshot.table, request: request, columns: snapshot.columns)
     }
 
     // MARK: Query tab

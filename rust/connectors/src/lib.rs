@@ -2037,6 +2037,91 @@ fn build_page_query<'a>(
     })
 }
 
+/// Renders the same bounded browse query used for a page, with its bound
+/// values inlined for a user-requested clipboard copy.
+///
+/// # Errors
+///
+/// Returns the same validation error as the live page-query builder.
+pub fn render_page_sql(
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    request: &TableBrowseRequest,
+) -> Result<String, ConnectorError> {
+    let plan = build_page_query(
+        database,
+        table,
+        columns,
+        request,
+        &preview_projections(columns),
+    )?;
+    let mut literals: Vec<String> = plan
+        .filter_values
+        .iter()
+        .map(|value| mysql_string_literal(value))
+        .collect();
+    literals.push(request.page_size.to_string());
+    literals.push(request.offset.to_string());
+    Ok(inline_query_parameters(&plan.sql, &literals))
+}
+
+fn mysql_string_literal(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\0' => escaped.push_str("\\0"),
+            '\u{0008}' => escaped.push_str("\\b"),
+            '\t' => escaped.push_str("\\t"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\u{001a}' => escaped.push_str("\\Z"),
+            '\\' => escaped.push_str("\\\\"),
+            '\'' => escaped.push_str("''"),
+            _ => escaped.push(character),
+        }
+    }
+    format!("'{escaped}'")
+}
+
+fn inline_query_parameters(sql: &str, literals: &[String]) -> String {
+    let mut rendered = String::with_capacity(sql.len());
+    let mut quote = None;
+    let mut literal_index = 0;
+    let mut characters = sql.chars().peekable();
+    while let Some(character) = characters.next() {
+        if let Some(current_quote) = quote {
+            rendered.push(character);
+            if character == '\\' {
+                if let Some(escaped) = characters.next() {
+                    rendered.push(escaped);
+                }
+            } else if character == current_quote {
+                if characters.peek() == Some(&current_quote) {
+                    rendered.push(characters.next().expect("peeked quote"));
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        match character {
+            '\'' | '"' | '`' => {
+                quote = Some(character);
+                rendered.push(character);
+            }
+            '?' if literal_index < literals.len() => {
+                rendered.push_str(&literals[literal_index]);
+                literal_index += 1;
+            }
+            _ => rendered.push(character),
+        }
+    }
+    debug_assert_eq!(literal_index, literals.len());
+    rendered
+}
+
 fn filter_operator_supports_column(operator: FilterOperator, data_type: &str) -> bool {
     let kind = mysql_column_kind(data_type);
     match operator {
@@ -2635,7 +2720,7 @@ mod tests {
         bounded_bytes_preview, bounded_text_preview, build_cell_read_query,
         build_cell_update_query, build_create_table_sql_query, build_page_query, group_index_rows,
         mysql_column_kind, preview_projections, projection_for_column, quote_identifier,
-        validate_bound, validate_cell_read_request, validate_cell_update_request,
+        render_page_sql, validate_bound, validate_cell_read_request, validate_cell_update_request,
         validate_page_request, validate_query_request, validate_query_statement,
         validate_visible_columns, ColumnDescription, ConnectorError, DatabaseExplorer,
         MySqlExplorer, ALLOWED_PAGE_ROWS, MAX_PAGE_ROWS, MAX_QUERY_ROWS,
@@ -2895,6 +2980,46 @@ mod tests {
     #[test]
     fn identifiers_are_backtick_escaped() {
         assert_eq!(quote_identifier("orders`archive"), "`orders``archive`");
+    }
+
+    #[test]
+    fn rendered_page_sql_inlines_filters_sort_limit_and_offset() {
+        let mut columns = columns();
+        columns[1].name = "display?`name".to_owned();
+        let request = TableBrowseRequest {
+            offset: 50,
+            page_size: 25,
+            sort: Some(TableSort {
+                column: columns[1].name.clone(),
+                direction: SortDirection::Ascending,
+            }),
+            filters: vec![
+                TableFilter {
+                    column: columns[1].name.clone(),
+                    operator: FilterOperator::Contains,
+                    value: Some("O'Reilly\\path\n".to_owned()),
+                    second_value: None,
+                },
+                TableFilter {
+                    column: "id".to_owned(),
+                    operator: FilterOperator::GreaterThan,
+                    value: Some("7".to_owned()),
+                    second_value: None,
+                },
+            ],
+            default_sort: None,
+        };
+
+        assert_eq!(
+            render_page_sql(
+                "tenant`archive",
+                "order`items",
+                &columns,
+                &request
+            )
+            .unwrap(),
+            "SELECT `id`, `display?``name` FROM `tenant``archive`.`order``items` WHERE LOCATE('O''Reilly\\\\path\\n', `display?``name`) > 0 AND `id` > '7' ORDER BY `order``items`.`display?``name` ASC LIMIT 25 OFFSET 50"
+        );
     }
 
     #[test]
