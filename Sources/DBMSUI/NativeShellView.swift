@@ -66,18 +66,39 @@ private struct ConnectionStatusBadge: View {
     }
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: Theme.Space.xs) {
             Circle()
                 .fill(tint)
                 .frame(width: 6, height: 6)
             Text(status.rawValue)
         }
-        .font(.caption2.weight(.medium))
+        .font(Theme.Typography.captionStrong)
         .foregroundStyle(tint)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
+        .padding(.horizontal, Theme.Space.xs + 2)
+        .padding(.vertical, Theme.Space.xxs)
         .background(tint.opacity(0.14), in: Capsule())
         .accessibilityIdentifier("connection-status-\(status.rawValue)")
+    }
+}
+
+/// Single sidebar-footer badge for the connection profile's access mode.
+/// Access mode belongs to the profile, not to each table, so it appears once
+/// beside the connection status instead of on every row.
+private struct AccessModeBadge: View {
+    let accessMode: ExplorerAccessMode
+
+    private var tint: Color {
+        accessMode == .readOnly ? Theme.Status.warning : Theme.Status.info
+    }
+
+    var body: some View {
+        Text(accessMode.displayName)
+            .font(Theme.Typography.captionStrong)
+            .foregroundStyle(tint)
+            .padding(.horizontal, Theme.Space.xs + 2)
+            .padding(.vertical, Theme.Space.xxs)
+            .background(tint.opacity(0.14), in: Capsule())
+            .accessibilityIdentifier("sidebar-access-mode-\(accessMode.displayName)")
     }
 }
 
@@ -296,6 +317,7 @@ public struct NativeShellView: View {
     @State private var highlightedTableID: String?
     @FocusState private var focusedConnectionRegion: ConnectionSidebarFocus?
     @State private var highlightedConnectionID: String?
+    @State private var isFilterPopoverPresented = false
     @Environment(\.openSettings) private var openSettings
 
     public init(viewModel: @autoclosure @escaping () -> ExplorerViewModel) {
@@ -590,6 +612,19 @@ public struct NativeShellView: View {
                         .padding(.bottom, 12)
                     Divider()
                     tablesSection
+                    if let profile = selectedProfile {
+                        Divider()
+                        HStack(spacing: Theme.Space.s) {
+                            Label(profile.name, systemImage: "externaldrive.connected.to.line.below")
+                                .lineLimit(1)
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            AccessModeBadge(accessMode: profile.accessMode)
+                            ConnectionStatusBadge(status: viewModel.connectionStatus)
+                        }
+                        .padding(Theme.Space.m)
+                    }
                 }
             }
         }
@@ -647,13 +682,14 @@ public struct NativeShellView: View {
 
             if let profile = selectedProfile {
                 Divider()
-                HStack {
+                HStack(spacing: Theme.Space.s) {
                     Label(profile.name, systemImage: "externaldrive.connected.to.line.below")
                         .lineLimit(1)
                     Spacer()
+                    AccessModeBadge(accessMode: profile.accessMode)
                     ConnectionStatusBadge(status: viewModel.connectionStatus)
                 }
-                .padding(12)
+                .padding(Theme.Space.m)
             }
         }
         .accessibilityIdentifier("connection-selection-sidebar")
@@ -722,22 +758,13 @@ public struct NativeShellView: View {
     }
 
     private func connectionRow(_ profile: ExplorerProfile) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Theme.Space.s) {
             Label(profile.name, systemImage: "externaldrive.connected.to.line.below")
                 .lineLimit(1)
             Spacer()
             if profile.id == viewModel.selectedProfileID {
                 ConnectionStatusBadge(status: viewModel.connectionStatus)
             }
-            Text(profile.accessMode.displayName)
-                .font(.caption2.weight(.medium))
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(
-                    profile.accessMode == .readOnly ? Theme.Status.warning.opacity(0.16) : Theme.accentWash,
-                    in: Capsule()
-                )
-                .foregroundStyle(profile.accessMode == .readOnly ? .orange : .blue)
         }
         .contentShape(Rectangle())
         .tag(profile.id)
@@ -791,12 +818,11 @@ public struct NativeShellView: View {
     }
 
     private var compactContext: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: Theme.Space.s) {
+            HStack(spacing: Theme.Space.xs + 2) {
                 if let profile = selectedProfile {
                     Label(profile.name, systemImage: "externaldrive.connected.to.line.below")
                         .lineLimit(1)
-                    ConnectionStatusBadge(status: viewModel.connectionStatus)
                 }
                 Spacer()
                 Menu {
@@ -1214,7 +1240,7 @@ public struct NativeShellView: View {
     @ViewBuilder
     private var detail: some View {
         VStack(spacing: 0) {
-            detailContextBar
+            consolidatedHeader
             Divider()
             tableDetail
         }
@@ -1222,72 +1248,216 @@ public struct NativeShellView: View {
         .background(detailSurface)
     }
 
-    private var detailContextBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "externaldrive.connected.to.line.below")
-                .foregroundStyle(.secondary)
-            if let profile = selectedProfile {
-                Text(profile.name)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            } else {
-                Text("No connection")
-                    .foregroundStyle(.secondary)
-            }
-            if let database = viewModel.selectedDatabase {
-                Image(systemName: "chevron.right")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                Button {
-                    isDatabaseChooserPresented = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "cylinder")
-                        Text(database.name)
+    /// Single consolidated row beneath the tab strip. Previously the context
+    /// bar, filter bar, and action row stacked as three separate bars above
+    /// the grid; they now share one horizontally scrollable row so the grid
+    /// moves up. The tab strip stays its own top row. Every control is
+    /// preserved: context and mode are inline, browse actions are inline,
+    /// and the full filter editor lives in a popover (still identified as
+    /// `table-filter-bar`) instead of pushing the grid down.
+    @ViewBuilder
+    private var consolidatedHeader: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: Theme.Space.s) {
+                HStack(spacing: Theme.Space.s) {
+                    Image(systemName: "externaldrive.connected.to.line.below")
+                        .foregroundStyle(.secondary)
+                    if let profile = selectedProfile {
+                        Text(profile.name)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        Image(systemName: "chevron.down")
-                            .font(.caption.weight(.semibold))
+                    } else {
+                        Text("No connection")
+                            .foregroundStyle(.secondary)
+                    }
+                    if let database = viewModel.selectedDatabase {
+                        Image(systemName: "chevron.right")
+                            .font(Theme.Typography.caption)
+                            .foregroundStyle(.tertiary)
+                        Button {
+                            isDatabaseChooserPresented = true
+                        } label: {
+                            HStack(spacing: Theme.Space.xs + 2) {
+                                Image(systemName: "cylinder")
+                                Text(database.name)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Image(systemName: "chevron.down")
+                                    .font(Theme.Typography.captionStrong)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Change database")
+                        .accessibilityIdentifier("active-database")
+                    }
+                    if let table = viewModel.selectedTable {
+                        Image(systemName: "chevron.right")
+                            .font(Theme.Typography.caption)
+                            .foregroundStyle(.tertiary)
+                        Label(table.name, systemImage: "tablecells")
+                            .font(Theme.Typography.bodyStrong)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(table.name)
+                            .accessibilityIdentifier("active-table")
+                    } else {
+                        Text("No table selected")
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("active-table")
                     }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Change database")
-                .accessibilityIdentifier("active-database")
+                Picker(selection: $tableDetailMode) {
+                    ForEach(TableDetailMode.allCases) { mode in
+                        Label(mode.title, systemImage: mode.systemImage).tag(mode)
+                    }
+                } label: {
+                    EmptyView()
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 240)
+                .disabled(viewModel.selectedTable == nil)
+                .accessibilityIdentifier("table-detail-mode")
+                if let snapshot = browseToolbarSnapshot {
+                    Divider()
+                        .frame(height: 16)
+                    browseActionsRow(snapshot: snapshot)
+                }
             }
-            if let table = viewModel.selectedTable {
-                Image(systemName: "chevron.right")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                Label(table.name, systemImage: "tablecells")
-                    .font(.headline)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(table.name)
-                    .accessibilityIdentifier("active-table")
-            } else {
-                Text("No table selected")
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("active-table")
+            .padding(.horizontal, Theme.Space.l)
+            .padding(.vertical, Theme.Space.s)
+        }
+        .scrollIndicators(.hidden)
+        .background(.bar)
+        .font(Theme.Typography.secondary)
+        .accessibilityIdentifier("active-context")
+    }
+
+    /// Snapshot for the inline browse controls. Only the browse destination
+    /// shows filter, paging, refresh, auto-reload, scratchpad, and export
+    /// inline; query and overview keep just context and mode.
+    private var browseToolbarSnapshot: ExplorerTableSnapshot? {
+        guard tableDetailMode == .browse else { return nil }
+        guard let snapshot = viewModel.loadedSnapshot, !snapshot.columns.isEmpty else { return nil }
+        return snapshot
+    }
+
+    private var filterButtonTitle: String {
+        let enabledCount = viewModel.filterRows.filter(\.isEnabled).count
+        if enabledCount == 0 { return "Filters" }
+        return enabledCount == 1 ? "1 filter" : "\(enabledCount) filters"
+    }
+
+    @ViewBuilder
+    private func browseActionsRow(snapshot: ExplorerTableSnapshot) -> some View {
+        let autoReloadPresentation = AutoReloadMenuPresentation(interval: viewModel.autoRefresh.interval)
+        HStack(spacing: Theme.Space.s + 2) {
+            Button {
+                isFilterPopoverPresented.toggle()
+            } label: {
+                HStack(spacing: Theme.Space.xs + 2) {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                    Text(filterButtonTitle)
+                }
             }
-            Spacer()
-            Picker(selection: $tableDetailMode) {
-                ForEach(TableDetailMode.allCases) { mode in
-                    Label(mode.title, systemImage: mode.systemImage).tag(mode)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Show filters; the full filter editor opens in a popover")
+            .accessibilityIdentifier("toggle-filter-popover")
+            .popover(isPresented: $isFilterPopoverPresented) {
+                TableFilterBar(viewModel: viewModel, columns: snapshot.columns)
+                    .padding(Theme.Space.m)
+                    .frame(minWidth: 520)
+            }
+            Menu {
+                Picker("Page size", selection: Binding(
+                    get: { viewModel.browsePageSize },
+                    set: { viewModel.setBrowsePageSize($0) }
+                )) {
+                    ForEach(ExplorerBrowsePageSize.allCases) { size in
+                        Text(size.displayName).tag(size)
+                    }
                 }
             } label: {
-                EmptyView()
+                Text("\(viewModel.browsePageSize.rowCount) / page")
+                    .font(Theme.Typography.secondary.monospacedDigit())
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 240)
-            .disabled(viewModel.selectedTable == nil)
-            .accessibilityIdentifier("table-detail-mode")
+            .menuStyle(.borderedButton)
+            .fixedSize()
+            .accessibilityLabel("Rows per page")
+            .help("Rows per page")
+            Divider()
+                .frame(height: 16)
+            HStack(spacing: Theme.Space.xs + 2) {
+                Button {
+                    selectedRowIndexes.removeAll()
+                    viewModel.firstPage()
+                } label: {
+                    Label("First page", systemImage: "backward.end")
+                }
+                .disabled(snapshot.offset == 0)
+                .help("First page")
+                Button {
+                    selectedRowIndexes.removeAll()
+                    viewModel.previousPage()
+                } label: {
+                    Label("Previous page", systemImage: "chevron.left")
+                }
+                .disabled(snapshot.offset == 0)
+                .help("Previous page")
+                Button {
+                    selectedRowIndexes.removeAll()
+                    viewModel.nextPage()
+                } label: {
+                    Label("Next page", systemImage: "chevron.right")
+                }
+                .disabled(!snapshot.hasMore)
+                .help("Next page")
+            }
+            Divider()
+                .frame(height: 16)
+            Button {
+                selectedRowIndexes.removeAll()
+                viewModel.refreshTable()
+            } label: {
+                Label("Refresh", systemImage: "arrow.clockwise")
+            }
+            .help("Reload the current page (⌘R)")
+            Menu {
+                ForEach(autoReloadPresentation.options) { option in
+                    Button {
+                        viewModel.setAutoRefreshInterval(option.interval)
+                    } label: {
+                        autoRefreshMenuItem(
+                            title: option.title,
+                            selected: option.isSelected
+                        )
+                    }
+                }
+            } label: {
+                HStack(spacing: Theme.Space.xs + 2) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                    Text(autoReloadPresentation.label)
+                }
+            }
+            .menuStyle(.borderedButton)
+            .fixedSize()
+            .accessibilityLabel("Auto-reload interval")
+            .help("Reload the current page automatically; pauses while editing, querying, or the window is hidden")
+            .accessibilityIdentifier("auto-refresh-menu")
+            Button {
+                viewModel.toggleScratchpad()
+            } label: {
+                Label("Scratchpad", systemImage: "clipboard")
+            }
+            .help("Toggle investigation scratchpad (⇧⌘Y)")
+            .accessibilityIdentifier("toggle-scratchpad")
+            exportMenu(snapshot: snapshot)
         }
-        .font(.subheadline)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .accessibilityIdentifier("active-context")
+        .labelStyle(.iconOnly)
+        .controlSize(.small)
+        .accessibilityIdentifier("table-toolbar")
     }
 
     @ViewBuilder
@@ -1321,7 +1491,6 @@ public struct NativeShellView: View {
             } else {
                 let timestampPlans = TimestampDisplayPlan.prepared(for: snapshot, viewModel: viewModel)
                 VStack(spacing: 0) {
-                    tableToolbar(snapshot: snapshot)
                     if let retainedError = viewModel.retainedDataError {
                         retainedDataBanner(message: retainedError)
                     }
@@ -1463,118 +1632,6 @@ public struct NativeShellView: View {
         case .empty:
             ContentUnavailableView("No overview metadata", systemImage: "info.circle")
         }
-    }
-
-    private func tableToolbar(snapshot: ExplorerTableSnapshot) -> some View {
-        let autoReloadPresentation = AutoReloadMenuPresentation(interval: viewModel.autoRefresh.interval)
-
-        return VStack(spacing: 0) {
-            TableFilterBar(viewModel: viewModel, columns: snapshot.columns)
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 8)
-
-            HStack(spacing: 10) {
-                Menu {
-                    Picker("Page size", selection: Binding(
-                        get: { viewModel.browsePageSize },
-                        set: { viewModel.setBrowsePageSize($0) }
-                    )) {
-                        ForEach(ExplorerBrowsePageSize.allCases) { size in
-                            Text(size.displayName).tag(size)
-                        }
-                    }
-                } label: {
-                    Text("\(viewModel.browsePageSize.rowCount) / page")
-                        .font(.callout.monospacedDigit())
-                }
-                .menuStyle(.borderedButton)
-                .fixedSize()
-                .accessibilityLabel("Rows per page")
-                .help("Rows per page")
-
-                Divider()
-                    .frame(height: 16)
-
-                HStack(spacing: 6) {
-                    Button {
-                        selectedRowIndexes.removeAll()
-                        viewModel.firstPage()
-                    } label: {
-                        Label("First page", systemImage: "backward.end")
-                    }
-                    .disabled(snapshot.offset == 0)
-                    .help("First page")
-                    Button {
-                        selectedRowIndexes.removeAll()
-                        viewModel.previousPage()
-                    } label: {
-                        Label("Previous page", systemImage: "chevron.left")
-                    }
-                    .disabled(snapshot.offset == 0)
-                    .help("Previous page")
-                    Button {
-                        selectedRowIndexes.removeAll()
-                        viewModel.nextPage()
-                    } label: {
-                        Label("Next page", systemImage: "chevron.right")
-                    }
-                    .disabled(!snapshot.hasMore)
-                    .help("Next page")
-                }
-
-                Divider()
-                    .frame(height: 16)
-
-                Button {
-                    selectedRowIndexes.removeAll()
-                    viewModel.refreshTable()
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                }
-                .help("Reload the current page (⌘R)")
-
-                Menu {
-                    ForEach(autoReloadPresentation.options) { option in
-                        Button {
-                            viewModel.setAutoRefreshInterval(option.interval)
-                        } label: {
-                            autoRefreshMenuItem(
-                                title: option.title,
-                                selected: option.isSelected
-                            )
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                        Text(autoReloadPresentation.label)
-                    }
-                }
-                .menuStyle(.borderedButton)
-                .fixedSize()
-                .accessibilityLabel("Auto-reload interval")
-                .help("Reload the current page automatically; pauses while editing, querying, or the window is hidden")
-                .accessibilityIdentifier("auto-refresh-menu")
-
-                Spacer()
-
-                Button {
-                    viewModel.toggleScratchpad()
-                } label: {
-                    Label("Scratchpad", systemImage: "clipboard")
-                }
-                .help("Toggle investigation scratchpad (⇧⌘Y)")
-                .accessibilityIdentifier("toggle-scratchpad")
-                exportMenu(snapshot: snapshot)
-            }
-            .labelStyle(.iconOnly)
-            .controlSize(.small)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-        }
-        .background(.bar)
-        .accessibilityIdentifier("table-toolbar")
     }
 
     @ViewBuilder

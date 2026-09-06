@@ -63,24 +63,172 @@ enum Theme {
 
     // MARK: - Signal accent
 
+    /// UserDefaults key for the user-selected accent, stored as a hex string
+    /// such as "#0A7082". Empty or missing means the built-in teal. Stored
+    /// via AppStorage/UserDefaults so no new FFI call is needed.
+    static let accentHexDefaultsKey = "mydbms.accentColorHex"
+
+    /// Canonical hex for the built-in light-mode teal, used as the settings
+    /// starting point and for tests. The running default remains the adaptive
+    /// teal pair below when no custom value is stored.
+    static let defaultAccentHex = "#0A7082"
+
     /// The app's own accent. Deliberately not the macOS default blue: a
     /// teal signal reads as instrumentation, stays legible on the near-black
     /// data surfaces, and never collides with the semantic red/green/amber
     /// used to mean something specific in the grid.
-    static let accentNS = nsAdaptive(
+    ///
+    /// Reads the user-selected hex when set and parseable; otherwise falls
+    /// back to the built-in adaptive teal.
+    ///
+    /// The default is a cached instance (not a fresh provider per access) so
+    /// `Theme.Syntax.key` and similar aliases stay pointer-equal across
+    /// accesses, which existing highlighter tests assert.
+    static var accentNS: NSColor {
+        if let hex = UserDefaults.standard.string(forKey: accentHexDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hex.isEmpty,
+           let custom = accentNSColor(fromHex: hex)
+        {
+            return custom
+        }
+        return defaultAccentNSValue
+    }
+    static var accent: Color { Color(nsColor: accentNS) }
+
+    /// Cached built-in adaptive teal pair. Single instances preserve the
+    /// previous `static let` identity semantics when no custom accent is set.
+    private static let defaultAccentNSValue: NSColor = nsAdaptive(
         light: NSColor(srgbRed: 0.04, green: 0.44, blue: 0.51, alpha: 1),
         dark: NSColor(srgbRed: 0.29, green: 0.79, blue: 0.86, alpha: 1)
     )
-    static let accent = Color(nsColor: accentNS)
+    private static let defaultAccentSolidNSValue: NSColor = nsAdaptive(
+        light: NSColor(srgbRed: 0.04, green: 0.42, blue: 0.49, alpha: 1),
+        dark: NSColor(srgbRed: 0.06, green: 0.42, blue: 0.50, alpha: 1)
+    )
 
     /// Fill behind a solid selection and behind prominent controls. Kept dark
     /// enough that white label text clears WCAG AA (>= 4.5:1) in both
     /// appearances; the previous dark-mode teal measured 4.48:1.
-    static let accentSolidNS = nsAdaptive(
-        light: NSColor(srgbRed: 0.04, green: 0.42, blue: 0.49, alpha: 1),
-        dark: NSColor(srgbRed: 0.06, green: 0.42, blue: 0.50, alpha: 1)
-    )
-    static let accentSolid = Color(nsColor: accentSolidNS)
+    ///
+    /// A custom accent is darkened until white text clears 4.5:1; the
+    /// built-in adaptive pair is returned unchanged when no custom value is
+    /// stored.
+    static var accentSolidNS: NSColor {
+        if let hex = UserDefaults.standard.string(forKey: accentHexDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hex.isEmpty,
+           let custom = accentNSColor(fromHex: hex)
+        {
+            return solidAccentNSColor(forAccent: custom)
+        }
+        return defaultAccentSolidNSValue
+    }
+    static var accentSolid: Color { Color(nsColor: accentSolidNS) }
+
+    /// Resolve the signal accent for an explicit stored hex value. Pure and
+    /// testable: `nil`, empty, or unparseable input returns the built-in
+    /// adaptive teal.
+    static func resolvedAccentNS(storedHex: String?) -> NSColor {
+        if let hex = storedHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hex.isEmpty,
+           let custom = accentNSColor(fromHex: hex)
+        {
+            return custom
+        }
+        return defaultAccentNSValue
+    }
+
+    /// Resolve the solid fill for an explicit stored hex value. Pure and
+    /// testable. Custom values are darkened until white clears 4.5:1.
+    static func resolvedAccentSolidNS(storedHex: String?) -> NSColor {
+        if let hex = storedHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hex.isEmpty,
+           let custom = accentNSColor(fromHex: hex)
+        {
+            return solidAccentNSColor(forAccent: custom)
+        }
+        return defaultAccentSolidNSValue
+    }
+
+    /// Parse "#RRGGBB" or "RRGGBB" (case-insensitive, surrounding whitespace
+    /// allowed) into an sRGB color. Returns nil for anything else, including
+    /// short forms, alpha variants, and non-hex characters.
+    static func accentNSColor(fromHex hex: String) -> NSColor? {
+        var cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if cleaned.hasPrefix("#") { cleaned.removeFirst() }
+        guard cleaned.count == 6 else { return nil }
+        var value: UInt64 = 0
+        let scanner = Scanner(string: cleaned)
+        guard scanner.scanHexInt64(&value), scanner.isAtEnd else { return nil }
+        let red = CGFloat((value & 0xFF0000) >> 16) / 255
+        let green = CGFloat((value & 0x00FF00) >> 8) / 255
+        let blue = CGFloat(value & 0x0000FF) / 255
+        return NSColor(srgbRed: red, green: green, blue: blue, alpha: 1)
+    }
+
+    /// Format an accent color as canonical "#RRGGBB" uppercase. Returns nil
+    /// when the color cannot be represented in sRGB.
+    static func hexString(forAccent color: NSColor) -> String? {
+        guard let rgb = color.usingColorSpace(.sRGB) else { return nil }
+        var red: CGFloat = 0
+        var green: CGFloat = 0
+        var blue: CGFloat = 0
+        var alpha: CGFloat = 0
+        rgb.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
+        let r = max(0, min(255, Int((red * 255).rounded())))
+        let g = max(0, min(255, Int((green * 255).rounded())))
+        let b = max(0, min(255, Int((blue * 255).rounded())))
+        return String(format: "#%02X%02X%02X", r, g, b)
+    }
+
+    /// WCAG 2.x relative luminance for an sRGB color.
+    static func relativeLuminance(of color: NSColor) -> Double? {
+        guard let rgb = color.usingColorSpace(.sRGB) else { return nil }
+        var red: CGFloat = 0
+        var green: CGFloat = 0
+        var blue: CGFloat = 0
+        var alpha: CGFloat = 0
+        rgb.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
+        func linearize(_ component: Double) -> Double {
+            component <= 0.04045 ? component / 12.92 : pow((component + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linearize(Double(red)) + 0.7152 * linearize(Double(green)) + 0.0722 * linearize(Double(blue))
+    }
+
+    /// WCAG contrast ratio between two colors. Returns nil when either color
+    /// cannot be represented in sRGB.
+    static func contrastRatio(between first: NSColor, and second: NSColor) -> Double? {
+        guard
+            let firstLuminance = relativeLuminance(of: first),
+            let secondLuminance = relativeLuminance(of: second)
+        else { return nil }
+        let lighter = max(firstLuminance, secondLuminance)
+        let darker = min(firstLuminance, secondLuminance)
+        return (lighter + 0.05) / (darker + 0.05)
+    }
+
+    /// Derive the solid fill behind white label text from a user-chosen
+    /// accent. Repeatedly darkens toward black until white clears 4.5:1, so
+    /// even very light inputs such as yellow produce a compliant fill. Pure
+    /// and testable.
+    static func solidAccentNSColor(forAccent accent: NSColor) -> NSColor {
+        guard let rgb = accent.usingColorSpace(.sRGB) else { return accent }
+        var red: CGFloat = 0
+        var green: CGFloat = 0
+        var blue: CGFloat = 0
+        var alpha: CGFloat = 0
+        rgb.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
+        var candidate = NSColor(srgbRed: red, green: green, blue: blue, alpha: 1)
+        let white = NSColor.white
+        for _ in 0..<100 {
+            guard let ratio = contrastRatio(between: candidate, and: white) else { break }
+            if ratio >= 4.5 { break }
+            red *= 0.9
+            green *= 0.9
+            blue *= 0.9
+            candidate = NSColor(srgbRed: red, green: green, blue: blue, alpha: 1)
+        }
+        return candidate
+    }
 
     /// Text/icon color that sits on `accentSolid`.
     static let onAccent = Color.white
@@ -151,15 +299,17 @@ enum Theme {
     // MARK: - Selection, one definition per tier
 
     /// Tier 1 — committed selection. The thing you are looking at.
-    static let selectionSolid = accentSolid
+    static var selectionSolid: Color { accentSolid }
     static let selectionSolidText = onAccent
 
     /// Tier 2 — keyboard preview / pending focus. Clearly visible, clearly
     /// not yet committed.
-    static let selectionSoft = adaptive(
-        light: accentNS.withAlphaComponent(0.20),
-        dark: accentNS.withAlphaComponent(0.26)
-    )
+    static var selectionSoft: Color {
+        adaptive(
+            light: accentNS.withAlphaComponent(0.20),
+            dark: accentNS.withAlphaComponent(0.26)
+        )
+    }
 
     /// Tier 3 — pointer hover. Neutral: hover is not a signal.
     static let hoverFill = adaptive(
@@ -168,10 +318,12 @@ enum Theme {
     )
 
     /// Quiet accent wash for badges and "this is active" chips.
-    static let accentWash = adaptive(
-        light: accentNS.withAlphaComponent(0.13),
-        dark: accentNS.withAlphaComponent(0.18)
-    )
+    static var accentWash: Color {
+        adaptive(
+            light: accentNS.withAlphaComponent(0.13),
+            dark: accentNS.withAlphaComponent(0.18)
+        )
+    }
 
     /// Neutral chip/well fill for inline code, counts, and key caps.
     static let neutralWash = adaptive(
@@ -195,7 +347,7 @@ enum Theme {
             light: NSColor(srgbRed: 0.70, green: 0.16, blue: 0.16, alpha: 1),
             dark: NSColor(srgbRed: 0.98, green: 0.47, blue: 0.45, alpha: 1)
         ))
-        static let info = accent
+        static var info: Color { accent }
     }
 
     /// Syntax colors for SQL and JSON. Tuned as one family around the teal
@@ -222,7 +374,7 @@ enum Theme {
             light: NSColor.black.withAlphaComponent(0.40),
             dark: NSColor.white.withAlphaComponent(0.38)
         )
-        static let key = accentNS
+        static var key: NSColor { accentNS }
         static let literal = nsAdaptive(
             light: NSColor(srgbRed: 0.58, green: 0.24, blue: 0.44, alpha: 1),
             dark: NSColor(srgbRed: 0.93, green: 0.62, blue: 0.79, alpha: 1)

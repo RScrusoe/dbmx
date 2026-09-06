@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// The app's Settings pane. Startup behavior is the only product preference
@@ -5,6 +6,11 @@ import SwiftUI
 /// snapshot uses.
 public struct AppSettingsView: View {
     @ObservedObject private var viewModel: ExplorerViewModel
+    // Accent uses AppStorage/UserDefaults as a hex string on purpose: the
+    // neighbouring preferences go through ExplorerViewModel and the Rust
+    // settings store, but adding a new FFI call for a purely local UI tint
+    // is explicitly out of scope.
+    @AppStorage("mydbms.accentColorHex") private var accentHexStorage: String = ""
 
     public init(viewModel: ExplorerViewModel) {
         self.viewModel = viewModel
@@ -38,6 +44,22 @@ public struct AppSettingsView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+            Divider()
+
+            HStack(spacing: Theme.Space.s) {
+                ColorPicker("Accent color", selection: accentColorBinding, supportsOpacity: false)
+                    .accessibilityIdentifier("accent-color-picker")
+                Spacer(minLength: Theme.Space.s)
+                Button("Reset to default") { accentHexStorage = "" }
+                    .accessibilityIdentifier("accent-color-reset")
+                    .disabled(accentHexStorage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            Text("Applies to selection, focus, and prominent controls. Reset restores the built-in teal.")
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(20)
         .frame(width: 420, alignment: .topLeading)
@@ -58,6 +80,27 @@ public struct AppSettingsView: View {
         Binding(
             get: { viewModel.defaultTimestampMode },
             set: { viewModel.setDefaultTimestampMode($0) }
+        )
+    }
+
+    private var accentColorBinding: Binding<Color> {
+        Binding(
+            get: {
+                let stored = accentHexStorage.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !stored.isEmpty, let custom = Theme.accentNSColor(fromHex: stored) {
+                    return Color(nsColor: custom)
+                }
+                if let fallback = Theme.accentNSColor(fromHex: Theme.defaultAccentHex) {
+                    return Color(nsColor: fallback)
+                }
+                return Theme.accent
+            },
+            set: { newColor in
+                let nsColor = NSColor(newColor)
+                if let hex = Theme.hexString(forAccent: nsColor) {
+                    accentHexStorage = hex
+                }
+            }
         )
     }
 }

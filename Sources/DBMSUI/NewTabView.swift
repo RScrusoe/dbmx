@@ -179,6 +179,7 @@ struct QuickConnectLandingView: View {
             Label("Double-click a tile to open a fresh table view", systemImage: "cursorarrow.click.2")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
+                .accessibilityIdentifier("quick-connect-footer-hint")
         }
         .accessibilityElement(children: .contain)
     }
@@ -213,11 +214,9 @@ struct QuickConnectTile: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: Theme.Space.l) {
             connectionHeader
             destinationDetails
-            Divider()
-            openHint
         }
         .padding(17)
         .frame(maxWidth: .infinity, minHeight: 190, alignment: .leading)
@@ -309,15 +308,5 @@ struct QuickConnectTile: View {
             .font(.subheadline.monospaced())
             .foregroundStyle(.secondary)
         }
-    }
-
-    private var openHint: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "cursorarrow.click.2")
-            Text(Self.interactionHint)
-            Spacer()
-        }
-        .font(.caption.weight(.medium))
-        .foregroundStyle(isHovered ? Theme.accent : Color.secondary)
     }
 }
