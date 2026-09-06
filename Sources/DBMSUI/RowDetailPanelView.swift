@@ -228,7 +228,7 @@ struct RowDetailPanelView: View {
         HStack(spacing: 3) {
             Text(key)
                 .padding(.horizontal, 4)
-                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 3))
+                .background(Theme.neutralWash, in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
             Text(meaning)
         }
     }
@@ -326,10 +326,10 @@ private struct RowDetailFieldView: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
+        .background(Theme.raisedBackground, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.primary.opacity(0.07))
+                .strokeBorder(Theme.cardStroke)
         }
         .accessibilityIdentifier("row-detail-field-\(field.id)")
     }
@@ -346,8 +346,8 @@ private struct RowDetailFieldView: View {
                     .font(.caption2.weight(.semibold))
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-                    .foregroundStyle(Color.accentColor)
+                    .background(Theme.accentWash, in: Capsule())
+                    .foregroundStyle(Theme.accent)
             }
             Text(field.columnType)
                 .font(.caption2)
@@ -381,7 +381,7 @@ private struct RowDetailFieldView: View {
         } else if let tint = field.tint {
             HStack(spacing: 5) {
                 Circle()
-                    .fill(tint == .positive ? Color.green : Color.red)
+                    .fill(tint == .positive ? Theme.Status.positive : Theme.Status.danger)
                     .frame(width: 7, height: 7)
                 Text(field.renderedText)
                     .font(.callout.weight(.medium).monospaced())
@@ -394,7 +394,7 @@ private struct RowDetailFieldView: View {
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 4)
                         .padding(.vertical, 1)
-                        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 3))
+                        .background(Theme.neutralWash, in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
                 }
                 Text(field.renderedText)
                     .font(.callout.monospaced())
@@ -416,7 +416,7 @@ private struct RowDetailFieldView: View {
                             .foregroundStyle(.tertiary)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
-                            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 3))
+                            .background(Theme.neutralWash, in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
                         Text(secondary)
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
@@ -459,7 +459,7 @@ struct RowDetailPanelDivider: View {
             .contentShape(Rectangle())
             .overlay(alignment: .leading) {
                 Rectangle()
-                    .fill(Color.primary.opacity(isDragging || isHovering ? 0.35 : 0.12))
+                    .fill(isDragging || isHovering ? Theme.accent : Theme.hairline)
                     .frame(width: 1)
             }
             .onHover { hovering in
@@ -570,7 +570,7 @@ private struct RowDetailJSONNodeView: View {
         case let .boolean(isPositive):
             HStack(spacing: 4) {
                 Circle()
-                    .fill(isPositive ? Color.green : Color.red)
+                    .fill(isPositive ? Theme.Status.positive : Theme.Status.danger)
                     .frame(width: 6, height: 6)
                 Text(isPositive ? "true" : "false")
             }

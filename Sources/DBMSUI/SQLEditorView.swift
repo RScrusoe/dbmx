@@ -38,7 +38,7 @@ final class SQLEditorTextView: NSTextView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.textBackgroundColor.setFill()
+        Theme.sunkenNS.setFill()
         dirtyRect.fill()
         drawCurrentLineHighlight()
         super.draw(dirtyRect)
@@ -66,7 +66,7 @@ final class SQLEditorTextView: NSTextView {
             width: max(bounds.width, 1),
             height: lineRect.height
         )
-        NSColor.labelColor.withAlphaComponent(0.05).setFill()
+        Theme.accentNS.withAlphaComponent(0.09).setFill()
         bandRect.fill()
     }
 }
@@ -123,9 +123,9 @@ final class SQLGutterRulerView: NSRulerView {
               let layoutManager = textView.layoutManager,
               let container = textView.textContainer else { return }
 
-        NSColor.textBackgroundColor.setFill()
+        Theme.sunkenNS.setFill()
         bounds.fill()
-        NSColor.separatorColor.setFill()
+        Theme.hairlineNS.setFill()
         NSRect(x: bounds.maxX - 1, y: bounds.minY, width: 1, height: bounds.height).fill()
 
         let text = textView.string as NSString
@@ -209,11 +209,11 @@ final class SQLCompletionController: NSObject, NSTableViewDataSource, NSTableVie
         scrollView.documentView = tableView
         scrollView.hasVerticalScroller = true
         scrollView.drawsBackground = true
-        scrollView.backgroundColor = NSColor.textBackgroundColor
+        scrollView.backgroundColor = Theme.sunkenNS
         scrollView.wantsLayer = true
         scrollView.layer?.cornerRadius = 6
         scrollView.layer?.borderWidth = 1
-        scrollView.layer?.borderColor = NSColor.separatorColor.cgColor
+        scrollView.layer?.borderColor = Theme.hairlineNS.cgColor
 
         panel.contentView = scrollView
         super.init()
@@ -350,7 +350,7 @@ public struct SQLEditorView: NSViewRepresentable {
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
-        scrollView.backgroundColor = NSColor.textBackgroundColor
+        scrollView.backgroundColor = Theme.sunkenNS
 
         let textView = SQLEditorTextView()
         textView.isRichText = false

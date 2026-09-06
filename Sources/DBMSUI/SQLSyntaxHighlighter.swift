@@ -172,15 +172,15 @@ public enum SQLHighlighter {
     public static func attributes(for kind: SQLToken.Kind) -> [NSAttributedString.Key: Any] {
         switch kind {
         case .keyword:
-            [.foregroundColor: NSColor.systemPink, .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)]
+            [.foregroundColor: Theme.Syntax.keyword, .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)]
         case .function:
-            [.foregroundColor: NSColor.systemPurple]
+            [.foregroundColor: Theme.Syntax.function]
         case .string:
-            [.foregroundColor: NSColor.systemGreen]
+            [.foregroundColor: Theme.Syntax.string]
         case .number:
-            [.foregroundColor: NSColor.systemOrange]
+            [.foregroundColor: Theme.Syntax.number]
         case .comment:
-            [.foregroundColor: NSColor.systemGray]
+            [.foregroundColor: Theme.Syntax.comment]
         }
     }
 

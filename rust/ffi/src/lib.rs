@@ -496,6 +496,15 @@ pub struct TableBrowsePreferenceRecord {
     pub sort: Option<TableSortInput>,
 }
 
+/// How many rows the current browse filters match in total.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct TableRowCountRecord {
+    pub value: u64,
+    /// `false` when `value` is an optimizer estimate rather than a measured
+    /// `COUNT(*)`. The UI must mark an estimate as approximate.
+    pub is_exact: bool,
+}
+
 /// One bounded page for the table grid.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct TablePageRecord {
@@ -1895,6 +1904,34 @@ impl ExplorerEngine {
             .map(|page| page_for_known_schema(page, known_schema_generation));
         log_table_page_result(&result, started);
         result
+    }
+
+    /// Counts the rows the browse request's filters match, ignoring page size,
+    /// offset, and sort.
+    ///
+    /// Cheap counts are exact; when the optimizer estimates a large filtered
+    /// set the returned value is an estimate with `is_exact` false. Callers
+    /// treat any error as "no count available" and keep the displayed page.
+    pub fn count_table_rows(
+        &self,
+        profile_id: String,
+        database: String,
+        table: String,
+        input: TableBrowseInput,
+    ) -> Result<TableRowCountRecord, ExplorerError> {
+        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+        let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+        let request = browse_request(input);
+        self.runtime.block_on(async {
+            explorer
+                .count_rows(&database, &table, columns.as_slice(), &request)
+                .await
+                .map(|count| TableRowCountRecord {
+                    value: count.value,
+                    is_exact: count.is_exact,
+                })
+                .map_err(|error| map_connector_error(&error))
+        })
     }
 
     /// Renders the exact bounded browse query for the already-loaded schema.

@@ -27,6 +27,7 @@ public struct GeneratedExplorerClient: ExplorerClient {
         public let tables: @Sendable (ExplorerDatabase, Bool) async throws -> ExplorerCatalogResult<ExplorerTable>
         public let browse: @Sendable (ExplorerTable, ExplorerTableBrowseRequest, Bool) async throws -> ExplorerTableSnapshot
         public let browseSQL: @Sendable (ExplorerTable, ExplorerTableBrowseRequest, [ExplorerColumn]) async throws -> String
+        public let rowCount: @Sendable (ExplorerTable, ExplorerTableBrowseRequest) async throws -> ExplorerRowCount
         public let browseInSession: @Sendable (ExplorerTable, ExplorerTableBrowseRequest, String, Bool) async throws -> ExplorerTableSnapshot
         public let restoreTableSession: @Sendable (String, ExplorerTable) async throws -> ExplorerTableSessionState?
         public let clearTableSession: @Sendable (String) async throws -> Void
@@ -57,6 +58,9 @@ public struct GeneratedExplorerClient: ExplorerClient {
             tables: @escaping @Sendable (ExplorerDatabase, Bool) async throws -> ExplorerCatalogResult<ExplorerTable>,
             browse: @escaping @Sendable (ExplorerTable, ExplorerTableBrowseRequest, Bool) async throws -> ExplorerTableSnapshot,
             browseSQL: @escaping @Sendable (ExplorerTable, ExplorerTableBrowseRequest, [ExplorerColumn]) async throws -> String = { _, _, _ in
+                throw ExplorerClientError.bindingsUnavailable
+            },
+            rowCount: @escaping @Sendable (ExplorerTable, ExplorerTableBrowseRequest) async throws -> ExplorerRowCount = { _, _ in
                 throw ExplorerClientError.bindingsUnavailable
             },
             browseInSession: @escaping @Sendable (ExplorerTable, ExplorerTableBrowseRequest, String, Bool) async throws -> ExplorerTableSnapshot = { _, _, _, _ in
@@ -102,6 +106,7 @@ public struct GeneratedExplorerClient: ExplorerClient {
             self.tables = tables
             self.browse = browse
             self.browseSQL = browseSQL
+            self.rowCount = rowCount
             self.browseInSession = browseInSession
             self.restoreTableSession = restoreTableSession
             self.clearTableSession = clearTableSession
@@ -191,6 +196,13 @@ public struct GeneratedExplorerClient: ExplorerClient {
         columns: [ExplorerColumn]
     ) async throws -> String {
         try await operations.browseSQL(table, request, columns)
+    }
+
+    public func rowCount(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest
+    ) async throws -> ExplorerRowCount {
+        try await operations.rowCount(table, request)
     }
 
     public func browse(
@@ -390,6 +402,21 @@ public extension GeneratedExplorerClient {
                             columns: columns.map(tableColumnRecord),
                             input: tableBrowseInput(request)
                         )
+                    }
+                } catch let error as ExplorerError {
+                    throw tableLoadError(error)
+                }
+            },
+            rowCount: { table, request in
+                do {
+                    return try await holder.run { engine in
+                        let record = try engine.countTableRows(
+                            profileId: table.database.profileID,
+                            database: table.database.name,
+                            table: table.name,
+                            input: tableBrowseInput(request)
+                        )
+                        return ExplorerRowCount(value: record.value, isExact: record.isExact)
                     }
                 } catch let error as ExplorerError {
                     throw tableLoadError(error)

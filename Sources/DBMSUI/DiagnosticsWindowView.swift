@@ -461,7 +461,7 @@ private struct DiagnosticsMetricCard: View {
         HStack(spacing: 8) {
             Image(systemName: systemImage)
                 .font(.title3)
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(Theme.accent)
                 .frame(width: 24)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)

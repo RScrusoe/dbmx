@@ -49,7 +49,7 @@ struct QuickConnectLandingView: View {
         HStack(alignment: .top, spacing: 18) {
             ZStack {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.14))
+                    .fill(Theme.accentWash)
                 Image(systemName: "bolt.horizontal.circle.fill")
                     .font(.system(size: 31, weight: .medium))
                     .foregroundStyle(.tint)
@@ -125,7 +125,7 @@ struct QuickConnectLandingView: View {
         }
         .padding(22)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.cardStroke.opacity(0.04), in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .background(Theme.raisedBackground, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                 .stroke(Theme.cardStroke, lineWidth: 1)
@@ -148,7 +148,7 @@ struct QuickConnectLandingView: View {
         }
         .padding(13)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+        .background(Theme.Status.warning.opacity(0.12), in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
         .accessibilityIdentifier("quick-connect-error")
     }
 
@@ -160,7 +160,8 @@ struct QuickConnectLandingView: View {
                 Label("Browse databases", systemImage: "cylinder")
             }
             .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+            .controlSize(.large)
+            .keyboardShortcut(.defaultAction)
             .disabled(profiles.isEmpty)
             .accessibilityIdentifier("quick-connect-browse-databases")
 
@@ -170,7 +171,7 @@ struct QuickConnectLandingView: View {
                 Label("Add connection", systemImage: "plus")
             }
             .buttonStyle(.bordered)
-            .controlSize(.small)
+            .controlSize(.large)
             .accessibilityIdentifier("quick-connect-add-connection")
 
             Spacer()
@@ -205,10 +206,10 @@ struct QuickConnectTile: View {
         return folder.isEmpty ? "Connection" : folder
     }
     private var tileFill: Color {
-        isHovered ? Color.accentColor.opacity(0.07) : Theme.cardStroke.opacity(0.045)
+        isHovered ? Theme.accentWash : Theme.raisedBackground
     }
     private var tileStroke: Color {
-        isHovered ? Color.accentColor.opacity(0.5) : Theme.cardStroke
+        isHovered ? Theme.accent : Theme.cardStroke
     }
 
     var body: some View {
@@ -221,12 +222,12 @@ struct QuickConnectTile: View {
         .padding(17)
         .frame(maxWidth: .infinity, minHeight: 190, alignment: .leading)
         .background(
-            isHovered ? Color.accentColor.opacity(0.07) : Theme.cardStroke.opacity(0.045),
+            isHovered ? Theme.accentWash : Theme.raisedBackground,
             in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
         )
         .overlay {
             RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-                .stroke(isHovered ? Color.accentColor.opacity(0.5) : Theme.cardStroke, lineWidth: 1)
+                .stroke(isHovered ? Theme.accent : Theme.cardStroke, lineWidth: 1)
         }
         .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
         .opacity(isDisabled ? 0.6 : 1)
@@ -254,7 +255,7 @@ struct QuickConnectTile: View {
         HStack(alignment: .top, spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.accentColor.opacity(isHovered ? 0.2 : 0.13))
+                    .fill(isHovered ? Theme.accent.opacity(0.24) : Theme.accentWash)
                 Image(systemName: "externaldrive.connected.to.line.below")
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(.tint)
@@ -282,7 +283,7 @@ struct QuickConnectTile: View {
             .foregroundStyle(accessTint)
             .padding(.horizontal, 7)
             .padding(.vertical, 4)
-            .background(accessTint.opacity(0.13), in: Capsule())
+            .background(accessTint.opacity(0.15), in: Capsule())
     }
 
     private var destinationDetails: some View {
@@ -317,6 +318,6 @@ struct QuickConnectTile: View {
             Spacer()
         }
         .font(.caption.weight(.medium))
-        .foregroundStyle(isHovered ? Color.accentColor : Color.secondary)
+        .foregroundStyle(isHovered ? Theme.accent : Color.secondary)
     }
 }

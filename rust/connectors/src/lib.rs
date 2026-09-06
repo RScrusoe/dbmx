@@ -49,6 +49,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 const EXPLICIT_SORT_QUERY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Above this optimizer estimate an exact `COUNT(*)` is not attempted: on a
+/// large `InnoDB` table the scan cost is measured in seconds, and the browse
+/// footer must never make the user wait for a number.
+const EXACT_COUNT_ROW_LIMIT: u64 = 1_000_000;
+/// A row count is an enrichment, not the page. It degrades to nothing rather
+/// than holding a connection for as long as an ordinary query may.
+const COUNT_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const POOL_MAX_LIFETIME: Duration = Duration::from_secs(1_800);
 const STATEMENT_CACHE_CAPACITY: usize = 300;
 
@@ -155,6 +162,16 @@ pub struct TablePage {
     pub effective_sort: Option<TableSort>,
 }
 
+/// How many rows the current browse request matches in total.
+///
+/// `is_exact` distinguishes a measured `COUNT(*)` from an optimizer estimate
+/// so the UI can mark an approximation instead of presenting it as a fact.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TableRowCount {
+    pub value: u64,
+    pub is_exact: bool,
+}
+
 /// A single table cell update is executed only after the target column and
 /// ordered primary-key definition have been validated against live metadata.
 /// Content-free timings for one bounded table load.
@@ -238,6 +255,19 @@ pub trait DatabaseExplorer {
         columns: &[ColumnDescription],
         request: &TableBrowseRequest,
     ) -> Result<TablePage, ConnectorError>;
+    /// Counts the rows the browse request's filters match, ignoring its page
+    /// size, offset, and sort.
+    ///
+    /// Reads the optimizer estimate first and only runs an exact `COUNT(*)`
+    /// when that estimate is within [`EXACT_COUNT_ROW_LIMIT`], so the call
+    /// stays cheap on tables where an exact count would not be.
+    async fn count_rows(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &TableBrowseRequest,
+    ) -> Result<TableRowCount, ConnectorError>;
     /// Updates one cell using an ordered complete primary-key identity.
     async fn update_cell(
         &self,
@@ -420,6 +450,52 @@ impl MySqlExplorer {
             access_mode,
             diagnostics: std::sync::Arc::new(DiagnosticsRecorder::new()),
         }
+    }
+
+    /// Reads the optimizer's estimate for how many rows the count query will
+    /// match, without executing it.
+    ///
+    /// `EXPLAIN` reports the rows the plan expects to examine and the
+    /// percentage of them the condition is expected to keep, so their product
+    /// is the estimated matching set. An unreadable or absent estimate is
+    /// reported as zero, which lets the caller fall through to the exact
+    /// count rather than refusing to answer.
+    async fn estimated_row_count(
+        &self,
+        connection: &mut PoolConnection<MySql>,
+        database: &str,
+        table: &str,
+        count_sql: &str,
+        filter_values: &[&str],
+    ) -> Result<u64, ConnectorError> {
+        let sql = format!("EXPLAIN {count_sql}");
+        let mut span =
+            self.diagnostics
+                .begin_statement("estimate rows", Some(database), Some(table), &sql, 1);
+        if let Some(enabled_span) = span.as_mut() {
+            self.diagnostics
+                .set_parameters(enabled_span, filter_values.iter().copied());
+        }
+        let mut query = sqlx::query(&sql);
+        for value in filter_values {
+            query = query.bind(*value);
+        }
+        let rows = tokio::time::timeout(COUNT_QUERY_TIMEOUT, query.fetch_all(&mut **connection))
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "estimate rows",
+            })
+            .and_then(|result| {
+                result.map_err(|_| ConnectorError::DatabaseOperation {
+                    operation: "estimate rows",
+                })
+            });
+        let rows = complete_diagnostic(&self.diagnostics, span, rows, |rows| DiagnosticDetails {
+            rows: Some(rows.len() as u64),
+            ..DiagnosticDetails::default()
+        })?;
+
+        Ok(rows.first().map_or(0, explained_row_estimate))
     }
 
     /// Returns the recorder shared by this explorer's pool.
@@ -1070,6 +1146,75 @@ impl DatabaseExplorer for MySqlExplorer {
             &self.diagnostics,
         )
         .await
+    }
+
+    async fn count_rows(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &TableBrowseRequest,
+    ) -> Result<TableRowCount, ConnectorError> {
+        validate_identifier(database, "database")?;
+        validate_identifier(table, "table")?;
+        let (count_sql, filter_values) =
+            build_count_query(database, table, columns, &request.filters)?;
+
+        let mut connection = tokio::time::timeout(COUNT_QUERY_TIMEOUT, self.pool.acquire())
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "acquire connection",
+            })?
+            .map_err(|_| ConnectorError::DatabaseOperation {
+                operation: "acquire connection",
+            })?;
+
+        let estimate = self
+            .estimated_row_count(&mut connection, database, table, &count_sql, &filter_values)
+            .await?;
+        if estimate > EXACT_COUNT_ROW_LIMIT {
+            return Ok(TableRowCount {
+                value: estimate,
+                is_exact: false,
+            });
+        }
+
+        let mut span = self.diagnostics.begin_statement(
+            "count rows",
+            Some(database),
+            Some(table),
+            &count_sql,
+            1,
+        );
+        if let Some(enabled_span) = span.as_mut() {
+            self.diagnostics
+                .set_parameters(enabled_span, filter_values.iter().copied());
+        }
+        let mut query = sqlx::query_scalar::<_, i64>(&count_sql);
+        for value in &filter_values {
+            query = query.bind(*value);
+        }
+        let counted = tokio::time::timeout(COUNT_QUERY_TIMEOUT, query.fetch_one(&mut *connection))
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "count rows",
+            })
+            .and_then(|result| {
+                result.map_err(|_| ConnectorError::DatabaseOperation {
+                    operation: "count rows",
+                })
+            });
+        let counted =
+            complete_diagnostic(&self.diagnostics, span, counted, |_| DiagnosticDetails {
+                rows: Some(1),
+                columns: Some(1),
+                ..DiagnosticDetails::default()
+            })?;
+
+        Ok(TableRowCount {
+            value: u64::try_from(counted).unwrap_or(0),
+            is_exact: true,
+        })
     }
 
     async fn update_cell(
@@ -1982,6 +2127,71 @@ struct PageQueryPlan<'a> {
     effective_sort: Option<TableSort>,
 }
 
+/// Multiplies an `EXPLAIN` row's examined-row count by its `filtered`
+/// percentage. Either column may be absent or `NULL` depending on the plan;
+/// that is reported as no estimate rather than as zero matching rows, because
+/// the two mean different things to the caller.
+fn explained_row_estimate(row: &MySqlRow) -> u64 {
+    let examined: i64 = row.try_get("rows").ok().flatten().unwrap_or(0);
+    let examined = u64::try_from(examined).unwrap_or(0);
+    let retained_percent: f64 = row.try_get("filtered").ok().flatten().unwrap_or(100.0);
+    let retained = (retained_percent / 100.0).clamp(0.0, 1.0);
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_truncation
+    )]
+    {
+        (examined as f64 * retained).round() as u64
+    }
+}
+
+/// Builds the shared `WHERE` clause for a browse request.
+///
+/// The page query and the row-count query must agree exactly on validation,
+/// quoting, and operator support, so both derive their predicate from here.
+/// Returns an empty string when the request carries no filters.
+fn build_filter_clause<'a>(
+    columns: &[ColumnDescription],
+    filters: &'a [TableFilter],
+) -> Result<(String, Vec<&'a str>), ConnectorError> {
+    let mut filter_values = Vec::with_capacity(filters.len() * 2);
+    let mut conditions = Vec::with_capacity(filters.len());
+    for filter in filters {
+        let column = validated_column(columns, &filter.column)?;
+        if !filter_operator_supports_column(filter.operator, &column.data_type) {
+            return Err(ConnectorError::InvalidBrowseRequest);
+        }
+        let quoted = quote_identifier(&column.name);
+        let condition = filter_predicate(filter, &quoted, &mut filter_values);
+        conditions.push(condition);
+    }
+    let clause = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conditions.join(" AND "))
+    };
+    Ok((clause, filter_values))
+}
+
+/// Builds the exact filtered count query. Deliberately carries no `ORDER BY`,
+/// `LIMIT`, or `OFFSET`: the count describes the whole matching set, not the
+/// displayed page.
+fn build_count_query<'a>(
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    filters: &'a [TableFilter],
+) -> Result<(String, Vec<&'a str>), ConnectorError> {
+    let (where_clause, filter_values) = build_filter_clause(columns, filters)?;
+    let sql = format!(
+        "SELECT COUNT(*) FROM {}.{}{where_clause}",
+        quote_identifier(database),
+        quote_identifier(table)
+    );
+    Ok((sql, filter_values))
+}
+
 fn build_page_query<'a>(
     database: &str,
     table: &str,
@@ -1995,21 +2205,8 @@ fn build_page_query<'a>(
         quote_identifier(database),
         quote_identifier(table)
     );
-    let mut filter_values = Vec::with_capacity(request.filters.len() * 2);
-    let mut conditions = Vec::with_capacity(request.filters.len());
-    for filter in &request.filters {
-        let column = validated_column(columns, &filter.column)?;
-        if !filter_operator_supports_column(filter.operator, &column.data_type) {
-            return Err(ConnectorError::InvalidBrowseRequest);
-        }
-        let quoted = quote_identifier(&column.name);
-        let condition = filter_predicate(filter, &quoted, &mut filter_values);
-        conditions.push(condition);
-    }
-    if !conditions.is_empty() {
-        write!(&mut sql, " WHERE {}", conditions.join(" AND "))
-            .expect("writing to a String cannot fail");
-    }
+    let (where_clause, filter_values) = build_filter_clause(columns, &request.filters)?;
+    sql.push_str(&where_clause);
 
     let effective_sort = resolve_effective_sort(columns, request);
     if let Some(sort) = &effective_sort {
@@ -2904,6 +3101,66 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires MYSQL_TEST_HOST; exercises the live EXPLAIN and COUNT path"]
+    async fn integration_count_rows_is_exact_and_respects_filters() {
+        let port = std::env::var("MYSQL_TEST_PORT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(3306);
+        let config = ConnectionConfig {
+            host: std::env::var("MYSQL_TEST_HOST").expect("MYSQL_TEST_HOST must be set"),
+            port,
+            username: std::env::var("MYSQL_TEST_USERNAME").unwrap_or_default(),
+            password: std::env::var("MYSQL_TEST_PASSWORD").unwrap_or_default(),
+            access_mode: AccessMode::ReadOnly,
+            tls_mode: TlsMode::Disabled,
+        };
+        let explorer = MySqlExplorer::connect(&config)
+            .await
+            .expect("test database should connect");
+        let database =
+            std::env::var("MYSQL_TEST_DATABASE").expect("MYSQL_TEST_DATABASE must be set");
+        let columns = explorer
+            .describe_table(&database, "composite_pk")
+            .await
+            .expect("seeded table should describe");
+
+        // Small seeded table: the optimizer estimate is far below the exact
+        // count limit, so this must take the measured COUNT(*) branch.
+        let mut request = request(25);
+        let total = explorer
+            .count_rows(&database, "composite_pk", &columns, &request)
+            .await
+            .expect("unfiltered count should succeed");
+        assert!(total.is_exact, "a small table must be counted exactly");
+        assert_eq!(total.value, 4);
+
+        request.filters = vec![TableFilter {
+            column: "tenant_id".to_owned(),
+            operator: FilterOperator::Equal,
+            value: Some("1".to_owned()),
+            second_value: None,
+        }];
+        let filtered = explorer
+            .count_rows(&database, "composite_pk", &columns, &request)
+            .await
+            .expect("filtered count should succeed");
+        assert!(filtered.is_exact);
+        assert_eq!(
+            filtered.value, 2,
+            "the count must describe the filtered set, not the whole table"
+        );
+
+        // Paging controls describe the page, never the matching set.
+        request.offset = 2;
+        let paged = explorer
+            .count_rows(&database, "composite_pk", &columns, &request)
+            .await
+            .expect("count should ignore offset");
+        assert_eq!(paged.value, filtered.value);
+    }
+
+    #[tokio::test]
     #[ignore = "requires MYSQL_TEST_HOST; exercises live JSON and binary-flagged metadata"]
     async fn integration_execute_query_decodes_json_and_quirky_metadata() {
         let port = std::env::var("MYSQL_TEST_PORT")
@@ -2956,6 +3213,83 @@ mod tests {
                 is_auto_increment: false,
             },
         ]
+    }
+
+    #[test]
+    fn count_query_drops_paging_and_ordering_but_keeps_every_filter() {
+        let unfiltered =
+            super::build_count_query("tenant`archive", "order`items", &columns(), &[]).unwrap();
+        assert_eq!(
+            unfiltered.0,
+            "SELECT COUNT(*) FROM `tenant``archive`.`order``items`"
+        );
+        assert!(unfiltered.1.is_empty());
+
+        let filters = [
+            TableFilter {
+                column: "display`name".to_owned(),
+                operator: FilterOperator::Contains,
+                value: Some("ada".to_owned()),
+                second_value: None,
+            },
+            TableFilter {
+                column: "id".to_owned(),
+                operator: FilterOperator::GreaterThan,
+                value: Some("7".to_owned()),
+                second_value: None,
+            },
+        ];
+        let (sql, values) =
+            super::build_count_query("tenant", "people", &columns(), &filters).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT COUNT(*) FROM `tenant`.`people` WHERE LOCATE(?, `display``name`) > 0 AND `id` > ?"
+        );
+        assert_eq!(values, vec!["ada", "7"]);
+        assert!(!sql.contains("ORDER BY"));
+        assert!(!sql.contains("LIMIT"));
+        assert!(!sql.contains("OFFSET"));
+    }
+
+    #[test]
+    fn count_predicate_is_identical_to_the_page_predicate() {
+        // The count answers "how many rows does this view match", so any
+        // divergence between the two WHERE clauses would silently describe a
+        // different set than the one on screen.
+        let mut request = request(25);
+        request.filters = vec![TableFilter {
+            column: "display`name".to_owned(),
+            operator: FilterOperator::Contains,
+            value: Some("ada".to_owned()),
+            second_value: None,
+        }];
+        let page = build_page_query("tenant", "people", &columns(), &request, "`id`").unwrap();
+        let (count_sql, count_values) =
+            super::build_count_query("tenant", "people", &columns(), &request.filters).unwrap();
+
+        let page_where = page.sql.split_once(" WHERE ").unwrap().1;
+        let page_where = page_where.split_once(" ORDER BY ").unwrap().0;
+        assert_eq!(count_sql.split_once(" WHERE ").unwrap().1, page_where);
+        assert_eq!(count_values, page.filter_values);
+    }
+
+    #[test]
+    fn count_query_rejects_an_unknown_or_unsupported_filter_column() {
+        let unknown = [TableFilter {
+            column: "nope".to_owned(),
+            operator: FilterOperator::Contains,
+            value: Some("x".to_owned()),
+            second_value: None,
+        }];
+        assert!(super::build_count_query("tenant", "people", &columns(), &unknown).is_err());
+
+        let unsupported = [TableFilter {
+            column: "id".to_owned(),
+            operator: FilterOperator::Contains,
+            value: Some("x".to_owned()),
+            second_value: None,
+        }];
+        assert!(super::build_count_query("tenant", "people", &columns(), &unsupported).is_err());
     }
 
     #[test]

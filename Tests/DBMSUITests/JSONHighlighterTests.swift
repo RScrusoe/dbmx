@@ -28,8 +28,8 @@ final class JSONHighlighterTests: XCTestCase {
         XCTAssertEqual(text(source, parsed[3].range), "\"value\"")
 
         let attributed = try XCTUnwrap(JSONHighlighter.highlighted(source, font: editorFont))
-        XCTAssertEqual(color(of: attributed, at: parsed[1].range.location), .systemBlue)
-        XCTAssertEqual(color(of: attributed, at: parsed[3].range.location), .systemGreen)
+        XCTAssertEqual(color(of: attributed, at: parsed[1].range.location), Theme.Syntax.key)
+        XCTAssertEqual(color(of: attributed, at: parsed[3].range.location), Theme.Syntax.string)
     }
 
     func testNestedStructuresKeepTheirRoles() throws {
@@ -138,10 +138,10 @@ final class JSONHighlighterTests: XCTestCase {
         let attributed = try XCTUnwrap(JSONHighlighter.highlighted(source, font: editorFont))
         let nsSource = source as NSString
 
-        XCTAssertEqual(color(of: attributed, at: nsSource.range(of: "\"k\"").location), .systemBlue)
-        XCTAssertEqual(color(of: attributed, at: nsSource.range(of: "1").location), .systemOrange)
-        XCTAssertEqual(color(of: attributed, at: nsSource.range(of: "true").location), .systemPurple)
-        XCTAssertEqual(color(of: attributed, at: nsSource.range(of: "\"v\"").location), .systemGreen)
+        XCTAssertEqual(color(of: attributed, at: nsSource.range(of: "\"k\"").location), Theme.Syntax.key)
+        XCTAssertEqual(color(of: attributed, at: nsSource.range(of: "1").location), Theme.Syntax.number)
+        XCTAssertEqual(color(of: attributed, at: nsSource.range(of: "true").location), Theme.Syntax.literal)
+        XCTAssertEqual(color(of: attributed, at: nsSource.range(of: "\"v\"").location), Theme.Syntax.string)
         XCTAssertEqual(color(of: attributed, at: nsSource.range(of: "{").location), .labelColor)
     }
 
@@ -155,8 +155,8 @@ final class JSONHighlighterTests: XCTestCase {
         JSONHighlighter.apply(source, to: storage, font: editorFont)
         let keyLocation = (source as NSString).range(of: "\"name\"").location
         let valueLocation = (source as NSString).range(of: "\"Ada\"").location
-        XCTAssertEqual(color(of: storage, at: keyLocation), .systemBlue)
-        XCTAssertEqual(color(of: storage, at: valueLocation), .systemGreen)
+        XCTAssertEqual(color(of: storage, at: keyLocation), Theme.Syntax.key)
+        XCTAssertEqual(color(of: storage, at: valueLocation), Theme.Syntax.string)
 
         // NSTextView.textColor is a default-color update that resets the
         // storage's foreground attributes. Reapplying the JSON style must
@@ -164,8 +164,8 @@ final class JSONHighlighterTests: XCTestCase {
         textView.textColor = NSColor.labelColor
         JSONHighlighter.apply(source, to: storage, font: editorFont)
 
-        XCTAssertEqual(color(of: storage, at: keyLocation), .systemBlue)
-        XCTAssertEqual(color(of: storage, at: valueLocation), .systemGreen)
+        XCTAssertEqual(color(of: storage, at: keyLocation), Theme.Syntax.key)
+        XCTAssertEqual(color(of: storage, at: valueLocation), Theme.Syntax.string)
     }
 
     func testObjectKeysRenderSemiboldAtEditorSize() throws {

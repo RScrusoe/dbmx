@@ -21,6 +21,7 @@ struct MyDBMSApp: App {
                 .padding(.top, 10)
                 .padding(.trailing, 14)
             }
+            .mydbmsAppearance()
             .onAppear {
                 appDelegate.attach(viewModel: explorerViewModel)
                 diagnosticsStore.attach(transport: GeneratedDiagnosticsClient.live)
@@ -31,6 +32,9 @@ struct MyDBMSApp: App {
             }
         }
         .defaultSize(width: 1280, height: 800)
+        // The tab strip is the window's top row. A visible title bar would
+        // put an empty band above it that carries no information.
+        .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
         .commands {
             ExplorerTabCommands()
@@ -41,10 +45,10 @@ struct MyDBMSApp: App {
             DiagnosticsWindowView(store: diagnosticsStore)
         }
         .defaultSize(width: 1_180, height: 760)
-        .windowResizability(.contentMinSize)
 
         Settings {
             AppSettingsView(viewModel: explorerViewModel)
+                .mydbmsAppearance()
         }
     }
 }

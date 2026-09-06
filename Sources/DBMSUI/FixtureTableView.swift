@@ -101,8 +101,17 @@ public struct TableGridView: NSViewRepresentable {
         tableView.setAccessibilityIdentifier("fixture-table")
         tableView.usesAlternatingRowBackgroundColors = true
         tableView.gridStyleMask = .solidVerticalGridLineMask
-        tableView.intercellSpacing = NSSize(width: 1, height: tableView.intercellSpacing.height)
-        tableView.gridColor = NSColor.separatorColor.withAlphaComponent(0.35)
+        tableView.intercellSpacing = NSSize(width: 1, height: 0)
+        tableView.gridColor = Theme.nsAdaptive(
+            light: NSColor.black.withAlphaComponent(0.07),
+            dark: NSColor.white.withAlphaComponent(0.06)
+        )
+        // Dense data still needs air. 24pt keeps roughly the same rows on
+        // screen while giving each value its own band to sit in.
+        tableView.rowHeight = 24
+        tableView.style = .plain
+        tableView.selectionHighlightStyle = .regular
+        tableView.backgroundColor = .clear
         tableView.allowsColumnReordering = false
         tableView.allowsMultipleSelection = true
         // A normal click must never turn a valid row selection into an empty
@@ -121,6 +130,11 @@ public struct TableGridView: NSViewRepresentable {
         scrollView.hasHorizontalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.documentView = tableView
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = Theme.nsAdaptive(
+            light: NSColor(calibratedWhite: 0.99, alpha: 1),
+            dark: NSColor(calibratedWhite: 0.125, alpha: 1)
+        )
         return scrollView
     }
 
@@ -151,7 +165,20 @@ public struct TableGridView: NSViewRepresentable {
         private static let normalFont = monoDataFont(weight: .regular)
         private static let changedFont = monoDataFont(weight: .bold)
         private static let nullFont = NSFontManager.shared.convert(normalFont, toHaveTrait: .italicFontMask)
-        private static let diffBackgroundCGColor = NSColor.systemGreen.withAlphaComponent(0.16).cgColor
+        private static let diffBackgroundCGColor = Theme.nsAdaptive(
+            light: NSColor(srgbRed: 0.11, green: 0.51, blue: 0.29, alpha: 0.14),
+            dark: NSColor(srgbRed: 0.38, green: 0.82, blue: 0.55, alpha: 0.18)
+        ).cgColor
+        static let changedTextColor = Theme.nsAdaptive(
+            light: NSColor(srgbRed: 0.09, green: 0.44, blue: 0.25, alpha: 1),
+            dark: NSColor(srgbRed: 0.45, green: 0.87, blue: 0.60, alpha: 1)
+        )
+        /// NULL is an absence, not a value: it recedes and italicises so the
+        /// eye can skip it while scanning a column of real data.
+        static let nullTextColor = Theme.nsAdaptive(
+            light: NSColor.black.withAlphaComponent(0.32),
+            dark: NSColor.white.withAlphaComponent(0.30)
+        )
         private static let ascendingIndicatorImage = NSImage(systemSymbolName: "chevron.up", accessibilityDescription: nil)
         private static let descendingIndicatorImage = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)
 
@@ -227,6 +254,16 @@ public struct TableGridView: NSViewRepresentable {
             snapshot.cells.count
         }
 
+        public func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+            let identifier = NSUserInterfaceItemIdentifier("table-grid-row")
+            if let reusable = tableView.makeView(withIdentifier: identifier, owner: nil) as? GridRowView {
+                return reusable
+            }
+            let rowView = GridRowView()
+            rowView.identifier = identifier
+            return rowView
+        }
+
         public func tableView(
             _ tableView: NSTableView,
             viewFor tableColumn: NSTableColumn?,
@@ -281,10 +318,10 @@ public struct TableGridView: NSViewRepresentable {
             // legible even on NULL cells; copy paths read `cells` directly and
             // are unaffected by either.
             if isChangedCell {
-                textField.textColor = .systemGreen
+                textField.textColor = Self.changedTextColor
                 textField.font = Self.changedFont
             } else if tableCell.isNull {
-                textField.textColor = .tertiaryLabelColor
+                textField.textColor = Self.nullTextColor
                 textField.font = Self.nullFont
             } else {
                 textField.textColor = .labelColor
@@ -542,8 +579,8 @@ final class TableGridCellView: NSTableCellView {
         wantsLayer = true
         addSubview(gridTextField)
         NSLayoutConstraint.activate([
-            gridTextField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            gridTextField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            gridTextField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
+            gridTextField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
             gridTextField.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
     }
@@ -669,3 +706,27 @@ enum TableGridClipboard {
 
 /// Compatibility alias retained for callers while the fixture is replaced.
 public typealias FixtureTableView = TableGridView
+
+
+/// Selection in the grid uses the app's signal accent rather than the system
+/// highlight, so a selected data row reads the same as a selected sidebar row.
+final class GridRowView: NSTableRowView {
+    private static let selectionFill = Theme.nsAdaptive(
+        light: NSColor(srgbRed: 0.05, green: 0.47, blue: 0.55, alpha: 0.20),
+        dark: NSColor(srgbRed: 0.29, green: 0.79, blue: 0.86, alpha: 0.22)
+    )
+    private static let selectionRail = Theme.accentNS
+
+    override var isEmphasized: Bool {
+        get { true }
+        set { _ = newValue }
+    }
+
+    override func drawSelection(in dirtyRect: NSRect) {
+        guard selectionHighlightStyle != .none else { return }
+        Self.selectionFill.setFill()
+        bounds.fill()
+        Self.selectionRail.setFill()
+        NSRect(x: 0, y: 0, width: 2, height: bounds.height).fill()
+    }
+}

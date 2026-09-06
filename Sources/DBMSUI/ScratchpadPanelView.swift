@@ -75,9 +75,9 @@ struct ScratchpadPanelView: View {
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay {
             RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(Color.secondary.opacity(0.35))
+                .strokeBorder(Theme.cardStroke)
         }
-        .shadow(color: .black.opacity(0.18), radius: 14, y: 4)
+        .shadow(color: Theme.Shadow.panel.color, radius: Theme.Shadow.panel.radius, y: Theme.Shadow.panel.y)
         .confirmationDialog(
             "Remove all \(viewModel.scratchpad.count) entries?",
             isPresented: $confirmClearAll,
@@ -157,7 +157,7 @@ private struct ScratchpadEntryRow: View {
             .opacity(isHovered ? 1 : 0.55)
         }
         .padding(6)
-        .background(isSelected ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: Theme.Radius.field))
+        .background(isSelected ? Theme.selectionSoft : Color.clear, in: RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous))
         .hoverHighlight(cornerRadius: Theme.Radius.field)
         .contentShape(Rectangle())
         .onHover { hovering in

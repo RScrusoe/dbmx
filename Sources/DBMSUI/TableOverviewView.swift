@@ -143,7 +143,7 @@ public struct TableOverviewView: View {
                                 .font(.caption2.weight(.semibold).monospaced())
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 2)
-                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                .background(Theme.accentWash, in: Capsule())
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -229,7 +229,7 @@ private struct OverviewStatCard: View {
                     .foregroundStyle(.tint)
                     .frame(width: 28, height: 28)
                     .background(
-                        Color.accentColor.opacity(0.14),
+                        Theme.accentWash,
                         in: RoundedRectangle(cornerRadius: Theme.Radius.field)
                     )
                 Text(title)
@@ -246,7 +246,7 @@ private struct OverviewStatCard: View {
         }
         .frame(maxWidth: .infinity, minHeight: 92, alignment: .leading)
         .padding(14)
-        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: Theme.Radius.card))
+        .background(Theme.raisedBackground, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: Theme.Radius.card)
                 .stroke(Theme.cardStroke)
@@ -286,7 +286,7 @@ private struct OverviewSection<Content: View>: View {
             }
             VStack(alignment: .leading, spacing: 0, content: content)
                 .padding(14)
-                .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 10))
+                .background(Theme.sunkenBackground, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: 10)
                         .stroke(.quaternary)

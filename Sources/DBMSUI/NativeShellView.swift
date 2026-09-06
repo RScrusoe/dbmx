@@ -94,7 +94,7 @@ private struct ContextTabItem: View {
         HStack(spacing: 6) {
             Image(systemName: "rectangle.on.rectangle")
                 .font(.caption2)
-                .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                .foregroundStyle(isActive ? Theme.accent : Color.secondary)
             Button(action: onSelect) {
                 Text(title)
                     .font(.subheadline.weight(isActive ? .medium : .regular))
@@ -121,17 +121,19 @@ private struct ContextTabItem: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .background(
-            isActive ? Theme.selectionFill : (isHovered ? Theme.hoverFill : .clear),
-            in: RoundedRectangle(cornerRadius: Theme.Radius.control)
+            isActive ? Theme.accentWash : (isHovered ? Theme.hoverFill : .clear),
+            in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
         )
+        .overlay(alignment: .bottom) {
+            Capsule()
+                .fill(Theme.accent)
+                .frame(height: 2)
+                .padding(.horizontal, Theme.Space.s)
+                .opacity(isActive ? 1 : 0)
+        }
         .overlay {
-            RoundedRectangle(cornerRadius: Theme.Radius.control)
-                .stroke(
-                    isDropTarget
-                        ? Color.accentColor.opacity(0.8)
-                        : (isActive ? Color.accentColor.opacity(0.45) : Color.clear),
-                    lineWidth: 1
-                )
+            RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                .stroke(isDropTarget ? Theme.accent : Color.clear, lineWidth: 1.5)
         }
         .contentShape(Rectangle())
         .onHover { hovering in
@@ -609,7 +611,7 @@ public struct NativeShellView: View {
     // Keep the detail column opaque even when the app is launched from an
     // older bundle or the window compositor is showing a translucent frame.
     private var sidebarSurface: Color { Theme.sidebarBackground }
-    private var sidebarDivider: Color { Theme.hairline }
+    private var sidebarDivider: Color { Theme.divider }
     private var detailSurface: Color { Theme.contentBackground }
 
     private var connectionSelectionSidebar: some View {
@@ -650,8 +652,6 @@ public struct NativeShellView: View {
                         .lineLimit(1)
                     Spacer()
                     ConnectionStatusBadge(status: viewModel.connectionStatus)
-                    Button("Choose Database…") { presentDatabaseChooser() }
-                        .keyboardShortcut(.defaultAction)
                 }
                 .padding(12)
             }
@@ -734,7 +734,7 @@ public struct NativeShellView: View {
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background(
-                    profile.accessMode == .readOnly ? Color.orange.opacity(0.18) : Color.blue.opacity(0.18),
+                    profile.accessMode == .readOnly ? Theme.Status.warning.opacity(0.16) : Theme.accentWash,
                     in: Capsule()
                 )
                 .foregroundStyle(profile.accessMode == .readOnly ? .orange : .blue)
@@ -972,22 +972,34 @@ public struct NativeShellView: View {
 
     private var tablesSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            HStack(spacing: Theme.Space.s) {
                 Text("Tables")
-                    .font(.headline)
+                    .font(Theme.Typography.title)
                 Spacer()
                 if case let .loaded(tables) = viewModel.tablesState {
-                    Text("\(viewModel.filteredTables.count)/\(tables.count)")
-                        .font(.caption)
+                    Text("\(viewModel.filteredTables.count) of \(tables.count)")
+                        .font(Theme.Typography.caption)
                         .foregroundStyle(.secondary)
+                        .padding(.horizontal, Theme.Space.xs + 2)
+                        .padding(.vertical, 1)
+                        .background(Theme.neutralWash, in: Capsule())
+                        .monospacedDigit()
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 12)
+            .padding(.horizontal, Theme.Space.m)
+            .padding(.top, Theme.Space.m)
 
             if viewModel.selectedDatabase != nil {
-                TextField("Filter tables", text: $viewModel.tableSearchText)
-                    .textFieldStyle(.roundedBorder)
+                SearchFieldChrome(
+                    isFocused: focusedTableRegion == .search,
+                    onClear: viewModel.tableSearchText.isEmpty ? nil : {
+                        viewModel.tableSearchText = ""
+                        highlightedTableID = nil
+                        focusedTableRegion = .search
+                    }
+                ) {
+                    TextField("Filter tables", text: $viewModel.tableSearchText)
+                }
                     .focused($focusedTableRegion, equals: .search)
                     // TextField normally reserves the arrows for caret
                     // movement. Route the first arrow into the same visible
@@ -1144,17 +1156,12 @@ public struct NativeShellView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
-            .foregroundStyle(isSelected ? Color.white : Color.primary)
         }
         .buttonStyle(.plain)
         .padding(.vertical, 1)
-        .background(
-            isSelected
-                ? Color(nsColor: .selectedContentBackgroundColor)
-                : (highlightedTableID == table.id ? Theme.selectionFill.opacity(0.7) : Color.clear),
-            in: RoundedRectangle(cornerRadius: Theme.Radius.field)
+        .selectableRow(
+            isSelected ? .selected : (highlightedTableID == table.id ? .preview : .none)
         )
-        .hoverHighlight(cornerRadius: 6)
         .accessibilityIdentifier("table-\(table.id)")
         .help("⌘-click to open in a new tab")
         .contextMenu {
@@ -1276,10 +1283,6 @@ public struct NativeShellView: View {
             .frame(width: 240)
             .disabled(viewModel.selectedTable == nil)
             .accessibilityIdentifier("table-detail-mode")
-            if viewModel.selectedDatabase == nil {
-                Button("Choose Database…") { isDatabaseChooserPresented = true }
-                    .disabled(viewModel.selectedProfileID == nil)
-            }
         }
         .font(.subheadline)
         .padding(.horizontal, 16)
@@ -1627,7 +1630,7 @@ public struct NativeShellView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: Theme.Radius.field))
+        .background(Theme.Status.warning.opacity(0.12), in: RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous))
         .padding(.horizontal, 16)
         .padding(.top, 6)
         .transition(.move(edge: .top).combined(with: .opacity))
@@ -1636,7 +1639,17 @@ public struct NativeShellView: View {
 
     private func statusFooter(snapshot: ExplorerTableSnapshot) -> some View {
         HStack(spacing: 12) {
-            Text(rowRangeLabel(snapshot))
+            HStack(spacing: 4) {
+                Text(rowRangeLabel(snapshot))
+                if let total = viewModel.rowCountState.footerText {
+                    Text(total)
+                        .monospacedDigit()
+                        .foregroundStyle(.tertiary)
+                        .help(viewModel.rowCountState.helpText ?? "")
+                        .accessibilityIdentifier("status-footer-row-count")
+                }
+            }
+            .animation(Theme.Motion.quick, value: viewModel.rowCountState)
             if selectedRowIndexes.count > 1 {
                 Text("\(selectedRowIndexes.count) selected")
             }
@@ -2277,113 +2290,20 @@ private struct TableFilterBar: View {
             }
 
             ForEach(viewModel.filterRows) { row in
-                HStack(spacing: 8) {
-                    Toggle("Enable filter", isOn: Binding(
-                        get: { row.isEnabled },
-                        set: { viewModel.setFilterRowEnabled(row.id, enabled: $0) }
-                    ))
-                    .labelsHidden()
-                    .accessibilityLabel("Enable filter for \(row.column.isEmpty ? "selected column" : row.column)")
-
-                    Picker("Column", selection: Binding(
-                        get: { row.column },
-                        set: { viewModel.setFilterRowColumn(row.id, column: $0) }
-                    )) {
-                        Text("Column").tag("")
-                        ForEach(columns) { column in Text(column.name).tag(column.name) }
-                    }
-                    .frame(minWidth: 130, maxWidth: 200)
-
-                    Picker("Operator", selection: Binding(
-                        get: { row.operator },
-                        set: { viewModel.setFilterRowOperator(row.id, operator: $0) }
-                    )) {
-                        ForEach(operators(for: row)) { operation in
-                            Text(operation.displayName).tag(operation)
-                        }
-                    }
-                    .frame(minWidth: 135, maxWidth: 190)
-
-                    if row.operator.requiresValue {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                TextField(row.operator.requiresSecondValue ? "From" : "Value", text: Binding(
-                                    get: { row.value },
-                                    set: { viewModel.setFilterRowValue(row.id, value: $0) }
-                                ))
-                                .textFieldStyle(.roundedBorder)
-                                .focused($focusedFilterRowID, equals: row.id)
-                                .onSubmit { viewModel.applyFilters() }
-                                if row.operator.requiresSecondValue {
-                                    TextField("To", text: Binding(
-                                        get: { row.secondValue },
-                                        set: { viewModel.setFilterRowSecondValue(row.id, value: $0) }
-                                    ))
-                                    .textFieldStyle(.roundedBorder)
-                                    .onSubmit { viewModel.applyFilters() }
-                                }
-                            }
-                            if isDatetimeFilterColumn(row.column), !row.value.isEmpty {
-                                Text("Entered in local · applied as UTC")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .frame(minWidth: 150, maxWidth: .infinity)
-                    } else {
-                        Text("No value")
-                            .foregroundStyle(.secondary)
-                            .frame(minWidth: 150, maxWidth: .infinity, alignment: .leading)
-                    }
-
-                    Button {
-                        viewModel.addFilterRow()
-                    } label: {
-                        Image(systemName: "plus.circle")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Add another filter row")
-                    .accessibilityLabel("Add another filter row")
-
-                    Button {
-                        viewModel.removeFilterRow(row.id)
-                    } label: {
-                        Image(systemName: "minus.circle")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Remove this filter row")
-                    .accessibilityLabel("Remove filter row")
-                }
-                .padding(.vertical, 2)
-                .padding(.horizontal, 4)
-                .background(
-                    viewModel.selectedFilterRowID == row.id
-                        ? Theme.selectionFill
-                        : Color.clear,
-                    in: RoundedRectangle(cornerRadius: Theme.Radius.field)
+                FilterRowView(
+                    viewModel: viewModel,
+                    row: row,
+                    columns: columns,
+                    operators: operators(for: row),
+                    showsUTCNote: isDatetimeFilterColumn(row.column),
+                    focusedFilterRowID: $focusedFilterRowID
                 )
-                .overlay {
-                    RoundedRectangle(cornerRadius: Theme.Radius.field)
-                        .stroke(
-                            viewModel.selectedFilterRowID == row.id
-                                ? Color.accentColor.opacity(0.4)
-                                : Color.clear,
-                            lineWidth: 1
-                        )
-                }
-                .animation(Theme.Motion.quick, value: viewModel.selectedFilterRowID)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    viewModel.selectFilterRow(row.id)
-                    focusedFilterRowID = row.id
-                }
-                .accessibilityIdentifier("filter-row-\(row.id.uuidString)")
             }
 
             if let message = viewModel.filterValidationMessage {
                 Text(message)
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Theme.Status.danger)
             }
         }
         .accessibilityIdentifier("table-filter-bar")
@@ -2403,6 +2323,149 @@ private struct TableFilterBar: View {
         guard !name.isEmpty,
               let column = columns.first(where: { $0.name == name }) else { return false }
         return TimestampFormatter.kind(ofColumnType: column.type) != nil
+    }
+}
+
+/// One row of the filter builder. Extracted so the compiler can type-check
+/// it, and so the row owns its own selection presentation.
+@MainActor
+private struct FilterRowView: View {
+    @ObservedObject var viewModel: ExplorerViewModel
+    let row: ExplorerFilterRow
+    let columns: [ExplorerColumn]
+    let operators: [ExplorerTableFilterOperator]
+    let showsUTCNote: Bool
+    @FocusState.Binding var focusedFilterRowID: UUID?
+
+    private var isSelected: Bool { viewModel.selectedFilterRowID == row.id }
+
+    private var enableLabel: String {
+        let target = row.column.isEmpty ? "selected column" : row.column
+        return "Enable filter for \(target)"
+    }
+
+    var body: some View {
+        HStack(spacing: Theme.Space.s) {
+            enableToggle
+            columnPicker
+            operatorPicker
+            valueFields
+            addButton
+            removeButton
+        }
+        .padding(.vertical, Theme.Space.xs)
+        .padding(.horizontal, Theme.Space.s)
+        .background(
+            isSelected ? Theme.selectionSoft : Color.clear,
+            in: RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous)
+        )
+        .overlay(alignment: .leading) {
+            Capsule()
+                .fill(Theme.accent)
+                .frame(width: 2.5)
+                .padding(.vertical, 3)
+                .opacity(isSelected ? 1 : 0)
+        }
+        .animation(Theme.Motion.quick, value: isSelected)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            viewModel.selectFilterRow(row.id)
+            focusedFilterRowID = row.id
+        }
+        .accessibilityIdentifier("filter-row-\(row.id.uuidString)")
+    }
+
+    private var enableToggle: some View {
+        Toggle("Enable filter", isOn: Binding(
+            get: { row.isEnabled },
+            set: { viewModel.setFilterRowEnabled(row.id, enabled: $0) }
+        ))
+        .labelsHidden()
+        .accessibilityLabel(enableLabel)
+    }
+
+    private var columnPicker: some View {
+        Picker("Column", selection: Binding(
+            get: { row.column },
+            set: { viewModel.setFilterRowColumn(row.id, column: $0) }
+        )) {
+            Text("Column").tag("")
+            ForEach(columns) { column in Text(column.name).tag(column.name) }
+        }
+        .labelsHidden()
+        .frame(minWidth: 130, maxWidth: 200)
+    }
+
+    private var operatorPicker: some View {
+        Picker("Operator", selection: Binding(
+            get: { row.operator },
+            set: { viewModel.setFilterRowOperator(row.id, operator: $0) }
+        )) {
+            ForEach(operators) { operation in
+                Text(operation.displayName).tag(operation)
+            }
+        }
+        .labelsHidden()
+        .frame(minWidth: 135, maxWidth: 190)
+    }
+
+    @ViewBuilder
+    private var valueFields: some View {
+        if row.operator.requiresValue {
+            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                HStack(spacing: Theme.Space.xs + 2) {
+                    TextField(row.operator.requiresSecondValue ? "From" : "Value", text: Binding(
+                        get: { row.value },
+                        set: { viewModel.setFilterRowValue(row.id, value: $0) }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focusedFilterRowID, equals: row.id)
+                    .onSubmit { viewModel.applyFilters() }
+
+                    if row.operator.requiresSecondValue {
+                        TextField("To", text: Binding(
+                            get: { row.secondValue },
+                            set: { viewModel.setFilterRowSecondValue(row.id, value: $0) }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { viewModel.applyFilters() }
+                    }
+                }
+                if showsUTCNote, !row.value.isEmpty {
+                    Text("Entered in local time · applied as UTC")
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(minWidth: 150, maxWidth: .infinity)
+        } else {
+            Text("No value")
+                .font(Theme.Typography.secondary)
+                .foregroundStyle(.tertiary)
+                .frame(minWidth: 150, maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var addButton: some View {
+        Button {
+            viewModel.addFilterRow()
+        } label: {
+            Image(systemName: "plus.circle")
+        }
+        .buttonStyle(.borderless)
+        .help("Add another filter row")
+        .accessibilityLabel("Add another filter row")
+    }
+
+    private var removeButton: some View {
+        Button {
+            viewModel.removeFilterRow(row.id)
+        } label: {
+            Image(systemName: "minus.circle")
+        }
+        .buttonStyle(.borderless)
+        .help("Remove this filter row")
+        .accessibilityLabel("Remove filter row")
     }
 }
 
@@ -2582,7 +2645,7 @@ struct DatabaseChooserView: View {
         .buttonStyle(.plain)
         .background(
             highlightedDatabaseID == database.id
-                ? Theme.selectionFill.opacity(0.7)
+                ? Theme.selectionSoft
                 : Color.clear,
             in: RoundedRectangle(cornerRadius: Theme.Radius.field)
         )
@@ -2771,7 +2834,7 @@ private struct ReloadFeedbackView: View {
                         .accessibilityHidden(true)
                 }
                 Label(presentation.title, systemImage: presentation.symbol)
-                    .foregroundStyle(presentation.isInFlight ? Color.accentColor : (presentation.justReloaded ? Color.green : Color.secondary))
+                    .foregroundStyle(presentation.isInFlight ? Theme.accent : (presentation.justReloaded ? Theme.Status.positive : Color.secondary))
                     .rotationEffect(.degrees(presentation.isInFlight && !reduceMotion ? 360 : 0))
                     .animation(
                         presentation.isInFlight && !reduceMotion
@@ -2793,7 +2856,7 @@ private struct RefreshProgressStrip: View {
     var body: some View {
         ProgressView()
             .progressViewStyle(.linear)
-            .tint(.accentColor)
+            .tint(Theme.accent)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 16)
             .accessibilityIdentifier("table-refresh-progress")

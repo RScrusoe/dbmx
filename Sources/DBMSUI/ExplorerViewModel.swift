@@ -392,6 +392,7 @@ public final class ExplorerViewModel: ObservableObject {
             )
         }
     }
+    @Published public private(set) var rowCountState: ExplorerRowCountState = .unavailable
     @Published public private(set) var tableOverviewState: ExplorerLoadState<ExplorerTableOverview> = .idle
     @Published public private(set) var browsePageSize: ExplorerBrowsePageSize = defaultPageSize
     @Published public private(set) var sortColumn = ""
@@ -743,6 +744,7 @@ public final class ExplorerViewModel: ObservableObject {
         observeActiveContext()
         if activeContext.selectedTable == nil {
             tableState = .idle
+            invalidateRowCount()
         } else {
             restoreActiveTable()
         }
@@ -2870,6 +2872,7 @@ public final class ExplorerViewModel: ObservableObject {
             retainedDataError = message
         } else {
             tableState = .failed(message)
+            invalidateRowCount()
         }
     }
 
@@ -2913,6 +2916,7 @@ public final class ExplorerViewModel: ObservableObject {
             table: table
         )
         tableState = .loaded(snapshot)
+        refreshRowCount(table: table, request: request)
         retainSnapshot(table: table, request: request, snapshot: snapshot)
         guard canDiff, let diffBase else {
             previousPageForDiff = (table, request, snapshot)
@@ -2935,6 +2939,41 @@ public final class ExplorerViewModel: ObservableObject {
                 self.snapshotDiff = computed
             }
         }
+    }
+
+    private var rowCountTask: Task<Void, Never>?
+    private var countedRowCountKey: RowCountKey?
+
+    /// Starts, or reuses, the total row count for the request just displayed.
+    ///
+    /// The count describes the filtered set, so paging and re-sorting the same
+    /// filters reuse the value already on screen instead of re-querying. Any
+    /// other change cancels the in-flight count first: a superseded result must
+    /// never land next to a newer page.
+    private func refreshRowCount(table: ExplorerTable, request: ExplorerTableBrowseRequest) {
+        let key = RowCountKey(table: table, filters: request.filters)
+        if key == countedRowCountKey, case .available = rowCountState { return }
+
+        rowCountTask?.cancel()
+        countedRowCountKey = key
+        rowCountState = .pending
+        rowCountTask = Task { [weak self] in
+            guard let self else { return }
+            let outcome = try? await self.client.rowCount(table: table, request: request)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.countedRowCountKey == key else { return }
+                self.rowCountState = outcome.map { .available($0) } ?? .unavailable
+            }
+        }
+    }
+
+    /// Drops any count so a stale total cannot outlive the page it described.
+    private func invalidateRowCount() {
+        rowCountTask?.cancel()
+        rowCountTask = nil
+        countedRowCountKey = nil
+        rowCountState = .unavailable
     }
 
     private func reloadFirstPage(refresh: Bool = false) {
@@ -3001,6 +3040,7 @@ public final class ExplorerViewModel: ObservableObject {
         selectedTable = nil
         if !preservingTableState {
             tableState = .idle
+            invalidateRowCount()
         }
         tableOverviewState = .idle
         lastBrowseAttempt = nil
@@ -3041,6 +3081,7 @@ public final class ExplorerViewModel: ObservableObject {
             if tableState != .loaded(locallyRetained.snapshot) {
                 tableState = .loaded(locallyRetained.snapshot)
             }
+            refreshRowCount(table: table, request: locallyRetained.request)
             touchRetainedSnapshot(table)
         } else {
             // There is no UI-owned page for this tab. Replace any page left
@@ -3081,6 +3122,7 @@ public final class ExplorerViewModel: ObservableObject {
                     self.previousPageForDiff = (table, cached.request, cached.snapshot)
                     self.clearDiffHighlighting()
                     self.tableState = .loaded(cached.snapshot)
+                    self.refreshRowCount(table: table, request: cached.request)
                     self.retainSnapshot(table: table, request: cached.request, snapshot: cached.snapshot)
                     self.installDefaultFilterRowIfNeeded(columns: cached.snapshot.columns)
                     return
@@ -3117,6 +3159,7 @@ public final class ExplorerViewModel: ObservableObject {
                 self.previousPageForDiff = (table, request, snapshot)
                 self.clearDiffHighlighting()
                 self.tableState = .loaded(snapshot)
+                self.refreshRowCount(table: table, request: request)
                 self.retainSnapshot(table: table, request: request, snapshot: snapshot)
                 if !restoredPreference {
                     self.installDefaultFilterRowIfNeeded(columns: snapshot.columns)
@@ -3127,6 +3170,7 @@ public final class ExplorerViewModel: ObservableObject {
                     self.activeContext.markDisconnected()
                 }
                 self.tableState = .failed(self.message(for: error))
+                self.invalidateRowCount()
             }
         }
     }

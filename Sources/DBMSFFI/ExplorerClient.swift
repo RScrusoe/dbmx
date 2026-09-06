@@ -830,6 +830,19 @@ extension ExplorerClientError: LocalizedError {
 }
 
 /// A single, injectable application boundary for explorer commands.
+/// How many rows the current browse filters match in total.
+public struct ExplorerRowCount: Sendable, Equatable {
+    public let value: UInt64
+    /// `false` when `value` is an optimizer estimate rather than a measured
+    /// count. Presentation must mark an estimate as approximate.
+    public let isExact: Bool
+
+    public init(value: UInt64, isExact: Bool) {
+        self.value = value
+        self.isExact = isExact
+    }
+}
+
 public protocol ExplorerClient: Sendable {
     func profiles() async throws -> [ExplorerProfile]
     func save(profile: ExplorerProfileDraft) async throws -> ExplorerProfile
@@ -872,6 +885,12 @@ public protocol ExplorerClient: Sendable {
         request: ExplorerTableBrowseRequest,
         columns: [ExplorerColumn]
     ) async throws -> String
+    /// Counts the rows the request's filters match in total, ignoring its page
+    /// size, offset, and sort. Callers treat a thrown error as "no count".
+    func rowCount(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest
+    ) async throws -> ExplorerRowCount
     /// Loads a page through the Rust process cache for one tab. Implementations
     /// that do not have a native session cache fall back to the ordinary browse
     /// operation, which keeps fixture clients source-compatible.
@@ -952,6 +971,13 @@ public extension ExplorerClient {
         request: ExplorerTableBrowseRequest,
         columns: [ExplorerColumn]
     ) async throws -> String {
+        throw ExplorerClientError.bindingsUnavailable
+    }
+
+    func rowCount(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest
+    ) async throws -> ExplorerRowCount {
         throw ExplorerClientError.bindingsUnavailable
     }
 

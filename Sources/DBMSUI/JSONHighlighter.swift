@@ -50,15 +50,15 @@ public enum JSONHighlighter {
         switch kind {
         case .objectKey:
             [
-                .foregroundColor: NSColor.systemBlue,
+                .foregroundColor: Theme.Syntax.key,
                 .font: NSFont.monospacedSystemFont(ofSize: font.pointSize, weight: .semibold),
             ]
         case .stringValue:
-            [.foregroundColor: NSColor.systemGreen]
+            [.foregroundColor: Theme.Syntax.string]
         case .number:
-            [.foregroundColor: NSColor.systemOrange]
+            [.foregroundColor: Theme.Syntax.number]
         case .literal:
-            [.foregroundColor: NSColor.systemPurple]
+            [.foregroundColor: Theme.Syntax.literal]
         case .punctuation:
             [:]
         }
