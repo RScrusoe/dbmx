@@ -67,11 +67,14 @@ final class CellFilterActionsTests: XCTestCase {
         XCTAssertFalse(ordered.contains(.between))
     }
 
+    /// Equals is the default wherever the column type offers it, matching the
+    /// filter bar's Sequel-Ace-style behaviour; only types without an equality
+    /// operator fall back to the first type-appropriate operator.
     func testDefaultOperatorAndSecondValueRequirements() {
-        XCTAssertEqual(CellFilterActions.defaultOperator(for: column("note", "text")), .contains)
+        XCTAssertEqual(CellFilterActions.defaultOperator(for: column("note", "text")), .equal)
         XCTAssertEqual(CellFilterActions.defaultOperator(for: column("amount", "int")), .equal)
-        XCTAssertEqual(CellFilterActions.defaultOperator(for: column("flag", "tinyint(1)")), .isTrue)
-        XCTAssertEqual(CellFilterActions.defaultOperator(for: column("doc", "json")), .jsonContains)
+        XCTAssertEqual(CellFilterActions.defaultOperator(for: column("flag", "tinyint(1)")), .equal)
+        XCTAssertEqual(CellFilterActions.defaultOperator(for: column("doc", "json")), .equal)
         XCTAssertEqual(CellFilterActions.defaultOperator(for: nil), .equal)
         XCTAssertTrue(ExplorerTableFilterOperator.between.requiresSecondValue)
         XCTAssertTrue(ExplorerTableFilterOperator.notBetween.requiresSecondValue)

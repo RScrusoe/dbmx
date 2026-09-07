@@ -1552,6 +1552,12 @@ public final class ExplorerViewModel: ObservableObject {
         selectedFilterRowID = id
         updateFilterRow(id) { $0.isEnabled = enabled }
     }
+    public func setAllFilterRowsEnabled(_ enabled: Bool) {
+        for index in filterRows.indices {
+            filterRows[index].isEnabled = enabled && !filterRows[index].column.isEmpty
+        }
+        filterValidationMessage = nil
+    }
     public func setFilterRowColumn(_ id: UUID, column: String) {
         selectedFilterRowID = id
         updateFilterRow(id) {
@@ -1579,7 +1585,7 @@ public final class ExplorerViewModel: ObservableObject {
         selectedFilterRowID = id
         updateFilterRow(id) {
             $0.value = value
-            $0.isEnabled = !$0.column.isEmpty
+            $0.isEnabled = !$0.column.isEmpty && !value.isEmpty
         }
     }
     public func setFilterRowSecondValue(_ id: UUID, value: String) {

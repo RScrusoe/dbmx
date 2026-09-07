@@ -766,6 +766,38 @@ final class ExplorerViewModelTests: XCTestCase {
         ])
     }
 
+    func testTypingChecksTheRowAndClearingTheValueUnchecksIt() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+
+        viewModel.select(table: client.table)
+        await settle()
+
+        let row = try! XCTUnwrap(viewModel.filterRows.first)
+        XCTAssertFalse(row.isEnabled)
+
+        viewModel.setFilterRowValue(row.id, value: "42")
+        XCTAssertTrue(viewModel.filterRows[0].isEnabled)
+
+        viewModel.setFilterRowValue(row.id, value: "")
+        XCTAssertFalse(viewModel.filterRows[0].isEnabled)
+    }
+
+    func testSetAllFilterRowsEnabledTogglesEveryRowWithAColumn() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+
+        viewModel.select(table: client.table)
+        await settle()
+        viewModel.addFilterRow()
+
+        viewModel.setAllFilterRowsEnabled(true)
+        XCTAssertTrue(viewModel.filterRows.allSatisfy(\.isEnabled))
+
+        viewModel.setAllFilterRowsEnabled(false)
+        XCTAssertTrue(viewModel.filterRows.allSatisfy { !$0.isEnabled })
+    }
+
     func testFilterEditsSelectAndEnableTheTouchedRow() async {
         let client = makeClient()
         let viewModel = ExplorerViewModel(client: client)

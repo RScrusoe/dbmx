@@ -40,7 +40,8 @@ public enum CellFilterActions {
     }
 
     public static func defaultOperator(for column: ExplorerColumn?) -> ExplorerTableFilterOperator {
-        availableOperators(for: column).first ?? .equal
+        let available = availableOperators(for: column)
+        return available.contains(.equal) ? .equal : (available.first ?? .equal)
     }
 
     /// Builds the filter-row mutation for one clicked cell. Returns nil when
