@@ -228,6 +228,22 @@ private final class CellUpdateRecorder: @unchecked Sendable {
     var command: ExplorerCellUpdate? { lock.withLock { storedCommand } }
 }
 
+private final class RowDeleteRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedSessionID: String?
+    private var storedCommand: ExplorerRowDelete?
+
+    func record(sessionID: String, command: ExplorerRowDelete) {
+        lock.withLock {
+            storedSessionID = sessionID
+            storedCommand = command
+        }
+    }
+
+    var sessionID: String? { lock.withLock { storedSessionID } }
+    var command: ExplorerRowDelete? { lock.withLock { storedCommand } }
+}
+
 private final class CellReadRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var storedSessionID: String?
@@ -638,6 +654,53 @@ final class ExplorerViewModelTests: XCTestCase {
         }
         XCTAssertEqual(updatedSnapshot.cells[0][1].displayText, "new@example.test")
         XCTAssertEqual(viewModel.cellEditState, .succeeded("Updated email."))
+    }
+
+    func testDeleteRowsUsesPrimaryKeyAndRemovesRowsFromCurrentPage() async {
+        let database = ExplorerDatabase(profileID: "profile-a", name: "tenant_a")
+        let table = ExplorerTable(database: database, name: "users")
+        let snapshot = ExplorerTableSnapshot(
+            table: table,
+            columns: [
+                ExplorerColumn(name: "id", type: "BIGINT", isNullable: false, isPrimaryKey: true, columnKey: "PRI"),
+                ExplorerColumn(name: "email", type: "VARCHAR(255)", isNullable: false)
+            ],
+            rows: [["7", "seven@example.test"], ["9", "nine@example.test"]],
+            offset: 0,
+            hasMore: false
+        )
+        let recorder = RowDeleteRecorder()
+        let client = GeneratedExplorerClient(operations: .init(
+            profiles: { [] },
+            save: { _ in throw ExplorerClientError.bindingsUnavailable },
+            delete: { _ in },
+            test: { _ in },
+            searchDatabases: { _, _, _ in .init(items: [], hasMore: false) },
+            resolveDatabase: { _, _ in nil },
+            tables: { _, _ in .init(items: [], hasMore: false) },
+            browse: { _, _, _ in snapshot },
+            browseInSession: { _, _, _, _ in snapshot },
+            deleteRows: { _, sessionID, command in
+                recorder.record(sessionID: sessionID, command: command)
+                return 1
+            }
+        ))
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: table)
+        await settle()
+
+        let didDelete = await viewModel.deleteRows(IndexSet(integer: 0))
+        XCTAssertTrue(didDelete)
+        XCTAssertEqual(recorder.sessionID, viewModel.activeContextID.uuidString)
+        XCTAssertEqual(recorder.command, ExplorerRowDelete(
+            rows: [[ExplorerPrimaryKeyValue(column: "id", value: "7")]]
+        ))
+        guard case let .loaded(updatedSnapshot) = viewModel.tableState else {
+            return XCTFail("Deleting rows should keep the current table page visible")
+        }
+        XCTAssertEqual(updatedSnapshot.cells.count, 1)
+        XCTAssertEqual(updatedSnapshot.cells[0][0].displayText, "9")
+        XCTAssertEqual(viewModel.cellEditState, .succeeded("Deleted 1 row."))
     }
 
     func testFullCellReadUsesPrimaryKeyAndReturnsCompleteValue() async throws {

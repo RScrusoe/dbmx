@@ -25,8 +25,8 @@ use my_dbms_connectors::{
 };
 use my_dbms_domain::{
     AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
-    PrimaryKeyValue, QueryRequest, SortDirection, TableBrowseRequest, TableFilter, TableSort,
-    TlsMode,
+    PrimaryKeyValue, QueryRequest, RowDeleteRequest, SortDirection, TableBrowseRequest,
+    TableFilter, TableSort, TlsMode,
 };
 use my_dbms_persistence::{
     CachedColumn, CachedDatabaseCatalog, CachedTableCatalog, CachedTableIndex, CachedTableSchema,
@@ -567,6 +567,18 @@ pub struct CellReadInput {
     pub primary_key_values: Vec<PrimaryKeyValueInput>,
 }
 
+/// One row's complete, ordered primary-key identity for a delete request.
+#[derive(Clone, uniffi::Record)]
+pub struct RowDeleteRowInput {
+    pub primary_key_values: Vec<PrimaryKeyValueInput>,
+}
+
+/// Typed, bounded command for deleting one or more table rows.
+#[derive(Clone, uniffi::Record)]
+pub struct RowDeleteInput {
+    pub rows: Vec<RowDeleteRowInput>,
+}
+
 /// One bounded ad-hoc read query.
 #[derive(Clone, uniffi::Record)]
 pub struct QueryInput {
@@ -633,6 +645,8 @@ pub enum ExplorerError {
     ReadOnly,
     #[error("cell update request is invalid")]
     InvalidCellUpdate,
+    #[error("row delete request is invalid")]
+    InvalidRowDelete,
     #[error("query is not a supported single read statement")]
     InvalidQuery,
     #[error("query result could not be decoded")]
@@ -2212,6 +2226,37 @@ impl ExplorerEngine {
                 .map_err(|error| map_cell_update_error(&error))
         })
     }
+
+    /// Deletes one or more rows identified by their complete primary-key
+    /// values. Returns the number of rows actually deleted.
+    pub fn delete_rows(
+        &self,
+        session_id: String,
+        profile_id: String,
+        database: String,
+        table: String,
+        input: RowDeleteInput,
+    ) -> Result<u64, ExplorerError> {
+        validate_session_id(&session_id)?;
+        validate_profile_id(&profile_id)?;
+        if self.profile_access_mode(&profile_id)? == AccessMode::ReadOnly {
+            return Err(ExplorerError::ReadOnly);
+        }
+        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+        let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+        let request = row_delete_request(input);
+        let deleted = self.runtime.block_on(async {
+            explorer
+                .delete_rows_with_columns(&database, &table, columns.as_slice(), &request)
+                .await
+                .map_err(|error| map_row_delete_error(&error))
+        })?;
+        self.table_sessions
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?
+            .remove_table(&profile_id, &database, &table);
+        Ok(deleted)
+    }
 }
 
 impl ExplorerEngine {
@@ -3173,6 +3218,24 @@ fn cell_read_request(input: CellReadInput) -> CellReadRequest {
     }
 }
 
+fn row_delete_request(input: RowDeleteInput) -> RowDeleteRequest {
+    RowDeleteRequest {
+        rows: input
+            .rows
+            .into_iter()
+            .map(|row| {
+                row.primary_key_values
+                    .into_iter()
+                    .map(|value| PrimaryKeyValue {
+                        column: value.column,
+                        value: value.value,
+                    })
+                    .collect()
+            })
+            .collect(),
+    }
+}
+
 fn table_page_record(page: TablePage, pool_reused: bool, connection_ms: u64) -> TablePageRecord {
     let started = Instant::now();
     let row_count = u32::try_from(page.rows.len()).unwrap_or(u32::MAX);
@@ -3467,6 +3530,18 @@ fn map_cell_update_error(error: &ConnectorError) -> ExplorerError {
     }
 }
 
+fn map_row_delete_error(error: &ConnectorError) -> ExplorerError {
+    match error {
+        ConnectorError::OperationTimedOut { .. } => ExplorerError::OperationTimedOut,
+        ConnectorError::ReadOnly => ExplorerError::ReadOnly,
+        ConnectorError::InvalidRowDelete
+        | ConnectorError::TableHasNoPrimaryKey
+        | ConnectorError::BoundExceeded { .. }
+        | ConnectorError::InvalidIdentifier { .. } => ExplorerError::InvalidRowDelete,
+        _ => ExplorerError::Explorer,
+    }
+}
+
 fn map_connection_error(error: &ConnectorError) -> ExplorerError {
     match error {
         ConnectorError::OperationTimedOut { .. } => ExplorerError::OperationTimedOut,
@@ -3634,6 +3709,7 @@ const fn explorer_error_kind(error: &ExplorerError) -> &'static str {
         ExplorerError::Initialization => "initialization",
         ExplorerError::ReadOnly => "read_only",
         ExplorerError::InvalidCellUpdate => "invalid_cell_update",
+        ExplorerError::InvalidRowDelete => "invalid_row_delete",
         ExplorerError::InvalidQuery => "invalid_query",
         ExplorerError::QueryDecode => "query_decode",
     }
@@ -3794,10 +3870,11 @@ mod tests {
         CachedTableCatalog, CellUpdateInput, ColumnChunk, ColumnDescription, ColumnKind,
         ConnectionProfileInput, EngineHealth, EngineHealthError, EngineStatus, ExplorerEngine,
         ExplorerError, PoolMemo, PrimaryKeyValueInput, ProfileAccessMode, ProfileTlsMode,
-        RecentQuickConnectRecord, TableBrowseInput, TableBrowsePreferenceRecord, TableFilterInput,
-        TableFilterOperator, TablePageRecord, TableSessionCache, TableSessionKey,
-        TableSortDirection, TableSortInput, MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES,
-        SCHEMA_MEMO_MAX_ENTRIES, TABLE_CATALOG_MEMO_MAX_ENTRIES, TABLE_SESSION_CACHE_MAX_BYTES,
+        RecentQuickConnectRecord, RowDeleteInput, RowDeleteRowInput, TableBrowseInput,
+        TableBrowsePreferenceRecord, TableFilterInput, TableFilterOperator, TablePageRecord,
+        TableSessionCache, TableSessionKey, TableSortDirection, TableSortInput,
+        MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES, SCHEMA_MEMO_MAX_ENTRIES,
+        TABLE_CATALOG_MEMO_MAX_ENTRIES, TABLE_SESSION_CACHE_MAX_BYTES,
     };
     use std::sync::{atomic::Ordering, Arc};
 
@@ -4086,6 +4163,14 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn invalid_row_delete_maps_to_stable_telemetry_category() {
+        assert_eq!(
+            explorer_error_kind(&ExplorerError::InvalidRowDelete),
+            "invalid_row_delete"
+        );
+    }
+
     fn input(password: &str) -> ConnectionProfileInput {
         ConnectionProfileInput {
             id: "profile-a".to_owned(),
@@ -4151,6 +4236,38 @@ mod tests {
                         value: "1".to_owned(),
                     }],
                     new_value: None,
+                },
+            )
+            .expect_err("read-only profile must reject the command");
+        assert!(matches!(error, ExplorerError::ReadOnly));
+    }
+
+    #[test]
+    fn read_only_profile_rejects_row_delete_with_stable_error_before_connecting() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let profile = engine.save_profile(input("")).expect("profile saves");
+
+        let error = engine
+            .delete_rows(
+                "tab-a".to_owned(),
+                profile.id,
+                "tenant_a".to_owned(),
+                "orders".to_owned(),
+                RowDeleteInput {
+                    rows: vec![RowDeleteRowInput {
+                        primary_key_values: vec![PrimaryKeyValueInput {
+                            column: "id".to_owned(),
+                            value: "1".to_owned(),
+                        }],
+                    }],
                 },
             )
             .expect_err("read-only profile must reject the command");

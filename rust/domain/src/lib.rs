@@ -121,6 +121,16 @@ pub struct CellReadRequest {
     pub primary_key_values: Vec<PrimaryKeyValue>,
 }
 
+/// A bounded, parameterized delete of one or more table rows.
+///
+/// Each entry is one row's complete, ordered primary-key identity. The
+/// connector validates every entry's column order against the table's
+/// primary-key definition before it builds the `DELETE` statement.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RowDeleteRequest {
+    pub rows: Vec<Vec<PrimaryKeyValue>>,
+}
+
 /// One bounded ad-hoc read query.
 ///
 /// The SQL text is validated as a single read statement before execution;

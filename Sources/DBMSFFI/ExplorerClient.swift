@@ -399,6 +399,16 @@ public struct ExplorerCellUpdate: Sendable, Equatable {
     }
 }
 
+/// Typed row-delete command. Each entry is one row's complete, ordered
+/// primary-key identity.
+public struct ExplorerRowDelete: Sendable, Equatable {
+    public let rows: [[ExplorerPrimaryKeyValue]]
+
+    public init(rows: [[ExplorerPrimaryKeyValue]]) {
+        self.rows = rows
+    }
+}
+
 /// One immutable, already-bounded page ready for a native table view.
 public struct ExplorerTableSnapshot: Sendable, Equatable {
     public let table: ExplorerTable
@@ -465,6 +475,25 @@ public struct ExplorerTableSnapshot: Sendable, Equatable {
         guard cells.indices.contains(row), cells[row].indices.contains(column) else { return self }
         var updatedCells = cells
         updatedCells[row][column] = value == nil ? .null : .text(value ?? "", truncated: false)
+        return ExplorerTableSnapshot(
+            table: table,
+            columns: columns,
+            cells: updatedCells,
+            offset: offset,
+            hasMore: hasMore,
+            schemaGeneration: schemaGeneration,
+            loadedAt: .now
+        )
+    }
+
+    /// Returns the same bounded page with the given rows removed locally.
+    ///
+    /// Deletes invalidate the retained Rust page cache, but the UI should not
+    /// blank or reload the whole page while the delete is in flight. The next
+    /// explicit refresh (or revisit after cache invalidation) still obtains
+    /// authoritative server values.
+    public func removingRows(at indexes: IndexSet) -> ExplorerTableSnapshot {
+        let updatedCells = cells.enumerated().filter { !indexes.contains($0.offset) }.map(\.element)
         return ExplorerTableSnapshot(
             table: table,
             columns: columns,
@@ -927,6 +956,13 @@ public protocol ExplorerClient: Sendable {
         targetColumn: String,
         primaryKeyValues: [ExplorerPrimaryKeyValue]
     ) async throws -> String?
+    /// Deletes one or more rows identified by their complete primary-key
+    /// values. Returns the number of rows actually deleted.
+    func deleteRows(
+        table: ExplorerTable,
+        sessionID: String,
+        command: ExplorerRowDelete
+    ) async throws -> UInt64
     func overview(table: ExplorerTable) async throws -> ExplorerTableOverview
     func createTableSQL(table: ExplorerTable) async throws -> String
     /// Executes one validated, bounded ad-hoc read statement against the
@@ -1017,6 +1053,14 @@ public extension ExplorerClient {
         targetColumn: String,
         primaryKeyValues: [ExplorerPrimaryKeyValue]
     ) async throws -> String? {
+        throw ExplorerClientError.bindingsUnavailable
+    }
+
+    func deleteRows(
+        table: ExplorerTable,
+        sessionID: String,
+        command: ExplorerRowDelete
+    ) async throws -> UInt64 {
         throw ExplorerClientError.bindingsUnavailable
     }
 

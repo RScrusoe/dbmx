@@ -33,6 +33,7 @@ public struct GeneratedExplorerClient: ExplorerClient {
         public let clearTableSession: @Sendable (String) async throws -> Void
         public let updateCell: @Sendable (ExplorerTable, String, ExplorerCellUpdate) async throws -> Void
         public let readCell: @Sendable (ExplorerTable, String, String, [ExplorerPrimaryKeyValue]) async throws -> String?
+        public let deleteRows: @Sendable (ExplorerTable, String, ExplorerRowDelete) async throws -> UInt64
         public let overview: @Sendable (ExplorerTable) async throws -> ExplorerTableOverview
         public let createTableSQL: @Sendable (ExplorerTable) async throws -> String
         public let executeQuery: @Sendable (String, String, String, Int) async throws -> ExplorerTableSnapshot
@@ -74,6 +75,9 @@ public struct GeneratedExplorerClient: ExplorerClient {
             readCell: @escaping @Sendable (ExplorerTable, String, String, [ExplorerPrimaryKeyValue]) async throws -> String? = { _, _, _, _ in
                 throw ExplorerClientError.bindingsUnavailable
             },
+            deleteRows: @escaping @Sendable (ExplorerTable, String, ExplorerRowDelete) async throws -> UInt64 = { _, _, _ in
+                throw ExplorerClientError.bindingsUnavailable
+            },
             overview: @escaping @Sendable (ExplorerTable) async throws -> ExplorerTableOverview = { _ in
                 throw ExplorerClientError.bindingsUnavailable
             },
@@ -112,6 +116,7 @@ public struct GeneratedExplorerClient: ExplorerClient {
             self.clearTableSession = clearTableSession
             self.updateCell = updateCell
             self.readCell = readCell
+            self.deleteRows = deleteRows
             self.overview = overview
             self.createTableSQL = createTableSQL
             self.executeQuery = executeQuery
@@ -240,6 +245,14 @@ public struct GeneratedExplorerClient: ExplorerClient {
         primaryKeyValues: [ExplorerPrimaryKeyValue]
     ) async throws -> String? {
         try await operations.readCell(table, sessionID, targetColumn, primaryKeyValues)
+    }
+
+    public func deleteRows(
+        table: ExplorerTable,
+        sessionID: String,
+        command: ExplorerRowDelete
+    ) async throws -> UInt64 {
+        try await operations.deleteRows(table, sessionID, command)
     }
 
     public func overview(table: ExplorerTable) async throws -> ExplorerTableOverview {
@@ -493,6 +506,34 @@ public extension GeneratedExplorerClient {
                     throw ExplorerClientError.operation(message: "The full cell value could not be loaded.")
                 }
             },
+            deleteRows: { table, sessionID, command in
+                do {
+                    return try await holder.run { engine in
+                        try engine.deleteRows(
+                            sessionId: sessionID,
+                            profileId: table.database.profileID,
+                            database: table.database.name,
+                            table: table.name,
+                            input: rowDeleteInput(command)
+                        )
+                    }
+                } catch let error as ExplorerError {
+                    switch error {
+                    case .ReadOnly:
+                        throw ExplorerClientError.readOnly
+                    case .InvalidRowDelete:
+                        throw ExplorerClientError.validation(
+                            message: "The rows could not be targeted safely. Refresh the table and try again."
+                        )
+                    case .OperationTimedOut:
+                        throw ExplorerClientError.operation(message: "The row delete timed out.")
+                    default:
+                        throw ExplorerClientError.operation(message: "The rows could not be deleted.")
+                    }
+                } catch {
+                    throw ExplorerClientError.operation(message: "The rows could not be deleted.")
+                }
+            },
             overview: { table in
                 do {
                     let record = try await holder.run { engine in
@@ -586,7 +627,7 @@ func profileTestError(_ error: ExplorerError) -> ExplorerClientError {
         .operation(message: "The saved connection state could not be read.")
     case .Initialization:
         .operation(message: "The embedded database explorer could not initialize.")
-    case .ReadOnly, .InvalidCellUpdate:
+    case .ReadOnly, .InvalidCellUpdate, .InvalidRowDelete:
         .operation(message: "The connection test could not be completed.")
     case .InvalidQuery:
         .operation(message: "The connection test could not be completed.")
@@ -605,7 +646,7 @@ func tableLoadError(_ error: ExplorerError) -> ExplorerClientError {
         .operation(message: "This table could not be loaded. Refresh its schema and try again.")
     case .Persistence:
         .operation(message: "The cached table schema could not be read.")
-    case .InvalidProfile, .ProfileNotFound, .Initialization, .ReadOnly, .InvalidCellUpdate:
+    case .InvalidProfile, .ProfileNotFound, .Initialization, .ReadOnly, .InvalidCellUpdate, .InvalidRowDelete:
         .operation(message: "This table could not be loaded.")
     case .InvalidQuery:
         .validation(message: "The query is not a supported single read statement.")
@@ -628,7 +669,7 @@ func queryError(_ error: ExplorerError) -> ExplorerClientError {
         .operation(message: "The query could not be completed.")
     case .Persistence:
         .operation(message: "The cached schema needed by this query could not be read.")
-    case .InvalidProfile, .ProfileNotFound, .Initialization, .ReadOnly, .InvalidCellUpdate:
+    case .InvalidProfile, .ProfileNotFound, .Initialization, .ReadOnly, .InvalidCellUpdate, .InvalidRowDelete:
         .operation(message: "The query could not be completed.")
     case .QueryDecode:
         .validation(
@@ -1585,6 +1626,18 @@ private func cellReadInput(
     )
 }
 
+private func rowDeleteInput(_ command: ExplorerRowDelete) -> RowDeleteInput {
+    RowDeleteInput(
+        rows: command.rows.map { row in
+            RowDeleteRowInput(
+                primaryKeyValues: row.map {
+                    PrimaryKeyValueInput(column: $0.column, value: $0.value)
+                }
+            )
+        }
+    )
+}
+
 private func explorerTableBrowseRequest(_ input: TableBrowseInput) -> ExplorerTableBrowseRequest {
     ExplorerTableBrowseRequest(
         offset: Int(input.offset),
@@ -1743,6 +1796,7 @@ private extension GeneratedExplorerClient.Operations {
         clearTableSession: { _ in throw ExplorerClientError.bindingsUnavailable },
         updateCell: { _, _, _ in throw ExplorerClientError.bindingsUnavailable },
         readCell: { _, _, _, _ in throw ExplorerClientError.bindingsUnavailable },
+        deleteRows: { _, _, _ in throw ExplorerClientError.bindingsUnavailable },
         overview: { _ in throw ExplorerClientError.bindingsUnavailable },
         createTableSQL: { _ in throw ExplorerClientError.bindingsUnavailable }
     )

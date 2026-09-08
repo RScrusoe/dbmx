@@ -1457,6 +1457,52 @@ public final class ExplorerViewModel: ObservableObject {
         return value ?? "NULL"
     }
 
+    /// Deletes the given rows using the immutable page currently on screen as
+    /// the row identity source. Primary-key targeting prevents a delete from
+    /// accidentally applying to the wrong rows, including when filters or
+    /// sorting change the visible order.
+    public func deleteRows(_ rows: IndexSet) async -> Bool {
+        guard let snapshot = loadedSnapshot else {
+            cellEditState = .failed("The table is no longer available. Refresh and try again.")
+            return false
+        }
+        let rowIndexes = rows.filter { snapshot.cells.indices.contains($0) }
+        guard !rowIndexes.isEmpty else {
+            cellEditState = .failed("The selected rows are no longer available. Refresh the table and try again.")
+            return false
+        }
+
+        let primaryKeyColumns = snapshot.columns.enumerated().filter { $0.element.isPrimaryKey }
+        guard !primaryKeyColumns.isEmpty else {
+            cellEditState = .failed("This table has no primary key, so MyDBMS cannot safely target rows for deletion.")
+            return false
+        }
+
+        let rowPrimaryKeyValues = rowIndexes.map { row in
+            primaryKeyColumns.map { index, column in
+                ExplorerPrimaryKeyValue(column: column.name, value: snapshot.cells[row][index].displayText)
+            }
+        }
+        let command = ExplorerRowDelete(rows: rowPrimaryKeyValues)
+        let table = snapshot.table
+        let sessionID = activeContext.id.uuidString
+        cellUpdateGeneration &+= 1
+        let updateGeneration = cellUpdateGeneration
+        cellEditState = .working
+        do {
+            let deletedCount = try await client.deleteRows(table: table, sessionID: sessionID, command: command)
+            guard !Task.isCancelled, updateGeneration == cellUpdateGeneration, selectedTable == table else { return false }
+            cellEditState = .succeeded(deletedCount == 1 ? "Deleted 1 row." : "Deleted \(deletedCount) rows.")
+            tableState = .loaded(snapshot.removingRows(at: IndexSet(rowIndexes)))
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            cellEditState = .failed(message(for: error))
+            return false
+        }
+    }
+
     public func firstPage() { guard let table = selectedTable else { return }; clearDiffHighlighting(); loadPage(table: table, request: browseRequest(offset: 0), refresh: false) }
     public func previousPage() {
         guard let snapshot = loadedSnapshot else { return }

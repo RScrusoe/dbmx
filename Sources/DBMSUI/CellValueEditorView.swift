@@ -417,19 +417,10 @@ private struct FindableCellTextView: NSViewRepresentable {
             highlight(query: parent.query)
         }
 
-        /// Recolors the JSON surface on load and every edit, mirroring how the
-        /// SQL editor re-highlights. Text mode stays raw; overlong values and
-        /// invalid JSON remain plain by design.
+        /// The JSON editor is deliberately a plain text box: no syntax
+        /// coloring, so the view never reflows or repaints while typing.
         func applySyntaxHighlighting() {
-            guard parent.isJSONMode else {
-                highlightedText = nil
-                return
-            }
-            guard let textView, let storage = textView.textStorage else { return }
-            let text = textView.string
-            guard text != highlightedText else { return }
-            JSONHighlighter.apply(text, to: storage, font: textView.font ?? FindableCellTextView.editorFont)
-            highlightedText = text
+            highlightedText = nil
         }
 
         func highlight(query: String) {

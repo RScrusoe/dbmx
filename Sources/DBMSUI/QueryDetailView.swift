@@ -152,7 +152,7 @@ public struct QueryDetailView: View {
                     onHeaderClick: { _ in },
                     onSelectionChange: { _ in },
                     onContextMenu: { _ in nil },
-                    onCellContextMenu: { row, column in
+                    onCellContextMenu: { row, column, _ in
                         makeCellClauseMenu(snapshot: snapshot, row: row, column: column)
                     }
                 )

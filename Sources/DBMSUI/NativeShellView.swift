@@ -58,6 +58,46 @@ private struct CompleteExportNotice: Identifiable {
     let message: String
 }
 
+private struct PendingRowDeletion: Identifiable {
+    let id = UUID()
+    let rows: IndexSet
+}
+
+/// Isolated in its own `ViewModifier` so the destructive-confirm dialog's
+/// closures don't add to `NativeShellView.body`'s already-large modifier
+/// chain, which pushes the type checker past its time budget.
+private struct RowDeletionConfirmationModifier: ViewModifier {
+    @Binding var isPresented: Bool
+    @Binding var pendingRowDeletion: PendingRowDeletion?
+    let viewModel: ExplorerViewModel
+
+    func body(content: Content) -> some View {
+        content.confirmationDialog(
+            "Delete Rows",
+            isPresented: $isPresented,
+            titleVisibility: .visible,
+            presenting: pendingRowDeletion
+        ) { pending in
+            Button("Delete \(pending.rows.count == 1 ? "1 Row" : "\(pending.rows.count) Rows")", role: .destructive) {
+                let rows = pending.rows
+                pendingRowDeletion = nil
+                Task { @MainActor in
+                    _ = await viewModel.deleteRows(rows)
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingRowDeletion = nil
+            }
+        } message: { pending in
+            Text(
+                pending.rows.count == 1
+                    ? "This permanently deletes 1 row from the database. This cannot be undone."
+                    : "This permanently deletes \(pending.rows.count) rows from the database. This cannot be undone."
+            )
+        }
+    }
+}
+
 private struct ConnectionStatusBadge: View {
     let status: ExplorerConnectionStatus
 
@@ -311,6 +351,8 @@ public struct NativeShellView: View {
     @State private var largeTableExportEstimate: UInt64 = 0
     @State private var createTableSQLNotice: CompleteExportNotice?
     @State private var cellEditNotice: CompleteExportNotice?
+    @State private var pendingRowDeletion: PendingRowDeletion?
+    @State private var isRowDeletionConfirmationPresented = false
     @State private var cellInspector: CellInspectorPresentation?
     @State private var targetedContextID: UUID?
     @FocusState private var focusedTableRegion: TableSidebarFocus?
@@ -493,6 +535,11 @@ public struct NativeShellView: View {
                 cellEditNotice = CompleteExportNotice(title: "Cell edit failed", message: message)
             }
         }
+        .modifier(RowDeletionConfirmationModifier(
+            isPresented: $isRowDeletionConfirmationPresented,
+            pendingRowDeletion: $pendingRowDeletion,
+            viewModel: viewModel
+        ))
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
             guard !viewModel.isWindowVisible else { return }
             viewModel.isWindowVisible = true
@@ -1378,8 +1425,8 @@ public struct NativeShellView: View {
                                         : (hasPrimaryKey ? nil : "This table has no primary key, so editing is disabled.")
                                 )
                             },
-                            onCellContextMenu: { row, column in
-                                makeCellContextMenu(snapshot: snapshot, row: row, column: column)
+                            onCellContextMenu: { row, column, selectedRows in
+                                makeCellContextMenu(snapshot: snapshot, row: row, column: column, selectedRows: selectedRows)
                             },
                             diff: viewModel.snapshotDiff,
                             displayTextOverride: { column, cell in
@@ -2021,7 +2068,8 @@ public struct NativeShellView: View {
     private func makeCellContextMenu(
         snapshot: ExplorerTableSnapshot,
         row: Int,
-        column: Int
+        column: Int,
+        selectedRows: IndexSet
     ) -> NSMenu? {
         guard snapshot.cells.indices.contains(row), snapshot.columns.indices.contains(column) else { return nil }
         let explorerColumn = snapshot.columns[column]
@@ -2075,6 +2123,20 @@ public struct NativeShellView: View {
                     let iso = TimestampFormatter().localISORawValue(rawValue, interpretation: interpretation)
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(iso ?? rawValue, forType: .string)
+                }
+            )
+        }
+
+        let hasPrimaryKey = snapshot.columns.contains(where: \.isPrimaryKey)
+        if viewModel.isCellEditingAllowed, hasPrimaryKey {
+            let rowsToDelete = selectedRows.contains(row) ? selectedRows : IndexSet(integer: row)
+            menu.addItem(.separator())
+            addMenuItem(
+                to: menu,
+                title: rowsToDelete.count == 1 ? "Delete Row" : "Delete \(rowsToDelete.count) Rows",
+                action: {
+                    self.pendingRowDeletion = PendingRowDeletion(rows: rowsToDelete)
+                    self.isRowDeletionConfirmationPresented = true
                 }
             )
         }

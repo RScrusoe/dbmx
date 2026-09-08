@@ -14,7 +14,7 @@ public struct TableGridView: NSViewRepresentable {
     public let onCellDoubleClick: @MainActor (Int, Int) -> Void
     /// Builds a menu for the exact clicked cell. Returning nil falls back to
     /// `onContextMenu`'s row menu, keeping callers that only need rows working.
-    public let onCellContextMenu: @MainActor (Int, Int) -> NSMenu?
+    public let onCellContextMenu: @MainActor (Int, Int, IndexSet) -> NSMenu?
     /// SwiftUI-owned selection state is fed back into the AppKit view. This
     /// prevents an update caused by the selection callback itself from
     /// dropping the highlight when the mouse button is released.
@@ -40,7 +40,7 @@ public struct TableGridView: NSViewRepresentable {
         onContextMenu: @escaping @MainActor (IndexSet) -> NSMenu? = { _ in nil },
         selectedRows: IndexSet = [],
         onCellDoubleClick: @escaping @MainActor (Int, Int) -> Void = { _, _ in },
-        onCellContextMenu: @escaping @MainActor (Int, Int) -> NSMenu? = { _, _ in nil },
+        onCellContextMenu: @escaping @MainActor (Int, Int, IndexSet) -> NSMenu? = { _, _, _ in nil },
         diff: SnapshotDiff? = nil,
         displayTextOverride: @escaping @MainActor (Int, ExplorerTableCell) -> String? = { _, _ in nil },
         onHeaderContextMenu: @escaping @MainActor (String) -> NSMenu? = { _ in nil },
@@ -207,7 +207,7 @@ public struct TableGridView: NSViewRepresentable {
         private var onSelectionChange: @MainActor (IndexSet) -> Void
         private var onContextMenu: @MainActor (IndexSet) -> NSMenu?
         private var onCellDoubleClick: @MainActor (Int, Int) -> Void
-        private var onCellContextMenu: @MainActor (Int, Int) -> NSMenu?
+        private var onCellContextMenu: @MainActor (Int, Int, IndexSet) -> NSMenu?
         private var diff: SnapshotDiff?
         private var displayTextOverride: @MainActor (Int, ExplorerTableCell) -> String?
         private var onHeaderContextMenu: @MainActor (String) -> NSMenu?
@@ -229,7 +229,7 @@ public struct TableGridView: NSViewRepresentable {
             onContextMenu: @escaping @MainActor (IndexSet) -> NSMenu? = { _ in nil },
             selectedRows: IndexSet = [],
             onCellDoubleClick: @escaping @MainActor (Int, Int) -> Void = { _, _ in },
-            onCellContextMenu: @escaping @MainActor (Int, Int) -> NSMenu? = { _, _ in nil },
+            onCellContextMenu: @escaping @MainActor (Int, Int, IndexSet) -> NSMenu? = { _, _, _ in nil },
             diff: SnapshotDiff? = nil,
             displayTextOverride: @escaping @MainActor (Int, ExplorerTableCell) -> String? = { _, _ in nil },
             onHeaderContextMenu: @escaping @MainActor (String) -> NSMenu? = { _ in nil },
@@ -436,7 +436,7 @@ public struct TableGridView: NSViewRepresentable {
                 tableView.selectRowIndexes(IndexSet(integer: clickedRow), byExtendingSelection: false)
             }
             if
-                let menu = onCellContextMenu(clickedRow, clickedColumn),
+                let menu = onCellContextMenu(clickedRow, clickedColumn, tableView.selectedRowIndexes),
                 snapshot.cells.indices.contains(clickedRow),
                 snapshot.columns.indices.contains(clickedColumn)
             {
@@ -468,7 +468,7 @@ public struct TableGridView: NSViewRepresentable {
             onContextMenu: @escaping @MainActor (IndexSet) -> NSMenu? = { _ in nil },
             selectedRows: IndexSet = [],
             onCellDoubleClick: @escaping @MainActor (Int, Int) -> Void = { _, _ in },
-            onCellContextMenu: @escaping @MainActor (Int, Int) -> NSMenu? = { _, _ in nil },
+            onCellContextMenu: @escaping @MainActor (Int, Int, IndexSet) -> NSMenu? = { _, _, _ in nil },
             diff: SnapshotDiff? = nil,
             displayTextOverride: @escaping @MainActor (Int, ExplorerTableCell) -> String? = { _, _ in nil },
             onHeaderContextMenu: @escaping @MainActor (String) -> NSMenu? = { _ in nil },

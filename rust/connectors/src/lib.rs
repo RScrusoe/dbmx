@@ -9,7 +9,7 @@ use std::{
 use futures_util::StreamExt;
 use my_dbms_domain::{
     AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator, QueryRequest,
-    SortDirection, TableBrowseRequest, TableFilter, TableSort, TlsMode,
+    RowDeleteRequest, SortDirection, TableBrowseRequest, TableFilter, TableSort, TlsMode,
 };
 use sqlx::{
     mysql::{
@@ -39,6 +39,11 @@ const MAX_FILTER_CHARACTERS: usize = 4_096;
 const MAX_CELL_UPDATE_VALUE_BYTES: u32 = 16 * 1024 * 1024;
 const MAX_CREATE_TABLE_SQL_BYTES: u32 = 1024 * 1024;
 const MAX_PRIMARY_KEY_COLUMNS: usize = 16;
+
+/// Upper bound on how many rows one delete request may target. Well beyond
+/// any single visible page, but small enough to keep one statement's
+/// parameter count and blast radius bounded.
+const MAX_ROW_DELETE_COUNT: usize = 1000;
 /// Ad-hoc query text is bounded well above any hand-written investigation
 /// statement while preventing accidental unbounded pastes.
 pub const MAX_QUERY_TEXT_CHARACTERS: usize = 32_768;
@@ -204,6 +209,8 @@ pub enum ConnectorError {
     ReadOnly,
     #[error("cell update request is invalid")]
     InvalidCellUpdate,
+    #[error("row delete request is invalid")]
+    InvalidRowDelete,
     #[error("table has no primary key")]
     TableHasNoPrimaryKey,
     #[error("table cell could not be decoded")]
@@ -304,6 +311,23 @@ pub trait DatabaseExplorer {
         columns: &[ColumnDescription],
         request: &CellReadRequest,
     ) -> Result<Option<String>, ConnectorError>;
+    /// Deletes one or more rows using each row's complete ordered
+    /// primary-key identity. Returns the number of rows actually deleted.
+    async fn delete_rows(
+        &self,
+        database: &str,
+        table: &str,
+        request: &RowDeleteRequest,
+    ) -> Result<u64, ConnectorError>;
+    /// Deletes rows using already-known columns, skipping the
+    /// `information_schema.columns` lookup entirely.
+    async fn delete_rows_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &RowDeleteRequest,
+    ) -> Result<u64, ConnectorError>;
     /// Returns the server's exact bounded CREATE TABLE/VIEW definition.
     async fn create_table_sql(&self, database: &str, table: &str)
         -> Result<String, ConnectorError>;
@@ -1356,6 +1380,74 @@ impl DatabaseExplorer for MySqlExplorer {
         }
         Ok(value)
     }
+
+    async fn delete_rows(
+        &self,
+        database: &str,
+        table: &str,
+        request: &RowDeleteRequest,
+    ) -> Result<u64, ConnectorError> {
+        guard_row_delete(self.access_mode, database, table, request)?;
+        let columns = self.describe_table(database, table).await?;
+        self.delete_rows_with_columns(database, table, &columns, request)
+            .await
+    }
+
+    async fn delete_rows_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &RowDeleteRequest,
+    ) -> Result<u64, ConnectorError> {
+        guard_row_delete(self.access_mode, database, table, request)?;
+
+        let primary_key_columns =
+            fetch_primary_key_columns(&self.pool, database, table, &self.diagnostics).await?;
+        let query_plan =
+            build_row_delete_query(database, table, columns, &primary_key_columns, request)?;
+
+        let mut query = sqlx::query(&query_plan.sql);
+        for row in &request.rows {
+            for primary_key in row {
+                query = query.bind(primary_key.value.as_str());
+            }
+        }
+        let bound_value_count: usize = request.rows.iter().map(Vec::len).sum();
+        let mut span = self.diagnostics.begin_statement(
+            "delete table rows",
+            Some(database),
+            Some(table),
+            &query_plan.sql,
+            bound_value_count,
+        );
+        if let Some(enabled_span) = span.as_mut() {
+            let values: Vec<String> = request
+                .rows
+                .iter()
+                .flatten()
+                .map(|key| key.value.clone())
+                .collect();
+            self.diagnostics.set_parameters(enabled_span, values);
+        }
+        let result = tokio::time::timeout(QUERY_TIMEOUT, query.execute(&self.pool))
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "delete table rows",
+            })
+            .and_then(|result| {
+                result.map_err(|_| ConnectorError::DatabaseOperation {
+                    operation: "delete table rows",
+                })
+            });
+        let result = complete_diagnostic(&self.diagnostics, span, result, |result| {
+            DiagnosticDetails {
+                rows: Some(result.rows_affected()),
+                ..DiagnosticDetails::default()
+            }
+        })?;
+        Ok(result.rows_affected())
+    }
 }
 
 async fn fetch_primary_key_columns(
@@ -1534,6 +1626,7 @@ const fn diagnostic_error_kind(error: &ConnectorError) -> &'static str {
         ConnectorError::TableHasNoColumns => "table_has_no_columns",
         ConnectorError::ReadOnly => "read_only",
         ConnectorError::InvalidCellUpdate => "invalid_cell_update",
+        ConnectorError::InvalidRowDelete => "invalid_row_delete",
         ConnectorError::TableHasNoPrimaryKey => "table_has_no_primary_key",
         ConnectorError::CellDecode => "cell_decode",
         ConnectorError::InvalidQuery => "invalid_query",
@@ -2746,6 +2839,21 @@ fn validate_cell_read_request(request: &CellReadRequest) -> Result<(), Connector
     validate_cell_primary_key_values(&request.primary_key_values)
 }
 
+fn validate_row_delete_request(request: &RowDeleteRequest) -> Result<(), ConnectorError> {
+    if request.rows.is_empty() || request.rows.len() > MAX_ROW_DELETE_COUNT {
+        return Err(ConnectorError::InvalidRowDelete);
+    }
+    for row in &request.rows {
+        validate_cell_primary_key_values(row).map_err(|error| match error {
+            ConnectorError::BoundExceeded { kind, maximum } => {
+                ConnectorError::BoundExceeded { kind, maximum }
+            }
+            _ => ConnectorError::InvalidRowDelete,
+        })?;
+    }
+    Ok(())
+}
+
 /// Policy gate shared by both update-cell entry points; read-only profiles
 /// are rejected before any validation or database work happens.
 fn guard_cell_update(
@@ -2770,6 +2878,22 @@ fn guard_cell_read(
     validate_identifier(database, "database")?;
     validate_identifier(table, "table")?;
     validate_cell_read_request(request)
+}
+
+/// Policy gate shared by both delete-rows entry points; read-only profiles
+/// are rejected before any validation or database work happens.
+fn guard_row_delete(
+    access_mode: AccessMode,
+    database: &str,
+    table: &str,
+    request: &RowDeleteRequest,
+) -> Result<(), ConnectorError> {
+    if access_mode == AccessMode::ReadOnly {
+        return Err(ConnectorError::ReadOnly);
+    }
+    validate_identifier(database, "database")?;
+    validate_identifier(table, "table")?;
+    validate_row_delete_request(request)
 }
 
 fn validate_cell_primary_key_values(
@@ -2872,6 +2996,35 @@ fn build_cell_read_query(
     })
 }
 
+fn build_row_delete_query(
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    primary_key_columns: &[String],
+    request: &RowDeleteRequest,
+) -> Result<CellUpdateQueryPlan, ConnectorError> {
+    validate_identifier(database, "database")?;
+    validate_identifier(table, "table")?;
+    validate_row_delete_request(request)?;
+    let predicates = request
+        .rows
+        .iter()
+        .map(|row| {
+            cell_primary_key_predicates(columns, primary_key_columns, row)
+                .map(|predicate| format!("({predicate})"))
+        })
+        .collect::<Result<Vec<_>, ConnectorError>>()?
+        .join(" OR ");
+    Ok(CellUpdateQueryPlan {
+        sql: format!(
+            "DELETE FROM {}.{} WHERE {}",
+            quote_identifier(database),
+            quote_identifier(table),
+            predicates
+        ),
+    })
+}
+
 fn validate_identifier(value: &str, kind: &'static str) -> Result<(), ConnectorError> {
     if value.is_empty() || value.len() > 64 || value.contains('\0') {
         return Err(ConnectorError::InvalidIdentifier { kind });
@@ -2909,18 +3062,21 @@ mod tests {
 
     use my_dbms_domain::{
         AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
-        PrimaryKeyValue, SortDirection, TableBrowseRequest, TableFilter, TableSort, TlsMode,
+        PrimaryKeyValue, RowDeleteRequest, SortDirection, TableBrowseRequest, TableFilter,
+        TableSort, TlsMode,
     };
 
     use super::TableCellValue;
     use super::{
         bounded_bytes_preview, bounded_text_preview, build_cell_read_query,
-        build_cell_update_query, build_create_table_sql_query, build_page_query, group_index_rows,
-        mysql_column_kind, preview_projections, projection_for_column, quote_identifier,
-        render_page_sql, validate_bound, validate_cell_read_request, validate_cell_update_request,
+        build_cell_update_query, build_create_table_sql_query, build_page_query,
+        build_row_delete_query, group_index_rows, guard_row_delete, mysql_column_kind,
+        preview_projections, projection_for_column, quote_identifier, render_page_sql,
+        validate_bound, validate_cell_read_request, validate_cell_update_request,
         validate_page_request, validate_query_request, validate_query_statement,
-        validate_visible_columns, ColumnDescription, ConnectorError, DatabaseExplorer,
-        MySqlExplorer, ALLOWED_PAGE_ROWS, MAX_PAGE_ROWS, MAX_QUERY_ROWS,
+        validate_row_delete_request, validate_visible_columns, ColumnDescription, ConnectorError,
+        DatabaseExplorer, MySqlExplorer, ALLOWED_PAGE_ROWS, MAX_PAGE_ROWS, MAX_QUERY_ROWS,
+        MAX_ROW_DELETE_COUNT,
     };
 
     fn query_request(sql: &str) -> my_dbms_domain::QueryRequest {
@@ -3594,6 +3750,89 @@ mod tests {
             Err(ConnectorError::InvalidCellUpdate)
         ));
         assert!(validate_cell_update_request(&request).is_ok());
+    }
+
+    #[test]
+    fn row_delete_query_joins_row_predicates_with_or_and_quotes_identifiers() {
+        let request = RowDeleteRequest {
+            rows: vec![
+                vec![primary_key("id", "7' OR 1=1")],
+                vec![primary_key("id", "9")],
+            ],
+        };
+        let plan =
+            build_row_delete_query("tenant", "people", &columns(), &["id".to_owned()], &request)
+                .expect("valid row delete should build");
+        assert_eq!(
+            plan.sql,
+            "DELETE FROM `tenant`.`people` WHERE (`id` = ?) OR (`id` = ?)"
+        );
+        assert!(!plan.sql.contains("7' OR 1=1"));
+    }
+
+    #[test]
+    fn row_delete_query_requires_the_complete_ordered_primary_key_per_row() {
+        let request = RowDeleteRequest {
+            rows: vec![vec![primary_key("other", "7")]],
+        };
+        assert!(matches!(
+            build_row_delete_query("tenant", "people", &columns(), &["id".to_owned()], &request),
+            Err(ConnectorError::InvalidCellUpdate)
+        ));
+        assert!(validate_row_delete_request(&request).is_ok());
+    }
+
+    #[test]
+    fn row_delete_request_rejects_empty_or_over_bound_row_counts() {
+        assert_eq!(
+            validate_row_delete_request(&RowDeleteRequest { rows: vec![] }),
+            Err(ConnectorError::InvalidRowDelete)
+        );
+        let too_many: Vec<Vec<PrimaryKeyValue>> = (1..=(MAX_ROW_DELETE_COUNT + 1))
+            .map(|index| vec![primary_key("id", &index.to_string())])
+            .collect();
+        assert_eq!(
+            validate_row_delete_request(&RowDeleteRequest { rows: too_many }),
+            Err(ConnectorError::InvalidRowDelete)
+        );
+        let valid: Vec<Vec<PrimaryKeyValue>> = (1..=MAX_ROW_DELETE_COUNT)
+            .map(|index| vec![primary_key("id", &index.to_string())])
+            .collect();
+        assert_eq!(
+            validate_row_delete_request(&RowDeleteRequest { rows: valid }),
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_explorer_rejects_row_delete_before_database_work() {
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .connect_lazy("mysql://invalid:invalid@127.0.0.1:1/unused")
+            .expect("lazy pool should parse without connecting");
+        let explorer = MySqlExplorer::from_pool_with_access_mode(pool, AccessMode::ReadOnly);
+        let error = explorer
+            .delete_rows(
+                "tenant",
+                "people",
+                &RowDeleteRequest {
+                    rows: vec![vec![primary_key("id", "7")]],
+                },
+            )
+            .await
+            .expect_err("read-only policy must reject deletes");
+        assert_eq!(error, ConnectorError::ReadOnly);
+    }
+
+    #[test]
+    fn row_delete_guard_rejects_read_only_before_validation() {
+        let error = guard_row_delete(
+            AccessMode::ReadOnly,
+            "tenant",
+            "people",
+            &RowDeleteRequest { rows: vec![] },
+        )
+        .expect_err("read-only policy must reject deletes before validation runs");
+        assert_eq!(error, ConnectorError::ReadOnly);
     }
 
     #[tokio::test]
