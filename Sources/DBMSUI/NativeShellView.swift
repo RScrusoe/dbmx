@@ -1403,7 +1403,10 @@ public struct NativeShellView: View {
                             snapshot: TableGridSnapshot(snapshot: snapshot),
                             sortColumn: viewModel.sortColumn,
                             sortDirection: viewModel.sortDirection,
-                            onHeaderClick: { viewModel.cycleSort(column: $0) },
+                            sortScope: viewModel.sortScope,
+                            onHeaderMenu: { columnName in
+                                makeHeaderMenu(snapshot: snapshot, columnName: columnName)
+                            },
                             onSelectionChange: { selectedIndexes in
                                 selectedRowIndexes = selectedIndexes
                                 viewModel.updateRowDetail(for: selectedIndexes)
@@ -1431,9 +1434,6 @@ public struct NativeShellView: View {
                             diff: viewModel.snapshotDiff,
                             displayTextOverride: { column, cell in
                                 (timestampPlans[safe: column] ?? nil)?.render(cell)
-                            },
-                            onHeaderContextMenu: { columnName in
-                                makeHeaderContextMenu(snapshot: snapshot, columnName: columnName)
                             },
                             displayGeneration: viewModel.timestampDisplayGeneration
                         )
@@ -1756,10 +1756,16 @@ public struct NativeShellView: View {
     private var sortSummary: some View {
         if !viewModel.sortColumn.isEmpty {
             Label(
-                viewModel.sortColumn,
+                viewModel.sortScope == .database
+                    ? viewModel.sortColumn
+                    : "\(viewModel.sortColumn) (page)",
                 systemImage: viewModel.sortDirection == .ascending ? "arrow.up" : "arrow.down"
             )
-            .help("Sorted by \(viewModel.sortColumn), \(viewModel.sortDirection == .ascending ? "ascending" : "descending")")
+            .help(
+                viewModel.sortScope == .database
+                    ? "Sorted by \(viewModel.sortColumn), \(viewModel.sortDirection == .ascending ? "ascending" : "descending") across the database"
+                    : "Sorted by \(viewModel.sortColumn), \(viewModel.sortDirection == .ascending ? "ascending" : "descending") within the current page only"
+            )
         }
     }
 
@@ -2025,14 +2031,42 @@ public struct NativeShellView: View {
     }
 
     @MainActor
-    private func makeHeaderContextMenu(snapshot: ExplorerTableSnapshot, columnName: String) -> NSMenu? {
-        guard let table = viewModel.loadedSnapshot?.table else { return nil }
-        guard TimestampFormatter.kind(ofColumnType: snapshot.columns.first(where: { $0.name == columnName })?.type ?? "") != nil else {
-            return nil
-        }
-        let menu = NSMenu(title: "Column display")
+    private func makeHeaderMenu(snapshot: ExplorerTableSnapshot, columnName: String) -> NSMenu? {
+        guard let columnIndex = snapshot.columns.firstIndex(where: { $0.name == columnName }) else { return nil }
+        let menu = NSMenu(title: columnName)
         menu.autoenablesItems = false
+        let isSortedColumn = viewModel.sortColumn == columnName
+        let isDatabase = isSortedColumn && viewModel.sortScope == .database
+        let isLocal = isSortedColumn && viewModel.sortScope == .currentPage
+        addMenuItem(to: menu, title: "Sort Database Ascending", state: isDatabase && viewModel.sortDirection == .ascending ? .on : .off) {
+            self.viewModel.applyDatabaseSort(column: columnName, direction: .ascending)
+        }
+        addMenuItem(to: menu, title: "Sort Database Descending", state: isDatabase && viewModel.sortDirection == .descending ? .on : .off) {
+            self.viewModel.applyDatabaseSort(column: columnName, direction: .descending)
+        }
+        menu.addItem(.separator())
+        let canSortLocally = LocalPageSort.canSortLocally(cells: snapshot.cells, column: columnIndex)
+        addMenuItem(to: menu, title: "Sort Current Page Ascending", state: isLocal && viewModel.sortDirection == .ascending ? .on : .off, enabled: canSortLocally) {
+            self.viewModel.applyLocalSort(column: columnName, direction: .ascending)
+        }
+        addMenuItem(to: menu, title: "Sort Current Page Descending", state: isLocal && viewModel.sortDirection == .descending ? .on : .off, enabled: canSortLocally) {
+            self.viewModel.applyLocalSort(column: columnName, direction: .descending)
+        }
+        menu.addItem(.separator())
+        addMenuItem(to: menu, title: "Clear Sort", enabled: isSortedColumn) {
+            self.viewModel.clearSort()
+        }
+        appendTimestampSection(to: menu, snapshot: snapshot, columnName: columnName)
+        return menu
+    }
 
+    @MainActor
+    private func appendTimestampSection(to menu: NSMenu, snapshot: ExplorerTableSnapshot, columnName: String) {
+        guard let table = viewModel.loadedSnapshot?.table else { return }
+        guard TimestampFormatter.kind(ofColumnType: snapshot.columns.first(where: { $0.name == columnName })?.type ?? "") != nil else {
+            return
+        }
+        menu.addItem(.separator())
         let currentMode = viewModel.effectiveTimestampMode(forColumn: columnName, ofTable: table)
         for mode in TimestampDisplayMode.allCases {
             let action = ExportMenuActionTarget(action: { [weak viewModel] in
@@ -2060,8 +2094,11 @@ public struct NativeShellView: View {
         resetItem.target = resetAction
         resetItem.representedObject = resetAction
         menu.addItem(resetItem)
+    }
 
-        return menu
+    @MainActor
+    private func makeHeaderContextMenu(snapshot: ExplorerTableSnapshot, columnName: String) -> NSMenu? {
+        makeHeaderMenu(snapshot: snapshot, columnName: columnName)
     }
 
     @MainActor
@@ -2197,10 +2234,22 @@ public struct NativeShellView: View {
         title: String,
         action: @escaping @MainActor () -> Void
     ) {
+        addMenuItem(to: menu, title: title, state: .off, enabled: true, action: action)
+    }
+
+    private func addMenuItem(
+        to menu: NSMenu,
+        title: String,
+        state: NSControl.StateValue = .off,
+        enabled: Bool = true,
+        action: @escaping @MainActor () -> Void
+    ) {
         let target = ExportMenuActionTarget(action: action)
         let item = NSMenuItem(title: title, action: #selector(ExportMenuActionTarget.invoke(_:)), keyEquivalent: "")
         item.target = target
         item.representedObject = target
+        item.state = state
+        item.isEnabled = enabled
         menu.addItem(item)
     }
 

@@ -149,7 +149,6 @@ public struct QueryDetailView: View {
                 .padding(.vertical, 6)
                 TableGridView(
                     snapshot: TableGridSnapshot(snapshot: snapshot),
-                    onHeaderClick: { _ in },
                     onSelectionChange: { _ in },
                     onContextMenu: { _ in nil },
                     onCellContextMenu: { row, column, _ in

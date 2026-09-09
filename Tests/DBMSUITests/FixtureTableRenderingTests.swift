@@ -43,26 +43,33 @@ final class TableGridRenderingTests: XCTestCase {
         XCTAssertFalse(cell.gridTextField.isSelectable)
     }
 
-    func testDefaultColumnWidthIsReadable() {
-        let coordinator = TableGridView.Coordinator(snapshot: .sample)
+    func testInitialColumnWidthsAreContentAwareAndBounded() {
+        let coordinator = TableGridView.Coordinator(snapshot: .sample, widthStore: GridColumnWidthStore())
         let tableView = NSTableView()
         tableView.dataSource = coordinator
         coordinator.installColumns(on: tableView)
 
-        XCTAssertEqual(tableView.tableColumns.map(\.width), [180, 180, 180])
+        let widths = tableView.tableColumns.map(\.width)
+        XCTAssertEqual(widths.count, 3)
+        for width in widths {
+            XCTAssertGreaterThanOrEqual(width, GridColumnWidthEstimator.minimumWidth)
+            XCTAssertLessThanOrEqual(width, GridColumnWidthEstimator.defaultMaximumWidth)
+        }
+        XCTAssertEqual(tableView.tableColumns.map(\.minWidth), [60, 60, 60])
     }
 
     func testViewportCollapseAndExpansionDoNotCompressColumnWidths() {
-        let coordinator = TableGridView.Coordinator(snapshot: .sample)
+        let coordinator = TableGridView.Coordinator(snapshot: .sample, widthStore: GridColumnWidthStore())
         let tableView = NSTableView(frame: NSRect(x: 0, y: 0, width: 900, height: 240))
         tableView.dataSource = coordinator
         coordinator.installColumns(on: tableView)
+        let installed = tableView.tableColumns.map(\.width)
 
         tableView.setFrameSize(NSSize(width: 300, height: 240))
         tableView.setFrameSize(NSSize(width: 900, height: 240))
 
         XCTAssertEqual(tableView.columnAutoresizingStyle, .noColumnAutoresizing)
-        XCTAssertEqual(tableView.tableColumns.map(\.width), [180, 180, 180])
+        XCTAssertEqual(tableView.tableColumns.map(\.width), installed)
     }
 
     func testUnchangedSnapshotUpdatePreservesUserColumnWidths() {
@@ -130,10 +137,10 @@ final class TableGridRenderingTests: XCTestCase {
 
         XCTAssertEqual(tableView.numberOfColumns, grid.columns.count)
         XCTAssertEqual(tableView.numberOfRows, grid.rows.count)
-        XCTAssertEqual(tableView.tableColumns[0].title, "Tenant")
+        let headerText = tableView.tableColumns[0].headerCell.attributedStringValue.string
+        XCTAssertEqual(headerText, "Tenant\nVARCHAR")
         XCTAssertEqual(tableView.columnAutoresizingStyle, .noColumnAutoresizing)
-        XCTAssertEqual(tableView.tableColumns.map(\.width), [180, 180, 180])
-        XCTAssertEqual(tableView.tableColumns.map(\.minWidth), [80, 80, 80])
+        XCTAssertEqual(tableView.tableColumns.map(\.minWidth), [60, 60, 60])
 
         let cell = coordinator.tableView(tableView, viewFor: tableView.tableColumns[0], row: 0)
             as? NSTableCellView
@@ -155,20 +162,24 @@ final class TableGridRenderingTests: XCTestCase {
         coordinator.update(snapshot: replacement, tableView: tableView)
 
         XCTAssertEqual(tableView.numberOfColumns, 1)
-        XCTAssertEqual(tableView.tableColumns[0].title, "email")
+        let headerText = tableView.tableColumns[0].headerCell.attributedStringValue.string
+        XCTAssertEqual(headerText, "email\nVARCHAR")
         XCTAssertEqual(tableView.numberOfRows, 1)
     }
 
-    func testClickingNativeHeaderForwardsColumnName() {
-        var clickedColumn: String?
-        let coordinator = TableGridView.Coordinator(snapshot: .sample) { clickedColumn = $0 }
+    func testClickingNativeHeaderRequestsColumnMenuInsteadOfSorting() {
+        var requestedColumn: String?
+        let coordinator = TableGridView.Coordinator(snapshot: .sample, onHeaderMenu: {
+            requestedColumn = $0
+            return nil
+        })
         let tableView = NSTableView()
         tableView.delegate = coordinator
         coordinator.installColumns(on: tableView)
 
         coordinator.tableView(tableView, didClick: tableView.tableColumns[1])
 
-        XCTAssertEqual(clickedColumn, "Table")
+        XCTAssertEqual(requestedColumn, "Table")
     }
 
     func testNativeSelectionChangeForwardsSelectedRows() async {

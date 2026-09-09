@@ -397,6 +397,11 @@ public final class ExplorerViewModel: ObservableObject {
     @Published public private(set) var browsePageSize: ExplorerBrowsePageSize = defaultPageSize
     @Published public private(set) var sortColumn = ""
     @Published public private(set) var sortDirection: ExplorerTableSortDirection = .ascending
+    @Published public private(set) var sortScope: ExplorerTableSortScope = .database
+    /// Server-order cells of the installed page while a current-page sort is
+    /// active. Restores the original order on Clear without a refetch.
+    private var localSortOriginalCells: [[ExplorerTableCell]]?
+    public var isLocalSortActive: Bool { sortScope == .currentPage && !sortColumn.isEmpty }
     @Published public private(set) var filterRows: [ExplorerFilterRow] = []
     /// The row the user most recently interacted with. The filter bar uses
     /// this as both its visual selection and the focus target for its value
@@ -1416,6 +1421,7 @@ public final class ExplorerViewModel: ObservableObject {
             // The connector has already invalidated the retained server page;
             // an explicit refresh or a later revisit will fetch server truth
             // without making Save look like a full-table reload.
+            discardLocalSortOriginal()
             tableState = .loaded(snapshot.replacingCell(row: row, column: column, with: newValue))
             return true
         } catch is CancellationError {
@@ -1493,6 +1499,7 @@ public final class ExplorerViewModel: ObservableObject {
             let deletedCount = try await client.deleteRows(table: table, sessionID: sessionID, command: command)
             guard !Task.isCancelled, updateGeneration == cellUpdateGeneration, selectedTable == table else { return false }
             cellEditState = .succeeded(deletedCount == 1 ? "Deleted 1 row." : "Deleted \(deletedCount) rows.")
+            discardLocalSortOriginal()
             tableState = .loaded(snapshot.removingRows(at: IndexSet(rowIndexes)))
             return true
         } catch is CancellationError {
@@ -1526,29 +1533,93 @@ public final class ExplorerViewModel: ObservableObject {
     }
     public func setBrowsePageSize(_ value: ExplorerBrowsePageSize) { guard browsePageSize != value else { return }; browsePageSize = value; reloadFirstPage() }
     public func setSortColumn(_ value: String) {
-        guard sortColumn != value else { return }
+        guard sortColumn != value || sortScope != .database else { return }
         sortColumn = value
+        sortScope = .database
+        localSortOriginalCells = nil
         reloadFirstPage()
         persistBrowsePreference()
     }
     public func setSortDirection(_ value: ExplorerTableSortDirection) {
-        guard sortDirection != value else { return }
+        guard sortDirection != value || sortScope != .database else { return }
         sortDirection = value
+        sortScope = .database
+        localSortOriginalCells = nil
         reloadFirstPage()
         persistBrowsePreference()
     }
-    public func cycleSort(column: String) {
-        if sortColumn != column {
-            sortColumn = column
-            sortDirection = .ascending
-        } else if sortDirection == .ascending {
-            sortDirection = .descending
-        } else {
-            sortColumn = ""
-            sortDirection = .ascending
-        }
+    /// Database sort: server ORDER BY over the full filtered set. Part of the
+    /// browse request, retained cache key, and durable preference.
+    public func applyDatabaseSort(column: String, direction: ExplorerTableSortDirection) {
+        sortColumn = column
+        sortDirection = direction
+        sortScope = .database
+        localSortOriginalCells = nil
         reloadFirstPage()
         persistBrowsePreference()
+    }
+    /// Current-page sort: ephemeral in-memory reorder of the loaded page.
+    /// Issues no request and never touches the cache key or preferences.
+    /// Returns false when there is no page or the column holds previews.
+    @discardableResult
+    public func applyLocalSort(column: String, direction: ExplorerTableSortDirection) -> Bool {
+        guard let snapshot = loadedSnapshot,
+              let index = snapshot.columns.firstIndex(where: { $0.name == column }),
+              LocalPageSort.canSortLocally(cells: snapshot.cells, column: index)
+        else { return false }
+        if localSortOriginalCells == nil { localSortOriginalCells = snapshot.cells }
+        let order = LocalPageSort.sortedRowIndexes(
+            cells: localSortOriginalCells ?? snapshot.cells,
+            column: index,
+            columnType: snapshot.columns[index].type,
+            direction: direction
+        )
+        let base = localSortOriginalCells ?? snapshot.cells
+        sortColumn = column
+        sortDirection = direction
+        sortScope = .currentPage
+        clearDiffHighlighting()
+        resetRowDetailState()
+        tableState = .loaded(ExplorerTableSnapshot(
+            table: snapshot.table,
+            columns: snapshot.columns,
+            cells: order.map { base[$0] },
+            offset: snapshot.offset,
+            hasMore: snapshot.hasMore,
+            schemaGeneration: snapshot.schemaGeneration
+        ))
+        return true
+    }
+    public func clearSort() {
+        guard !sortColumn.isEmpty else { return }
+        if sortScope == .currentPage, let original = localSortOriginalCells, let snapshot = loadedSnapshot {
+            localSortOriginalCells = nil
+            sortColumn = ""
+            sortDirection = .ascending
+            sortScope = .database
+            clearDiffHighlighting()
+            resetRowDetailState()
+            tableState = .loaded(ExplorerTableSnapshot(
+                table: snapshot.table,
+                columns: snapshot.columns,
+                cells: original,
+                offset: snapshot.offset,
+                hasMore: snapshot.hasMore,
+                schemaGeneration: snapshot.schemaGeneration
+            ))
+            return
+        }
+        localSortOriginalCells = nil
+        sortColumn = ""
+        sortDirection = .ascending
+        sortScope = .database
+        reloadFirstPage()
+        persistBrowsePreference()
+    }
+    /// A confirmed edit/delete keeps the displayed rows but drops the saved
+    /// original order: row indexes no longer map back after the mutation.
+    private func discardLocalSortOriginal() {
+        localSortOriginalCells = nil
     }
     /// Compatibility helpers target the first visible row. The native UI uses
     /// the explicit row methods below so multiple enabled rows stay ordered.
@@ -2959,6 +3030,12 @@ public final class ExplorerViewModel: ObservableObject {
     /// only its small result crosses back to the main actor.
     private func installSnapshot(table: ExplorerTable, request: ExplorerTableBrowseRequest, snapshot: ExplorerTableSnapshot) {
         resetRowDetailState()
+        // Any fresh server page discards an ephemeral current-page order and
+        // shows natural server order; database sorts arrive already ordered.
+        localSortOriginalCells = nil
+        sortScope = .database
+        sortColumn = request.sort?.column ?? ""
+        sortDirection = request.sort?.direction ?? .ascending
         let previous = previousPageForDiff
         let diffBase = previous?.snapshot
         let canDiff = SnapshotDiffer.requestsMatch(
@@ -3035,10 +3112,14 @@ public final class ExplorerViewModel: ObservableObject {
     }
 
     private func browseRequest(offset: Int) -> ExplorerTableBrowseRequest {
-        ExplorerTableBrowseRequest(
+        let databaseSort: ExplorerTableSort? =
+            (sortColumn.isEmpty || sortScope != .database)
+            ? nil
+            : ExplorerTableSort(column: sortColumn, direction: sortDirection)
+        return ExplorerTableBrowseRequest(
             offset: offset,
             pageSize: browsePageSize,
-            sort: sortColumn.isEmpty ? nil : ExplorerTableSort(column: sortColumn, direction: sortDirection),
+            sort: databaseSort,
             filters: activeFilters
         )
     }
@@ -3231,6 +3312,8 @@ public final class ExplorerViewModel: ObservableObject {
         browsePageSize = request.pageSize
         sortColumn = request.sort?.column ?? ""
         sortDirection = request.sort?.direction ?? .ascending
+        sortScope = .database
+        localSortOriginalCells = nil
         activeFilters = request.filters
         filterRows = request.filters.map {
             ExplorerFilterRow(
@@ -3249,6 +3332,8 @@ public final class ExplorerViewModel: ObservableObject {
     private func applyDurablePreference(_ preference: ExplorerTableBrowsePreference) {
         sortColumn = preference.sort?.column ?? ""
         sortDirection = preference.sort?.direction ?? .ascending
+        sortScope = .database
+        localSortOriginalCells = nil
         activeFilters = preference.filters
         filterRows = preference.filters.map {
             ExplorerFilterRow(
@@ -3269,9 +3354,14 @@ public final class ExplorerViewModel: ObservableObject {
     /// session's revisits.
     private func persistBrowsePreference() {
         guard let table = selectedTable else { return }
+        // Current-page sorts are ephemeral and never persisted.
+        let durableSort: ExplorerTableSort? =
+            (sortColumn.isEmpty || sortScope != .database)
+            ? nil
+            : ExplorerTableSort(column: sortColumn, direction: sortDirection)
         let preference = ExplorerTableBrowsePreference(
             filters: activeFilters,
-            sort: sortColumn.isEmpty ? nil : ExplorerTableSort(column: sortColumn, direction: sortDirection)
+            sort: durableSort
         )
         let previous = preferenceWriteTask
         preferenceWriteTask = Task { [client] in
@@ -3289,6 +3379,8 @@ public final class ExplorerViewModel: ObservableObject {
         browsePageSize = Self.defaultPageSize
         sortColumn = ""
         sortDirection = .ascending
+        sortScope = .database
+        localSortOriginalCells = nil
         filterRows = []
         selectedFilterRowID = nil
         filterValidationMessage = nil

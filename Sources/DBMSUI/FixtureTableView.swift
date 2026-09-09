@@ -7,7 +7,10 @@ public struct TableGridView: NSViewRepresentable {
     public let snapshot: TableGridSnapshot
     public let sortColumn: String
     public let sortDirection: ExplorerTableSortDirection
-    public let onHeaderClick: @MainActor (String) -> Void
+    public let sortScope: ExplorerTableSortScope
+    /// Builds the per-column header menu (sort scope + display actions).
+    /// Returning nil disables the menu. Header clicks never sort directly.
+    public let onHeaderMenu: @MainActor (String) -> NSMenu?
     public let onSelectionChange: @MainActor (IndexSet) -> Void
     public let onContextMenu: @MainActor (IndexSet) -> NSMenu?
     /// Opens the complete-value inspector for any cell.
@@ -25,17 +28,17 @@ public struct TableGridView: NSViewRepresentable {
     /// nil keeps the canonical `displayText`. Copy/export paths never consult
     /// this — they read `cells` directly.
     public let displayTextOverride: @MainActor (Int, ExplorerTableCell) -> String?
-    /// Builds the header context menu for a timestamp column. Nil suppresses.
-    public let onHeaderContextMenu: @MainActor (String) -> NSMenu?
     /// Owner-controlled counter; any change forces visible cells to reload so
     /// presentation-only text (timestamps) refreshes without a refetch.
     public let displayGeneration: Int
+    public let widthStore: GridColumnWidthStore
 
     public init(
         snapshot: TableGridSnapshot,
         sortColumn: String = "",
         sortDirection: ExplorerTableSortDirection = .ascending,
-        onHeaderClick: @escaping @MainActor (String) -> Void = { _ in },
+        sortScope: ExplorerTableSortScope = .database,
+        onHeaderMenu: @escaping @MainActor (String) -> NSMenu? = { _ in nil },
         onSelectionChange: @escaping @MainActor (IndexSet) -> Void = { _ in },
         onContextMenu: @escaping @MainActor (IndexSet) -> NSMenu? = { _ in nil },
         selectedRows: IndexSet = [],
@@ -43,13 +46,14 @@ public struct TableGridView: NSViewRepresentable {
         onCellContextMenu: @escaping @MainActor (Int, Int, IndexSet) -> NSMenu? = { _, _, _ in nil },
         diff: SnapshotDiff? = nil,
         displayTextOverride: @escaping @MainActor (Int, ExplorerTableCell) -> String? = { _, _ in nil },
-        onHeaderContextMenu: @escaping @MainActor (String) -> NSMenu? = { _ in nil },
-        displayGeneration: Int = 0
+        displayGeneration: Int = 0,
+        widthStore: GridColumnWidthStore = .shared
     ) {
         self.snapshot = snapshot
         self.sortColumn = sortColumn
         self.sortDirection = sortDirection
-        self.onHeaderClick = onHeaderClick
+        self.sortScope = sortScope
+        self.onHeaderMenu = onHeaderMenu
         self.onSelectionChange = onSelectionChange
         self.onContextMenu = onContextMenu
         self.selectedRows = selectedRows
@@ -57,8 +61,8 @@ public struct TableGridView: NSViewRepresentable {
         self.onCellContextMenu = onCellContextMenu
         self.diff = diff
         self.displayTextOverride = displayTextOverride
-        self.onHeaderContextMenu = onHeaderContextMenu
         self.displayGeneration = displayGeneration
+        self.widthStore = widthStore
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -66,7 +70,8 @@ public struct TableGridView: NSViewRepresentable {
             snapshot: snapshot,
             sortColumn: sortColumn,
             sortDirection: sortDirection,
-            onHeaderClick: onHeaderClick,
+            sortScope: sortScope,
+            onHeaderMenu: onHeaderMenu,
             onSelectionChange: onSelectionChange,
             onContextMenu: onContextMenu,
             selectedRows: selectedRows,
@@ -74,8 +79,8 @@ public struct TableGridView: NSViewRepresentable {
             onCellContextMenu: onCellContextMenu,
             diff: diff,
             displayTextOverride: displayTextOverride,
-            onHeaderContextMenu: onHeaderContextMenu,
-            displayGeneration: displayGeneration
+            displayGeneration: displayGeneration,
+            widthStore: widthStore
         )
     }
 
@@ -96,6 +101,10 @@ public struct TableGridView: NSViewRepresentable {
             let point = tableView.convert(event.locationInWindow, from: nil)
             let column = tableView.column(at: point)
             return coordinator.headerContextMenuForColumn(column)
+        }
+        headerView.dividerDoubleClickHandler = { [weak tableView, weak coordinator = context.coordinator] index in
+            guard let tableView, let coordinator else { return }
+            coordinator.autofitColumn(index, on: tableView)
         }
         tableView.headerView = headerView
         tableView.setAccessibilityIdentifier("fixture-table")
@@ -144,7 +153,8 @@ public struct TableGridView: NSViewRepresentable {
             snapshot: snapshot,
             sortColumn: sortColumn,
             sortDirection: sortDirection,
-            onHeaderClick: onHeaderClick,
+            sortScope: sortScope,
+            onHeaderMenu: onHeaderMenu,
             onSelectionChange: onSelectionChange,
             onContextMenu: onContextMenu,
             selectedRows: selectedRows,
@@ -152,7 +162,6 @@ public struct TableGridView: NSViewRepresentable {
             onCellContextMenu: onCellContextMenu,
             diff: diff,
             displayTextOverride: displayTextOverride,
-            onHeaderContextMenu: onHeaderContextMenu,
             displayGeneration: displayGeneration,
             tableView: tableView
         )
@@ -160,8 +169,9 @@ public struct TableGridView: NSViewRepresentable {
 
     @MainActor
     public final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
-        static let defaultColumnWidth: CGFloat = 180
-        static let minimumColumnWidth: CGFloat = 80
+        static let headerHeight: CGFloat = 40
+        static var headerNameFont: NSFont { GridHeaderTitles.nameFont }
+        static var headerTypeFont: NSFont { GridHeaderTitles.typeFont }
         private static let normalFont = monoDataFont(weight: .regular)
         private static let changedFont = monoDataFont(weight: .bold)
         private static let nullFont = NSFontManager.shared.convert(normalFont, toHaveTrait: .italicFontMask)
@@ -181,6 +191,8 @@ public struct TableGridView: NSViewRepresentable {
         )
         private static let ascendingIndicatorImage = NSImage(systemSymbolName: "chevron.up", accessibilityDescription: nil)
         private static let descendingIndicatorImage = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)
+        private static let localAscendingIndicatorImage = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: nil)
+        private static let localDescendingIndicatorImage = NSImage(systemSymbolName: "arrow.down", accessibilityDescription: nil)
 
         private static func monoDataFont(weight: NSFont.Weight) -> NSFont {
             let base = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: weight)
@@ -203,14 +215,17 @@ public struct TableGridView: NSViewRepresentable {
         private var snapshot: TableGridSnapshot
         private var sortColumn: String
         private var sortDirection: ExplorerTableSortDirection
-        private var onHeaderClick: @MainActor (String) -> Void
+        private var sortScope: ExplorerTableSortScope
+        private var onHeaderMenu: @MainActor (String) -> NSMenu?
         private var onSelectionChange: @MainActor (IndexSet) -> Void
         private var onContextMenu: @MainActor (IndexSet) -> NSMenu?
         private var onCellDoubleClick: @MainActor (Int, Int) -> Void
         private var onCellContextMenu: @MainActor (Int, Int, IndexSet) -> NSMenu?
         private var diff: SnapshotDiff?
         private var displayTextOverride: @MainActor (Int, ExplorerTableCell) -> String?
-        private var onHeaderContextMenu: @MainActor (String) -> NSMenu?
+        private var widthStore: GridColumnWidthStore
+        private var userSizedColumnIndexes: Set<Int> = []
+        private var isApplyingProgrammaticWidths = false
         /// Bumped by the owner whenever rendered text may change without a
         /// snapshot change (e.g. a timestamp display-mode toggle). Closures
         /// cannot be compared for equality.
@@ -224,7 +239,8 @@ public struct TableGridView: NSViewRepresentable {
             snapshot: TableGridSnapshot,
             sortColumn: String = "",
             sortDirection: ExplorerTableSortDirection = .ascending,
-            onHeaderClick: @escaping @MainActor (String) -> Void = { _ in },
+            sortScope: ExplorerTableSortScope = .database,
+            onHeaderMenu: @escaping @MainActor (String) -> NSMenu? = { _ in nil },
             onSelectionChange: @escaping @MainActor (IndexSet) -> Void = { _ in },
             onContextMenu: @escaping @MainActor (IndexSet) -> NSMenu? = { _ in nil },
             selectedRows: IndexSet = [],
@@ -232,13 +248,14 @@ public struct TableGridView: NSViewRepresentable {
             onCellContextMenu: @escaping @MainActor (Int, Int, IndexSet) -> NSMenu? = { _, _, _ in nil },
             diff: SnapshotDiff? = nil,
             displayTextOverride: @escaping @MainActor (Int, ExplorerTableCell) -> String? = { _, _ in nil },
-            onHeaderContextMenu: @escaping @MainActor (String) -> NSMenu? = { _ in nil },
-            displayGeneration: Int = 0
+            displayGeneration: Int = 0,
+            widthStore: GridColumnWidthStore = .shared
         ) {
             self.snapshot = snapshot
             self.sortColumn = sortColumn
             self.sortDirection = sortDirection
-            self.onHeaderClick = onHeaderClick
+            self.sortScope = sortScope
+            self.onHeaderMenu = onHeaderMenu
             self.onSelectionChange = onSelectionChange
             self.onContextMenu = onContextMenu
             self.selectedRows = selectedRows
@@ -246,8 +263,8 @@ public struct TableGridView: NSViewRepresentable {
             self.onCellContextMenu = onCellContextMenu
             self.diff = diff
             self.displayTextOverride = displayTextOverride
-            self.onHeaderContextMenu = onHeaderContextMenu
             self.displayGeneration = displayGeneration
+            self.widthStore = widthStore
         }
 
         public func numberOfRows(in tableView: NSTableView) -> Int {
@@ -338,26 +355,136 @@ public struct TableGridView: NSViewRepresentable {
             // must be dropped to force one reapply.
             lastAppliedSortColumn = nil
             lastAppliedSortDirection = nil
+            lastAppliedSortScope = nil
             // Keep the wider default readable instead of letting AppKit
             // redistribute it unpredictably. The enclosing scroll view owns
             // overflow, so wide tables scroll horizontally rather than
             // forcing the window/document view to grow beyond the viewport.
             tableView.columnAutoresizingStyle = .noColumnAutoresizing
+            setHeaderHeight(on: tableView)
+            let stored = widthStore.load(key: widthStoreKey, count: snapshot.columns.count)
+            userSizedColumnIndexes = stored?.userSized ?? []
+            isApplyingProgrammaticWidths = true
+            defer { isApplyingProgrammaticWidths = false }
             for (index, columnSnapshot) in snapshot.columns.enumerated() {
                 let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(String(index)))
-                column.title = columnSnapshot.name
-                column.width = Self.defaultColumnWidth
-                column.minWidth = Self.minimumColumnWidth
+                configureHeaderCell(column, name: columnSnapshot.name, type: columnSnapshot.type)
+                if let storedWidth = stored?.widths[index] {
+                    column.width = storedWidth
+                } else {
+                    column.width = neededWidth(for: index, autoFit: false)
+                }
+                column.minWidth = GridColumnWidthEstimator.minimumWidth
                 tableView.addTableColumn(column)
             }
+            saveWidths(from: tableView)
+        }
+
+        private func configureHeaderCell(_ column: NSTableColumn, name: String, type: String) {
+            let cell = column.headerCell
+            cell.attributedStringValue = GridHeaderTitles.attributedTitle(name: name, type: type)
+            cell.alignment = .left
+            cell.lineBreakMode = .byTruncatingTail
+        }
+
+        private func setHeaderHeight(on tableView: NSTableView) {
+            guard let headerView = tableView.headerView,
+                  headerView.frame.height != Self.headerHeight
+            else { return }
+            var frame = headerView.frame
+            frame.size.height = Self.headerHeight
+            headerView.frame = frame
+        }
+
+        private var widthStoreKey: String {
+            let table = snapshot.sourceTable.map {
+                "\($0.database.profileID)\u{1}\($0.database.name)\u{1}\($0.name)"
+            } ?? "fixture"
+            let structure = snapshot.columns.map { "\($0.name)\u{1}\($0.type)" }.joined(separator: "\u{2}")
+            return table + "\u{3}" + structure
+        }
+
+        private func neededWidth(for index: Int, autoFit: Bool) -> CGFloat {
+            guard snapshot.columns.indices.contains(index) else { return GridColumnWidthEstimator.minimumWidth }
+            let column = snapshot.columns[index]
+            let headerTextWidth = max(
+                GridColumnWidthEstimator.measure(column.name, font: Self.headerNameFont),
+                GridColumnWidthEstimator.measure(column.type, font: Self.headerTypeFont)
+            )
+            let limit = autoFit
+                ? GridColumnWidthEstimator.autoFitValueTextLimit
+                : GridColumnWidthEstimator.valueTextLimit
+            let font = Self.normalFont
+            let samples = GridColumnWidthEstimator.sampleIndexes(
+                rowCount: snapshot.cells.count,
+                sampleCount: GridColumnWidthEstimator.sampleRowCount
+            ).map { row -> CGFloat in
+                let cell = snapshot.cells[row][index]
+                let text = String((displayTextOverride(index, cell) ?? cell.displayText).prefix(limit))
+                return GridColumnWidthEstimator.measure(text, font: font) + GridColumnWidthEstimator.cellPadding
+            }
+            return GridColumnWidthEstimator.width(
+                headerTextWidth: headerTextWidth,
+                sampleValueWidths: samples,
+                maxAllowedWidth: autoFit
+                    ? GridColumnWidthEstimator.autoFitMaximumWidth
+                    : GridColumnWidthEstimator.defaultMaximumWidth
+            )
+        }
+
+        private func saveWidths(from tableView: NSTableView) {
+            var widths: [Int: CGFloat] = [:]
+            for (index, column) in tableView.tableColumns.enumerated() {
+                widths[index] = column.width
+            }
+            widthStore.save(key: widthStoreKey, widths: widths, userSized: userSizedColumnIndexes)
+        }
+
+        private func growWidthsToFitSamples(on tableView: NSTableView) {
+            guard tableView.tableColumns.count == snapshot.columns.count else { return }
+            isApplyingProgrammaticWidths = true
+            defer { isApplyingProgrammaticWidths = false }
+            var changed = false
+            for index in snapshot.columns.indices where !userSizedColumnIndexes.contains(index) {
+                let needed = neededWidth(for: index, autoFit: false)
+                if needed > tableView.tableColumns[index].width {
+                    tableView.tableColumns[index].width = needed
+                    changed = true
+                }
+            }
+            if changed { saveWidths(from: tableView) }
+        }
+
+        func autofitColumn(_ index: Int, on tableView: NSTableView) {
+            guard snapshot.columns.indices.contains(index),
+                  tableView.tableColumns.indices.contains(index)
+            else { return }
+            isApplyingProgrammaticWidths = true
+            defer { isApplyingProgrammaticWidths = false }
+            tableView.tableColumns[index].width = neededWidth(for: index, autoFit: true)
+            userSizedColumnIndexes.insert(index)
+            saveWidths(from: tableView)
+        }
+
+        public func tableViewColumnDidResize(_ notification: Notification) {
+            guard !isApplyingProgrammaticWidths,
+                  let tableView = notification.object as? NSTableView,
+                  let column = notification.userInfo?["NSTableColumn"] as? NSTableColumn,
+                  let index = tableView.tableColumns.firstIndex(of: column)
+            else { return }
+            userSizedColumnIndexes.insert(index)
+            saveWidths(from: tableView)
         }
 
         public func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
             guard
                 let index = tableView.tableColumns.firstIndex(of: tableColumn),
-                snapshot.columns.indices.contains(index)
+                snapshot.columns.indices.contains(index),
+                let menu = onHeaderMenu(snapshot.columns[index].name),
+                let headerView = tableView.headerView,
+                let event = NSApp.currentEvent
             else { return }
-            onHeaderClick(snapshot.columns[index].name)
+            NSMenu.popUpContextMenu(menu, with: event, for: headerView)
         }
 
         func activateCell(row: Int, column: Int) {
@@ -448,11 +575,9 @@ public struct TableGridView: NSViewRepresentable {
         private func headerContextMenu(forColumns columnIndexes: IndexSet) -> NSMenu? {
             guard
                 let index = columnIndexes.first,
-                snapshot.columns.indices.contains(index),
-                TimestampFormatter.kind(ofColumnType: snapshot.columns[index].type) != nil,
-                let menu = onHeaderContextMenu(snapshot.columns[index].name)
+                snapshot.columns.indices.contains(index)
             else { return nil }
-            return menu
+            return onHeaderMenu(snapshot.columns[index].name)
         }
 
         func headerContextMenuForColumn(_ columnIndex: Int) -> NSMenu? {
@@ -463,7 +588,8 @@ public struct TableGridView: NSViewRepresentable {
             snapshot: TableGridSnapshot,
             sortColumn: String = "",
             sortDirection: ExplorerTableSortDirection = .ascending,
-            onHeaderClick: @escaping @MainActor (String) -> Void = { _ in },
+            sortScope: ExplorerTableSortScope = .database,
+            onHeaderMenu: @escaping @MainActor (String) -> NSMenu? = { _ in nil },
             onSelectionChange: @escaping @MainActor (IndexSet) -> Void = { _ in },
             onContextMenu: @escaping @MainActor (IndexSet) -> NSMenu? = { _ in nil },
             selectedRows: IndexSet = [],
@@ -471,7 +597,6 @@ public struct TableGridView: NSViewRepresentable {
             onCellContextMenu: @escaping @MainActor (Int, Int, IndexSet) -> NSMenu? = { _, _, _ in nil },
             diff: SnapshotDiff? = nil,
             displayTextOverride: @escaping @MainActor (Int, ExplorerTableCell) -> String? = { _, _ in nil },
-            onHeaderContextMenu: @escaping @MainActor (String) -> NSMenu? = { _ in nil },
             displayGeneration: Int = 0,
             tableView: NSTableView
         ) {
@@ -485,10 +610,14 @@ public struct TableGridView: NSViewRepresentable {
                 installColumns(on: tableView)
             } else {
                 self.snapshot = snapshot
+                if snapshotChanged {
+                    growWidthsToFitSamples(on: tableView)
+                }
             }
             self.sortColumn = sortColumn
             self.sortDirection = sortDirection
-            self.onHeaderClick = onHeaderClick
+            self.sortScope = sortScope
+            self.onHeaderMenu = onHeaderMenu
             self.onSelectionChange = onSelectionChange
             self.onContextMenu = onContextMenu
             self.selectedRows = selectedRows
@@ -496,7 +625,6 @@ public struct TableGridView: NSViewRepresentable {
             self.onCellContextMenu = onCellContextMenu
             self.diff = diff
             self.displayTextOverride = displayTextOverride
-            self.onHeaderContextMenu = onHeaderContextMenu
             let displayGenerationChanged = displayGeneration != lastSeenDisplayGeneration
             lastSeenDisplayGeneration = displayGeneration
             updateSortIndicator(on: tableView)
@@ -539,18 +667,24 @@ public struct TableGridView: NSViewRepresentable {
         private(set) var sortIndicatorApplicationCount = 0
         private(set) var lastAppliedSortColumn: String?
         private(set) var lastAppliedSortDirection: ExplorerTableSortDirection?
+        private(set) var lastAppliedSortScope: ExplorerTableSortScope?
 
         func updateSortIndicator(on tableView: NSTableView) {
             guard
-                lastAppliedSortColumn != sortColumn || lastAppliedSortDirection != sortDirection
+                lastAppliedSortColumn != sortColumn
+                    || lastAppliedSortDirection != sortDirection
+                    || lastAppliedSortScope != sortScope
             else { return }
-            let symbol = sortDirection == .ascending ? Self.ascendingIndicatorImage : Self.descendingIndicatorImage
+            let databaseSymbol = sortDirection == .ascending ? Self.ascendingIndicatorImage : Self.descendingIndicatorImage
+            let localSymbol = sortDirection == .ascending ? Self.localAscendingIndicatorImage : Self.localDescendingIndicatorImage
+            let symbol = sortScope == .currentPage ? localSymbol : databaseSymbol
             for (index, column) in tableView.tableColumns.enumerated() {
                 let isSorted = snapshot.columns.indices.contains(index) && snapshot.columns[index].name == sortColumn
                 tableView.setIndicatorImage(isSorted ? symbol : nil, in: column)
             }
             lastAppliedSortColumn = sortColumn
             lastAppliedSortDirection = sortDirection
+            lastAppliedSortScope = sortScope
             sortIndicatorApplicationCount += 1
         }
 
@@ -652,11 +786,39 @@ final class CopyingTableView: NSTableView {
     }
 }
 
+/// Two-line column header titles: semibold name over a smaller type line.
+public enum GridHeaderTitles {
+    nonisolated(unsafe) static let nameFont = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+    nonisolated(unsafe) static let typeFont = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+
+    public static func attributedTitle(name: String, type: String) -> NSAttributedString {
+        let nameAttributes: [NSAttributedString.Key: Any] = [
+            .font: nameFont,
+            .foregroundColor: NSColor.labelColor,
+        ]
+        let typeAttributes: [NSAttributedString.Key: Any] = [
+            .font: typeFont,
+            .foregroundColor: NSColor.systemPurple,
+        ]
+        let title = NSMutableAttributedString(string: name, attributes: nameAttributes)
+        if !type.isEmpty {
+            title.append(NSAttributedString(string: "\n"))
+            title.append(NSAttributedString(string: type, attributes: typeAttributes))
+        }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .left
+        paragraph.lineBreakMode = .byTruncatingTail
+        title.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: title.length))
+        return title
+    }
+}
+
 /// The header view is a sibling branch of the responder chain, so it needs its
 /// own `menu(for:)` override to offer column display actions.
 @MainActor
 final class GridHeaderView: NSTableHeaderView {
     var contextMenuHandler: (@MainActor (NSEvent, NSTableView) -> NSMenu?)?
+    var dividerDoubleClickHandler: (@MainActor (Int) -> Void)?
 
     override func menu(for event: NSEvent) -> NSMenu? {
         if let handler = contextMenuHandler, let tableView = superview as? NSTableView {
@@ -665,6 +827,19 @@ final class GridHeaderView: NSTableHeaderView {
             }
         }
         return super.menu(for: event)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2, let tableView = superview as? NSTableView {
+            let point = convert(event.locationInWindow, from: nil)
+            for index in tableView.tableColumns.indices {
+                if abs(point.x - headerRect(ofColumn: index).maxX) <= 4 {
+                    dividerDoubleClickHandler?(index)
+                    return
+                }
+            }
+        }
+        super.mouseDown(with: event)
     }
 }
 

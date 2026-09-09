@@ -90,4 +90,23 @@ final class GridSortIndicatorTests: XCTestCase {
         apply(coordinator, column: "Table", direction: .descending, tableView: tableView)
         XCTAssertEqual(coordinator.sortIndicatorApplicationCount, 2)
     }
+
+    func testScopeChangeReappliesIndicator() {
+        let coordinator = makeCoordinator()
+        let tableView = makeTableView(coordinator: coordinator)
+
+        apply(coordinator, column: "Table", direction: .descending, tableView: tableView)
+        XCTAssertEqual(coordinator.sortIndicatorApplicationCount, 1)
+
+        coordinator.update(
+            snapshot: snapshot,
+            sortColumn: "Table",
+            sortDirection: .descending,
+            sortScope: .currentPage,
+            tableView: tableView
+        )
+        XCTAssertEqual(coordinator.sortIndicatorApplicationCount, 2)
+        XCTAssertEqual(coordinator.lastAppliedSortScope, .currentPage)
+        XCTAssertNotNil(tableView.indicatorImage(in: tableView.tableColumns[1]))
+    }
 }

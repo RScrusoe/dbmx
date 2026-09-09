@@ -533,6 +533,15 @@ public enum ExplorerTableSortDirection: String, CaseIterable, Sendable, Equatabl
     public var displayName: String { self == .ascending ? "Ascending" : "Descending" }
 }
 
+/// Scope of the grid's active single-column sort (F-025).
+public enum ExplorerTableSortScope: String, CaseIterable, Sendable, Equatable, Hashable, Identifiable {
+    case database
+    case currentPage
+
+    public var id: String { rawValue }
+    public var displayName: String { self == .database ? "Database" : "Current Page" }
+}
+
 public enum ExplorerTableFilterOperator: String, CaseIterable, Sendable, Equatable, Hashable, Identifiable {
     case contains
     case doesNotContain

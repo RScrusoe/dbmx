@@ -16,6 +16,8 @@ private struct FakeExplorerClient: ExplorerClient {
     let cachedDatabaseCatalog: ExplorerCatalogResult<ExplorerDatabase>?
     let databaseLoadFails: Bool
     let sessionCache: TableSessionRecorder?
+    let browseRows: [[String]]?
+    let truncatedColumn: Int?
 
     init(
         savedProfile: ExplorerProfile,
@@ -29,7 +31,9 @@ private struct FakeExplorerClient: ExplorerClient {
         recentDatabaseRecorder: StringPairRecorder = StringPairRecorder(),
         cachedDatabaseCatalog: ExplorerCatalogResult<ExplorerDatabase>? = nil,
         databaseLoadFails: Bool = false,
-        sessionCache: TableSessionRecorder? = nil
+        sessionCache: TableSessionRecorder? = nil,
+        browseRows: [[String]]? = nil,
+        truncatedColumn: Int? = nil
     ) {
         self.savedProfile = savedProfile
         self.database = database
@@ -43,6 +47,8 @@ private struct FakeExplorerClient: ExplorerClient {
         self.cachedDatabaseCatalog = cachedDatabaseCatalog
         self.databaseLoadFails = databaseLoadFails
         self.sessionCache = sessionCache
+        self.browseRows = browseRows
+        self.truncatedColumn = truncatedColumn
     }
 
     func profiles() async throws -> [ExplorerProfile] { [savedProfile] }
@@ -84,6 +90,23 @@ private struct FakeExplorerClient: ExplorerClient {
     ) async throws -> ExplorerTableSnapshot {
         browseRecorder.append(request)
         browseRefreshRecorder.append(refresh)
+        if let rows = browseRows {
+            var cells = rows.map { $0.map { ExplorerTableCell.text($0, truncated: false) } }
+            if let truncated = truncatedColumn {
+                for row in cells.indices where cells[row].indices.contains(truncated) {
+                    if case let .text(value, _) = cells[row][truncated] {
+                        cells[row][truncated] = .text(value, truncated: true)
+                    }
+                }
+            }
+            return ExplorerTableSnapshot(
+                table: table,
+                columns: [ExplorerColumn(name: "id", type: "BIGINT", isNullable: false)],
+                cells: cells,
+                offset: request.offset,
+                hasMore: request.offset == 0
+            )
+        }
         return ExplorerTableSnapshot(
             table: table,
             columns: [ExplorerColumn(name: "id", type: "BIGINT", isNullable: false)],
@@ -364,7 +387,11 @@ private struct DefaultOutsideCatalogClient: ExplorerClient {
 
 @MainActor
 final class ExplorerViewModelTests: XCTestCase {
-    private func makeClient(sessionCache: TableSessionRecorder? = nil) -> FakeExplorerClient {
+    private func makeClient(
+        sessionCache: TableSessionRecorder? = nil,
+        browseRows: [[String]]? = nil,
+        truncatedColumn: Int? = nil
+    ) -> FakeExplorerClient {
         let profile = ExplorerProfile(
             id: "profile-a", name: "Staging", host: "db.example.test", port: 3306,
             username: "reader", accessMode: .readOnly, tlsMode: .required
@@ -380,7 +407,9 @@ final class ExplorerViewModelTests: XCTestCase {
                 ExplorerTable(database: database, name: "users")
             ],
             browseRecorder: BrowseRequestRecorder(),
-            sessionCache: sessionCache
+            sessionCache: sessionCache,
+            browseRows: browseRows,
+            truncatedColumn: truncatedColumn
         )
     }
 
@@ -1055,25 +1084,126 @@ final class ExplorerViewModelTests: XCTestCase {
         XCTAssertFalse(viewModel.filterRows[0].isEnabled)
     }
 
-    func testColumnHeaderSortCyclesAscendingDescendingThenUnsorted() async {
+    func testHeaderSortMenuAppliesDatabaseSortThenClears() async {
         let client = makeClient()
         let viewModel = ExplorerViewModel(client: client)
         viewModel.select(table: client.table)
         await settle()
 
-        viewModel.cycleSort(column: "id")
+        viewModel.applyDatabaseSort(column: "id", direction: .ascending)
         await settle()
         XCTAssertEqual(client.browseRecorder.last?.sort, .init(column: "id", direction: .ascending))
+        XCTAssertEqual(viewModel.sortScope, .database)
 
-        viewModel.cycleSort(column: "id")
+        viewModel.applyDatabaseSort(column: "id", direction: .descending)
         await settle()
         XCTAssertEqual(client.browseRecorder.last?.sort, .init(column: "id", direction: .descending))
 
-        viewModel.cycleSort(column: "id")
+        viewModel.clearSort()
         await settle()
         XCTAssertNil(client.browseRecorder.last?.sort)
         XCTAssertEqual(viewModel.sortColumn, "")
         XCTAssertEqual(viewModel.sortDirection, .ascending)
+        XCTAssertEqual(viewModel.sortScope, .database)
+    }
+
+    func testLocalSortReordersPageWithoutIssuingRequests() async {
+        let client = makeClient(browseRows: [["3"], ["1"], ["2"]])
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+        let baseline = client.browseRecorder.all.count
+
+        XCTAssertTrue(viewModel.applyLocalSort(column: "id", direction: .ascending))
+        XCTAssertEqual(viewModel.sortScope, .currentPage)
+        XCTAssertEqual(viewModel.loadedSnapshot?.cells.map { $0.map(\.displayText) }, [["1"], ["2"], ["3"]])
+        XCTAssertEqual(client.browseRecorder.all.count, baseline)
+        XCTAssertNil(client.browseRecorder.last?.sort)
+
+        XCTAssertTrue(viewModel.applyLocalSort(column: "id", direction: .descending))
+        XCTAssertEqual(viewModel.loadedSnapshot?.cells.map { $0.map(\.displayText) }, [["3"], ["2"], ["1"]])
+        XCTAssertEqual(client.browseRecorder.all.count, baseline)
+    }
+
+    func testLocalSortRefusedWhenPageHoldsTruncatedPreviews() async {
+        let client = makeClient(browseRows: [["3"], ["1"]], truncatedColumn: 0)
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+        let baseline = client.browseRecorder.all.count
+
+        XCTAssertFalse(viewModel.applyLocalSort(column: "id", direction: .ascending))
+        XCTAssertEqual(viewModel.sortColumn, "")
+        XCTAssertEqual(viewModel.sortScope, .database)
+        XCTAssertEqual(client.browseRecorder.all.count, baseline)
+    }
+
+    func testClearLocalSortRestoresOriginalOrderWithoutRefetch() async {
+        let client = makeClient(browseRows: [["3"], ["1"], ["2"]])
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+        viewModel.applyLocalSort(column: "id", direction: .ascending)
+        let baseline = client.browseRecorder.all.count
+
+        viewModel.clearSort()
+        XCTAssertEqual(viewModel.loadedSnapshot?.cells.map { $0.map(\.displayText) }, [["3"], ["1"], ["2"]])
+        XCTAssertEqual(viewModel.sortColumn, "")
+        XCTAssertEqual(viewModel.sortScope, .database)
+        XCTAssertEqual(client.browseRecorder.all.count, baseline)
+    }
+
+    func testRefreshDiscardsLocalSort() async {
+        let client = makeClient(browseRows: [["3"], ["1"], ["2"]])
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+        viewModel.applyLocalSort(column: "id", direction: .ascending)
+
+        viewModel.refreshTable()
+        await settle()
+
+        XCTAssertEqual(viewModel.sortColumn, "")
+        XCTAssertEqual(viewModel.sortScope, .database)
+        XCTAssertNil(client.browseRecorder.last?.sort)
+        XCTAssertEqual(client.browseRefreshRecorder.all.last, true)
+    }
+
+    func testApplyFiltersDiscardsLocalSortWhileKeepingFilters() async {
+        let client = makeClient(browseRows: [["3"], ["1"], ["2"]])
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+        viewModel.applyLocalSort(column: "id", direction: .ascending)
+
+        viewModel.setFilterColumn("id")
+        viewModel.setFilterOperator(.equal)
+        viewModel.setFilterValue("1")
+        viewModel.applyFilters()
+        await settle()
+
+        XCTAssertEqual(viewModel.sortColumn, "")
+        XCTAssertEqual(viewModel.sortScope, .database)
+        XCTAssertEqual(client.browseRecorder.last?.filters, [
+            ExplorerTableFilter(column: "id", operator: .equal, value: "1")
+        ])
+        XCTAssertNil(client.browseRecorder.last?.sort)
+    }
+
+    func testDatabaseSortSurvivesRefresh() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+        viewModel.applyDatabaseSort(column: "id", direction: .descending)
+        await settle()
+
+        viewModel.refreshTable()
+        await settle()
+
+        XCTAssertEqual(viewModel.sortColumn, "id")
+        XCTAssertEqual(viewModel.sortScope, .database)
+        XCTAssertEqual(client.browseRecorder.last?.sort, .init(column: "id", direction: .descending))
     }
 
     func testChangingPageSizeReloadsFirstPageWithChosenBound() async {

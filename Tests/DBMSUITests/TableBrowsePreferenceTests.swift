@@ -204,21 +204,43 @@ final class TableBrowsePreferenceTests: XCTestCase {
         XCTAssertEqual(save?.preference.sort, ExplorerTableSort(column: "id", direction: .descending))
     }
 
-    func testHeaderSortCyclePersistsEachStage() async {
+    func testLocalSortNeverPersistsAndRestoredPreferenceIsDatabaseScope() async {
+        let client = PreferenceFakeClient(
+            storedPreference: ExplorerTableBrowsePreference(
+                filters: [],
+                sort: ExplorerTableSort(column: "id", direction: .descending)
+            )
+        )
+        let viewModel = makeViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+        XCTAssertEqual(viewModel.sortScope, .database)
+        let savesAfterOpen = client.preferenceSaves.all.count
+
+        XCTAssertTrue(viewModel.applyLocalSort(column: "email", direction: .ascending))
+        XCTAssertEqual(viewModel.sortScope, .currentPage)
+        viewModel.clearSort()
+        await settle()
+
+        XCTAssertEqual(client.preferenceSaves.all.count, savesAfterOpen)
+        XCTAssertEqual(viewModel.sortScope, .database)
+    }
+
+    func testHeaderSortMenuPersistsEachStage() async {
         let client = PreferenceFakeClient()
         let viewModel = makeViewModel(client: client)
         viewModel.select(table: client.table)
         await settle()
 
-        viewModel.cycleSort(column: "email")
+        viewModel.applyDatabaseSort(column: "email", direction: .ascending)
         await waitForSaves(1, on: client.preferenceSaves)
         XCTAssertEqual(client.preferenceSaves.last?.preference.sort, ExplorerTableSort(column: "email", direction: .ascending))
 
-        viewModel.cycleSort(column: "email")
+        viewModel.applyDatabaseSort(column: "email", direction: .descending)
         await waitForSaves(2, on: client.preferenceSaves)
         XCTAssertEqual(client.preferenceSaves.last?.preference.sort, ExplorerTableSort(column: "email", direction: .descending))
 
-        viewModel.cycleSort(column: "email")
+        viewModel.clearSort()
         await waitForSaves(3, on: client.preferenceSaves)
         XCTAssertNil(client.preferenceSaves.last?.preference.sort)
     }
