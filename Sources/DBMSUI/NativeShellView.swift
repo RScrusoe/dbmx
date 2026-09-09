@@ -2560,7 +2560,7 @@ private struct FilterRowView: View {
         if row.operator.requiresValue {
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                 HStack(spacing: Theme.Space.xs + 2) {
-                    TextField(row.operator.requiresSecondValue ? "From" : "Value", text: Binding(
+                    TextField(row.operator == .inList || row.operator == .notInList ? "Values, comma-separated" : row.operator.requiresSecondValue ? "From" : "Value", text: Binding(
                         get: { row.value },
                         set: { viewModel.setFilterRowValue(row.id, value: $0) }
                     ))

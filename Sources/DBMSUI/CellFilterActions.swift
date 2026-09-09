@@ -8,7 +8,7 @@ import Foundation
 /// part of the action flow rather than menu construction.
 public enum CellFilterActions {
     public static func availableOperators(for column: ExplorerColumn?) -> [ExplorerTableFilterOperator] {
-        guard let column else { return [.equal, .notEqual, .isNull, .isNotNull] }
+        guard let column else { return [.equal, .notEqual, .inList, .notInList, .isNull, .isNotNull] }
         let nulls: [ExplorerTableFilterOperator] = column.isNullable ? [.isNull, .isNotNull] : []
         let type = column.type.lowercased()
         if type == "bool" || type == "boolean" || type.hasPrefix("tinyint(1)") {
@@ -19,17 +19,17 @@ public enum CellFilterActions {
         }
         if ["int", "decimal", "numeric", "float", "double", "real", "date", "time", "year", "bit"]
             .contains(where: type.contains) {
-            return [.equal, .notEqual, .greaterThan, .greaterOrEqual, .lessThan, .lessOrEqual, .between, .notBetween] + nulls
+            return [.equal, .notEqual, .inList, .notInList, .greaterThan, .greaterOrEqual, .lessThan, .lessOrEqual, .between, .notBetween] + nulls
         }
         if ["binary", "blob", "geometry", "point", "linestring", "polygon"]
             .contains(where: type.contains) {
-            return [.equal, .notEqual] + nulls
+            return [.equal, .notEqual, .inList, .notInList] + nulls
         }
         return [
             .contains, .doesNotContain,
             .startsWith, .doesNotStartWith,
             .endsWith, .doesNotEndWith,
-            .equal, .notEqual,
+            .equal, .notEqual, .inList, .notInList,
             .matchesRegex, .doesNotMatchRegex,
             .isEmpty, .isNotEmpty,
         ] + nulls

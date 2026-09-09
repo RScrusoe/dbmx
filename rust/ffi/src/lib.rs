@@ -436,6 +436,8 @@ pub enum TableFilterOperator {
     DoesNotMatchRegex,
     Equal,
     NotEqual,
+    In,
+    NotIn,
     GreaterThan,
     GreaterOrEqual,
     LessThan,
@@ -3083,6 +3085,8 @@ fn table_filter_operator(operator: TableFilterOperator) -> FilterOperator {
         TableFilterOperator::DoesNotMatchRegex => FilterOperator::DoesNotMatchRegex,
         TableFilterOperator::Equal => FilterOperator::Equal,
         TableFilterOperator::NotEqual => FilterOperator::NotEqual,
+        TableFilterOperator::In => FilterOperator::In,
+        TableFilterOperator::NotIn => FilterOperator::NotIn,
         TableFilterOperator::GreaterThan => FilterOperator::GreaterThan,
         TableFilterOperator::GreaterOrEqual => FilterOperator::GreaterOrEqual,
         TableFilterOperator::LessThan => FilterOperator::LessThan,
@@ -3114,6 +3118,8 @@ fn filter_operator_record(operator: FilterOperator) -> TableFilterOperator {
         FilterOperator::DoesNotMatchRegex => TableFilterOperator::DoesNotMatchRegex,
         FilterOperator::Equal => TableFilterOperator::Equal,
         FilterOperator::NotEqual => TableFilterOperator::NotEqual,
+        FilterOperator::In => TableFilterOperator::In,
+        FilterOperator::NotIn => TableFilterOperator::NotIn,
         FilterOperator::GreaterThan => TableFilterOperator::GreaterThan,
         FilterOperator::GreaterOrEqual => TableFilterOperator::GreaterOrEqual,
         FilterOperator::LessThan => TableFilterOperator::LessThan,
@@ -6227,6 +6233,11 @@ mod tests {
             (
                 TableFilterOperator::NotEqual,
                 my_dbms_domain::FilterOperator::NotEqual,
+            ),
+            (TableFilterOperator::In, my_dbms_domain::FilterOperator::In),
+            (
+                TableFilterOperator::NotIn,
+                my_dbms_domain::FilterOperator::NotIn,
             ),
             (
                 TableFilterOperator::GreaterThan,

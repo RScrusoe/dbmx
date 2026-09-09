@@ -13,7 +13,7 @@ final class CellFilterActionsTests: XCTestCase {
             .contains, .doesNotContain,
             .startsWith, .doesNotStartWith,
             .endsWith, .doesNotEndWith,
-            .equal, .notEqual,
+            .equal, .notEqual, .inList, .notInList,
             .matchesRegex, .doesNotMatchRegex,
             .isEmpty, .isNotEmpty,
             .isNull, .isNotNull,
@@ -22,7 +22,7 @@ final class CellFilterActionsTests: XCTestCase {
 
     func testOrderedColumnsOfferNativeComparisonsAndRanges() {
         let expected: [ExplorerTableFilterOperator] = [
-            .equal, .notEqual, .greaterThan, .greaterOrEqual,
+            .equal, .notEqual, .inList, .notInList, .greaterThan, .greaterOrEqual,
             .lessThan, .lessOrEqual, .between, .notBetween, .isNull, .isNotNull,
         ]
         for type in ["decimal(10,2)", "datetime(6)", "bigint unsigned", "year"] {
@@ -41,9 +41,9 @@ final class CellFilterActionsTests: XCTestCase {
         )
         XCTAssertEqual(
             CellFilterActions.availableOperators(for: column("payload", "longblob")),
-            [.equal, .notEqual, .isNull, .isNotNull]
+            [.equal, .notEqual, .inList, .notInList, .isNull, .isNotNull]
         )
-        XCTAssertEqual(CellFilterActions.availableOperators(for: nil), [.equal, .notEqual, .isNull, .isNotNull])
+        XCTAssertEqual(CellFilterActions.availableOperators(for: nil), [.equal, .notEqual, .inList, .notInList, .isNull, .isNotNull])
     }
 
     func testNonNullableColumnOmitsNullOperators() {
@@ -56,6 +56,8 @@ final class CellFilterActionsTests: XCTestCase {
         let text = CellFilterActions.cellValueOperators(for: column("note", "varchar(255)"))
         XCTAssertTrue(text.contains(.contains))
         XCTAssertTrue(text.contains(.matchesRegex))
+        XCTAssertTrue(text.contains(.inList))
+        XCTAssertTrue(text.contains(.notInList))
         XCTAssertFalse(text.contains(.isEmpty))
         XCTAssertFalse(text.contains(.isNotEmpty))
         XCTAssertFalse(text.contains(.isNull))
@@ -64,6 +66,7 @@ final class CellFilterActionsTests: XCTestCase {
 
         let ordered = CellFilterActions.cellValueOperators(for: column("amount", "decimal(10,2)"))
         XCTAssertTrue(ordered.contains(.equal))
+        XCTAssertTrue(ordered.contains(.inList))
         XCTAssertFalse(ordered.contains(.between))
     }
 
@@ -78,6 +81,10 @@ final class CellFilterActionsTests: XCTestCase {
         XCTAssertEqual(CellFilterActions.defaultOperator(for: nil), .equal)
         XCTAssertTrue(ExplorerTableFilterOperator.between.requiresSecondValue)
         XCTAssertTrue(ExplorerTableFilterOperator.notBetween.requiresSecondValue)
+        XCTAssertTrue(ExplorerTableFilterOperator.inList.requiresValue)
+        XCTAssertTrue(ExplorerTableFilterOperator.notInList.requiresValue)
+        XCTAssertFalse(ExplorerTableFilterOperator.inList.requiresSecondValue)
+        XCTAssertFalse(ExplorerTableFilterOperator.notInList.requiresSecondValue)
         XCTAssertFalse(ExplorerTableFilterOperator.equal.requiresSecondValue)
         XCTAssertFalse(ExplorerTableFilterOperator.isNull.requiresValue)
         XCTAssertFalse(ExplorerTableFilterOperator.isEmpty.requiresValue)

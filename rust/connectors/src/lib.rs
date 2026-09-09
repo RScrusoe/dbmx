@@ -36,6 +36,10 @@ const MAX_PAGE_ROWS: u32 = 500;
 const ALLOWED_PAGE_ROWS: [u32; 4] = [25, 50, 100, 200];
 const MAX_PREVIEW_CHARACTERS: u32 = 1_024;
 const MAX_FILTER_CHARACTERS: usize = 4_096;
+/// Upper bound on how many comma-separated values one `IN` / `NOT IN` filter
+/// may carry. Well beyond any hand-typed list, but small enough to keep one
+/// statement's parameter count bounded.
+const MAX_IN_LIST_ITEMS: usize = 500;
 const MAX_CELL_UPDATE_VALUE_BYTES: u32 = 16 * 1024 * 1024;
 const MAX_CREATE_TABLE_SQL_BYTES: u32 = 1024 * 1024;
 const MAX_PRIMARY_KEY_COLUMNS: usize = 16;
@@ -1721,6 +1725,9 @@ fn validate_page_request(request: &TableBrowseRequest) -> Result<(), ConnectorEr
             | FilterOperator::DoesNotHaveJsonPath => {
                 filter.value.is_some() && filter.second_value.is_none()
             }
+            FilterOperator::In | FilterOperator::NotIn => {
+                filter.second_value.is_none() && filter.value.as_deref().is_some_and(valid_in_list)
+            }
             FilterOperator::Between | FilterOperator::NotBetween => {
                 filter.value.is_some() && filter.second_value.is_some()
             }
@@ -2239,6 +2246,111 @@ fn explained_row_estimate(row: &MySqlRow) -> u64 {
     }
 }
 
+/// Reports whether raw `IN` / `NOT IN` input parses to a bounded, non-empty
+/// value list. The full parsing rules live on [`parse_in_list`].
+fn valid_in_list(value: &str) -> bool {
+    let items = parse_in_list(value);
+    !items.is_empty() && items.len() <= MAX_IN_LIST_ITEMS
+}
+
+/// Splits raw `IN` / `NOT IN` input into bound list items without copying.
+///
+/// Outer parentheses are syntax, not values: `"(a, b)"`, `"a, b"`, `"(a, b"`,
+/// and `"a, b)"` all parse to `["a", "b"]`. A quote only groups when it opens
+/// an item, so `it's, won't` stays two items while `'a,b', c` keeps `a,b` as
+/// one. Each item is trimmed and one matching pair of outer quotes is removed
+/// so SQL-pasted `('a', 'b')` matches the values `a` and `b`. Bare empty items
+/// from stray commas are skipped, while an explicitly quoted empty string
+/// survives.
+fn parse_in_list(value: &str) -> Vec<&str> {
+    let mut text = value.trim();
+    if text.starts_with('(') {
+        text = text[1..].trim_start();
+    }
+    if text.ends_with(')') {
+        text = text[..text.len() - 1].trim_end();
+    }
+    let mut items = Vec::new();
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(stripped) = rest.strip_prefix(',') {
+            rest = stripped;
+            continue;
+        }
+        let (item, remaining) = split_in_item(rest);
+        push_in_item(&mut items, item.trim());
+        rest = remaining;
+    }
+    items
+}
+
+/// Splits one list item off the front of `rest`, returning the raw item text
+/// and what follows its terminating comma (or an empty string when there is
+/// no comma left). A leading quote groups until its match, so commas inside
+/// stay put; a quote anywhere else is an ordinary character.
+fn split_in_item(rest: &str) -> (&str, &str) {
+    let bytes = rest.as_bytes();
+    let first = bytes[0];
+    if first != b'\'' && first != b'"' {
+        return match rest.find(',') {
+            Some(offset) => (&rest[..offset], &rest[offset + 1..]),
+            None => (rest, ""),
+        };
+    }
+    let mut index = 1;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\\' {
+            // Skip the escaped character without assuming it is one byte, so
+            // a multi-byte sequence after a backslash never splits a slice.
+            let next_len = rest[index + 1..].chars().next().map_or(1, char::len_utf8);
+            index += 1 + next_len;
+            continue;
+        }
+        if byte == first {
+            if bytes.get(index + 1) == Some(&first) {
+                index += 2;
+                continue;
+            }
+            index += 1;
+            break;
+        }
+        index += 1;
+    }
+    let end = index.min(rest.len());
+    let remaining = rest[end..].trim_start();
+    let remaining = remaining.strip_prefix(',').unwrap_or(remaining);
+    (&rest[..end], remaining)
+}
+
+/// Trims one raw list segment and keeps it unless it is a bare empty from a
+/// stray comma. Quote stripping happens here so emptiness is judged on the
+/// bare text: `", ,"` contributes nothing, while `"''"` keeps one empty value.
+fn push_in_item<'a>(items: &mut Vec<&'a str>, segment: &'a str) {
+    if segment.is_empty() {
+        return;
+    }
+    items.push(unquote_in_item(segment));
+}
+
+/// Removes one matching pair of outer quotes. Contents are kept verbatim:
+/// SQL-style doubled quotes inside an item are matched literally rather than
+/// unescaped, so bound values stay exact substrings of what was typed.
+fn unquote_in_item(segment: &str) -> &str {
+    let bytes = segment.as_bytes();
+    if bytes.len() >= 2 {
+        let (first, last) = (bytes[0], bytes[bytes.len() - 1]);
+        if (first == b'\'' && last == b'\'') || (first == b'"' && last == b'"') {
+            return &segment[1..segment.len() - 1];
+        }
+    }
+    segment
+}
+
 /// Builds the shared `WHERE` clause for a browse request.
 ///
 /// The page query and the row-count query must agree exactly on validation,
@@ -2434,6 +2546,33 @@ fn filter_operator_supports_column(operator: FilterOperator, data_type: &str) ->
     }
 }
 
+/// Builds the `IN` / `NOT IN` predicate with one bound placeholder per list
+/// item, comparing the column natively so an index stays usable. An empty
+/// list is unreachable through validated requests; the shared builder still
+/// degrades safely for direct count-path callers instead of emitting `IN ()`.
+fn in_list_predicate<'a>(
+    operator: FilterOperator,
+    quoted: &str,
+    value: &'a str,
+    filter_values: &mut Vec<&'a str>,
+) -> String {
+    let items = parse_in_list(value);
+    if items.is_empty() {
+        if operator == FilterOperator::In {
+            return "1 = 0".to_owned();
+        }
+        return "1 = 1".to_owned();
+    }
+    let marks = items.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+    filter_values.extend(items);
+    let negation = if operator == FilterOperator::In {
+        ""
+    } else {
+        "NOT "
+    };
+    format!("{quoted} {negation}IN ({marks})")
+}
+
 /// Builds one parameterized predicate. Ordered comparisons intentionally keep
 /// the native column expression so `MySQL` retains its type and index semantics.
 fn filter_predicate<'a>(
@@ -2505,6 +2644,9 @@ fn filter_predicate<'a>(
                 "NOT "
             };
             format!("{quoted} {negation}BETWEEN ? AND ?")
+        }
+        FilterOperator::In | FilterOperator::NotIn => {
+            in_list_predicate(filter.operator, quoted, value, filter_values)
         }
         FilterOperator::IsEmpty => format!("CAST({quoted} AS CHAR) = ''"),
         FilterOperator::IsNotEmpty => format!("CAST({quoted} AS CHAR) <> ''"),
@@ -3449,6 +3591,98 @@ mod tests {
     }
 
     #[test]
+    fn in_list_parsing_tolerates_optional_parentheses_spacing_and_quotes() {
+        let cases: &[(&str, &[&str])] = &[
+            ("a,b,c", &["a", "b", "c"]),
+            ("(a,b,c)", &["a", "b", "c"]),
+            ("(a, b, c)", &["a", "b", "c"]),
+            ("  ( a ,  b )  ", &["a", "b"]),
+            ("(a,b", &["a", "b"]),
+            ("a,b)", &["a", "b"]),
+            ("single", &["single"]),
+            ("(single)", &["single"]),
+            ("('a', 'b')", &["a", "b"]),
+            ("(\"a\", \"b\")", &["a", "b"]),
+            ("'a,b', c", &["a,b", "c"]),
+            ("it's, won't", &["it's", "won't"]),
+            ("a,,b,", &["a", "b"]),
+            (", ,", &[]),
+            ("", &[]),
+            ("()", &[]),
+            ("(  )", &[]),
+            ("''", &[""]),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                super::parse_in_list(input),
+                expected.to_vec(),
+                "input {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn in_list_predicates_bind_each_item_natively() {
+        let cols = columns();
+        let in_request =
+            |column: &str, operator: FilterOperator, value: Option<&str>| TableBrowseRequest {
+                offset: 0,
+                page_size: 25,
+                sort: None,
+                filters: vec![TableFilter {
+                    column: column.to_owned(),
+                    operator,
+                    value: value.map(str::to_owned),
+                    second_value: None,
+                }],
+                default_sort: None,
+            };
+        let query = in_request("id", FilterOperator::In, Some("(1, 2, 3)"));
+        let plan =
+            super::build_page_query("tenant", "people", &cols, &query, "`id`").expect("IN builds");
+        assert!(plan.sql.contains("`id` IN (?, ?, ?)"), "got: {}", plan.sql);
+        assert_eq!(plan.filter_values, vec!["1", "2", "3"]);
+        let query = in_request("display`name", FilterOperator::In, Some("ada, grace"));
+        let plan = super::build_page_query("tenant", "people", &cols, &query, "`id`")
+            .expect("IN builds on text");
+        assert!(
+            plan.sql.contains("`display``name` IN (?, ?)"),
+            "got: {}",
+            plan.sql
+        );
+        assert_eq!(plan.filter_values, vec!["ada", "grace"]);
+        let query = in_request("id", FilterOperator::NotIn, Some("7,8"));
+        let plan = super::build_page_query("tenant", "people", &cols, &query, "`id`")
+            .expect("NOT IN builds");
+        assert!(plan.sql.contains("`id` NOT IN (?, ?)"), "got: {}", plan.sql);
+        assert_eq!(plan.filter_values, vec!["7", "8"]);
+        // Empty and second-value shapes never reach SQL through validated
+        // requests; the shared builder still degrades safely for direct
+        // count-path callers instead of emitting `IN ()`.
+        let query = in_request("id", FilterOperator::In, Some(""));
+        assert!(super::build_page_query("tenant", "people", &cols, &query, "`id`").is_err());
+        let query = in_request("id", FilterOperator::In, None);
+        assert!(super::build_page_query("tenant", "people", &cols, &query, "`id`").is_err());
+        let mut second_value_request = request(25);
+        second_value_request.filters = vec![TableFilter {
+            column: "id".to_owned(),
+            operator: FilterOperator::In,
+            value: Some("1".to_owned()),
+            second_value: Some("2".to_owned()),
+        }];
+        assert_eq!(
+            super::validate_page_request(&second_value_request),
+            Err(ConnectorError::InvalidBrowseRequest)
+        );
+        let oversized = (0..=super::MAX_IN_LIST_ITEMS)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let query = in_request("id", FilterOperator::In, Some(&oversized));
+        assert!(super::build_page_query("tenant", "people", &cols, &query, "`id`").is_err());
+    }
+
+    #[test]
     fn create_table_sql_query_quotes_identifiers() {
         assert_eq!(
             build_create_table_sql_query("tenant`archive", "order`items").unwrap(),
@@ -4375,6 +4609,8 @@ mod tests {
             FilterOperator::DoesNotEndWith,
             FilterOperator::MatchesRegex,
             FilterOperator::DoesNotMatchRegex,
+            FilterOperator::In,
+            FilterOperator::NotIn,
             FilterOperator::JsonContains,
             FilterOperator::JsonDoesNotContain,
             FilterOperator::HasJsonPath,

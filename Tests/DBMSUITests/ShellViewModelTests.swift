@@ -944,6 +944,34 @@ final class ExplorerViewModelTests: XCTestCase {
         )
     }
 
+    func testInListSendsRawListValueWithParenthesesOrWithout() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        viewModel.select(table: client.table)
+        await settle()
+
+        let row = try! XCTUnwrap(viewModel.filterRows.first)
+        viewModel.setFilterRowEnabled(row.id, enabled: true)
+        viewModel.setFilterRowOperator(row.id, operator: .inList)
+        viewModel.setFilterRowValue(row.id, value: "(1, 2, 3)")
+        viewModel.applyFilters()
+        await settle()
+        // Swift passes the raw list through untouched; the Rust connector
+        // owns paren-tolerant splitting, so both spellings stay valid here.
+        XCTAssertEqual(
+            client.browseRecorder.last?.filters,
+            [.init(column: "id", operator: .inList, value: "(1, 2, 3)")]
+        )
+
+        viewModel.setFilterRowValue(row.id, value: "1, 2, 3")
+        viewModel.applyFilters()
+        await settle()
+        XCTAssertEqual(
+            client.browseRecorder.last?.filters,
+            [.init(column: "id", operator: .inList, value: "1, 2, 3")]
+        )
+    }
+
     func testNotBetweenSendsBothValuesAndSwitchingOperatorClearsSecondValue() async {
         let client = makeClient()
         let viewModel = ExplorerViewModel(client: client)

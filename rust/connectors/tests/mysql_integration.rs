@@ -671,6 +671,7 @@ async fn contains_filter_matches_literal_substring() {
 
 #[tokio::test]
 #[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+#[allow(clippy::too_many_lines)]
 async fn advanced_text_range_bool_empty_filters_match_mysql_semantics() {
     let explorer = live_explorer().await;
 
@@ -744,6 +745,30 @@ async fn advanced_text_range_bool_empty_filters_match_mysql_semantics() {
     assert_eq!(
         page_ids(&page),
         expected_ids_matching(|n| !(10..=20).contains(&n))
+    );
+
+    for spelling in [
+        "10, 11, 12",
+        "(10, 11, 12)",
+        "(10,11,12)",
+        "('10', '11', '12')",
+    ] {
+        let page = wide_page(
+            &explorer,
+            vec![filter("id", FilterOperator::In, Some(spelling))],
+        )
+        .await;
+        assert_eq!(page_ids(&page), vec![10, 11, 12], "spelling {spelling:?}");
+    }
+
+    let page = wide_page(
+        &explorer,
+        vec![filter("id", FilterOperator::NotIn, Some("(10, 11, 12)"))],
+    )
+    .await;
+    assert_eq!(
+        page_ids(&page),
+        expected_ids_matching(|n| ![10, 11, 12].contains(&n))
     );
 
     let mut kitchen = browse(25);

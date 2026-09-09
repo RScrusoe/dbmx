@@ -3136,7 +3136,18 @@ public final class ExplorerViewModel: ObservableObject {
             if row.operator.requiresValue, value.isEmpty { filterValidationMessage = "Enter a filter value."; return nil }
             let secondValue = row.secondValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if row.operator.requiresSecondValue, secondValue.isEmpty { filterValidationMessage = "Enter both range values."; return nil }
-            let executedValue = timestampFilterValue(forColumn: row.column, enteredValue: value)
+            let executedValue: String
+            if row.operator == .inList || row.operator == .notInList {
+                // Datetime entry is converted per list item: a whole-list
+                // string never parses as one timestamp, and canonical forms
+                // contain neither commas nor quotes, so a plain split is exact.
+                executedValue = value
+                    .split(separator: ",")
+                    .map { timestampFilterValue(forColumn: row.column, enteredValue: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                    .joined(separator: ", ")
+            } else {
+                executedValue = timestampFilterValue(forColumn: row.column, enteredValue: value)
+            }
             let executedSecondValue = timestampFilterValue(forColumn: row.column, enteredValue: secondValue)
             filters.append(ExplorerTableFilter(
                 column: row.column,

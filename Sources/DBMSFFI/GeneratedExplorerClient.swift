@@ -1684,6 +1684,8 @@ private func explorerFilterOperator(_ value: TableFilterOperator) -> ExplorerTab
     case .doesNotMatchRegex: .doesNotMatchRegex
     case .equal: .equal
     case .notEqual: .notEqual
+    case .in: .inList
+    case .notIn: .notInList
     case .greaterThan: .greaterThan
     case .greaterOrEqual: .greaterOrEqual
     case .lessThan: .lessThan
@@ -1731,6 +1733,8 @@ private func tableFilterOperator(_ value: ExplorerTableFilterOperator) -> TableF
     case .doesNotMatchRegex: .doesNotMatchRegex
     case .equal: .equal
     case .notEqual: .notEqual
+    case .inList: .in
+    case .notInList: .notIn
     case .greaterThan: .greaterThan
     case .greaterOrEqual: .greaterOrEqual
     case .lessThan: .lessThan

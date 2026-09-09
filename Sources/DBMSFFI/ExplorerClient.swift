@@ -553,6 +553,8 @@ public enum ExplorerTableFilterOperator: String, CaseIterable, Sendable, Equatab
     case doesNotMatchRegex
     case equal
     case notEqual
+    case inList
+    case notInList
     case greaterThan
     case greaterOrEqual
     case lessThan
@@ -583,6 +585,8 @@ public enum ExplorerTableFilterOperator: String, CaseIterable, Sendable, Equatab
         case .doesNotMatchRegex: "Does not match regular expression"
         case .equal: "Equals"
         case .notEqual: "Does not equal"
+        case .inList: "In list"
+        case .notInList: "Not in list"
         case .greaterThan: "Greater than"
         case .greaterOrEqual: "Greater than or equal"
         case .lessThan: "Less than"
