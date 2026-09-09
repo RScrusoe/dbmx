@@ -1441,10 +1441,6 @@ public struct NativeShellView: View {
             } else {
                 let timestampPlans = TimestampDisplayPlan.prepared(for: snapshot, viewModel: viewModel)
                 VStack(spacing: 0) {
-                    tableToolbar(snapshot: snapshot)
-                    if let retainedError = viewModel.retainedDataError {
-                        retainedDataBanner(message: retainedError)
-                    }
                     // In-page find resolves against the same rendered text the
                     // grid shows (timestamp plans included) so row filtering
                     // and the cell wash always agree.
@@ -1471,6 +1467,10 @@ public struct NativeShellView: View {
                         ? nil
                         : findMatches[min(gridFindMatchOffset, findMatches.count - 1)]
                     let findScrollTarget = findCurrentMatch.flatMap { findSourceIndices.firstIndex(of: $0.row) }
+                    tableToolbar(snapshot: snapshot, findMatches: findMatches)
+                    if let retainedError = viewModel.retainedDataError {
+                        retainedDataBanner(message: retainedError)
+                    }
                     HStack(spacing: 0) {
                         ZStack(alignment: .top) {
                             TableGridView(
@@ -1543,34 +1543,6 @@ public struct NativeShellView: View {
                             if viewModel.isTableRefreshInFlight {
                                 RefreshProgressStrip()
                                     .transition(.opacity)
-                            }
-
-                            if gridFindVisible {
-                                GridFindPill(
-                                    text: $gridFindText,
-                                    countText: GridFind.countText(
-                                        current: gridFindMatchOffset,
-                                        total: findMatches.count,
-                                        query: gridFindText
-                                    ),
-                                    hasMatches: !findMatches.isEmpty,
-                                    onNext: {
-                                        moveGridFind(by: 1, matches: findMatches)
-                                    },
-                                    onPrevious: {
-                                        moveGridFind(by: -1, matches: findMatches)
-                                    },
-                                    onClear: {
-                                        gridFindText = ""
-                                        gridFindMatchOffset = 0
-                                    },
-                                    onClose: { closeGridFind() },
-                                    fieldFocused: $gridFindFieldFocused
-                                )
-                                .padding(.top, 8)
-                                .padding(.trailing, 12)
-                                .frame(maxWidth: .infinity, alignment: .trailing)
-                                .transition(.move(edge: .top).combined(with: .opacity))
                             }
                         }
                         .animation(Theme.Motion.quick, value: viewModel.isTableRefreshInFlight)
@@ -1684,7 +1656,7 @@ public struct NativeShellView: View {
         }
     }
 
-    private func tableToolbar(snapshot: ExplorerTableSnapshot) -> some View {
+    private func tableToolbar(snapshot: ExplorerTableSnapshot, findMatches: [GridFindMatch]) -> some View {
         let autoReloadPresentation = AutoReloadMenuPresentation(interval: viewModel.autoRefresh.interval)
 
         return VStack(spacing: 0) {
@@ -1777,6 +1749,40 @@ public struct NativeShellView: View {
                 .accessibilityIdentifier("auto-refresh-menu")
 
                 Spacer()
+
+                if gridFindVisible {
+                    GridFindPill(
+                        text: $gridFindText,
+                        countText: GridFind.countText(
+                            current: gridFindMatchOffset,
+                            total: findMatches.count,
+                            query: gridFindText
+                        ),
+                        hasMatches: !findMatches.isEmpty,
+                        onNext: {
+                            moveGridFind(by: 1, matches: findMatches)
+                        },
+                        onPrevious: {
+                            moveGridFind(by: -1, matches: findMatches)
+                        },
+                        onClear: {
+                            gridFindText = ""
+                            gridFindMatchOffset = 0
+                        },
+                        onClose: { closeGridFind() },
+                        fieldFocused: $gridFindFieldFocused
+                    )
+                    .transition(.opacity)
+                } else {
+                    Button {
+                        gridFindVisible = true
+                        gridFindFieldFocused = true
+                    } label: {
+                        Label("Find in page", systemImage: "magnifyingglass")
+                    }
+                    .help("Find in page (⌘F)")
+                    .accessibilityIdentifier("toggle-grid-find")
+                }
 
                 Button {
                     viewModel.toggleScratchpad()
@@ -2619,9 +2625,10 @@ private struct TableFilterBar: View {
     }
 }
 
-/// Floating in-page find pill (⌘F): a compact Safari-style control that sits
-/// over the grid's top-trailing corner instead of consuming a layout row.
-/// Extracted so the compiler can type-check it away from the giant shell.
+/// Inline in-page find control (⌘F) living in the table toolbar row next to
+/// Scratchpad and Export. It expands in place — never an overlay — so it can
+/// never cover grid content. Extracted so the compiler can type-check it
+/// away from the giant shell.
 @MainActor
 private struct GridFindPill: View {
     @Binding var text: String
@@ -2707,14 +2714,9 @@ private struct GridFindPill: View {
             .help("Close find (Esc)")
             .accessibilityIdentifier("grid-find-close")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(.quaternary, lineWidth: 0.5)
-        }
-        .shadow(color: .black.opacity(0.2), radius: 12, y: 4)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 2)
+        .background(Theme.neutralWash, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .accessibilityIdentifier("grid-find-pill")
     }
 }

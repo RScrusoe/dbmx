@@ -699,8 +699,11 @@ public struct TableGridView: NSViewRepresentable {
                 tableView.reloadData()
             } else if findTextChanged {
                 // Highlight-only change: the row set is identical, so visible
-                // cells reload with the selection left exactly as it was.
+                // cells reload with the authoritative selection restored
+                // instead of cleared.
                 tableView.reloadData()
+                let validRows = IndexSet(selectedRows.filter { $0 < snapshot.cells.count })
+                tableView.selectRowIndexes(validRows, byExtendingSelection: false)
             } else if tableView.selectedRowIndexes != selectedRows {
                 // A SwiftUI state update can recreate or refresh the
                 // representable during the same mouse gesture. Restore the

@@ -219,6 +219,98 @@ final class TableGridRenderingTests: XCTestCase {
         XCTAssertEqual(tableView.selectedRowIndexes, IndexSet(integer: 0))
     }
 
+    func testHeaderTypeLineUsesAppAccentInsteadOfSystemPurple() {
+        UserDefaults.standard.removeObject(forKey: Theme.accentHexDefaultsKey)
+        let title = GridHeaderTitles.attributedTitle(name: "created_at", type: "datetime(6)")
+        let color = title.attribute(
+            .foregroundColor,
+            at: "created_at".count + 1,
+            effectiveRange: nil
+        ) as? NSColor
+        XCTAssertEqual(color, Theme.accentNS)
+        XCTAssertNotEqual(color, NSColor.systemPurple)
+    }
+
+    func testFindQueryWashesOnlyMatchingCells() throws {
+        let snapshot = TableGridSnapshot(
+            columns: [ExplorerColumn(name: "name", type: "VARCHAR", isNullable: false)],
+            rows: [["Ada Lovelace"], ["Grace Hopper"]]
+        )
+        let coordinator = TableGridView.Coordinator(snapshot: snapshot, findText: "ada")
+        let tableView = NSTableView()
+        tableView.dataSource = coordinator
+        coordinator.installColumns(on: tableView)
+
+        let hit = try XCTUnwrap(
+            coordinator.tableView(tableView, viewFor: tableView.tableColumns[0], row: 0) as? TableGridCellView
+        )
+        let miss = try XCTUnwrap(
+            coordinator.tableView(tableView, viewFor: tableView.tableColumns[0], row: 1) as? TableGridCellView
+        )
+        XCTAssertNotNil(
+            hit.gridTextField.attributedStringValue.attribute(.backgroundColor, at: 0, effectiveRange: nil)
+        )
+        XCTAssertNil(
+            miss.gridTextField.attributedStringValue.attribute(.backgroundColor, at: 0, effectiveRange: nil)
+        )
+    }
+
+    func testFindTextChangeReloadsCellsWithoutClearingSelection() {
+        var selectionCleared = false
+        let coordinator = TableGridView.Coordinator(
+            snapshot: .sample,
+            onSelectionChange: { if $0.isEmpty { selectionCleared = true } },
+            selectedRows: IndexSet(integer: 0)
+        )
+        let tableView = NSTableView()
+        tableView.dataSource = coordinator
+        tableView.delegate = coordinator
+        tableView.allowsMultipleSelection = true
+        coordinator.installColumns(on: tableView)
+        tableView.reloadData()
+        tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+
+        // Same row set, highlight-only change: visible cells must repaint
+        // while the selection stays exactly where it was.
+        coordinator.update(
+            snapshot: .sample,
+            selectedRows: IndexSet(integer: 0),
+            findText: "acme",
+            tableView: tableView
+        )
+
+        XCTAssertEqual(tableView.selectedRowIndexes, IndexSet(integer: 0))
+        XCTAssertFalse(selectionCleared)
+    }
+
+    func testScrollTargetRevealsRequestedRow() {
+        let rows = (0..<200).map { ["row-\($0)"] }
+        let snapshot = TableGridSnapshot(
+            columns: [ExplorerColumn(name: "name", type: "VARCHAR", isNullable: false)],
+            rows: rows
+        )
+        let coordinator = TableGridView.Coordinator(snapshot: snapshot)
+        let tableView = NSTableView(frame: NSRect(x: 0, y: 0, width: 400, height: 4800))
+        tableView.rowHeight = 24
+        tableView.dataSource = coordinator
+        tableView.delegate = coordinator
+        coordinator.installColumns(on: tableView)
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 100))
+        scrollView.documentView = tableView
+        tableView.reloadData()
+        tableView.layoutSubtreeIfNeeded()
+
+        coordinator.update(
+            snapshot: snapshot,
+            scrollToRow: 199,
+            scrollGeneration: 1,
+            tableView: tableView
+        )
+
+        let scrolledY = scrollView.contentView.bounds.origin.y
+        XCTAssertGreaterThan(scrolledY, 0)
+    }
+
     func testRightClickOnUnselectedRowReplacesSelectionBeforeExportMenu() {
         var menuSelection = IndexSet()
         let coordinator = TableGridView.Coordinator(
