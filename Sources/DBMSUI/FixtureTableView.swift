@@ -31,6 +31,13 @@ public struct TableGridView: NSViewRepresentable {
     /// Owner-controlled counter; any change forces visible cells to reload so
     /// presentation-only text (timestamps) refreshes without a refetch.
     public let displayGeneration: Int
+    /// Trimmed in-page find query. Highlight-only: matching substrings in
+    /// visible cells get an accent wash. Copy/export paths never consult this.
+    public let findText: String
+    /// Visible row to reveal, consumed once per generation bump. Used by the
+    /// find bar's match navigation; nil means no requested scroll.
+    public let scrollToRow: Int?
+    public let scrollGeneration: Int
     public let widthStore: GridColumnWidthStore
 
     public init(
@@ -47,6 +54,9 @@ public struct TableGridView: NSViewRepresentable {
         diff: SnapshotDiff? = nil,
         displayTextOverride: @escaping @MainActor (Int, ExplorerTableCell) -> String? = { _, _ in nil },
         displayGeneration: Int = 0,
+        findText: String = "",
+        scrollToRow: Int? = nil,
+        scrollGeneration: Int = 0,
         widthStore: GridColumnWidthStore = .shared
     ) {
         self.snapshot = snapshot
@@ -62,6 +72,9 @@ public struct TableGridView: NSViewRepresentable {
         self.diff = diff
         self.displayTextOverride = displayTextOverride
         self.displayGeneration = displayGeneration
+        self.findText = findText
+        self.scrollToRow = scrollToRow
+        self.scrollGeneration = scrollGeneration
         self.widthStore = widthStore
     }
 
@@ -163,6 +176,9 @@ public struct TableGridView: NSViewRepresentable {
             diff: diff,
             displayTextOverride: displayTextOverride,
             displayGeneration: displayGeneration,
+            findText: findText,
+            scrollToRow: scrollToRow,
+            scrollGeneration: scrollGeneration,
             tableView: tableView
         )
     }
@@ -189,6 +205,11 @@ public struct TableGridView: NSViewRepresentable {
             light: NSColor.black.withAlphaComponent(0.32),
             dark: NSColor.white.withAlphaComponent(0.30)
         )
+        /// Wash behind in-page find matches. The app accent keeps find hits
+        /// visually distinct from the green refresh-diff flash.
+        static var findMatchBackground: NSColor {
+            Theme.accentNS.withAlphaComponent(0.30)
+        }
         private static let ascendingIndicatorImage = NSImage(systemSymbolName: "chevron.up", accessibilityDescription: nil)
         private static let descendingIndicatorImage = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)
         private static let localAscendingIndicatorImage = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: nil)
@@ -234,6 +255,11 @@ public struct TableGridView: NSViewRepresentable {
         private var selectionCallbackGeneration = 0
         private var selectionCallbackTask: Task<Void, Never>?
         private var selectedRows: IndexSet
+        private var findText: String = ""
+        private var lastSeenFindText: String = ""
+        private var scrollToRow: Int?
+        private var scrollGeneration = 0
+        private var lastAppliedScrollGeneration = 0
 
         init(
             snapshot: TableGridSnapshot,
@@ -249,6 +275,9 @@ public struct TableGridView: NSViewRepresentable {
             diff: SnapshotDiff? = nil,
             displayTextOverride: @escaping @MainActor (Int, ExplorerTableCell) -> String? = { _, _ in nil },
             displayGeneration: Int = 0,
+            findText: String = "",
+            scrollToRow: Int? = nil,
+            scrollGeneration: Int = 0,
             widthStore: GridColumnWidthStore = .shared
         ) {
             self.snapshot = snapshot
@@ -264,6 +293,11 @@ public struct TableGridView: NSViewRepresentable {
             self.diff = diff
             self.displayTextOverride = displayTextOverride
             self.displayGeneration = displayGeneration
+            self.findText = findText
+            self.lastSeenFindText = findText
+            self.scrollToRow = scrollToRow
+            self.scrollGeneration = scrollGeneration
+            self.lastAppliedScrollGeneration = scrollGeneration
             self.widthStore = widthStore
         }
 
@@ -343,6 +377,25 @@ public struct TableGridView: NSViewRepresentable {
             } else {
                 textField.textColor = .labelColor
                 textField.font = Self.normalFont
+            }
+            // In-page find is highlight-only. Ranges are computed on the same
+            // rendered text the cell shows, so timestamp display modes and
+            // find highlighting always agree.
+            if !findText.isEmpty {
+                let matchRanges = CellEditorSupport.findMatchNSRanges(in: displayText, query: findText)
+                if !matchRanges.isEmpty {
+                    let highlighted = NSMutableAttributedString(
+                        string: displayText,
+                        attributes: [
+                            .font: textField.font ?? Self.normalFont,
+                            .foregroundColor: textField.textColor ?? NSColor.labelColor,
+                        ]
+                    )
+                    for range in matchRanges {
+                        highlighted.addAttribute(.backgroundColor, value: Self.findMatchBackground, range: range)
+                    }
+                    textField.attributedStringValue = highlighted
+                }
             }
             gridCell.onDoubleClick = { [weak self] in
                 self?.activateCell(row: row, column: columnIndex)
@@ -598,6 +651,9 @@ public struct TableGridView: NSViewRepresentable {
             diff: SnapshotDiff? = nil,
             displayTextOverride: @escaping @MainActor (Int, ExplorerTableCell) -> String? = { _, _ in nil },
             displayGeneration: Int = 0,
+            findText: String = "",
+            scrollToRow: Int? = nil,
+            scrollGeneration: Int = 0,
             tableView: NSTableView
         ) {
             let snapshotChanged = !snapshot.isSameRenderedPage(as: self.snapshot)
@@ -627,6 +683,11 @@ public struct TableGridView: NSViewRepresentable {
             self.displayTextOverride = displayTextOverride
             let displayGenerationChanged = displayGeneration != lastSeenDisplayGeneration
             lastSeenDisplayGeneration = displayGeneration
+            let findTextChanged = findText != lastSeenFindText
+            lastSeenFindText = findText
+            self.findText = findText
+            self.scrollToRow = scrollToRow
+            self.scrollGeneration = scrollGeneration
             updateSortIndicator(on: tableView)
             if snapshotChanged || displayGenerationChanged || (diffChanged && !snapshotChanged) {
                 selectionCallbackGeneration &+= 1
@@ -636,6 +697,10 @@ public struct TableGridView: NSViewRepresentable {
                 tableView.deselectAll(nil)
                 onSelectionChange(IndexSet())
                 tableView.reloadData()
+            } else if findTextChanged {
+                // Highlight-only change: the row set is identical, so visible
+                // cells reload with the selection left exactly as it was.
+                tableView.reloadData()
             } else if tableView.selectedRowIndexes != selectedRows {
                 // A SwiftUI state update can recreate or refresh the
                 // representable during the same mouse gesture. Restore the
@@ -643,6 +708,12 @@ public struct TableGridView: NSViewRepresentable {
                 // not visually clear a valid single/range/multi selection.
                 let validRows = IndexSet(selectedRows.filter { $0 < snapshot.cells.count })
                 tableView.selectRowIndexes(validRows, byExtendingSelection: false)
+            }
+            if scrollGeneration != lastAppliedScrollGeneration {
+                lastAppliedScrollGeneration = scrollGeneration
+                if let scrollToRow, snapshot.cells.indices.contains(scrollToRow) {
+                    tableView.scrollRowToVisible(scrollToRow)
+                }
             }
         }
 
@@ -798,7 +869,7 @@ public enum GridHeaderTitles {
         ]
         let typeAttributes: [NSAttributedString.Key: Any] = [
             .font: typeFont,
-            .foregroundColor: NSColor.systemPurple,
+            .foregroundColor: Theme.accentNS,
         ]
         let title = NSMutableAttributedString(string: name, attributes: nameAttributes)
         if !type.isEmpty {

@@ -23,6 +23,9 @@ public struct ExplorerCommandActions {
     public let canGoToNextTable: Bool
     public let goToNextTable: () -> Void
     public let toggleScratchpad: () -> Void
+    /// Reveals the floating in-page find pill. Disabled without a table.
+    public let canFindInGrid: Bool
+    public let findInGrid: () -> Void
 }
 
 private enum TableDetailMode: String, CaseIterable, Identifiable, Equatable {
@@ -357,6 +360,14 @@ public struct NativeShellView: View {
     @State private var targetedContextID: UUID?
     @FocusState private var focusedTableRegion: TableSidebarFocus?
     @State private var highlightedTableID: String?
+    /// Floating in-page find (⌘F). Purely presentational: it filters the
+    /// loaded page's visible rows and highlights matches without issuing a
+    /// query or touching browse controls, selection identity, or the cache.
+    @State private var gridFindVisible = false
+    @State private var gridFindText = ""
+    @State private var gridFindMatchOffset = 0
+    @State private var gridFindScrollGeneration = 0
+    @FocusState private var gridFindFieldFocused: Bool
     @FocusState private var focusedConnectionRegion: ConnectionSidebarFocus?
     @State private var highlightedConnectionID: String?
     @Environment(\.openSettings) private var openSettings
@@ -565,7 +576,9 @@ public struct NativeShellView: View {
             goToPreviousTable: { viewModel.goToPreviousTable() },
             canGoToNextTable: viewModel.canGoToNextTable,
             goToNextTable: { viewModel.goToNextTable() },
-            toggleScratchpad: { viewModel.toggleScratchpad() }
+            toggleScratchpad: { viewModel.toggleScratchpad() },
+            canFindInGrid: viewModel.selectedTable != nil,
+            findInGrid: { viewModel.requestGridFind() }
         ))
     }
 
@@ -1155,7 +1168,7 @@ public struct NativeShellView: View {
             .padding(.horizontal, 12)
             Spacer()
         case .loaded:
-            if viewModel.filteredTables.isEmpty {
+            if viewModel.filteredTables.isEmpty, viewModel.recentTables.isEmpty {
                 Spacer()
                 ContentUnavailableView(
                     "No matching tables",
@@ -1176,41 +1189,57 @@ public struct NativeShellView: View {
                     // Row buttons own mouse activation. Keeping List selection
                     // here makes the first click a selection gesture on some
                     // AppKit paths instead of opening the table.
-                    List {
-                        if viewModel.tableSearchText.isEmpty, !viewModel.recentTables.isEmpty {
-                            Section("Recent") {
-                                ForEach(viewModel.recentTables) { table in
+                    ScrollViewReader { proxy in
+                        List {
+                            if !viewModel.recentTables.isEmpty {
+                                // Recents stay pinned on top even while
+                                // searching: the working set remains one
+                                // glance away regardless of the query.
+                                Section("Recent") {
+                                    ForEach(viewModel.recentTables) { table in
+                                        tableRow(table)
+                                            .id(table.id)
+                                    }
+                                }
+                                Section("All Tables") {
+                                    // A table can belong to both collections, but
+                                    // rendering it twice gives SwiftUI two rows
+                                    // with the same selection tag and highlights
+                                    // both rows. Recent is the canonical visible
+                                    // row; the catalog section contains only the
+                                    // remaining tables.
+                                    ForEach(tableCatalogRowsExcludingRecent) { table in
+                                        tableRow(table)
+                                            .id(table.id)
+                                    }
+                                }
+                            } else {
+                                ForEach(viewModel.filteredTables) { table in
                                     tableRow(table)
+                                        .id(table.id)
                                 }
                             }
-                            Section("All Tables") {
-                                // A table can belong to both collections, but
-                                // rendering it twice gives SwiftUI two rows
-                                // with the same selection tag and highlights
-                                // both rows. Recent is the canonical visible
-                                // row; the catalog section contains only the
-                                // remaining tables.
-                                ForEach(tableCatalogRowsExcludingRecent) { table in
-                                    tableRow(table)
-                                }
-                            }
-                        } else {
-                            ForEach(viewModel.filteredTables) { table in
-                                tableRow(table)
+                        }
+                        .listStyle(.plain)
+                        .scrollContentBackground(.hidden)
+                        .background(.clear)
+                        .focusable()
+                        .focused($focusedTableRegion, equals: .list)
+                        .onKeyPress(.return) {
+                            guard focusedTableRegion == .list else { return .ignored }
+                            commitHighlightedTable()
+                            return .handled
+                        }
+                        .accessibilityIdentifier("table-list")
+                        .onChange(of: viewModel.tableSearchText) { _, _ in
+                            // Filtering shrinks the list under the current
+                            // scroll offset, which strands the viewport in
+                            // empty space. Re-anchor to the top on every edit.
+                            if let topID = keyboardTables.first?.id {
+                                proxy.scrollTo(topID, anchor: .top)
                             }
                         }
                     }
-                    .listStyle(.plain)
-                    .scrollContentBackground(.hidden)
-                    .background(.clear)
-                    .focusable()
-                    .focused($focusedTableRegion, equals: .list)
-                    .onKeyPress(.return) {
-                        guard focusedTableRegion == .list else { return .ignored }
-                        commitHighlightedTable()
-                        return .handled
-                    }
-                    .accessibilityIdentifier("table-list")
                 }
             }
         }
@@ -1253,8 +1282,7 @@ public struct NativeShellView: View {
     private var keyboardTables: [ExplorerTable] {
         TableSidebarKeyboardNavigation.visibleTables(
             filteredTables: viewModel.filteredTables,
-            recentTables: viewModel.recentTables,
-            searchText: viewModel.tableSearchText
+            recentTables: viewModel.recentTables
         )
     }
 
@@ -1281,6 +1309,26 @@ public struct NativeShellView: View {
             viewModel.select(table: table)
         }
         highlightedTableID = nil
+    }
+
+    /// Steps the find lens to the next/previous match with wraparound. The
+    /// match's row becomes the grid selection (without opening the row
+    /// detail panel) and is scrolled into view.
+    private func moveGridFind(by delta: Int, matches: [GridFindMatch]) {
+        guard !matches.isEmpty else { return }
+        gridFindMatchOffset = delta > 0
+            ? GridFind.nextIndex(after: gridFindMatchOffset, count: matches.count)
+            : GridFind.previousIndex(before: gridFindMatchOffset, count: matches.count)
+        let match = matches[min(gridFindMatchOffset, matches.count - 1)]
+        selectedRowIndexes = IndexSet(integer: match.row)
+        gridFindScrollGeneration &+= 1
+    }
+
+    private func closeGridFind() {
+        gridFindVisible = false
+        gridFindText = ""
+        gridFindMatchOffset = 0
+        gridFindFieldFocused = false
     }
 
     @ViewBuilder
@@ -1397,30 +1445,69 @@ public struct NativeShellView: View {
                     if let retainedError = viewModel.retainedDataError {
                         retainedDataBanner(message: retainedError)
                     }
+                    // In-page find resolves against the same rendered text the
+                    // grid shows (timestamp plans included) so row filtering
+                    // and the cell wash always agree.
+                    let findQuery = gridFindText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let findDisplayTexts: [[String]] = snapshot.cells.map { row in
+                        row.enumerated().map { column, cell in
+                            (timestampPlans[safe: column] ?? nil)?.render(cell) ?? cell.displayText
+                        }
+                    }
+                    let findMatches = GridFind.matches(displayTexts: findDisplayTexts, query: gridFindText)
+                    let findFiltering = gridFindVisible && !findQuery.isEmpty
+                    let findSourceIndices = findFiltering
+                        ? GridFind.visibleSourceIndices(matches: findMatches)
+                        : Array(snapshot.cells.indices)
+                    let gridSnapshot = findFiltering
+                        ? TableGridSnapshot(
+                            columns: snapshot.columns,
+                            cells: findSourceIndices.map { snapshot.cells[$0] },
+                            sourceTable: snapshot.table,
+                            loadedAt: snapshot.loadedAt
+                        )
+                        : TableGridSnapshot(snapshot: snapshot)
+                    let findCurrentMatch = findMatches.isEmpty
+                        ? nil
+                        : findMatches[min(gridFindMatchOffset, findMatches.count - 1)]
+                    let findScrollTarget = findCurrentMatch.flatMap { findSourceIndices.firstIndex(of: $0.row) }
                     HStack(spacing: 0) {
                         ZStack(alignment: .top) {
                             TableGridView(
-                            snapshot: TableGridSnapshot(snapshot: snapshot),
+                            snapshot: gridSnapshot,
                             sortColumn: viewModel.sortColumn,
                             sortDirection: viewModel.sortDirection,
                             sortScope: viewModel.sortScope,
                             onHeaderMenu: { columnName in
                                 makeHeaderMenu(snapshot: snapshot, columnName: columnName)
                             },
-                            onSelectionChange: { selectedIndexes in
-                                selectedRowIndexes = selectedIndexes
-                                viewModel.updateRowDetail(for: selectedIndexes)
+                            onSelectionChange: { visibleIndexes in
+                                let sourceIndexes = findFiltering
+                                    ? GridFind.sourceSelection(from: visibleIndexes, sourceIndices: findSourceIndices)
+                                    : visibleIndexes
+                                selectedRowIndexes = sourceIndexes
+                                viewModel.updateRowDetail(for: sourceIndexes)
                             },
                             onContextMenu: { rows in
-                                makeExportContextMenu(snapshot: snapshot, selectedRows: rows)
+                                makeExportContextMenu(
+                                    snapshot: snapshot,
+                                    selectedRows: findFiltering
+                                        ? GridFind.sourceSelection(from: rows, sourceIndices: findSourceIndices)
+                                        : rows
+                                )
                             },
-                            selectedRows: selectedRowIndexes,
+                            selectedRows: findFiltering
+                                ? GridFind.visibleSelection(from: selectedRowIndexes, sourceIndices: findSourceIndices)
+                                : selectedRowIndexes,
                             onCellDoubleClick: { row, column in
+                                let sourceRow = findFiltering && findSourceIndices.indices.contains(row)
+                                    ? findSourceIndices[row]
+                                    : row
                                 let hasPrimaryKey = snapshot.columns.contains(where: \.isPrimaryKey)
                                 let readOnly = !viewModel.isCellEditingAllowed || !hasPrimaryKey
                                 presentCellInspector(
                                     snapshot: snapshot,
-                                    row: row,
+                                    row: sourceRow,
                                     column: column,
                                     readOnly: readOnly,
                                     readOnlyMessage: !viewModel.isCellEditingAllowed
@@ -1428,14 +1515,27 @@ public struct NativeShellView: View {
                                         : (hasPrimaryKey ? nil : "This table has no primary key, so editing is disabled.")
                                 )
                             },
-                            onCellContextMenu: { row, column, selectedRows in
-                                makeCellContextMenu(snapshot: snapshot, row: row, column: column, selectedRows: selectedRows)
+                            onCellContextMenu: { row, column, visibleSelected in
+                                let sourceRow = findFiltering && findSourceIndices.indices.contains(row)
+                                    ? findSourceIndices[row]
+                                    : row
+                                return makeCellContextMenu(
+                                    snapshot: snapshot,
+                                    row: sourceRow,
+                                    column: column,
+                                    selectedRows: findFiltering
+                                        ? GridFind.sourceSelection(from: visibleSelected, sourceIndices: findSourceIndices)
+                                        : visibleSelected
+                                )
                             },
                             diff: viewModel.snapshotDiff,
                             displayTextOverride: { column, cell in
                                 (timestampPlans[safe: column] ?? nil)?.render(cell)
                             },
-                            displayGeneration: viewModel.timestampDisplayGeneration
+                            displayGeneration: viewModel.timestampDisplayGeneration,
+                            findText: findFiltering ? findQuery : "",
+                            scrollToRow: findScrollTarget,
+                            scrollGeneration: gridFindScrollGeneration
                         )
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .accessibilityIdentifier("live-table-grid")
@@ -1443,6 +1543,34 @@ public struct NativeShellView: View {
                             if viewModel.isTableRefreshInFlight {
                                 RefreshProgressStrip()
                                     .transition(.opacity)
+                            }
+
+                            if gridFindVisible {
+                                GridFindPill(
+                                    text: $gridFindText,
+                                    countText: GridFind.countText(
+                                        current: gridFindMatchOffset,
+                                        total: findMatches.count,
+                                        query: gridFindText
+                                    ),
+                                    hasMatches: !findMatches.isEmpty,
+                                    onNext: {
+                                        moveGridFind(by: 1, matches: findMatches)
+                                    },
+                                    onPrevious: {
+                                        moveGridFind(by: -1, matches: findMatches)
+                                    },
+                                    onClear: {
+                                        gridFindText = ""
+                                        gridFindMatchOffset = 0
+                                    },
+                                    onClose: { closeGridFind() },
+                                    fieldFocused: $gridFindFieldFocused
+                                )
+                                .padding(.top, 8)
+                                .padding(.trailing, 12)
+                                .frame(maxWidth: .infinity, alignment: .trailing)
+                                .transition(.move(edge: .top).combined(with: .opacity))
                             }
                         }
                         .animation(Theme.Motion.quick, value: viewModel.isTableRefreshInFlight)
@@ -1470,6 +1598,25 @@ public struct NativeShellView: View {
                 }
                 .animation(Theme.Motion.standard, value: viewModel.retainedDataError)
                 .animation(Theme.Motion.standard, value: viewModel.rowDetailRowIndex)
+                .animation(Theme.Motion.quick, value: gridFindVisible)
+                .onChange(of: viewModel.gridFindRequestGeneration) { _, _ in
+                    gridFindVisible = true
+                    gridFindFieldFocused = true
+                }
+                .onChange(of: gridFindText) { _, _ in
+                    gridFindMatchOffset = 0
+                }
+                .onChange(of: viewModel.selectedTable?.id) { _, _ in
+                    // A new table gets a fresh lens; the pill stays where it
+                    // was so repeated investigations keep their placement.
+                    gridFindText = ""
+                    gridFindMatchOffset = 0
+                }
+                .onChange(of: viewModel.activeContextID) { _, _ in
+                    gridFindVisible = false
+                    gridFindText = ""
+                    gridFindMatchOffset = 0
+                }
             }
         case .loading:
             ContentUnavailableView("Loading table…", systemImage: "tablecells")
@@ -2469,6 +2616,106 @@ private struct TableFilterBar: View {
         guard !name.isEmpty,
               let column = columns.first(where: { $0.name == name }) else { return false }
         return TimestampFormatter.kind(ofColumnType: column.type) != nil
+    }
+}
+
+/// Floating in-page find pill (⌘F): a compact Safari-style control that sits
+/// over the grid's top-trailing corner instead of consuming a layout row.
+/// Extracted so the compiler can type-check it away from the giant shell.
+@MainActor
+private struct GridFindPill: View {
+    @Binding var text: String
+    let countText: String
+    let hasMatches: Bool
+    let onNext: () -> Void
+    let onPrevious: () -> Void
+    let onClear: () -> Void
+    let onClose: () -> Void
+    @FocusState.Binding var fieldFocused: Bool
+
+    private var hasQuery: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(Theme.accent)
+                .accessibilityHidden(true)
+            TextField("Find in page", text: $text)
+                .textFieldStyle(.plain)
+                .font(.callout)
+                .frame(minWidth: 140, idealWidth: 180, maxWidth: 240)
+                .focused($fieldFocused)
+                .onSubmit { onNext() }
+                .onExitCommand { onClose() }
+                .onKeyPress(.upArrow) {
+                    onPrevious()
+                    return .handled
+                }
+                .onKeyPress(.downArrow) {
+                    onNext()
+                    return .handled
+                }
+                .accessibilityIdentifier("grid-find-field")
+            if hasQuery {
+                Text(countText)
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(hasMatches ? .secondary : Theme.Status.danger)
+                    .accessibilityIdentifier("grid-find-count")
+                Button(action: onPrevious) {
+                    Image(systemName: "chevron.up")
+                        .font(.callout.weight(.semibold))
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .disabled(!hasMatches)
+                .help("Previous match")
+                .accessibilityIdentifier("grid-find-previous")
+                Button(action: onNext) {
+                    Image(systemName: "chevron.down")
+                        .font(.callout.weight(.semibold))
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .disabled(!hasMatches)
+                .help("Next match")
+                .accessibilityIdentifier("grid-find-next")
+                Button(action: onClear) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .help("Clear find")
+                .accessibilityIdentifier("grid-find-clear")
+            }
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.callout.weight(.semibold))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("Close find (Esc)")
+            .accessibilityIdentifier("grid-find-close")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(.quaternary, lineWidth: 0.5)
+        }
+        .shadow(color: .black.opacity(0.2), radius: 12, y: 4)
+        .accessibilityIdentifier("grid-find-pill")
     }
 }
 

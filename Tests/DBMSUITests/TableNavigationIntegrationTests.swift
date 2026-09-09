@@ -29,8 +29,8 @@ private final class NavigationBrowseRecorder: @unchecked Sendable {
     var lastRefresh: Bool? { lock.withLock { values.last?.refresh } }
 }
 
-/// Serves two databases so cross-tab scenarios avoid the focus-existing-tab
-/// shortcut that fires when the same database is chosen in a second tab.
+/// Serves two databases so cross-tab scenarios can pin each tab to a distinct
+/// database without interference.
 private struct NavigationFakeClient: ExplorerClient {
     let profile = ExplorerProfile(
         id: "profile-a", name: "Staging", host: "db.example.test", port: 3306,

@@ -20,15 +20,15 @@ enum TableSidebarMoveDirection {
 }
 
 enum TableSidebarKeyboardNavigation {
-    /// Returns the rows in the same order as the sidebar. Recent tables are
-    /// canonical when the search is empty; catalog duplicates are omitted so
-    /// each table has one keyboard target and one selection identity.
+    /// Returns the rows in the same order as the sidebar. Recent tables stay
+    /// pinned on top even while searching and are canonical: catalog
+    /// duplicates are omitted so each table has one keyboard target and one
+    /// selection identity.
     static func visibleTables(
         filteredTables: [ExplorerTable],
-        recentTables: [ExplorerTable],
-        searchText: String
+        recentTables: [ExplorerTable]
     ) -> [ExplorerTable] {
-        guard searchText.isEmpty, !recentTables.isEmpty else { return filteredTables }
+        guard !recentTables.isEmpty else { return filteredTables }
 
         var seen = Set<String>()
         return (recentTables + filteredTables).filter { seen.insert($0.id).inserted }

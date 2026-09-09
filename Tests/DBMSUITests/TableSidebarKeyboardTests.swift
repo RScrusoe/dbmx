@@ -134,21 +134,19 @@ final class TableSidebarKeyboardTests: XCTestCase {
         XCTAssertEqual(
             TableSidebarKeyboardNavigation.visibleTables(
                 filteredTables: [tables[0], tables[1], tables[2]],
-                recentTables: [tables[1], tables[1]],
-                searchText: ""
+                recentTables: [tables[1], tables[1]]
             ),
             [tables[1], tables[0], tables[2]]
         )
     }
 
-    func testSearchModeUsesFilteredCatalogOrderWithoutRecentRows() {
+    func testSearchModeKeepsRecentRowsPinnedOnTop() {
         XCTAssertEqual(
             TableSidebarKeyboardNavigation.visibleTables(
                 filteredTables: [tables[1]],
-                recentTables: [tables[2]],
-                searchText: "event"
+                recentTables: [tables[2]]
             ),
-            [tables[1]]
+            [tables[2], tables[1]]
         )
     }
 }

@@ -43,6 +43,23 @@ public struct TableGridSnapshot: Sendable, Equatable {
         self.loadedAt = snapshot.loadedAt
     }
 
+    /// A row-filtered projection of a live page (e.g. the in-page find lens).
+    /// Shares the source identity so the grid keeps its columns and widths;
+    /// the differing row count reads as a new rendered page upstream.
+    public init(
+        columns: [ExplorerColumn],
+        cells: [[ExplorerTableCell]],
+        sourceTable: ExplorerTable? = nil,
+        loadedAt: Date? = nil
+    ) {
+        precondition(!columns.isEmpty, "A table snapshot must contain a column")
+        assert(cells.allSatisfy { $0.count == columns.count }, "Every row must match the columns")
+        self.columns = columns
+        self.cells = cells
+        self.sourceTable = sourceTable
+        self.loadedAt = loadedAt
+    }
+
     /// O(1)-ish equivalence for the AppKit update path. SwiftUI re-delivers
     /// the same snapshot on every unrelated state change; comparing full cell
     /// matrices there costs O(cells) on the main thread. Live pages compare

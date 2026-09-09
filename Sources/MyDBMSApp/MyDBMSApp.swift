@@ -119,6 +119,12 @@ private struct ExplorerTabCommands: Commands {
             .keyboardShortcut("r", modifiers: .command)
             .disabled(actions?.canRefreshTable != true)
 
+            Button("Find in Page…") {
+                actions?.findInGrid()
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            .disabled(actions?.canFindInGrid != true)
+
             Divider()
 
             Button("Previous Table") {

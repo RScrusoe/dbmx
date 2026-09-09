@@ -1421,7 +1421,7 @@ final class ExplorerViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.selectedDatabase, secondDatabase)
     }
 
-    func testChoosingAlreadyOpenDatabaseFocusesExistingContext() async {
+    func testChoosingAlreadyOpenDatabaseLoadsItInTheCurrentTab() async {
         let client = makeClient()
         let viewModel = ExplorerViewModel(client: client)
         await viewModel.loadProfiles()
@@ -1430,14 +1430,49 @@ final class ExplorerViewModelTests: XCTestCase {
         await settle()
         let originalContextID = viewModel.activeContextID
 
+        // A second view of the same cluster/database is a normal debugging
+        // need, so choosing it from a new tab loads it there instead of
+        // stealing focus back to the existing tab.
         viewModel.addContext()
         XCTAssertEqual(viewModel.contexts.count, 2)
+        let secondContextID = viewModel.activeContextID
         viewModel.select(profile: client.savedProfile)
         viewModel.select(database: client.database)
 
-        XCTAssertEqual(viewModel.contexts.count, 1)
-        XCTAssertEqual(viewModel.activeContextID, originalContextID)
+        XCTAssertEqual(viewModel.contexts.count, 2)
+        XCTAssertEqual(viewModel.activeContextID, secondContextID)
+        XCTAssertNotEqual(viewModel.activeContextID, originalContextID)
         XCTAssertEqual(viewModel.selectedDatabase, client.database)
+    }
+
+    func testTabTitleShowsTableOnceSelected() async {
+        let client = makeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.savedProfile)
+        XCTAssertEqual(
+            viewModel.contexts[0].title(profiles: viewModel.profiles),
+            "\(client.savedProfile.name) · Choose database"
+        )
+        viewModel.select(database: client.database)
+        XCTAssertEqual(
+            viewModel.contexts[0].title(profiles: viewModel.profiles),
+            "\(client.savedProfile.name) · \(client.database.name)"
+        )
+        viewModel.select(table: client.table)
+        await settle()
+        XCTAssertEqual(
+            viewModel.contexts[0].title(profiles: viewModel.profiles),
+            "\(client.savedProfile.name) · \(client.database.name) › \(client.table.name)"
+        )
+    }
+
+    func testRequestGridFindBumpsTheFindGeneration() {
+        let viewModel = ExplorerViewModel(client: makeClient())
+        XCTAssertEqual(viewModel.gridFindRequestGeneration, 0)
+        viewModel.requestGridFind()
+        viewModel.requestGridFind()
+        XCTAssertEqual(viewModel.gridFindRequestGeneration, 2)
     }
 
     func testClosingLastContextLeavesOneUsableContext() async {

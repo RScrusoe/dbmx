@@ -329,7 +329,12 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
 
     public func title(profiles: [ExplorerProfile]) -> String {
         let profile = selectedProfileID.flatMap { id in profiles.first(where: { $0.id == id }) }
-        if let database = selectedDatabase, let profile { return "\(profile.name) · \(database.name)" }
+        if let database = selectedDatabase, let profile {
+            if let table = selectedTable {
+                return "\(profile.name) · \(database.name) › \(table.name)"
+            }
+            return "\(profile.name) · \(database.name)"
+        }
         if let database = selectedDatabase { return database.name }
         if let profile { return "\(profile.name) · Choose database" }
         return "New Tab"
@@ -1043,20 +1048,12 @@ public final class ExplorerViewModel: ObservableObject {
         activeContext.startDatabaseSearch(refresh: true)
     }
     public func select(database: ExplorerDatabase) {
-        if let existing = contexts.first(where: {
-            $0.id != activeContextID &&
-            $0.selectedProfileID == database.profileID &&
-            $0.selectedDatabase == database
-        }) {
-            // A just-added empty tab is transient. Selecting an already-open
-            // context focuses the existing tab instead of leaving a duplicate.
-            let transientID = activeContextID
-            if activeContext.selectedDatabase == nil, contexts.count > 1 {
-                closeContext(transientID)
-            }
-            activateContext(existing.id)
-            return
-        }
+        // Every tab is an independent context: selecting a database always
+        // loads it in the current tab, even when another tab already shows
+        // the same database. A second view of the same cluster/database is a
+        // normal debugging need (diff two tables side by side, keep a stable
+        // reference while drilling elsewhere); use ⌘D to duplicate instead
+        // when the table and session should carry over.
         resetActiveBrowse()
         let previousDatabase = activeContext.selectedDatabase
         activeContext.select(database: database)
@@ -1858,6 +1855,15 @@ public final class ExplorerViewModel: ObservableObject {
 
     public func toggleScratchpad() {
         isScratchpadPresented.toggle()
+    }
+
+    /// Generation counter for ⌘F "Find in Page" requests. The browse view
+    /// observes it to reveal and focus the floating find pill; the counter
+    /// (not a boolean) keeps repeated ⌘F presses refocusing the field.
+    @Published public private(set) var gridFindRequestGeneration = 0
+
+    public func requestGridFind() {
+        gridFindRequestGeneration &+= 1
     }
 
     /// Navigates back to a captured entry's table and, when the row's primary
