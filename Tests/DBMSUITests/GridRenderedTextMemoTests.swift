@@ -3,10 +3,10 @@ import AppKit
 import DBMSFFI
 import XCTest
 
-/// The grid's one-page rendered-text memo: bounded, single-entry, shared by
-/// cell display, width sampling, and find — and explicitly cleared on every
-/// navigation event. Never written to SQLite by construction (no persistence
-/// calls exist on the type).
+/// The grid's rendered-text memo: bounded LRU over recently seen pages,
+/// shared by cell display, width sampling, and find. Entries are keyed per
+/// page so tab switches back hit instead of rebuilding — and never written
+/// to SQLite by construction (no persistence calls exist on the type).
 final class GridRenderedTextMemoTests: XCTestCase {
     private func pageID(rowCount: Int, loadedAt: Date? = Date(timeIntervalSince1970: 1_000)) -> GridRenderedPageID {
         let source = ExplorerTableSnapshot(
@@ -45,18 +45,24 @@ final class GridRenderedTextMemoTests: XCTestCase {
         )
     }
 
-    func testSingleEntryIsReplacedNeverGrown() {
+    func testEntriesCoexistUpToCapacityThenEvictLRU() {
         let memo = GridRenderedTextMemo()
-        let first = pageID(rowCount: 3)
-        let second = pageID(rowCount: 2, loadedAt: Date(timeIntervalSince1970: 2_000))
-        memo.store([["a"], ["b"], ["c"]], pageID: first, generation: 0, plansSignature: "sig")
-        memo.store([["x"], ["y"]], pageID: second, generation: 0, plansSignature: "sig")
-        XCTAssertNil(memo.cached(pageID: first, generation: 0, plansSignature: "sig"))
-        XCTAssertEqual(memo.cached(pageID: second, generation: 0, plansSignature: "sig"), [["x"], ["y"]])
-        XCTAssertEqual(memo.entryRowCount, 2)
+        var ids: [GridRenderedPageID] = []
+        for seconds in 1...(GridRenderedTextMemo.maximumPages + 1) {
+            ids.append(pageID(rowCount: 2, loadedAt: Date(timeIntervalSince1970: TimeInterval(1_000 * seconds))))
+        }
+        for (index, id) in ids.enumerated() {
+            memo.store([["v\(index)"]], pageID: id, generation: 0, plansSignature: "sig")
+        }
+        // The least recently used page falls out; every newer page stays, so
+        // switching back across all live tabs hits.
+        XCTAssertNil(memo.cached(pageID: ids[0], generation: 0, plansSignature: "sig"))
+        for (index, id) in ids.enumerated().dropFirst() {
+            XCTAssertEqual(memo.cached(pageID: id, generation: 0, plansSignature: "sig"), [["v\(index)"]])
+        }
     }
 
-    func testOverBoundPageIsRefusedAndEvictsPreviousEntry() {
+    func testOverBoundPageIsRefusedWithoutDisturbingHeldPages() {
         let memo = GridRenderedTextMemo()
         let small = pageID(rowCount: 2)
         memo.store([["a"], ["b"]], pageID: small, generation: 0, plansSignature: "sig")
@@ -67,8 +73,9 @@ final class GridRenderedTextMemoTests: XCTestCase {
             generation: 0,
             plansSignature: "sig"
         )
-        XCTAssertFalse(memo.hasEntry)
-        XCTAssertEqual(memo.entryRowCount, 0)
+        XCTAssertTrue(memo.hasEntry)
+        XCTAssertEqual(memo.cached(pageID: small, generation: 0, plansSignature: "sig"), [["a"], ["b"]])
+        XCTAssertNil(memo.cached(pageID: big, generation: 0, plansSignature: "sig"))
     }
 
     func testClearDropsEntry() {
@@ -191,7 +198,7 @@ final class GridMemoCoordinatorTests: XCTestCase {
         XCTAssertEqual(cached, [["ADA"], ["GRACE"]])
     }
 
-    func testPageChangeClearsSharedMemo() throws {
+    func testPageChangeKeepsBothPagesCachedForSwitchingBack() throws {
         let memo = GridRenderedTextMemo()
         let first = liveGrid(rows: [["Ada"]], loadedAt: 1_000)
         let coordinator = TableGridView.Coordinator(
@@ -205,13 +212,26 @@ final class GridMemoCoordinatorTests: XCTestCase {
         )
         XCTAssertTrue(memo.hasEntry)
 
+        let second = liveGrid(rows: [["Ada"]], loadedAt: 2_000)
         coordinator.update(
-            snapshot: liveGrid(rows: [["Ada"]], loadedAt: 2_000),
+            snapshot: second,
             renderedTextMemo: memo,
             renderSignature: "sig",
             tableView: tableView
         )
-        XCTAssertFalse(memo.hasEntry)
+        _ = try XCTUnwrap(
+            coordinator.tableView(tableView, viewFor: tableView.tableColumns[0], row: 0) as? TableGridCellView
+        )
+        // Both pages stay cached under their own identities so switching
+        // tabs back never rebuilds the matrix on the main thread.
+        XCTAssertEqual(
+            memo.cached(pageID: GridRenderedPageID(snapshot: first), generation: 0, plansSignature: "sig"),
+            [["Ada"]]
+        )
+        XCTAssertEqual(
+            memo.cached(pageID: GridRenderedPageID(snapshot: second), generation: 0, plansSignature: "sig"),
+            [["Ada"]]
+        )
     }
 
     func testDataOnlyUpdateKeepsColumnIdentities() {

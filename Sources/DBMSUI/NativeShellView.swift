@@ -544,9 +544,12 @@ public struct NativeShellView: View {
             duplicateTab: { viewModel.duplicateActiveContext() },
             closeTab: { viewModel.closeActiveTab() },
             canCycleTabs: viewModel.canCycleContexts,
-            nextTab: { viewModel.activateNextContext() },
-            previousTab: { viewModel.activatePreviousContext() },
-            selectTab: { index in viewModel.activateContext(at: index) },
+            // The grid selection is cleared before the context swap so the
+            // new tab's grid never paints one frame with the previous tab's
+            // selection. The onChange backstops below stay as safety nets.
+            nextTab: { clearGridSelection(); viewModel.activateNextContext() },
+            previousTab: { clearGridSelection(); viewModel.activatePreviousContext() },
+            selectTab: { index in clearGridSelection(); viewModel.activateContext(at: index) },
             tabCount: viewModel.contexts.count,
             canRefreshTable: viewModel.selectedTable != nil,
             refreshTable: { viewModel.refreshTable() },
@@ -591,6 +594,7 @@ public struct NativeShellView: View {
                         isDropTarget: targetedContextID == context.id,
                         onSelect: {
                             isDatabaseChooserPresented = false
+                            clearGridSelection()
                             viewModel.activateContext(context.id)
                         },
                         onClose: {
@@ -1225,6 +1229,13 @@ public struct NativeShellView: View {
         }
     }
 
+    /// Clears the grid selection before a context/table swap lands, so the
+    /// incoming page never paints one frame with the outgoing selection.
+    /// Skipped when already empty so the swap costs no extra body evaluation.
+    private func clearGridSelection() {
+        if !selectedRowIndexes.isEmpty { selectedRowIndexes.removeAll() }
+    }
+
     private func tableRow(_ table: ExplorerTable) -> some View {
         let isSelected = table.id == viewModel.selectedTable?.id
         // Select the tapped table directly. Round-tripping through
@@ -1234,6 +1245,7 @@ public struct NativeShellView: View {
             if NSEvent.modifierFlags.contains(.command) {
                 viewModel.openTable(inNewTab: table)
             } else {
+                clearGridSelection()
                 viewModel.select(table: table)
             }
         } label: {
@@ -1292,6 +1304,7 @@ public struct NativeShellView: View {
         if NSEvent.modifierFlags.contains(.command) {
             viewModel.openTable(inNewTab: table)
         } else {
+            clearGridSelection()
             viewModel.select(table: table)
         }
         highlightedTableID = nil
@@ -1645,17 +1658,16 @@ public struct NativeShellView: View {
                 .onChange(of: viewModel.selectedTable?.id) { _, _ in
                     // A new table gets a fresh lens; the pill stays where it
                     // was so repeated investigations keep their placement.
-                    // The memo holds one page only, so it is dropped too.
+                    // The memo is keyed per page, so entries for other tables
+                    // stay cached for fast switching back.
                     gridFindText = ""
                     gridFindMatchOffset = 0
-                    gridRenderedMemo.clear()
                     cancelGridFindCompute()
                 }
                 .onChange(of: viewModel.activeContextID) { _, _ in
                     gridFindVisible = false
                     gridFindText = ""
                     gridFindMatchOffset = 0
-                    gridRenderedMemo.clear()
                     cancelGridFindCompute()
                 }
             }

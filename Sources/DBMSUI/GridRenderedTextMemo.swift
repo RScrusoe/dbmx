@@ -49,7 +49,7 @@ public struct TimestampDisplayPlan: Sendable {
 /// Identity of one rendered grid page for the memo below. A row-filtered find
 /// lens shares the source page but renders a different row set, so it carries
 /// a different identity and never collides with the full-page entry.
-public struct GridRenderedPageID: Sendable, Equatable {
+public struct GridRenderedPageID: Sendable, Equatable, Hashable {
     public let loadedAt: Date?
     public let tableID: String?
     public let columnsSignature: String
@@ -63,31 +63,40 @@ public struct GridRenderedPageID: Sendable, Equatable {
     }
 }
 
-/// One bounded rendered-string matrix shared by the grid's cell renderer, the
-/// column-width sampler, and the background find pass.
+/// One bounded rendered-string matrix per recently seen page, shared by the
+/// grid's cell renderer, the column-width sampler, and the background find
+/// pass.
 ///
 /// Without this, a timestamp-heavy page renders every cell up to three times
 /// per install (cell render, width sampling, find matrix), and relative-mode
 /// labels are never memoized anywhere. With it, the first consumer builds the
 /// matrix once and the rest read it.
 ///
-/// Bounds and lifetime: exactly one page entry (`maxRows` rows), replaced —
-/// never grown — on every store, refused when the page exceeds `maxRows`
-/// (callers fall back to direct per-cell rendering), and explicitly cleared on
-/// page change, table switch, tab switch, and snapshot replacement. Nothing
-/// here is written to SQLite.
+/// Bounds and lifetime: at most `maximumPages` page entries (`maxRows` rows
+/// each), evicted least-recently-used first — never grown — refused when a
+/// page exceeds `maxRows` (callers fall back to direct per-cell rendering).
+/// Entries are keyed by page, generation, and plan set, so switching tabs
+/// between already-seen pages hits instead of rebuilding on the main thread.
+/// Nothing here is written to SQLite.
 public final class GridRenderedTextMemo: @unchecked Sendable {
     public static let maxRows = 200
+    /// Covers every context tab, so revisits never rebuild while memory stays
+    /// bounded to a handful of small string matrices.
+    static let maximumPages = 8
 
-    private struct Entry: Sendable {
+    private struct Key: Hashable {
         let pageID: GridRenderedPageID
         let generation: Int
         let plansSignature: String
+    }
+
+    private struct Entry: Sendable {
         let matrix: [[String]]
     }
 
     private let lock = NSLock()
-    private var entry: Entry?
+    private var entries: [Key: Entry] = [:]
+    private var recency: [Key] = []
 
     public init() {}
 
@@ -100,17 +109,15 @@ public final class GridRenderedTextMemo: @unchecked Sendable {
     ) -> [[String]]? {
         lock.lock()
         defer { lock.unlock() }
-        guard let entry,
-              entry.pageID == pageID,
-              entry.generation == generation,
-              entry.plansSignature == plansSignature
-        else { return nil }
+        let key = Key(pageID: pageID, generation: generation, plansSignature: plansSignature)
+        guard let entry = entries[key] else { return nil }
+        touch(key)
         return entry.matrix
     }
 
-    /// Stores one page matrix, evicting whatever was held. Pages larger than
-    /// `maxRows` are refused and evict the previous entry so a huge page can
-    /// never pin memory behind a stale small one.
+    /// Stores one page matrix, evicting the least recently used page when
+    /// over capacity. Pages larger than `maxRows` are refused and never
+    /// disturb the pages already held.
     public func store(
         _ matrix: [[String]],
         pageID: GridRenderedPageID,
@@ -119,11 +126,15 @@ public final class GridRenderedTextMemo: @unchecked Sendable {
     ) {
         lock.lock()
         defer { lock.unlock() }
+        let key = Key(pageID: pageID, generation: generation, plansSignature: plansSignature)
         guard pageID.rowCount <= Self.maxRows, matrix.count <= Self.maxRows else {
-            entry = nil
             return
         }
-        entry = Entry(pageID: pageID, generation: generation, plansSignature: plansSignature, matrix: matrix)
+        entries[key] = Entry(matrix: matrix)
+        touch(key)
+        while recency.count > Self.maximumPages {
+            entries.removeValue(forKey: recency.removeLast())
+        }
     }
 
     /// Builds the matrix with `produce` on a miss, stores it, and returns it.
@@ -142,23 +153,30 @@ public final class GridRenderedTextMemo: @unchecked Sendable {
         return matrix
     }
 
-    /// Drops the held page. Called on page change, table switch, tab switch,
-    /// and snapshot replacement.
+    /// Drops every held page. Kept for memory-pressure paths; navigation
+    /// itself no longer clears because entries are keyed per page.
     public func clear() {
         lock.lock()
         defer { lock.unlock() }
-        entry = nil
+        entries.removeAll()
+        recency.removeAll()
     }
 
     var hasEntry: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return entry != nil
+        return !entries.isEmpty
     }
 
     var entryRowCount: Int {
         lock.lock()
         defer { lock.unlock() }
-        return entry?.matrix.count ?? 0
+        guard let key = recency.first, let entry = entries[key] else { return 0 }
+        return entry.matrix.count
+    }
+
+    private func touch(_ key: Key) {
+        recency.removeAll { $0 == key }
+        recency.insert(key, at: 0)
     }
 }

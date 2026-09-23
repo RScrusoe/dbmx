@@ -276,6 +276,13 @@ public struct TableGridView: NSViewRepresentable {
         private var lastSeenDisplayGeneration = 0
         private var selectionCallbackGeneration = 0
         private var selectionCallbackTask: Task<Void, Never>?
+        /// True while the coordinator itself is driving the AppKit selection
+        /// (page/table swaps, SwiftUI state restores). Delegate echoes fired
+        /// from those programmatic changes are ignored so a transient
+        /// AppKit selection can never flash through SwiftUI state and back:
+        /// previously that round trip painted one frame of highlight on the
+        /// new page and then removed it.
+        private var isApplyingProgrammaticSelection = false
         private var selectedRows: IndexSet
         private var findText: String = ""
         private var lastSeenFindText: String = ""
@@ -575,6 +582,20 @@ public struct TableGridView: NSViewRepresentable {
             if changed { saveWidths(from: tableView) }
         }
 
+        /// Drives the AppKit selection without letting its delegate echo reach
+        /// SwiftUI state. `allowsEmptySelection` stays `false` for user
+        /// gestures (clicking empty space never clears), but a programmatic
+        /// empty selection must stick instead of being reinterpreted, so the
+        /// flag is lifted only for the duration of the call.
+        private func applyProgrammaticSelection(_ selection: IndexSet, on tableView: NSTableView) {
+            isApplyingProgrammaticSelection = true
+            defer { isApplyingProgrammaticSelection = false }
+            let previousAllowsEmptySelection = tableView.allowsEmptySelection
+            tableView.allowsEmptySelection = true
+            tableView.selectRowIndexes(selection, byExtendingSelection: false)
+            tableView.allowsEmptySelection = previousAllowsEmptySelection
+        }
+
         /// Repaints only the rows AppKit currently shows. Used for
         /// highlight-only changes (find text) where the row set is provably
         /// identical; anything else keeps the full reloadData path. A table
@@ -636,6 +657,10 @@ public struct TableGridView: NSViewRepresentable {
 
         public func tableViewSelectionDidChange(_ notification: Notification) {
             guard let tableView = notification.object as? NSTableView else { return }
+            // Programmatic selection changes below drive AppKit directly and
+            // report back explicitly. Their delegate echo carries a transient
+            // selection that must never reach SwiftUI state.
+            guard !isApplyingProgrammaticSelection else { return }
 
             // Do not mutate SwiftUI state synchronously while AppKit is still
             // processing mouseDown/mouseUp. That re-entrant update can cause
@@ -783,11 +808,10 @@ public struct TableGridView: NSViewRepresentable {
             self.renderSignature = renderSignature
             let displayGenerationChanged = displayGeneration != lastSeenDisplayGeneration
             lastSeenDisplayGeneration = displayGeneration
-            if snapshotChanged {
-                // A new page invalidates the shared one-page matrix; the next
-                // consumer rebuilds it under the new identity.
-                renderedTextMemo?.clear()
-            }
+            // The rendered-text memo is keyed per page, so a new snapshot
+            // needs no invalidation: its matrix builds once under the new
+            // identity while previously seen pages stay cached for tab
+            // switches back.
             let findTextChanged = findText != lastSeenFindText
             lastSeenFindText = findText
             self.findText = findText
@@ -799,8 +823,14 @@ public struct TableGridView: NSViewRepresentable {
                 selectionCallbackTask?.cancel()
                 // Row indexes are page-local. Never carry a selection from a
                 // previous page/table into export actions for the new page.
-                tableView.deselectAll(nil)
-                onSelectionChange(IndexSet())
+                // The empty selection is applied with the echo suppressed so
+                // AppKit's transient selection can never round-trip through
+                // SwiftUI state and flash one frame of highlight. The owner
+                // is only notified when clamping changed what it passed, so
+                // a tab switch restoring an already-empty selection costs no
+                // extra body evaluation mid-update.
+                applyProgrammaticSelection(IndexSet(), on: tableView)
+                if selectedRows.count > 0 { onSelectionChange(IndexSet()) }
                 tableView.reloadData()
             } else if findTextChanged {
                 // Highlight-only change: the row set is identical, so only
@@ -808,14 +838,14 @@ public struct TableGridView: NSViewRepresentable {
                 // authoritative selection restored instead of cleared.
                 reloadVisibleRows(on: tableView)
                 let validRows = IndexSet(selectedRows.filter { $0 < snapshot.cells.count })
-                tableView.selectRowIndexes(validRows, byExtendingSelection: false)
+                applyProgrammaticSelection(validRows, on: tableView)
             } else if tableView.selectedRowIndexes != selectedRows {
                 // A SwiftUI state update can recreate or refresh the
                 // representable during the same mouse gesture. Restore the
                 // authoritative selection after that update so mouse-up does
                 // not visually clear a valid single/range/multi selection.
                 let validRows = IndexSet(selectedRows.filter { $0 < snapshot.cells.count })
-                tableView.selectRowIndexes(validRows, byExtendingSelection: false)
+                applyProgrammaticSelection(validRows, on: tableView)
             }
             if scrollGeneration != lastAppliedScrollGeneration {
                 lastAppliedScrollGeneration = scrollGeneration

@@ -81,7 +81,7 @@ public enum ExplorerRowCountState: Equatable, Sendable {
 ///
 /// Offset, page size, and sort are intentionally excluded: they change the
 /// displayed page but not how many rows match, so paging must not re-count.
-struct RowCountKey: Equatable {
+struct RowCountKey: Equatable, Hashable {
     let table: ExplorerTable
     let filters: [ExplorerTableFilter]
 }

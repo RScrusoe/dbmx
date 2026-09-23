@@ -837,19 +837,36 @@ public final class ExplorerViewModel: ObservableObject {
 
     public func activateContext(_ id: UUID) {
         guard id != activeContextID, contexts.contains(where: { $0.id == id }) else { return }
+        // Fast tab switch: the destination tab's retained page, browse
+        // controls, and row count are all restored synchronously from the
+        // UI-owned caches, so the grid paints the right table in the same
+        // runloop without passing through `.idle`/`.loading`. The old path
+        // went through `resetActiveBrowse` (which published `selectedTable =
+        // nil` plus a full browse-controls reset) and then re-published the
+        // destination values, doubling every body evaluation and flashing
+        // stale selection through the new tab's grid for one frame.
+        pageTask?.cancel()
+        overviewTask?.cancel()
+        cellUpdateGeneration &+= 1
+        if cellEditState != .idle { cellEditState = .idle }
+        refreshStripGeneration &+= 1
+        refreshStripShownAt = nil
+        if isTableRefreshInFlight { isTableRefreshInFlight = false }
+        if retainedDataError != nil { retainedDataError = nil }
+        resetRowDetailState()
+        if tableOverviewState != .idle { tableOverviewState = .idle }
+        lastBrowseAttempt = nil
         activeContextID = id
-        // Keep the currently rendered page installed until the destination
-        // tab's page can be restored synchronously from its own UI cache.
-        // `resetActiveBrowse` would publish `.idle` here and create a visible
-        // blank/loading frame between two cached tab views.
-        resetActiveBrowse(preservingTableState: true)
         observeActiveContext()
-        if activeContext.selectedTable == nil {
-            tableState = .idle
+        guard let table = activeContext.selectedTable, table.database == activeContext.selectedDatabase else {
+            if selectedTable != nil { selectedTable = nil }
+            if tableState != .idle { tableState = .idle }
             invalidateRowCount()
-        } else {
-            restoreActiveTable()
+            return
         }
+        if selectedTable != table { selectedTable = table }
+        noteVisibleTableChange(to: table)
+        loadTableSession(table: table)
     }
 
     /// Activates a tab by its visible left-to-right position. Keyboard
@@ -3406,6 +3423,10 @@ public final class ExplorerViewModel: ObservableObject {
 
     private var rowCountTask: Task<Void, Never>?
     private var countedRowCountKey: RowCountKey?
+    /// Per filtered-set estimate cache so tab switches restore the footer
+    /// synchronously instead of re-running EXPLAIN and flashing a pending
+    /// state for a value already seen this session.
+    private var cachedRowCounts: [RowCountKey: ExplorerRowCount] = [:]
     private var exactRowCountTask: Task<Void, Never>?
     private var exactCountedRowCountKey: RowCountKey?
     /// True while the user's explicit "Get exact count" request is in flight.
@@ -3423,6 +3444,18 @@ public final class ExplorerViewModel: ObservableObject {
     private func refreshRowCount(table: ExplorerTable, request: ExplorerTableBrowseRequest) {
         let key = RowCountKey(table: table, filters: request.filters)
         if key == countedRowCountKey, case .available = rowCountState { return }
+        // A tab revisit already knows this filtered set's estimate. Restore
+        // it synchronously so the footer never flashes pending for a value
+        // already seen, and skip the EXPLAIN round trip entirely.
+        if let cached = cachedRowCounts[key] {
+            rowCountTask?.cancel()
+            cancelExactRowCount()
+            countedRowCountKey = key
+            if rowCountState != .available(cached) {
+                rowCountState = .available(cached)
+            }
+            return
+        }
 
         rowCountTask?.cancel()
         cancelExactRowCount()
@@ -3434,6 +3467,9 @@ public final class ExplorerViewModel: ObservableObject {
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self, self.countedRowCountKey == key else { return }
+                if let outcome {
+                    self.cachedRowCounts[key] = outcome
+                }
                 self.rowCountState = outcome.map { .available($0) } ?? .unavailable
             }
         }
@@ -3601,7 +3637,7 @@ public final class ExplorerViewModel: ObservableObject {
 
     private func restoreActiveTable() {
         guard let table = activeContext.selectedTable, table.database == activeContext.selectedDatabase else { return }
-        selectedTable = table
+        if selectedTable != table { selectedTable = table }
         noteVisibleTableChange(to: table)
         loadTableSession(table: table)
     }
@@ -3639,6 +3675,11 @@ public final class ExplorerViewModel: ObservableObject {
             // There is no UI-owned page for this tab. Replace any page left
             // by the previous tab immediately so it cannot be mistaken for
             // the destination table while the async restore/fetch runs.
+            // Browse controls are reset here (not on the retained fast path)
+            // so a first-open tab never inherits the previous tab's filters.
+            previousPageForDiff = nil
+            clearDiffHighlighting()
+            resetBrowseControls()
             tableState = .loading
         }
         let retainedRequest = locallyRetained?.request
@@ -3730,12 +3771,17 @@ public final class ExplorerViewModel: ObservableObject {
     }
 
     private func restoreBrowseControls(from request: ExplorerTableBrowseRequest) {
-        browsePageSize = request.pageSize
-        sortColumn = request.sort?.column ?? ""
-        sortDirection = request.sort?.direction ?? .ascending
-        sortScope = .database
+        // Tab switches reinstall the destination tab's request synchronously.
+        // Every redundant publish re-evaluates the filter bar, toolbar, and
+        // grid body, so values that already match are left untouched.
+        if browsePageSize != request.pageSize { browsePageSize = request.pageSize }
+        let sortColumnValue = request.sort?.column ?? ""
+        if sortColumn != sortColumnValue { sortColumn = sortColumnValue }
+        let sortDirectionValue = request.sort?.direction ?? .ascending
+        if sortDirection != sortDirectionValue { sortDirection = sortDirectionValue }
+        if sortScope != .database { sortScope = .database }
         localSortOriginalCells = nil
-        activeFilters = request.filters
+        if activeFilters != request.filters { activeFilters = request.filters }
         // Reinstalling identical rows with fresh ids destroys the focused
         // value editor and drops keyboard focus, which breaks copy → switch
         // table → paste. Revisits routinely reinstall twice (retained snapshot
@@ -3759,7 +3805,7 @@ public final class ExplorerViewModel: ObservableObject {
             filterRows = rebuilt
             selectedFilterRowID = autoSelectableFilterRowID
         }
-        filterValidationMessage = nil
+        if filterValidationMessage != nil { filterValidationMessage = nil }
         syncAutoRefreshFilterHold()
     }
 
@@ -3828,9 +3874,11 @@ public final class ExplorerViewModel: ObservableObject {
 
     /// Highlighting is purely visual and never survives a control change.
     /// The generation bump keeps an in-flight diff from repainting afterwards.
+    /// The publish is skipped when there is nothing to clear so tab switches
+    /// between unhighlighted pages cost no body evaluation.
     private func clearDiffHighlighting() {
         snapshotDiffGeneration &+= 1
-        snapshotDiff = nil
+        if snapshotDiff != nil { snapshotDiff = nil }
     }
 
     private var defaultFilterRows: [ExplorerFilterRow] {
