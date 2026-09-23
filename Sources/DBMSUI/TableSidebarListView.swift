@@ -1,0 +1,124 @@
+import DBMSFFI
+import SwiftUI
+
+enum TableSidebarFocus: Hashable {
+    case search
+    case list
+}
+
+/// Compared inputs of `TableSidebarListView`. Equality is synthesized, so every
+/// field added here automatically participates in the render-skip check below.
+struct TableSidebarListInputs: Equatable {
+    let filteredTables: [ExplorerTable]
+    let recentTables: [ExplorerTable]
+    let selectedTableID: String?
+    let highlightedTableID: String?
+    let isListFocused: Bool
+}
+
+/// The sidebar's table list, isolated behind value-type inputs.
+///
+/// Reconciling thousands of sidebar rows costs ~1s with a full catalog, and
+/// the shell used to pay it on every publish — including each filter
+/// keystroke. The parent applies `.equatable()`, so this subtree re-renders
+/// only when its catalog, selection, highlight, or focus actually changes.
+/// Action closures and the focus binding are stable storage owned by the
+/// parent and deliberately excluded from equality.
+///
+/// The struct itself is nonisolated so `==` never crosses actor boundaries;
+/// rendering still happens on the main actor through `body`, which is where
+/// the main-actor-bound callbacks run.
+struct TableSidebarListView: View, Equatable {
+    let inputs: TableSidebarListInputs
+    var focusedTableRegion: FocusState<TableSidebarFocus?>.Binding
+    let onSelect: @MainActor (ExplorerTable) -> Void
+    let onCommitHighlighted: @MainActor () -> Void
+    let onCopyCreateTableSQL: @MainActor (ExplorerTable) -> Void
+    let onBeginCompleteExport: @MainActor (ExplorerTable, CompleteTableExportFormat) -> Void
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.inputs == rhs.inputs }
+
+    /// The catalog rows outside Recent. Recent is the canonical visible row;
+    /// rendering a table twice would paint two selections for one table.
+    private var catalogRowsExcludingRecent: [ExplorerTable] {
+        let recentIDs = Set(inputs.recentTables.map(\.id))
+        return inputs.filteredTables.filter { !recentIDs.contains($0.id) }
+    }
+
+    private var keyboardTables: [ExplorerTable] {
+        TableSidebarKeyboardNavigation.visibleTables(
+            filteredTables: inputs.filteredTables,
+            recentTables: inputs.recentTables
+        )
+    }
+
+    var body: some View {
+        List {
+            if !inputs.recentTables.isEmpty {
+                Section("Recent") {
+                    ForEach(inputs.recentTables) { table in
+                        tableRow(table)
+                            .id(table.id)
+                    }
+                }
+                Section("All Tables") {
+                    ForEach(catalogRowsExcludingRecent) { table in
+                        tableRow(table)
+                            .id(table.id)
+                    }
+                }
+            } else {
+                ForEach(inputs.filteredTables) { table in
+                    tableRow(table)
+                        .id(table.id)
+                }
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(.clear)
+        .focusable()
+        .focused(focusedTableRegion, equals: .list)
+        .onKeyPress(.return) {
+            guard inputs.isListFocused else { return .ignored }
+            onCommitHighlighted()
+            return .handled
+        }
+        .accessibilityIdentifier("table-list")
+    }
+
+    private func tableRow(_ table: ExplorerTable) -> some View {
+        let isSelected = table.id == inputs.selectedTableID
+        return Button {
+            onSelect(table)
+        } label: {
+            HStack(spacing: 8) {
+                Label(table.name, systemImage: "tablecells")
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, 1)
+        .selectableRow(isSelected ? .selected : (inputs.highlightedTableID == table.id ? .preview : .none))
+        .accessibilityIdentifier("table-\(table.id)")
+        .help("⌘-click to open in a new tab")
+        .contextMenu {
+            Section("Table definition") {
+                Button("Copy CREATE TABLE SQL") {
+                    onCopyCreateTableSQL(table)
+                }
+                .accessibilityIdentifier("copy-create-table-sql-\(table.id)")
+            }
+            Divider()
+            Section("Full table export") {
+                ForEach(CompleteTableExportFormat.allCases) { format in
+                    Button("Export \(format.title)…") {
+                        onBeginCompleteExport(table, format)
+                    }
+                }
+            }
+        }
+    }
+}

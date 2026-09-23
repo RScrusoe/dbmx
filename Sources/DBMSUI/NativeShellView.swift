@@ -1173,48 +1173,33 @@ public struct NativeShellView: View {
                     // Row buttons own mouse activation. Keeping List selection
                     // here makes the first click a selection gesture on some
                     // AppKit paths instead of opening the table.
+                    // The list reconciles thousands of rows, so it lives in
+                    // an equatable child: unrelated shell publishes (filter
+                    // keystrokes, row counts) skip it entirely instead of
+                    // re-reconciling every row per character.
                     ScrollViewReader { proxy in
-                        List {
-                            if !viewModel.recentTables.isEmpty {
-                                // Recents stay pinned on top even while
-                                // searching: the working set remains one
-                                // glance away regardless of the query.
-                                Section("Recent") {
-                                    ForEach(viewModel.recentTables) { table in
-                                        tableRow(table)
-                                            .id(table.id)
-                                    }
+                        TableSidebarListView(
+                            inputs: TableSidebarListInputs(
+                                filteredTables: viewModel.filteredTables,
+                                recentTables: viewModel.recentTables,
+                                selectedTableID: viewModel.selectedTable?.id,
+                                highlightedTableID: highlightedTableID,
+                                isListFocused: focusedTableRegion == .list
+                            ),
+                            focusedTableRegion: $focusedTableRegion,
+                            onSelect: { table in
+                                if NSEvent.modifierFlags.contains(.command) {
+                                    viewModel.openTable(inNewTab: table)
+                                } else {
+                                    clearGridSelection()
+                                    viewModel.select(table: table)
                                 }
-                                Section("All Tables") {
-                                    // A table can belong to both collections, but
-                                    // rendering it twice gives SwiftUI two rows
-                                    // with the same selection tag and highlights
-                                    // both rows. Recent is the canonical visible
-                                    // row; the catalog section contains only the
-                                    // remaining tables.
-                                    ForEach(tableCatalogRowsExcludingRecent) { table in
-                                        tableRow(table)
-                                            .id(table.id)
-                                    }
-                                }
-                            } else {
-                                ForEach(viewModel.filteredTables) { table in
-                                    tableRow(table)
-                                        .id(table.id)
-                                }
-                            }
-                        }
-                        .listStyle(.plain)
-                        .scrollContentBackground(.hidden)
-                        .background(.clear)
-                        .focusable()
-                        .focused($focusedTableRegion, equals: .list)
-                        .onKeyPress(.return) {
-                            guard focusedTableRegion == .list else { return .ignored }
-                            commitHighlightedTable()
-                            return .handled
-                        }
-                        .accessibilityIdentifier("table-list")
+                            },
+                            onCommitHighlighted: { commitHighlightedTable() },
+                            onCopyCreateTableSQL: { copyCreateTableSQL(table: $0) },
+                            onBeginCompleteExport: { beginCompleteTableExport(table: $0, format: $1) }
+                        )
+                        .equatable()
                         .onChange(of: viewModel.tableSearchText) { _, _ in
                             // Filtering shrinks the list under the current
                             // scroll offset, which strands the viewport in
@@ -1234,47 +1219,6 @@ public struct NativeShellView: View {
     /// Skipped when already empty so the swap costs no extra body evaluation.
     private func clearGridSelection() {
         if !selectedRowIndexes.isEmpty { selectedRowIndexes.removeAll() }
-    }
-
-    private func tableRow(_ table: ExplorerTable) -> some View {
-        let isSelected = table.id == viewModel.selectedTable?.id
-        // Select the tapped table directly. Round-tripping through
-        // highlightedTableID costs two extra renders plus a linear lookup per
-        // click; the highlight path stays for keyboard Return only.
-        return Button {
-            if NSEvent.modifierFlags.contains(.command) {
-                viewModel.openTable(inNewTab: table)
-            } else {
-                clearGridSelection()
-                viewModel.select(table: table)
-            }
-        } label: {
-            HStack(spacing: 8) {
-                Label(table.name, systemImage: "tablecells")
-                Spacer(minLength: 0)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.vertical, 1)
-        .selectableRow(
-            isSelected ? .selected : (highlightedTableID == table.id ? .preview : .none)
-        )
-        .accessibilityIdentifier("table-\(table.id)")
-        .help("⌘-click to open in a new tab")
-        .contextMenu {
-            copyCreateTableSQLSection(for: table)
-            Divider()
-            completeTableExportSection(for: table)
-        }
-    }
-
-    private var tableCatalogRowsExcludingRecent: [ExplorerTable] {
-        Self.catalogRowsExcludingRecent(
-            allTables: viewModel.filteredTables,
-            recentTables: viewModel.recentTables
-        )
     }
 
     private var keyboardTables: [ExplorerTable] {
@@ -2820,6 +2764,9 @@ private struct FilterRowView: View {
     let operators: [ExplorerTableFilterOperator]
     let showsUTCNote: Bool
     @FocusState.Binding var focusedFilterRowID: UUID?
+    /// In-progress value text. Keystrokes stay here without publishing so
+    /// typing never invalidates the shell; see `commitDrafts`.
+    @State private var textDraft = FilterRowTextDraft()
 
     private var isSelected: Bool { viewModel.selectedFilterRowID == row.id }
 
@@ -2898,35 +2845,66 @@ private struct FilterRowView: View {
         if row.operator.requiresValue {
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                 HStack(spacing: Theme.Space.xs + 2) {
+                    // Value text edits stay in local draft state: publishing
+                    // every keystroke to the view model invalidates the whole
+                    // shell, which reconciles the thousand-row sidebar list
+                    // per character and makes typing lag. Commit points flush
+                    // once through the normal setters, so committed state is
+                    // identical to per-keystroke publishing.
                     TextField(row.operator == .inList || row.operator == .notInList ? "Values, comma-separated" : row.operator.requiresSecondValue ? "From" : "Value", text: Binding(
-                        get: { row.value },
-                        set: { viewModel.setFilterRowValue(row.id, value: $0) }
+                        get: { textDraft.displayValue(committed: row.value) },
+                        set: { textDraft.value = $0 }
                     ))
                     .textFieldStyle(.roundedBorder)
                     .focused($focusedFilterRowID, equals: row.id)
-                    .onSubmit { viewModel.applyFilters() }
+                    .onSubmit { commitDrafts(); viewModel.applyFilters() }
 
                     if row.operator.requiresSecondValue {
                         TextField("To", text: Binding(
-                            get: { row.secondValue },
-                            set: { viewModel.setFilterRowSecondValue(row.id, value: $0) }
+                            get: { textDraft.displaySecondValue(committed: row.secondValue) },
+                            set: { textDraft.secondValue = $0 }
                         ))
                         .textFieldStyle(.roundedBorder)
-                        .onSubmit { viewModel.applyFilters() }
+                        .onSubmit { commitDrafts(); viewModel.applyFilters() }
                     }
                 }
-                if showsUTCNote, !row.value.isEmpty {
+                if showsUTCNote, !textDraft.displayValue(committed: row.value).isEmpty {
                     Text("Entered in local time · applied as UTC")
                         .font(Theme.Typography.caption)
                         .foregroundStyle(.secondary)
                 }
             }
             .frame(minWidth: 150, maxWidth: .infinity)
+            .onChange(of: focusedFilterRowID) { old, new in
+                // Clicking Apply or another control resigns focus first, so a
+                // focus-loss flush lands before that control's action runs.
+                if old == row.id, new != row.id { commitDrafts() }
+            }
+            .onChange(of: row.value) { _, _ in
+                // A committed change underneath (column/operator reset, Apply
+                // reinstall, clear) discards any draft showing stale text. A
+                // commit echo carries the just-flushed text, which takeCommit
+                // already cleared.
+                textDraft.value = nil
+            }
+            .onChange(of: row.secondValue) { _, _ in
+                textDraft.secondValue = nil
+            }
         } else {
             Text("No value")
                 .font(Theme.Typography.secondary)
                 .foregroundStyle(.tertiary)
                 .frame(minWidth: 150, maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// Flushes an in-progress text edit through the normal setters. No-op
+    /// without changes, so focus tours that never typed cost nothing.
+    private func commitDrafts() {
+        guard let commit = textDraft.takeCommit(row: row) else { return }
+        if commit.value != row.value { viewModel.setFilterRowValue(row.id, value: commit.value) }
+        if commit.secondValue != row.secondValue {
+            viewModel.setFilterRowSecondValue(row.id, value: commit.secondValue)
         }
     }
 
@@ -3184,11 +3162,6 @@ struct DatabaseChooserView: View {
 }
 
 private enum DatabaseChooserFocus: Hashable {
-    case search
-    case list
-}
-
-private enum TableSidebarFocus: Hashable {
     case search
     case list
 }
