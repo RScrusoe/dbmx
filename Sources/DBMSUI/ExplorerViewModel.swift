@@ -358,6 +358,26 @@ public struct ExplorerFilterRow: Identifiable, Sendable, Equatable {
     public var value: String
     public var secondValue: String
 
+    /// Row identity ignoring the focus/selection UUID, so reinstalls of
+    /// identical rows can keep the existing editors (and keyboard focus).
+    struct ContentKey: Equatable {
+        let isEnabled: Bool
+        let column: String
+        let `operator`: ExplorerTableFilterOperator
+        let value: String
+        let secondValue: String
+    }
+
+    var contentKey: ContentKey {
+        ContentKey(
+            isEnabled: isEnabled,
+            column: column,
+            operator: self.operator,
+            value: value,
+            secondValue: secondValue
+        )
+    }
+
     public init(
         id: UUID = UUID(),
         isEnabled: Bool = false,
@@ -451,8 +471,23 @@ public final class ExplorerViewModel: ObservableObject {
     @Published public private(set) var autoRefreshCycleStartedAt: Date?
     @Published public var isWindowVisible = true {
         didSet {
-            guard autoRefresh.isWindowVisible != isWindowVisible else { return }
-            setAutoRefresh { $0.isWindowVisible = self.isWindowVisible }
+            // Backgrounding stamps the grace window (ticks keep firing for 5
+            // minutes); foregrounding clears it. Redundant assignments publish
+            // via @Published but must not churn autoRefresh.
+            if isWindowVisible {
+                guard !autoRefresh.isWindowVisible || autoRefresh.backgroundedSince != nil else { return }
+                setAutoRefresh {
+                    $0.isWindowVisible = true
+                    $0.backgroundedSince = nil
+                }
+            } else {
+                guard autoRefresh.isWindowVisible else { return }
+                setAutoRefresh {
+                    $0.isWindowVisible = false
+                    $0.backgroundedSince = .now
+                }
+                requestUsageCleanupIfIdle()
+            }
         }
     }
     @Published public var isCellEditorPresentedForAutoRefresh = false {
@@ -466,6 +501,15 @@ public final class ExplorerViewModel: ObservableObject {
     private static let logger = Logger(subsystem: "dev.mydbms.prototype", category: "navigation")
     private var activeContextSubscription: AnyCancellable?
     private var pageTask: Task<Void, Never>?
+    /// Guards the refresh strip's minimum visible duration. Every explicit
+    /// refresh raises the strip synchronously and bumps this; the delayed
+    /// clear below only lands when its generation is still current, so a
+    /// superseding refresh keeps the strip up instead of flickering it.
+    private var refreshStripGeneration = 0
+    private var refreshStripShownAt: Date?
+    /// Minimum time the strip stays visible so fast pages still animate
+    /// feedback instead of flashing for a single runloop.
+    static let refreshStripMinimumDuration: TimeInterval = 0.35
     private var overviewTask: Task<Void, Never>?
     private var preferenceWriteTask: Task<Void, Never>?
     private var queryTask: Task<Void, Never>?
@@ -529,11 +573,15 @@ public final class ExplorerViewModel: ObservableObject {
     @Published public private(set) var tableNavigationHistory = TableNavigationHistory()
     @Published public private(set) var quickConnects: [RecentQuickConnect] = []
     @Published public private(set) var quickConnectState: ExplorerQuickConnectState = .idle
+    /// Global durable LRU of visited tables (profile/database/table triples,
+    /// newest first) behind the palette's Recent Tables route.
+    @Published public private(set) var recentVisitedTables: [RecentVisitedTable] = []
     /// Per-profile, per-database MRU of table names. Names resolve against the
     /// loaded catalog for display; stale names simply disappear until pruned.
     @Published public private(set) var recentTableNames: [RecentTablesKey: [String]] = [:]
     private var recentTablesSaveTask: Task<Void, Never>?
     private var quickConnectSaveTask: Task<Void, Never>?
+    private var recentVisitedSaveTask: Task<Void, Never>?
     private var lastTableLocation: TableHistoryEntry?
     private var isNavigatingTableHistory = false
     private var sessionSaveTask: Task<Void, Never>?
@@ -541,6 +589,8 @@ public final class ExplorerViewModel: ObservableObject {
     private var lastPersistedRecentTables: RecentTablesSnapshot?
     private var isRestoringSession = false
     static let sessionSaveDebounceNanoseconds: UInt64 = 400_000_000
+    /// Once-per-launch coordinator for the idle-only usage-retention pass.
+    private let usageCleanup = UsageCleanupCoordinator()
 
     private struct BrowseAttempt: Equatable {
         let table: ExplorerTable
@@ -562,6 +612,7 @@ public final class ExplorerViewModel: ObservableObject {
         activeContextID = context.id
         selectedTable = nil
         observeActiveContext()
+        startUsageCleanup()
     }
 
     /// Test seam for driving timer ticks without wall-clock sleeps. The
@@ -577,6 +628,7 @@ public final class ExplorerViewModel: ObservableObject {
         activeContextID = context.id
         selectedTable = nil
         observeActiveContext()
+        startUsageCleanup()
     }
 
     deinit {
@@ -586,8 +638,48 @@ public final class ExplorerViewModel: ObservableObject {
         completeTableExportTask?.cancel()
         recentTablesSaveTask?.cancel()
         quickConnectSaveTask?.cancel()
+        recentVisitedSaveTask?.cancel()
         autoRefreshTimer?.cancel()
         rowDetailResolutionTask?.cancel()
+        let coordinator = usageCleanup
+        Task { await coordinator.invalidate() }
+    }
+
+    /// True while no page fetch, refresh strip, or query is running. Gates
+    /// the idle-only usage cleanup so it never contends with user-visible work.
+    private func isUsageCleanupIdle() -> Bool {
+        !isTableLoadInFlight && !autoRefresh.isQueryRunning
+    }
+
+    /// Arms the once-per-launch idle cleanup: 30 s after launch when idle,
+    /// or on the next backgrounding while idle. Spawns only a sleeping task;
+    /// nothing here touches disk or the network.
+    private func startUsageCleanup() {
+        let coordinator = usageCleanup
+        Task { [client] in
+            await coordinator.scheduleIdleCleanup(
+                isIdle: { [weak self] in await self?.isUsageCleanupIdle() ?? false },
+                cleanup: { [client] in
+                    guard let result = try? await client.cleanupUsageEvents() else { return }
+                    logUsageCleanup(result)
+                }
+            )
+        }
+    }
+
+    /// Offers the idle cleanup an early trigger when the app backgrounds.
+    /// The coordinator still enforces once-per-launch and idle gating.
+    private func requestUsageCleanupIfIdle() {
+        let coordinator = usageCleanup
+        Task { [client] in
+            await coordinator.requestCleanupIfIdle(
+                isIdle: { [weak self] in await self?.isUsageCleanupIdle() ?? false },
+                cleanup: { [client] in
+                    guard let result = try? await client.cleanupUsageEvents() else { return }
+                    logUsageCleanup(result)
+                }
+            )
+        }
     }
 
     public var activeContext: ExplorerContextViewModel {
@@ -863,6 +955,7 @@ public final class ExplorerViewModel: ObservableObject {
     private func noteVisibleTableChange(to table: ExplorerTable) {
         if !isRestoringSession {
             recordRecentQuickConnect(table)
+            recordRecentVisitedTable(table)
         }
         let entry = TableHistoryEntry(contextID: activeContextID, table: table)
         if !isNavigatingTableHistory {
@@ -980,6 +1073,7 @@ public final class ExplorerViewModel: ObservableObject {
             recentTableNames = recentTableNames.filter { $0.key.profileID != profile.id }
             scheduleRecentTablesSave()
             quickConnects.removeAll { $0.profileID == profile.id }
+            recentVisitedTables.removeAll { $0.profileID == profile.id }
             await loadProfiles()
             profileActionState = .succeeded("Deleted \(profile.name).")
         } catch { profileActionState = .failed(message(for: error)) }
@@ -1158,6 +1252,45 @@ public final class ExplorerViewModel: ObservableObject {
         }
     }
 
+    /// Loads the global, bounded visited-table LRU from the Rust-owned state
+    /// store. The list is deliberately independent of the active tab.
+    public func loadRecentVisitedTables() async {
+        guard let stored = try? await client.recentVisitedTables() else { return }
+        recentVisitedTables = RecentVisitedTableSnapshot(entries: stored.map(RecentVisitedTable.init)).entries
+    }
+
+    /// Entries whose connection profile no longer exists are never shown as
+    /// actionable destinations.
+    public var availableRecentVisitedTables: [RecentVisitedTable] {
+        let profileIDs = Set(profiles.map(\.id))
+        return recentVisitedTables.filter { profileIDs.contains($0.profileID) }
+    }
+
+    /// Records a visited table off the table-open path: the in-memory LRU
+    /// updates synchronously while the durable write chains behind earlier
+    /// writes in a fire-and-forget task, so recording can never slow down
+    /// opening the table. A lost write is acceptable by design.
+    private func recordRecentVisitedTable(_ table: ExplorerTable) {
+        let destination = RecentVisitedTable(
+            profileID: table.database.profileID,
+            databaseName: table.database.name,
+            tableName: table.name
+        )
+        var snapshot = RecentVisitedTableSnapshot(entries: recentVisitedTables)
+        snapshot.promote(destination)
+        guard snapshot.entries != recentVisitedTables else { return }
+        recentVisitedTables = snapshot.entries
+        let previous = recentVisitedSaveTask
+        recentVisitedSaveTask = Task { [client] in
+            _ = await previous?.result
+            try? await client.recordRecentVisitedTable(
+                profileID: destination.profileID,
+                database: destination.databaseName,
+                table: destination.tableName
+            )
+        }
+    }
+
     private func scheduleRecentTablesSave() {
         recentTablesSaveTask?.cancel()
         recentTablesSaveTask = Task { [weak self, client] in
@@ -1292,6 +1425,40 @@ public final class ExplorerViewModel: ObservableObject {
         queryTask?.cancel()
         setAutoRefresh { $0.isQueryRunning = false }
         if case .loading = queryState { queryState = .idle }
+    }
+
+    /// True while a browse page is being fetched, either as the initial
+    /// full-pane load or as a refresh keeping the previous page visible.
+    public var isTableLoadInFlight: Bool {
+        if case .loading = tableState { return true }
+        return isTableRefreshInFlight
+    }
+
+    /// Abandons the in-flight browse fetch. A refresh keeps the displayed
+    /// page; an initial load with nothing to show lands on a retryable
+    /// cancelled state. A late response is dropped by the existing
+    /// `Task.isCancelled` guards, so it can never overwrite this.
+    public func cancelTableLoad() {
+        pageTask?.cancel()
+        pageTask = nil
+        rowCountTask?.cancel()
+        cancelExactRowCount()
+        refreshStripGeneration &+= 1
+        refreshStripShownAt = nil
+        isTableRefreshInFlight = false
+        if case .loading = tableState {
+            tableState = .failed("Query cancelled.")
+        }
+    }
+
+    /// Abandons the in-flight overview fetch. An initial load returns to
+    /// idle so the Overview pane offers its explicit load action again.
+    public func cancelTableOverview() {
+        overviewTask?.cancel()
+        overviewTask = nil
+        if case .loading = tableOverviewState {
+            tableOverviewState = .idle
+        }
     }
 
     /// Exports every row using bounded pages and a temporary destination file.
@@ -1518,14 +1685,18 @@ public final class ExplorerViewModel: ObservableObject {
         clearDiffHighlighting()
         loadPage(table: snapshot.table, request: browseRequest(offset: snapshot.offset + browsePageSize.rowCount), refresh: false)
     }
-    /// Re-fetches the current page using the controls currently visible in the
-    /// bar. Filter edits are intentionally kept as draft row state until the
-    /// user presses Apply, but refresh (including Cmd-R) must never replay an
-    /// older filter request by accident.
+    /// Re-fetches the current page. A valid filter draft is promoted first, so
+    /// Cmd-R applies what the user typed; an invalid or half-typed draft row
+    /// can never be promoted, so it stays on screen with its validation
+    /// message while the refresh falls back to the last applied filters.
+    /// Refresh therefore always fetches — it is never silently swallowed by
+    /// draft state.
     public func refreshTable() {
-        guard let table = selectedTable, let filters = preparedFilters() else { return }
-        activeFilters = filters
-        filterValidationMessage = nil
+        guard let table = selectedTable else { return }
+        if let filters = preparedFilters() {
+            activeFilters = filters
+            filterValidationMessage = nil
+        }
         loadPage(table: table, request: browseRequest(offset: loadedSnapshot?.offset ?? 0), refresh: true)
     }
     public func setBrowsePageSize(_ value: ExplorerBrowsePageSize) { guard browsePageSize != value else { return }; browsePageSize = value; reloadFirstPage() }
@@ -1654,6 +1825,7 @@ public final class ExplorerViewModel: ObservableObject {
         filterRows.append(row)
         selectedFilterRowID = row.id
         filterValidationMessage = nil
+        syncAutoRefreshFilterHold()
     }
     public func removeFilterRow(_ id: UUID) {
         filterRows.removeAll { $0.id == id }
@@ -1661,6 +1833,7 @@ public final class ExplorerViewModel: ObservableObject {
             selectedFilterRowID = filterRows.last?.id
         }
         applyFilters()
+        syncAutoRefreshFilterHold()
     }
     public func setFilterRowEnabled(_ id: UUID, enabled: Bool) {
         selectedFilterRowID = id
@@ -1671,6 +1844,7 @@ public final class ExplorerViewModel: ObservableObject {
             filterRows[index].isEnabled = enabled && !filterRows[index].column.isEmpty
         }
         filterValidationMessage = nil
+        syncAutoRefreshFilterHold()
     }
     public func setFilterRowColumn(_ id: UUID, column: String) {
         selectedFilterRowID = id
@@ -1732,19 +1906,33 @@ public final class ExplorerViewModel: ObservableObject {
         // countdown honest while a query, editor, draft, or hidden window is
         // preventing a refresh.
         autoRefreshCycleStartedAt = .now
-        // Filter edits in progress (draft rows differ from the applied set)
-        // suspend ticks until the user applies or discards them.
-        let drafts = (try? preparedFiltersForSuspensionCheck()) ?? nil
-        if drafts != activeFilters { return }
-        guard autoRefresh.isWindowVisible, !autoRefresh.isCellEditorOpen, !autoRefresh.isQueryRunning else { return }
+        // Valid-but-unapplied edits hold the tick so it never yanks the grid
+        // mid-edit. Invalid drafts don't block: a refresh always runs with
+        // the last applied filters, just like Cmd-R.
+        if let drafts = try? draftFilters(), drafts != activeFilters { return }
+        // Backgrounding holds only past the 5-minute grace window, so brief
+        // focus trips never stall the cadence.
+        guard !autoRefresh.isBackgroundHeld(), !autoRefresh.isCellEditorOpen, !autoRefresh.isQueryRunning else { return }
         guard selectedTable != nil else { return }
         autoRefreshReloadCount &+= 1
         refreshTable()
     }
 
-    private func preparedFiltersForSuspensionCheck() throws -> [ExplorerTableFilter] {
-        if filterValidationMessage != nil { throw ExplorerClientError.validation(message: "draft") }
-        return preparedFilters() ?? []
+    /// Test seam: simulates the background grace interval elapsing.
+    func expireAutoRefreshBackgroundGraceForTesting() {
+        setAutoRefresh {
+            $0.backgroundedSince = Date().addingTimeInterval(-TableAutoRefresh.backgroundGraceInterval - 1)
+        }
+    }
+
+    /// Why the current filter rows cannot be promoted into a request. Thrown
+    /// by `draftFilters()` so callers that only need a yes/no answer (auto-
+    /// refresh hold checks) stay free of validation-message side effects.
+    enum FilterDraftError: Error, Equatable {
+        case missingColumn
+        case unsupportedOperator
+        case missingValue
+        case missingSecondValue
     }
 
     private func syncAutoRefreshTimer() {
@@ -1758,6 +1946,16 @@ public final class ExplorerViewModel: ObservableObject {
             guard let self, self.autoRefreshGeneration == generation else { return }
             self.autoRefreshTick()
         }
+    }
+
+    /// Publishes whether valid-but-unapplied filter edits are holding auto-
+    /// refresh. Called from every path that mutates draft rows or the applied
+    /// set so the footer pill can explain a held tick instead of silently
+    /// skipping it. Invalid drafts never hold: refreshes run with the last
+    /// applied filters.
+    private func syncAutoRefreshFilterHold() {
+        let holdsEdits = ((try? draftFilters()).map { $0 != activeFilters }) ?? false
+        setAutoRefresh { $0.hasUnappliedFilterEdits = holdsEdits }
     }
 
     public func applyFilter() { applyFilters() }
@@ -1780,6 +1978,7 @@ public final class ExplorerViewModel: ObservableObject {
         guard let filters = preparedFilters() else { return }
         activeFilters = filters
         filterValidationMessage = nil
+        syncAutoRefreshFilterHold()
         // A filter change is a workspace change: diff highlighting clears.
         // Apply is also an explicit user refresh, but it must not silently
         // turn off an interval the user deliberately enabled.
@@ -1797,6 +1996,7 @@ public final class ExplorerViewModel: ObservableObject {
         filterRows = defaultFilterRows
         selectedFilterRowID = autoSelectableFilterRowID
         filterValidationMessage = nil
+        syncAutoRefreshFilterHold()
         // Clearing filters is also an explicit Apply-style action and must
         // observe rows inserted or changed outside this application.
         reloadFirstPage(refresh: true)
@@ -1805,7 +2005,12 @@ public final class ExplorerViewModel: ObservableObject {
     public func retryCurrentLoad() {
         if let attempt = lastBrowseAttempt, selectedTable == attempt.table {
             loadPage(table: attempt.table, request: attempt.request, refresh: attempt.refresh)
-        } else if selectedTable == nil {
+        } else if let table = selectedTable {
+            // No exact attempt (fresh open cancelled or failed before its
+            // first request was built): re-run the session restore path so
+            // Retry is never a dead button.
+            loadTableSession(table: table)
+        } else {
             activeContext.retryCurrentLoad()
         }
     }
@@ -2037,13 +2242,19 @@ public final class ExplorerViewModel: ObservableObject {
         let generation = rowDetailResolutionGeneration
         let task = Task { [weak self] in
             guard let self else { return }
+            // Accumulate locally and publish once: per-field publishes would
+            // re-render the panel once per column, janking the slide-in.
+            var resolved: [Int: String] = [:]
             for columnIndex in targets {
                 guard
                     !Task.isCancelled,
                     generation == self.rowDetailResolutionGeneration,
                     self.rowDetailRowIndex == rowIndex,
                     self.loadedSnapshot == snapshot
-                else { return }
+                else {
+                    self.mergeRowDetailResolvedValues(resolved, generation: generation, rowIndex: rowIndex, snapshot: snapshot)
+                    return
+                }
                 do {
                     let fullValue = try await self.readFullCellValue(row: rowIndex, column: columnIndex)
                     guard
@@ -2051,15 +2262,37 @@ public final class ExplorerViewModel: ObservableObject {
                         generation == self.rowDetailResolutionGeneration,
                         self.rowDetailRowIndex == rowIndex,
                         self.loadedSnapshot == snapshot
-                    else { return }
-                    self.rowDetailResolvedCellValues[columnIndex] = fullValue
+                    else {
+                        self.mergeRowDetailResolvedValues(resolved, generation: generation, rowIndex: rowIndex, snapshot: snapshot)
+                        return
+                    }
+                    resolved[columnIndex] = fullValue
                 } catch {
                     continue
                 }
             }
+            self.mergeRowDetailResolvedValues(resolved, generation: generation, rowIndex: rowIndex, snapshot: snapshot)
         }
         rowDetailResolutionTask = task
         await task.value
+    }
+
+    /// Single publish point for resolved full values. The merge lands only
+    /// when the panel still shows the row the reads targeted, so a walk,
+    /// close, or refresh mid-flight can never smear stale values onto a new
+    /// row; an empty merge skips the publish so nothing re-renders.
+    private func mergeRowDetailResolvedValues(
+        _ resolved: [Int: String],
+        generation: Int,
+        rowIndex: Int,
+        snapshot: ExplorerTableSnapshot
+    ) {
+        guard !resolved.isEmpty,
+              generation == rowDetailResolutionGeneration,
+              rowDetailRowIndex == rowIndex,
+              loadedSnapshot == snapshot
+        else { return }
+        rowDetailResolvedCellValues.merge(resolved) { _, new in new }
     }
 
     private func cancelRowDetailResolution() {
@@ -2205,6 +2438,9 @@ public final class ExplorerViewModel: ObservableObject {
             if case .browseTables = commandPaletteLayer {
                 dismissCommandPalette()
                 openTableFromCommandPalette(table)
+            } else if case .recentTables = commandPaletteLayer {
+                dismissCommandPalette()
+                openTableFromCommandPalette(table)
             } else {
                 if closeAfter { dismissCommandPalette() }
                 select(table: table)
@@ -2252,6 +2488,8 @@ public final class ExplorerViewModel: ObservableObject {
         case let .action(action):
             if action == .browseTable {
                 beginCommandPaletteBrowse()
+            } else if action == .recentTables {
+                beginRecentTables()
             } else if action == .changeDatabase {
                 beginChangeDatabaseInCurrentTab()
             } else if action == .changeTable {
@@ -2261,6 +2499,18 @@ public final class ExplorerViewModel: ObservableObject {
                 runCommandPaletteAction(action)
             }
         }
+    }
+
+    /// Enters the durable Recent Tables route. It needs no catalogs: every
+    /// entry already names its connection and database, so this performs no
+    /// network or FFI work.
+    private func beginRecentTables() {
+        cancelCommandPaletteLoad()
+        isChangingDatabaseInCurrentTab = false
+        commandPaletteLayer = .recentTables
+        commandPaletteQueryText = ""
+        commandPaletteCatalogLoadError = nil
+        updateCommandPaletteResults(query: "")
     }
 
     /// Enters the explicit Connection → Database → Table route. It is usable
@@ -2432,6 +2682,8 @@ public final class ExplorerViewModel: ObservableObject {
         switch action {
         case .browseTable:
             beginCommandPaletteBrowse()
+        case .recentTables:
+            beginRecentTables()
         case .changeDatabase:
             beginChangeDatabaseInCurrentTab()
         case .changeTable:
@@ -2596,6 +2848,8 @@ public final class ExplorerViewModel: ObservableObject {
             commandPaletteResults = browseDatabaseLayerResults(profileID: profileID, matching: text)
         case let .browseTables(database):
             commandPaletteResults = browseTableLayerResults(for: database, matching: text)
+        case .recentTables:
+            commandPaletteResults = recentTablesLayerResults(matching: text)
         case .databases:
             commandPaletteResults = databaseLayerResults(matching: text)
         case let .tables(database):
@@ -2614,7 +2868,15 @@ public final class ExplorerViewModel: ObservableObject {
                 destination: .action(.browseTable),
                 recencyRank: -2,
                 frequency: nil
-            )
+            ),
+            CommandPaletteItem(
+                id: "action:recentTables",
+                title: CommandPaletteAction.recentTables.title,
+                subtitle: CommandPaletteAction.recentTables.subtitle,
+                destination: .action(.recentTables),
+                recencyRank: -1,
+                frequency: nil
+            ),
         ]
 
         guard selectedProfileID != nil else {
@@ -2690,6 +2952,25 @@ public final class ExplorerViewModel: ObservableObject {
                 title: table.name,
                 subtitle: "Table · \(database.name)",
                 destination: .table(table)
+            )
+        }
+        return commandPaletteModel.rank(items, matching: query)
+    }
+
+    /// Durable visited tables, newest first. Each row matches the table,
+    /// database, and connection names together so a fragment of any of the
+    /// three narrows the list.
+    private func recentTablesLayerResults(matching query: String) -> CommandPaletteModel.RankedResults {
+        let items = availableRecentVisitedTables.enumerated().map { rank, entry in
+            let profileName = profiles.first(where: { $0.id == entry.profileID })?.name ?? entry.profileID
+            return CommandPaletteItem(
+                id: "recent-table:\(entry.id)",
+                title: entry.tableName,
+                subtitle: "\(profileName) · \(entry.databaseName)",
+                destination: .table(entry.table),
+                recencyRank: rank,
+                frequency: nil,
+                searchText: "\(entry.tableName) \(entry.databaseName) \(profileName)"
             )
         }
         return commandPaletteModel.rank(items, matching: query)
@@ -2837,6 +3118,7 @@ public final class ExplorerViewModel: ObservableObject {
         }
 
         await quickConnectSaveTask?.value
+        await recentVisitedSaveTask?.value
 
         let session = currentSavedSession()
         if session != lastPersistedSession {
@@ -2883,6 +3165,7 @@ public final class ExplorerViewModel: ObservableObject {
         // Tabs restore concurrently. Each tab's catalog waits and page load
         // suspend off the main actor, so total ready time approaches the
         // slowest tab instead of the sum of all tabs.
+        let restoreStartedAt = Date()
         await withTaskGroup(of: Void.self) { group in
             for (index, context) in restored.enumerated() where !saved.tabs[index].isBlank {
                 let tab = saved.tabs[index]
@@ -2890,6 +3173,13 @@ public final class ExplorerViewModel: ObservableObject {
                     await self?.restore(tab: tab, into: context)
                 }
             }
+        }
+        // One fire-and-forget summary per restore: tab count plus duration.
+        // Buffered engine-side with the debounced saver; never blocks restore.
+        let restoredTabs = saved.tabs.filter { !$0.isBlank }.count
+        let restoreMs = Int(Date().timeIntervalSince(restoreStartedAt) * 1_000)
+        Task { [client] in
+            try? await client.recordSessionRestoreSummary(tabCount: restoredTabs, durationMs: restoreMs)
         }
     }
 
@@ -2943,8 +3233,21 @@ public final class ExplorerViewModel: ObservableObject {
         lastBrowseAttempt = BrowseAttempt(table: table, request: request, refresh: refresh)
         retainedDataError = nil
         let sessionID = activeContext.id.uuidString
+        // Explicit refreshes always fetch, so raise the strip synchronously.
+        // Setting it inside the task races the fetch and fast pages would
+        // never paint any feedback.
+        let stripGeneration: Int?
+        if refresh, displaysSnapshotForTable(table) {
+            refreshStripGeneration &+= 1
+            refreshStripShownAt = .now
+            isTableRefreshInFlight = true
+            stripGeneration = refreshStripGeneration
+        } else {
+            stripGeneration = nil
+        }
         pageTask = Task { [weak self, client] in
             guard let self else { return }
+            guard !Task.isCancelled else { return }
             if !refresh, let retained = await self.retainedSnapshotIfCurrent(
                 table: table,
                 request: request,
@@ -2957,6 +3260,10 @@ public final class ExplorerViewModel: ObservableObject {
                 self.tableState = .loaded(retained)
                 return
             }
+            // A cancel that lands between the synchronous strip raise above
+            // and this first suspension must win: never re-raise progress or
+            // replace the displayed page for a superseded request.
+            guard !Task.isCancelled else { return }
             if self.displaysSnapshotForTable(table) {
                 self.isTableRefreshInFlight = true
             } else {
@@ -2973,17 +3280,38 @@ public final class ExplorerViewModel: ObservableObject {
                 if self.activeContext.selectedProfileID != nil {
                     self.activeContext.markConnected()
                 }
-                self.isTableRefreshInFlight = false
-                self.retainedDataError = nil
                 self.installSnapshot(table: table, request: request, snapshot: snapshot)
+                self.clearRefreshStrip(generation: stripGeneration)
                 self.installDefaultFilterRowIfNeeded(columns: snapshot.columns)
             } catch {
                 guard !Task.isCancelled, self.selectedTable == table else { return }
                 if let clientError = error as? ExplorerClientError, case .connection = clientError {
                     self.activeContext.markDisconnected()
                 }
-                self.finishFailedBrowse(table: table, message: self.message(for: error))
+                self.finishFailedBrowse(table: table, message: self.message(for: error), stripGeneration: stripGeneration)
             }
+        }
+    }
+
+    /// Clears the refresh strip, keeping it visible for at least
+    /// `refreshStripMinimumDuration` so fast pages still animate feedback. A
+    /// nil generation means the strip was never raised for this load.
+    private func clearRefreshStrip(generation: Int?) {
+        guard let generation else {
+            isTableRefreshInFlight = false
+            return
+        }
+        let elapsed = Date().timeIntervalSince(refreshStripShownAt ?? .distantPast)
+        let remaining = Self.refreshStripMinimumDuration - elapsed
+        guard remaining > 0 else {
+            if generation == refreshStripGeneration { isTableRefreshInFlight = false }
+            return
+        }
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(remaining * 1_000)))
+            guard let self else { return }
+            guard generation == self.refreshStripGeneration else { return }
+            self.isTableRefreshInFlight = false
         }
     }
 
@@ -2995,8 +3323,8 @@ public final class ExplorerViewModel: ObservableObject {
     /// A failed re-read of a displayed page keeps that page installed so the
     /// investigation context is never destroyed by a transient error; the
     /// shell surfaces `retainedDataError` as a banner instead.
-    private func finishFailedBrowse(table: ExplorerTable, message: String) {
-        isTableRefreshInFlight = false
+    private func finishFailedBrowse(table: ExplorerTable, message: String, stripGeneration: Int? = nil) {
+        clearRefreshStrip(generation: stripGeneration)
         if displaysSnapshotForTable(table) {
             retainedDataError = message
         } else {
@@ -3078,23 +3406,31 @@ public final class ExplorerViewModel: ObservableObject {
 
     private var rowCountTask: Task<Void, Never>?
     private var countedRowCountKey: RowCountKey?
+    private var exactRowCountTask: Task<Void, Never>?
+    private var exactCountedRowCountKey: RowCountKey?
+    /// True while the user's explicit "Get exact count" request is in flight.
+    /// The footer keeps showing the estimate meanwhile; the flag only drives
+    /// the button's disabled/spinner presentation.
+    @Published public private(set) var isResolvingExactCount = false
 
-    /// Starts, or reuses, the total row count for the request just displayed.
+    /// Starts, or reuses, the estimated total for the request just displayed.
     ///
-    /// The count describes the filtered set, so paging and re-sorting the same
-    /// filters reuse the value already on screen instead of re-querying. Any
-    /// other change cancels the in-flight count first: a superseded result must
-    /// never land next to a newer page.
+    /// The estimate describes the filtered set, so paging and re-sorting the
+    /// same filters reuse the value already on screen instead of re-querying.
+    /// Any other change cancels the in-flight estimate first — and any
+    /// in-flight exact count, whose result would describe a superseded
+    /// filtered set. A superseded result must never land next to a newer page.
     private func refreshRowCount(table: ExplorerTable, request: ExplorerTableBrowseRequest) {
         let key = RowCountKey(table: table, filters: request.filters)
         if key == countedRowCountKey, case .available = rowCountState { return }
 
         rowCountTask?.cancel()
+        cancelExactRowCount()
         countedRowCountKey = key
         rowCountState = .pending
         rowCountTask = Task { [weak self] in
             guard let self else { return }
-            let outcome = try? await self.client.rowCount(table: table, request: request)
+            let outcome = try? await self.client.estimateRowCount(table: table, request: request)
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self, self.countedRowCountKey == key else { return }
@@ -3103,11 +3439,53 @@ public final class ExplorerViewModel: ObservableObject {
         }
     }
 
+    /// Measures the current filtered set on the user's explicit request and
+    /// replaces the footer estimate with the outcome.
+    ///
+    /// Runs only from the footer's "Get exact count" action, never
+    /// automatically: the measured `COUNT(*)` is what the estimate-first
+    /// default exists to avoid. A superseded or cancelled request leaves the
+    /// estimate on screen. When the server still answers with an estimate
+    /// (the set exceeds its exact-count limit) that fresher estimate replaces
+    /// the old one instead.
+    public func requestExactRowCount() {
+        guard let key = countedRowCountKey, rowCountState.offersExactCount else { return }
+        if key == exactCountedRowCountKey, isResolvingExactCount { return }
+        exactRowCountTask?.cancel()
+        exactCountedRowCountKey = key
+        isResolvingExactCount = true
+        let table = key.table
+        let client = self.client
+        // The request carries the filters, never the page: rebuild it from the
+        // key so the exact count cannot drift from the displayed estimate.
+        let request = ExplorerTableBrowseRequest(filters: key.filters)
+        exactRowCountTask = Task { [weak self] in
+            guard let self else { return }
+            let outcome = try? await client.rowCount(table: table, request: request)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.countedRowCountKey == key else { return }
+                self.isResolvingExactCount = false
+                if let outcome {
+                    self.rowCountState = .available(outcome)
+                }
+            }
+        }
+    }
+
+    private func cancelExactRowCount() {
+        exactRowCountTask?.cancel()
+        exactRowCountTask = nil
+        exactCountedRowCountKey = nil
+        isResolvingExactCount = false
+    }
+
     /// Drops any count so a stale total cannot outlive the page it described.
     private func invalidateRowCount() {
         rowCountTask?.cancel()
         rowCountTask = nil
         countedRowCountKey = nil
+        cancelExactRowCount()
         rowCountState = .unavailable
     }
 
@@ -3131,17 +3509,37 @@ public final class ExplorerViewModel: ObservableObject {
     }
 
     private func preparedFilters() -> [ExplorerTableFilter]? {
+        do {
+            return try draftFilters()
+        } catch let error as FilterDraftError {
+            filterValidationMessage = switch error {
+            case .missingColumn: "Choose a column to filter."
+            case .unsupportedOperator: "Choose an operator supported by this column."
+            case .missingValue: "Enter a filter value."
+            case .missingSecondValue: "Enter both range values."
+            }
+            return nil
+        } catch {
+            filterValidationMessage = "Enter a filter value."
+            return nil
+        }
+    }
+
+    /// The enabled rows as a request, without touching `filterValidationMessage`.
+    /// Lets refresh, auto-refresh, and hold checks read drafts on every
+    /// keystroke without flashing validation errors mid-edit.
+    private func draftFilters() throws -> [ExplorerTableFilter] {
         var filters: [ExplorerTableFilter] = []
         for row in filterRows where row.isEnabled {
-            guard !row.column.isEmpty else { filterValidationMessage = "Choose a column to filter."; return nil }
+            guard !row.column.isEmpty else { throw FilterDraftError.missingColumn }
             let column = loadedSnapshot?.columns.first { $0.name == row.column }
             guard CellFilterActions.availableOperators(for: column).contains(row.operator) else {
-                filterValidationMessage = "Choose an operator supported by this column."; return nil
+                throw FilterDraftError.unsupportedOperator
             }
             let value = row.value.trimmingCharacters(in: .whitespacesAndNewlines)
-            if row.operator.requiresValue, value.isEmpty { filterValidationMessage = "Enter a filter value."; return nil }
+            if row.operator.requiresValue, value.isEmpty { throw FilterDraftError.missingValue }
             let secondValue = row.secondValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if row.operator.requiresSecondValue, secondValue.isEmpty { filterValidationMessage = "Enter both range values."; return nil }
+            if row.operator.requiresSecondValue, secondValue.isEmpty { throw FilterDraftError.missingSecondValue }
             let executedValue: String
             if row.operator == .inList || row.operator == .notInList {
                 // Datetime entry is converted per list item: a whole-list
@@ -3184,6 +3582,8 @@ public final class ExplorerViewModel: ObservableObject {
         overviewTask?.cancel()
         cellUpdateGeneration &+= 1
         cellEditState = .idle
+        refreshStripGeneration &+= 1
+        refreshStripShownAt = nil
         isTableRefreshInFlight = false
         retainedDataError = nil
         resetRowDetailState()
@@ -3208,6 +3608,8 @@ public final class ExplorerViewModel: ObservableObject {
 
     private func loadTableSession(table: ExplorerTable) {
         pageTask?.cancel()
+        refreshStripGeneration &+= 1
+        refreshStripShownAt = nil
         isTableRefreshInFlight = false
         retainedDataError = nil
         resetRowDetailState()
@@ -3242,6 +3644,7 @@ public final class ExplorerViewModel: ObservableObject {
         let retainedRequest = locallyRetained?.request
         pageTask = Task { [weak self, client] in
             guard let self else { return }
+            guard !Task.isCancelled else { return }
             if let retainedRequest,
                let retained = await self.retainedSnapshotIfCurrent(
                    table: table,
@@ -3256,6 +3659,7 @@ public final class ExplorerViewModel: ObservableObject {
                 }
                 return
             }
+            guard !Task.isCancelled else { return }
             if locallyRetained != nil, self.displaysSnapshotForTable(table) {
                 self.isTableRefreshInFlight = true
             }
@@ -3332,7 +3736,13 @@ public final class ExplorerViewModel: ObservableObject {
         sortScope = .database
         localSortOriginalCells = nil
         activeFilters = request.filters
-        filterRows = request.filters.map {
+        // Reinstalling identical rows with fresh ids destroys the focused
+        // value editor and drops keyboard focus, which breaks copy → switch
+        // table → paste. Revisits routinely reinstall twice (retained snapshot
+        // first, session restore second), so when the effective rows are
+        // unchanged the existing identities are kept and only the selection
+        // is repaired.
+        let rebuilt = request.filters.map {
             ExplorerFilterRow(
                 isEnabled: true,
                 column: $0.column,
@@ -3341,8 +3751,16 @@ public final class ExplorerViewModel: ObservableObject {
                 secondValue: $0.secondValue ?? ""
             )
         }
-        selectedFilterRowID = autoSelectableFilterRowID
+        if rebuilt.map(\.contentKey) == filterRows.map(\.contentKey) {
+            if selectedFilterRowID == nil || !filterRows.contains(where: { $0.id == selectedFilterRowID }) {
+                selectedFilterRowID = autoSelectableFilterRowID
+            }
+        } else {
+            filterRows = rebuilt
+            selectedFilterRowID = autoSelectableFilterRowID
+        }
         filterValidationMessage = nil
+        syncAutoRefreshFilterHold()
     }
 
     /// Installs a durable per-table preference as the applied browse state.
@@ -3363,6 +3781,7 @@ public final class ExplorerViewModel: ObservableObject {
         }
         selectedFilterRowID = autoSelectableFilterRowID
         filterValidationMessage = nil
+        syncAutoRefreshFilterHold()
     }
 
     /// Saves the applied filters and sort as the table's durable preference.
@@ -3402,6 +3821,7 @@ public final class ExplorerViewModel: ObservableObject {
         selectedFilterRowID = nil
         filterValidationMessage = nil
         activeFilters = []
+        syncAutoRefreshFilterHold()
         clearDiffHighlighting()
         setAutoRefreshInterval(nil)
     }
@@ -3455,12 +3875,14 @@ public final class ExplorerViewModel: ObservableObject {
         selectedFilterRowID = filterRows[0].id
         update(&filterRows[0])
         filterValidationMessage = nil
+        syncAutoRefreshFilterHold()
     }
 
     private func updateFilterRow(_ id: UUID, _ update: (inout ExplorerFilterRow) -> Void) {
         guard let index = filterRows.firstIndex(where: { $0.id == id }) else { return }
         update(&filterRows[index])
         filterValidationMessage = nil
+        syncAutoRefreshFilterHold()
     }
 
     private func validationMessage(for draft: ExplorerProfileDraft) -> String? {

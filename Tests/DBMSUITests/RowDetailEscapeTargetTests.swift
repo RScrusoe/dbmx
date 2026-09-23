@@ -38,4 +38,45 @@ final class RowDetailEscapeTargetTests: XCTestCase {
             .none
         )
     }
+
+    func testEscapeForwardsToSheetEvenWithColumnFilterText() {
+        XCTAssertEqual(
+            RowDetailEscapeAction.resolve(
+                columnFilter: "email",
+                cellInspectorPresented: true,
+                rowDetailPresented: true
+            ),
+            .forwardToSheet
+        )
+    }
+
+    func testFirstEscapeClearsColumnFilterBeforeClosing() {
+        XCTAssertEqual(
+            RowDetailEscapeAction.resolve(
+                columnFilter: "email",
+                cellInspectorPresented: false,
+                rowDetailPresented: true
+            ),
+            .clearFilter
+        )
+        XCTAssertEqual(
+            RowDetailEscapeAction.resolve(
+                columnFilter: "",
+                cellInspectorPresented: false,
+                rowDetailPresented: true
+            ),
+            .closePanel
+        )
+    }
+
+    func testEscapeDoesNothingWhenPanelIsAbsent() {
+        XCTAssertEqual(
+            RowDetailEscapeAction.resolve(
+                columnFilter: "",
+                cellInspectorPresented: false,
+                rowDetailPresented: false
+            ),
+            .none
+        )
+    }
 }

@@ -2165,6 +2165,10 @@ async fn update_cell_with_supplied_columns_updates_then_restores() {
         .await
         .expect("describe lonely");
     let identity = vec![pk("id", "2")];
+    let primary_keys = explorer
+        .describe_primary_key(EXTRA_DB, "lonely")
+        .await
+        .expect("describe lonely primary key");
 
     let rename = CellUpdateRequest {
         target_column: "note".to_owned(),
@@ -2172,7 +2176,7 @@ async fn update_cell_with_supplied_columns_updates_then_restores() {
         new_value: Some("renamed-via-supplied-columns".to_owned()),
     };
     explorer
-        .update_cell_with_columns(EXTRA_DB, "lonely", &columns, &rename)
+        .update_cell_with_columns(EXTRA_DB, "lonely", &columns, &primary_keys, &rename)
         .await
         .expect("supplied-columns update must apply");
     let renamed = explorer
@@ -2180,6 +2184,7 @@ async fn update_cell_with_supplied_columns_updates_then_restores() {
             EXTRA_DB,
             "lonely",
             &columns,
+            &primary_keys,
             &CellReadRequest {
                 target_column: "note".to_owned(),
                 primary_key_values: identity.clone(),
@@ -2196,7 +2201,7 @@ async fn update_cell_with_supplied_columns_updates_then_restores() {
         new_value: None,
     };
     explorer
-        .update_cell_with_columns(EXTRA_DB, "lonely", &columns, &restore)
+        .update_cell_with_columns(EXTRA_DB, "lonely", &columns, &primary_keys, &restore)
         .await
         .expect("supplied-columns restore must apply");
 }
@@ -2209,12 +2214,17 @@ async fn read_cell_with_supplied_columns_returns_full_long_text() {
         .describe_table(FIXTURE_DB, "types_kitchen")
         .await
         .expect("describe types_kitchen");
+    let primary_keys = explorer
+        .describe_primary_key(FIXTURE_DB, "types_kitchen")
+        .await
+        .expect("describe types_kitchen primary key");
 
     let value = explorer
         .read_cell_with_columns(
             FIXTURE_DB,
             "types_kitchen",
             &columns,
+            &primary_keys,
             &CellReadRequest {
                 target_column: "long_text".to_owned(),
                 primary_key_values: vec![pk("id", "1")],

@@ -60,6 +60,33 @@ enum RowDetailEscapeTarget: Equatable {
     }
 }
 
+/// What one Escape press does while the row panel is presented. A modal cell
+/// sheet always wins; otherwise the first press clears a non-empty column
+/// filter (mirroring the sidebar search) and the next closes the panel.
+enum RowDetailEscapeAction: Equatable {
+    case forwardToSheet
+    case clearFilter
+    case closePanel
+    case none
+
+    static func resolve(
+        columnFilter: String,
+        cellInspectorPresented: Bool,
+        rowDetailPresented: Bool
+    ) -> Self {
+        switch RowDetailEscapeTarget.resolve(
+            cellInspectorPresented: cellInspectorPresented,
+            rowDetailPresented: rowDetailPresented
+        ) {
+        case .cellInspector:
+            return .forwardToSheet
+        case .none:
+            return .none
+        case .rowDetail:
+            return columnFilter.isEmpty ? .closePanel : .clearFilter
+        }
+    }
+}
 /// Right-hand docked inspector for one retained snapshot row. It takes real
 /// layout space beside the grid, and once opened it persists for the table
 /// view until explicitly closed; row selection only changes its content.
@@ -109,6 +136,7 @@ struct RowDetailPanelView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(.bar)
                 .accessibilityIdentifier("row-detail-panel")
+                .onExitCommand { _ = handleEscape() }
                 .onAppear {
                     installKeyMonitor()
                     Task { await viewModel.resolveTruncatedRowDetailFields() }
@@ -256,24 +284,33 @@ struct RowDetailPanelView: View {
                 viewModel.walkRowDetail(by: -1)
                 return nil
             case 53: // escape
-                switch RowDetailEscapeTarget.resolve(
-                    cellInspectorPresented: cellInspectorPresented,
-                    rowDetailPresented: viewModel.rowDetailRowIndex != nil
-                ) {
-                case .cellInspector:
-                    // Let the presented sheet's cancel action consume this
-                    // event. Returning it is important: swallowing it here
-                    // would leave the modal open while the panel closes.
-                    return event
-                case .rowDetail:
-                    viewModel.closeRowDetail()
-                    return nil
-                case .none:
-                    return event
-                }
+                // Returning the event is important while the sheet is up:
+                // swallowing it here would leave the modal open while the
+                // panel closes underneath it.
+                return handleEscape() ? nil : event
             default:
                 return event
             }
+        }
+    }
+
+    /// One Escape press. Returns true when consumed. Shared by the local key
+    /// monitor and the `.onExitCommand` backup so Esc closes the panel even
+    /// when a focused field eats the key event before the monitor runs.
+    private func handleEscape() -> Bool {
+        switch RowDetailEscapeAction.resolve(
+            columnFilter: viewModel.rowDetailColumnFilter,
+            cellInspectorPresented: cellInspectorPresented,
+            rowDetailPresented: viewModel.rowDetailRowIndex != nil
+        ) {
+        case .forwardToSheet, .none:
+            return false
+        case .clearFilter:
+            viewModel.rowDetailColumnFilter = ""
+            return true
+        case .closePanel:
+            viewModel.closeRowDetail()
+            return true
         }
     }
 

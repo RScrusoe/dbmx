@@ -192,5 +192,38 @@ final class LiveEngineInteractionTests: XCTestCase {
         XCTAssertTrue(sql.contains("ORDER BY `wide_rows`.`id` DESC"))
         XCTAssertTrue(sql.hasSuffix("LIMIT 25 OFFSET 25"))
     }
+
+    func testGeneratedVisitedTablesRoundTripThroughEngine() throws {
+        let fixture = try fixture()
+        try fixture.engine.recordRecentVisitedTable(
+            profileId: fixture.profileID,
+            database: fixture.database,
+            table: "wide_rows"
+        )
+        try fixture.engine.recordRecentVisitedTable(
+            profileId: fixture.profileID,
+            database: fixture.database,
+            table: "types_kitchen"
+        )
+        try fixture.engine.recordRecentVisitedTable(
+            profileId: fixture.profileID,
+            database: fixture.database,
+            table: "wide_rows"
+        )
+
+        let destinations = try fixture.engine.recentVisitedTables()
+        XCTAssertEqual(destinations.count, 2)
+        XCTAssertEqual(destinations[0].tableName, "wide_rows")
+        XCTAssertEqual(destinations[0].databaseName, fixture.database)
+        XCTAssertEqual(destinations[1].tableName, "types_kitchen")
+
+        XCTAssertThrowsError(try fixture.engine.recordRecentVisitedTable(
+            profileId: "missing-profile",
+            database: fixture.database,
+            table: "wide_rows"
+        )) { error in
+            XCTAssertEqual(error as? ExplorerError, .ProfileNotFound)
+        }
+    }
 }
 #endif

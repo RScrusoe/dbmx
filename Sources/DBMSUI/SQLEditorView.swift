@@ -181,6 +181,10 @@ final class SQLCompletionController: NSObject, NSTableViewDataSource, NSTableVie
     private let tableView: NSTableView
     private var selectedIndex = 0
     private(set) var items: [ExplorerSQLCompletion] = []
+    /// The editor window the panel is attached to. Child windows hide,
+    /// miniaturize, and move together with their parent, so suggestions can
+    /// never be stranded on the desktop.
+    private weak var attachedParent: NSWindow?
     var onAccept: ((ExplorerSQLCompletion) -> Void)?
 
     override init() {
@@ -194,7 +198,9 @@ final class SQLCompletionController: NSObject, NSTableViewDataSource, NSTableVie
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.level = .floating
-        panel.hidesOnDeactivate = false
+        // The panel must vanish with the app: switching apps, hiding, or
+        // minimizing previously stranded it on the desktop forever.
+        panel.hidesOnDeactivate = true
 
         tableView = NSTableView()
         tableView.headerView = nil
@@ -219,18 +225,40 @@ final class SQLCompletionController: NSObject, NSTableViewDataSource, NSTableVie
         super.init()
         tableView.dataSource = self
         tableView.delegate = self
+        // Belt and braces behind the child-window attachment below: any
+        // miniaturize anywhere dismisses stale suggestions outright.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleParentMiniaturized),
+            name: NSWindow.didMiniaturizeNotification,
+            object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func handleParentMiniaturized() {
+        hide()
     }
 
     var isVisible: Bool { panel.isVisible }
+    /// True while the panel hides itself whenever the app deactivates, so a
+    /// minimized or hidden app can never strand suggestions on screen.
+    var hidesWhenAppDeactivates: Bool { panel.hidesOnDeactivate }
 
-    func show(items: [ExplorerSQLCompletion], anchoredToScreenRect screenRect: NSRect) {
+    func show(items: [ExplorerSQLCompletion], anchoredToScreenRect screenRect: NSRect, parent parentWindow: NSWindow?) {
         guard !items.isEmpty else {
             hide()
             return
         }
-        self.items = items
-        selectedIndex = 0
-        tableView.reloadData()
+        update(items: items)
+        if let parentWindow, attachedParent !== parentWindow {
+            attachedParent?.removeChildWindow(panel)
+            parentWindow.addChildWindow(panel, ordered: .above)
+            attachedParent = parentWindow
+        }
         let screen = NSScreen.screens.first { $0.frame.intersects(screenRect) } ?? NSScreen.main
         if let screen {
             let size = panel.frame.size
@@ -245,9 +273,19 @@ final class SQLCompletionController: NSObject, NSTableViewDataSource, NSTableVie
     }
 
     func hide() {
+        attachedParent?.removeChildWindow(panel)
+        attachedParent = nil
         panel.orderOut(nil)
         items = []
         selectedIndex = 0
+    }
+
+    /// Applies a fetched suggestion set without any window operations, so the
+    /// selection state stays unit-testable without ordering a panel front.
+    func update(items newItems: [ExplorerSQLCompletion]) {
+        items = newItems
+        selectedIndex = 0
+        tableView.reloadData()
     }
 
     /// Moves the selection by `delta` rows. Returns false when the popup is
@@ -392,6 +430,10 @@ public struct SQLEditorView: NSViewRepresentable {
         }
     }
 
+    public static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
+        coordinator.shutdown()
+    }
+
     @MainActor
     public final class Coordinator: NSObject, NSTextViewDelegate {
         let parent: SQLEditorView
@@ -402,6 +444,14 @@ public struct SQLEditorView: NSViewRepresentable {
 
         public init(parent: SQLEditorView) {
             self.parent = parent
+        }
+
+        /// Cancels pending suggestion work and dismisses the suggestion panel
+        /// so a torn-down editor leaves nothing floating on screen.
+        func shutdown() {
+            completionTask?.cancel()
+            completionTask = nil
+            completionController?.hide()
         }
 
         public func textDidChange(_ notification: Notification) {
@@ -458,7 +508,7 @@ public struct SQLEditorView: NSViewRepresentable {
                 forCharacterRange: caretRange,
                 actualRange: nil
             )
-            controller.show(items: items, anchoredToScreenRect: caretRect)
+            controller.show(items: items, anchoredToScreenRect: caretRect, parent: textView.window)
         }
 
         func handleKey(_ event: NSEvent) -> Bool {

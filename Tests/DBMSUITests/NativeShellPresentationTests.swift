@@ -86,99 +86,111 @@ final class NativeShellPresentationTests: XCTestCase {
         }
     }
 
-    func testReloadFeedbackInFlightTakesPrecedenceOverRecentCompletion() {
-        let now = Date(timeIntervalSinceReferenceDate: 10_000)
-        let presentation = ReloadFeedbackPresentation.resolve(
-            interval: .tenSeconds,
-            isInFlight: true,
-            loadedAt: now.addingTimeInterval(-1),
-            now: now
-        )
-
-        XCTAssertEqual(presentation.title, "Reloading…")
-        XCTAssertEqual(presentation.symbol, "arrow.clockwise")
-        XCTAssertEqual(presentation.accessibilityValue, "Reload in progress")
-        XCTAssertTrue(presentation.isInFlight)
-        XCTAssertFalse(presentation.justReloaded)
-    }
-
-    func testReloadFeedbackShowsCompletionBeforeThreeSeconds() {
-        let now = Date(timeIntervalSinceReferenceDate: 10_000)
-        let presentation = ReloadFeedbackPresentation.resolve(
-            interval: .fiveSeconds,
-            isInFlight: false,
-            loadedAt: now.addingTimeInterval(-2),
-            now: now
-        )
-
-        XCTAssertEqual(presentation.title, "Reloaded just now")
-        XCTAssertEqual(presentation.symbol, "checkmark.circle.fill")
-        XCTAssertEqual(presentation.accessibilityValue, "Reload completed")
-        XCTAssertFalse(presentation.isInFlight)
-        XCTAssertTrue(presentation.justReloaded)
-    }
-
-    func testReloadFeedbackReturnsToIntervalLabelAtExactlyThreeSeconds() {
-        let now = Date(timeIntervalSinceReferenceDate: 10_000)
-        let presentation = ReloadFeedbackPresentation.resolve(
-            interval: .thirtySeconds,
-            isInFlight: false,
-            loadedAt: now.addingTimeInterval(-3),
-            now: now
-        )
-
-        XCTAssertEqual(presentation.title, "Auto-reload · 30s")
-        XCTAssertEqual(presentation.symbol, "arrow.triangle.2.circlepath")
-        XCTAssertEqual(presentation.accessibilityValue, "Every 30s")
-        XCTAssertFalse(presentation.isInFlight)
-        XCTAssertFalse(presentation.justReloaded)
-    }
-
-    func testReloadFeedbackWithNoLoadedSnapshotUsesIntervalLabelForEveryChoice() {
-        for interval in AutoRefreshInterval.allCases {
-            let presentation = ReloadFeedbackPresentation.resolve(
-                interval: interval,
-                isInFlight: false,
-                loadedAt: nil,
-                now: Date(timeIntervalSinceReferenceDate: 10_000)
-            )
-
-            XCTAssertEqual(presentation.title, "Auto-reload · \(interval.displayName)")
-            XCTAssertEqual(presentation.symbol, "arrow.triangle.2.circlepath")
-            XCTAssertEqual(presentation.accessibilityValue, "Every \(interval.displayName)")
-            XCTAssertFalse(presentation.isInFlight)
-            XCTAssertFalse(presentation.justReloaded)
-        }
-    }
-
-    func testReloadFeedbackShowsCountdownProgressBetweenReloads() {
+    func testPillShowsStaticLabelWithCountdownRingBetweenReloads() {
         let start = Date(timeIntervalSinceReferenceDate: 10_000)
-        let presentation = ReloadFeedbackPresentation.resolve(
+        let presentation = AutoReloadPillPresentation.resolve(
             interval: .tenSeconds,
             isInFlight: false,
-            loadedAt: start.addingTimeInterval(-4),
+            pauseReasons: [],
             now: start.addingTimeInterval(4),
             cycleStartedAt: start
         )
 
-        XCTAssertEqual(presentation.title, "Next reload in 6s")
-        XCTAssertEqual(presentation.progress ?? -1, 0.4, accuracy: 0.0001)
-        XCTAssertEqual(presentation.accessibilityValue, "Next reload in 6 seconds")
+        // The words stay put while the ring advances: no rotating countdown.
+        XCTAssertEqual(presentation.intervalLabel, "Every 10s")
+        guard case let .scheduled(progress) = presentation.state else {
+            return XCTFail("expected a scheduled state, got \(presentation.state)")
+        }
+        XCTAssertEqual(progress, 0.4, accuracy: 0.0001)
     }
 
-    func testReloadFeedbackExplainsSuspendedAutoReload() {
+    func testPillInFlightTakesPrecedenceOverPause() {
         let now = Date(timeIntervalSinceReferenceDate: 10_000)
-        let presentation = ReloadFeedbackPresentation.resolve(
-            interval: .fiveSeconds,
-            isInFlight: false,
-            loadedAt: now,
-            now: now,
-            cycleStartedAt: now,
-            isSuspended: true
+        let presentation = AutoReloadPillPresentation.resolve(
+            interval: .tenSeconds,
+            isInFlight: true,
+            pauseReasons: [.appHidden],
+            now: now
         )
 
-        XCTAssertEqual(presentation.title, "Auto-reload paused")
-        XCTAssertNil(presentation.progress)
-        XCTAssertEqual(presentation.accessibilityValue, "Auto-reload paused; every 5s")
+        XCTAssertEqual(presentation.state, .reloading)
+        XCTAssertEqual(presentation.intervalLabel, "Every 10s")
+        XCTAssertEqual(presentation.accessibilityValue, "Reload in progress, every 10s")
+    }
+
+    func testPillWithoutCycleStartShowsEmptyRing() {
+        let presentation = AutoReloadPillPresentation.resolve(
+            interval: .fiveSeconds,
+            isInFlight: false,
+            pauseReasons: [],
+            now: Date(timeIntervalSinceReferenceDate: 10_000)
+        )
+
+        XCTAssertEqual(presentation.state, .scheduled(progress: 0))
+        XCTAssertEqual(presentation.accessibilityValue, "Every 5s, auto-reload on")
+    }
+
+    func testPillNamesFirstPauseReason() {
+        let now = Date(timeIntervalSinceReferenceDate: 10_000)
+        let presentation = AutoReloadPillPresentation.resolve(
+            interval: .fiveSeconds,
+            isInFlight: false,
+            pauseReasons: [.queryRunning, .appHidden],
+            now: now,
+            cycleStartedAt: now
+        )
+
+        XCTAssertEqual(presentation.state, .paused(reason: "query running"))
+        XCTAssertEqual(presentation.accessibilityValue, "Auto-reload paused, query running")
+    }
+
+    func testPillExplainsDraftHold() {
+        let now = Date(timeIntervalSinceReferenceDate: 10_000)
+        let presentation = AutoReloadPillPresentation.resolve(
+            interval: .fiveSeconds,
+            isInFlight: false,
+            pauseReasons: [.unappliedFilters],
+            now: now,
+            cycleStartedAt: now
+        )
+
+        XCTAssertEqual(presentation.state, .paused(reason: "unapplied filter edits"))
+    }
+
+    func testPauseReasonsOrderActionableFirst() {
+        let refresh = TableAutoRefresh(
+            interval: .fiveSeconds,
+            isCellEditorOpen: true,
+            isQueryRunning: true,
+            hasUnappliedFilterEdits: true,
+            isWindowVisible: false
+        )
+
+        XCTAssertEqual(
+            refresh.pauseReasons(),
+            [.unappliedFilters, .queryRunning, .cellEditorOpen, .appHidden]
+        )
+        XCTAssertTrue(refresh.isSuspended)
+    }
+
+    func testBackgroundGraceHoldsThenPauses() {
+        let now = Date(timeIntervalSinceReferenceDate: 10_000)
+        let justBackgrounded = TableAutoRefresh(
+            interval: .fiveSeconds,
+            isWindowVisible: false,
+            backgroundedSince: now
+        )
+        XCTAssertFalse(justBackgrounded.isBackgroundHeld(now: now))
+        XCTAssertEqual(justBackgrounded.pauseReasons(now: now), [])
+        XCTAssertFalse(justBackgrounded.isSuspended(now: now))
+
+        let graceExpiredAt = now.addingTimeInterval(TableAutoRefresh.backgroundGraceInterval)
+        XCTAssertTrue(justBackgrounded.isBackgroundHeld(now: graceExpiredAt))
+        XCTAssertEqual(justBackgrounded.pauseReasons(now: graceExpiredAt), [.appHidden])
+        XCTAssertTrue(justBackgrounded.isSuspended(now: graceExpiredAt))
+
+        let unstamped = TableAutoRefresh(interval: .fiveSeconds, isWindowVisible: false)
+        XCTAssertTrue(unstamped.isBackgroundHeld(now: now))
+        XCTAssertTrue(unstamped.isSuspended)
     }
 }

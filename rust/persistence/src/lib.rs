@@ -16,16 +16,35 @@ use thiserror::Error;
 pub const COMPONENT_NAME: &str = "persistence";
 
 /// Latest schema owned by this crate.
-pub const CURRENT_SCHEMA_VERSION: u32 = 11;
+pub const CURRENT_SCHEMA_VERSION: u32 = 13;
 pub const MAX_RECENT_DATABASES_PER_PROFILE: usize = 5;
 const MAX_RECENT_DATABASES_PER_PROFILE_SQL: i64 = 5;
 pub const MAX_RECENT_QUICK_CONNECTS: usize = 10;
 const MAX_RECENT_QUICK_CONNECTS_SQL: i64 = 10;
+/// Global cap for the durable visited-table LRU behind the palette's Recent
+/// Tables route. One entry per profile/database/table triple.
+pub const MAX_RECENT_VISITED_TABLES: usize = 50;
+const MAX_RECENT_VISITED_TABLES_SQL: i64 = 50;
 
 /// Page-size presets the table grid allows, mirrored from
 /// `my_dbms_connectors::ALLOWED_PAGE_ROWS` since persistence must not depend
 /// on the connectors crate.
 pub const ALLOWED_DEFAULT_PAGE_SIZES: [u32; 4] = [25, 50, 100, 200];
+
+/// Maximum age of a retained usage event. Older rows are pruned by the
+/// idle-only cleanup task, never on the query path.
+pub const MAX_USAGE_EVENT_AGE_DAYS: i64 = 90;
+/// Upper bound for the durable usage-event store. The row cap below is sized
+/// so the table stays under this budget even at maximum row width.
+pub const MAX_USAGE_EVENTS_BYTES: i64 = 20 * 1024 * 1024;
+/// Conservative row cap for the usage-event store: at the widest possible
+/// row (~128 bytes including index entries) this stays under
+/// [`MAX_USAGE_EVENTS_BYTES`]. Oldest rows are pruned first.
+pub const MAX_USAGE_EVENT_ROWS: i64 = 131_072;
+/// Estimated bytes per usage-event row, used only for the cleanup log line.
+/// Rows hold one fixed enum string plus small integers, so this overstates
+/// rather than understates reclaimed bytes.
+pub const USAGE_EVENT_ESTIMATED_ROW_BYTES: i64 = 96;
 
 /// Returns the component this adapter layer builds upon.
 #[must_use]
@@ -50,6 +69,8 @@ pub enum PersistenceError {
     InvalidRecentDatabase,
     #[error("recent quick connect is invalid")]
     InvalidRecentQuickConnect,
+    #[error("recent visited table is invalid")]
+    InvalidRecentVisitedTable,
     #[error("default page size is invalid")]
     InvalidDefaultPageSize,
     #[error("default sort is invalid")]
@@ -62,6 +83,8 @@ pub enum PersistenceError {
     InvalidDatabaseCatalogCache,
     #[error("table catalog cache entry is invalid")]
     InvalidTableCatalogCache,
+    #[error("usage event is invalid")]
+    InvalidUsageEvent,
 }
 
 impl From<rusqlite::Error> for PersistenceError {
@@ -210,6 +233,53 @@ pub const APP_MIGRATIONS: &[Migration] = &[
               );
               CREATE INDEX recent_quick_connects_recency
                   ON recent_quick_connects(recency DESC, profile_id ASC, database_name ASC);",
+    },
+    Migration {
+        version: 12,
+        name: "create global recent visited tables",
+        sql: "CREATE TABLE recent_visited_tables (
+                  profile_id TEXT NOT NULL REFERENCES connection_profiles(profile_id) ON DELETE CASCADE,
+                  database_name TEXT NOT NULL CHECK(length(database_name) BETWEEN 1 AND 64),
+                  table_name TEXT NOT NULL CHECK(length(table_name) BETWEEN 1 AND 64),
+                  recency INTEGER NOT NULL,
+                  PRIMARY KEY(profile_id, database_name, table_name)
+              );
+              CREATE INDEX recent_visited_tables_recency
+                  ON recent_visited_tables(recency DESC, profile_id ASC, database_name ASC, table_name ASC);",
+    },
+    Migration {
+        version: 13,
+        name: "create privacy-safe usage events",
+        sql: "CREATE TABLE usage_events (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  recorded_at INTEGER NOT NULL,
+                  event_kind TEXT NOT NULL CHECK(event_kind IN (
+                      'browse_page', 'table_open', 'filter_apply', 'filter_clear',
+                      'sort_apply', 'session_probe', 'session_restore',
+                      'inspector_open', 'query_run', 'session_summary'
+                  )),
+                  offset_bucket INTEGER CHECK(offset_bucket IS NULL OR offset_bucket BETWEEN 0 AND 2),
+                  page_size INTEGER CHECK(page_size IS NULL OR page_size IN (25, 50, 100, 200)),
+                  filter_count INTEGER CHECK(filter_count IS NULL OR (filter_count BETWEEN 0 AND 256)),
+                  has_explicit_sort INTEGER CHECK(has_explicit_sort IS NULL OR has_explicit_sort IN (0, 1)),
+                  refresh INTEGER CHECK(refresh IS NULL OR refresh IN (0, 1)),
+                  cache_hit INTEGER CHECK(cache_hit IS NULL OR cache_hit IN (0, 1)),
+                  tab_count INTEGER CHECK(tab_count IS NULL OR (tab_count BETWEEN 0 AND 64)),
+                  duration_ms INTEGER CHECK(duration_ms IS NULL OR (duration_ms BETWEEN 0 AND 3600000)),
+                  profile_name TEXT CHECK(profile_name IS NULL OR (length(profile_name) BETWEEN 1 AND 256)),
+                  database_name TEXT CHECK(database_name IS NULL OR (length(database_name) BETWEEN 1 AND 64)),
+                  table_name TEXT CHECK(table_name IS NULL OR (length(table_name) BETWEEN 1 AND 64)),
+                  sort_column TEXT CHECK(sort_column IS NULL OR (length(sort_column) BETWEEN 1 AND 64)),
+                  sort_indexed INTEGER CHECK(sort_indexed IS NULL OR sort_indexed IN (0, 1)),
+                  limit_value INTEGER CHECK(limit_value IS NULL OR (limit_value BETWEEN 0 AND 100000)),
+                  offset_value INTEGER CHECK(offset_value IS NULL OR offset_value >= 0),
+                  filter_summary TEXT CHECK(filter_summary IS NULL OR length(filter_summary) <= 4096),
+                  sql_text TEXT CHECK(sql_text IS NULL OR length(sql_text) <= 8192)
+              );
+              CREATE INDEX usage_events_recorded_at
+                  ON usage_events(recorded_at);
+              CREATE INDEX usage_events_kind_recorded_at
+                  ON usage_events(event_kind, recorded_at);",
     },
 ];
 
@@ -370,6 +440,12 @@ impl PersistentStore {
     #[must_use]
     pub const fn recent_quick_connects(&mut self) -> RecentQuickConnectRepository<'_> {
         RecentQuickConnectRepository { store: self }
+    }
+
+    /// Creates a typed repository for the global visited-table LRU.
+    #[must_use]
+    pub const fn recent_visited_tables(&mut self) -> RecentVisitedTableRepository<'_> {
+        RecentVisitedTableRepository { store: self }
     }
 
     /// Creates a typed repository for the per-table browse preference snapshot.
@@ -1038,6 +1114,119 @@ fn validate_recent_quick_connect(
         Ok(())
     } else {
         Err(PersistenceError::InvalidRecentQuickConnect)
+    }
+}
+
+/// One durable visited-table destination. The full profile/database/table
+/// triple is the LRU identity: revisiting the same triple promotes it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecentVisitedTable {
+    pub profile_id: ConnectionProfileId,
+    pub database_name: String,
+    pub table_name: String,
+}
+
+/// Typed repository for the bounded, global visited-table LRU behind the
+/// palette's Recent Tables route.
+pub struct RecentVisitedTableRepository<'a> {
+    store: &'a mut PersistentStore,
+}
+
+impl RecentVisitedTableRepository<'_> {
+    /// Records a visited table, promotes the triple to the front, and keeps
+    /// only the [`MAX_RECENT_VISITED_TABLES`] newest distinct triples.
+    ///
+    /// # Errors
+    /// Returns a redacted error when an input name is invalid or the atomic
+    /// update cannot be completed.
+    pub fn record(
+        &mut self,
+        profile_id: &ConnectionProfileId,
+        database_name: &str,
+        table_name: &str,
+    ) -> Result<(), PersistenceError> {
+        validate_recent_visited_table(profile_id, database_name, table_name)?;
+        let transaction = self
+            .store
+            .connection
+            .transaction()
+            .map_err(PersistenceError::OperationFailed)?;
+        transaction
+            .execute(
+                "INSERT INTO recent_visited_tables(profile_id, database_name, table_name, recency)
+                 VALUES (?1, ?2, ?3, COALESCE((
+                     SELECT MAX(recency) + 1 FROM recent_visited_tables
+                 ), 1))
+                 ON CONFLICT(profile_id, database_name, table_name) DO UPDATE SET
+                     recency = excluded.recency",
+                (profile_id.as_str(), database_name, table_name),
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        transaction
+            .execute(
+                "DELETE FROM recent_visited_tables
+                 WHERE (profile_id, database_name, table_name) NOT IN (
+                     SELECT profile_id, database_name, table_name FROM recent_visited_tables
+                     ORDER BY recency DESC, profile_id ASC, database_name ASC, table_name ASC
+                     LIMIT ?1
+                 )",
+                [MAX_RECENT_VISITED_TABLES_SQL],
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        transaction
+            .commit()
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Lists all global destinations in most-recent-first order.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the query cannot be completed.
+    pub fn list(&self) -> Result<Vec<RecentVisitedTable>, PersistenceError> {
+        let mut statement = self
+            .store
+            .connection
+            .prepare(
+                "SELECT profile_id, database_name, table_name FROM recent_visited_tables
+                 ORDER BY recency DESC, profile_id ASC, database_name ASC, table_name ASC
+                 LIMIT ?1",
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        let destinations = statement
+            .query_map([MAX_RECENT_VISITED_TABLES_SQL], |row| {
+                Ok(RecentVisitedTable {
+                    profile_id: ConnectionProfileId::new(row.get::<_, String>(0)?),
+                    database_name: row.get(1)?,
+                    table_name: row.get(2)?,
+                })
+            })
+            .map_err(PersistenceError::OperationFailed)?
+            .collect::<Result<_, _>>()
+            .map_err(PersistenceError::OperationFailed)?;
+        Ok(destinations)
+    }
+}
+
+fn validate_recent_visited_table(
+    profile_id: &ConnectionProfileId,
+    database_name: &str,
+    table_name: &str,
+) -> Result<(), PersistenceError> {
+    let valid_profile = !profile_id.as_str().is_empty()
+        && profile_id.as_str().len() <= 128
+        && !profile_id.as_str().contains('\0');
+    let valid_database = !database_name.is_empty()
+        && database_name.len() <= 64
+        && !database_name.contains('\0')
+        && database_name.trim() == database_name;
+    let valid_table = !table_name.is_empty()
+        && table_name.len() <= 64
+        && !table_name.contains('\0')
+        && table_name.trim() == table_name;
+    if valid_profile && valid_database && valid_table {
+        Ok(())
+    } else {
+        Err(PersistenceError::InvalidRecentVisitedTable)
     }
 }
 
@@ -1851,6 +2040,535 @@ impl TableCatalogCacheRepository<'_> {
             .map(|_| ())
             .map_err(PersistenceError::OperationFailed)
     }
+}
+
+/// Fixed usage-event kinds. The store records events plus small integer
+/// buckets and analyst-approved context: profile/database/table names, the
+/// effective sort column and whether it is indexed, limit/offset magnitudes,
+/// and per-filter column/operator descriptors (never filter values, cell
+/// values, credentials, hosts, or ports). Raw SQL text is stored only while
+/// the temporary FFI analysis flag is enabled.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum UsageEventKind {
+    BrowsePage,
+    TableOpen,
+    FilterApply,
+    FilterClear,
+    SortApply,
+    SessionProbe,
+    SessionRestore,
+    InspectorOpen,
+    QueryRun,
+    SessionSummary,
+}
+
+impl UsageEventKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::BrowsePage => "browse_page",
+            Self::TableOpen => "table_open",
+            Self::FilterApply => "filter_apply",
+            Self::FilterClear => "filter_clear",
+            Self::SortApply => "sort_apply",
+            Self::SessionProbe => "session_probe",
+            Self::SessionRestore => "session_restore",
+            Self::InspectorOpen => "inspector_open",
+            Self::QueryRun => "query_run",
+            Self::SessionSummary => "session_summary",
+        }
+    }
+
+    fn from_storage(value: &str) -> Option<Self> {
+        match value {
+            "browse_page" => Some(Self::BrowsePage),
+            "table_open" => Some(Self::TableOpen),
+            "filter_apply" => Some(Self::FilterApply),
+            "filter_clear" => Some(Self::FilterClear),
+            "sort_apply" => Some(Self::SortApply),
+            "session_probe" => Some(Self::SessionProbe),
+            "session_restore" => Some(Self::SessionRestore),
+            "inspector_open" => Some(Self::InspectorOpen),
+            "query_run" => Some(Self::QueryRun),
+            "session_summary" => Some(Self::SessionSummary),
+            _ => None,
+        }
+    }
+}
+
+/// One usage event: a fixed kind plus optional integer buckets and
+/// analyst-approved context.
+///
+/// `offset_bucket` is 0 for the first page, 1 for page 2, 2 for deeper
+/// pages. `page_size` is one of the closed page-size presets. Names identify
+/// the profile/database/table under investigation; `sort_column` is the
+/// effective sort with `sort_indexed` telling whether that column carries an
+/// index; `limit_value`/`offset_value` are the raw page magnitudes;
+/// `filter_summary` is a JSON list of per-filter column/operator descriptors
+/// with no values; `sql_text` holds the rendered query only while the
+/// temporary analysis flag is enabled. Raw offsets, names, values, and
+/// endpoints are never representable in this type beyond these fields, and
+/// credentials, hosts, ports, filter values, and cell values are never
+/// representable at all.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UsageEvent {
+    pub recorded_at: i64,
+    pub kind: UsageEventKind,
+    pub offset_bucket: Option<u8>,
+    pub page_size: Option<u32>,
+    pub filter_count: Option<u32>,
+    pub has_explicit_sort: Option<bool>,
+    pub refresh: Option<bool>,
+    pub cache_hit: Option<bool>,
+    pub tab_count: Option<u32>,
+    pub duration_ms: Option<u64>,
+    pub profile_name: Option<String>,
+    pub database_name: Option<String>,
+    pub table_name: Option<String>,
+    pub sort_column: Option<String>,
+    pub sort_indexed: Option<bool>,
+    pub limit_value: Option<u64>,
+    pub offset_value: Option<u64>,
+    pub filter_summary: Option<String>,
+    pub sql_text: Option<String>,
+}
+
+impl UsageEvent {
+    /// Minimal event carrying only a kind and timestamp.
+    #[must_use]
+    pub fn minimal(recorded_at: i64, kind: UsageEventKind) -> Self {
+        Self {
+            recorded_at,
+            kind,
+            offset_bucket: None,
+            page_size: None,
+            filter_count: None,
+            has_explicit_sort: None,
+            refresh: None,
+            cache_hit: None,
+            tab_count: None,
+            duration_ms: None,
+            profile_name: None,
+            database_name: None,
+            table_name: None,
+            sort_column: None,
+            sort_indexed: None,
+            limit_value: None,
+            offset_value: None,
+            filter_summary: None,
+            sql_text: None,
+        }
+    }
+
+    fn validate(&self) -> Result<(), PersistenceError> {
+        let valid = self.recorded_at >= 0
+            && self.offset_bucket.map_or(true, |bucket| bucket <= 2)
+            && self
+                .page_size
+                .map_or(true, |size| ALLOWED_DEFAULT_PAGE_SIZES.contains(&size))
+            && self.filter_count.map_or(true, |count| count <= 256)
+            && self.tab_count.map_or(true, |count| count <= 64)
+            && self
+                .duration_ms
+                .map_or(true, |duration| duration <= 3_600_000)
+            && self.profile_name.as_deref().map_or(true, |name| {
+                !name.is_empty() && name.len() <= 256 && !name.contains('\0')
+            })
+            && self.database_name.as_deref().map_or(true, |name| {
+                !name.is_empty() && name.len() <= 64 && !name.contains('\0')
+            })
+            && self.table_name.as_deref().map_or(true, |name| {
+                !name.is_empty() && name.len() <= 64 && !name.contains('\0')
+            })
+            && self.sort_column.as_deref().map_or(true, |name| {
+                !name.is_empty() && name.len() <= 64 && !name.contains('\0')
+            })
+            && self.limit_value.map_or(true, |limit| limit <= 100_000)
+            && self.filter_summary.as_deref().map_or(true, |summary| {
+                summary.len() <= 4096 && !summary.contains('\0')
+            })
+            && self
+                .sql_text
+                .as_deref()
+                .map_or(true, |sql| sql.len() <= 8192 && !sql.contains('\0'));
+        if valid {
+            Ok(())
+        } else {
+            Err(PersistenceError::InvalidUsageEvent)
+        }
+    }
+}
+
+/// Outcome of one idle-only retention pass over the usage-event store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UsagePruneStats {
+    pub deleted_by_age: u64,
+    pub deleted_by_size: u64,
+    pub bytes_reclaimed_estimate: u64,
+}
+
+/// One flow's event count since a cutoff, for the usage report.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UsageFlowCount {
+    pub kind: UsageEventKind,
+    pub count: u64,
+}
+
+/// Typed repository for the bounded, privacy-safe usage-event store.
+///
+/// Events accumulate in bounded batches and are pruned by the idle-only
+/// cleanup task to at most [`MAX_USAGE_EVENT_AGE_DAYS`] days and at most
+/// [`MAX_USAGE_EVENTS_BYTES`] bytes (enforced via [`MAX_USAGE_EVENT_ROWS`]).
+/// No other durable data cache may be added through this repository.
+pub struct UsageEventRepository<'a> {
+    store: &'a mut PersistentStore,
+}
+
+impl UsageEventRepository<'_> {
+    /// Appends one batch of validated events atomically.
+    ///
+    /// # Errors
+    /// Returns [`PersistenceError::InvalidUsageEvent`] when any event carries
+    /// an out-of-range bucket, or a redacted error when the write fails.
+    pub fn record_batch(&mut self, events: &[UsageEvent]) -> Result<usize, PersistenceError> {
+        for event in events {
+            event.validate()?;
+        }
+        let transaction = self
+            .store
+            .connection
+            .transaction()
+            .map_err(PersistenceError::OperationFailed)?;
+        for event in events {
+            transaction
+                .execute(
+                    "INSERT INTO usage_events(
+                        recorded_at, event_kind, offset_bucket, page_size,
+                        filter_count, has_explicit_sort, refresh, cache_hit,
+                        tab_count, duration_ms, profile_name, database_name,
+                        table_name, sort_column, sort_indexed, limit_value,
+                        offset_value, filter_summary, sql_text
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                               ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                    rusqlite::params![
+                        event.recorded_at,
+                        event.kind.as_str(),
+                        event.offset_bucket.map(i64::from),
+                        event.page_size.map(i64::from),
+                        event.filter_count.map(i64::from),
+                        event.has_explicit_sort.map(i64::from),
+                        event.refresh.map(i64::from),
+                        event.cache_hit.map(i64::from),
+                        event.tab_count.map(i64::from),
+                        event
+                            .duration_ms
+                            .map(|duration| i64::try_from(duration).unwrap_or(i64::MAX)),
+                        event.profile_name.clone(),
+                        event.database_name.clone(),
+                        event.table_name.clone(),
+                        event.sort_column.clone(),
+                        event.sort_indexed.map(i64::from),
+                        event
+                            .limit_value
+                            .map(|limit| i64::try_from(limit).unwrap_or(i64::MAX)),
+                        event
+                            .offset_value
+                            .map(|offset| i64::try_from(offset).unwrap_or(i64::MAX)),
+                        event.filter_summary.clone(),
+                        event.sql_text.clone(),
+                    ],
+                )
+                .map_err(PersistenceError::OperationFailed)?;
+        }
+        transaction
+            .commit()
+            .map_err(PersistenceError::OperationFailed)?;
+        Ok(events.len())
+    }
+
+    /// Counts events per kind since `since_unix_seconds`, most frequent first.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the query cannot be completed.
+    pub fn flow_counts(
+        &self,
+        since_unix_seconds: i64,
+    ) -> Result<Vec<UsageFlowCount>, PersistenceError> {
+        let mut statement = self
+            .store
+            .connection
+            .prepare(
+                "SELECT event_kind, COUNT(*) FROM usage_events
+                 WHERE recorded_at >= ?1
+                 GROUP BY event_kind ORDER BY COUNT(*) DESC, event_kind ASC",
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        let counts = statement
+            .query_map([since_unix_seconds], |row| {
+                let kind: String = row.get(0)?;
+                let count: u64 = row.get(1)?;
+                Ok((kind, count))
+            })
+            .map_err(PersistenceError::OperationFailed)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(PersistenceError::OperationFailed)?;
+        counts
+            .into_iter()
+            .map(|(kind, count)| match UsageEventKind::from_storage(&kind) {
+                Some(kind) => Ok(UsageFlowCount { kind, count }),
+                None => Err(PersistenceError::InvalidUsageEvent),
+            })
+            .collect()
+    }
+
+    /// Counts `browse_page` events per offset bucket since a cutoff.
+    ///
+    /// Returns `(offset_bucket, count)` rows for buckets 0 (first page),
+    /// 1 (page 2), and 2 (deeper). Missing buckets have zero browses.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the query cannot be completed.
+    pub fn offset_histogram(
+        &self,
+        since_unix_seconds: i64,
+    ) -> Result<Vec<(u8, u64)>, PersistenceError> {
+        let mut statement = self
+            .store
+            .connection
+            .prepare(
+                "SELECT offset_bucket, COUNT(*) FROM usage_events
+                 WHERE event_kind = 'browse_page' AND recorded_at >= ?1
+                 GROUP BY offset_bucket ORDER BY offset_bucket ASC",
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        let buckets = statement
+            .query_map([since_unix_seconds], |row| {
+                let bucket: u8 = row.get(0)?;
+                let count: u64 = row.get(1)?;
+                Ok((bucket, count))
+            })
+            .map_err(PersistenceError::OperationFailed)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(PersistenceError::OperationFailed)?;
+        Ok(buckets)
+    }
+
+    /// Counts cache hits and total events for one kind since a cutoff.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the query cannot be completed.
+    pub fn cache_hit_rate(
+        &self,
+        kind: UsageEventKind,
+        since_unix_seconds: i64,
+    ) -> Result<(u64, u64), PersistenceError> {
+        let (hits, total): (u64, u64) = self
+            .store
+            .connection
+            .query_row(
+                "SELECT COUNT(CASE WHEN cache_hit = 1 THEN 1 END), COUNT(*)
+                 FROM usage_events WHERE event_kind = ?1 AND recorded_at >= ?2",
+                (kind.as_str(), since_unix_seconds),
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        Ok((hits, total))
+    }
+
+    /// Returns the newest events, most recent first, bounded by `limit`
+    /// (capped at 5,000 rows). Backs debugging and test verification that
+    /// only approved fields reach durable storage.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the query fails or a stored row is corrupt.
+    pub fn recent_events(&self, limit: u32) -> Result<Vec<UsageEvent>, PersistenceError> {
+        let limit = i64::from(limit.min(5000));
+        let mut statement = self
+            .store
+            .connection
+            .prepare(
+                "SELECT recorded_at, event_kind, offset_bucket, page_size,
+                    filter_count, has_explicit_sort, refresh, cache_hit,
+                    tab_count, duration_ms, profile_name, database_name,
+                    table_name, sort_column, sort_indexed, limit_value,
+                    offset_value, filter_summary, sql_text
+                 FROM usage_events ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        let events = statement
+            .query_map([limit], usage_event_from_row)
+            .map_err(PersistenceError::OperationFailed)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(PersistenceError::OperationFailed)?;
+        Ok(events)
+    }
+
+    /// Returns the number of stored usage events.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the query cannot be completed.
+    pub fn row_count(&self) -> Result<u64, PersistenceError> {
+        self.store
+            .connection
+            .query_row("SELECT COUNT(*) FROM usage_events", [], |row| row.get(0))
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Estimates the usage table's bytes from row structure plus stored text.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the query cannot be completed.
+    pub fn estimated_bytes(&self) -> Result<u64, PersistenceError> {
+        let (rows, text_bytes): (i64, i64) = self
+            .store
+            .connection
+            .query_row(
+                "SELECT COUNT(*),
+                    COALESCE(SUM(
+                        LENGTH(COALESCE(profile_name, '')) +
+                        LENGTH(COALESCE(database_name, '')) +
+                        LENGTH(COALESCE(table_name, '')) +
+                        LENGTH(COALESCE(sort_column, '')) +
+                        LENGTH(COALESCE(filter_summary, '')) +
+                        LENGTH(COALESCE(sql_text, ''))
+                    ), 0)
+                 FROM usage_events",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        let rows = u64::try_from(rows).unwrap_or(0);
+        let text_bytes = u64::try_from(text_bytes).unwrap_or(0);
+        Ok(rows
+            .saturating_mul(u64::try_from(USAGE_EVENT_ESTIMATED_ROW_BYTES).unwrap_or(0))
+            .saturating_add(text_bytes))
+    }
+
+    /// Deletes events older than `cutoff_unix_seconds` and reports rows removed.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the deletion cannot be completed.
+    pub fn prune_older_than(&mut self, cutoff_unix_seconds: i64) -> Result<u64, PersistenceError> {
+        self.store
+            .connection
+            .execute(
+                "DELETE FROM usage_events WHERE recorded_at < ?1",
+                [cutoff_unix_seconds],
+            )
+            .map(|changed| u64::try_from(changed).unwrap_or(u64::MAX))
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Enforces the 90-day age cap and the 20 MiB size cap, oldest rows
+    /// first. The size check uses measured text bytes plus a conservative
+    /// per-row estimate, so wide rows from the temporary raw-SQL analysis
+    /// flag cannot push the table past the budget. Runs only from the
+    /// idle-only cleanup task, never on the query path.
+    ///
+    /// # Errors
+    /// Returns a redacted error when retention cannot be enforced.
+    pub fn enforce_retention(
+        &mut self,
+        now_unix_seconds: i64,
+    ) -> Result<UsagePruneStats, PersistenceError> {
+        let age_cutoff = now_unix_seconds.saturating_sub(MAX_USAGE_EVENT_AGE_DAYS * 86_400);
+        let deleted_by_age = self.prune_older_than(age_cutoff)?;
+        let total: i64 = self
+            .store
+            .connection
+            .query_row("SELECT COUNT(*) FROM usage_events", [], |row| row.get(0))
+            .map_err(PersistenceError::OperationFailed)?;
+        let row_overflow = total.saturating_sub(MAX_USAGE_EVENT_ROWS);
+        let mut deleted_by_size = 0u64;
+        if row_overflow > 0 {
+            deleted_by_size = deleted_by_size.saturating_add(
+                self.store
+                    .connection
+                    .execute(
+                        "DELETE FROM usage_events WHERE id IN (
+                             SELECT id FROM usage_events ORDER BY id ASC LIMIT ?1
+                         )",
+                        [row_overflow],
+                    )
+                    .map(|changed| u64::try_from(changed).unwrap_or(u64::MAX))
+                    .map_err(PersistenceError::OperationFailed)?,
+            );
+        }
+        for _ in 0..64 {
+            if self.estimated_bytes()? <= u64::try_from(MAX_USAGE_EVENTS_BYTES).unwrap_or(u64::MAX)
+            {
+                break;
+            }
+            let deleted = self
+                .store
+                .connection
+                .execute(
+                    "DELETE FROM usage_events WHERE id IN (
+                         SELECT id FROM usage_events ORDER BY id ASC LIMIT 1000
+                     )",
+                    [],
+                )
+                .map(|changed| u64::try_from(changed).unwrap_or(u64::MAX))
+                .map_err(PersistenceError::OperationFailed)?;
+            deleted_by_size = deleted_by_size.saturating_add(deleted);
+            if deleted == 0 {
+                break;
+            }
+        }
+        let deleted = deleted_by_age.saturating_add(deleted_by_size);
+        let bytes_reclaimed_estimate =
+            deleted.saturating_mul(u64::try_from(USAGE_EVENT_ESTIMATED_ROW_BYTES).unwrap_or(0));
+        Ok(UsagePruneStats {
+            deleted_by_age,
+            deleted_by_size,
+            bytes_reclaimed_estimate,
+        })
+    }
+}
+
+impl PersistentStore {
+    /// Creates a typed repository for the bounded usage-event store.
+    #[must_use]
+    pub const fn usage_events(&mut self) -> UsageEventRepository<'_> {
+        UsageEventRepository { store: self }
+    }
+}
+
+fn usage_kind_from_storage(value: &str) -> Result<UsageEventKind, rusqlite::Error> {
+    UsageEventKind::from_storage(value).ok_or(rusqlite::Error::InvalidQuery)
+}
+
+fn usage_event_from_row(row: &rusqlite::Row<'_>) -> Result<UsageEvent, rusqlite::Error> {
+    let page_size: Option<i64> = row.get(3)?;
+    let filter_count: Option<i64> = row.get(4)?;
+    let has_explicit_sort: Option<i64> = row.get(5)?;
+    let refresh: Option<i64> = row.get(6)?;
+    let cache_hit: Option<i64> = row.get(7)?;
+    let tab_count: Option<i64> = row.get(8)?;
+    let duration_ms: Option<i64> = row.get(9)?;
+    let sort_indexed: Option<i64> = row.get(14)?;
+    let limit_value: Option<i64> = row.get(15)?;
+    let offset_value: Option<i64> = row.get(16)?;
+    Ok(UsageEvent {
+        recorded_at: row.get(0)?,
+        kind: usage_kind_from_storage(row.get::<_, String>(1)?.as_str())?,
+        offset_bucket: row.get(2)?,
+        page_size: page_size.map(|size| u32::try_from(size).unwrap_or(u32::MAX)),
+        filter_count: filter_count.map(|count| u32::try_from(count).unwrap_or(u32::MAX)),
+        has_explicit_sort: has_explicit_sort.map(|flag| flag != 0),
+        refresh: refresh.map(|flag| flag != 0),
+        cache_hit: cache_hit.map(|flag| flag != 0),
+        tab_count: tab_count.map(|count| u32::try_from(count).unwrap_or(u32::MAX)),
+        duration_ms: duration_ms.map(|duration| u64::try_from(duration).unwrap_or(u64::MAX)),
+        profile_name: row.get(10)?,
+        database_name: row.get(11)?,
+        table_name: row.get(12)?,
+        sort_column: row.get(13)?,
+        sort_indexed: sort_indexed.map(|flag| flag != 0),
+        limit_value: limit_value.map(|limit| u64::try_from(limit).unwrap_or(u64::MAX)),
+        offset_value: offset_value.map(|offset| u64::try_from(offset).unwrap_or(u64::MAX)),
+        filter_summary: row.get(17)?,
+        sql_text: row.get(18)?,
+    })
 }
 
 fn now_unix_seconds() -> i64 {
@@ -2790,9 +3508,12 @@ mod tests {
                 "database_catalog_cache",
                 "recent_databases",
                 "recent_quick_connects",
+                "recent_visited_tables",
+                "sqlite_sequence",
                 "table_browse_preferences",
                 "table_catalog_cache",
-                "table_schema_cache"
+                "table_schema_cache",
+                "usage_events"
             ]
         );
         Ok(())
@@ -3297,6 +4018,112 @@ mod tests {
                 .recent_quick_connects()
                 .record(profile.id(), "tenant_a", " invalid "),
             Err(PersistenceError::InvalidRecentQuickConnect)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn recent_visited_tables_are_global_promoted_deduplicated_and_capped(
+    ) -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let first = recent_profile("profile-a");
+        let second = recent_profile("profile-b");
+        store
+            .connection_profiles()
+            .save(&first, &CleartextCredential::new(""))?;
+        store
+            .connection_profiles()
+            .save(&second, &CleartextCredential::new(""))?;
+
+        for index in 0..=MAX_RECENT_VISITED_TABLES {
+            store.recent_visited_tables().record(
+                if index == MAX_RECENT_VISITED_TABLES {
+                    second.id()
+                } else {
+                    first.id()
+                },
+                &format!("database_{index}"),
+                "orders",
+            )?;
+        }
+        // The same triple recorded twice promotes instead of duplicating.
+        store
+            .recent_visited_tables()
+            .record(first.id(), "database_2", "orders")?;
+        // A different table in the same database is a distinct triple.
+        store
+            .recent_visited_tables()
+            .record(first.id(), "database_2", "invoices")?;
+
+        let destinations = store.recent_visited_tables().list()?;
+        assert_eq!(destinations.len(), MAX_RECENT_VISITED_TABLES);
+        assert_eq!(destinations[0].profile_id, first.id().clone());
+        assert_eq!(destinations[0].database_name, "database_2");
+        assert_eq!(destinations[0].table_name, "invoices");
+        assert_eq!(destinations[1].table_name, "orders");
+        assert_eq!(destinations[1].database_name, "database_2");
+        assert!(destinations
+            .iter()
+            .any(|destination| destination.profile_id.as_str() == second.id().as_str()));
+        assert!(!destinations
+            .iter()
+            .any(|destination| destination.database_name == "database_0"));
+        Ok(())
+    }
+
+    #[test]
+    fn recent_visited_tables_reopen_and_cascade_with_profile_deletion(
+    ) -> Result<(), PersistenceError> {
+        let directory = tempfile::tempdir().map_err(|_| PersistenceError::InvalidMigrationPlan)?;
+        let path = directory.path().join("state.sqlite");
+        let profile = recent_profile("profile-a");
+        {
+            let mut store = PersistentStore::open_file(&path)?;
+            store
+                .connection_profiles()
+                .save(&profile, &CleartextCredential::new(""))?;
+            store
+                .recent_visited_tables()
+                .record(profile.id(), "tenant_a", "orders")?;
+        }
+
+        let mut reopened = PersistentStore::open_file(&path)?;
+        let destinations = reopened.recent_visited_tables().list()?;
+        assert_eq!(destinations.len(), 1);
+        assert_eq!(destinations[0].profile_id, profile.id().clone());
+        assert_eq!(destinations[0].database_name, "tenant_a");
+        assert_eq!(destinations[0].table_name, "orders");
+        assert!(reopened.connection_profiles().delete(profile.id())?);
+        assert!(reopened.recent_visited_tables().list()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn recent_visited_table_rejects_invalid_names_without_leaking_values(
+    ) -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+        let unsafe_name = " tenant-password-like-value ";
+        let error = store
+            .recent_visited_tables()
+            .record(profile.id(), unsafe_name, "orders")
+            .expect_err("whitespace-padded database names must fail");
+        assert_eq!(error.to_string(), "recent visited table is invalid");
+        assert!(!format!("{error:?}").contains(unsafe_name));
+        assert!(matches!(
+            store
+                .recent_visited_tables()
+                .record(profile.id(), "tenant_a", " invalid "),
+            Err(PersistenceError::InvalidRecentVisitedTable)
+        ));
+        assert!(matches!(
+            store
+                .recent_visited_tables()
+                .record(profile.id(), "", "orders"),
+            Err(PersistenceError::InvalidRecentVisitedTable)
         ));
         Ok(())
     }
@@ -4727,6 +5554,334 @@ mod tests {
             store.table_catalog_cache().read(profile.id(), "tenant_b")?,
             None
         );
+        Ok(())
+    }
+
+    fn usage_fixture(
+        recorded_at: i64,
+        kind: UsageEventKind,
+        offset_bucket: Option<u8>,
+        cache_hit: Option<bool>,
+    ) -> UsageEvent {
+        UsageEvent {
+            recorded_at,
+            kind,
+            offset_bucket,
+            page_size: Some(25),
+            filter_count: Some(0),
+            has_explicit_sort: Some(false),
+            refresh: Some(false),
+            cache_hit,
+            tab_count: None,
+            duration_ms: None,
+            profile_name: None,
+            database_name: None,
+            table_name: None,
+            sort_column: None,
+            sort_indexed: None,
+            limit_value: None,
+            offset_value: None,
+            filter_summary: None,
+            sql_text: None,
+        }
+    }
+
+    #[test]
+    fn usage_events_schema_holds_only_approved_columns() -> Result<(), PersistenceError> {
+        let store = PersistentStore::open_in_memory()?;
+        assert_eq!(store.schema_version()?, CURRENT_SCHEMA_VERSION);
+        let names: Vec<String> = store
+            .connection()
+            .prepare("SELECT name FROM pragma_table_info('usage_events') ORDER BY cid")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            names,
+            vec![
+                "id",
+                "recorded_at",
+                "event_kind",
+                "offset_bucket",
+                "page_size",
+                "filter_count",
+                "has_explicit_sort",
+                "refresh",
+                "cache_hit",
+                "tab_count",
+                "duration_ms",
+                "profile_name",
+                "database_name",
+                "table_name",
+                "sort_column",
+                "sort_indexed",
+                "limit_value",
+                "offset_value",
+                "filter_summary",
+                "sql_text",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+            "usage_events must never gain credential, host, port, or value columns"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn usage_events_reject_unknown_kinds_and_out_of_range_buckets() -> Result<(), PersistenceError>
+    {
+        let mut store = PersistentStore::open_in_memory()?;
+        let mut invalid_page_size = usage_fixture(
+            1_700_000_000,
+            UsageEventKind::BrowsePage,
+            Some(0),
+            Some(false),
+        );
+        invalid_page_size.page_size = Some(30);
+        assert!(matches!(
+            store.usage_events().record_batch(&[invalid_page_size]),
+            Err(PersistenceError::InvalidUsageEvent)
+        ));
+        let mut invalid_bucket = usage_fixture(
+            1_700_000_000,
+            UsageEventKind::BrowsePage,
+            Some(9),
+            Some(false),
+        );
+        invalid_bucket.offset_bucket = Some(9);
+        assert!(matches!(
+            store.usage_events().record_batch(&[invalid_bucket]),
+            Err(PersistenceError::InvalidUsageEvent)
+        ));
+        let mut invalid_tabs = UsageEvent::minimal(1_700_000_000, UsageEventKind::SessionSummary);
+        invalid_tabs.tab_count = Some(65);
+        assert!(matches!(
+            store.usage_events().record_batch(&[invalid_tabs]),
+            Err(PersistenceError::InvalidUsageEvent)
+        ));
+        let mut invalid_name = UsageEvent::minimal(1_700_000_000, UsageEventKind::BrowsePage);
+        invalid_name.profile_name = Some("has\0nul".to_owned());
+        assert!(matches!(
+            store.usage_events().record_batch(&[invalid_name]),
+            Err(PersistenceError::InvalidUsageEvent)
+        ));
+        let mut oversized_sql = UsageEvent::minimal(1_700_000_000, UsageEventKind::QueryRun);
+        oversized_sql.sql_text = Some("x".repeat(8193));
+        assert!(matches!(
+            store.usage_events().record_batch(&[oversized_sql]),
+            Err(PersistenceError::InvalidUsageEvent)
+        ));
+        assert_eq!(store.usage_events().row_count()?, 0);
+        store
+            .connection()
+            .execute(
+                "INSERT INTO usage_events(recorded_at, event_kind) VALUES (?1, 'tenant_table')",
+                [1_700_000_000],
+            )
+            .map(|_| ())
+            .map_err(PersistenceError::OperationFailed)
+            .expect_err("CHECK must reject free-form kinds outside the fixed set");
+        Ok(())
+    }
+
+    #[test]
+    fn usage_events_report_flows_histogram_and_hit_rate() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let now = 1_800_000_000;
+        let day = 86_400;
+        let events = vec![
+            usage_fixture(now - day, UsageEventKind::BrowsePage, Some(0), Some(false)),
+            usage_fixture(now - day, UsageEventKind::BrowsePage, Some(0), Some(true)),
+            usage_fixture(now - day, UsageEventKind::BrowsePage, Some(1), Some(false)),
+            usage_fixture(
+                now - 8 * day,
+                UsageEventKind::BrowsePage,
+                Some(2),
+                Some(false),
+            ),
+            usage_fixture(
+                now - 40 * day,
+                UsageEventKind::BrowsePage,
+                Some(2),
+                Some(false),
+            ),
+            usage_fixture(now - day, UsageEventKind::TableOpen, None, None),
+            usage_fixture(now - day, UsageEventKind::InspectorOpen, None, None),
+            usage_fixture(now - day, UsageEventKind::QueryRun, None, None),
+            usage_fixture(now - day, UsageEventKind::SessionProbe, None, Some(true)),
+            usage_fixture(now - day, UsageEventKind::SessionProbe, None, Some(false)),
+            usage_fixture(
+                now - 100 * day,
+                UsageEventKind::BrowsePage,
+                Some(0),
+                Some(false),
+            ),
+        ];
+        assert_eq!(store.usage_events().record_batch(&events)?, events.len());
+
+        let week = store.usage_events().flow_counts(now - 7 * day)?;
+        let week_browse = week
+            .iter()
+            .find(|count| count.kind == UsageEventKind::BrowsePage)
+            .expect("browse_page should be counted");
+        assert_eq!(week_browse.count, 3);
+        assert!(
+            week.iter()
+                .all(|count| count.kind != UsageEventKind::SessionSummary),
+            "kinds outside the window must not appear"
+        );
+
+        let histogram = store.usage_events().offset_histogram(now - 7 * day)?;
+        assert_eq!(histogram, vec![(0, 2), (1, 1)]);
+
+        let (hits, total) = store
+            .usage_events()
+            .cache_hit_rate(UsageEventKind::SessionProbe, now - 7 * day)?;
+        assert_eq!((hits, total), (1, 2));
+
+        let month_histogram = store.usage_events().offset_histogram(now - 30 * day)?;
+        assert_eq!(month_histogram, vec![(0, 2), (1, 1), (2, 1)]);
+        Ok(())
+    }
+
+    #[test]
+    fn usage_events_round_trip_names_and_derived_points() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let mut event = usage_fixture(
+            1_800_000_000,
+            UsageEventKind::BrowsePage,
+            Some(2),
+            Some(false),
+        );
+        event.profile_name = Some("analytics-ro".to_owned());
+        event.database_name = Some("tenant_a".to_owned());
+        event.table_name = Some("events".to_owned());
+        event.sort_column = Some("time_created".to_owned());
+        event.sort_indexed = Some(true);
+        event.limit_value = Some(25);
+        event.offset_value = Some(50);
+        event.filter_summary = Some(r#"[{"c":"status","o":"Equal","v":true}]"#.to_owned());
+        event.sql_text = Some("SELECT * FROM `events` LIMIT 26 OFFSET 50".to_owned());
+        store.usage_events().record_batch(&[event])?;
+        let row: (
+            String,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            String,
+            String,
+        ) = store.connection().query_row(
+            "SELECT profile_name, database_name, table_name, sort_column,
+                    sort_indexed, limit_value, offset_value,
+                    filter_summary, sql_text
+                 FROM usage_events",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            },
+        )?;
+        assert_eq!(
+            row,
+            (
+                "analytics-ro".to_owned(),
+                "tenant_a".to_owned(),
+                "events".to_owned(),
+                "time_created".to_owned(),
+                1,
+                25,
+                50,
+                r#"[{"c":"status","o":"Equal","v":true}]"#.to_owned(),
+                "SELECT * FROM `events` LIMIT 26 OFFSET 50".to_owned(),
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn usage_events_enforce_age_and_size_caps_oldest_first() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let now = 1_800_000_000;
+        let day = 86_400;
+        let old = UsageEvent::minimal(now - 91 * day, UsageEventKind::BrowsePage);
+        let fresh = UsageEvent::minimal(now, UsageEventKind::BrowsePage);
+        store.usage_events().record_batch(&[old, fresh])?;
+        let stats = store.usage_events().enforce_retention(now)?;
+        assert_eq!(stats.deleted_by_age, 1);
+        assert_eq!(stats.deleted_by_size, 0);
+        assert_eq!(store.usage_events().row_count()?, 1);
+
+        let overflow = usize::try_from(MAX_USAGE_EVENT_ROWS + 10).unwrap_or(usize::MAX);
+        let batch = vec![UsageEvent::minimal(now, UsageEventKind::QueryRun); overflow];
+        store.usage_events().record_batch(&batch)?;
+        let stats = store.usage_events().enforce_retention(now)?;
+        assert!(
+            store.usage_events().row_count()?
+                <= u64::try_from(MAX_USAGE_EVENT_ROWS).unwrap_or(u64::MAX)
+        );
+        assert_eq!(
+            stats.deleted_by_age + stats.deleted_by_size,
+            (overflow + 1) as u64 - store.usage_events().row_count()?,
+        );
+        let oldest: i64 = store.connection().query_row(
+            "SELECT MIN(recorded_at) FROM usage_events",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            oldest, now,
+            "size pruning must remove the oldest rows first"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn usage_events_size_cap_accounts_for_raw_sql_bytes() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let now = 1_800_000_000;
+        let mut fat = UsageEvent::minimal(now - 10, UsageEventKind::QueryRun);
+        fat.sql_text = Some("x".repeat(8000));
+        let mut thin = UsageEvent::minimal(now, UsageEventKind::QueryRun);
+        thin.sql_text = Some("SELECT 1".to_owned());
+        // ~22.7 MiB of raw-SQL rows: over budget, but one 1000-row prune pass
+        // brings the table back under while the newest rows survive.
+        let batch = vec![fat; 2800];
+        store.usage_events().record_batch(&batch)?;
+        store
+            .usage_events()
+            .record_batch(std::slice::from_ref(&thin))?;
+        assert!(
+            store.usage_events().estimated_bytes()?
+                > u64::try_from(MAX_USAGE_EVENTS_BYTES).unwrap_or(u64::MAX)
+        );
+        store.usage_events().enforce_retention(now)?;
+        assert!(
+            store.usage_events().estimated_bytes()?
+                <= u64::try_from(MAX_USAGE_EVENTS_BYTES).unwrap_or(0)
+        );
+        let remaining: u64 = store.usage_events().row_count()?;
+        assert!(
+            remaining > 0,
+            "newest rows must survive byte-budget pruning"
+        );
+        let newest: i64 = store.connection().query_row(
+            "SELECT MAX(recorded_at) FROM usage_events",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(newest, now);
         Ok(())
     }
 }

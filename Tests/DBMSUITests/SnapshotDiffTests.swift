@@ -353,15 +353,22 @@ final class AutoRefreshLogicTests: XCTestCase {
         XCTAssertEqual(client.autoRefreshBrowseRecorder.all.count, before + 1)
 
         viewModel.isWindowVisible = false
+        // Within the 5-minute background grace ticks keep firing, so brief
+        // focus trips never stall the cadence.
         scheduler.fire(id: scheduleID)
-        let beforeHidden = client.autoRefreshBrowseRecorder.all.count
-        XCTAssertEqual(client.autoRefreshBrowseRecorder.all.count, beforeHidden)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(client.autoRefreshBrowseRecorder.all.count, before + 2)
+
+        viewModel.expireAutoRefreshBackgroundGraceForTesting()
+        scheduler.fire(id: scheduleID)
+        let beforeExpired = client.autoRefreshBrowseRecorder.all.count
+        XCTAssertEqual(client.autoRefreshBrowseRecorder.all.count, beforeExpired)
         XCTAssertEqual(viewModel.autoRefresh.interval, .fiveSeconds)
 
         viewModel.isWindowVisible = true
         scheduler.fire(id: scheduleID)
         try? await Task.sleep(for: .milliseconds(30))
-        XCTAssertEqual(client.autoRefreshBrowseRecorder.all.count, beforeHidden + 1)
+        XCTAssertEqual(client.autoRefreshBrowseRecorder.all.count, beforeExpired + 1)
     }
 
     func testReplacingOrDisablingIntervalRejectsStaleTimerCallbacks() async {

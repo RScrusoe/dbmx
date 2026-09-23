@@ -153,6 +153,28 @@ public struct ExplorerRecentQuickConnect: Sendable, Equatable, Hashable {
     }
 }
 
+/// One durable visited-table destination behind the palette's Recent Tables
+/// route. The full profile/database/table triple is unique; revisits promote
+/// it to the front of the global LRU.
+public struct ExplorerRecentVisitedTable: Sendable, Equatable, Hashable {
+    public let profileID: String
+    public let databaseName: String
+    public let tableName: String
+
+    public init(profileID: String, databaseName: String, tableName: String) {
+        self.profileID = profileID
+        self.databaseName = databaseName
+        self.tableName = tableName
+    }
+
+    public var table: ExplorerTable {
+        ExplorerTable(
+            database: ExplorerDatabase(profileID: profileID, name: databaseName),
+            name: tableName
+        )
+    }
+}
+
 /// A bounded catalog snapshot. `hasMore` makes truncation explicit so the UI
 /// can guide the user to refine a search instead of implying an incomplete
 /// list is exhaustive.
@@ -885,6 +907,18 @@ public struct ExplorerRowCount: Sendable, Equatable {
     }
 }
 
+/// Outcome of one idle-only usage-retention pass: rows deleted under the
+/// 90-day/20 MiB caps plus the estimated bytes reclaimed.
+public struct UsageCleanupResult: Sendable, Equatable {
+    public let rowsDeleted: UInt64
+    public let bytesReclaimedEstimate: UInt64
+
+    public init(rowsDeleted: UInt64, bytesReclaimedEstimate: UInt64) {
+        self.rowsDeleted = rowsDeleted
+        self.bytesReclaimedEstimate = bytesReclaimedEstimate
+    }
+}
+
 public protocol ExplorerClient: Sendable {
     func profiles() async throws -> [ExplorerProfile]
     func save(profile: ExplorerProfileDraft) async throws -> ExplorerProfile
@@ -911,6 +945,8 @@ public protocol ExplorerClient: Sendable {
     func recordRecentDatabase(profileID: String, database: String) async throws
     func recentQuickConnects() async throws -> [ExplorerRecentQuickConnect]
     func recordRecentQuickConnect(profileID: String, database: String, table: String) async throws
+    func recentVisitedTables() async throws -> [ExplorerRecentVisitedTable]
+    func recordRecentVisitedTable(profileID: String, database: String, table: String) async throws
     func tables(
         in database: ExplorerDatabase,
         refresh: Bool
@@ -927,8 +963,18 @@ public protocol ExplorerClient: Sendable {
         request: ExplorerTableBrowseRequest,
         columns: [ExplorerColumn]
     ) async throws -> String
+    /// Estimates the rows the request's filters match in total, ignoring its
+    /// page size, offset, and sort. This is the estimate-first default behind
+    /// the browse footer: cheap on any table size, always marked approximate.
+    /// Callers treat a thrown error as "no count".
+    func estimateRowCount(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest
+    ) async throws -> ExplorerRowCount
     /// Counts the rows the request's filters match in total, ignoring its page
-    /// size, offset, and sort. Callers treat a thrown error as "no count".
+    /// size, offset, and sort. This is the on-demand exact path behind the
+    /// footer's "Get exact count" action. Callers treat a thrown error as
+    /// "no count".
     func rowCount(
         table: ExplorerTable,
         request: ExplorerTableBrowseRequest
@@ -999,13 +1045,19 @@ public protocol ExplorerClient: Sendable {
     /// Persists one durable, non-secret application setting. Callers batch
     /// writes off the UI path.
     func writeAppSetting(key: String, value: String) async throws
+    /// Records one session-restore summary (restored tab count plus restore
+    /// duration). Buffered engine-side and flushed with the debounced saver;
+    /// never called on the browse path or per keystroke.
+    func recordSessionRestoreSummary(tabCount: Int, durationMs: Int) async throws
+    /// Runs the idle-only usage-retention pass. Called at most once per
+    /// launch from the idle scheduler, never on the query path.
+    func cleanupUsageEvents() async throws -> UsageCleanupResult
     /// Loads the durable last-used filters and sort saved for one table.
     func readTableBrowsePreference(
         profileID: String,
         database: String,
         table: String
-    ) async throws -> ExplorerTableBrowsePreference?
-    /// Replaces the durable last-used filters and sort for one table.
+    ) async throws -> ExplorerTableBrowsePreference?    /// Replaces the durable last-used filters and sort for one table.
     func saveTableBrowsePreference(
         profileID: String,
         database: String,
@@ -1021,6 +1073,15 @@ public extension ExplorerClient {
         columns: [ExplorerColumn]
     ) async throws -> String {
         throw ExplorerClientError.bindingsUnavailable
+    }
+
+    func estimateRowCount(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest
+    ) async throws -> ExplorerRowCount {
+        // Clients without a cheap estimate path answer with their best count;
+        // the footer marks it approximate unless it reports `isExact`.
+        try await rowCount(table: table, request: request)
     }
 
     func rowCount(
@@ -1088,6 +1149,8 @@ public extension ExplorerClient {
     func recordRecentDatabase(profileID: String, database: String) async throws {}
     func recentQuickConnects() async throws -> [ExplorerRecentQuickConnect] { [] }
     func recordRecentQuickConnect(profileID: String, database: String, table: String) async throws {}
+    func recentVisitedTables() async throws -> [ExplorerRecentVisitedTable] { [] }
+    func recordRecentVisitedTable(profileID: String, database: String, table: String) async throws {}
     func overview(table: ExplorerTable) async throws -> ExplorerTableOverview {
         let snapshot = try await browse(
             table: table,
@@ -1138,6 +1201,17 @@ public extension ExplorerClient {
     func readAppSetting(key: String) async throws -> String? { nil }
 
     func writeAppSetting(key: String, value: String) async throws {}
+
+    /// Records one session-restore summary (restored tab count plus restore
+    /// duration). Buffered engine-side and flushed with the debounced saver;
+    /// never called on the browse path or per keystroke.
+    func recordSessionRestoreSummary(tabCount: Int, durationMs: Int) async throws {}
+
+    /// Runs the idle-only usage-retention pass. Called at most once per
+    /// launch from the idle scheduler, never on the query path.
+    func cleanupUsageEvents() async throws -> UsageCleanupResult {
+        UsageCleanupResult(rowsDeleted: 0, bytesReclaimedEstimate: 0)
+    }
 
     func readTableBrowsePreference(
         profileID: String,

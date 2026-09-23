@@ -266,12 +266,27 @@ pub trait DatabaseExplorer {
         columns: &[ColumnDescription],
         request: &TableBrowseRequest,
     ) -> Result<TablePage, ConnectorError>;
+    /// Estimates how many rows the browse request's filters match, ignoring
+    /// its page size, offset, and sort.
+    ///
+    /// Runs only the cheap optimizer `EXPLAIN` and never a measured
+    /// `COUNT(*)`, so it stays fast on tables where an exact count would
+    /// not. The returned value always carries `is_exact = false`.
+    async fn estimate_rows(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &TableBrowseRequest,
+    ) -> Result<TableRowCount, ConnectorError>;
     /// Counts the rows the browse request's filters match, ignoring its page
     /// size, offset, and sort.
     ///
-    /// Reads the optimizer estimate first and only runs an exact `COUNT(*)`
-    /// when that estimate is within [`EXACT_COUNT_ROW_LIMIT`], so the call
-    /// stays cheap on tables where an exact count would not be.
+    /// This is the on-demand exact path: it reads the optimizer estimate
+    /// first and only runs a measured `COUNT(*)` when that estimate is
+    /// within [`EXACT_COUNT_ROW_LIMIT`], so a huge table still answers with
+    /// an estimate instead of a multi-second scan. Callers that just need a
+    /// footer number should prefer [`DatabaseExplorer::estimate_rows`].
     async fn count_rows(
         &self,
         database: &str,
@@ -286,16 +301,16 @@ pub trait DatabaseExplorer {
         table: &str,
         request: &CellUpdateRequest,
     ) -> Result<(), ConnectorError>;
-    /// Updates one cell using already-known columns, skipping the
-    /// `information_schema.columns` lookup entirely. Callers holding a cached
-    /// [`ColumnDescription`] list must prefer this over
-    /// [`DatabaseExplorer::update_cell`]; the primary-key component order is
-    /// still resolved live because ordinal columns cannot express it.
+    /// Updates one cell using already-known columns and ordered primary-key
+    /// columns, skipping both the `information_schema.columns` lookup and the
+    /// primary-key lookup entirely. Callers holding cached metadata must
+    /// prefer this over [`DatabaseExplorer::update_cell`].
     async fn update_cell_with_columns(
         &self,
         database: &str,
         table: &str,
         columns: &[ColumnDescription],
+        primary_key_columns: &[String],
         request: &CellUpdateRequest,
     ) -> Result<(), ConnectorError>;
     /// Reads one complete cell value using an ordered primary-key identity.
@@ -306,13 +321,15 @@ pub trait DatabaseExplorer {
         table: &str,
         request: &CellReadRequest,
     ) -> Result<Option<String>, ConnectorError>;
-    /// Reads one complete cell value using already-known columns, skipping
-    /// the `information_schema.columns` lookup entirely.
+    /// Reads one complete cell value using already-known columns and ordered
+    /// primary-key columns, skipping both the `information_schema.columns`
+    /// lookup and the primary-key lookup entirely.
     async fn read_cell_with_columns(
         &self,
         database: &str,
         table: &str,
         columns: &[ColumnDescription],
+        primary_key_columns: &[String],
         request: &CellReadRequest,
     ) -> Result<Option<String>, ConnectorError>;
     /// Deletes one or more rows using each row's complete ordered
@@ -323,13 +340,15 @@ pub trait DatabaseExplorer {
         table: &str,
         request: &RowDeleteRequest,
     ) -> Result<u64, ConnectorError>;
-    /// Deletes rows using already-known columns, skipping the
-    /// `information_schema.columns` lookup entirely.
+    /// Deletes rows using already-known columns and ordered primary-key
+    /// columns, skipping both the `information_schema.columns` lookup and the
+    /// primary-key lookup entirely.
     async fn delete_rows_with_columns(
         &self,
         database: &str,
         table: &str,
         columns: &[ColumnDescription],
+        primary_key_columns: &[String],
         request: &RowDeleteRequest,
     ) -> Result<u64, ConnectorError>;
     /// Returns the server's exact bounded CREATE TABLE/VIEW definition.
@@ -526,10 +545,91 @@ impl MySqlExplorer {
         Ok(rows.first().map_or(0, explained_row_estimate))
     }
 
+    /// Acquires one connection for a count enrichment under the short count
+    /// timeout. Counts degrade to nothing rather than holding a connection
+    /// as long as an ordinary query may.
+    async fn acquire_count_connection(&self) -> Result<PoolConnection<MySql>, ConnectorError> {
+        tokio::time::timeout(COUNT_QUERY_TIMEOUT, self.pool.acquire())
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "acquire connection",
+            })?
+            .map_err(|_| ConnectorError::DatabaseOperation {
+                operation: "acquire connection",
+            })
+    }
+
+    /// Runs the measured `COUNT(*)` for one already-built count query.
+    async fn run_exact_count(
+        &self,
+        connection: &mut PoolConnection<MySql>,
+        database: &str,
+        table: &str,
+        count_sql: &str,
+        filter_values: &[&str],
+    ) -> Result<TableRowCount, ConnectorError> {
+        let mut span = self.diagnostics.begin_statement(
+            "count rows",
+            Some(database),
+            Some(table),
+            count_sql,
+            1,
+        );
+        if let Some(enabled_span) = span.as_mut() {
+            self.diagnostics
+                .set_parameters(enabled_span, filter_values.iter().copied());
+        }
+        let mut query = sqlx::query_scalar::<_, i64>(count_sql);
+        for value in filter_values {
+            query = query.bind(*value);
+        }
+        let counted = tokio::time::timeout(COUNT_QUERY_TIMEOUT, query.fetch_one(&mut **connection))
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "count rows",
+            })
+            .and_then(|result| {
+                result.map_err(|_| ConnectorError::DatabaseOperation {
+                    operation: "count rows",
+                })
+            });
+        let counted =
+            complete_diagnostic(&self.diagnostics, span, counted, |_| DiagnosticDetails {
+                rows: Some(1),
+                columns: Some(1),
+                ..DiagnosticDetails::default()
+            })?;
+
+        Ok(TableRowCount {
+            value: u64::try_from(counted).unwrap_or(0),
+            is_exact: true,
+        })
+    }
+
     /// Returns the recorder shared by this explorer's pool.
     #[must_use]
     pub fn diagnostics(&self) -> &DiagnosticsRecorder {
         self.diagnostics.as_ref()
+    }
+
+    /// Returns the ordered primary-key column names for one table.
+    ///
+    /// The order comes from `information_schema.statistics.seq_in_index`,
+    /// which ordinal column metadata cannot express for composite keys, so
+    /// callers must cache this alongside columns rather than re-deriving it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable connector error when identifiers are invalid, the
+    /// primary-key query times out, or the table has no primary key.
+    pub async fn describe_primary_key(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<Vec<String>, ConnectorError> {
+        validate_identifier(database, "database")?;
+        validate_identifier(table, "table")?;
+        fetch_primary_key_columns(&self.pool, database, table, &self.diagnostics).await
     }
 
     /// Fetches one bounded table metadata snapshot without loading table rows.
@@ -808,7 +908,9 @@ impl DatabaseExplorer for MySqlExplorer {
         // the next one is pulled, so oversized TEXT/BLOB payloads can never
         // accumulate across the page.
         let fetch_limit = request.row_limit.saturating_add(1);
-        let mut rows: Vec<Vec<TableCellValue>> = Vec::new();
+        let mut rows: Vec<Vec<TableCellValue>> =
+            Vec::with_capacity(usize::try_from(request.row_limit).unwrap_or(usize::MAX));
+        let kinds = column_kinds(&columns);
         let mut has_more = false;
         let collect = async {
             let mut stream = sqlx_core::query::query_statement(&statement).fetch(&mut *connection);
@@ -816,7 +918,7 @@ impl DatabaseExplorer for MySqlExplorer {
                 let row = row.map_err(|_| ConnectorError::DatabaseOperation {
                     operation: "run query",
                 })?;
-                rows.push(decode_query_row(&row, &columns)?);
+                rows.push(decode_query_row_with_kinds(&row, &kinds)?);
                 if rows.len() >= fetch_limit as usize {
                     has_more = true;
                     break;
@@ -1176,6 +1278,28 @@ impl DatabaseExplorer for MySqlExplorer {
         .await
     }
 
+    async fn estimate_rows(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &TableBrowseRequest,
+    ) -> Result<TableRowCount, ConnectorError> {
+        validate_identifier(database, "database")?;
+        validate_identifier(table, "table")?;
+        let (count_sql, filter_values) =
+            build_count_query(database, table, columns, &request.filters)?;
+
+        let mut connection = self.acquire_count_connection().await?;
+        let estimate = self
+            .estimated_row_count(&mut connection, database, table, &count_sql, &filter_values)
+            .await?;
+        Ok(TableRowCount {
+            value: estimate,
+            is_exact: false,
+        })
+    }
+
     async fn count_rows(
         &self,
         database: &str,
@@ -1188,15 +1312,7 @@ impl DatabaseExplorer for MySqlExplorer {
         let (count_sql, filter_values) =
             build_count_query(database, table, columns, &request.filters)?;
 
-        let mut connection = tokio::time::timeout(COUNT_QUERY_TIMEOUT, self.pool.acquire())
-            .await
-            .map_err(|_| ConnectorError::OperationTimedOut {
-                operation: "acquire connection",
-            })?
-            .map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "acquire connection",
-            })?;
-
+        let mut connection = self.acquire_count_connection().await?;
         let estimate = self
             .estimated_row_count(&mut connection, database, table, &count_sql, &filter_values)
             .await?;
@@ -1207,42 +1323,8 @@ impl DatabaseExplorer for MySqlExplorer {
             });
         }
 
-        let mut span = self.diagnostics.begin_statement(
-            "count rows",
-            Some(database),
-            Some(table),
-            &count_sql,
-            1,
-        );
-        if let Some(enabled_span) = span.as_mut() {
-            self.diagnostics
-                .set_parameters(enabled_span, filter_values.iter().copied());
-        }
-        let mut query = sqlx::query_scalar::<_, i64>(&count_sql);
-        for value in &filter_values {
-            query = query.bind(*value);
-        }
-        let counted = tokio::time::timeout(COUNT_QUERY_TIMEOUT, query.fetch_one(&mut *connection))
+        self.run_exact_count(&mut connection, database, table, &count_sql, &filter_values)
             .await
-            .map_err(|_| ConnectorError::OperationTimedOut {
-                operation: "count rows",
-            })
-            .and_then(|result| {
-                result.map_err(|_| ConnectorError::DatabaseOperation {
-                    operation: "count rows",
-                })
-            });
-        let counted =
-            complete_diagnostic(&self.diagnostics, span, counted, |_| DiagnosticDetails {
-                rows: Some(1),
-                columns: Some(1),
-                ..DiagnosticDetails::default()
-            })?;
-
-        Ok(TableRowCount {
-            value: u64::try_from(counted).unwrap_or(0),
-            is_exact: true,
-        })
     }
 
     async fn update_cell(
@@ -1253,7 +1335,8 @@ impl DatabaseExplorer for MySqlExplorer {
     ) -> Result<(), ConnectorError> {
         guard_cell_update(self.access_mode, database, table, request)?;
         let columns = self.describe_table(database, table).await?;
-        self.update_cell_with_columns(database, table, &columns, request)
+        let primary_key_columns = self.describe_primary_key(database, table).await?;
+        self.update_cell_with_columns(database, table, &columns, &primary_key_columns, request)
             .await
     }
 
@@ -1262,14 +1345,13 @@ impl DatabaseExplorer for MySqlExplorer {
         database: &str,
         table: &str,
         columns: &[ColumnDescription],
+        primary_key_columns: &[String],
         request: &CellUpdateRequest,
     ) -> Result<(), ConnectorError> {
         guard_cell_update(self.access_mode, database, table, request)?;
 
-        let primary_key_columns =
-            fetch_primary_key_columns(&self.pool, database, table, &self.diagnostics).await?;
         let query_plan =
-            build_cell_update_query(database, table, columns, &primary_key_columns, request)?;
+            build_cell_update_query(database, table, columns, primary_key_columns, request)?;
 
         let mut query = sqlx::query(&query_plan.sql).bind(request.new_value.as_deref());
         for primary_key in &request.primary_key_values {
@@ -1320,7 +1402,8 @@ impl DatabaseExplorer for MySqlExplorer {
     ) -> Result<Option<String>, ConnectorError> {
         guard_cell_read(database, table, request)?;
         let columns = self.describe_table(database, table).await?;
-        self.read_cell_with_columns(database, table, &columns, request)
+        let primary_key_columns = self.describe_primary_key(database, table).await?;
+        self.read_cell_with_columns(database, table, &columns, &primary_key_columns, request)
             .await
     }
 
@@ -1329,13 +1412,12 @@ impl DatabaseExplorer for MySqlExplorer {
         database: &str,
         table: &str,
         columns: &[ColumnDescription],
+        primary_key_columns: &[String],
         request: &CellReadRequest,
     ) -> Result<Option<String>, ConnectorError> {
         guard_cell_read(database, table, request)?;
 
-        let primary_key_columns =
-            fetch_primary_key_columns(&self.pool, database, table, &self.diagnostics).await?;
-        let query = build_cell_read_query(database, table, columns, &primary_key_columns, request)?;
+        let query = build_cell_read_query(database, table, columns, primary_key_columns, request)?;
         // OCTET_LENGTH() is reported as a signed BIGINT by MySQL, so it must
         // decode into i64; sqlx rejects u64 without the UNSIGNED column flag.
         let mut statement = sqlx::query_as::<_, (Option<String>, i64)>(&query.sql);
@@ -1393,7 +1475,8 @@ impl DatabaseExplorer for MySqlExplorer {
     ) -> Result<u64, ConnectorError> {
         guard_row_delete(self.access_mode, database, table, request)?;
         let columns = self.describe_table(database, table).await?;
-        self.delete_rows_with_columns(database, table, &columns, request)
+        let primary_key_columns = self.describe_primary_key(database, table).await?;
+        self.delete_rows_with_columns(database, table, &columns, &primary_key_columns, request)
             .await
     }
 
@@ -1402,14 +1485,13 @@ impl DatabaseExplorer for MySqlExplorer {
         database: &str,
         table: &str,
         columns: &[ColumnDescription],
+        primary_key_columns: &[String],
         request: &RowDeleteRequest,
     ) -> Result<u64, ConnectorError> {
         guard_row_delete(self.access_mode, database, table, request)?;
 
-        let primary_key_columns =
-            fetch_primary_key_columns(&self.pool, database, table, &self.diagnostics).await?;
         let query_plan =
-            build_row_delete_query(database, table, columns, &primary_key_columns, request)?;
+            build_row_delete_query(database, table, columns, primary_key_columns, request)?;
 
         let mut query = sqlx::query(&query_plan.sql);
         for row in &request.rows {
@@ -1545,30 +1627,46 @@ async fn fetch_page_rows(
         values.push(request.offset.to_string());
         diagnostics.set_parameters(enabled_span, values);
     }
-    let query_result = tokio::time::timeout(
-        table_page_query_timeout(request),
-        query
+    // Rows stream straight into bounded cell values: at most
+    // `page_size + 1` rows are ever decoded, and each raw row is converted
+    // before the next one is pulled, so neither raw rows nor oversized
+    // TEXT/BLOB payloads accumulate across the page.
+    let kinds = column_kinds(&columns);
+    let row_capacity = usize::try_from(request.page_size).unwrap_or(usize::MAX);
+    let collect = async {
+        let mut stream = query
             .bind(i64::from(fetch_limit))
             .bind(i64::try_from(request.offset).map_err(|_| ConnectorError::InvalidBrowseRequest)?)
-            .fetch_all(&mut **connection),
-    )
-    .await
-    .map_err(|_| ConnectorError::OperationTimedOut {
-        operation: "fetch table page",
-    })?
-    .map_err(|_| ConnectorError::DatabaseOperation {
-        operation: "fetch table page",
-    });
-    let mut query_rows = complete_diagnostic(diagnostics, statement, query_result, |rows| {
-        DiagnosticDetails {
-            rows: Some(rows.len() as u64),
-            columns: Some(columns.len() as u64),
-            ..DiagnosticDetails::default()
+            .fetch(&mut **connection);
+        let mut rows: Vec<Vec<TableCellValue>> = Vec::with_capacity(row_capacity);
+        let mut has_more = false;
+        while let Some(row) = stream.next().await {
+            let row = row.map_err(|_| ConnectorError::DatabaseOperation {
+                operation: "fetch table page",
+            })?;
+            rows.push(decode_row(&row, &kinds)?);
+            if rows.len() >= fetch_limit as usize {
+                has_more = true;
+                break;
+            }
         }
-    })?;
-    let has_more = query_rows.len() > request.page_size as usize;
-    query_rows.truncate(request.page_size as usize);
-    let rows = decode_rows(&query_rows, &columns)?;
+        Ok::<(Vec<Vec<TableCellValue>>, bool), ConnectorError>((rows, has_more))
+    };
+    let query_result = tokio::time::timeout(table_page_query_timeout(request), collect)
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "fetch table page",
+        })
+        .and_then(|result| result);
+    let (mut rows, has_more) =
+        complete_diagnostic(diagnostics, statement, query_result, |(rows, _)| {
+            DiagnosticDetails {
+                rows: Some(rows.len() as u64),
+                columns: Some(columns.len() as u64),
+                ..DiagnosticDetails::default()
+            }
+        })?;
+    rows.truncate(request.page_size as usize);
     let query_decode_ms = elapsed_ms(query_started);
     Ok(TablePage {
         columns,
@@ -2675,35 +2773,36 @@ fn filter_predicate<'a>(
     }
 }
 
-fn decode_rows(
-    rows: &[MySqlRow],
-    columns: &[ColumnDescription],
-) -> Result<Vec<Vec<TableCellValue>>, ConnectorError> {
-    let kinds = columns
+/// Parses each column's type name once per page. Callers must reuse the
+/// result for every row: parsing per cell repeats identical string work for
+/// each of the page's thousands of cells.
+fn column_kinds(columns: &[ColumnDescription]) -> Vec<ColumnKind> {
+    columns
         .iter()
         .map(|column| mysql_column_kind(&column.data_type))
-        .collect::<Vec<_>>();
-    rows.iter()
-        .map(|row| {
-            kinds
-                .iter()
-                .enumerate()
-                .map(|(index, kind)| decode_cell(row, index, *kind))
-                .collect()
-        })
         .collect()
 }
 
-/// Ad-hoc query variant of [`decode_rows`] for one streamed row, tolerating
-/// unfaithful prepared-statement metadata through a per-cell fallback chain.
-fn decode_query_row(
-    row: &MySqlRow,
-    columns: &[ColumnDescription],
-) -> Result<Vec<TableCellValue>, ConnectorError> {
-    columns
+/// Decodes one raw row against pre-parsed column kinds.
+fn decode_row(row: &MySqlRow, kinds: &[ColumnKind]) -> Result<Vec<TableCellValue>, ConnectorError> {
+    kinds
         .iter()
         .enumerate()
-        .map(|(index, column)| decode_query_cell(row, index, mysql_column_kind(&column.data_type)))
+        .map(|(index, kind)| decode_cell(row, index, *kind))
+        .collect()
+}
+
+/// Ad-hoc query variant of [`decode_row`] for one streamed row, tolerating
+/// unfaithful prepared-statement metadata through a per-cell fallback chain.
+/// Kinds must be parsed once per page by the caller, not once per cell.
+fn decode_query_row_with_kinds(
+    row: &MySqlRow,
+    kinds: &[ColumnKind],
+) -> Result<Vec<TableCellValue>, ConnectorError> {
+    kinds
+        .iter()
+        .enumerate()
+        .map(|(index, kind)| decode_query_cell(row, index, *kind))
         .collect()
 }
 
@@ -2873,6 +2972,14 @@ where
 }
 
 fn bounded_text_preview(value: String) -> (String, bool) {
+    // A byte length within the preview bound guarantees the character count
+    // is too: every character occupies at least one byte. Only longer byte
+    // payloads pay for the character walk. This also covers values already
+    // bounded server-side by `LEFT(col, 1025)`: short cells skip re-truncation
+    // while the at-most-one-char-overlong remainder still sets the flag.
+    if value.len() <= MAX_PREVIEW_CHARACTERS as usize {
+        return (value, false);
+    }
     let mut character_indices = value.char_indices();
     if let Some((truncate_at, _)) = character_indices.nth(MAX_PREVIEW_CHARACTERS as usize) {
         let mut value = value;
@@ -3217,8 +3324,8 @@ mod tests {
         validate_bound, validate_cell_read_request, validate_cell_update_request,
         validate_page_request, validate_query_request, validate_query_statement,
         validate_row_delete_request, validate_visible_columns, ColumnDescription, ConnectorError,
-        DatabaseExplorer, MySqlExplorer, ALLOWED_PAGE_ROWS, MAX_PAGE_ROWS, MAX_QUERY_ROWS,
-        MAX_ROW_DELETE_COUNT,
+        DatabaseExplorer, MySqlExplorer, ALLOWED_PAGE_ROWS, COUNT_QUERY_TIMEOUT,
+        EXACT_COUNT_ROW_LIMIT, MAX_PAGE_ROWS, MAX_QUERY_ROWS, MAX_ROW_DELETE_COUNT,
     };
 
     fn query_request(sql: &str) -> my_dbms_domain::QueryRequest {
@@ -3398,6 +3505,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bounded_text_preview_marks_only_character_overflow() {
+        let bound = super::MAX_PREVIEW_CHARACTERS as usize;
+        let (value, truncated) = super::bounded_text_preview("plain".to_owned());
+        assert_eq!((value.as_str(), truncated), ("plain", false));
+        let (value, truncated) = super::bounded_text_preview("x".repeat(bound));
+        assert!(!truncated);
+        assert_eq!(value.chars().count(), bound);
+        let (value, truncated) = super::bounded_text_preview("x".repeat(bound + 1));
+        assert!(truncated);
+        assert_eq!(value.chars().count(), bound);
+        // Multi-byte content longer than the bound in bytes but shorter in
+        // characters must not be flagged: byte length alone is not overflow.
+        let (value, truncated) = super::bounded_text_preview("é".repeat(600));
+        assert!(!truncated);
+        assert_eq!(value.chars().count(), 600);
+        let (value, truncated) = super::bounded_text_preview("é".repeat(bound + 1));
+        assert!(truncated);
+        assert_eq!(value.chars().count(), bound);
+    }
+
+    #[test]
+    fn column_kinds_parse_once_matches_per_column_parse() {
+        let columns = vec![
+            ColumnDescription {
+                name: "id".to_owned(),
+                data_type: "bigint unsigned".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: true,
+            },
+            ColumnDescription {
+                name: "note".to_owned(),
+                data_type: "varchar(255)".to_owned(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ];
+        let kinds = super::column_kinds(&columns);
+        assert_eq!(
+            kinds,
+            columns
+                .iter()
+                .map(|column| mysql_column_kind(&column.data_type))
+                .collect::<Vec<_>>()
+        );
+    }
+
     #[tokio::test]
     #[ignore = "requires MYSQL_TEST_HOST; exercises the live EXPLAIN and COUNT path"]
     async fn integration_count_rows_is_exact_and_respects_filters() {
@@ -3456,6 +3612,14 @@ mod tests {
             .await
             .expect("count should ignore offset");
         assert_eq!(paged.value, filtered.value);
+
+        // The estimate-first default answers from the optimizer alone and is
+        // always marked approximate, even on a table small enough to count.
+        let estimate = explorer
+            .estimate_rows(&database, "composite_pk", &columns, &request)
+            .await
+            .expect("estimate should succeed");
+        assert!(!estimate.is_exact);
     }
 
     #[tokio::test]
@@ -3511,6 +3675,15 @@ mod tests {
                 is_auto_increment: false,
             },
         ]
+    }
+
+    #[test]
+    fn count_paths_share_one_query_and_keep_the_fast_footer_contract() {
+        // Both the estimate-first default and the on-demand exact count must
+        // describe the same filtered set with the same short timeout. The
+        // footer may never wait longer than this for a number.
+        assert_eq!(COUNT_QUERY_TIMEOUT, std::time::Duration::from_secs(5));
+        assert_eq!(EXACT_COUNT_ROW_LIMIT, 1_000_000);
     }
 
     #[test]

@@ -39,6 +39,13 @@ public struct TableGridView: NSViewRepresentable {
     public let scrollToRow: Int?
     public let scrollGeneration: Int
     public let widthStore: GridColumnWidthStore
+    /// Shared one-page rendered-text matrix (cell render, width sampling, and
+    /// find all read it). Nil keeps direct per-cell rendering.
+    public let renderedTextMemo: GridRenderedTextMemo?
+    /// Identity of the timestamp plan set behind `displayTextOverride`.
+    /// Must change whenever the override's output for identical cells may
+    /// change; the memo treats a mismatch as a miss.
+    public let renderSignature: String
 
     public init(
         snapshot: TableGridSnapshot,
@@ -57,7 +64,9 @@ public struct TableGridView: NSViewRepresentable {
         findText: String = "",
         scrollToRow: Int? = nil,
         scrollGeneration: Int = 0,
-        widthStore: GridColumnWidthStore = .shared
+        widthStore: GridColumnWidthStore = .shared,
+        renderedTextMemo: GridRenderedTextMemo? = nil,
+        renderSignature: String = ""
     ) {
         self.snapshot = snapshot
         self.sortColumn = sortColumn
@@ -76,6 +85,8 @@ public struct TableGridView: NSViewRepresentable {
         self.scrollToRow = scrollToRow
         self.scrollGeneration = scrollGeneration
         self.widthStore = widthStore
+        self.renderedTextMemo = renderedTextMemo
+        self.renderSignature = renderSignature
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -93,7 +104,9 @@ public struct TableGridView: NSViewRepresentable {
             diff: diff,
             displayTextOverride: displayTextOverride,
             displayGeneration: displayGeneration,
-            widthStore: widthStore
+            widthStore: widthStore,
+            renderedTextMemo: renderedTextMemo,
+            renderSignature: renderSignature
         )
     }
 
@@ -179,6 +192,8 @@ public struct TableGridView: NSViewRepresentable {
             findText: findText,
             scrollToRow: scrollToRow,
             scrollGeneration: scrollGeneration,
+            renderedTextMemo: renderedTextMemo,
+            renderSignature: renderSignature,
             tableView: tableView
         )
     }
@@ -245,6 +260,13 @@ public struct TableGridView: NSViewRepresentable {
         private var diff: SnapshotDiff?
         private var displayTextOverride: @MainActor (Int, ExplorerTableCell) -> String?
         private var widthStore: GridColumnWidthStore
+        private var renderedTextMemo: GridRenderedTextMemo?
+        private var renderSignature: String
+        /// Page identity the column widths were last measured for. Returning
+        /// to a cached page with the same key and no more rows skips the
+        /// NSString re-measure entirely; manual resizes stay in the store.
+        private var lastWidthKey: String?
+        private var lastWidthRowCount = 0
         private var userSizedColumnIndexes: Set<Int> = []
         private var isApplyingProgrammaticWidths = false
         /// Bumped by the owner whenever rendered text may change without a
@@ -278,7 +300,9 @@ public struct TableGridView: NSViewRepresentable {
             findText: String = "",
             scrollToRow: Int? = nil,
             scrollGeneration: Int = 0,
-            widthStore: GridColumnWidthStore = .shared
+            widthStore: GridColumnWidthStore = .shared,
+            renderedTextMemo: GridRenderedTextMemo? = nil,
+            renderSignature: String = ""
         ) {
             self.snapshot = snapshot
             self.sortColumn = sortColumn
@@ -293,12 +317,15 @@ public struct TableGridView: NSViewRepresentable {
             self.diff = diff
             self.displayTextOverride = displayTextOverride
             self.displayGeneration = displayGeneration
+            self.lastSeenDisplayGeneration = displayGeneration
             self.findText = findText
             self.lastSeenFindText = findText
             self.scrollToRow = scrollToRow
             self.scrollGeneration = scrollGeneration
             self.lastAppliedScrollGeneration = scrollGeneration
             self.widthStore = widthStore
+            self.renderedTextMemo = renderedTextMemo
+            self.renderSignature = renderSignature
         }
 
         public func numberOfRows(in tableView: NSTableView) -> Int {
@@ -335,7 +362,7 @@ public struct TableGridView: NSViewRepresentable {
                 gridCell = makeCell(identifier: identifier)
             }
             let tableCell = snapshot.cells[row][columnIndex]
-            let displayText = displayTextOverride(columnIndex, tableCell) ?? tableCell.displayText
+            let displayText = renderedDisplayText(row: row, column: columnIndex, cell: tableCell)
             let textField = gridCell.gridTextField
             textField.isEditable = false
             textField.isSelectable = false
@@ -431,6 +458,8 @@ public struct TableGridView: NSViewRepresentable {
                 tableView.addTableColumn(column)
             }
             saveWidths(from: tableView)
+            lastWidthKey = widthStoreKey
+            lastWidthRowCount = snapshot.cells.count
         }
 
         private func configureHeaderCell(_ column: NSTableColumn, name: String, type: String) {
@@ -457,6 +486,45 @@ public struct TableGridView: NSViewRepresentable {
             return table + "\u{3}" + structure
         }
 
+        /// One rendered string per cell, shared by cell display, width
+        /// sampling, and (via the injected memo) the background find pass.
+        /// Without a memo this is a direct override call; with one, the first
+        /// consumer per page builds the matrix and the rest read it.
+        private func renderedDisplayText(row: Int, column: Int, cell: ExplorerTableCell) -> String {
+            guard let renderedTextMemo else {
+                return displayTextOverride(column, cell) ?? cell.displayText
+            }
+            let pageID = GridRenderedPageID(snapshot: snapshot)
+            if let matrix = renderedTextMemo.cached(
+                pageID: pageID,
+                generation: lastSeenDisplayGeneration,
+                plansSignature: renderSignature
+            ), matrix.indices.contains(row), matrix[row].indices.contains(column) {
+                return matrix[row][column]
+            }
+            // Filtered find lenses render a row subset under a different page
+            // identity; those transient views render directly instead of
+            // evicting the shared full-page matrix.
+            guard pageID.rowCount <= GridRenderedTextMemo.maxRows else {
+                return displayTextOverride(column, cell) ?? cell.displayText
+            }
+            let matrix = renderedTextMemo.texts(
+                pageID: pageID,
+                generation: lastSeenDisplayGeneration,
+                plansSignature: renderSignature
+            ) {
+                snapshot.cells.map { cells in
+                    cells.enumerated().map { column, cell in
+                        displayTextOverride(column, cell) ?? cell.displayText
+                    }
+                }
+            }
+            guard matrix.indices.contains(row), matrix[row].indices.contains(column) else {
+                return displayTextOverride(column, cell) ?? cell.displayText
+            }
+            return matrix[row][column]
+        }
+
         private func neededWidth(for index: Int, autoFit: Bool) -> CGFloat {
             guard snapshot.columns.indices.contains(index) else { return GridColumnWidthEstimator.minimumWidth }
             let column = snapshot.columns[index]
@@ -472,8 +540,7 @@ public struct TableGridView: NSViewRepresentable {
                 rowCount: snapshot.cells.count,
                 sampleCount: GridColumnWidthEstimator.sampleRowCount
             ).map { row -> CGFloat in
-                let cell = snapshot.cells[row][index]
-                let text = String((displayTextOverride(index, cell) ?? cell.displayText).prefix(limit))
+                let text = String(renderedDisplayText(row: row, column: index, cell: snapshot.cells[row][index]).prefix(limit))
                 return GridColumnWidthEstimator.measure(text, font: font) + GridColumnWidthEstimator.cellPadding
             }
             return GridColumnWidthEstimator.width(
@@ -506,6 +573,23 @@ public struct TableGridView: NSViewRepresentable {
                 }
             }
             if changed { saveWidths(from: tableView) }
+        }
+
+        /// Repaints only the rows AppKit currently shows. Used for
+        /// highlight-only changes (find text) where the row set is provably
+        /// identical; anything else keeps the full reloadData path. A table
+        /// that has never laid out reports no visible rows and falls back to
+        /// a full reload so nothing stays stale.
+        private func reloadVisibleRows(on tableView: NSTableView) {
+            let visible = tableView.rows(in: tableView.visibleRect)
+            guard visible.length > 0, !tableView.tableColumns.isEmpty else {
+                tableView.reloadData()
+                return
+            }
+            tableView.reloadData(
+                forRowIndexes: IndexSet(integersIn: visible.location..<(visible.location + visible.length)),
+                columnIndexes: IndexSet(integersIn: 0..<tableView.tableColumns.count)
+            )
         }
 
         func autofitColumn(_ index: Int, on tableView: NSTableView) {
@@ -654,11 +738,18 @@ public struct TableGridView: NSViewRepresentable {
             findText: String = "",
             scrollToRow: Int? = nil,
             scrollGeneration: Int = 0,
+            renderedTextMemo: GridRenderedTextMemo? = nil,
+            renderSignature: String = "",
             tableView: NSTableView
         ) {
             let snapshotChanged = !snapshot.isSameRenderedPage(as: self.snapshot)
             let diffChanged = self.diff != diff
-            if self.snapshot.columns != snapshot.columns {
+            // A redelivered identical page (same fetch identity) needs no
+            // column work at all: the columns are provably unchanged, so even
+            // the structural comparison and the width re-measure are skipped.
+            if !snapshotChanged {
+                self.snapshot = snapshot
+            } else if self.snapshot.columns != snapshot.columns {
                 for column in tableView.tableColumns {
                     tableView.removeTableColumn(column)
                 }
@@ -666,8 +757,15 @@ public struct TableGridView: NSViewRepresentable {
                 installColumns(on: tableView)
             } else {
                 self.snapshot = snapshot
-                if snapshotChanged {
+                // Widths persist per table+column-structure in the width store.
+                // A cached page with no more rows than already measured keeps
+                // its widths; only genuinely new row volume re-measures, and
+                // manually resized columns are never touched.
+                let key = widthStoreKey
+                if key != lastWidthKey || snapshot.cells.count > lastWidthRowCount {
                     growWidthsToFitSamples(on: tableView)
+                    lastWidthKey = key
+                    lastWidthRowCount = snapshot.cells.count
                 }
             }
             self.sortColumn = sortColumn
@@ -681,8 +779,15 @@ public struct TableGridView: NSViewRepresentable {
             self.onCellContextMenu = onCellContextMenu
             self.diff = diff
             self.displayTextOverride = displayTextOverride
+            self.renderedTextMemo = renderedTextMemo
+            self.renderSignature = renderSignature
             let displayGenerationChanged = displayGeneration != lastSeenDisplayGeneration
             lastSeenDisplayGeneration = displayGeneration
+            if snapshotChanged {
+                // A new page invalidates the shared one-page matrix; the next
+                // consumer rebuilds it under the new identity.
+                renderedTextMemo?.clear()
+            }
             let findTextChanged = findText != lastSeenFindText
             lastSeenFindText = findText
             self.findText = findText
@@ -698,10 +803,10 @@ public struct TableGridView: NSViewRepresentable {
                 onSelectionChange(IndexSet())
                 tableView.reloadData()
             } else if findTextChanged {
-                // Highlight-only change: the row set is identical, so visible
-                // cells reload with the authoritative selection restored
-                // instead of cleared.
-                tableView.reloadData()
+                // Highlight-only change: the row set is identical, so only
+                // the rows AppKit actually shows repaint, with the
+                // authoritative selection restored instead of cleared.
+                reloadVisibleRows(on: tableView)
                 let validRows = IndexSet(selectedRows.filter { $0 < snapshot.cells.count })
                 tableView.selectRowIndexes(validRows, byExtendingSelection: false)
             } else if tableView.selectedRowIndexes != selectedRows {

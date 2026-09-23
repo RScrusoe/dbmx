@@ -1,13 +1,13 @@
 //! Narrow, generated Rust-to-Swift boundary.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, Once,
     },
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use my_dbms_connectors::{
@@ -31,8 +31,8 @@ use my_dbms_domain::{
 use my_dbms_persistence::{
     CachedColumn, CachedDatabaseCatalog, CachedTableCatalog, CachedTableIndex, CachedTableSchema,
     CachedTableStats, CleartextCredential, ConnectionProfile, ConnectionProfileId,
-    CredentialProfileId, PersistentStore, RecentQuickConnect, SettingKey, SettingValue,
-    TableBrowsePreference,
+    CredentialProfileId, PersistentStore, RecentQuickConnect, RecentVisitedTable, SettingKey,
+    SettingValue, TableBrowsePreference, UsageEvent, UsageEventKind,
 };
 use tracing_subscriber::{
     filter::{LevelFilter, Targets},
@@ -44,6 +44,18 @@ pub const COMPONENT_NAME: &str = "ffi";
 
 const LOG_SUBSYSTEM: &str = "dev.mydbms.prototype";
 const LOG_CATEGORY: &str = "rust-engine";
+
+/// Temporary analysis flag: while `true`, successful browse and query events
+/// also store the rendered/bound SQL text in the local usage-event table so
+/// the 1-2 week flow analysis can see full query shapes. Explicitly approved
+/// as time-boxed: set this to `false` after the analysis window, then run the
+/// idle cleanup (or delete the usage rows) so stored SQL text is pruned.
+/// Structured buckets, names, and counts are unaffected by this flag.
+pub const USAGE_LOG_RAW_SQL: bool = true;
+
+/// Maximum in-memory usage events buffered before the debounced saver flushes
+/// them. Oldest events are dropped with a counter when the saver falls behind.
+const MAX_USAGE_BUFFER_EVENTS: usize = 2048;
 
 /// Initializes the process-global macOS Unified Logging subscriber once.
 ///
@@ -172,6 +184,13 @@ pub struct DiagnosticsOperationCountRecord {
 pub struct DiagnosticsSnapshotRecord {
     pub events: Vec<DiagnosticsEventRecord>,
     pub stats: DiagnosticsStatsRecord,
+}
+
+/// Outcome of one idle-only usage-retention pass.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct UsageCleanupRecord {
+    pub rows_deleted: u64,
+    pub bytes_reclaimed_estimate: u64,
 }
 
 /// Errors produced while reading engine health metadata.
@@ -626,6 +645,15 @@ pub struct RecentQuickConnectRecord {
     pub table_name: String,
 }
 
+/// One durable global visited-table destination. The full
+/// profile/database/table triple is unique; revisits promote it.
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct RecentVisitedTableRecord {
+    pub profile_id: String,
+    pub database_name: String,
+    pub table_name: String,
+}
+
 /// Stable, redacted errors from profile and explorer operations.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum ExplorerError {
@@ -668,6 +696,16 @@ pub struct ExplorerEngine {
     /// profile-mutation epoch it was built from (see [`Self::pool_epoch`]).
     explorers: Mutex<PoolMemo<MySqlExplorer>>,
     table_sessions: Mutex<TableSessionCache>,
+    /// In-memory usage-event buffer. Browse/query/probe hooks push small
+    /// structs here (string clones plus integers, no I/O); the debounced
+    /// saver path (`write_app_setting`) flushes them to `SQLite`. Never flushed
+    /// on the decode or query path.
+    usage_buffer: Mutex<VecDeque<BufferedUsageEvent>>,
+    /// Events dropped because the saver fell behind a full buffer.
+    usage_dropped: AtomicU64,
+    /// Memo of profile display names for usage enrichment, filled at flush
+    /// time so the browse path never reads `SQLite`. Invalidated with pools.
+    profile_name_memo: Mutex<HashMap<String, Option<String>>>,
     /// Process-lifetime memo of per-table column metadata. The durable `SQLite`
     /// schema cache already avoids the network query, but re-reading it (`SQLite`
     /// round trip + JSON decode under the global store mutex) on every page
@@ -775,10 +813,16 @@ type SchemaMemoValue = Arc<Vec<ColumnDescription>>;
 /// same database file. A mismatch therefore means an external write (another
 /// engine or process) may have replaced cached schema rows, so every entry
 /// must be dropped before it can mask fresher durable data.
+///
+/// `primary_keys` carries the ordered primary-key column names alongside the
+/// columns: the key order comes from `information_schema.statistics` and
+/// cannot be re-derived from ordinal column metadata, so caching it removes
+/// one metadata query per cell write, inspect, and delete after the first.
 #[derive(Default)]
 struct SchemaMemo {
     data_version: i64,
     entries: HashMap<SchemaMemoKey, SchemaMemoValue>,
+    primary_keys: HashMap<SchemaMemoKey, Arc<Vec<String>>>,
 }
 
 /// Upper bound for the in-process column-metadata memo. Clearing wholesale on
@@ -811,6 +855,14 @@ struct TableSessionKey {
     profile_id: String,
     database: String,
     table: String,
+}
+
+/// One buffered usage event plus the transient profile id used at flush time
+/// to resolve the display name. The id never reaches `SQLite`; only the
+/// analyst-approved name is persisted.
+struct BufferedUsageEvent {
+    event: UsageEvent,
+    profile_id: Option<String>,
 }
 
 struct TableSessionEntry {
@@ -860,6 +912,13 @@ impl TableSessionCache {
             return None;
         }
         Some(entry.page.schema_generation)
+    }
+
+    /// Returns the stored request for one session key, if any. Backs usage
+    /// transition detection (filter apply/clear, sort apply, table open)
+    /// without a database round trip.
+    fn prior_input(&self, key: &TableSessionKey) -> Option<TableBrowseInput> {
+        self.entries.get(key).map(|entry| entry.input.clone())
     }
 
     fn insert(
@@ -1088,7 +1147,10 @@ impl ExplorerEngine {
             schema_version
         );
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            // Four workers so pool connects, page fetches, counts, and
+            // overview metadata do not serialize behind each other on the
+            // previous two-thread pool during parallel tab restore.
+            .worker_threads(4)
             .enable_io()
             .enable_time()
             .build()
@@ -1107,6 +1169,9 @@ impl ExplorerEngine {
             diagnostics: Arc::new(DiagnosticsRecorder::new()),
             explorers: Mutex::new(PoolMemo::default()),
             table_sessions: Mutex::new(TableSessionCache::default()),
+            usage_buffer: Mutex::new(VecDeque::new()),
+            usage_dropped: AtomicU64::new(0),
+            profile_name_memo: Mutex::new(HashMap::new()),
             schema_memo: Mutex::new(SchemaMemo::default()),
             table_catalog_memo: Mutex::new(TableCatalogMemo::default()),
             pool_epoch: AtomicU64::new(0),
@@ -1166,14 +1231,74 @@ impl ExplorerEngine {
     /// Writes one durable, non-secret application setting.
     ///
     /// Callers batch writes off the UI path; this method itself stays a single
-    /// short synchronous `SQLite` upsert on the engine executor.
+    /// short synchronous `SQLite` upsert on the engine executor. Buffered
+    /// usage events flush here first, piggybacking the existing debounced
+    /// saver so logging adds no FFI round trip of its own.
     pub fn write_app_setting(&self, key: String, value: String) -> Result<(), ExplorerError> {
         validate_app_setting(&key, Some(&value))?;
+        self.flush_usage_buffer();
         let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
         store
             .settings()
             .write(&SettingKey::new(key), &SettingValue::new(value))
             .map_err(|_| ExplorerError::Persistence)
+    }
+
+    /// Records one session-restore summary (tab count plus restore duration).
+    /// Called once per restore completion from a fire-and-forget task, never
+    /// on the browse or startup-first-paint path. The event buffers in memory
+    /// and flushes with the debounced saver.
+    pub fn record_session_summary(
+        &self,
+        tab_count: u32,
+        duration_ms: u64,
+    ) -> Result<(), ExplorerError> {
+        if tab_count > 64 || duration_ms > 3_600_000 {
+            return Err(ExplorerError::InvalidProfile);
+        }
+        tracing::info!(
+            event = "usage_session_summary",
+            phase = "end",
+            outcome = "success",
+            tab_count,
+            duration_ms
+        );
+        let observed = now_unix_seconds();
+        let mut event = UsageEvent::minimal(observed, UsageEventKind::SessionSummary);
+        event.tab_count = Some(tab_count);
+        event.duration_ms = Some(duration_ms);
+        self.buffer_usage(BufferedUsageEvent {
+            event,
+            profile_id: None,
+        });
+        Ok(())
+    }
+
+    /// Enforces usage retention (90 days and 20 MiB, oldest first) after
+    /// flushing any buffered events. Runs only from the once-per-launch
+    /// idle-only cleanup task, never synchronously at startup and never on
+    /// the query path. Logs one fixed-field line with the outcome.
+    pub fn cleanup_usage_events(&self) -> Result<UsageCleanupRecord, ExplorerError> {
+        let started = Instant::now();
+        self.flush_usage_buffer();
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        let stats = store
+            .usage_events()
+            .enforce_retention(now_unix_seconds())
+            .map_err(|_| ExplorerError::Persistence)?;
+        let record = UsageCleanupRecord {
+            rows_deleted: stats.deleted_by_age.saturating_add(stats.deleted_by_size),
+            bytes_reclaimed_estimate: stats.bytes_reclaimed_estimate,
+        };
+        tracing::info!(
+            event = "usage_cleanup",
+            phase = "end",
+            outcome = "success",
+            elapsed_ms = elapsed_ms(started),
+            rows_deleted = record.rows_deleted,
+            bytes_reclaimed_estimate = record.bytes_reclaimed_estimate
+        );
+        Ok(record)
     }
 
     /// Saves a profile and its cleartext local-prototype credential atomically.
@@ -1572,6 +1697,89 @@ impl ExplorerEngine {
         result
     }
 
+    /// Lists the at-most-fifty durable visited-table destinations globally,
+    /// newest first. No profile, database, or table names are written to logs.
+    pub fn recent_visited_tables(&self) -> Result<Vec<RecentVisitedTableRecord>, ExplorerError> {
+        let started = Instant::now();
+        tracing::info!(event = "recent_visited_tables", phase = "start");
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        let result = store
+            .recent_visited_tables()
+            .list()
+            .map(|destinations| {
+                destinations
+                    .into_iter()
+                    .map(recent_visited_table_record)
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|_| ExplorerError::Persistence);
+        match &result {
+            Ok(destinations) => tracing::info!(
+                event = "recent_visited_tables",
+                phase = "end",
+                outcome = "success",
+                elapsed_ms = elapsed_ms(started),
+                count = destinations.len()
+            ),
+            Err(error) => tracing::error!(
+                event = "recent_visited_tables",
+                phase = "end",
+                outcome = "failure",
+                elapsed_ms = elapsed_ms(started),
+                error_kind = explorer_error_kind(error)
+            ),
+        }
+        result
+    }
+
+    /// Records a visited table in the global durable LRU. Recording the same
+    /// profile/database/table triple promotes it; only the fifty newest
+    /// distinct triples survive.
+    pub fn record_recent_visited_table(
+        &self,
+        profile_id: String,
+        database: String,
+        table: String,
+    ) -> Result<(), ExplorerError> {
+        let started = Instant::now();
+        tracing::info!(event = "record_recent_visited_table", phase = "start");
+        let result = (|| {
+            validate_profile_id(&profile_id)?;
+            validate_database_name(&database)?;
+            validate_table_name(&table)?;
+            let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+            let profile_id = ConnectionProfileId::new(profile_id);
+            if store
+                .connection_profiles()
+                .read(&profile_id)
+                .map_err(|_| ExplorerError::Persistence)?
+                .is_none()
+            {
+                return Err(ExplorerError::ProfileNotFound);
+            }
+            store
+                .recent_visited_tables()
+                .record(&profile_id, &database, &table)
+                .map_err(|_| ExplorerError::Persistence)
+        })();
+        match &result {
+            Ok(()) => tracing::info!(
+                event = "record_recent_visited_table",
+                phase = "end",
+                outcome = "success",
+                elapsed_ms = elapsed_ms(started)
+            ),
+            Err(error) => tracing::error!(
+                event = "record_recent_visited_table",
+                phase = "end",
+                outcome = "failure",
+                elapsed_ms = elapsed_ms(started),
+                error_kind = explorer_error_kind(error)
+            ),
+        }
+        result
+    }
+
     /// Loads the durable last-used filters and sort saved for one table.
     ///
     /// Navigation preference only: no catalog metadata, rows, or credentials
@@ -1799,11 +2007,15 @@ impl ExplorerEngine {
             Some(&overview.stats),
             &overview.indexes,
         )?;
-        self.schema_memo
-            .lock()
-            .map_err(|_| ExplorerError::Initialization)?
-            .entries
-            .remove(&(profile_id, database, table));
+        {
+            let mut memo = self
+                .schema_memo
+                .lock()
+                .map_err(|_| ExplorerError::Initialization)?;
+            let key = (profile_id, database, table);
+            memo.entries.remove(&key);
+            memo.primary_keys.remove(&key);
+        }
         Ok(table_overview_record(overview))
     }
 
@@ -1833,18 +2045,32 @@ impl ExplorerEngine {
         input: QueryInput,
     ) -> Result<TablePageRecord, ExplorerError> {
         validate_profile_id(&profile_id)?;
+        let sql_for_usage = if USAGE_LOG_RAW_SQL {
+            Some(truncate_to(&input.sql, 8192))
+        } else {
+            None
+        };
         let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(&profile_id)?;
         let request = QueryRequest {
             sql: input.sql,
             row_limit: input.row_limit,
         };
-        self.runtime.block_on(async {
+        let page = self.runtime.block_on(async {
             explorer
                 .execute_query(&database, &request)
                 .await
                 .map(|page| table_page_record(page, pool_reused, connection_ms))
                 .map_err(|error| map_query_error(&error))
-        })
+        })?;
+        let observed = now_unix_seconds();
+        let mut event = UsageEvent::minimal(observed, UsageEventKind::QueryRun);
+        event.database_name = Some(database);
+        event.sql_text = sql_for_usage;
+        self.buffer_usage(BufferedUsageEvent {
+            event,
+            profile_id: Some(profile_id),
+        });
+        Ok(page)
     }
 
     /// Computes Tier-2 autocomplete suggestions for the SQL editor: keywords,
@@ -1922,12 +2148,44 @@ impl ExplorerEngine {
         result
     }
 
+    /// Estimates the rows the browse request's filters match, ignoring page
+    /// size, offset, and sort.
+    ///
+    /// This is the estimate-first default behind the browse footer: it runs
+    /// only the cheap optimizer `EXPLAIN`, never a measured `COUNT(*)`, so a
+    /// huge table still answers quickly. The returned record always carries
+    /// `is_exact = false`. Callers treat any error as "no count available"
+    /// and keep the displayed page.
+    pub fn estimate_table_rows(
+        &self,
+        profile_id: String,
+        database: String,
+        table: String,
+        input: TableBrowseInput,
+    ) -> Result<TableRowCountRecord, ExplorerError> {
+        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+        let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+        let request = browse_request(input);
+        self.runtime.block_on(async {
+            explorer
+                .estimate_rows(&database, &table, columns.as_slice(), &request)
+                .await
+                .map(|count| TableRowCountRecord {
+                    value: count.value,
+                    is_exact: count.is_exact,
+                })
+                .map_err(|error| map_connector_error(&error))
+        })
+    }
+
     /// Counts the rows the browse request's filters match, ignoring page size,
     /// offset, and sort.
     ///
-    /// Cheap counts are exact; when the optimizer estimates a large filtered
-    /// set the returned value is an estimate with `is_exact` false. Callers
-    /// treat any error as "no count available" and keep the displayed page.
+    /// This is the on-demand exact path behind the footer's "Get exact count"
+    /// action: cheap sets are measured with `COUNT(*)`, while sets the
+    /// optimizer estimates above its row limit still answer with an estimate
+    /// (`is_exact = false`) instead of a multi-second scan. Callers treat any
+    /// error as "no count available" and keep the displayed page.
     pub fn count_table_rows(
         &self,
         profile_id: String,
@@ -2018,6 +2276,16 @@ impl ExplorerEngine {
                         ..ConnectorDiagnosticDetails::default()
                     },
                 );
+                self.buffer_usage(Self::browse_usage_event(
+                    &profile_id,
+                    &database,
+                    &table,
+                    &input,
+                    false,
+                    true,
+                    page.effective_sort.as_ref(),
+                    None,
+                ));
                 return Ok(shared_page_for_known_schema(page, known_schema_generation));
             }
             self.diagnostics.record_signal(
@@ -2034,6 +2302,11 @@ impl ExplorerEngine {
 
         let started = Instant::now();
         tracing::info!(event = "table_page", phase = "start");
+        let prior = self
+            .table_sessions
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?
+            .prior_input(&key);
         let result = match self.fetch_browse_page(&profile_id, &database, &table, input.clone()) {
             Ok(record) => {
                 let shared = Arc::new(record);
@@ -2041,7 +2314,16 @@ impl ExplorerEngine {
                     .table_sessions
                     .lock()
                     .map_err(|_| ExplorerError::Initialization)?
-                    .insert(key, input, Arc::clone(&shared));
+                    .insert(key, input.clone(), Arc::clone(&shared));
+                self.record_browse_miss(
+                    &profile_id,
+                    &database,
+                    &table,
+                    &input,
+                    refresh,
+                    prior.as_ref(),
+                    &shared,
+                );
                 if evictions > 0 {
                     self.diagnostics.record_signal(
                         "table_page_cache",
@@ -2075,14 +2357,25 @@ impl ExplorerEngine {
         validate_session_id(&session_id)?;
         let key = TableSessionKey {
             session_id,
-            profile_id,
-            database,
-            table,
+            profile_id: profile_id.clone(),
+            database: database.clone(),
+            table: table.clone(),
         };
-        self.table_sessions
+        let restored = self
+            .table_sessions
             .lock()
             .map_err(|_| ExplorerError::Initialization)
-            .map(|mut cache| cache.restore(&key))
+            .map(|mut cache| cache.restore(&key))?;
+        let observed = now_unix_seconds();
+        let mut event = UsageEvent::minimal(observed, UsageEventKind::SessionRestore);
+        event.cache_hit = Some(restored.is_some());
+        event.database_name = Some(database);
+        event.table_name = Some(table);
+        self.buffer_usage(BufferedUsageEvent {
+            event,
+            profile_id: Some(profile_id),
+        });
+        Ok(restored)
     }
 
     /// Reports whether the session cache already holds a page for this exact
@@ -2100,14 +2393,25 @@ impl ExplorerEngine {
         validate_session_id(&session_id)?;
         let key = TableSessionKey {
             session_id,
-            profile_id,
-            database,
-            table,
+            profile_id: profile_id.clone(),
+            database: database.clone(),
+            table: table.clone(),
         };
-        self.table_sessions
+        let probed = self
+            .table_sessions
             .lock()
             .map_err(|_| ExplorerError::Initialization)
-            .map(|cache| cache.probe(&key, &input))
+            .map(|cache| cache.probe(&key, &input))?;
+        let observed = now_unix_seconds();
+        let mut event = UsageEvent::minimal(observed, UsageEventKind::SessionProbe);
+        event.cache_hit = Some(probed.is_some());
+        event.database_name = Some(database);
+        event.table_name = Some(table);
+        self.buffer_usage(BufferedUsageEvent {
+            event,
+            profile_id: Some(profile_id),
+        });
+        Ok(probed)
     }
 
     /// Releases every process-only table snapshot owned by one UI tab.
@@ -2191,10 +2495,23 @@ impl ExplorerEngine {
         }
         let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
         let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+        let primary_keys = self.primary_keys_for_table(
+            &profile_id,
+            &database,
+            &table,
+            &explorer,
+            map_cell_update_error,
+        )?;
         let request = cell_update_request(input);
         self.runtime.block_on(async {
             explorer
-                .update_cell_with_columns(&database, &table, columns.as_slice(), &request)
+                .update_cell_with_columns(
+                    &database,
+                    &table,
+                    columns.as_slice(),
+                    primary_keys.as_slice(),
+                    &request,
+                )
                 .await
                 .map_err(|error| map_cell_update_error(&error))
         })?;
@@ -2220,13 +2537,35 @@ impl ExplorerEngine {
         validate_profile_id(&profile_id)?;
         let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
         let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+        let primary_keys = self.primary_keys_for_table(
+            &profile_id,
+            &database,
+            &table,
+            &explorer,
+            map_cell_update_error,
+        )?;
         let request = cell_read_request(input);
-        self.runtime.block_on(async {
+        let value = self.runtime.block_on(async {
             explorer
-                .read_cell_with_columns(&database, &table, columns.as_slice(), &request)
+                .read_cell_with_columns(
+                    &database,
+                    &table,
+                    columns.as_slice(),
+                    primary_keys.as_slice(),
+                    &request,
+                )
                 .await
                 .map_err(|error| map_cell_update_error(&error))
-        })
+        })?;
+        let observed = now_unix_seconds();
+        let mut event = UsageEvent::minimal(observed, UsageEventKind::InspectorOpen);
+        event.database_name = Some(database);
+        event.table_name = Some(table);
+        self.buffer_usage(BufferedUsageEvent {
+            event,
+            profile_id: Some(profile_id),
+        });
+        Ok(value)
     }
 
     /// Deletes one or more rows identified by their complete primary-key
@@ -2246,10 +2585,23 @@ impl ExplorerEngine {
         }
         let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
         let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+        let primary_keys = self.primary_keys_for_table(
+            &profile_id,
+            &database,
+            &table,
+            &explorer,
+            map_row_delete_error,
+        )?;
         let request = row_delete_request(input);
         let deleted = self.runtime.block_on(async {
             explorer
-                .delete_rows_with_columns(&database, &table, columns.as_slice(), &request)
+                .delete_rows_with_columns(
+                    &database,
+                    &table,
+                    columns.as_slice(),
+                    primary_keys.as_slice(),
+                    &request,
+                )
                 .await
                 .map_err(|error| map_row_delete_error(&error))
         })?;
@@ -2395,15 +2747,24 @@ impl ExplorerEngine {
             .lock()
             .map_err(|_| ExplorerError::Initialization)?
             .remove(profile_id);
+        self.profile_name_memo
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?
+            .remove(profile_id);
         self.table_sessions
             .lock()
             .map_err(|_| ExplorerError::Initialization)?
             .remove_profile(profile_id);
-        self.schema_memo
-            .lock()
-            .map_err(|_| ExplorerError::Initialization)?
-            .entries
-            .retain(|(memo_profile, _, _), _| memo_profile != profile_id);
+        {
+            let mut memo = self
+                .schema_memo
+                .lock()
+                .map_err(|_| ExplorerError::Initialization)?;
+            memo.entries
+                .retain(|(memo_profile, _, _), _| memo_profile != profile_id);
+            memo.primary_keys
+                .retain(|(memo_profile, _, _), _| memo_profile != profile_id);
+        }
         self.table_catalog_memo
             .lock()
             .map_err(|_| ExplorerError::Initialization)?
@@ -2533,9 +2894,10 @@ impl ExplorerEngine {
             .schema_memo
             .lock()
             .map_err(|_| ExplorerError::Initialization)?;
-        let evicted = memo.entries.len() >= SCHEMA_MEMO_MAX_ENTRIES;
+        let evicted = memo.entries.len() + memo.primary_keys.len() >= SCHEMA_MEMO_MAX_ENTRIES;
         if evicted {
             memo.entries.clear();
+            memo.primary_keys.clear();
         }
         memo.entries.insert(key, columns);
         drop(memo);
@@ -2568,7 +2930,76 @@ impl ExplorerEngine {
         };
         if memo.data_version != data_version {
             memo.entries.clear();
+            memo.primary_keys.clear();
             memo.data_version = data_version;
+        }
+        Ok(())
+    }
+
+    /// Returns the ordered primary-key column names for one table, preferring
+    /// the in-process memo and fetching live only on a miss.
+    ///
+    /// The memo entry is invalidated exactly where column metadata is:
+    /// explicit schema refresh, table-overview refresh, and profile
+    /// save/delete. An external store write discards it through the shared
+    /// memo epoch. No diagnostics signal is recorded so existing cache-hit
+    /// accounting is unchanged. Connector errors cross through `map_error`
+    /// so each caller preserves its existing error contract.
+    fn primary_keys_for_table(
+        &self,
+        profile_id: &str,
+        database: &str,
+        table: &str,
+        explorer: &MySqlExplorer,
+        map_error: impl FnOnce(&ConnectorError) -> ExplorerError,
+    ) -> Result<Arc<Vec<String>>, ExplorerError> {
+        let key = (profile_id.to_owned(), database.to_owned(), table.to_owned());
+        if let Some(cached) = {
+            let mut memo = self
+                .schema_memo
+                .lock()
+                .map_err(|_| ExplorerError::Initialization)?;
+            self.refresh_schema_memo_epoch(&mut memo)?;
+            memo.primary_keys.get(&key).cloned()
+        } {
+            return Ok(cached);
+        }
+        let fetched = self
+            .runtime
+            .block_on(async { explorer.describe_primary_key(database, table).await })
+            .map_err(|error| map_error(&error))?;
+        let cached = Arc::new(fetched);
+        self.remember_primary_keys(key, Arc::clone(&cached))?;
+        Ok(cached)
+    }
+
+    fn remember_primary_keys(
+        &self,
+        key: (String, String, String),
+        primary_keys: Arc<Vec<String>>,
+    ) -> Result<(), ExplorerError> {
+        let mut memo = self
+            .schema_memo
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?;
+        let evicted = memo.entries.len() + memo.primary_keys.len() >= SCHEMA_MEMO_MAX_ENTRIES;
+        if evicted {
+            memo.entries.clear();
+            memo.primary_keys.clear();
+        }
+        memo.primary_keys.insert(key, primary_keys);
+        drop(memo);
+        if evicted {
+            self.diagnostics.record_signal(
+                "schema_cache",
+                None,
+                None,
+                ConnectorDiagnosticOutcome::Success,
+                ConnectorDiagnosticDetails {
+                    cache_state: Some(ConnectorDiagnosticCacheState::Eviction),
+                    ..ConnectorDiagnosticDetails::default()
+                },
+            );
         }
         Ok(())
     }
@@ -2719,11 +3150,19 @@ impl ExplorerEngine {
         database: &str,
         table: &str,
     ) -> Result<(), ExplorerError> {
-        self.schema_memo
-            .lock()
-            .map_err(|_| ExplorerError::Initialization)?
-            .entries
-            .remove(&(profile_id.to_owned(), database.to_owned(), table.to_owned()));
+        {
+            let mut memo = self
+                .schema_memo
+                .lock()
+                .map_err(|_| ExplorerError::Initialization)?;
+            memo.entries
+                .remove(&(profile_id.to_owned(), database.to_owned(), table.to_owned()));
+            memo.primary_keys.remove(&(
+                profile_id.to_owned(),
+                database.to_owned(),
+                table.to_owned(),
+            ));
+        }
         let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
         store
             .table_schema_cache()
@@ -2828,6 +3267,237 @@ impl ExplorerEngine {
             tables,
             has_more: page.has_more,
         })
+    }
+}
+
+impl ExplorerEngine {
+    /// Pushes one usage event to the bounded in-memory buffer. String fields
+    /// are truncated to their durable caps so a later batch insert cannot
+    /// fail validation; values, credentials, hosts, and ports are never
+    /// accepted by the event type at all.
+    fn buffer_usage(&self, mut item: BufferedUsageEvent) {
+        sanitize_usage_event(&mut item.event);
+        let Ok(mut buffer) = self.usage_buffer.lock() else {
+            return;
+        };
+        if buffer.len() >= MAX_USAGE_BUFFER_EVENTS {
+            buffer.pop_front();
+            self.usage_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        buffer.push_back(item);
+    }
+
+    /// Flushes buffered usage events to `SQLite` with flush-time enrichment:
+    /// profile display names resolve from the memo/store, and sort-indexed
+    /// flags resolve from the durable schema cache. Runs only on the
+    /// debounced saver path, the session-summary path, and the idle cleanup
+    /// task — never on the decode or query path. Failures are traced with
+    /// fixed fields and never fail the caller.
+    fn flush_usage_buffer(&self) {
+        let pending: Vec<BufferedUsageEvent> = if let Ok(mut buffer) = self.usage_buffer.lock() {
+            buffer.drain(..).collect()
+        } else {
+            tracing::error!(
+                event = "usage_flush",
+                phase = "end",
+                outcome = "failure",
+                error_kind = "initialization"
+            );
+            return;
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let reported = u64::try_from(pending.len()).unwrap_or(u64::MAX);
+        let mut names: HashMap<String, Option<String>> = HashMap::new();
+        for item in &pending {
+            if let Some(profile_id) = &item.profile_id {
+                if !names.contains_key(profile_id) {
+                    names.insert(profile_id.clone(), self.resolve_profile_name(profile_id));
+                }
+            }
+        }
+        let mut events: Vec<UsageEvent> = Vec::with_capacity(pending.len());
+        for item in pending {
+            let mut event = item.event;
+            if let Some(profile_id) = item.profile_id {
+                if event.profile_name.is_none() {
+                    event.profile_name = names.remove(&profile_id).flatten();
+                }
+                if event.sort_column.is_some() && event.sort_indexed.is_none() {
+                    event.sort_indexed = self.cached_sort_indexed(&event, &profile_id);
+                }
+            }
+            events.push(event);
+        }
+        let stored = if let Ok(mut store) = self.store.lock() {
+            store.usage_events().record_batch(&events)
+        } else {
+            tracing::error!(
+                event = "usage_flush",
+                phase = "end",
+                outcome = "failure",
+                error_kind = "initialization",
+                pending_events = reported
+            );
+            return;
+        };
+        if stored.is_err() {
+            self.usage_dropped.fetch_add(reported, Ordering::Relaxed);
+            tracing::error!(
+                event = "usage_flush",
+                phase = "end",
+                outcome = "failure",
+                error_kind = "persistence",
+                pending_events = reported
+            );
+        }
+    }
+
+    /// Resolves a profile display name for usage enrichment, memo-first so
+    /// the browse path never pays for it (resolution happens at flush time).
+    fn resolve_profile_name(&self, profile_id: &str) -> Option<String> {
+        if let Some(cached) = self
+            .profile_name_memo
+            .lock()
+            .ok()
+            .and_then(|memo| memo.get(profile_id).cloned())
+        {
+            return cached;
+        }
+        let name: Option<String> = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|mut store| {
+                store
+                    .connection_profiles()
+                    .read(&ConnectionProfileId::new(profile_id))
+                    .ok()
+            })
+            .flatten()
+            .map(|profile| profile.name().to_owned());
+        if let Ok(mut memo) = self.profile_name_memo.lock() {
+            memo.insert(profile_id.to_owned(), name.clone());
+        }
+        name
+    }
+
+    /// Resolves whether the logged sort column carries an index, from the
+    /// durable schema cache only — no network, and only at flush time.
+    fn cached_sort_indexed(&self, event: &UsageEvent, profile_id: &str) -> Option<bool> {
+        let (Some(database), Some(table), Some(sort_column)) =
+            (&event.database_name, &event.table_name, &event.sort_column)
+        else {
+            return None;
+        };
+        self.read_cached_columns(profile_id, database, table)
+            .ok()
+            .flatten()
+            .and_then(|columns| {
+                columns
+                    .iter()
+                    .find(|column| column.name == *sort_column)
+                    .map(|column| !column.column_key.is_empty())
+            })
+    }
+
+    /// Renders the exact bounded browse SQL for usage analysis. Pure and
+    /// network-free; returns `None` when columns are not cached or while the
+    /// temporary raw-SQL flag is off.
+    fn browse_sql_for_usage(
+        &self,
+        profile_id: &str,
+        database: &str,
+        table: &str,
+        input: &TableBrowseInput,
+    ) -> Option<String> {
+        if !USAGE_LOG_RAW_SQL {
+            return None;
+        }
+        let columns = self
+            .read_cached_columns(profile_id, database, table)
+            .ok()
+            .flatten()?;
+        render_page_sql(database, table, &columns, &browse_request(input.clone())).ok()
+    }
+
+    /// Records usage for one successful cache-miss browse: commit-granularity
+    /// flow transitions (table open, filter apply/clear, sort apply) plus the
+    /// browse event with analyst-approved context.
+    #[allow(clippy::too_many_arguments)]
+    fn record_browse_miss(
+        &self,
+        profile_id: &str,
+        database: &str,
+        table: &str,
+        input: &TableBrowseInput,
+        refresh: bool,
+        prior: Option<&TableBrowseInput>,
+        page: &TablePageRecord,
+    ) {
+        for kind in usage_transition_kinds(prior, input) {
+            let observed = now_unix_seconds();
+            let mut transition = UsageEvent::minimal(observed, kind);
+            transition.database_name = Some(database.to_owned());
+            transition.table_name = Some(table.to_owned());
+            self.buffer_usage(BufferedUsageEvent {
+                event: transition,
+                profile_id: Some(profile_id.to_owned()),
+            });
+        }
+        let sql_text = self.browse_sql_for_usage(profile_id, database, table, input);
+        self.buffer_usage(Self::browse_usage_event(
+            profile_id,
+            database,
+            table,
+            input,
+            refresh,
+            false,
+            page.effective_sort.as_ref(),
+            sql_text,
+        ));
+    }
+
+    /// Builds the per-browse usage event shared by the cache-hit and
+    /// cache-miss paths: buckets and counts only, plus analyst-approved
+    /// context. Filter and cell values are never read here.
+    #[allow(clippy::too_many_arguments)]
+    fn browse_usage_event(
+        profile_id: &str,
+        database: &str,
+        table: &str,
+        input: &TableBrowseInput,
+        refresh: bool,
+        cache_hit: bool,
+        effective_sort: Option<&TableSortInput>,
+        sql_text: Option<String>,
+    ) -> BufferedUsageEvent {
+        let page_size = browse_page_size_value(input.page_size);
+        BufferedUsageEvent {
+            event: UsageEvent {
+                recorded_at: now_unix_seconds(),
+                kind: UsageEventKind::BrowsePage,
+                offset_bucket: Some(offset_bucket(input.offset, page_size)),
+                page_size: Some(page_size),
+                filter_count: Some(u32::try_from(input.filters.len()).unwrap_or(u32::MAX)),
+                has_explicit_sort: Some(input.sort.is_some()),
+                refresh: Some(refresh),
+                cache_hit: Some(cache_hit),
+                tab_count: None,
+                duration_ms: None,
+                profile_name: None,
+                database_name: Some(database.to_owned()),
+                table_name: Some(table.to_owned()),
+                sort_column: effective_sort.map(|sort| sort.column.clone()),
+                sort_indexed: None,
+                limit_value: Some(u64::from(page_size)),
+                offset_value: Some(input.offset),
+                filter_summary: Some(filter_summary_json(&input.filters)),
+                sql_text,
+            },
+            profile_id: Some(profile_id.to_owned()),
+        }
     }
 }
 
@@ -2938,6 +3608,14 @@ fn profile_record(profile: &ConnectionProfile) -> ConnectionProfileRecord {
 
 fn recent_quick_connect_record(destination: RecentQuickConnect) -> RecentQuickConnectRecord {
     RecentQuickConnectRecord {
+        profile_id: destination.profile_id.as_str().to_owned(),
+        database_name: destination.database_name,
+        table_name: destination.table_name,
+    }
+}
+
+fn recent_visited_table_record(destination: RecentVisitedTable) -> RecentVisitedTableRecord {
+    RecentVisitedTableRecord {
         profile_id: destination.profile_id.as_str().to_owned(),
         database_name: destination.database_name,
         table_name: destination.table_name,
@@ -3195,6 +3873,163 @@ fn browse_request(input: TableBrowseInput) -> TableBrowseRequest {
     }
 }
 
+fn now_unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
+/// Buckets a raw browse offset: 0 is the first page, anything within one
+/// page size is page 2, anything beyond is deeper pagination.
+fn offset_bucket(offset: u64, page_size: u32) -> u8 {
+    if offset == 0 {
+        0
+    } else if offset <= u64::from(page_size) {
+        1
+    } else {
+        2
+    }
+}
+
+fn browse_page_size_value(size: BrowsePageSize) -> u32 {
+    match size {
+        BrowsePageSize::TwentyFive => 25,
+        BrowsePageSize::Fifty => 50,
+        BrowsePageSize::OneHundred => 100,
+        BrowsePageSize::TwoHundred => 200,
+    }
+}
+
+/// Derives commit-granularity flow transitions by diffing the previously
+/// stored browse request against the new one. Draft keystrokes never reach
+/// this path: only committed requests that issued a query are compared.
+fn usage_transition_kinds(
+    prior: Option<&TableBrowseInput>,
+    next: &TableBrowseInput,
+) -> Vec<UsageEventKind> {
+    let Some(prior) = prior else {
+        return vec![UsageEventKind::TableOpen];
+    };
+    let mut kinds = Vec::new();
+    match (prior.filters.is_empty(), next.filters.is_empty()) {
+        (true, false) => kinds.push(UsageEventKind::FilterApply),
+        (false, true) => kinds.push(UsageEventKind::FilterClear),
+        _ => {}
+    }
+    if prior.sort != next.sort && next.sort.is_some() {
+        kinds.push(UsageEventKind::SortApply);
+    }
+    kinds
+}
+
+fn filter_operator_name(operator: TableFilterOperator) -> &'static str {
+    match operator {
+        TableFilterOperator::Contains => "Contains",
+        TableFilterOperator::DoesNotContain => "DoesNotContain",
+        TableFilterOperator::StartsWith => "StartsWith",
+        TableFilterOperator::DoesNotStartWith => "DoesNotStartWith",
+        TableFilterOperator::EndsWith => "EndsWith",
+        TableFilterOperator::DoesNotEndWith => "DoesNotEndWith",
+        TableFilterOperator::MatchesRegex => "MatchesRegex",
+        TableFilterOperator::DoesNotMatchRegex => "DoesNotMatchRegex",
+        TableFilterOperator::Equal => "Equal",
+        TableFilterOperator::NotEqual => "NotEqual",
+        TableFilterOperator::In => "In",
+        TableFilterOperator::NotIn => "NotIn",
+        TableFilterOperator::GreaterThan => "GreaterThan",
+        TableFilterOperator::GreaterOrEqual => "GreaterOrEqual",
+        TableFilterOperator::LessThan => "LessThan",
+        TableFilterOperator::LessOrEqual => "LessOrEqual",
+        TableFilterOperator::Between => "Between",
+        TableFilterOperator::NotBetween => "NotBetween",
+        TableFilterOperator::IsEmpty => "IsEmpty",
+        TableFilterOperator::IsNotEmpty => "IsNotEmpty",
+        TableFilterOperator::IsTrue => "IsTrue",
+        TableFilterOperator::IsFalse => "IsFalse",
+        TableFilterOperator::JsonContains => "JsonContains",
+        TableFilterOperator::JsonDoesNotContain => "JsonDoesNotContain",
+        TableFilterOperator::HasJsonPath => "HasJsonPath",
+        TableFilterOperator::DoesNotHaveJsonPath => "DoesNotHaveJsonPath",
+        TableFilterOperator::IsNull => "IsNull",
+        TableFilterOperator::IsNotNull => "IsNotNull",
+    }
+}
+
+fn push_escaped_json(target: &mut String, value: &str) {
+    for character in value.chars() {
+        match character {
+            '"' => target.push_str("\\\""),
+            '\\' => target.push_str("\\\\"),
+            character if (character as u32) < 0x20 => {
+                let _ =
+                    std::fmt::Write::write_fmt(target, format_args!("\\u{:04x}", character as u32));
+            }
+            character => target.push(character),
+        }
+    }
+}
+
+/// Summarizes committed filters as JSON column/operator descriptors with a
+/// has-value bit. Values are deliberately never read here.
+fn filter_summary_json(filters: &[TableFilterInput]) -> String {
+    let mut summary = String::from("[");
+    for (index, filter) in filters.iter().enumerate() {
+        if index > 0 {
+            summary.push(',');
+        }
+        summary.push_str("{\"c\":\"");
+        push_escaped_json(&mut summary, &filter.column);
+        summary.push_str("\",\"o\":\"");
+        summary.push_str(filter_operator_name(filter.operator));
+        summary.push_str("\",\"v\":");
+        summary.push_str(if filter.value.is_some() || filter.second_value.is_some() {
+            "true"
+        } else {
+            "false"
+        });
+        summary.push('}');
+    }
+    summary.push(']');
+    summary
+}
+
+fn truncate_to(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
+/// Truncates every free-text usage field to its durable cap so batch inserts
+/// cannot fail validation. Credentials, hosts, ports, and values are not
+/// representable in the event type and need no handling here.
+fn sanitize_usage_event(event: &mut UsageEvent) {
+    if let Some(name) = event.profile_name.as_deref() {
+        event.profile_name = Some(truncate_to(name, 256));
+    }
+    if let Some(name) = event.database_name.as_deref() {
+        event.database_name = Some(truncate_to(name, 64));
+    }
+    if let Some(name) = event.table_name.as_deref() {
+        event.table_name = Some(truncate_to(name, 64));
+    }
+    if let Some(column) = event.sort_column.as_deref() {
+        event.sort_column = Some(truncate_to(column, 64));
+    }
+    if let Some(summary) = event.filter_summary.as_deref() {
+        event.filter_summary = Some(truncate_to(summary, 4096));
+    }
+    if let Some(sql) = event.sql_text.as_deref() {
+        event.sql_text = Some(truncate_to(sql, 8192));
+    }
+}
+
 fn cell_update_request(input: CellUpdateInput) -> CellUpdateRequest {
     CellUpdateRequest {
         target_column: input.target_column,
@@ -3337,8 +4172,9 @@ fn column_chunks(rows: Vec<Vec<TableCellValue>>) -> Vec<ColumnChunk> {
         rows.iter().all(|row| row.len() == column_count),
         "every row must carry one value per column"
     );
+    let row_count = rows.len();
     let mut builders: Vec<ColumnChunkBuilder> = (0..column_count)
-        .map(|_| ColumnChunkBuilder::default())
+        .map(|_| ColumnChunkBuilder::with_row_capacity(row_count))
         .collect();
     for row in rows {
         for (index, value) in row.into_iter().enumerate() {
@@ -3364,6 +4200,16 @@ struct ColumnChunkBuilder {
 }
 
 impl ColumnChunkBuilder {
+    fn with_row_capacity(row_count: usize) -> Self {
+        // The null bitmap needs exactly one bit per row; reserving it up
+        // front avoids regrowth while the page streams in. Value vectors stay
+        // lazy: exactly one of them is populated per chunk and `NULL` slots
+        // are omitted, so their fill is unknowable before the first value.
+        let mut builder = Self::default();
+        builder.null_bitmap.reserve(row_count.div_ceil(8));
+        builder
+    }
+
     fn push(&mut self, value: TableCellValue) {
         let row = self.row_count_seen;
         self.row_count_seen += 1;
@@ -3867,21 +4713,25 @@ uniffi::setup_scaffolding!();
 #[cfg(test)]
 mod tests {
     use super::{
-        browse_request, cell_read_request, cell_update_request, column_chunks, column_record,
-        diagnostics_snapshot_record, engine_health_for_version, estimate_table_session_bytes,
-        explorer_error_kind, filter_database_catalog, page_for_known_schema, profile_from_input,
-        table_filter_operator, table_overview_record, table_page_record, table_schema_generation,
-        table_sort_from_input, test_draft_connection, validate_app_setting, validate_database_name,
-        validate_profile_id, validate_session_id, BrowsePageSize, CachedDatabaseCatalog,
-        CachedTableCatalog, CellUpdateInput, ColumnChunk, ColumnDescription, ColumnKind,
-        ConnectionProfileInput, EngineHealth, EngineHealthError, EngineStatus, ExplorerEngine,
-        ExplorerError, PoolMemo, PrimaryKeyValueInput, ProfileAccessMode, ProfileTlsMode,
-        RecentQuickConnectRecord, RowDeleteInput, RowDeleteRowInput, TableBrowseInput,
-        TableBrowsePreferenceRecord, TableFilterInput, TableFilterOperator, TablePageRecord,
-        TableSessionCache, TableSessionKey, TableSortDirection, TableSortInput,
-        MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES, SCHEMA_MEMO_MAX_ENTRIES,
+        browse_page_size_value, browse_request, cell_read_request, cell_update_request,
+        column_chunks, column_record, diagnostics_snapshot_record, engine_health_for_version,
+        estimate_table_session_bytes, explorer_error_kind, filter_database_catalog,
+        filter_summary_json, offset_bucket, page_for_known_schema, profile_from_input,
+        sanitize_usage_event, table_filter_operator, table_overview_record, table_page_record,
+        table_schema_generation, table_sort_from_input, test_draft_connection, truncate_to,
+        usage_transition_kinds, validate_app_setting, validate_database_name, validate_profile_id,
+        validate_session_id, BrowsePageSize, BufferedUsageEvent, CachedDatabaseCatalog,
+        CachedTableCatalog, CellReadInput, CellUpdateInput, ColumnChunk, ColumnDescription,
+        ColumnKind, ConnectionProfileInput, EngineHealth, EngineHealthError, EngineStatus,
+        ExplorerEngine, ExplorerError, PoolMemo, PrimaryKeyValueInput, ProfileAccessMode,
+        ProfileTlsMode, QueryInput, RecentQuickConnectRecord, RecentVisitedTableRecord,
+        RowDeleteInput, RowDeleteRowInput, TableBrowseInput, TableBrowsePreferenceRecord,
+        TableFilterInput, TableFilterOperator, TablePageRecord, TableSessionCache, TableSessionKey,
+        TableSortDirection, TableSortInput, UsageEventKind, MAX_APP_SETTING_KEY_BYTES,
+        MAX_APP_SETTING_VALUE_BYTES, MAX_USAGE_BUFFER_EVENTS, SCHEMA_MEMO_MAX_ENTRIES,
         TABLE_CATALOG_MEMO_MAX_ENTRIES, TABLE_SESSION_CACHE_MAX_BYTES,
     };
+    use my_dbms_persistence::UsageEvent;
     use std::sync::{atomic::Ordering, Arc};
 
     use my_dbms_connectors::diagnostics::{
@@ -4479,6 +5329,87 @@ mod tests {
     }
 
     #[test]
+    fn recent_visited_table_ffi_is_global_bounded_and_durable() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let state_path = directory.path().join("state.sqlite");
+        let engine = ExplorerEngine::open(state_path.to_string_lossy().into_owned())
+            .expect("engine state should open");
+        let first = engine.save_profile(input("")).expect("first profile saves");
+        let mut second_input = input("");
+        second_input.id = "profile-b".to_owned();
+        let second = engine
+            .save_profile(second_input)
+            .expect("second profile saves");
+
+        for index in 0..51 {
+            engine
+                .record_recent_visited_table(
+                    first.id.clone(),
+                    "tenant".to_owned(),
+                    format!("table_{index:02}"),
+                )
+                .expect("visited table records");
+        }
+        engine
+            .record_recent_visited_table(
+                first.id.clone(),
+                "tenant".to_owned(),
+                "table_02".to_owned(),
+            )
+            .expect("duplicate promotes");
+        engine
+            .record_recent_visited_table(
+                second.id.clone(),
+                "tenant".to_owned(),
+                "orders".to_owned(),
+            )
+            .expect("second profile records");
+
+        let destinations = engine
+            .recent_visited_tables()
+            .expect("visited-table list succeeds");
+        assert_eq!(destinations.len(), 50);
+        assert_eq!(
+            destinations[0],
+            RecentVisitedTableRecord {
+                profile_id: second.id.clone(),
+                database_name: "tenant".to_owned(),
+                table_name: "orders".to_owned(),
+            }
+        );
+        assert_eq!(destinations[1].table_name, "table_02");
+        assert_eq!(
+            destinations
+                .iter()
+                .filter(|destination| destination.table_name == "table_02")
+                .count(),
+            1
+        );
+        assert!(!destinations
+            .iter()
+            .any(|destination| destination.table_name == "table_00"));
+
+        let reopened = ExplorerEngine::open(state_path.to_string_lossy().into_owned())
+            .expect("reopened engine should open");
+        assert_eq!(
+            reopened.recent_visited_tables().expect("reopened list"),
+            destinations
+        );
+        assert!(reopened
+            .delete_profile(second.id)
+            .expect("second profile deletes"));
+        assert!(reopened
+            .recent_visited_tables()
+            .expect("list after profile deletion")
+            .iter()
+            .all(|destination| destination.profile_id == first.id));
+        assert!(reopened
+            .record_recent_visited_table(first.id, " invalid ".to_owned(), "orders".to_owned(),)
+            .is_err());
+        assert!(reopened.recent_visited_tables().is_ok());
+    }
+
+    #[test]
     fn table_browse_preference_ffi_round_trips_replaces_and_stays_durable() {
         let directory = tempfile::tempdir().expect("temporary state directory");
         let state_path = directory.path().join("state.sqlite");
@@ -4877,6 +5808,118 @@ mod tests {
         }
 
         assert!(engine.schema_memo.lock().unwrap().entries.len() <= SCHEMA_MEMO_MAX_ENTRIES);
+    }
+
+    fn primary_key_fixture() -> Vec<String> {
+        vec!["tenant_id".to_owned(), "id".to_owned()]
+    }
+
+    #[test]
+    fn primary_key_memo_invalidates_with_columns_and_profile() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let profile = engine.save_profile(input("")).expect("profile saves");
+        let key = (
+            profile.id.clone(),
+            "tenant_a".to_owned(),
+            "orders".to_owned(),
+        );
+
+        engine
+            .remember_primary_keys(key.clone(), Arc::new(primary_key_fixture()))
+            .expect("memo insert should succeed");
+        assert!(engine
+            .schema_memo
+            .lock()
+            .unwrap()
+            .primary_keys
+            .contains_key(&key));
+
+        // Explicit schema invalidation drops the PK entry alongside columns.
+        engine
+            .invalidate_cached_columns(&profile.id, "tenant_a", "orders")
+            .expect("invalidate should succeed");
+        assert!(!engine
+            .schema_memo
+            .lock()
+            .unwrap()
+            .primary_keys
+            .contains_key(&key));
+
+        // A profile re-save clears every memo entry for the profile.
+        engine
+            .remember_primary_keys(key.clone(), Arc::new(primary_key_fixture()))
+            .expect("memo insert should succeed");
+        let mut edited = input("");
+        edited.name = "Renamed".to_owned();
+        edited.replace_saved_password = false;
+        engine.save_profile(edited).expect("profile re-save");
+        assert!(!engine
+            .schema_memo
+            .lock()
+            .unwrap()
+            .primary_keys
+            .contains_key(&key));
+
+        // Deleting the profile clears them as well.
+        engine
+            .remember_primary_keys(key.clone(), Arc::new(primary_key_fixture()))
+            .expect("memo insert should succeed");
+        assert!(engine.delete_profile(profile.id.clone()).expect("delete"));
+        assert!(!engine
+            .schema_memo
+            .lock()
+            .unwrap()
+            .primary_keys
+            .contains_key(&key));
+    }
+
+    #[test]
+    fn primary_key_memo_discards_entries_after_another_connection_writes() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let state_path = directory.path().join("state.sqlite");
+        let path_string = state_path.to_string_lossy().into_owned();
+        let engine1 = ExplorerEngine::open(path_string.clone()).expect("first engine should open");
+        let engine2 = ExplorerEngine::open(path_string).expect("second engine should open");
+        let profile = engine1.save_profile(input("")).expect("profile saves");
+        let key = (
+            profile.id.clone(),
+            "tenant_a".to_owned(),
+            "orders".to_owned(),
+        );
+
+        engine1
+            .remember_primary_keys(key.clone(), Arc::new(primary_key_fixture()))
+            .expect("memo insert should succeed");
+        engine2
+            .write_cached_schema(
+                &profile.id,
+                "tenant_a",
+                "orders",
+                &fixture_columns(),
+                None,
+                &[],
+            )
+            .expect("external cache write should succeed");
+
+        // The next epoch-checked memo access must observe the external write
+        // and drop the PK entry before it can mask fresher metadata.
+        engine1
+            .cached_columns(&key, &profile.id, "tenant_a", "orders")
+            .expect("epoch-checked read should succeed");
+        assert!(!engine1
+            .schema_memo
+            .lock()
+            .unwrap()
+            .primary_keys
+            .contains_key(&key));
     }
 
     fn catalog_tables(tables: &[&str]) -> CachedTableCatalog {
@@ -6639,5 +7682,395 @@ mod tests {
             test_draft_connection(oversized_folder),
             Err(ExplorerError::InvalidProfile)
         ));
+    }
+
+    fn browse_input(offset: u64, page_size: BrowsePageSize) -> TableBrowseInput {
+        TableBrowseInput {
+            offset,
+            page_size,
+            sort: None,
+            filters: Vec::new(),
+            default_sort: None,
+        }
+    }
+
+    fn fixture_page(offset: u64) -> TablePageRecord {
+        TablePageRecord {
+            columns: None,
+            column_chunks: Vec::new(),
+            offset,
+            page_size: 25,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: true,
+            row_count: 0,
+            column_count: 0,
+            schema_generation: 7,
+            effective_sort: None,
+        }
+    }
+
+    fn open_usage_engine() -> (tempfile::TempDir, std::sync::Arc<ExplorerEngine>) {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let state_path = directory.path().join("state.sqlite");
+        let engine = ExplorerEngine::open(state_path.to_string_lossy().into_owned())
+            .expect("engine should open");
+        (directory, engine)
+    }
+
+    fn usage_buffer_len(engine: &ExplorerEngine) -> usize {
+        engine
+            .usage_buffer
+            .lock()
+            .expect("usage buffer should unlock")
+            .len()
+    }
+
+    fn usage_row_count(engine: &ExplorerEngine) -> u64 {
+        engine
+            .store
+            .lock()
+            .expect("store should unlock")
+            .usage_events()
+            .row_count()
+            .expect("usage rows should count")
+    }
+
+    #[test]
+    fn usage_offset_buckets_split_first_page_two_and_deeper() {
+        assert_eq!(offset_bucket(0, 25), 0);
+        assert_eq!(offset_bucket(25, 25), 1);
+        assert_eq!(offset_bucket(50, 25), 2);
+        assert_eq!(offset_bucket(200, 200), 1);
+        assert_eq!(offset_bucket(201, 200), 2);
+        assert_eq!(browse_page_size_value(BrowsePageSize::TwentyFive), 25);
+        assert_eq!(browse_page_size_value(BrowsePageSize::TwoHundred), 200);
+    }
+
+    #[test]
+    fn usage_transitions_detect_open_filter_and_sort_commits() {
+        let first = browse_input(0, BrowsePageSize::TwentyFive);
+        assert_eq!(
+            usage_transition_kinds(None, &first),
+            vec![UsageEventKind::TableOpen]
+        );
+        assert!(usage_transition_kinds(Some(&first), &first).is_empty());
+
+        let mut filtered = first.clone();
+        filtered.filters.push(TableFilterInput {
+            column: "status".to_owned(),
+            operator: TableFilterOperator::Equal,
+            value: Some("shipped".to_owned()),
+            second_value: None,
+        });
+        assert_eq!(
+            usage_transition_kinds(Some(&first), &filtered),
+            vec![UsageEventKind::FilterApply]
+        );
+        assert_eq!(
+            usage_transition_kinds(Some(&filtered), &first),
+            vec![UsageEventKind::FilterClear]
+        );
+
+        let mut sorted = first.clone();
+        sorted.sort = Some(TableSortInput {
+            column: "time_created".to_owned(),
+            direction: TableSortDirection::Descending,
+        });
+        assert_eq!(
+            usage_transition_kinds(Some(&first), &sorted),
+            vec![UsageEventKind::SortApply]
+        );
+
+        let mut resorted = sorted.clone();
+        resorted.sort = Some(TableSortInput {
+            column: "time_created".to_owned(),
+            direction: TableSortDirection::Ascending,
+        });
+        assert_eq!(
+            usage_transition_kinds(Some(&sorted), &resorted),
+            vec![UsageEventKind::SortApply]
+        );
+    }
+
+    #[test]
+    fn usage_filter_summary_keeps_columns_and_operators_without_values() {
+        let filters = vec![
+            TableFilterInput {
+                column: "status".to_owned(),
+                operator: TableFilterOperator::Equal,
+                value: Some("s3cret-value".to_owned()),
+                second_value: None,
+            },
+            TableFilterInput {
+                column: "deleted_at".to_owned(),
+                operator: TableFilterOperator::IsNull,
+                value: None,
+                second_value: None,
+            },
+        ];
+        let summary = filter_summary_json(&filters);
+        assert_eq!(
+            summary,
+            r#"[{"c":"status","o":"Equal","v":true},{"c":"deleted_at","o":"IsNull","v":false}]"#
+        );
+        assert!(!summary.contains("s3cret-value"));
+        assert_eq!(filter_summary_json(&[]), "[]");
+    }
+
+    #[test]
+    fn usage_sanitize_truncates_free_text_to_durable_caps() {
+        let mut event = UsageEvent::minimal(1, UsageEventKind::BrowsePage);
+        event.table_name = Some("t".repeat(100));
+        event.filter_summary = Some("f".repeat(5000));
+        event.sql_text = Some("s".repeat(9000));
+        sanitize_usage_event(&mut event);
+        assert_eq!(event.table_name.expect("table").len(), 64);
+        assert_eq!(event.filter_summary.expect("summary").len(), 4096);
+        assert_eq!(event.sql_text.expect("sql").len(), 8192);
+        assert_eq!(truncate_to("héllo", 4), "hél");
+    }
+
+    #[test]
+    fn usage_hit_path_buffers_without_database_or_sqlite_writes() {
+        let (_directory, engine) = open_usage_engine();
+        let input = browse_input(50, BrowsePageSize::TwentyFive);
+        let key = TableSessionKey {
+            session_id: "tab-1".to_owned(),
+            profile_id: "missing-profile".to_owned(),
+            database: "tenant_a".to_owned(),
+            table: "events".to_owned(),
+        };
+        engine
+            .table_sessions
+            .lock()
+            .expect("sessions should unlock")
+            .insert(key, input.clone(), Arc::new(fixture_page(50)));
+        let page = engine
+            .browse_page_in_session(
+                "tab-1".to_owned(),
+                "missing-profile".to_owned(),
+                "tenant_a".to_owned(),
+                "events".to_owned(),
+                input,
+                false,
+                None,
+            )
+            .expect("cache hit must not need a database");
+        assert_eq!(page.offset, 50);
+        assert_eq!(usage_buffer_len(&engine), 1);
+        assert_eq!(
+            usage_row_count(&engine),
+            0,
+            "the query path must not write SQLite"
+        );
+    }
+
+    #[test]
+    fn usage_flush_on_saver_resolves_names_and_keeps_secrets_out() {
+        let (_directory, engine) = open_usage_engine();
+        let secret = "s3cret-value";
+        engine
+            .save_profile(ConnectionProfileInput {
+                id: "profile-1".to_owned(),
+                name: "analytics-ro".to_owned(),
+                host: "db.internal.example".to_owned(),
+                port: 3306,
+                username: "reader".to_owned(),
+                password: secret.to_owned(),
+                replace_saved_password: true,
+                access_mode: ProfileAccessMode::ReadOnly,
+                tls_mode: ProfileTlsMode::Preferred,
+                default_database: None,
+                folder: None,
+            })
+            .expect("profile should save");
+        let mut input = browse_input(0, BrowsePageSize::TwentyFive);
+        input.filters.push(TableFilterInput {
+            column: "status".to_owned(),
+            operator: TableFilterOperator::Equal,
+            value: Some(secret.to_owned()),
+            second_value: None,
+        });
+        let event = ExplorerEngine::browse_usage_event(
+            "profile-1",
+            "tenant_a",
+            "events",
+            &input,
+            false,
+            false,
+            None,
+            None,
+        );
+        engine.buffer_usage(event);
+        engine
+            .write_app_setting("probe.key".to_owned(), "probe-value".to_owned())
+            .expect("saver flush must not fail the setting write");
+        assert_eq!(usage_buffer_len(&engine), 0);
+        let events = engine
+            .store
+            .lock()
+            .expect("store should unlock")
+            .usage_events()
+            .recent_events(10)
+            .expect("usage rows should read");
+        assert_eq!(events.len(), 1);
+        let stored = &events[0];
+        assert_eq!(stored.kind, UsageEventKind::BrowsePage);
+        assert_eq!(stored.profile_name.as_deref(), Some("analytics-ro"));
+        assert_eq!(stored.database_name.as_deref(), Some("tenant_a"));
+        assert_eq!(stored.table_name.as_deref(), Some("events"));
+        assert_eq!(
+            stored.filter_summary.as_deref(),
+            Some(r#"[{"c":"status","o":"Equal","v":true}]"#)
+        );
+        assert!(!stored
+            .filter_summary
+            .as_deref()
+            .unwrap_or_default()
+            .contains(secret));
+        assert_ne!(stored.profile_name.as_deref(), Some(secret));
+    }
+
+    #[test]
+    fn usage_keystroke_and_failed_paths_buffer_nothing() {
+        let (_directory, engine) = open_usage_engine();
+        let completion = engine.complete_sql(
+            "profile-1".to_owned(),
+            "tenant_a".to_owned(),
+            "SELECT ".to_owned(),
+            7,
+        );
+        assert!(completion.is_err());
+        assert_eq!(usage_buffer_len(&engine), 0);
+
+        let query = engine.execute_query(
+            "profile-1".to_owned(),
+            "tenant_a".to_owned(),
+            QueryInput {
+                sql: "SELECT 1".to_owned(),
+                row_limit: 25,
+            },
+        );
+        assert!(query.is_err());
+        assert_eq!(usage_buffer_len(&engine), 0);
+
+        let cell = engine.read_cell(
+            "tab-1".to_owned(),
+            "profile-1".to_owned(),
+            "tenant_a".to_owned(),
+            "events".to_owned(),
+            CellReadInput {
+                target_column: "id".to_owned(),
+                primary_key_values: Vec::new(),
+            },
+        );
+        assert!(cell.is_err());
+        assert_eq!(usage_buffer_len(&engine), 0);
+    }
+
+    #[test]
+    fn usage_session_summary_validates_bounds_then_buffers() {
+        let (_directory, engine) = open_usage_engine();
+        assert!(matches!(
+            engine.record_session_summary(65, 100),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            engine.record_session_summary(3, 3_600_001),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert_eq!(usage_buffer_len(&engine), 0);
+        engine
+            .record_session_summary(3, 1_500)
+            .expect("summary should buffer");
+        assert_eq!(usage_buffer_len(&engine), 1);
+        engine
+            .write_app_setting("probe.key".to_owned(), "probe-value".to_owned())
+            .expect("saver should flush");
+        assert_eq!(usage_row_count(&engine), 1);
+    }
+
+    #[test]
+    fn usage_cleanup_prunes_old_rows_and_reports_counts() {
+        let (_directory, engine) = open_usage_engine();
+        let old = UsageEvent::minimal(1, UsageEventKind::BrowsePage);
+        engine
+            .store
+            .lock()
+            .expect("store should unlock")
+            .usage_events()
+            .record_batch(&[old])
+            .expect("old event should store");
+        let record = engine
+            .cleanup_usage_events()
+            .expect("cleanup should succeed");
+        assert!(record.rows_deleted >= 1);
+        assert_eq!(usage_row_count(&engine), 0);
+    }
+
+    #[test]
+    fn usage_buffer_drops_oldest_when_saver_falls_behind() {
+        let (_directory, engine) = open_usage_engine();
+        for _ in 0..MAX_USAGE_BUFFER_EVENTS + 5 {
+            engine.buffer_usage(BufferedUsageEvent {
+                event: UsageEvent::minimal(1, UsageEventKind::QueryRun),
+                profile_id: None,
+            });
+        }
+        assert_eq!(usage_buffer_len(&engine), MAX_USAGE_BUFFER_EVENTS);
+        assert_eq!(
+            engine.usage_dropped.load(Ordering::Relaxed),
+            5,
+            "overflow must be counted, never block the caller"
+        );
+    }
+
+    #[test]
+    fn usage_raw_sql_flag_renders_bounded_sql_while_enabled() {
+        let (_directory, engine) = open_usage_engine();
+        engine
+            .save_profile(ConnectionProfileInput {
+                id: "profile-1".to_owned(),
+                name: "analytics-ro".to_owned(),
+                host: "db.internal.example".to_owned(),
+                port: 3306,
+                username: "reader".to_owned(),
+                password: String::new(),
+                replace_saved_password: true,
+                access_mode: ProfileAccessMode::ReadOnly,
+                tls_mode: ProfileTlsMode::Preferred,
+                default_database: None,
+                folder: None,
+            })
+            .expect("profile should save");
+        engine
+            .write_cached_schema(
+                "profile-1",
+                "tenant_a",
+                "events",
+                &[ColumnDescription {
+                    name: "id".to_owned(),
+                    data_type: "bigint".to_owned(),
+                    nullable: false,
+                    column_key: "PRI".to_owned(),
+                    is_auto_increment: true,
+                }],
+                None,
+                &[],
+            )
+            .expect("schema should cache");
+        let sql = engine
+            .browse_sql_for_usage(
+                "profile-1",
+                "tenant_a",
+                "events",
+                &browse_input(0, BrowsePageSize::TwentyFive),
+            )
+            .expect("flag on with cached columns must render SQL");
+        assert!(sql.contains("SELECT"));
+        assert!(!sql.contains("s3cret"));
     }
 }

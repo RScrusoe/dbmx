@@ -1,4 +1,4 @@
-.PHONY: run reopen open check test-integration logs metrics import-sequelace
+.PHONY: run reopen open check test-integration logs metrics import-sequelace usage-report
 
 run:
 	./scripts/run.sh
@@ -28,3 +28,8 @@ metrics:
 
 import-sequelace:
 	./scripts/import-sequelace.sh "$${SEQUELACE_PLIST:-$$HOME/Downloads/SequelAceFavorites.plist}"
+
+# Read-only usage/flow report from the bounded local store: pagination-depth
+# histogram over 7/30/90 days, top flows, and hit rates. Never writes.
+usage-report:
+	python3 ./scripts/usage-report.py

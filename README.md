@@ -100,6 +100,14 @@ The app writes telemetry to macOS Unified Logging rather than a live text file. 
 
 Events report only fixed event names, outcomes, phase durations, safe connection-failure categories, pool/cache use, schema version, estimated cache bytes, and bounded counts; they never log connection details, database/table names, SQL, credentials, or row values.
 
+## Usage analytics (temporary, 1–2 weeks)
+
+```sh
+make usage-report   # read-only flow report (7/30/90-day windows) from the local store
+```
+
+Store: `~/Library/Application Support/MyDBMS/state.sqlite`, table `usage_events` (90-day / 20 MiB cap, idle-only cleanup). Columns: `recorded_at`, `event_kind` (`browse_page|table_open|filter_apply|filter_clear|sort_apply|session_probe|session_restore|inspector_open|query_run|session_summary`), `offset_bucket` (0 first page / 1 page 2 / 2 deeper), `page_size`, `filter_count`, `has_explicit_sort`, `refresh`, `cache_hit`, `tab_count`, `duration_ms`, `profile_name`, `database_name`, `table_name`, `sort_column`, `sort_indexed`, `limit_value`, `offset_value`, `filter_summary` (JSON column/operator descriptors, no values), `sql_text` (only while `USAGE_LOG_RAW_SQL=true` in `rust/ffi/src/lib.rs`; flip off after the window). Never stored: credentials, hosts, ports, filter/cell values in structured fields. Key query — pagination shares: `SELECT offset_bucket, COUNT(*) FROM usage_events WHERE event_kind='browse_page' AND recorded_at >= strftime('%s','now','-7 days') GROUP BY offset_bucket;` (swap `-7 days` for 30/90).
+
 ## Toolchain baseline
 
 Verified on 2026-08-13:

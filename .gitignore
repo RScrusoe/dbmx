@@ -32,3 +32,6 @@ session-*.md
 
 .claude/settings.local.json
 ZEN-REVERT.md
+
+# local dbx review (temp)
+/tmp-dbx-review/

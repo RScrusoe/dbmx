@@ -144,7 +144,9 @@ final class BrowseRetentionTests: XCTestCase {
 
         client.failNextBrowse = true
         viewModel.refreshTable()
-        try? await Task.sleep(for: .milliseconds(100))
+        // The strip is guaranteed a minimum visible beat, so wait for it to
+        // settle instead of asserting on a fixed sleep.
+        _ = await waitFor(!viewModel.isTableRefreshInFlight, timeout: 5)
 
         XCTAssertEqual(viewModel.tableState, .loaded(retainedSnapshot))
         XCTAssertEqual(viewModel.retainedDataError, "server unreachable")

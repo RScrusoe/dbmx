@@ -26,6 +26,9 @@ public struct CommandPaletteItem: Equatable, Identifiable, Sendable {
     public let recencyRank: Int?
     /// How many times this destination was visited. Nil means unknown.
     public let frequency: Int?
+    /// Extra match text beyond the title (profile and database names for
+    /// recent tables). Nil means the title alone is matched.
+    public let searchText: String?
 
     public init(
         id: String,
@@ -33,7 +36,8 @@ public struct CommandPaletteItem: Equatable, Identifiable, Sendable {
         subtitle: String? = nil,
         destination: Destination,
         recencyRank: Int? = nil,
-        frequency: Int? = nil
+        frequency: Int? = nil,
+        searchText: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -41,11 +45,13 @@ public struct CommandPaletteItem: Equatable, Identifiable, Sendable {
         self.destination = destination
         self.recencyRank = recencyRank
         self.frequency = frequency
+        self.searchText = searchText
     }
 }
 
 public enum CommandPaletteAction: String, CaseIterable, Sendable, Equatable {
     case browseTable
+    case recentTables
     case changeDatabase
     case changeTable
     case refreshPage
@@ -61,6 +67,7 @@ public enum CommandPaletteAction: String, CaseIterable, Sendable, Equatable {
     public var title: String {
         switch self {
         case .browseTable: "Quick Jump…"
+        case .recentTables: "Recent Tables…"
         case .changeDatabase: "Change database…"
         case .changeTable: "Change table…"
         case .refreshPage: "Refresh page"
@@ -78,6 +85,7 @@ public enum CommandPaletteAction: String, CaseIterable, Sendable, Equatable {
     public var subtitle: String {
         switch self {
         case .browseTable: "Open a connection, database, and table in a new tab"
+        case .recentTables: "Reopen a recently visited table in a new tab"
         case .changeDatabase: "Switch this tab to another database on the current connection"
         case .changeTable: "Choose another table in the current database"
         case .refreshPage: "Refetch the current page with diff highlighting"
@@ -101,6 +109,9 @@ public enum CommandPaletteLayer: Equatable, Sendable {
     case connections
     case browseDatabases(profileID: String)
     case browseTables(database: ExplorerDatabase)
+    /// Durable visited-table LRU. Unlike the drill above this needs no
+    /// catalogs: every entry already names its connection and database.
+    case recentTables
     /// `db:` remains the compact, current-profile shortcut.
     case databases
     case tables(database: ExplorerDatabase)
@@ -112,6 +123,7 @@ public enum CommandPaletteLayer: Equatable, Sendable {
         case .connections: "Browse · Connection"
         case .browseDatabases: "Browse · Database"
         case .browseTables: "Browse · Table"
+        case .recentTables: "Recent Tables"
         case .databases: "Databases"
         case .tables: "Tables"
         case .actions: "Actions"
@@ -124,6 +136,7 @@ public enum CommandPaletteLayer: Equatable, Sendable {
         case .connections: "Search connections — Enter chooses one"
         case .browseDatabases: "Search cached databases — Enter chooses one"
         case .browseTables(let database): "Search cached tables in \(database.name)"
+        case .recentTables: "Search recently visited tables — Enter reopens in a new tab"
         case .databases: "Search databases — Enter opens its tables"
         case .tables(let database): "Tables in \(database.name)"
         case .actions: "Run an action"
@@ -141,7 +154,7 @@ public struct CommandPaletteQuery: Equatable, Sendable {
     /// a browse stage, all input filters that stage rather than changing it.
     public static func parse(_ rawText: String, currentLayer: CommandPaletteLayer) -> CommandPaletteQuery {
         switch currentLayer {
-        case .connections, .browseDatabases, .browseTables, .tables:
+        case .connections, .browseDatabases, .browseTables, .tables, .recentTables:
             return CommandPaletteQuery(layer: currentLayer, text: rawText)
         case .actions:
             // Clearing the field after an action selection must not collapse
@@ -182,7 +195,7 @@ public struct CommandPaletteQuery: Equatable, Sendable {
     public static func exit(layer: CommandPaletteLayer) -> CommandPaletteLayer? {
         switch layer {
         case .default: nil
-        case .connections, .databases, .actions, .tables: .default
+        case .connections, .databases, .actions, .tables, .recentTables: .default
         case .browseDatabases: .connections
         case let .browseTables(database): .browseDatabases(profileID: database.profileID)
         }
@@ -257,6 +270,8 @@ public struct CommandPaletteModel: Equatable, Sendable {
 
     /// Fuzzy-ranks items: fuzzy score first, then recency (lower rank = newer),
     /// then frequency (higher = more used), then title for determinism.
+    /// Matching runs against each item's `searchText` when present so recent
+    /// tables match profile, database, and table names — not just the title.
     public func rank(
         _ items: [CommandPaletteItem],
         matching query: String
@@ -265,7 +280,7 @@ public struct CommandPaletteModel: Equatable, Sendable {
             return rankedByRecency(items)
         }
         let scored: [(item: CommandPaletteItem, score: Int)] = items.compactMap { item in
-            FuzzyMatcher.match(query: query, targetChars: Self.loweredTargetChars(for: item.title))
+            FuzzyMatcher.match(query: query, targetChars: Self.loweredMatchChars(for: item))
                 .map { (item, $0.score) }
         }
         let sorted = sortedByRankingRules(scored)
@@ -298,8 +313,12 @@ public struct CommandPaletteModel: Equatable, Sendable {
         )
     }
 
-    /// Lowering every stable title per keystroke dominates match cost for
-    /// large catalogs; memoize the lowered character arrays instead.
+    /// Lowering every stable match string per keystroke dominates match cost
+    /// for large catalogs; memoize the lowered character arrays instead.
+    private static func loweredMatchChars(for item: CommandPaletteItem) -> [Character] {
+        loweredTargetChars(for: item.searchText ?? item.title)
+    }
+
     private static func loweredTargetChars(for title: String) -> [Character] {
         if let cached = loweredTitleCache.withLock({ $0[title] }) {
             return cached

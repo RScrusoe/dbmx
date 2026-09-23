@@ -24,10 +24,13 @@ public struct GeneratedExplorerClient: ExplorerClient {
         public let recordRecentDatabase: @Sendable (String, String) async throws -> Void
         public let recentQuickConnects: @Sendable () async throws -> [ExplorerRecentQuickConnect]
         public let recordRecentQuickConnect: @Sendable (String, String, String) async throws -> Void
+        public let recentVisitedTables: @Sendable () async throws -> [ExplorerRecentVisitedTable]
+        public let recordRecentVisitedTable: @Sendable (String, String, String) async throws -> Void
         public let tables: @Sendable (ExplorerDatabase, Bool) async throws -> ExplorerCatalogResult<ExplorerTable>
         public let browse: @Sendable (ExplorerTable, ExplorerTableBrowseRequest, Bool) async throws -> ExplorerTableSnapshot
         public let browseSQL: @Sendable (ExplorerTable, ExplorerTableBrowseRequest, [ExplorerColumn]) async throws -> String
         public let rowCount: @Sendable (ExplorerTable, ExplorerTableBrowseRequest) async throws -> ExplorerRowCount
+        public let estimateRowCount: @Sendable (ExplorerTable, ExplorerTableBrowseRequest) async throws -> ExplorerRowCount
         public let browseInSession: @Sendable (ExplorerTable, ExplorerTableBrowseRequest, String, Bool) async throws -> ExplorerTableSnapshot
         public let restoreTableSession: @Sendable (String, ExplorerTable) async throws -> ExplorerTableSessionState?
         public let clearTableSession: @Sendable (String) async throws -> Void
@@ -42,6 +45,8 @@ public struct GeneratedExplorerClient: ExplorerClient {
         public let writeAppSetting: @Sendable (String, String) async throws -> Void
         public let readTableBrowsePreference: @Sendable (String, String, String) async throws -> ExplorerTableBrowsePreference?
         public let saveTableBrowsePreference: @Sendable (String, String, String, ExplorerTableBrowsePreference) async throws -> Void
+        public let recordSessionRestoreSummary: @Sendable (Int, Int) async throws -> Void
+        public let cleanupUsageEvents: @Sendable () async throws -> UsageCleanupResult
 
         public init(
             profiles: @escaping @Sendable () async throws -> [ExplorerProfile],
@@ -56,12 +61,17 @@ public struct GeneratedExplorerClient: ExplorerClient {
             recordRecentDatabase: @escaping @Sendable (String, String) async throws -> Void = { _, _ in },
             recentQuickConnects: @escaping @Sendable () async throws -> [ExplorerRecentQuickConnect] = { [] },
             recordRecentQuickConnect: @escaping @Sendable (String, String, String) async throws -> Void = { _, _, _ in },
+            recentVisitedTables: @escaping @Sendable () async throws -> [ExplorerRecentVisitedTable] = { [] },
+            recordRecentVisitedTable: @escaping @Sendable (String, String, String) async throws -> Void = { _, _, _ in },
             tables: @escaping @Sendable (ExplorerDatabase, Bool) async throws -> ExplorerCatalogResult<ExplorerTable>,
             browse: @escaping @Sendable (ExplorerTable, ExplorerTableBrowseRequest, Bool) async throws -> ExplorerTableSnapshot,
             browseSQL: @escaping @Sendable (ExplorerTable, ExplorerTableBrowseRequest, [ExplorerColumn]) async throws -> String = { _, _, _ in
                 throw ExplorerClientError.bindingsUnavailable
             },
             rowCount: @escaping @Sendable (ExplorerTable, ExplorerTableBrowseRequest) async throws -> ExplorerRowCount = { _, _ in
+                throw ExplorerClientError.bindingsUnavailable
+            },
+            estimateRowCount: @escaping @Sendable (ExplorerTable, ExplorerTableBrowseRequest) async throws -> ExplorerRowCount = { _, _ in
                 throw ExplorerClientError.bindingsUnavailable
             },
             browseInSession: @escaping @Sendable (ExplorerTable, ExplorerTableBrowseRequest, String, Bool) async throws -> ExplorerTableSnapshot = { _, _, _, _ in
@@ -93,7 +103,11 @@ public struct GeneratedExplorerClient: ExplorerClient {
             readAppSetting: @escaping @Sendable (String) async throws -> String? = { _ in nil },
             writeAppSetting: @escaping @Sendable (String, String) async throws -> Void = { _, _ in },
             readTableBrowsePreference: @escaping @Sendable (String, String, String) async throws -> ExplorerTableBrowsePreference? = { _, _, _ in nil },
-            saveTableBrowsePreference: @escaping @Sendable (String, String, String, ExplorerTableBrowsePreference) async throws -> Void = { _, _, _, _ in }
+            saveTableBrowsePreference: @escaping @Sendable (String, String, String, ExplorerTableBrowsePreference) async throws -> Void = { _, _, _, _ in },
+            recordSessionRestoreSummary: @escaping @Sendable (Int, Int) async throws -> Void = { _, _ in },
+            cleanupUsageEvents: @escaping @Sendable () async throws -> UsageCleanupResult = {
+                UsageCleanupResult(rowsDeleted: 0, bytesReclaimedEstimate: 0)
+            }
         ) {
             self.profiles = profiles
             self.save = save
@@ -107,10 +121,13 @@ public struct GeneratedExplorerClient: ExplorerClient {
             self.recordRecentDatabase = recordRecentDatabase
             self.recentQuickConnects = recentQuickConnects
             self.recordRecentQuickConnect = recordRecentQuickConnect
+            self.recentVisitedTables = recentVisitedTables
+            self.recordRecentVisitedTable = recordRecentVisitedTable
             self.tables = tables
             self.browse = browse
             self.browseSQL = browseSQL
             self.rowCount = rowCount
+            self.estimateRowCount = estimateRowCount
             self.browseInSession = browseInSession
             self.restoreTableSession = restoreTableSession
             self.clearTableSession = clearTableSession
@@ -125,6 +142,8 @@ public struct GeneratedExplorerClient: ExplorerClient {
             self.writeAppSetting = writeAppSetting
             self.readTableBrowsePreference = readTableBrowsePreference
             self.saveTableBrowsePreference = saveTableBrowsePreference
+            self.recordSessionRestoreSummary = recordSessionRestoreSummary
+            self.cleanupUsageEvents = cleanupUsageEvents
         }
     }
 
@@ -180,6 +199,14 @@ public struct GeneratedExplorerClient: ExplorerClient {
         try await operations.recordRecentQuickConnect(profileID, database, table)
     }
 
+    public func recentVisitedTables() async throws -> [ExplorerRecentVisitedTable] {
+        try await operations.recentVisitedTables()
+    }
+
+    public func recordRecentVisitedTable(profileID: String, database: String, table: String) async throws {
+        try await operations.recordRecentVisitedTable(profileID, database, table)
+    }
+
     public func tables(
         in database: ExplorerDatabase,
         refresh: Bool
@@ -208,6 +235,13 @@ public struct GeneratedExplorerClient: ExplorerClient {
         request: ExplorerTableBrowseRequest
     ) async throws -> ExplorerRowCount {
         try await operations.rowCount(table, request)
+    }
+
+    public func estimateRowCount(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest
+    ) async throws -> ExplorerRowCount {
+        try await operations.estimateRowCount(table, request)
     }
 
     public func browse(
@@ -305,6 +339,14 @@ public struct GeneratedExplorerClient: ExplorerClient {
     ) async throws {
         try await operations.saveTableBrowsePreference(profileID, database, table, preference)
     }
+
+    public func recordSessionRestoreSummary(tabCount: Int, durationMs: Int) async throws {
+        try await operations.recordSessionRestoreSummary(tabCount, durationMs)
+    }
+
+    public func cleanupUsageEvents() async throws -> UsageCleanupResult {
+        try await operations.cleanupUsageEvents()
+    }
 }
 
 extension GeneratedExplorerClient {
@@ -396,6 +438,26 @@ public extension GeneratedExplorerClient {
                     )
                 }
             },
+            recentVisitedTables: {
+                try await holder.run { engine in
+                    try engine.recentVisitedTables().map {
+                        ExplorerRecentVisitedTable(
+                            profileID: $0.profileId,
+                            databaseName: $0.databaseName,
+                            tableName: $0.tableName
+                        )
+                    }
+                }
+            },
+            recordRecentVisitedTable: { profileID, database, table in
+                _ = try await holder.run { engine in
+                    try engine.recordRecentVisitedTable(
+                        profileId: profileID,
+                        database: database,
+                        table: table
+                    )
+                }
+            },
             tables: { database, refresh in
                 try await holder.tables(database: database, refresh: refresh)
             },
@@ -424,6 +486,21 @@ public extension GeneratedExplorerClient {
                 do {
                     return try await holder.run { engine in
                         let record = try engine.countTableRows(
+                            profileId: table.database.profileID,
+                            database: table.database.name,
+                            table: table.name,
+                            input: tableBrowseInput(request)
+                        )
+                        return ExplorerRowCount(value: record.value, isExact: record.isExact)
+                    }
+                } catch let error as ExplorerError {
+                    throw tableLoadError(error)
+                }
+            },
+            estimateRowCount: { table, request in
+                do {
+                    return try await holder.run { engine in
+                        let record = try engine.estimateTableRows(
                             profileId: table.database.profileID,
                             database: table.database.name,
                             table: table.name,
@@ -598,6 +675,21 @@ public extension GeneratedExplorerClient {
                         preference: tableBrowsePreferenceInput(preference)
                     )
                 }
+            },
+            recordSessionRestoreSummary: { tabCount, durationMs in
+                try await holder.run { engine in
+                    try engine.recordSessionSummary(
+                        tabCount: UInt32(max(0, tabCount)),
+                        durationMs: UInt64(max(0, durationMs))
+                    )
+                }
+            },
+            cleanupUsageEvents: {
+                let record = try await holder.run { engine in try engine.cleanupUsageEvents() }
+                return UsageCleanupResult(
+                    rowsDeleted: record.rowsDeleted,
+                    bytesReclaimedEstimate: record.bytesReclaimedEstimate
+                )
             }
         ))
 #else

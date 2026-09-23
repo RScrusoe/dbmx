@@ -248,85 +248,53 @@ struct AutoReloadMenuPresentation: Equatable, Sendable {
     }
 }
 
-/// Presentation-only state for the footer's short-lived auto-reload status.
-/// The view supplies `now` from its TimelineView, while tests can choose an
-/// exact timestamp to pin the completion boundary.
-struct ReloadFeedbackPresentation: Equatable, Sendable {
-    let title: String
-    let symbol: String
-    let accessibilityValue: String
-    let isInFlight: Bool
-    let justReloaded: Bool
-    let progress: Double?
+/// Presentation-only state for the footer's auto-reload pill. Deliberately
+/// stable: the label never changes while waiting (a ring shows the countdown
+/// progress), so the status bar doesn't rotate words at the user.
+struct AutoReloadPillPresentation: Equatable, Sendable {
+    enum State: Equatable, Sendable {
+        /// A reload is running right now.
+        case reloading
+        /// Ticks are held; the associated value names the cause.
+        case paused(reason: String)
+        /// Waiting for the next tick; 0...1 fraction of the interval elapsed.
+        case scheduled(progress: Double)
+    }
+
+    let state: State
+    /// Static cadence label, e.g. "Every 5s".
+    let intervalLabel: String
+
+    var accessibilityValue: String {
+        switch state {
+        case .reloading: "Reload in progress, \(intervalLabel.lowercased())"
+        case let .paused(reason): "Auto-reload paused, \(reason)"
+        case .scheduled: "\(intervalLabel), auto-reload on"
+        }
+    }
 
     static func resolve(
         interval: AutoRefreshInterval,
         isInFlight: Bool,
-        loadedAt: Date?,
+        pauseReasons: [AutoReloadPauseReason],
         now: Date,
-        cycleStartedAt: Date? = nil,
-        isSuspended: Bool = false
+        cycleStartedAt: Date? = nil
     ) -> Self {
-        let justReloaded = loadedAt.map {
-            now.timeIntervalSince($0) < 3
-        } ?? false
-
+        let intervalLabel = "Every \(interval.displayName)"
         if isInFlight {
-            return Self(
-                title: "Reloading…",
-                symbol: "arrow.clockwise",
-                accessibilityValue: "Reload in progress",
-                isInFlight: true,
-                justReloaded: false,
-                progress: nil
-            )
+            return Self(state: .reloading, intervalLabel: intervalLabel)
         }
-
-        if isSuspended {
-            return Self(
-                title: "Auto-reload paused",
-                symbol: "pause.circle",
-                accessibilityValue: "Auto-reload paused; every \(interval.displayName)",
-                isInFlight: false,
-                justReloaded: false,
-                progress: nil
-            )
+        if let first = pauseReasons.first {
+            return Self(state: .paused(reason: first.shortLabel), intervalLabel: intervalLabel)
         }
-
-        if justReloaded {
-            return Self(
-                title: "Reloaded just now",
-                symbol: "checkmark.circle.fill",
-                accessibilityValue: "Reload completed",
-                isInFlight: false,
-                justReloaded: true,
-                progress: nil
-            )
-        }
-
+        let progress: Double
         if let cycleStartedAt {
             let elapsed = max(0, now.timeIntervalSince(cycleStartedAt))
-            let duration = TimeInterval(interval.rawValue)
-            let remaining = max(0, duration - elapsed)
-            let seconds = max(1, Int(remaining.rounded(.up)))
-            return Self(
-                title: "Next reload in \(seconds)s",
-                symbol: "arrow.triangle.2.circlepath",
-                accessibilityValue: "Next reload in \(seconds) seconds",
-                isInFlight: false,
-                justReloaded: false,
-                progress: min(1, elapsed / duration)
-            )
+            progress = min(1, elapsed / Double(interval.rawValue))
+        } else {
+            progress = 0
         }
-
-        return Self(
-            title: "Auto-reload · \(interval.displayName)",
-            symbol: "arrow.triangle.2.circlepath",
-            accessibilityValue: "Every \(interval.displayName)",
-            isInFlight: false,
-            justReloaded: false,
-            progress: nil
-        )
+        return Self(state: .scheduled(progress: progress), intervalLabel: intervalLabel)
     }
 }
 
@@ -367,6 +335,16 @@ public struct NativeShellView: View {
     @State private var gridFindText = ""
     @State private var gridFindMatchOffset = 0
     @State private var gridFindScrollGeneration = 0
+    /// Background find results. Computed off the main thread with a
+    /// generation token (mirroring the snapshot-diff path); the body only
+    /// reads them when `gridFindResultPageID` matches the current page.
+    @State private var gridFindMatches: [GridFindMatch] = []
+    @State private var gridFindSourceIndices: [Int] = []
+    @State private var gridFindResultPageID: GridRenderedPageID?
+    @State private var gridFindComputeGeneration = 0
+    /// One bounded rendered-text matrix shared by cell display, width
+    /// sampling, and the background find pass. Never written to SQLite.
+    @State private var gridRenderedMemo = GridRenderedTextMemo()
     @FocusState private var gridFindFieldFocused: Bool
     @FocusState private var focusedConnectionRegion: ConnectionSidebarFocus?
     @State private var highlightedConnectionID: String?
@@ -551,11 +529,11 @@ public struct NativeShellView: View {
             pendingRowDeletion: $pendingRowDeletion,
             viewModel: viewModel
         ))
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             guard !viewModel.isWindowVisible else { return }
             viewModel.isWindowVisible = true
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             guard viewModel.isWindowVisible else { return }
             viewModel.isWindowVisible = false
         }
@@ -592,10 +570,12 @@ public struct NativeShellView: View {
 
         async let recentTables = viewModel.loadRecentTables()
         async let quickConnects = viewModel.loadQuickConnects()
+        async let visitedTables = viewModel.loadRecentVisitedTables()
         async let timestampMode = viewModel.loadDefaultTimestampModePreference()
         await viewModel.restoreLastSessionIfEnabled()
         await recentTables
         await quickConnects
+        await visitedTables
         await timestampMode
         guard !Task.isCancelled else { return }
         didLoadInitialState = true
@@ -1247,9 +1227,15 @@ public struct NativeShellView: View {
 
     private func tableRow(_ table: ExplorerTable) -> some View {
         let isSelected = table.id == viewModel.selectedTable?.id
+        // Select the tapped table directly. Round-tripping through
+        // highlightedTableID costs two extra renders plus a linear lookup per
+        // click; the highlight path stays for keyboard Return only.
         return Button {
-            highlightedTableID = table.id
-            commitHighlightedTable()
+            if NSEvent.modifierFlags.contains(.command) {
+                viewModel.openTable(inNewTab: table)
+            } else {
+                viewModel.select(table: table)
+            }
         } label: {
             HStack(spacing: 8) {
                 Label(table.name, systemImage: "tablecells")
@@ -1329,6 +1315,68 @@ public struct NativeShellView: View {
         gridFindText = ""
         gridFindMatchOffset = 0
         gridFindFieldFocused = false
+    }
+
+    /// Cancels any in-flight background find by orphaning its generation.
+    private func cancelGridFindCompute() {
+        gridFindComputeGeneration &+= 1
+        gridFindMatches = []
+        gridFindSourceIndices = []
+        gridFindResultPageID = nil
+    }
+
+    /// Resolves the in-page find lens off the main thread. The rendered-text
+    /// matrix (timestamp plans included, so filtering and the cell wash
+    /// always agree) is built in a detached task and shared into the grid
+    /// memo; only the guarded MainActor apply touches view state. Blank
+    /// queries skip the work entirely and clear stale results.
+    private func launchGridFindCompute() {
+        guard case let .loaded(snapshot) = viewModel.tableState, !snapshot.columns.isEmpty else {
+            cancelGridFindCompute()
+            return
+        }
+        let query = gridFindText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard gridFindVisible, !query.isEmpty else {
+            cancelGridFindCompute()
+            return
+        }
+        let plans = TimestampDisplayPlan.prepared(for: snapshot, viewModel: viewModel)
+        let plansSignature = TimestampDisplayPlan.signature(of: plans)
+        let pageID = GridRenderedPageID(snapshot: TableGridSnapshot(snapshot: snapshot))
+        let generation = viewModel.timestampDisplayGeneration
+        let cells = snapshot.cells
+        let table = snapshot.table
+        let loadedAt = snapshot.loadedAt
+        gridFindComputeGeneration &+= 1
+        let token = gridFindComputeGeneration
+        Task { @MainActor in
+            let computed = await Task.detached {
+                let matrix: [[String]] = cells.map { row in
+                    row.enumerated().map { column, cell in
+                        (plans[safe: column] ?? nil)?.render(cell) ?? cell.displayText
+                    }
+                }
+                let matches = GridFind.matches(displayTexts: matrix, query: query)
+                return (matrix, matches, GridFind.visibleSourceIndices(matches: matches))
+            }.value
+            guard token == gridFindComputeGeneration,
+                  case let .loaded(current) = viewModel.tableState,
+                  current.table == table,
+                  current.loadedAt == loadedAt
+            else { return }
+            // Stored on the main thread under the generation guard so a
+            // superseded page can never repopulate the one-page memo.
+            gridRenderedMemo.store(
+                computed.0,
+                pageID: pageID,
+                generation: generation,
+                plansSignature: plansSignature
+            )
+            gridFindMatches = computed.1
+            gridFindSourceIndices = computed.2
+            gridFindResultPageID = pageID
+            gridFindMatchOffset = min(gridFindMatchOffset, max(computed.1.count - 1, 0))
+        }
     }
 
     @ViewBuilder
@@ -1440,20 +1488,21 @@ public struct NativeShellView: View {
                 tableOverviewDetail(snapshot: snapshot)
             } else {
                 let timestampPlans = TimestampDisplayPlan.prepared(for: snapshot, viewModel: viewModel)
+                let plansSignature = TimestampDisplayPlan.signature(of: timestampPlans)
+                let pageID = GridRenderedPageID(snapshot: TableGridSnapshot(snapshot: snapshot))
                 VStack(spacing: 0) {
                     // In-page find resolves against the same rendered text the
                     // grid shows (timestamp plans included) so row filtering
-                    // and the cell wash always agree.
+                    // and the cell wash always agree. Matches are computed on
+                    // a background task and published with a generation token;
+                    // the body itself never pays O(rows x cols) per
+                    // evaluation. While a fresh computation is in flight the
+                    // grid keeps showing the unfiltered page.
                     let findQuery = gridFindText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let findDisplayTexts: [[String]] = snapshot.cells.map { row in
-                        row.enumerated().map { column, cell in
-                            (timestampPlans[safe: column] ?? nil)?.render(cell) ?? cell.displayText
-                        }
-                    }
-                    let findMatches = GridFind.matches(displayTexts: findDisplayTexts, query: gridFindText)
+                    let findMatches: [GridFindMatch] = gridFindResultPageID == pageID ? gridFindMatches : []
                     let findFiltering = gridFindVisible && !findQuery.isEmpty
                     let findSourceIndices = findFiltering
-                        ? GridFind.visibleSourceIndices(matches: findMatches)
+                        ? (gridFindResultPageID == pageID ? gridFindSourceIndices : Array(snapshot.cells.indices))
                         : Array(snapshot.cells.indices)
                     let gridSnapshot = findFiltering
                         ? TableGridSnapshot(
@@ -1535,7 +1584,9 @@ public struct NativeShellView: View {
                             displayGeneration: viewModel.timestampDisplayGeneration,
                             findText: findFiltering ? findQuery : "",
                             scrollToRow: findScrollTarget,
-                            scrollGeneration: gridFindScrollGeneration
+                            scrollGeneration: gridFindScrollGeneration,
+                            renderedTextMemo: gridRenderedMemo,
+                            renderSignature: plansSignature
                         )
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .accessibilityIdentifier("live-table-grid")
@@ -1561,6 +1612,10 @@ public struct NativeShellView: View {
                             )
                                 .frame(width: viewModel.resolvedRowDetailPanelWidth(containerWidth: browseContainerWidth))
                                 .transition(.move(edge: .trailing).combined(with: .opacity))
+                                // Scoped to the panel: the grid snaps to its new
+                                // width instantly instead of tweening an AppKit
+                                // table frame, which janks every animation tick.
+                                .animation(Theme.Motion.quick, value: viewModel.rowDetailRowIndex)
                         }
                     }
                     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { browseContainerWidth = $0 }
@@ -1569,7 +1624,6 @@ public struct NativeShellView: View {
                     statusFooter(snapshot: snapshot)
                 }
                 .animation(Theme.Motion.standard, value: viewModel.retainedDataError)
-                .animation(Theme.Motion.standard, value: viewModel.rowDetailRowIndex)
                 .animation(Theme.Motion.quick, value: gridFindVisible)
                 .onChange(of: viewModel.gridFindRequestGeneration) { _, _ in
                     gridFindVisible = true
@@ -1577,21 +1631,45 @@ public struct NativeShellView: View {
                 }
                 .onChange(of: gridFindText) { _, _ in
                     gridFindMatchOffset = 0
+                    launchGridFindCompute()
+                }
+                .onChange(of: gridFindVisible) { _, _ in
+                    launchGridFindCompute()
+                }
+                .onChange(of: viewModel.tableState) { _, _ in
+                    launchGridFindCompute()
+                }
+                .onChange(of: viewModel.timestampDisplayGeneration) { _, _ in
+                    launchGridFindCompute()
                 }
                 .onChange(of: viewModel.selectedTable?.id) { _, _ in
                     // A new table gets a fresh lens; the pill stays where it
                     // was so repeated investigations keep their placement.
+                    // The memo holds one page only, so it is dropped too.
                     gridFindText = ""
                     gridFindMatchOffset = 0
+                    gridRenderedMemo.clear()
+                    cancelGridFindCompute()
                 }
                 .onChange(of: viewModel.activeContextID) { _, _ in
                     gridFindVisible = false
                     gridFindText = ""
                     gridFindMatchOffset = 0
+                    gridRenderedMemo.clear()
+                    cancelGridFindCompute()
                 }
             }
         case .loading:
-            ContentUnavailableView("Loading table…", systemImage: "tablecells")
+            ContentUnavailableView {
+                Label("Loading table…", systemImage: "tablecells")
+            } description: {
+                Text("This query is still running.")
+            } actions: {
+                Button("Cancel") { viewModel.cancelTableLoad() }
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("cancel-table-load")
+            }
+            .accessibilityIdentifier("loading-table")
         case .empty:
             ContentUnavailableView("This table has no rows", systemImage: "tablecells")
         case let .failed(message):
@@ -1634,7 +1712,15 @@ public struct NativeShellView: View {
                 onRefresh: { viewModel.loadTableOverview() }
             )
         case .loading:
-            ContentUnavailableView("Loading table overview…", systemImage: "info.circle")
+            ContentUnavailableView {
+                Label("Loading table overview…", systemImage: "info.circle")
+            } description: {
+                Text("This query is still running.")
+            } actions: {
+                Button("Cancel") { viewModel.cancelTableOverview() }
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("cancel-table-overview")
+            }
         case let .failed(message):
             ContentUnavailableView {
                 Label("Couldn’t load table overview", systemImage: "exclamationmark.triangle")
@@ -1724,6 +1810,16 @@ public struct NativeShellView: View {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
                 .help("Reload the current page (⌘R)")
+
+                if viewModel.isTableRefreshInFlight {
+                    Button {
+                        viewModel.cancelTableLoad()
+                    } label: {
+                        Label("Stop", systemImage: "stop.fill")
+                    }
+                    .help("Cancel the running query")
+                    .accessibilityIdentifier("cancel-table-load")
+                }
 
                 Menu {
                     ForEach(autoReloadPresentation.options) { option in
@@ -1873,6 +1969,21 @@ public struct NativeShellView: View {
                         .help(viewModel.rowCountState.helpText ?? "")
                         .accessibilityIdentifier("status-footer-row-count")
                 }
+                if viewModel.rowCountState.offersExactCount {
+                    Button {
+                        viewModel.requestExactRowCount()
+                    } label: {
+                        if viewModel.isResolvingExactCount {
+                            Text("Counting…")
+                        } else {
+                            Text("Get exact count")
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .disabled(viewModel.isResolvingExactCount)
+                    .help("Measure the exact rows these filters match. Large tables may take a few seconds.")
+                    .accessibilityIdentifier("status-footer-exact-count")
+                }
             }
             .animation(Theme.Motion.quick, value: viewModel.rowCountState)
             if selectedRowIndexes.count > 1 {
@@ -1882,7 +1993,7 @@ public struct NativeShellView: View {
             sortSummary
             Spacer()
             cellEditStatus
-            autoRefreshSummary(snapshot: snapshot)
+            autoRefreshSummary()
             snapshotFreshness(snapshot.loadedAt)
         }
         .font(.caption)
@@ -1923,16 +2034,16 @@ public struct NativeShellView: View {
     }
 
     @ViewBuilder
-    private func autoRefreshSummary(snapshot: ExplorerTableSnapshot) -> some View {
+    private func autoRefreshSummary() -> some View {
         if let interval = viewModel.autoRefresh.interval {
             ReloadFeedbackView(
                 interval: interval,
                 isInFlight: viewModel.isTableRefreshInFlight,
-                loadedAt: snapshot.loadedAt,
+                autoRefresh: viewModel.autoRefresh,
                 cycleStartedAt: viewModel.autoRefreshCycleStartedAt,
-                isSuspended: viewModel.autoRefresh.isSuspended
+                onStop: { viewModel.setAutoRefreshInterval(nil) }
             )
-            .help("The current page reloads every \(interval.displayName) while this is on.")
+            .help("The current page reloads automatically, including 5 minutes in the background. Press the × to stop it.")
         }
     }
 
@@ -2513,40 +2624,6 @@ private final class ExportMenuActionTarget: NSObject {
 extension Array {
     subscript(safe index: Int) -> Element? {
         indices.contains(index) ? self[index] : nil
-    }
-}
-
-/// Per-column timestamp rendering resolved once per body evaluation instead of
-/// once per rendered cell. All inputs are `@Published`, so any mode,
-/// interpretation, or page change re-evaluates the body and rebuilds the plan.
-@MainActor
-private struct TimestampDisplayPlan {
-    private let kind: TimestampColumnKind
-    private let interpretation: TimestampFormatter.Interpretation
-    private let mode: TimestampDisplayMode
-    private let formatter = TimestampFormatter()
-
-    static func prepared(
-        for snapshot: ExplorerTableSnapshot,
-        viewModel: ExplorerViewModel
-    ) -> [TimestampDisplayPlan?] {
-        snapshot.columns.map { column in
-            guard let mode = viewModel.effectiveTimestampMode(forColumn: column.name, ofTable: snapshot.table),
-                  let kind = TimestampFormatter.kind(ofColumnType: column.type)
-            else { return nil }
-            return TimestampDisplayPlan(
-                kind: kind,
-                interpretation: viewModel.effectiveTimestampInterpretation(
-                    forColumn: column.name,
-                    ofTable: snapshot.table
-                ),
-                mode: mode
-            )
-        }
-    }
-
-    func render(_ cell: ExplorerTableCell) -> String? {
-        formatter.render(cell: cell, columnKind: kind, interpretation: interpretation, mode: mode)
     }
 }
 
@@ -3200,55 +3277,84 @@ private struct ProfileEditorView: View {
 private struct ReloadFeedbackView: View {
     let interval: AutoRefreshInterval
     let isInFlight: Bool
-    let loadedAt: Date?
+    let autoRefresh: TableAutoRefresh
     let cycleStartedAt: Date?
-    let isSuspended: Bool
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let onStop: () -> Void
 
     var body: some View {
-        // Re-evaluate the short-lived completion state without a timer owned
-        // by the view model. This keeps feedback presentation-only and lets
-        // the next successful snapshot naturally age back to the interval
-        // label.
+        // The 0.5s timeline only advances the determinate ring; the words
+        // stay put so the pill never rotates text at the user. Reasons resolve
+        // inside against the timeline's now so the background pause flips
+        // exactly when the 5-minute grace elapses.
         TimelineView(.periodic(from: .now, by: 0.5)) { context in
-            let presentation = ReloadFeedbackPresentation.resolve(
+            let presentation = AutoReloadPillPresentation.resolve(
                 interval: interval,
                 isInFlight: isInFlight,
-                loadedAt: loadedAt,
+                pauseReasons: autoRefresh.pauseReasons(now: context.date),
                 now: context.date,
-                cycleStartedAt: cycleStartedAt,
-                isSuspended: isSuspended
+                cycleStartedAt: cycleStartedAt
             )
 
             HStack(spacing: 6) {
-                if let progress = presentation.progress {
-                    ProgressView(value: progress)
-                        .progressViewStyle(.linear)
-                        .frame(width: 52)
+                switch presentation.state {
+                case .reloading:
+                    ProgressView()
+                        .controlSize(.small)
                         .accessibilityHidden(true)
+                    Text("Reloading…")
+                        .foregroundStyle(Theme.accent)
+                case let .paused(reason):
+                    Image(systemName: "pause.circle")
+                        .foregroundStyle(Theme.Status.warning)
+                        .accessibilityHidden(true)
+                    Text("Paused · \(reason)")
+                        .foregroundStyle(.secondary)
+                        .help("Auto-reload resumes by itself once this clears. Press × to turn it off.")
+                case let .scheduled(progress):
+                    RingProgressView(progress: progress)
+                        .frame(width: 10, height: 10)
+                        .accessibilityHidden(true)
+                    Text(presentation.intervalLabel)
+                        .foregroundStyle(.secondary)
                 }
-                Label(presentation.title, systemImage: presentation.symbol)
-                    .foregroundStyle(presentation.isInFlight ? Theme.accent : (presentation.justReloaded ? Theme.Status.positive : Color.secondary))
-                    .rotationEffect(.degrees(presentation.isInFlight && !reduceMotion ? 360 : 0))
-                    .animation(
-                        presentation.isInFlight && !reduceMotion
-                            ? .linear(duration: 0.8).repeatForever(autoreverses: false)
-                            : Theme.Motion.quick,
-                        value: presentation.isInFlight
-                    )
-                    .contentTransition(.opacity)
-                    .animation(reduceMotion ? nil : Theme.Motion.quick, value: presentation.justReloaded)
-                    .accessibilityValue(presentation.accessibilityValue)
+                Button(action: onStop) {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("Stop auto-reload")
+                .accessibilityIdentifier("stop-auto-refresh")
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityValue(presentation.accessibilityValue)
         }
         .font(.caption)
         .accessibilityIdentifier("auto-refresh-status")
     }
 }
 
-private struct RefreshProgressStrip: View {
+/// Fixed 10pt determinate ring for the auto-reload pill. A circular
+/// `ProgressView` carries a large intrinsic size and overflows a small frame;
+/// two trimmed circles stay exactly in bounds at any size.
+private struct RingProgressView: View {
+    let progress: Double
+
     var body: some View {
+        ZStack {
+            Circle()
+                .stroke(Color.secondary.opacity(0.25), lineWidth: 1.5)
+            Circle()
+                .trim(from: 0, to: min(1, max(0, progress)))
+                .stroke(Theme.accent, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+        }
+    }
+}
+
+private struct RefreshProgressStrip: View {    var body: some View {
         ProgressView()
             .progressViewStyle(.linear)
             .tint(Theme.accent)

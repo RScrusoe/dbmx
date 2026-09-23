@@ -4,6 +4,8 @@ import Foundation
 import XCTest
 
 /// Records every count request so supersession and reuse can be asserted.
+/// Estimate and exact requests are recorded separately to prove the footer
+/// stays estimate-first and measures only on demand.
 final class RowCountRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var requests: [ExplorerTableBrowseRequest] = []
@@ -22,8 +24,11 @@ struct RowCountFakeClient: ExplorerClient {
     )
     let database = ExplorerDatabase(profileID: "profile-c", name: "tenant")
     var table: ExplorerTable { ExplorerTable(database: database, name: "events") }
-    let recorder = RowCountRecorder()
-    var result: ExplorerRowCount? = ExplorerRowCount(value: 4_212, isExact: true)
+    let estimateRecorder = RowCountRecorder()
+    let exactRecorder = RowCountRecorder()
+    var estimateResult: ExplorerRowCount? = ExplorerRowCount(value: 4_212, isExact: false)
+    var exactResult: ExplorerRowCount? = ExplorerRowCount(value: 4_209, isExact: true)
+    var exactDelayMilliseconds: UInt64 = 0
 
     func profiles() async throws -> [ExplorerProfile] { [profile] }
     func save(profile: ExplorerProfileDraft) async throws -> ExplorerProfile { self.profile }
@@ -50,10 +55,19 @@ struct RowCountFakeClient: ExplorerClient {
         )
     }
 
+    func estimateRowCount(table: ExplorerTable, request: ExplorerTableBrowseRequest) async throws -> ExplorerRowCount {
+        estimateRecorder.append(request)
+        guard let estimateResult else { throw ExplorerClientError.bindingsUnavailable }
+        return estimateResult
+    }
+
     func rowCount(table: ExplorerTable, request: ExplorerTableBrowseRequest) async throws -> ExplorerRowCount {
-        recorder.append(request)
-        guard let result else { throw ExplorerClientError.bindingsUnavailable }
-        return result
+        if exactDelayMilliseconds > 0 {
+            try? await Task.sleep(for: .milliseconds(Int(exactDelayMilliseconds)))
+        }
+        exactRecorder.append(request)
+        guard let exactResult else { throw ExplorerClientError.bindingsUnavailable }
+        return exactResult
     }
 }
 
@@ -74,46 +88,106 @@ final class RowCountViewModelTests: XCTestCase {
         return (viewModel, client)
     }
 
-    func testCountResolvesForTheDisplayedPage() async {
+    func testCountResolvesAnEstimateForTheDisplayedPage() async {
         let (viewModel, client) = await makeViewModel()
-        XCTAssertEqual(viewModel.rowCountState, .available(ExplorerRowCount(value: 4_212, isExact: true)))
-        XCTAssertEqual(client.recorder.all.count, 1)
+        XCTAssertEqual(viewModel.rowCountState, .available(ExplorerRowCount(value: 4_212, isExact: false)))
+        XCTAssertEqual(client.estimateRecorder.all.count, 1)
+        // The footer must not measure on its own: no exact count runs.
+        XCTAssertEqual(client.exactRecorder.all.count, 0)
     }
 
-    func testPagingReusesTheCountForTheSameFilters() async {
+    func testPagingReusesTheEstimateForTheSameFilters() async {
         let (viewModel, client) = await makeViewModel()
-        XCTAssertEqual(client.recorder.all.count, 1)
+        XCTAssertEqual(client.estimateRecorder.all.count, 1)
 
         viewModel.nextPage()
         try? await Task.sleep(for: .milliseconds(100))
 
         // The page changed but the matching set did not, so the displayed
-        // total must be reused rather than re-queried.
-        XCTAssertEqual(client.recorder.all.count, 1)
-        XCTAssertEqual(viewModel.rowCountState, .available(ExplorerRowCount(value: 4_212, isExact: true)))
+        // estimate must be reused rather than re-queried.
+        XCTAssertEqual(client.estimateRecorder.all.count, 1)
+        XCTAssertEqual(client.exactRecorder.all.count, 0)
+        XCTAssertEqual(viewModel.rowCountState, .available(ExplorerRowCount(value: 4_212, isExact: false)))
     }
 
-    func testChangingFiltersRecountsTheNewMatchingSet() async {
+    func testChangingFiltersReestimatesTheNewMatchingSet() async {
         let (viewModel, client) = await makeViewModel()
-        XCTAssertEqual(client.recorder.all.count, 1)
+        XCTAssertEqual(client.estimateRecorder.all.count, 1)
 
         viewModel.addCellFilter(CellFilterRowAction(column: "status", operator: .equal, value: "paid"))
         try? await Task.sleep(for: .milliseconds(150))
 
-        XCTAssertEqual(client.recorder.all.count, 2)
-        XCTAssertEqual(client.recorder.all.last?.filters.last?.value, "paid")
+        XCTAssertEqual(client.estimateRecorder.all.count, 2)
+        XCTAssertEqual(client.estimateRecorder.all.last?.filters.last?.value, "paid")
+        XCTAssertEqual(client.exactRecorder.all.count, 0)
     }
 
-    func testAFailedCountDegradesToNothingAndKeepsThePage() async {
+    func testAFailedEstimateDegradesToNothingAndKeepsThePage() async {
         var client = RowCountFakeClient()
-        client.result = nil
+        client.estimateResult = nil
         let (viewModel, _) = await makeViewModel(client: client)
 
         XCTAssertEqual(viewModel.rowCountState, .unavailable)
         XCTAssertNil(viewModel.rowCountState.footerText)
         guard case .loaded = viewModel.tableState else {
-            return XCTFail("a failed count must not discard the displayed page")
+            return XCTFail("a failed estimate must not discard the displayed page")
         }
+    }
+
+    func testExactCountReplacesTheEstimateOnlyOnDemand() async {
+        let (viewModel, client) = await makeViewModel()
+        XCTAssertTrue(viewModel.rowCountState.offersExactCount)
+
+        viewModel.requestExactRowCount()
+        try? await Task.sleep(for: .milliseconds(100))
+
+        XCTAssertEqual(viewModel.rowCountState, .available(ExplorerRowCount(value: 4_209, isExact: true)))
+        XCTAssertFalse(viewModel.rowCountState.offersExactCount)
+        XCTAssertEqual(client.exactRecorder.all.count, 1)
+        // The estimate ran once for the page; the exact count ran once more.
+        XCTAssertEqual(client.estimateRecorder.all.count, 1)
+    }
+
+    func testExactCountReusesTheSameFiltersAsTheDisplayedEstimate() async {
+        let (viewModel, client) = await makeViewModel()
+        viewModel.addCellFilter(CellFilterRowAction(column: "status", operator: .equal, value: "paid"))
+        try? await Task.sleep(for: .milliseconds(150))
+        viewModel.requestExactRowCount()
+        try? await Task.sleep(for: .milliseconds(100))
+
+        XCTAssertEqual(client.exactRecorder.all.last?.filters.last?.value, "paid")
+        XCTAssertEqual(viewModel.rowCountState, .available(ExplorerRowCount(value: 4_209, isExact: true)))
+    }
+
+    func testAFailedExactCountKeepsTheDisplayedEstimate() async {
+        var client = RowCountFakeClient()
+        client.exactResult = nil
+        let (viewModel, _) = await makeViewModel(client: client)
+
+        viewModel.requestExactRowCount()
+        try? await Task.sleep(for: .milliseconds(100))
+
+        // The measurement failed but the estimate it would have replaced is
+        // still truthful, so it stays on screen.
+        XCTAssertEqual(viewModel.rowCountState, .available(ExplorerRowCount(value: 4_212, isExact: false)))
+        XCTAssertTrue(viewModel.rowCountState.offersExactCount)
+    }
+
+    func testAnInFlightExactCountIsSupersededByNewFilters() async {
+        var client = RowCountFakeClient()
+        client.exactDelayMilliseconds = 200
+        let (viewModel, _) = await makeViewModel(client: client)
+        XCTAssertEqual(viewModel.rowCountState, .available(ExplorerRowCount(value: 4_212, isExact: false)))
+
+        viewModel.requestExactRowCount()
+        viewModel.addCellFilter(CellFilterRowAction(column: "status", operator: .equal, value: "paid"))
+        try? await Task.sleep(for: .milliseconds(400))
+
+        // The stale measurement must never land next to the newer filtered
+        // page: the new estimate wins and the button stays offered.
+        XCTAssertEqual(viewModel.rowCountState, .available(ExplorerRowCount(value: 4_212, isExact: false)))
+        XCTAssertTrue(viewModel.rowCountState.offersExactCount)
+        XCTAssertFalse(viewModel.isResolvingExactCount)
     }
 }
 
@@ -150,5 +224,16 @@ final class RowCountStateFormattingTests: XCTestCase {
         let help = try XCTUnwrap(state.helpText)
         XCTAssertTrue(help.contains("Approximately"))
         XCTAssertTrue(help.contains("estimate"))
+    }
+
+    func testExactCountIsOfferedOnlyForEstimates() {
+        XCTAssertTrue(
+            ExplorerRowCountState.available(ExplorerRowCount(value: 5_000_000, isExact: false)).offersExactCount
+        )
+        XCTAssertFalse(
+            ExplorerRowCountState.available(ExplorerRowCount(value: 5_000_000, isExact: true)).offersExactCount
+        )
+        XCTAssertFalse(ExplorerRowCountState.pending.offersExactCount)
+        XCTAssertFalse(ExplorerRowCountState.unavailable.offersExactCount)
     }
 }

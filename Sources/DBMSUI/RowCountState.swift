@@ -11,6 +11,13 @@ public enum ExplorerRowCountState: Equatable, Sendable {
     case pending
     case available(ExplorerRowCount)
 
+    /// True while the footer shows an estimate the user may replace with a
+    /// measured count. Exact counts and non-count states offer nothing.
+    public var offersExactCount: Bool {
+        if case let .available(count) = self { return !count.isExact }
+        return false
+    }
+
     /// Text for the browse status footer, or `nil` when there is nothing
     /// truthful to say. An estimate is always marked so it cannot be read as a
     /// measured total.
@@ -39,8 +46,8 @@ public enum ExplorerRowCountState: Equatable, Sendable {
                 ? "\(ExplorerRowCountState.exact(count.value)) rows match the current filters."
                 : """
                 Approximately \(ExplorerRowCountState.abbreviated(count.value)) rows match the \
-                current filters. This is the server's estimate: the table is too large to count \
-                exactly without making you wait.
+                current filters. This is the server's estimate: use Get exact count to measure \
+                the matching set.
                 """
         }
     }

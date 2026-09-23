@@ -153,6 +153,7 @@ final class TableNavigationIntegrationTests: XCTestCase {
         viewModel.select(table: client.auditEvents)
         await settle()
         XCTAssertEqual(viewModel.selectedTable, client.auditEvents)
+        let countBeforeBack = client.browseRecorder.count
 
         viewModel.goToPreviousTable()
         await settle()
@@ -164,7 +165,11 @@ final class TableNavigationIntegrationTests: XCTestCase {
         let restoredRow = try! XCTUnwrap(viewModel.filterRows.first)
         XCTAssertTrue(restoredRow.isEnabled)
         XCTAssertEqual(restoredRow.value, "42")
-        XCTAssertEqual(client.browseRecorder.count, 5, "returning to users must reuse the retained snapshot, not refetch")
+        // Returning to users must reuse the retained snapshot, not refetch:
+        // the count before and after the jump must match. The absolute total
+        // is intentionally not asserted — rapid superseded loads may coalesce
+        // before dispatching.
+        XCTAssertEqual(client.browseRecorder.count, countBeforeBack, "returning to users must reuse the retained snapshot, not refetch")
         XCTAssertEqual(client.browseRecorder.lastRefresh, false)
     }
 

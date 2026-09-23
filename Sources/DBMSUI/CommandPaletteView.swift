@@ -7,7 +7,7 @@ import SwiftUI
 struct CommandPaletteView: View {
     @ObservedObject var viewModel: ExplorerViewModel
     @State private var query = ""
-    @State private var highlightedIndex = 0
+    @State private var highlight = PaletteHighlight()
     @State private var keyMonitor: Any?
     @FocusState private var isFieldFocused: Bool
 
@@ -54,7 +54,7 @@ struct CommandPaletteView: View {
         }
         .onAppear {
             query = ""
-            highlightedIndex = 0
+            highlight.reset()
             isFieldFocused = true
             installKeyMonitor()
         }
@@ -64,7 +64,13 @@ struct CommandPaletteView: View {
         }
         .onChange(of: query) { _, newValue in
             viewModel.setCommandPaletteText(newValue)
-            highlightedIndex = 0
+            highlight.reset()
+        }
+        .onChange(of: viewModel.commandPaletteLayer) { _, _ in
+            highlight.reset()
+        }
+        .onChange(of: viewModel.commandPaletteResults.items.count) { _, newValue in
+            highlight.clamp(count: newValue)
         }
     }
 
@@ -88,7 +94,7 @@ struct CommandPaletteView: View {
                 return nil
             case 51: // backspace
                 if query.isEmpty, viewModel.commandPaletteBackspaceOnEmpty() {
-                    highlightedIndex = 0
+                    highlight.reset()
                     return nil
                 }
                 return event
@@ -174,6 +180,8 @@ struct CommandPaletteView: View {
             "No recent destinations or open tabs yet"
         case .connections:
             "No connections found"
+        case .recentTables:
+            "No recent tables yet — open a table and it will appear here"
         case .browseDatabases:
             "No databases match"
         case let .browseTables(database):
@@ -214,8 +222,13 @@ struct CommandPaletteView: View {
                 .padding(.bottom, 4)
             }
             .frame(minHeight: 80)
-            .onChange(of: highlightedIndex) { _, newValue in
-                guard let item = viewModel.commandPaletteResults.items[safe: newValue] else { return }
+            .onChange(of: highlight.index) { _, _ in
+                // Keyboard moves scroll the new row into view; hover never
+                // does, so wheel scrolling is never fought by a snap-back.
+                guard highlight.shouldScroll,
+                      let item = viewModel.commandPaletteResults.items[safe: highlight.index]
+                else { return }
+                highlight.consumeScrollRequest()
                 proxy.scrollTo(item.id, anchor: .center)
             }
         }
@@ -237,7 +250,7 @@ struct CommandPaletteView: View {
                 }
             }
             Spacer()
-            if index == highlightedIndex {
+            if highlight.index == index {
                 Text("↩")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -246,14 +259,14 @@ struct CommandPaletteView: View {
         .padding(.horizontal, 14)
         .frame(height: itemHeight)
         .contentShape(Rectangle())
-        .background(index == highlightedIndex ? Theme.selectionSoft : Color.clear)
+        .background(highlight.index == index ? Theme.selectionSoft : Color.clear)
         .onHover { hovering in
-            if hovering { highlightedIndex = index }
+            if hovering { highlight.hover(index: index, count: viewModel.commandPaletteResults.items.count) }
         }
         .onTapGesture {
             // A click commits the row under the pointer, even if the pointer
             // entered and clicked before SwiftUI delivered its hover update.
-            highlightedIndex = index
+            highlight.hover(index: index, count: viewModel.commandPaletteResults.items.count)
             commitSelection(item, closeAfter: true)
         }
     }
@@ -297,7 +310,7 @@ struct CommandPaletteView: View {
     }
 
     private func commitSelection(closeAfter: Bool) {
-        guard let item = viewModel.commandPaletteResults.items[safe: highlightedIndex] else { return }
+        guard let item = viewModel.commandPaletteResults.items[safe: highlight.index] else { return }
         commitSelection(item, closeAfter: closeAfter)
     }
 
@@ -314,8 +327,6 @@ struct CommandPaletteView: View {
     }
 
     private func moveHighlight(_ delta: Int) {
-        let count = viewModel.commandPaletteResults.items.count
-        guard count > 0 else { return }
-        highlightedIndex = ((highlightedIndex + delta) % count + count) % count
+        highlight.move(delta: delta, count: viewModel.commandPaletteResults.items.count)
     }
 }
