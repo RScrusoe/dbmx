@@ -173,6 +173,13 @@ public struct TableGridView: NSViewRepresentable {
         return scrollView
     }
 
+    /// The grid always fills what SwiftUI offers. Answering directly keeps
+    /// SwiftUI from asking the scroll view for an Auto Layout fitting size,
+    /// which re-solved the table's constraint engine on every shell update.
+    public func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? 400, height: proposal.height ?? 300)
+    }
+
     public func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let tableView = scrollView.documentView as? NSTableView else { return }
         context.coordinator.update(
@@ -335,8 +342,12 @@ public struct TableGridView: NSViewRepresentable {
             self.renderSignature = renderSignature
         }
 
+        /// True while columns are being swapped; the grid reports no rows so
+        /// AppKit holds no row views during the swap.
+        private var isSwappingColumns = false
+
         public func numberOfRows(in tableView: NSTableView) -> Int {
-            snapshot.cells.count
+            isSwappingColumns ? 0 : snapshot.cells.count
         }
 
         public func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
@@ -775,11 +786,18 @@ public struct TableGridView: NSViewRepresentable {
             if !snapshotChanged {
                 self.snapshot = snapshot
             } else if self.snapshot.columns != snapshot.columns {
+                // AppKit walks every live row view for each added or removed
+                // column (~80ms for 25 rows x 15 columns). Emptying the rows
+                // first makes the swap cost only the header work; the
+                // reloadData below repopulates them once.
+                isSwappingColumns = true
+                tableView.reloadData()
                 for column in tableView.tableColumns {
                     tableView.removeTableColumn(column)
                 }
                 self.snapshot = snapshot
                 installColumns(on: tableView)
+                isSwappingColumns = false
             } else {
                 self.snapshot = snapshot
                 // Widths persist per table+column-structure in the width store.
@@ -917,16 +935,25 @@ final class TableGridCellView: NSTableCellView {
         gridTextField.lineBreakMode = .byTruncatingTail
         gridTextField.isEditable = false
         gridTextField.isSelectable = false
-        gridTextField.translatesAutoresizingMaskIntoConstraints = false
         textField = gridTextField
         wantsLayer = true
         addSubview(gridTextField)
-        NSLayoutConstraint.activate([
-            gridTextField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
-            gridTextField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
-            gridTextField.centerYAnchor.constraint(equalTo: centerYAnchor)
-        ])
     }
+
+    // Manual frame layout: constraint-based cells made every page install
+    // solve an Auto Layout engine across hundreds of cells.
+    override func layout() {
+        super.layout()
+        let height = ceil(gridTextField.intrinsicContentSize.height)
+        gridTextField.frame = NSRect(
+            x: Self.horizontalInset,
+            y: floor((bounds.height - height) / 2),
+            width: max(0, bounds.width - Self.horizontalInset * 2),
+            height: height
+        )
+    }
+
+    private static let horizontalInset: CGFloat = 9
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {

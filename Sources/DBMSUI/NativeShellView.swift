@@ -159,14 +159,11 @@ private struct ContextTabItem: View {
             Image(systemName: "rectangle.on.rectangle")
                 .font(.caption2)
                 .foregroundStyle(isActive ? Theme.accent : Color.secondary)
-            Button(action: onSelect) {
-                Text(title)
-                    .font(.subheadline.weight(isActive ? .medium : .regular))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .buttonStyle(.plain)
-            .help(title)
+            Text(title)
+                .font(.subheadline.weight(isActive ? .medium : .regular))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(title)
 
             Button(action: onClose) {
                 Image(systemName: "xmark")
@@ -200,6 +197,9 @@ private struct ContextTabItem: View {
                 .stroke(isDropTarget ? Theme.accent : Color.clear, lineWidth: 1.5)
         }
         .contentShape(Rectangle())
+        .onTapGesture(perform: onSelect)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(.default, onSelect)
         .onHover { hovering in
             guard hovering != isHovered else { return }
             withAnimation(Theme.Motion.quick) { isHovered = hovering }
@@ -2617,7 +2617,11 @@ private struct TableFilterBar: View {
                     .accessibilityIdentifier("apply-filters")
             }
 
-            ForEach(viewModel.filterRows) { row in
+            // Rows are keyed by position, not row ID: every tab owns distinct
+            // row IDs, so ID identity tore down and rebuilt each row's AppKit
+            // toggle, pop-ups and text field on every tab switch (~100ms).
+            // FilterRowView resets its draft when the row it shows changes.
+            ForEach(Array(viewModel.filterRows.enumerated()), id: \.offset) { _, row in
                 FilterRowView(
                     viewModel: viewModel,
                     row: row,
@@ -2804,6 +2808,9 @@ private struct FilterRowView: View {
             focusedFilterRowID = row.id
         }
         .accessibilityIdentifier("filter-row-\(row.id.uuidString)")
+        .onChange(of: row.id) { _, _ in
+            textDraft = FilterRowTextDraft()
+        }
     }
 
     private var enableToggle: some View {

@@ -3659,6 +3659,10 @@ public final class ExplorerViewModel: ObservableObject {
         let locallyRetained = retainedSnapshots[retainedKey]
         if let locallyRetained {
             restoreBrowseControls(from: locallyRetained.request)
+            // Mirrors the engine-restore path: an unfiltered request carries
+            // no filter rows, so reseed the default row now instead of after
+            // the async probe, or the filter bar collapses for a moment.
+            installDefaultFilterRowIfNeeded(columns: locallyRetained.snapshot.columns)
             lastBrowseAttempt = BrowseAttempt(
                 table: table,
                 request: locallyRetained.request,

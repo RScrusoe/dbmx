@@ -8,12 +8,32 @@ enum TableSidebarFocus: Hashable {
 
 /// Compared inputs of `TableSidebarListView`. Equality is synthesized, so every
 /// field added here automatically participates in the render-skip check below.
+///
+/// Synthesized equality compares fields in declaration order, so the cheap
+/// scalars come first: a tab switch changes the selection and exits before
+/// walking two equal-but-distinct catalog arrays element by element, which
+/// SwiftUI otherwise repeats many times per update (~150ms per switch at
+/// ~700 tables).
 struct TableSidebarListInputs: Equatable {
-    let filteredTables: [ExplorerTable]
-    let recentTables: [ExplorerTable]
     let selectedTableID: String?
     let highlightedTableID: String?
     let isListFocused: Bool
+    let recentTables: [ExplorerTable]
+    let filteredTables: [ExplorerTable]
+
+    init(
+        filteredTables: [ExplorerTable],
+        recentTables: [ExplorerTable],
+        selectedTableID: String?,
+        highlightedTableID: String?,
+        isListFocused: Bool
+    ) {
+        self.selectedTableID = selectedTableID
+        self.highlightedTableID = highlightedTableID
+        self.isListFocused = isListFocused
+        self.recentTables = recentTables
+        self.filteredTables = filteredTables
+    }
 }
 
 /// The sidebar's table list, isolated behind value-type inputs.
@@ -58,19 +78,16 @@ struct TableSidebarListView: View, Equatable {
                 Section("Recent") {
                     ForEach(inputs.recentTables) { table in
                         tableRow(table)
-                            .id(table.id)
                     }
                 }
                 Section("All Tables") {
                     ForEach(catalogRowsExcludingRecent) { table in
                         tableRow(table)
-                            .id(table.id)
                     }
                 }
             } else {
                 ForEach(inputs.filteredTables) { table in
                     tableRow(table)
-                        .id(table.id)
                 }
             }
         }

@@ -33,6 +33,7 @@ public struct GeneratedExplorerClient: ExplorerClient {
         public let estimateRowCount: @Sendable (ExplorerTable, ExplorerTableBrowseRequest) async throws -> ExplorerRowCount
         public let browseInSession: @Sendable (ExplorerTable, ExplorerTableBrowseRequest, String, Bool) async throws -> ExplorerTableSnapshot
         public let restoreTableSession: @Sendable (String, ExplorerTable) async throws -> ExplorerTableSessionState?
+        public let probeTableSession: @Sendable (String, ExplorerTable, ExplorerTableBrowseRequest) async throws -> UInt64?
         public let clearTableSession: @Sendable (String) async throws -> Void
         public let updateCell: @Sendable (ExplorerTable, String, ExplorerCellUpdate) async throws -> Void
         public let readCell: @Sendable (ExplorerTable, String, String, [ExplorerPrimaryKeyValue]) async throws -> String?
@@ -78,6 +79,7 @@ public struct GeneratedExplorerClient: ExplorerClient {
                 throw ExplorerClientError.bindingsUnavailable
             },
             restoreTableSession: @escaping @Sendable (String, ExplorerTable) async throws -> ExplorerTableSessionState? = { _, _ in nil },
+            probeTableSession: @escaping @Sendable (String, ExplorerTable, ExplorerTableBrowseRequest) async throws -> UInt64? = { _, _, _ in nil },
             clearTableSession: @escaping @Sendable (String) async throws -> Void = { _ in },
             updateCell: @escaping @Sendable (ExplorerTable, String, ExplorerCellUpdate) async throws -> Void = { _, _, _ in
                 throw ExplorerClientError.bindingsUnavailable
@@ -130,6 +132,7 @@ public struct GeneratedExplorerClient: ExplorerClient {
             self.estimateRowCount = estimateRowCount
             self.browseInSession = browseInSession
             self.restoreTableSession = restoreTableSession
+            self.probeTableSession = probeTableSession
             self.clearTableSession = clearTableSession
             self.updateCell = updateCell
             self.readCell = readCell
@@ -258,6 +261,14 @@ public struct GeneratedExplorerClient: ExplorerClient {
         table: ExplorerTable
     ) async throws -> ExplorerTableSessionState? {
         try await operations.restoreTableSession(sessionID, table)
+    }
+
+    public func probeTableSession(
+        sessionID: String,
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest
+    ) async throws -> UInt64? {
+        try await operations.probeTableSession(sessionID, table, request)
     }
 
     public func clearTableSession(sessionID: String) async throws {
@@ -522,6 +533,9 @@ public extension GeneratedExplorerClient {
             },
             restoreTableSession: { sessionID, table in
                 try await holder.restoreTableSession(sessionID: sessionID, table: table)
+            },
+            probeTableSession: { sessionID, table, request in
+                try await holder.probeTableSession(sessionID: sessionID, table: table, request: request)
             },
             clearTableSession: { sessionID in
                 try await holder.clearTableSession(sessionID: sessionID)
