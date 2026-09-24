@@ -56,7 +56,7 @@ pub const MAX_QUERY_TEXT_CHARACTERS: usize = 32_768;
 pub const MAX_QUERY_ROWS: u32 = MAX_PAGE_ROWS;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
-const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 const EXPLICIT_SORT_QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 /// Above this optimizer estimate an exact `COUNT(*)` is not attempted: on a
 /// large `InnoDB` table the scan cost is measured in seconds, and the browse
@@ -5139,10 +5139,10 @@ mod tests {
     }
 
     #[test]
-    fn table_page_query_timeout_extends_only_for_explicit_sort() {
+    fn table_page_query_timeout_is_sixty_seconds_for_sorted_and_unsorted_queries() {
         assert_eq!(
             super::table_page_query_timeout(&request(25)),
-            Duration::from_secs(15)
+            Duration::from_secs(60)
         );
 
         let mut explicit = request(25);
@@ -5159,8 +5159,10 @@ mod tests {
         defaulted.default_sort = explicit.sort;
         assert_eq!(
             super::table_page_query_timeout(&defaulted),
-            Duration::from_secs(15)
+            Duration::from_secs(60)
         );
+
+        assert_eq!(COUNT_QUERY_TIMEOUT, Duration::from_secs(5));
     }
 
     #[test]

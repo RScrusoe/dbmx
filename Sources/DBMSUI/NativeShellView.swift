@@ -2645,6 +2645,14 @@ private struct TableFilterBar: View {
         .onAppear {
             focusedFilterRowID = viewModel.selectedFilterRowID
         }
+        .onChange(of: viewModel.activeContextID) { _, _ in
+            // A tab switch lands the cursor in the tab's filter so typing
+            // filters immediately. Deferred one turn so the tab click's own
+            // focus handling cannot steal it back.
+            DispatchQueue.main.async {
+                focusedFilterRowID = viewModel.filterRowToFocusOnTabSwitch
+            }
+        }
     }
 
     private var allFilterRowsEnabled: Bool {

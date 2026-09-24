@@ -157,6 +157,70 @@ final class TabSwitchTests: XCTestCase {
         XCTAssertNil(viewModel.snapshotDiff)
     }
 
+    /// A tab switch focuses the destination tab's selected filter row so
+    /// typing filters immediately after switching tabs.
+    func testTabSwitchFocusesDestinationTabSelectedFilterRow() async {
+        let client = TabSwitchFakeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        let tabs = await makeTwoTabs(viewModel: viewModel, client: client)
+
+        viewModel.activateContext(tabs.first)
+        await settle()
+
+        XCTAssertFalse(
+            viewModel.filterRows.isEmpty,
+            "the destination tab must install its filter row on switch"
+        )
+        if let selected = viewModel.selectedFilterRowID {
+            XCTAssertTrue(
+                viewModel.filterRows.contains(where: { $0.id == selected }),
+                "the destination selection must still exist after the switch"
+            )
+            XCTAssertEqual(viewModel.filterRowToFocusOnTabSwitch, selected)
+        } else {
+            XCTAssertEqual(
+                viewModel.filterRowToFocusOnTabSwitch,
+                viewModel.filterRows.first?.id
+            )
+        }
+        XCTAssertNotNil(viewModel.filterRowToFocusOnTabSwitch)
+    }
+
+    /// A stale selection (the selected ID is no longer among the rows) falls
+    /// back to the first row, so focus never lands on a missing editor.
+    func testTabSwitchFilterFocusFallsBackToFirstRow() async {
+        let client = TabSwitchFakeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        _ = await makeTwoTabs(viewModel: viewModel, client: client)
+
+        XCTAssertFalse(viewModel.filterRows.isEmpty)
+        viewModel.selectFilterRow(nil)
+        XCTAssertNil(viewModel.selectedFilterRowID)
+        XCTAssertEqual(
+            viewModel.filterRowToFocusOnTabSwitch,
+            viewModel.filterRows.first?.id
+        )
+    }
+
+    /// With several rows the tab-switch focus follows the selected row.
+    func testTabSwitchFilterFocusFollowsSelectedRow() async {
+        let client = TabSwitchFakeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        _ = await makeTwoTabs(viewModel: viewModel, client: client)
+
+        viewModel.addFilterRow()
+        viewModel.addFilterRow()
+        XCTAssertGreaterThanOrEqual(viewModel.filterRows.count, 3)
+        let target = viewModel.filterRows[0].id
+        viewModel.selectFilterRow(target)
+        XCTAssertEqual(viewModel.selectedFilterRowID, target)
+        XCTAssertEqual(viewModel.filterRowToFocusOnTabSwitch, target)
+
+        let last = viewModel.filterRows.last!.id
+        viewModel.selectFilterRow(last)
+        XCTAssertEqual(viewModel.filterRowToFocusOnTabSwitch, last)
+    }
+
     /// A cached tab revisit must never publish a blank/loading frame between
     /// the two installed pages.
     func testTabSwitchPublishesNoLoadingStates() async {

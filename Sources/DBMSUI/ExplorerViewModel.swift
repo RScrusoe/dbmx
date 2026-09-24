@@ -2187,6 +2187,15 @@ public final class ExplorerViewModel: ObservableObject {
     /// Grid selection policy for the docked panel: a single selected row
     /// opens or retargets it. Clearing or extending the selection never
     /// closes it — only an explicit close (button or Esc) does.
+    /// The filter row a tab switch focuses: the row the user last worked in
+    /// when it still exists, otherwise the first row.
+    public var filterRowToFocusOnTabSwitch: UUID? {
+        if let selected = selectedFilterRowID, filterRows.contains(where: { $0.id == selected }) {
+            return selected
+        }
+        return filterRows.first?.id
+    }
+
     public func updateRowDetail(for selectedIndexes: IndexSet) {
         guard selectedIndexes.count == 1, let single = selectedIndexes.first else { return }
         openRowDetail(at: single)
