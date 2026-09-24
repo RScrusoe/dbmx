@@ -598,12 +598,17 @@ public struct TableGridView: NSViewRepresentable {
         /// gestures (clicking empty space never clears), but a programmatic
         /// empty selection must stick instead of being reinterpreted, so the
         /// flag is lifted only for the duration of the call.
-        private func applyProgrammaticSelection(_ selection: IndexSet, on tableView: NSTableView) {
+        private func applyProgrammaticSelection(
+            _ selection: IndexSet,
+            on tableView: NSTableView,
+            then followUp: () -> Void = {}
+        ) {
             isApplyingProgrammaticSelection = true
             defer { isApplyingProgrammaticSelection = false }
             let previousAllowsEmptySelection = tableView.allowsEmptySelection
             tableView.allowsEmptySelection = true
             tableView.selectRowIndexes(selection, byExtendingSelection: false)
+            followUp()
             tableView.allowsEmptySelection = previousAllowsEmptySelection
         }
 
@@ -847,9 +852,12 @@ public struct TableGridView: NSViewRepresentable {
                 // is only notified when clamping changed what it passed, so
                 // a tab switch restoring an already-empty selection costs no
                 // extra body evaluation mid-update.
-                applyProgrammaticSelection(IndexSet(), on: tableView)
+                // The reload runs under the same lifted empty-selection guard:
+                // otherwise AppKit reselects row 0 after the reload, echoes it
+                // through SwiftUI, and reopens row detail with one extra full
+                // shell update per tab switch.
+                applyProgrammaticSelection(IndexSet(), on: tableView) { tableView.reloadData() }
                 if selectedRows.count > 0 { onSelectionChange(IndexSet()) }
-                tableView.reloadData()
             } else if findTextChanged {
                 // Highlight-only change: the row set is identical, so only
                 // the rows AppKit actually shows repaint, with the

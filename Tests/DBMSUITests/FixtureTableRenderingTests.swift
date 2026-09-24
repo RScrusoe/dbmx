@@ -219,6 +219,35 @@ final class TableGridRenderingTests: XCTestCase {
         XCTAssertEqual(tableView.selectedRowIndexes, IndexSet(integer: 0))
     }
 
+    func testNewPageReloadDoesNotAutoSelectFirstRow() async {
+        var reported: [IndexSet] = []
+        let coordinator = TableGridView.Coordinator(snapshot: .sample, onSelectionChange: { reported.append($0) })
+        let tableView = NSTableView()
+        tableView.dataSource = coordinator
+        tableView.delegate = coordinator
+        tableView.allowsMultipleSelection = true
+        tableView.allowsEmptySelection = false
+        coordinator.installColumns(on: tableView)
+        tableView.reloadData()
+        reported.removeAll()
+
+        let nextPage = TableGridSnapshot(
+            columns: [ExplorerColumn(name: "name", type: "VARCHAR", isNullable: false)],
+            rows: [["Ada"], ["Grace"]]
+        )
+        coordinator.update(
+            snapshot: nextPage,
+            onSelectionChange: { reported.append($0) },
+            tableView: tableView
+        )
+        try? await Task.sleep(for: .milliseconds(20))
+
+        // AppKit would otherwise reselect row 0 after the reload and echo it
+        // through SwiftUI, reopening row detail on every tab switch.
+        XCTAssertEqual(tableView.selectedRowIndexes, IndexSet())
+        XCTAssertFalse(reported.contains { !$0.isEmpty })
+    }
+
     func testHeaderTypeLineUsesAppAccentInsteadOfSystemPurple() {
         UserDefaults.standard.removeObject(forKey: Theme.accentHexDefaultsKey)
         let title = GridHeaderTitles.attributedTitle(name: "created_at", type: "datetime(6)")
