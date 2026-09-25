@@ -209,6 +209,13 @@ private struct ContextTabItem: View {
 
 private struct CellInspectorPresentation: Identifiable {
     let id = UUID()
+    /// Tab that opened the inspector. State is retained per tab so switching
+    /// tabs never closes another tab's modal; only the active tab's modal is
+    /// shown, inside that tab's detail container.
+    let contextID: UUID
+    /// Table shown when the inspector opened. A table switch in the same tab
+    /// discards that tab's inspector as stale; other tabs are untouched.
+    let tableID: String
     let row: Int
     let column: Int
     let columnName: String
@@ -324,7 +331,10 @@ public struct NativeShellView: View {
     @State private var cellEditNotice: CompleteExportNotice?
     @State private var pendingRowDeletion: PendingRowDeletion?
     @State private var isRowDeletionConfirmationPresented = false
-    @State private var cellInspector: CellInspectorPresentation?
+    /// Cell value inspectors retained per tab. Only the active tab's entry is
+    /// presented, as an overlay inside that tab's detail container, so the tab
+    /// strip stays interactive and switching tabs never closes a modal.
+    @State private var cellInspectors: [UUID: CellInspectorPresentation] = [:]
     @State private var targetedContextID: UUID?
     @FocusState private var focusedTableRegion: TableSidebarFocus?
     @State private var highlightedTableID: String?
@@ -349,9 +359,23 @@ public struct NativeShellView: View {
     @FocusState private var focusedConnectionRegion: ConnectionSidebarFocus?
     @State private var highlightedConnectionID: String?
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openWindow
+    @ObservedObject private var diagnosticsStore: DiagnosticsStore
 
-    public init(viewModel: @autoclosure @escaping () -> ExplorerViewModel) {
+    public init(
+        viewModel: @autoclosure @escaping () -> ExplorerViewModel,
+        diagnosticsStore: DiagnosticsStore = .shared
+    ) {
         _viewModel = StateObject(wrappedValue: viewModel())
+        _diagnosticsStore = ObservedObject(wrappedValue: diagnosticsStore)
+    }
+
+    /// The active tab's inspector, if any. Background tabs keep their entries
+    /// in `cellInspectors` but stay out of the view hierarchy while inactive,
+    /// so their in-flight full-value reads suspend instead of resolving
+    /// against the foreground tab's snapshot.
+    private var activeCellInspector: CellInspectorPresentation? {
+        cellInspectors[viewModel.activeContextID]
     }
 
     /// Recent rows are the canonical presentation for tables already visited
@@ -429,25 +453,6 @@ public struct NativeShellView: View {
                 isPresented: $isDatabaseChooserPresented
             )
         }
-        .sheet(item: $cellInspector) { editor in
-            CellValueEditorSheet(
-                columnName: editor.columnName,
-                value: editor.value,
-                readOnly: editor.readOnly,
-                readOnlyMessage: editor.readOnlyMessage,
-                loadFullValue: editor.loadFullValue,
-                timestampPreview: editor.timestampPreview,
-                onSave: { value, _ in
-                    // Close the modal immediately. The database write is
-                    // intentionally independent of the inspector lifetime.
-                    cellInspector = nil
-                    Task { @MainActor in
-                        _ = await viewModel.updateCell(row: editor.row, column: editor.column, newValue: value)
-                    }
-                }
-            )
-            .id(editor.id)
-        }
         .alert(item: $completeExportNotice) { notice in
             Alert(
                 title: Text(notice.title),
@@ -472,14 +477,25 @@ public struct NativeShellView: View {
         .onChange(of: viewModel.activeContextID) { _, _ in
             // A chooser belongs to the context that presented it. Dismiss it
             // on tab switch so a delayed interaction cannot mutate a new tab.
+            // Per-tab cell inspectors are deliberately retained: switching
+            // tabs never closes another tab's modal. The auto-refresh editor
+            // flag follows the newly active tab, so a background tab's modal
+            // never suspends the foreground tab's refresh.
             isDatabaseChooserPresented = false
             selectedRowIndexes.removeAll()
-            cellInspector = nil
+            viewModel.isCellEditorPresentedForAutoRefresh = cellInspectors[viewModel.activeContextID] != nil
         }
-        .onChange(of: viewModel.selectedTable) { _, _ in
+        .onChange(of: viewModel.selectedTable) { _, newTable in
             selectedRowIndexes.removeAll()
             tableDetailMode = .browse
-            cellInspector = nil
+            // A table switch in the active tab discards that tab's inspector
+            // as stale. Other tabs keep theirs. On a tab switch both the
+            // context and the table change, but the destination tab's entry
+            // still matches the new table, so it is retained.
+            if activeCellInspector?.tableID != newTable?.id {
+                cellInspectors.removeValue(forKey: viewModel.activeContextID)
+                viewModel.isCellEditorPresentedForAutoRefresh = false
+            }
         }
         .onChange(of: viewModel.rowDetailRowIndex) { _, rowIndex in
             // ↑↓ walking inside the panel keeps the grid's own selection in
@@ -584,61 +600,73 @@ public struct NativeShellView: View {
         didLoadInitialState = true
     }
 
+    /// The tab strip and the diagnostics pill share one row of layout, so the
+    /// pill reserves its own trailing space instead of floating over the tabs.
+    /// A floating overlay would slide the last tab and the New Tab button
+    /// underneath the capsule on narrow windows.
     private var contextTabStrip: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 4) {
-                ForEach(viewModel.contexts) { context in
-                    ContextTabItem(
-                        title: context.title(profiles: viewModel.profiles),
-                        isActive: context.id == viewModel.activeContextID,
-                        isDropTarget: targetedContextID == context.id,
-                        onSelect: {
-                            isDatabaseChooserPresented = false
-                            clearGridSelection()
-                            viewModel.activateContext(context.id)
-                        },
-                        onClose: {
-                            isDatabaseChooserPresented = false
-                            viewModel.closeContext(context.id)
-                        }
-                    )
-                    .accessibilityIdentifier("context-tab-\(context.id.uuidString)")
-                    .draggable(context.id.uuidString)
-                    .dropDestination(for: String.self) { values, _ in
-                        guard
-                            let sourceID = Self.contextID(fromDropValues: values),
-                            viewModel.moveContext(sourceID: sourceID, relativeTo: context.id)
-                        else { return false }
-                        targetedContextID = nil
-                        return true
-                    } isTargeted: { isTargeted in
-                        if isTargeted {
-                            targetedContextID = context.id
-                        } else if targetedContextID == context.id {
+        HStack(spacing: 0) {
+            ScrollView(.horizontal) {
+                HStack(spacing: 4) {
+                    ForEach(viewModel.contexts) { context in
+                        ContextTabItem(
+                            title: context.title(profiles: viewModel.profiles),
+                            isActive: context.id == viewModel.activeContextID,
+                            isDropTarget: targetedContextID == context.id,
+                            onSelect: {
+                                isDatabaseChooserPresented = false
+                                clearGridSelection()
+                                viewModel.activateContext(context.id)
+                            },
+                            onClose: {
+                                isDatabaseChooserPresented = false
+                                viewModel.closeContext(context.id)
+                            }
+                        )
+                        .accessibilityIdentifier("context-tab-\(context.id.uuidString)")
+                        .draggable(context.id.uuidString)
+                        .dropDestination(for: String.self) { values, _ in
+                            guard
+                                let sourceID = Self.contextID(fromDropValues: values),
+                                viewModel.moveContext(sourceID: sourceID, relativeTo: context.id)
+                            else { return false }
                             targetedContextID = nil
+                            return true
+                        } isTargeted: { isTargeted in
+                            if isTargeted {
+                                targetedContextID = context.id
+                            } else if targetedContextID == context.id {
+                                targetedContextID = nil
+                            }
                         }
                     }
-                }
 
-                Button {
-                    isDatabaseChooserPresented = false
-                    viewModel.addContext()
-                } label: {
-                    Label("New Tab", systemImage: "plus")
+                    Button {
+                        isDatabaseChooserPresented = false
+                        viewModel.addContext()
+                    } label: {
+                        Label("New Tab", systemImage: "plus")
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .disabled(!viewModel.canAddContext)
+                    .help(viewModel.canAddContext ? "New context tab (⌘T)" : "Maximum 8 tabs")
+                    .padding(6)
+                    .hoverHighlight(cornerRadius: Theme.Radius.control)
+                    .accessibilityIdentifier("add-context-tab")
                 }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .disabled(!viewModel.canAddContext)
-                .help(viewModel.canAddContext ? "New context tab (⌘T)" : "Maximum 8 tabs")
-                .padding(6)
-                .hoverHighlight(cornerRadius: Theme.Radius.control)
-                .accessibilityIdentifier("add-context-tab")
+                .padding(.horizontal, 10)
             }
-            .padding(.horizontal, 10)
+            .scrollIndicators(.hidden)
+
+            DiagnosticsCaptureIndicator(state: diagnosticsStore.captureState) {
+                openWindow(id: "diagnostics")
+            }
+            .padding(.trailing, 10)
+            .padding(.leading, 4)
         }
         .frame(height: 36)
-        .scrollIndicators(.hidden)
         .background(.bar)
         .accessibilityIdentifier("context-tab-strip")
     }
@@ -1345,6 +1373,57 @@ public struct NativeShellView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(detailSurface)
+        .overlay {
+            // Scoped to the active tab's detail container, below the tab
+            // strip: the modal dims only this tab's content, so the strip
+            // stays interactive and switching tabs never closes the modal.
+            if let editor = activeCellInspector {
+                cellInspectorOverlay(editor: editor)
+            }
+        }
+    }
+
+    /// Modal value inspector for the active tab. It is an in-layout overlay,
+    /// not a window sheet, so it cannot cover the tab strip and a tab switch
+    /// only hides it instead of dismissing it. In-progress edits survive the
+    /// round trip because the entry stays keyed by tab while backgrounded.
+    private func cellInspectorOverlay(editor: CellInspectorPresentation) -> some View {
+        ZStack {
+            Color.black.opacity(0.25)
+            CellValueEditorSheet(
+                columnName: editor.columnName,
+                value: editor.value,
+                readOnly: editor.readOnly,
+                readOnlyMessage: editor.readOnlyMessage,
+                loadFullValue: editor.loadFullValue,
+                timestampPreview: editor.timestampPreview,
+                onSave: { value, _ in
+                    // Close the modal immediately. The database write is
+                    // intentionally independent of the inspector lifetime, and
+                    // the view model guards the completion against a tab
+                    // switch that lands mid-flight.
+                    cellInspectors.removeValue(forKey: editor.contextID)
+                    viewModel.isCellEditorPresentedForAutoRefresh = false
+                    Task { @MainActor in
+                        _ = await viewModel.updateCell(row: editor.row, column: editor.column, newValue: value)
+                    }
+                },
+                onCancel: {
+                    cellInspectors.removeValue(forKey: editor.contextID)
+                    viewModel.isCellEditorPresentedForAutoRefresh = false
+                }
+            )
+            .id(editor.id)
+            .frame(minWidth: 560, idealWidth: 700, maxWidth: 760, minHeight: 420, idealHeight: 500, maxHeight: 600)
+            .background(Theme.raisedBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Theme.cardStroke, lineWidth: 1)
+            }
+            .shadow(color: .black.opacity(0.25), radius: 24, x: 0, y: 8)
+            .padding(32)
+        }
+        .accessibilityIdentifier("cell-inspector-overlay")
     }
 
     private var detailContextBar: some View {
@@ -1565,7 +1644,7 @@ public struct NativeShellView: View {
                             RowDetailPanelView(
                                 viewModel: viewModel,
                                 snapshot: snapshot,
-                                cellInspectorPresented: cellInspector != nil
+                                cellInspectorPresented: activeCellInspector != nil
                             )
                                 .frame(width: viewModel.resolvedRowDetailPanelWidth(containerWidth: browseContainerWidth))
                                 .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -2042,6 +2121,11 @@ public struct NativeShellView: View {
         readOnlyMessage: String?
     ) {
         guard snapshot.cells.indices.contains(row), snapshot.columns.indices.contains(column) else { return }
+        // Lazily drop inspector entries for closed tabs. Identifiers are never
+        // recycled, so a stale entry is only a small leak, not a correctness
+        // risk; pruning here keeps the body free of another observer.
+        let liveTabs = Set(viewModel.contexts.map(\.id))
+        cellInspectors = cellInspectors.filter { liveTabs.contains($0.key) }
         let canTargetRow = snapshot.columns.contains(where: \.isPrimaryKey)
         let cell = snapshot.cells[row][column]
         let valueLooksTruncated = cell.isPreviewLikelyTruncated
@@ -2068,7 +2152,9 @@ public struct NativeShellView: View {
                 )
             }
         }
-        cellInspector = CellInspectorPresentation(
+        cellInspectors[viewModel.activeContextID] = CellInspectorPresentation(
+            contextID: viewModel.activeContextID,
+            tableID: snapshot.table.id,
             row: row,
             column: column,
             columnName: snapshot.columns[column].name,
@@ -2078,6 +2164,9 @@ public struct NativeShellView: View {
             loadFullValue: loadFullValue,
             timestampPreview: timestampPreview
         )
+        // Auto-refresh must not swap the page underneath an open editor:
+        // row indexes would go stale while the modal is up.
+        viewModel.isCellEditorPresentedForAutoRefresh = true
     }
 
     private var selectedProfile: ExplorerProfile? {

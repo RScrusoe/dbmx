@@ -1591,12 +1591,17 @@ public final class ExplorerViewModel: ObservableObject {
         )
         let table = snapshot.table
         let sessionID = activeContext.id.uuidString
+        // The inspector now survives tab switches, so a Save tap can race a
+        // tab change mid-flight. The database write above is already targeted
+        // at the captured table and session; this guards the page patch below
+        // so it can never land on another tab's snapshot.
+        let originatingContextID = activeContextID
         cellUpdateGeneration &+= 1
         let updateGeneration = cellUpdateGeneration
         cellEditState = .working
         do {
             try await client.updateCell(table: table, sessionID: sessionID, command: command)
-            guard !Task.isCancelled, updateGeneration == cellUpdateGeneration, selectedTable == table else { return false }
+            guard !Task.isCancelled, updateGeneration == cellUpdateGeneration, activeContextID == originatingContextID, selectedTable == table else { return false }
             cellEditState = .succeeded("Updated \(command.targetColumn).")
             // Keep the current page visible and update only the edited cell.
             // The connector has already invalidated the retained server page;
@@ -1673,12 +1678,16 @@ public final class ExplorerViewModel: ObservableObject {
         let command = ExplorerRowDelete(rows: rowPrimaryKeyValues)
         let table = snapshot.table
         let sessionID = activeContext.id.uuidString
+        // Same mid-flight tab-switch guard as the cell update path: the
+        // delete is already targeted, but the page patch must not land on
+        // another tab's snapshot.
+        let originatingContextID = activeContextID
         cellUpdateGeneration &+= 1
         let updateGeneration = cellUpdateGeneration
         cellEditState = .working
         do {
             let deletedCount = try await client.deleteRows(table: table, sessionID: sessionID, command: command)
-            guard !Task.isCancelled, updateGeneration == cellUpdateGeneration, selectedTable == table else { return false }
+            guard !Task.isCancelled, updateGeneration == cellUpdateGeneration, activeContextID == originatingContextID, selectedTable == table else { return false }
             cellEditState = .succeeded(deletedCount == 1 ? "Deleted 1 row." : "Deleted \(deletedCount) rows.")
             discardLocalSortOriginal()
             tableState = .loaded(snapshot.removingRows(at: IndexSet(rowIndexes)))

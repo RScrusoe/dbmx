@@ -23,8 +23,8 @@ struct CellValueEditorSheet: View {
     /// line. Nil for non-datetime cells.
     let timestampPreview: ((String) -> String?)?
     let onSave: (String, CellValueEditorMode) -> Void
+    let onCancel: () -> Void
 
-    @Environment(\.dismiss) private var dismiss
     @State private var mode: CellValueEditorMode
     @State private var editorText: String
     @State private var findQuery = ""
@@ -42,7 +42,8 @@ struct CellValueEditorSheet: View {
         readOnlyMessage: String? = nil,
         loadFullValue: (@MainActor () async throws -> String)? = nil,
         timestampPreview: ((String) -> String?)? = nil,
-        onSave: @escaping (String, CellValueEditorMode) -> Void
+        onSave: @escaping (String, CellValueEditorMode) -> Void,
+        onCancel: @escaping () -> Void
     ) {
         self.columnName = columnName
         self.readOnly = readOnly
@@ -50,6 +51,7 @@ struct CellValueEditorSheet: View {
         self.loadFullValue = loadFullValue
         self.timestampPreview = timestampPreview
         self.onSave = onSave
+        self.onCancel = onCancel
         let initialMode: CellValueEditorMode = CellEditorSupport.isJSON(value) ? .json : .text
         _mode = State(initialValue: initialMode)
         // Show the value already present in the grid immediately. A large
@@ -165,7 +167,7 @@ struct CellValueEditorSheet: View {
                 Spacer()
                 Button("Copy All") { copyAll() }
                     .accessibilityIdentifier("cell-editor-copy")
-                Button("Cancel") { dismiss() }
+                Button("Cancel") { onCancel() }
                     .keyboardShortcut(.cancelAction)
                 Button("Save") { save() }
                     .keyboardShortcut(.defaultAction)
@@ -206,7 +208,7 @@ struct CellValueEditorSheet: View {
             // Dismiss before handing the value to the async write path. The
             // parent keeps the write alive and reports failures outside the
             // editor, so the modal never looks blocked on network latency.
-            dismiss()
+            onCancel()
             onSave(editorText, .text)
         case .json:
             guard CellEditorSupport.isJSON(editorText) else {
@@ -215,7 +217,7 @@ struct CellValueEditorSheet: View {
             }
             let compact = CellEditorSupport.compactJSONForSave(editorText)
             validationMessage = nil
-            dismiss()
+            onCancel()
             onSave(compact, .json)
         }
     }

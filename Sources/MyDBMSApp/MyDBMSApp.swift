@@ -12,20 +12,13 @@ struct MyDBMSApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ZStack(alignment: .topTrailing) {
-                NativeShellView(viewModel: explorerViewModel)
-                    .frame(minWidth: 900, minHeight: 620)
-                DiagnosticsCaptureIndicator(state: diagnosticsStore.captureState) {
-                    openWindow(id: "diagnostics")
+            NativeShellView(viewModel: explorerViewModel, diagnosticsStore: diagnosticsStore)
+                .frame(minWidth: 900, minHeight: 620)
+                .mydbmsAppearance()
+                .onAppear {
+                    appDelegate.attach(viewModel: explorerViewModel)
+                    diagnosticsStore.attach(transport: GeneratedDiagnosticsClient.live)
                 }
-                .padding(.top, 10)
-                .padding(.trailing, 14)
-            }
-            .mydbmsAppearance()
-            .onAppear {
-                appDelegate.attach(viewModel: explorerViewModel)
-                diagnosticsStore.attach(transport: GeneratedDiagnosticsClient.live)
-            }
             .onChange(of: explorerViewModel.openDiagnosticsRequest) { _, request in
                 guard request > 0 else { return }
                 openWindow(id: "diagnostics")
