@@ -1781,7 +1781,12 @@ public struct NativeShellView: View {
         let autoReloadPresentation = AutoReloadMenuPresentation(interval: viewModel.autoRefresh.interval)
 
         return VStack(spacing: 0) {
-            TableFilterBar(viewModel: viewModel, columns: snapshot.columns)
+            TableFilterBar(
+                viewModel: viewModel,
+                columns: snapshot.columns,
+                isCellInspectorPresented: activeCellInspector != nil,
+                isGridFindVisible: gridFindVisible
+            )
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
                 .padding(.bottom, 8)
@@ -2676,6 +2681,10 @@ extension Array {
 private struct TableFilterBar: View {
     @ObservedObject var viewModel: ExplorerViewModel
     let columns: [ExplorerColumn]
+    /// Live focus owners that outrank the filter. When either is up, a page
+    /// or tab load must not yank the cursor into the filter value input.
+    let isCellInspectorPresented: Bool
+    let isGridFindVisible: Bool
     @FocusState private var focusedFilterRowID: UUID?
 
     var body: some View {
@@ -2732,15 +2741,29 @@ private struct TableFilterBar: View {
             focusedFilterRowID = id
         }
         .onAppear {
-            focusedFilterRowID = viewModel.selectedFilterRowID
+            requestFilterFocus()
         }
         .onChange(of: viewModel.activeContextID) { _, _ in
-            // A tab switch lands the cursor in the tab's filter so typing
-            // filters immediately. Deferred one turn so the tab click's own
-            // focus handling cannot steal it back.
-            DispatchQueue.main.async {
-                focusedFilterRowID = viewModel.filterRowToFocusOnTabSwitch
-            }
+            requestFilterFocus()
+        }
+        .onChange(of: viewModel.selectedTable?.id) { _, _ in
+            requestFilterFocus()
+        }
+    }
+
+    /// Moves keyboard focus into this tab's filter value input on every page
+    /// or tab load (fresh mount, cached tab switch, same-tab table change).
+    /// Deferred one turn so the load's own focus handling — the tab click,
+    /// the AppKit grid claiming first responder as it lays out — and all
+    /// synchronous browse-control restores settle first; the deferred read
+    /// then sees the destination tab's final row. Read-only O(1): no
+    /// view-model writes, no queries, no snapshot comparisons, so tab load
+    /// time is unaffected. Same-table pagination and refresh keep the loaded
+    /// page in place, so they never reach this path and never steal focus.
+    private func requestFilterFocus() {
+        guard !isCellInspectorPresented, !isGridFindVisible else { return }
+        DispatchQueue.main.async {
+            focusedFilterRowID = viewModel.filterRowToFocusOnTabSwitch
         }
     }
 
