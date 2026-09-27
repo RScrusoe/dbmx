@@ -1022,6 +1022,18 @@ public protocol ExplorerClient: Sendable {
         sessionID: String,
         command: ExplorerRowDelete
     ) async throws -> UInt64
+    /// Renders the exact UPDATE a cell save would execute, for confirmation.
+    func previewCellUpdate(
+        table: ExplorerTable,
+        sessionID: String,
+        command: ExplorerCellUpdate
+    ) async throws -> String
+    /// Renders the exact per-row DELETE statements, in execution order.
+    func previewRowDelete(
+        table: ExplorerTable,
+        sessionID: String,
+        command: ExplorerRowDelete
+    ) async throws -> [String]
     func overview(table: ExplorerTable) async throws -> ExplorerTableOverview
     func createTableSQL(table: ExplorerTable) async throws -> String
     /// Executes one validated, bounded ad-hoc read statement against the
@@ -1045,6 +1057,18 @@ public protocol ExplorerClient: Sendable {
     /// Persists one durable, non-secret application setting. Callers batch
     /// writes off the UI path.
     func writeAppSetting(key: String, value: String) async throws
+    /// Reads the durable connect timeout override in seconds. `nil` means
+    /// unset, so the connector applies its own default.
+    func readConnectTimeoutSeconds() async throws -> Int?
+    /// Persists the connect timeout override in seconds. The engine rejects
+    /// values outside 1-600.
+    func writeConnectTimeoutSeconds(_ seconds: Int) async throws
+    /// Reads the durable page/general query timeout override in seconds.
+    /// `nil` means unset, so the connector applies its own default.
+    func readQueryTimeoutSeconds() async throws -> Int?
+    /// Persists the page/general query timeout override in seconds. The
+    /// engine rejects values outside 1-600.
+    func writeQueryTimeoutSeconds(_ seconds: Int) async throws
     /// Records one session-restore summary (restored tab count plus restore
     /// duration). Buffered engine-side and flushed with the debounced saver;
     /// never called on the browse path or per keystroke.
@@ -1064,6 +1088,35 @@ public protocol ExplorerClient: Sendable {
         table: String,
         preference: ExplorerTableBrowsePreference
     ) async throws
+}
+
+/// Connect/query timeout preferences. Defaults report "unset" and no-op so
+/// fakes and adapters without a Rust engine opt in explicitly.
+public extension ExplorerClient {
+    func readConnectTimeoutSeconds() async throws -> Int? { nil }
+    func writeConnectTimeoutSeconds(_ seconds: Int) async throws {}
+    func readQueryTimeoutSeconds() async throws -> Int? { nil }
+    func writeQueryTimeoutSeconds(_ seconds: Int) async throws {}
+}
+
+/// Exact-SQL confirmation previews. Defaults throw so fakes and adapters
+/// without a Rust engine opt in explicitly.
+public extension ExplorerClient {
+    func previewCellUpdate(
+        table: ExplorerTable,
+        sessionID: String,
+        command: ExplorerCellUpdate
+    ) async throws -> String {
+        throw ExplorerClientError.bindingsUnavailable
+    }
+
+    func previewRowDelete(
+        table: ExplorerTable,
+        sessionID: String,
+        command: ExplorerRowDelete
+    ) async throws -> [String] {
+        throw ExplorerClientError.bindingsUnavailable
+    }
 }
 
 public extension ExplorerClient {

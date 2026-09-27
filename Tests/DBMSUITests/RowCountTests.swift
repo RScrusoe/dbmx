@@ -29,6 +29,7 @@ struct RowCountFakeClient: ExplorerClient {
     var estimateResult: ExplorerRowCount? = ExplorerRowCount(value: 4_212, isExact: false)
     var exactResult: ExplorerRowCount? = ExplorerRowCount(value: 4_209, isExact: true)
     var exactDelayMilliseconds: UInt64 = 0
+    var browseDelayMilliseconds: UInt64 = 0
 
     func profiles() async throws -> [ExplorerProfile] { [profile] }
     func save(profile: ExplorerProfileDraft) async throws -> ExplorerProfile { self.profile }
@@ -43,7 +44,10 @@ struct RowCountFakeClient: ExplorerClient {
     }
 
     func browse(table: ExplorerTable, request: ExplorerTableBrowseRequest, refresh: Bool) async throws -> ExplorerTableSnapshot {
-        ExplorerTableSnapshot(
+        if browseDelayMilliseconds > 0 {
+            try? await Task.sleep(for: .milliseconds(Int(browseDelayMilliseconds)))
+        }
+        return ExplorerTableSnapshot(
             table: table,
             columns: [
                 ExplorerColumn(name: "id", type: "BIGINT", isNullable: false, isPrimaryKey: true, columnKey: "PRI"),
@@ -94,6 +98,30 @@ final class RowCountViewModelTests: XCTestCase {
         XCTAssertEqual(client.estimateRecorder.all.count, 1)
         // The footer must not measure on its own: no exact count runs.
         XCTAssertEqual(client.exactRecorder.all.count, 0)
+    }
+
+    func testFreshOpenEstimatesConcurrentlyWithThePageQuery() async {
+        var client = RowCountFakeClient()
+        client.browseDelayMilliseconds = 400
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.profile)
+        viewModel.select(database: client.database)
+        try? await Task.sleep(for: .milliseconds(50))
+        guard let table = viewModel.filteredTables.first else { return XCTFail("table expected") }
+        viewModel.select(table: table)
+        try? await Task.sleep(for: .milliseconds(150))
+
+        // The page is still in flight, yet the estimate already ran.
+        guard case .loading = viewModel.tableState else {
+            return XCTFail("page should still be loading")
+        }
+        XCTAssertEqual(client.estimateRecorder.all.count, 1)
+
+        try? await Task.sleep(for: .milliseconds(450))
+        guard case .loaded = viewModel.tableState else { return XCTFail("page should load") }
+        XCTAssertEqual(client.estimateRecorder.all.count, 1, "page install must not re-estimate")
+        XCTAssertEqual(viewModel.rowCountState, .available(ExplorerRowCount(value: 4_212, isExact: false)))
     }
 
     func testPagingReusesTheEstimateForTheSameFilters() async {

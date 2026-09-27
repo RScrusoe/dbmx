@@ -60,13 +60,55 @@ public struct AppSettingsView: View {
                 .font(Theme.Typography.caption)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+            Divider()
+
+            HStack(spacing: Theme.Space.s) {
+                Text("Connect timeout:")
+                TextField("Seconds", value: connectTimeoutBinding, format: .number)
+                    .frame(width: 70)
+                    .multilineTextAlignment(.trailing)
+                    .accessibilityIdentifier("connect-timeout-field")
+                Text("seconds")
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: Theme.Space.s) {
+                Text("Query timeout:")
+                TextField("Seconds", value: queryTimeoutBinding, format: .number)
+                    .frame(width: 70)
+                    .multilineTextAlignment(.trailing)
+                    .accessibilityIdentifier("query-timeout-field")
+                Text("seconds")
+                    .foregroundStyle(.secondary)
+            }
+
+            Text("How long to wait when opening a connection or running a table/query page fetch, from 1 to 600 seconds.")
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(20)
         .frame(width: 420, alignment: .topLeading)
         .task {
             await viewModel.loadStartupModePreference()
             await viewModel.loadDefaultTimestampModePreference()
+            await viewModel.loadConnectionTimeoutPreferences()
         }
+    }
+
+    private var connectTimeoutBinding: Binding<Int> {
+        Binding(
+            get: { viewModel.connectTimeoutSeconds },
+            set: { viewModel.setConnectTimeoutSeconds($0) }
+        )
+    }
+
+    private var queryTimeoutBinding: Binding<Int> {
+        Binding(
+            get: { viewModel.queryTimeoutSeconds },
+            set: { viewModel.setQueryTimeoutSeconds($0) }
+        )
     }
 
     private var startupModeBinding: Binding<StartupMode> {

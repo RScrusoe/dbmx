@@ -12,8 +12,8 @@ use my_dbms_connectors::{
 };
 use my_dbms_domain::{
     AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
-    PrimaryKeyValue, QueryRequest, SortDirection, TableBrowseRequest, TableFilter, TableSort,
-    TlsMode,
+    PrimaryKeyValue, QueryRequest, RowDeleteRequest, SortDirection, TableBrowseRequest,
+    TableFilter, TableSort, TlsMode,
 };
 
 const FIXTURE_DB: &str = "mydbms_it";
@@ -43,6 +43,8 @@ fn config_with(access_mode: AccessMode, tls_mode: TlsMode, secret: &str) -> Conn
         password: secret.to_owned(),
         access_mode,
         tls_mode,
+        connect_timeout_secs: None,
+        query_timeout_secs: None,
     }
 }
 
@@ -2235,4 +2237,38 @@ async fn read_cell_with_supplied_columns_returns_full_long_text() {
         .expect("row must exist");
     assert_eq!(value.chars().count(), 1_205);
     assert!(value.starts_with("HEAD-"));
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn delete_rows_rolls_back_when_any_row_is_missing() {
+    let explorer = live_explorer().await;
+    let existing = vec![pk("tenant_id", "2"), pk("external_id", "omega")];
+    let request = RowDeleteRequest {
+        rows: vec![
+            existing.clone(),
+            vec![pk("tenant_id", "99"), pk("external_id", "missing")],
+        ],
+    };
+    assert_eq!(
+        explorer
+            .delete_rows(FIXTURE_DB, "composite_pk", &request)
+            .await,
+        Err(ConnectorError::RowCountMismatch {
+            expected: 1,
+            actual: 0
+        })
+    );
+    let survivor = explorer
+        .read_cell(
+            FIXTURE_DB,
+            "composite_pk",
+            &CellReadRequest {
+                target_column: "note".to_owned(),
+                primary_key_values: existing,
+            },
+        )
+        .await
+        .expect("read after rollback");
+    assert_eq!(survivor.as_deref(), Some("last"));
 }

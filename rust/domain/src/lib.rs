@@ -155,6 +155,12 @@ pub struct ConnectionConfig {
     pub password: String,
     pub access_mode: AccessMode,
     pub tls_mode: TlsMode,
+    /// Seconds to wait for the initial connection before giving up. `None`
+    /// keeps the connector's built-in default.
+    pub connect_timeout_secs: Option<u32>,
+    /// Seconds to wait for a page/general query before giving up. `None`
+    /// keeps the connector's built-in default.
+    pub query_timeout_secs: Option<u32>,
 }
 
 impl core::fmt::Debug for ConnectionConfig {
@@ -167,6 +173,8 @@ impl core::fmt::Debug for ConnectionConfig {
             .field("password", &"<redacted>")
             .field("access_mode", &self.access_mode)
             .field("tls_mode", &self.tls_mode)
+            .field("connect_timeout_secs", &self.connect_timeout_secs)
+            .field("query_timeout_secs", &self.query_timeout_secs)
             .finish()
     }
 }
@@ -262,6 +270,8 @@ mod tests {
             password: "s3cret-pw".to_owned(),
             access_mode: AccessMode::ReadOnly,
             tls_mode: TlsMode::Required,
+            connect_timeout_secs: None,
+            query_timeout_secs: None,
         };
         let rendered = format!("{config:?}");
         assert!(rendered.contains("<redacted>"));

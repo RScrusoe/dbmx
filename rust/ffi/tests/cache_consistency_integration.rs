@@ -112,6 +112,8 @@ fn mutation_config(env: &MysqlEnv) -> ConnectionConfig {
         password: env.password.clone(),
         access_mode: AccessMode::ReadWrite,
         tls_mode: TlsMode::Disabled,
+        connect_timeout_secs: None,
+        query_timeout_secs: None,
     }
 }
 
@@ -1996,6 +1998,8 @@ fn read_only_policy_blocks_writes_before_connecting_and_query_guard_blocks_inser
         password: env.password.clone(),
         access_mode: AccessMode::ReadOnly,
         tls_mode: TlsMode::Disabled,
+        connect_timeout_secs: None,
+        query_timeout_secs: None,
     };
     let readonly_explorer = runtime
         .block_on(MySqlExplorer::connect(&readonly_config))

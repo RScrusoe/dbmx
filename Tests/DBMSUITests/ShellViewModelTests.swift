@@ -732,6 +732,92 @@ final class ExplorerViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.cellEditState, .succeeded("Deleted 1 row."))
     }
 
+    private func makeWriteConfirmationViewModel(
+        cellRecorder: CellUpdateRecorder,
+        deleteRecorder: RowDeleteRecorder
+    ) async -> ExplorerViewModel {
+        let database = ExplorerDatabase(profileID: "profile-a", name: "tenant_a")
+        let table = ExplorerTable(database: database, name: "users")
+        let snapshot = ExplorerTableSnapshot(
+            table: table,
+            columns: [
+                ExplorerColumn(name: "id", type: "BIGINT", isNullable: false, isPrimaryKey: true, columnKey: "PRI"),
+                ExplorerColumn(name: "email", type: "VARCHAR(255)", isNullable: false)
+            ],
+            rows: [["7", "old@example.test"]],
+            offset: 0,
+            hasMore: false
+        )
+        var operations = GeneratedExplorerClient.Operations(
+            profiles: { [] },
+            save: { _ in throw ExplorerClientError.bindingsUnavailable },
+            delete: { _ in },
+            test: { _ in },
+            searchDatabases: { _, _, _ in .init(items: [], hasMore: false) },
+            resolveDatabase: { _, _ in nil },
+            tables: { _, _ in .init(items: [], hasMore: false) },
+            browse: { _, _, _ in snapshot },
+            browseInSession: { _, _, _, _ in snapshot },
+            updateCell: { _, sessionID, command in cellRecorder.record(sessionID: sessionID, command: command) },
+            deleteRows: { _, sessionID, command in
+                deleteRecorder.record(sessionID: sessionID, command: command)
+                return 1
+            }
+        )
+        operations.previewCellUpdate = { _, _, command in
+            "UPDATE `tenant_a`.`users` SET `\(command.targetColumn)` = '...' WHERE `id` = '7'"
+        }
+        operations.previewRowDelete = { _, _, command in
+            command.rows.map { _ in "DELETE FROM `tenant_a`.`users` WHERE `id` = '7'" }
+        }
+        let viewModel = ExplorerViewModel(client: GeneratedExplorerClient(operations: operations))
+        viewModel.select(table: table)
+        await settle()
+        return viewModel
+    }
+
+    func testCellUpdateConfirmationShowsSQLAndWritesOnlyOnConfirm() async {
+        let cellRecorder = CellUpdateRecorder()
+        let viewModel = await makeWriteConfirmationViewModel(cellRecorder: cellRecorder, deleteRecorder: RowDeleteRecorder())
+
+        await viewModel.requestCellUpdateConfirmation(row: 0, column: 1, newValue: "new@example.test")
+        XCTAssertEqual(
+            viewModel.pendingWriteConfirmation?.statements,
+            ["UPDATE `tenant_a`.`users` SET `email` = '...' WHERE `id` = '7'"]
+        )
+        XCTAssertNil(cellRecorder.command, "Preview must not write")
+
+        let didWrite = await viewModel.confirmPendingWrite()
+        XCTAssertTrue(didWrite)
+        XCTAssertNil(viewModel.pendingWriteConfirmation)
+        XCTAssertEqual(cellRecorder.command?.newValue, "new@example.test")
+    }
+
+    func testWriteConfirmationCancelWritesNothing() async {
+        let cellRecorder = CellUpdateRecorder()
+        let deleteRecorder = RowDeleteRecorder()
+        let viewModel = await makeWriteConfirmationViewModel(cellRecorder: cellRecorder, deleteRecorder: deleteRecorder)
+
+        await viewModel.requestRowDeleteConfirmation(IndexSet(integer: 0))
+        XCTAssertEqual(viewModel.pendingWriteConfirmation?.statements.count, 1)
+        viewModel.cancelPendingWrite()
+        XCTAssertNil(viewModel.pendingWriteConfirmation)
+        let didWrite = await viewModel.confirmPendingWrite()
+        XCTAssertFalse(didWrite)
+        XCTAssertNil(deleteRecorder.command)
+        XCTAssertNil(cellRecorder.command)
+    }
+
+    func testRowDeleteConfirmationDeletesOnConfirm() async {
+        let deleteRecorder = RowDeleteRecorder()
+        let viewModel = await makeWriteConfirmationViewModel(cellRecorder: CellUpdateRecorder(), deleteRecorder: deleteRecorder)
+
+        await viewModel.requestRowDeleteConfirmation(IndexSet(integer: 0))
+        let didWrite = await viewModel.confirmPendingWrite()
+        XCTAssertTrue(didWrite)
+        XCTAssertEqual(deleteRecorder.command, ExplorerRowDelete(rows: [[ExplorerPrimaryKeyValue(column: "id", value: "7")]]))
+    }
+
     func testFullCellReadUsesPrimaryKeyAndReturnsCompleteValue() async throws {
         let database = ExplorerDatabase(profileID: "profile-a", name: "tenant_a")
         let table = ExplorerTable(database: database, name: "users")

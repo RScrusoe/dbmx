@@ -247,4 +247,24 @@ final class TabSwitchTests: XCTestCase {
             }
         }
     }
+
+    /// A cached tab switch must stay bounded in view-model publishes so a
+    /// switch never regresses into per-field publish storms.
+    func testTabSwitchPublishCountStaysBounded() async {
+        let client = TabSwitchFakeClient()
+        let viewModel = ExplorerViewModel(client: client)
+        let tabs = await makeTwoTabs(viewModel: viewModel, client: client)
+        await settle()
+
+        var publishes = 0
+        var cancellables = Set<AnyCancellable>()
+        viewModel.objectWillChange.sink { publishes += 1 }.store(in: &cancellables)
+        viewModel.activateContext(tabs.first)
+        await settle()
+        cancellables.removeAll()
+
+        print("TAB_SWITCH_PUBLISHES=\(publishes)")
+        // Old value was 20 before the publish-guard optimization.
+        XCTAssertLessThanOrEqual(publishes, 9)
+    }
 }

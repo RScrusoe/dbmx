@@ -54,10 +54,18 @@ pub const MAX_QUERY_TEXT_CHARACTERS: usize = 32_768;
 /// Ad-hoc queries reuse the browse page bound so one result page can never
 /// exhaust memory.
 pub const MAX_QUERY_ROWS: u32 = MAX_PAGE_ROWS;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default connect timeout, used when a [`ConnectionConfig`] does not carry
+/// an explicit override.
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u32 = 10;
+/// Default page/general query timeout, used when a [`ConnectionConfig`] does
+/// not carry an explicit override.
+pub const DEFAULT_QUERY_TIMEOUT_SECS: u32 = 60;
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
-const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
-const EXPLICIT_SORT_QUERY_TIMEOUT: Duration = Duration::from_secs(60);
+// Drops pool connections that sat idle for this long before the MySQL
+// server's own `wait_timeout` kills them from underneath us, so acquiring a
+// connection never races a server-side close. No ping is added to the hot
+// path; this only prunes idle connections between borrows.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(240);
 /// Above this optimizer estimate an exact `COUNT(*)` is not attempted: on a
 /// large `InnoDB` table the scan cost is measured in seconds, and the browse
 /// footer must never make the user wait for a number.
@@ -221,6 +229,8 @@ pub enum ConnectorError {
     CellDecode,
     #[error("query is not a supported single read statement")]
     InvalidQuery,
+    #[error("write statement affected {actual} rows; expected {expected}")]
+    RowCountMismatch { expected: u64, actual: u64 },
 }
 
 /// Minimal explorer interface, allowing callers to inject a fake in tests.
@@ -369,6 +379,7 @@ pub struct MySqlExplorer {
     pool: MySqlPool,
     access_mode: AccessMode,
     diagnostics: std::sync::Arc<DiagnosticsRecorder>,
+    query_timeout: Duration,
 }
 
 impl MySqlExplorer {
@@ -429,14 +440,25 @@ impl MySqlExplorer {
             // Pin the session clock so TIMESTAMP values arrive as
             // deterministic UTC regardless of server defaults.
             .timezone(Some("+00:00".to_string()));
+        let connect_timeout = Duration::from_secs(u64::from(
+            config
+                .connect_timeout_secs
+                .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS),
+        ));
+        let query_timeout = Duration::from_secs(u64::from(
+            config
+                .query_timeout_secs
+                .unwrap_or(DEFAULT_QUERY_TIMEOUT_SECS),
+        ));
         let pool_options = MySqlPoolOptions::new()
             .max_connections(4)
             .min_connections(2)
             .acquire_timeout(ACQUIRE_TIMEOUT)
             .test_before_acquire(false)
+            .idle_timeout(Some(POOL_IDLE_TIMEOUT))
             .max_lifetime(Some(POOL_MAX_LIFETIME));
         let pool =
-            match tokio::time::timeout(CONNECT_TIMEOUT, pool_options.connect_with(options)).await {
+            match tokio::time::timeout(connect_timeout, pool_options.connect_with(options)).await {
                 Ok(Ok(pool)) => pool,
                 Ok(Err(error)) => {
                     tracing::error!(
@@ -476,6 +498,7 @@ impl MySqlExplorer {
             pool,
             access_mode: config.access_mode,
             diagnostics,
+            query_timeout,
         })
     }
 
@@ -486,6 +509,7 @@ impl MySqlExplorer {
             pool,
             access_mode: AccessMode::ReadWrite,
             diagnostics: std::sync::Arc::new(DiagnosticsRecorder::new()),
+            query_timeout: Duration::from_secs(u64::from(DEFAULT_QUERY_TIMEOUT_SECS)),
         }
     }
 
@@ -496,6 +520,7 @@ impl MySqlExplorer {
             pool,
             access_mode,
             diagnostics: std::sync::Arc::new(DiagnosticsRecorder::new()),
+            query_timeout: Duration::from_secs(u64::from(DEFAULT_QUERY_TIMEOUT_SECS)),
         }
     }
 
@@ -629,7 +654,14 @@ impl MySqlExplorer {
     ) -> Result<Vec<String>, ConnectorError> {
         validate_identifier(database, "database")?;
         validate_identifier(table, "table")?;
-        fetch_primary_key_columns(&self.pool, database, table, &self.diagnostics).await
+        fetch_primary_key_columns(
+            &self.pool,
+            database,
+            table,
+            &self.diagnostics,
+            self.query_timeout,
+        )
+        .await
     }
 
     /// Fetches one bounded table metadata snapshot without loading table rows.
@@ -666,7 +698,7 @@ impl MySqlExplorer {
             self.diagnostics.set_parameters(span, [database, table]);
         }
         let index_rows = tokio::time::timeout(
-            QUERY_TIMEOUT,
+            self.query_timeout,
             sqlx::query_as::<_, (String, String, i64, String, u32, Option<i64>)>(index_sql)
                 .bind(database)
                 .bind(table)
@@ -713,7 +745,7 @@ impl MySqlExplorer {
             self.diagnostics.set_parameters(span, [database, table]);
         }
         let row = tokio::time::timeout(
-            QUERY_TIMEOUT,
+            self.query_timeout,
             sqlx::query_as::<_, TableStatsRow>(stats_sql)
                 .bind(database)
                 .bind(table)
@@ -753,7 +785,7 @@ impl DatabaseExplorer for MySqlExplorer {
             .diagnostics
             .begin_statement("test connection", None, None, sql, 0);
         let result = tokio::time::timeout(
-            QUERY_TIMEOUT,
+            self.query_timeout,
             sqlx::query_scalar::<_, i32>(sql).fetch_one(&self.pool),
         )
         .await
@@ -787,7 +819,7 @@ impl DatabaseExplorer for MySqlExplorer {
             0,
         );
         let result = tokio::time::timeout(
-            QUERY_TIMEOUT,
+            self.query_timeout,
             sqlx::query_as::<_, (String, String)>(&query).fetch_one(&self.pool),
         )
         .await
@@ -824,7 +856,7 @@ impl DatabaseExplorer for MySqlExplorer {
         validate_identifier(database, "database")?;
         validate_query_request(request)?;
         let acquire_started = Instant::now();
-        let mut connection = tokio::time::timeout(QUERY_TIMEOUT, self.pool.acquire())
+        let mut connection = tokio::time::timeout(self.query_timeout, self.pool.acquire())
             .await
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "acquire connection",
@@ -846,7 +878,7 @@ impl DatabaseExplorer for MySqlExplorer {
             0,
         );
         let use_result = tokio::time::timeout(
-            QUERY_TIMEOUT,
+            self.query_timeout,
             sqlx::raw_sql(&use_database).execute(&mut *connection),
         )
         .await
@@ -874,7 +906,7 @@ impl DatabaseExplorer for MySqlExplorer {
             0,
         );
         let statement_result =
-            tokio::time::timeout(QUERY_TIMEOUT, (&mut *connection).prepare(&request.sql))
+            tokio::time::timeout(self.query_timeout, (&mut *connection).prepare(&request.sql))
                 .await
                 .map_err(|_| ConnectorError::OperationTimedOut {
                     operation: "prepare query",
@@ -929,7 +961,7 @@ impl DatabaseExplorer for MySqlExplorer {
         let run_span =
             self.diagnostics
                 .begin_statement("run query", Some(database), None, &request.sql, 0);
-        let run_result = tokio::time::timeout(QUERY_TIMEOUT, collect)
+        let run_result = tokio::time::timeout(self.query_timeout, collect)
             .await
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "run query",
@@ -1013,7 +1045,7 @@ impl DatabaseExplorer for MySqlExplorer {
             values.push(fetch_limit.to_string());
             self.diagnostics.set_parameters(enabled_span, values);
         }
-        let names = tokio::time::timeout(QUERY_TIMEOUT, names)
+        let names = tokio::time::timeout(self.query_timeout, names)
             .await
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "list databases",
@@ -1051,7 +1083,7 @@ impl DatabaseExplorer for MySqlExplorer {
             self.diagnostics.set_parameters(enabled_span, [database]);
         }
         let result = tokio::time::timeout(
-            QUERY_TIMEOUT,
+            self.query_timeout,
             sqlx::query_scalar::<_, String>(sql)
                 .bind(database)
                 .fetch_optional(&self.pool),
@@ -1087,7 +1119,7 @@ impl DatabaseExplorer for MySqlExplorer {
                 .set_parameters(enabled_span, [database, limit_value.as_str()]);
         }
         let tables = tokio::time::timeout(
-            QUERY_TIMEOUT,
+            self.query_timeout,
             sqlx::query_scalar::<_, String>(sql)
                 .bind(database)
                 .bind(i64::from(MAX_LIST_RESULTS.saturating_add(1)))
@@ -1137,7 +1169,7 @@ impl DatabaseExplorer for MySqlExplorer {
                 .set_parameters(enabled_span, [database, table]);
         }
         let result = tokio::time::timeout(
-            QUERY_TIMEOUT,
+            self.query_timeout,
             sqlx::query_as::<_, (String, String, String, String, String)>(sql)
                 .bind(database)
                 .bind(table)
@@ -1174,7 +1206,7 @@ impl DatabaseExplorer for MySqlExplorer {
         validate_identifier(table, "table")?;
         validate_page_request(request)?;
         let acquire_started = Instant::now();
-        let mut connection = tokio::time::timeout(QUERY_TIMEOUT, self.pool.acquire())
+        let mut connection = tokio::time::timeout(self.query_timeout, self.pool.acquire())
             .await
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "acquire connection",
@@ -1198,7 +1230,7 @@ impl DatabaseExplorer for MySqlExplorer {
                 .set_parameters(enabled_span, [database, table]);
         }
         let columns = tokio::time::timeout(
-            QUERY_TIMEOUT,
+            self.query_timeout,
             sqlx::query_as::<_, (String, String, String, String, String)>(sql)
                 .bind(database)
                 .bind(table)
@@ -1237,6 +1269,7 @@ impl DatabaseExplorer for MySqlExplorer {
                 metadata_query_count: 1,
             },
             &self.diagnostics,
+            self.query_timeout,
         )
         .await
     }
@@ -1252,7 +1285,7 @@ impl DatabaseExplorer for MySqlExplorer {
         validate_identifier(table, "table")?;
         validate_page_request(request)?;
         let acquire_started = Instant::now();
-        let mut connection = tokio::time::timeout(QUERY_TIMEOUT, self.pool.acquire())
+        let mut connection = tokio::time::timeout(self.query_timeout, self.pool.acquire())
             .await
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "acquire connection",
@@ -1274,6 +1307,7 @@ impl DatabaseExplorer for MySqlExplorer {
                 metadata_query_count: 0,
             },
             &self.diagnostics,
+            self.query_timeout,
         )
         .await
     }
@@ -1375,7 +1409,7 @@ impl DatabaseExplorer for MySqlExplorer {
             );
             self.diagnostics.set_parameters(enabled_span, values);
         }
-        let result = tokio::time::timeout(QUERY_TIMEOUT, query.execute(&self.pool))
+        let result = tokio::time::timeout(self.query_timeout, query.execute(&self.pool))
             .await
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "update table cell",
@@ -1440,7 +1474,7 @@ impl DatabaseExplorer for MySqlExplorer {
                     .map(|key| key.value.as_str()),
             );
         }
-        let row = tokio::time::timeout(QUERY_TIMEOUT, statement.fetch_optional(&self.pool))
+        let row = tokio::time::timeout(self.query_timeout, statement.fetch_optional(&self.pool))
             .await
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "read table cell",
@@ -1490,49 +1524,44 @@ impl DatabaseExplorer for MySqlExplorer {
     ) -> Result<u64, ConnectorError> {
         guard_row_delete(self.access_mode, database, table, request)?;
 
-        let query_plan =
-            build_row_delete_query(database, table, columns, primary_key_columns, request)?;
-
-        let mut query = sqlx::query(&query_plan.sql);
-        for row in &request.rows {
-            for primary_key in row {
-                query = query.bind(primary_key.value.as_str());
+        let plans =
+            build_row_delete_statements(database, table, columns, primary_key_columns, request)?;
+        let operation = "delete table rows";
+        let map_db = |_| ConnectorError::DatabaseOperation { operation };
+        let transaction = async {
+            let mut transaction = self.pool.begin().await.map_err(map_db)?;
+            for (plan, row) in plans.iter().zip(&request.rows) {
+                let mut query = sqlx::query(&plan.sql);
+                for primary_key in row {
+                    query = query.bind(primary_key.value.as_str());
+                }
+                let mut span = self.diagnostics.begin_statement(
+                    operation,
+                    Some(database),
+                    Some(table),
+                    &plan.sql,
+                    row.len(),
+                );
+                if let Some(enabled_span) = span.as_mut() {
+                    self.diagnostics
+                        .set_parameters(enabled_span, row.iter().map(|key| key.value.as_str()));
+                }
+                let result = query.execute(&mut *transaction).await.map_err(map_db);
+                let result = complete_diagnostic(&self.diagnostics, span, result, |result| {
+                    DiagnosticDetails {
+                        rows: Some(result.rows_affected()),
+                        ..DiagnosticDetails::default()
+                    }
+                })?;
+                // Dropping the transaction on this early return rolls it back.
+                require_single_row_affected(result.rows_affected())?;
             }
-        }
-        let bound_value_count: usize = request.rows.iter().map(Vec::len).sum();
-        let mut span = self.diagnostics.begin_statement(
-            "delete table rows",
-            Some(database),
-            Some(table),
-            &query_plan.sql,
-            bound_value_count,
-        );
-        if let Some(enabled_span) = span.as_mut() {
-            let values: Vec<String> = request
-                .rows
-                .iter()
-                .flatten()
-                .map(|key| key.value.clone())
-                .collect();
-            self.diagnostics.set_parameters(enabled_span, values);
-        }
-        let result = tokio::time::timeout(QUERY_TIMEOUT, query.execute(&self.pool))
+            transaction.commit().await.map_err(map_db)?;
+            Ok::<u64, ConnectorError>(plans.len() as u64)
+        };
+        tokio::time::timeout(self.query_timeout, transaction)
             .await
-            .map_err(|_| ConnectorError::OperationTimedOut {
-                operation: "delete table rows",
-            })
-            .and_then(|result| {
-                result.map_err(|_| ConnectorError::DatabaseOperation {
-                    operation: "delete table rows",
-                })
-            });
-        let result = complete_diagnostic(&self.diagnostics, span, result, |result| {
-            DiagnosticDetails {
-                rows: Some(result.rows_affected()),
-                ..DiagnosticDetails::default()
-            }
-        })?;
-        Ok(result.rows_affected())
+            .map_err(|_| ConnectorError::OperationTimedOut { operation })?
     }
 }
 
@@ -1541,6 +1570,7 @@ async fn fetch_primary_key_columns(
     database: &str,
     table: &str,
     diagnostics: &DiagnosticsRecorder,
+    query_timeout: Duration,
 ) -> Result<Vec<String>, ConnectorError> {
     let sql = "SELECT CAST(column_name AS CHAR) \
              FROM information_schema.statistics \
@@ -1552,7 +1582,7 @@ async fn fetch_primary_key_columns(
         diagnostics.set_parameters(enabled_span, [database, table]);
     }
     let columns = tokio::time::timeout(
-        QUERY_TIMEOUT,
+        query_timeout,
         sqlx::query_scalar::<_, String>(sql)
             .bind(database)
             .bind(table)
@@ -1592,6 +1622,7 @@ struct FetchedMetadataTiming {
 /// Runs the row query and decode step shared by [`MySqlExplorer::fetch_page`]
 /// and [`MySqlExplorer::fetch_page_with_columns`]; the two differ only in how
 /// `columns` and `timing` were obtained.
+#[allow(clippy::too_many_arguments)]
 async fn fetch_page_rows(
     connection: &mut PoolConnection<MySql>,
     database: &str,
@@ -1600,6 +1631,7 @@ async fn fetch_page_rows(
     request: &TableBrowseRequest,
     timing: FetchedMetadataTiming,
     diagnostics: &DiagnosticsRecorder,
+    query_timeout: Duration,
 ) -> Result<TablePage, ConnectorError> {
     validate_visible_columns(&columns)?;
     let projections = preview_projections(&columns);
@@ -1652,12 +1684,13 @@ async fn fetch_page_rows(
         }
         Ok::<(Vec<Vec<TableCellValue>>, bool), ConnectorError>((rows, has_more))
     };
-    let query_result = tokio::time::timeout(table_page_query_timeout(request), collect)
-        .await
-        .map_err(|_| ConnectorError::OperationTimedOut {
-            operation: "fetch table page",
-        })
-        .and_then(|result| result);
+    let query_result =
+        tokio::time::timeout(table_page_query_timeout(request, query_timeout), collect)
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "fetch table page",
+            })
+            .and_then(|result| result);
     let (mut rows, has_more) =
         complete_diagnostic(diagnostics, statement, query_result, |(rows, _)| {
             DiagnosticDetails {
@@ -1732,6 +1765,7 @@ const fn diagnostic_error_kind(error: &ConnectorError) -> &'static str {
         ConnectorError::TableHasNoPrimaryKey => "table_has_no_primary_key",
         ConnectorError::CellDecode => "cell_decode",
         ConnectorError::InvalidQuery => "invalid_query",
+        ConnectorError::RowCountMismatch { .. } => "row_count_mismatch",
     }
 }
 
@@ -2099,12 +2133,11 @@ fn resolve_effective_sort(
     heuristic_default_sort(columns)
 }
 
-fn table_page_query_timeout(request: &TableBrowseRequest) -> Duration {
-    if request.sort.is_some() {
-        EXPLICIT_SORT_QUERY_TIMEOUT
-    } else {
-        QUERY_TIMEOUT
-    }
+fn table_page_query_timeout(_request: &TableBrowseRequest, query_timeout: Duration) -> Duration {
+    // Sorted and unsorted page fetches share one configurable budget; the
+    // request is kept as a parameter so callers can add a distinct sorted
+    // budget later without changing this function's shape.
+    query_timeout
 }
 
 fn validate_visible_columns(columns: &[ColumnDescription]) -> Result<(), ConnectorError> {
@@ -3245,33 +3278,144 @@ fn build_cell_read_query(
     })
 }
 
-fn build_row_delete_query(
+/// One `DELETE` per row so each statement can be held to exactly one
+/// affected row inside the surrounding transaction.
+fn build_row_delete_statements(
     database: &str,
     table: &str,
     columns: &[ColumnDescription],
     primary_key_columns: &[String],
     request: &RowDeleteRequest,
-) -> Result<CellUpdateQueryPlan, ConnectorError> {
+) -> Result<Vec<CellUpdateQueryPlan>, ConnectorError> {
     validate_identifier(database, "database")?;
     validate_identifier(table, "table")?;
     validate_row_delete_request(request)?;
-    let predicates = request
+    request
         .rows
         .iter()
         .map(|row| {
-            cell_primary_key_predicates(columns, primary_key_columns, row)
-                .map(|predicate| format!("({predicate})"))
+            let predicates = cell_primary_key_predicates(columns, primary_key_columns, row)?;
+            Ok(CellUpdateQueryPlan {
+                sql: format!(
+                    "DELETE FROM {}.{} WHERE {}",
+                    quote_identifier(database),
+                    quote_identifier(table),
+                    predicates
+                ),
+            })
         })
-        .collect::<Result<Vec<_>, ConnectorError>>()?
-        .join(" OR ");
-    Ok(CellUpdateQueryPlan {
-        sql: format!(
-            "DELETE FROM {}.{} WHERE {}",
-            quote_identifier(database),
-            quote_identifier(table),
-            predicates
-        ),
-    })
+        .collect()
+}
+
+fn require_single_row_affected(actual: u64) -> Result<(), ConnectorError> {
+    if actual == 1 {
+        Ok(())
+    } else {
+        Err(ConnectorError::RowCountMismatch {
+            expected: 1,
+            actual,
+        })
+    }
+}
+
+/// Renders the exact executed statement for user confirmation. Built from the
+/// same plan and bind order the executor uses so the preview cannot drift.
+///
+/// # Errors
+/// Returns the same validation errors the executor would for this request.
+pub fn preview_cell_update_sql(
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    primary_key_columns: &[String],
+    request: &CellUpdateRequest,
+) -> Result<String, ConnectorError> {
+    validate_cell_update_request(request)?;
+    let plan = build_cell_update_query(database, table, columns, primary_key_columns, request)?;
+    let mut params = vec![request.new_value.as_deref()];
+    params.extend(
+        request
+            .primary_key_values
+            .iter()
+            .map(|key| Some(key.value.as_str())),
+    );
+    render_statement_preview(&plan.sql, &params).ok_or(ConnectorError::InvalidCellUpdate)
+}
+
+/// Renders one previewed `DELETE` per row, in execution order.
+///
+/// # Errors
+/// Returns the same validation errors the executor would for this request.
+pub fn preview_row_delete_sql(
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    primary_key_columns: &[String],
+    request: &RowDeleteRequest,
+) -> Result<Vec<String>, ConnectorError> {
+    build_row_delete_statements(database, table, columns, primary_key_columns, request)?
+        .iter()
+        .zip(&request.rows)
+        .map(|(plan, row)| {
+            let params: Vec<Option<&str>> =
+                row.iter().map(|key| Some(key.value.as_str())).collect();
+            render_statement_preview(&plan.sql, &params).ok_or(ConnectorError::InvalidRowDelete)
+        })
+        .collect()
+}
+
+/// Substitutes `?` placeholders outside backtick-quoted identifiers. Returns
+/// `None` when the placeholder and parameter counts disagree.
+fn render_statement_preview(sql: &str, params: &[Option<&str>]) -> Option<String> {
+    let mut rendered = String::with_capacity(sql.len());
+    let mut remaining = params.iter();
+    let mut in_identifier = false;
+    for character in sql.chars() {
+        match character {
+            '`' => {
+                in_identifier = !in_identifier;
+                rendered.push(character);
+            }
+            '?' if !in_identifier => rendered.push_str(&sql_literal(*remaining.next()?)),
+            _ => rendered.push(character),
+        }
+    }
+    remaining.next().is_none().then_some(rendered)
+}
+
+/// Values containing control characters are rendered as hex literals so the
+/// preview shows the exact bytes rather than invisible characters.
+fn sql_literal(value: Option<&str>) -> String {
+    let Some(value) = value else {
+        return "NULL".to_owned();
+    };
+    if value
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        let mut literal = String::from("X'");
+        for byte in value.bytes() {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            literal.push(char::from(HEX[usize::from(byte >> 4)]));
+            literal.push(char::from(HEX[usize::from(byte & 0x0F)]));
+        }
+        literal.push('\'');
+        return literal;
+    }
+    let mut literal = String::with_capacity(value.len() + 2);
+    literal.push('\'');
+    for c in value.chars() {
+        match c {
+            '\'' => literal.push_str("''"),
+            '\\' => literal.push_str("\\\\"),
+            '\n' => literal.push_str("\\n"),
+            '\r' => literal.push_str("\\r"),
+            '\t' => literal.push_str("\\t"),
+            _ => literal.push(c),
+        }
+    }
+    literal.push('\'');
+    literal
 }
 
 fn validate_identifier(value: &str, kind: &'static str) -> Result<(), ConnectorError> {
@@ -3319,13 +3463,15 @@ mod tests {
     use super::{
         bounded_bytes_preview, bounded_text_preview, build_cell_read_query,
         build_cell_update_query, build_create_table_sql_query, build_page_query,
-        build_row_delete_query, group_index_rows, guard_row_delete, mysql_column_kind,
-        preview_projections, projection_for_column, quote_identifier, render_page_sql,
-        validate_bound, validate_cell_read_request, validate_cell_update_request,
-        validate_page_request, validate_query_request, validate_query_statement,
-        validate_row_delete_request, validate_visible_columns, ColumnDescription, ConnectorError,
-        DatabaseExplorer, MySqlExplorer, ALLOWED_PAGE_ROWS, COUNT_QUERY_TIMEOUT,
-        EXACT_COUNT_ROW_LIMIT, MAX_PAGE_ROWS, MAX_QUERY_ROWS, MAX_ROW_DELETE_COUNT,
+        build_row_delete_statements, group_index_rows, guard_row_delete, mysql_column_kind,
+        preview_cell_update_sql, preview_projections, preview_row_delete_sql,
+        projection_for_column, quote_identifier, render_page_sql, render_statement_preview,
+        require_single_row_affected, sql_literal, validate_bound, validate_cell_read_request,
+        validate_cell_update_request, validate_page_request, validate_query_request,
+        validate_query_statement, validate_row_delete_request, validate_visible_columns,
+        ColumnDescription, ConnectorError, DatabaseExplorer, MySqlExplorer, ALLOWED_PAGE_ROWS,
+        COUNT_QUERY_TIMEOUT, EXACT_COUNT_ROW_LIMIT, MAX_PAGE_ROWS, MAX_QUERY_ROWS,
+        MAX_ROW_DELETE_COUNT,
     };
 
     fn query_request(sql: &str) -> my_dbms_domain::QueryRequest {
@@ -3568,6 +3714,8 @@ mod tests {
             password: std::env::var("MYSQL_TEST_PASSWORD").unwrap_or_default(),
             access_mode: AccessMode::ReadOnly,
             tls_mode: TlsMode::Disabled,
+            connect_timeout_secs: None,
+            query_timeout_secs: None,
         };
         let explorer = MySqlExplorer::connect(&config)
             .await
@@ -3636,6 +3784,8 @@ mod tests {
             password: std::env::var("MYSQL_TEST_PASSWORD").unwrap_or_default(),
             access_mode: AccessMode::ReadOnly,
             tls_mode: TlsMode::Disabled,
+            connect_timeout_secs: None,
+            query_timeout_secs: None,
         };
         let explorer = MySqlExplorer::connect(&config)
             .await
@@ -4160,21 +4310,132 @@ mod tests {
     }
 
     #[test]
-    fn row_delete_query_joins_row_predicates_with_or_and_quotes_identifiers() {
+    fn row_delete_builds_one_parameterized_statement_per_row() {
         let request = RowDeleteRequest {
             rows: vec![
                 vec![primary_key("id", "7' OR 1=1")],
                 vec![primary_key("id", "9")],
             ],
         };
-        let plan =
-            build_row_delete_query("tenant", "people", &columns(), &["id".to_owned()], &request)
-                .expect("valid row delete should build");
+        let plans = build_row_delete_statements(
+            "tenant",
+            "people",
+            &columns(),
+            &["id".to_owned()],
+            &request,
+        )
+        .expect("valid row delete should build");
+        assert_eq!(plans.len(), 2);
+        for plan in &plans {
+            assert_eq!(plan.sql, "DELETE FROM `tenant`.`people` WHERE `id` = ?");
+        }
+    }
+
+    #[test]
+    fn preview_row_delete_quotes_literals_per_row() {
+        let request = RowDeleteRequest {
+            rows: vec![
+                vec![primary_key("id", "7' OR 1=1")],
+                vec![primary_key("id", "9")],
+            ],
+        };
         assert_eq!(
-            plan.sql,
-            "DELETE FROM `tenant`.`people` WHERE (`id` = ?) OR (`id` = ?)"
+            preview_row_delete_sql("tenant", "people", &columns(), &["id".to_owned()], &request),
+            Ok(vec![
+                "DELETE FROM `tenant`.`people` WHERE `id` = '7'' OR 1=1'".to_owned(),
+                "DELETE FROM `tenant`.`people` WHERE `id` = '9'".to_owned(),
+            ])
         );
-        assert!(!plan.sql.contains("7' OR 1=1"));
+    }
+
+    #[test]
+    fn preview_cell_update_renders_null_escapes_and_question_mark_identifiers() {
+        let mut cols = columns();
+        cols.push(keyed_column("why?", ""));
+        let request = CellUpdateRequest {
+            target_column: "why?".to_owned(),
+            primary_key_values: vec![primary_key("id", "5")],
+            new_value: None,
+        };
+        assert_eq!(
+            preview_cell_update_sql("tenant", "people", &cols, &["id".to_owned()], &request),
+            Ok("UPDATE `tenant`.`people` SET `why?` = NULL WHERE `id` = '5'".to_owned())
+        );
+        let request = CellUpdateRequest {
+            new_value: Some("a'b\\c\nd?".to_owned()),
+            ..request
+        };
+        assert_eq!(
+            preview_cell_update_sql("tenant", "people", &cols, &["id".to_owned()], &request),
+            Ok(
+                "UPDATE `tenant`.`people` SET `why?` = 'a''b\\\\c\\nd?' WHERE `id` = '5'"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn preview_renders_binary_values_as_hex_literals() {
+        assert_eq!(sql_literal(Some("a\u{0}\u{1}")), "X'610001'");
+        assert_eq!(sql_literal(None), "NULL");
+        assert_eq!(render_statement_preview("? ?", &[Some("x")]), None);
+        assert_eq!(render_statement_preview("?", &[Some("x"), None]), None);
+    }
+
+    #[test]
+    fn preview_cell_update_uses_composite_primary_key_in_declared_order() {
+        let composite = vec![
+            keyed_column("tenant_id", "PRI"),
+            keyed_column("id", "PRI"),
+            keyed_column("note", ""),
+        ];
+        let request = CellUpdateRequest {
+            target_column: "note".to_owned(),
+            primary_key_values: vec![primary_key("tenant_id", "7"), primary_key("id", "9")],
+            new_value: Some("hi".to_owned()),
+        };
+        assert_eq!(
+            preview_cell_update_sql(
+                "tenant",
+                "people",
+                &composite,
+                &["tenant_id".to_owned(), "id".to_owned()],
+                &request
+            ),
+            Ok(
+                "UPDATE `tenant`.`people` SET `note` = 'hi' WHERE `tenant_id` = '7' AND `id` = '9'"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn preview_rejects_tables_without_a_primary_key() {
+        let no_pk = vec![keyed_column("id", ""), keyed_column("note", "")];
+        let request = CellUpdateRequest {
+            target_column: "note".to_owned(),
+            primary_key_values: vec![primary_key("id", "1")],
+            new_value: None,
+        };
+        assert!(preview_cell_update_sql("tenant", "people", &no_pk, &[], &request).is_err());
+        let delete = RowDeleteRequest {
+            rows: vec![vec![primary_key("id", "1")]],
+        };
+        assert!(preview_row_delete_sql("tenant", "people", &no_pk, &[], &delete).is_err());
+    }
+
+    #[test]
+    fn row_count_guard_accepts_only_exactly_one_row() {
+        assert_eq!(require_single_row_affected(1), Ok(()));
+        for actual in [0, 2] {
+            assert_eq!(
+                require_single_row_affected(actual),
+                Err(ConnectorError::RowCountMismatch {
+                    expected: 1,
+                    actual
+                })
+            );
+        }
     }
 
     #[test]
@@ -4183,7 +4444,13 @@ mod tests {
             rows: vec![vec![primary_key("other", "7")]],
         };
         assert!(matches!(
-            build_row_delete_query("tenant", "people", &columns(), &["id".to_owned()], &request),
+            build_row_delete_statements(
+                "tenant",
+                "people",
+                &columns(),
+                &["id".to_owned()],
+                &request
+            ),
             Err(ConnectorError::InvalidCellUpdate)
         ));
         assert!(validate_row_delete_request(&request).is_ok());
@@ -5140,8 +5407,9 @@ mod tests {
 
     #[test]
     fn table_page_query_timeout_is_sixty_seconds_for_sorted_and_unsorted_queries() {
+        let configured = Duration::from_secs(60);
         assert_eq!(
-            super::table_page_query_timeout(&request(25)),
+            super::table_page_query_timeout(&request(25), configured),
             Duration::from_secs(60)
         );
 
@@ -5151,18 +5419,56 @@ mod tests {
             direction: SortDirection::Descending,
         });
         assert_eq!(
-            super::table_page_query_timeout(&explicit),
+            super::table_page_query_timeout(&explicit, configured),
             Duration::from_secs(60)
         );
 
         let mut defaulted = request(25);
         defaulted.default_sort = explicit.sort;
         assert_eq!(
-            super::table_page_query_timeout(&defaulted),
+            super::table_page_query_timeout(&defaulted, configured),
             Duration::from_secs(60)
         );
 
         assert_eq!(COUNT_QUERY_TIMEOUT, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn default_connect_and_query_timeout_constants_preserve_previous_hardcoded_values() {
+        assert_eq!(super::DEFAULT_CONNECT_TIMEOUT_SECS, 10);
+        assert_eq!(super::DEFAULT_QUERY_TIMEOUT_SECS, 60);
+    }
+
+    #[test]
+    fn table_page_query_timeout_uses_the_configured_duration_for_sorted_and_unsorted() {
+        let custom = Duration::from_secs(17);
+        assert_eq!(
+            super::table_page_query_timeout(&request(25), custom),
+            custom
+        );
+
+        let mut sorted = request(25);
+        sorted.sort = Some(TableSort {
+            column: "id".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        assert_eq!(super::table_page_query_timeout(&sorted, custom), custom);
+    }
+
+    #[test]
+    fn connection_config_defaults_timeouts_to_none_meaning_connector_defaults_apply() {
+        let config = ConnectionConfig {
+            host: "db.example.test".into(),
+            port: 3306,
+            username: "person".into(),
+            password: "super-secret".into(),
+            access_mode: AccessMode::ReadWrite,
+            tls_mode: TlsMode::Required,
+            connect_timeout_secs: None,
+            query_timeout_secs: None,
+        };
+        assert_eq!(config.connect_timeout_secs, None);
+        assert_eq!(config.query_timeout_secs, None);
     }
 
     #[test]
@@ -5174,6 +5480,8 @@ mod tests {
             password: "super-secret".into(),
             access_mode: AccessMode::ReadWrite,
             tls_mode: TlsMode::Required,
+            connect_timeout_secs: None,
+            query_timeout_secs: None,
         };
         assert!(!format!("{config:?}").contains("super-secret"));
         assert!(!format!(
@@ -5232,6 +5540,8 @@ mod tests {
             password: std::env::var("MYSQL_TEST_PASSWORD").unwrap_or_default(),
             access_mode: AccessMode::ReadOnly,
             tls_mode: TlsMode::Disabled,
+            connect_timeout_secs: None,
+            query_timeout_secs: None,
         };
         let explorer = MySqlExplorer::connect(&config)
             .await

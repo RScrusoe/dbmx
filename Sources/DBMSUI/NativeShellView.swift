@@ -61,43 +61,59 @@ private struct CompleteExportNotice: Identifiable {
     let message: String
 }
 
-private struct PendingRowDeletion: Identifiable {
-    let id = UUID()
-    let rows: IndexSet
-}
-
-/// Isolated in its own `ViewModifier` so the destructive-confirm dialog's
-/// closures don't add to `NativeShellView.body`'s already-large modifier
-/// chain, which pushes the type checker past its time budget.
-private struct RowDeletionConfirmationModifier: ViewModifier {
-    @Binding var isPresented: Bool
-    @Binding var pendingRowDeletion: PendingRowDeletion?
-    let viewModel: ExplorerViewModel
+/// Isolated in its own `ViewModifier` so the confirmation sheet's closures
+/// don't add to `NativeShellView.body`'s already-large modifier chain, which
+/// pushes the type checker past its time budget.
+private struct WriteConfirmationModifier: ViewModifier {
+    @ObservedObject var viewModel: ExplorerViewModel
 
     func body(content: Content) -> some View {
-        content.confirmationDialog(
-            "Delete Rows",
-            isPresented: $isPresented,
-            titleVisibility: .visible,
-            presenting: pendingRowDeletion
-        ) { pending in
-            Button("Delete \(pending.rows.count == 1 ? "1 Row" : "\(pending.rows.count) Rows")", role: .destructive) {
-                let rows = pending.rows
-                pendingRowDeletion = nil
-                Task { @MainActor in
-                    _ = await viewModel.deleteRows(rows)
-                }
-            }
-            Button("Cancel", role: .cancel) {
-                pendingRowDeletion = nil
-            }
-        } message: { pending in
-            Text(
-                pending.rows.count == 1
-                    ? "This permanently deletes 1 row from the database. This cannot be undone."
-                    : "This permanently deletes \(pending.rows.count) rows from the database. This cannot be undone."
+        content.sheet(item: Binding(
+            get: { viewModel.pendingWriteConfirmation },
+            set: { if $0 == nil { viewModel.cancelPendingWrite() } }
+        )) { pending in
+            WriteConfirmationSheet(
+                pending: pending,
+                onConfirm: { Task { @MainActor in await viewModel.confirmPendingWrite() } },
+                onCancel: { viewModel.cancelPendingWrite() }
             )
         }
+    }
+}
+
+/// Shows the exact SQL, rendered by the engine from the plan it executes.
+private struct WriteConfirmationSheet: View {
+    let pending: PendingWriteConfirmation
+    let onConfirm: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(pending.title).font(.headline)
+            Text("The following SQL will run against \(pending.table.database.name).\(pending.table.name):")
+                .foregroundStyle(.secondary)
+            ScrollView {
+                Text(pending.statements.map { $0 + ";" }.joined(separator: "\n"))
+                    .font(.system(.body, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+            }
+            .frame(minHeight: 80, maxHeight: 320)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+            Text(pending.expectedRowsSummary).font(.callout).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: onCancel)
+                    .keyboardShortcut(.cancelAction)
+                Button("Confirm", role: .destructive, action: onConfirm)
+                    .keyboardShortcut(.defaultAction)
+                    .accessibilityIdentifier("write-confirmation-confirm")
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 520, idealWidth: 640, maxWidth: 820)
+        .accessibilityIdentifier("write-confirmation-sheet")
     }
 }
 
@@ -145,8 +161,30 @@ private struct AccessModeBadge: View {
     }
 }
 
+/// Compact tab label: the table name (or the full context title when no
+/// table is selected yet) stands alone as the primary text, with the
+/// profile/database path demoted to a tooltip so the tab strip stays narrow
+/// with many tabs open — matching Safari/Xcode-style tab density.
+struct ContextTabLabel: Equatable {
+    let primary: String
+    /// Full "profile · database › table" string shown as the hover tooltip;
+    /// nil when it would just repeat `primary` (e.g. no table selected yet).
+    let tooltip: String?
+
+    static func resolve(fullTitle: String) -> ContextTabLabel {
+        if let separatorRange = fullTitle.range(of: "› ") {
+            let tableName = String(fullTitle[separatorRange.upperBound...])
+            return ContextTabLabel(primary: tableName, tooltip: fullTitle)
+        }
+        return ContextTabLabel(primary: fullTitle, tooltip: nil)
+    }
+}
+
 private struct ContextTabItem: View {
-    let title: String
+    static let maxWidth: CGFloat = 176
+    static let minWidth: CGFloat = 84
+
+    let label: ContextTabLabel
     let isActive: Bool
     let isDropTarget: Bool
     let onSelect: () -> Void
@@ -155,20 +193,20 @@ private struct ContextTabItem: View {
     @State private var isHovered = false
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             Image(systemName: "rectangle.on.rectangle")
                 .font(.caption2)
                 .foregroundStyle(isActive ? Theme.accent : Color.secondary)
-            Text(title)
-                .font(.subheadline.weight(isActive ? .medium : .regular))
+            Text(label.primary)
+                .font(.caption.weight(isActive ? .medium : .regular))
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .help(title)
+                .layoutPriority(1)
 
             Button(action: onClose) {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.semibold))
-                    .frame(width: 16, height: 16)
+                    .frame(width: 14, height: 14)
                     .background(
                         isHovered ? Color.primary.opacity(0.1) : .clear,
                         in: Circle()
@@ -177,10 +215,12 @@ private struct ContextTabItem: View {
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
             .opacity(isActive || isHovered ? 0.9 : 0)
-            .accessibilityLabel("Close \(title)")
+            .accessibilityLabel("Close \(label.primary)")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .help(label.tooltip ?? label.primary)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .frame(minWidth: Self.minWidth, maxWidth: Self.maxWidth, alignment: .leading)
         .background(
             isActive ? Theme.accentWash : (isHovered ? Theme.hoverFill : .clear),
             in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
@@ -329,8 +369,6 @@ public struct NativeShellView: View {
     @State private var largeTableExportEstimate: UInt64 = 0
     @State private var createTableSQLNotice: CompleteExportNotice?
     @State private var cellEditNotice: CompleteExportNotice?
-    @State private var pendingRowDeletion: PendingRowDeletion?
-    @State private var isRowDeletionConfirmationPresented = false
     /// Cell value inspectors retained per tab. Only the active tab's entry is
     /// presented, as an overlay inside that tab's detail container, so the tab
     /// strip stays interactive and switching tabs never closes a modal.
@@ -540,11 +578,7 @@ public struct NativeShellView: View {
                 cellEditNotice = CompleteExportNotice(title: "Cell edit failed", message: message)
             }
         }
-        .modifier(RowDeletionConfirmationModifier(
-            isPresented: $isRowDeletionConfirmationPresented,
-            pendingRowDeletion: $pendingRowDeletion,
-            viewModel: viewModel
-        ))
+        .modifier(WriteConfirmationModifier(viewModel: viewModel))
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             guard !viewModel.isWindowVisible else { return }
             viewModel.isWindowVisible = true
@@ -610,7 +644,7 @@ public struct NativeShellView: View {
                 HStack(spacing: 4) {
                     ForEach(viewModel.contexts) { context in
                         ContextTabItem(
-                            title: context.title(profiles: viewModel.profiles),
+                            label: .resolve(fullTitle: context.title(profiles: viewModel.profiles)),
                             isActive: context.id == viewModel.activeContextID,
                             isDropTarget: targetedContextID == context.id,
                             onSelect: {
@@ -1405,7 +1439,7 @@ public struct NativeShellView: View {
                     cellInspectors.removeValue(forKey: editor.contextID)
                     viewModel.isCellEditorPresentedForAutoRefresh = false
                     Task { @MainActor in
-                        _ = await viewModel.updateCell(row: editor.row, column: editor.column, newValue: value)
+                        await viewModel.requestCellUpdateConfirmation(row: editor.row, column: editor.column, newValue: value)
                     }
                 },
                 onCancel: {
@@ -2486,8 +2520,7 @@ public struct NativeShellView: View {
                 to: menu,
                 title: rowsToDelete.count == 1 ? "Delete Row" : "Delete \(rowsToDelete.count) Rows",
                 action: {
-                    self.pendingRowDeletion = PendingRowDeletion(rows: rowsToDelete)
-                    self.isRowDeletionConfirmationPresented = true
+                    Task { @MainActor in await self.viewModel.requestRowDeleteConfirmation(rowsToDelete) }
                 }
             )
         }
@@ -3188,31 +3221,40 @@ struct DatabaseChooserView: View {
     private func databaseList(normalDatabases: [ExplorerDatabase]) -> some View {
         // Database rows are controls, not selection-only list rows. This keeps
         // mouse and trackpad activation identical to Return.
-        List {
-            if !viewModel.recentDatabases.isEmpty {
-                Section("Recently Used") {
-                    ForEach(viewModel.recentDatabases) { database in
-                        databaseRow(database)
+        ScrollViewReader { proxy in
+            List {
+                if !viewModel.recentDatabases.isEmpty {
+                    Section("Recently Used") {
+                        ForEach(viewModel.recentDatabases) { database in
+                            databaseRow(database)
+                        }
+                    }
+                }
+                if !normalDatabases.isEmpty {
+                    Section("All Databases") {
+                        ForEach(normalDatabases) { database in
+                            databaseRow(database)
+                        }
                     }
                 }
             }
-            if !normalDatabases.isEmpty {
-                Section("All Databases") {
-                    ForEach(normalDatabases) { database in
-                        databaseRow(database)
-                    }
-                }
+            .listStyle(.inset)
+            .focusable()
+            .focused($focusedRegion, equals: .list)
+            .onKeyPress(.return) {
+                guard focusedRegion == .list else { return .ignored }
+                commitHighlightedDatabase()
+                return .handled
             }
+            .onChange(of: highlightedDatabaseID) { _, newValue in
+                // Keyboard moves must bring the highlighted row into view;
+                // the row buttons below never claim focus themselves, so
+                // this is the only path that keeps the highlight visible.
+                guard let newValue else { return }
+                proxy.scrollTo(newValue, anchor: .center)
+            }
+            .accessibilityIdentifier("database-list")
         }
-        .listStyle(.inset)
-        .focusable()
-        .focused($focusedRegion, equals: .list)
-        .onKeyPress(.return) {
-            guard focusedRegion == .list else { return .ignored }
-            commitHighlightedDatabase()
-            return .handled
-        }
-        .accessibilityIdentifier("database-list")
     }
 
     private func databaseRow(_ database: ExplorerDatabase) -> some View {
@@ -3232,6 +3274,11 @@ struct DatabaseChooserView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        // Rows are click targets only; keyboard focus must stay on the list
+        // container so its own arrow key moved the highlight exactly once
+        // instead of racing AppKit's per-row focus traversal.
+        .focusEffectDisabled()
+        .focusable(false)
         .background(
             highlightedDatabaseID == database.id
                 ? Theme.selectionSoft

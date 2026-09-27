@@ -20,8 +20,9 @@ use my_dbms_connectors::{
         DiagnosticSnapshot as ConnectorDiagnosticSnapshot,
         DiagnosticStats as ConnectorDiagnosticStats, DiagnosticsRecorder,
     },
-    render_page_sql, ColumnDescription, ConnectorError, DatabaseExplorer, MySqlExplorer,
-    TableCellValue, TableIndexDescription, TableOverview, TablePage, TableStats, MAX_LIST_RESULTS,
+    preview_cell_update_sql, preview_row_delete_sql, render_page_sql, ColumnDescription,
+    ConnectorError, DatabaseExplorer, MySqlExplorer, TableCellValue, TableIndexDescription,
+    TableOverview, TablePage, TableStats, MAX_LIST_RESULTS,
 };
 use my_dbms_domain::{
     AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
@@ -238,6 +239,10 @@ pub fn test_draft_connection(input: ConnectionProfileInput) -> Result<(), Explor
         password: input.password,
         access_mode: profile.access_mode(),
         tls_mode: profile.tls_mode(),
+        // No persistent store is opened on this draft path, so the draft
+        // test always uses the connector's built-in defaults.
+        connect_timeout_secs: None,
+        query_timeout_secs: None,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -681,6 +686,10 @@ pub enum ExplorerError {
     InvalidQuery,
     #[error("query result could not be decoded")]
     QueryDecode,
+    #[error("a write did not affect exactly one row; nothing was changed")]
+    RowCountMismatch,
+    #[error("connection timeout must be between 1 and 600 seconds")]
+    InvalidConnectionTimeout,
 }
 
 /// Stateful native engine for the profile editor and table explorer.
@@ -1244,6 +1253,52 @@ impl ExplorerEngine {
             .map_err(|_| ExplorerError::Persistence)
     }
 
+    /// Reads the durable connect timeout override in seconds, or `None` when
+    /// unset (the connector then applies its own default).
+    pub fn read_connect_timeout_secs(&self) -> Result<Option<u32>, ExplorerError> {
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        store
+            .settings()
+            .read_connect_timeout_secs()
+            .map_err(|_| ExplorerError::InvalidConnectionTimeout)
+    }
+
+    /// Writes the durable connect timeout override in seconds.
+    ///
+    /// # Errors
+    /// Returns [`ExplorerError::InvalidConnectionTimeout`] when `seconds` is
+    /// outside 1-600.
+    pub fn write_connect_timeout_secs(&self, seconds: u32) -> Result<(), ExplorerError> {
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        store
+            .settings()
+            .write_connect_timeout_secs(seconds)
+            .map_err(|_| ExplorerError::InvalidConnectionTimeout)
+    }
+
+    /// Reads the durable page/general query timeout override in seconds, or
+    /// `None` when unset (the connector then applies its own default).
+    pub fn read_query_timeout_secs(&self) -> Result<Option<u32>, ExplorerError> {
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        store
+            .settings()
+            .read_query_timeout_secs()
+            .map_err(|_| ExplorerError::InvalidConnectionTimeout)
+    }
+
+    /// Writes the durable page/general query timeout override in seconds.
+    ///
+    /// # Errors
+    /// Returns [`ExplorerError::InvalidConnectionTimeout`] when `seconds` is
+    /// outside 1-600.
+    pub fn write_query_timeout_secs(&self, seconds: u32) -> Result<(), ExplorerError> {
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        store
+            .settings()
+            .write_query_timeout_secs(seconds)
+            .map_err(|_| ExplorerError::InvalidConnectionTimeout)
+    }
+
     /// Records one session-restore summary (tab count plus restore duration).
     /// Called once per restore completion from a fire-and-forget task, never
     /// on the browse or startup-first-paint path. The event buffers in memory
@@ -1402,18 +1457,23 @@ impl ExplorerEngine {
             source = "input",
             default_database_present
         );
-        let password = if input.replace_saved_password {
-            input.password
-        } else {
+        let (password, connect_timeout_secs, query_timeout_secs) = {
             let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-            store
-                .credentials()
-                .read(&CredentialProfileId::new(&input.id))
-                .map_err(|_| ExplorerError::Persistence)?
-                .ok_or(ExplorerError::ProfileNotFound)?
-                .credential()
-                .expose()
-                .to_owned()
+            let password = if input.replace_saved_password {
+                input.password
+            } else {
+                store
+                    .credentials()
+                    .read(&CredentialProfileId::new(&input.id))
+                    .map_err(|_| ExplorerError::Persistence)?
+                    .ok_or(ExplorerError::ProfileNotFound)?
+                    .credential()
+                    .expose()
+                    .to_owned()
+            };
+            let connect_timeout_secs = store.settings().read_connect_timeout_secs().unwrap_or(None);
+            let query_timeout_secs = store.settings().read_query_timeout_secs().unwrap_or(None);
+            (password, connect_timeout_secs, query_timeout_secs)
         };
         let config = ConnectionConfig {
             host: profile.host().to_owned(),
@@ -1422,6 +1482,8 @@ impl ExplorerEngine {
             password,
             access_mode: profile.access_mode(),
             tls_mode: profile.tls_mode(),
+            connect_timeout_secs,
+            query_timeout_secs,
         };
         let default_database = profile.default_database().map(ToOwned::to_owned);
         let result = self.runtime.block_on(async {
@@ -2285,6 +2347,7 @@ impl ExplorerEngine {
                     true,
                     page.effective_sort.as_ref(),
                     None,
+                    Some(elapsed_ms_u64(cache_started)),
                 ));
                 return Ok(shared_page_for_known_schema(page, known_schema_generation));
             }
@@ -2307,39 +2370,38 @@ impl ExplorerEngine {
             .lock()
             .map_err(|_| ExplorerError::Initialization)?
             .prior_input(&key);
-        let result = match self.fetch_browse_page(&profile_id, &database, &table, input.clone()) {
-            Ok(record) => {
-                let shared = Arc::new(record);
-                let evictions = self
-                    .table_sessions
-                    .lock()
-                    .map_err(|_| ExplorerError::Initialization)?
-                    .insert(key, input.clone(), Arc::clone(&shared));
-                self.record_browse_miss(
-                    &profile_id,
-                    &database,
-                    &table,
-                    &input,
-                    refresh,
-                    prior.as_ref(),
-                    &shared,
+        let fetched = self.fetch_browse_page(&profile_id, &database, &table, input.clone());
+        let result = fetched.and_then(|record| {
+            let shared = Arc::new(record);
+            let evictions = self
+                .table_sessions
+                .lock()
+                .map_err(|_| ExplorerError::Initialization)?
+                .insert(key, input.clone(), Arc::clone(&shared));
+            self.record_browse_miss(
+                &profile_id,
+                &database,
+                &table,
+                &input,
+                refresh,
+                prior.as_ref(),
+                &shared,
+                elapsed_ms_u64(started),
+            );
+            if evictions > 0 {
+                self.diagnostics.record_signal(
+                    "table_page_cache",
+                    Some(&database),
+                    Some(&table),
+                    ConnectorDiagnosticOutcome::Success,
+                    ConnectorDiagnosticDetails {
+                        cache_state: Some(ConnectorDiagnosticCacheState::Eviction),
+                        ..ConnectorDiagnosticDetails::default()
+                    },
                 );
-                if evictions > 0 {
-                    self.diagnostics.record_signal(
-                        "table_page_cache",
-                        Some(&database),
-                        Some(&table),
-                        ConnectorDiagnosticOutcome::Success,
-                        ConnectorDiagnosticDetails {
-                            cache_state: Some(ConnectorDiagnosticCacheState::Eviction),
-                            ..ConnectorDiagnosticDetails::default()
-                        },
-                    );
-                }
-                Ok(shared)
             }
-            Err(error) => Err(error),
-        };
+            Ok(shared)
+        });
         let result = result.map(|page| shared_page_for_known_schema(page, known_schema_generation));
         log_table_page_result(&result, started);
         result
@@ -2361,6 +2423,7 @@ impl ExplorerEngine {
             database: database.clone(),
             table: table.clone(),
         };
+        let restore_started = Instant::now();
         let restored = self
             .table_sessions
             .lock()
@@ -2369,6 +2432,7 @@ impl ExplorerEngine {
         let observed = now_unix_seconds();
         let mut event = UsageEvent::minimal(observed, UsageEventKind::SessionRestore);
         event.cache_hit = Some(restored.is_some());
+        event.duration_ms = Some(elapsed_ms_u64(restore_started));
         event.database_name = Some(database);
         event.table_name = Some(table);
         self.buffer_usage(BufferedUsageEvent {
@@ -2611,6 +2675,75 @@ impl ExplorerEngine {
             .remove_table(&profile_id, &database, &table);
         Ok(deleted)
     }
+
+    /// Renders the exact UPDATE `update_cell` would execute, with safely
+    /// quoted literals, for the confirmation sheet. Read-only profiles are
+    /// rejected just like the write itself.
+    pub fn preview_cell_update(
+        &self,
+        session_id: String,
+        profile_id: String,
+        database: String,
+        table: String,
+        input: CellUpdateInput,
+    ) -> Result<String, ExplorerError> {
+        validate_session_id(&session_id)?;
+        validate_profile_id(&profile_id)?;
+        if self.profile_access_mode(&profile_id)? == AccessMode::ReadOnly {
+            return Err(ExplorerError::ReadOnly);
+        }
+        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+        let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+        let primary_keys = self.primary_keys_for_table(
+            &profile_id,
+            &database,
+            &table,
+            &explorer,
+            map_cell_update_error,
+        )?;
+        preview_cell_update_sql(
+            &database,
+            &table,
+            columns.as_slice(),
+            primary_keys.as_slice(),
+            &cell_update_request(input),
+        )
+        .map_err(|error| map_cell_update_error(&error))
+    }
+
+    /// Renders the exact per-row DELETE statements `delete_rows` would
+    /// execute, in order, with safely quoted literals.
+    pub fn preview_row_delete(
+        &self,
+        session_id: String,
+        profile_id: String,
+        database: String,
+        table: String,
+        input: RowDeleteInput,
+    ) -> Result<Vec<String>, ExplorerError> {
+        validate_session_id(&session_id)?;
+        validate_profile_id(&profile_id)?;
+        if self.profile_access_mode(&profile_id)? == AccessMode::ReadOnly {
+            return Err(ExplorerError::ReadOnly);
+        }
+        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+        let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+        let primary_keys = self.primary_keys_for_table(
+            &profile_id,
+            &database,
+            &table,
+            &explorer,
+            map_row_delete_error,
+        )?;
+        preview_row_delete_sql(
+            &database,
+            &table,
+            columns.as_slice(),
+            primary_keys.as_slice(),
+            &row_delete_request(input),
+        )
+        .map_err(|error| map_row_delete_error(&error))
+    }
 }
 
 impl ExplorerEngine {
@@ -2786,6 +2919,8 @@ impl ExplorerEngine {
             .read(&CredentialProfileId::new(profile_id))
             .map_err(|_| ExplorerError::Persistence)?
             .ok_or(ExplorerError::ProfileNotFound)?;
+        let connect_timeout_secs = store.settings().read_connect_timeout_secs().unwrap_or(None);
+        let query_timeout_secs = store.settings().read_query_timeout_secs().unwrap_or(None);
         Ok(ConnectionConfig {
             host: profile.host().to_owned(),
             port: profile.port(),
@@ -2793,6 +2928,8 @@ impl ExplorerEngine {
             password: credential.credential().expose().to_owned(),
             access_mode: profile.access_mode(),
             tls_mode: profile.tls_mode(),
+            connect_timeout_secs,
+            query_timeout_secs,
         })
     }
 
@@ -3435,12 +3572,19 @@ impl ExplorerEngine {
         refresh: bool,
         prior: Option<&TableBrowseInput>,
         page: &TablePageRecord,
+        duration_ms: u64,
     ) {
         for kind in usage_transition_kinds(prior, input) {
             let observed = now_unix_seconds();
             let mut transition = UsageEvent::minimal(observed, kind);
             transition.database_name = Some(database.to_owned());
             transition.table_name = Some(table.to_owned());
+            transition.duration_ms = Some(duration_ms);
+            if kind == UsageEventKind::FilterApply {
+                transition.filter_count =
+                    Some(u32::try_from(input.filters.len()).unwrap_or(u32::MAX));
+                transition.filter_summary = Some(filter_summary_json(&input.filters));
+            }
             self.buffer_usage(BufferedUsageEvent {
                 event: transition,
                 profile_id: Some(profile_id.to_owned()),
@@ -3456,6 +3600,7 @@ impl ExplorerEngine {
             false,
             page.effective_sort.as_ref(),
             sql_text,
+            Some(duration_ms),
         ));
     }
 
@@ -3472,6 +3617,7 @@ impl ExplorerEngine {
         cache_hit: bool,
         effective_sort: Option<&TableSortInput>,
         sql_text: Option<String>,
+        duration_ms: Option<u64>,
     ) -> BufferedUsageEvent {
         let page_size = browse_page_size_value(input.page_size);
         BufferedUsageEvent {
@@ -3485,7 +3631,7 @@ impl ExplorerEngine {
                 refresh: Some(refresh),
                 cache_hit: Some(cache_hit),
                 tab_count: None,
-                duration_ms: None,
+                duration_ms,
                 profile_name: None,
                 database_name: Some(database.to_owned()),
                 table_name: Some(table.to_owned()),
@@ -3973,6 +4119,13 @@ fn push_escaped_json(target: &mut String, value: &str) {
 
 /// Summarizes committed filters as JSON column/operator descriptors with a
 /// has-value bit. Values are deliberately never read here.
+/// Whole milliseconds since `started`, clamped to the usage schema's bound.
+fn elapsed_ms_u64(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+        .min(3_600_000)
+}
+
 fn filter_summary_json(filters: &[TableFilterInput]) -> String {
     let mut summary = String::from("[");
     for (index, filter) in filters.iter().enumerate() {
@@ -4390,6 +4543,7 @@ fn map_row_delete_error(error: &ConnectorError) -> ExplorerError {
         | ConnectorError::TableHasNoPrimaryKey
         | ConnectorError::BoundExceeded { .. }
         | ConnectorError::InvalidIdentifier { .. } => ExplorerError::InvalidRowDelete,
+        ConnectorError::RowCountMismatch { .. } => ExplorerError::RowCountMismatch,
         _ => ExplorerError::Explorer,
     }
 }
@@ -4564,6 +4718,8 @@ const fn explorer_error_kind(error: &ExplorerError) -> &'static str {
         ExplorerError::InvalidRowDelete => "invalid_row_delete",
         ExplorerError::InvalidQuery => "invalid_query",
         ExplorerError::QueryDecode => "query_decode",
+        ExplorerError::RowCountMismatch => "row_count_mismatch",
+        ExplorerError::InvalidConnectionTimeout => "invalid_connection_timeout",
     }
 }
 
@@ -7869,6 +8025,32 @@ mod tests {
     }
 
     #[test]
+    fn session_restore_usage_records_duration() {
+        let (_directory, engine) = open_usage_engine();
+        engine
+            .restore_table_session(
+                "tab-1".to_owned(),
+                "profile-1".to_owned(),
+                "tenant_a".to_owned(),
+                "events".to_owned(),
+            )
+            .expect("restore should succeed");
+        let buffer = engine
+            .usage_buffer
+            .lock()
+            .expect("usage buffer should unlock");
+        let event = &buffer.back().expect("restore event").event;
+        assert_eq!(event.kind, UsageEventKind::SessionRestore);
+        assert_eq!(event.cache_hit, Some(false));
+        assert!(event.duration_ms.is_some());
+    }
+
+    #[test]
+    fn elapsed_ms_is_clamped_to_usage_schema_bound() {
+        assert!(super::elapsed_ms_u64(std::time::Instant::now()) <= 3_600_000);
+    }
+
+    #[test]
     fn usage_flush_on_saver_resolves_names_and_keeps_secrets_out() {
         let (_directory, engine) = open_usage_engine();
         let secret = "s3cret-value";
@@ -7903,6 +8085,7 @@ mod tests {
             false,
             None,
             None,
+            Some(42),
         );
         engine.buffer_usage(event);
         engine
@@ -7919,6 +8102,7 @@ mod tests {
         assert_eq!(events.len(), 1);
         let stored = &events[0];
         assert_eq!(stored.kind, UsageEventKind::BrowsePage);
+        assert_eq!(stored.duration_ms, Some(42));
         assert_eq!(stored.profile_name.as_deref(), Some("analytics-ro"));
         assert_eq!(stored.database_name.as_deref(), Some("tenant_a"));
         assert_eq!(stored.table_name.as_deref(), Some("events"));

@@ -330,6 +330,24 @@ final class EngineClientTests: XCTestCase {
         XCTAssertFalse(draft.replaceSavedPassword)
     }
 
+    func testEditingProfileCarriesForwardItsAccessModeForTheFormToDisplayAndChange() {
+        let readOnlyProfile = ExplorerProfile(
+            id: "profile-b",
+            name: "Stage",
+            host: "127.0.0.1",
+            port: 3306,
+            username: "reader",
+            accessMode: .readOnly,
+            tlsMode: .preferred
+        )
+
+        var draft = ExplorerProfileDraft(profile: readOnlyProfile)
+        XCTAssertEqual(draft.accessMode, .readOnly)
+
+        draft.accessMode = .readWrite
+        XCTAssertEqual(draft.accessMode, .readWrite)
+    }
+
     func testCatalogCacheStoresOneFullDatabaseCatalogPerProfile() {
         var cache = ExplorerCatalogCache()
         let expected = ExplorerCatalogResult(

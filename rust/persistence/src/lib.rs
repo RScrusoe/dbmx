@@ -75,6 +75,10 @@ pub enum PersistenceError {
     InvalidDefaultPageSize,
     #[error("default sort is invalid")]
     InvalidDefaultSort,
+    #[error("connect timeout must be between {MIN_CONNECTION_TIMEOUT_SECS} and {MAX_CONNECTION_TIMEOUT_SECS} seconds")]
+    InvalidConnectTimeout,
+    #[error("query timeout must be between {MIN_CONNECTION_TIMEOUT_SECS} and {MAX_CONNECTION_TIMEOUT_SECS} seconds")]
+    InvalidQueryTimeout,
     #[error("table browse preference is invalid")]
     InvalidTableBrowsePreference,
     #[error("table schema cache entry is invalid")]
@@ -489,6 +493,14 @@ fn validate_migrations(migrations: &[Migration]) -> Result<(), PersistenceError>
     Ok(())
 }
 
+fn validate_connection_timeout_secs(seconds: u32) -> Result<(), ()> {
+    if (MIN_CONNECTION_TIMEOUT_SECS..=MAX_CONNECTION_TIMEOUT_SECS).contains(&seconds) {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
 /// A non-secret settings key. Feature repositories should define their own types.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct SettingKey(String);
@@ -518,6 +530,17 @@ impl SettingValue {
 
 const DEFAULT_PAGE_SIZE_SETTING_KEY: &str = "browse.default_page_size";
 const DEFAULT_SORT_SETTING_KEY: &str = "browse.default_sort";
+const CONNECT_TIMEOUT_SETTING_KEY: &str = "connection.connect_timeout_secs";
+const QUERY_TIMEOUT_SETTING_KEY: &str = "connection.query_timeout_secs";
+
+/// Inclusive lower bound accepted for the connect and query timeout settings.
+pub const MIN_CONNECTION_TIMEOUT_SECS: u32 = 1;
+/// Inclusive upper bound accepted for the connect and query timeout settings.
+pub const MAX_CONNECTION_TIMEOUT_SECS: u32 = 600;
+/// Default connect timeout applied when no override has been saved.
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u32 = 10;
+/// Default page/general query timeout applied when no override has been saved.
+pub const DEFAULT_QUERY_TIMEOUT_SECS: u32 = 60;
 
 /// Typed repository demonstrating reuse of the store without a generic ORM.
 pub struct SettingsRepository<'a> {
@@ -580,6 +603,78 @@ impl SettingsRepository<'_> {
         self.write(
             &SettingKey::new(DEFAULT_SORT_SETTING_KEY),
             &SettingValue::new(encode_default_sort(sort)),
+        )
+    }
+
+    /// Reads the durable connect timeout override, if one has been set.
+    /// Returns [`None`] when unset, meaning the caller should apply its own
+    /// default (currently [`DEFAULT_CONNECT_TIMEOUT_SECS`]).
+    ///
+    /// # Errors
+    /// Returns [`PersistenceError::InvalidConnectTimeout`] when the stored
+    /// value is out of range or unparseable, or a redacted error when the
+    /// query fails.
+    pub fn read_connect_timeout_secs(&self) -> Result<Option<u32>, PersistenceError> {
+        let Some(value) = self.read(&SettingKey::new(CONNECT_TIMEOUT_SETTING_KEY))? else {
+            return Ok(None);
+        };
+        let seconds: u32 = value
+            .as_str()
+            .parse()
+            .map_err(|_| PersistenceError::InvalidConnectTimeout)?;
+        validate_connection_timeout_secs(seconds)
+            .map_err(|()| PersistenceError::InvalidConnectTimeout)?;
+        Ok(Some(seconds))
+    }
+
+    /// Writes the durable connect timeout override.
+    ///
+    /// # Errors
+    /// Returns [`PersistenceError::InvalidConnectTimeout`] when `seconds` is
+    /// outside `[MIN_CONNECTION_TIMEOUT_SECS, MAX_CONNECTION_TIMEOUT_SECS]`,
+    /// or a redacted error when the write fails.
+    pub fn write_connect_timeout_secs(&mut self, seconds: u32) -> Result<(), PersistenceError> {
+        validate_connection_timeout_secs(seconds)
+            .map_err(|()| PersistenceError::InvalidConnectTimeout)?;
+        self.write(
+            &SettingKey::new(CONNECT_TIMEOUT_SETTING_KEY),
+            &SettingValue::new(seconds.to_string()),
+        )
+    }
+
+    /// Reads the durable page/general query timeout override, if one has
+    /// been set. Returns [`None`] when unset, meaning the caller should
+    /// apply its own default (currently [`DEFAULT_QUERY_TIMEOUT_SECS`]).
+    ///
+    /// # Errors
+    /// Returns [`PersistenceError::InvalidQueryTimeout`] when the stored
+    /// value is out of range or unparseable, or a redacted error when the
+    /// query fails.
+    pub fn read_query_timeout_secs(&self) -> Result<Option<u32>, PersistenceError> {
+        let Some(value) = self.read(&SettingKey::new(QUERY_TIMEOUT_SETTING_KEY))? else {
+            return Ok(None);
+        };
+        let seconds: u32 = value
+            .as_str()
+            .parse()
+            .map_err(|_| PersistenceError::InvalidQueryTimeout)?;
+        validate_connection_timeout_secs(seconds)
+            .map_err(|()| PersistenceError::InvalidQueryTimeout)?;
+        Ok(Some(seconds))
+    }
+
+    /// Writes the durable page/general query timeout override.
+    ///
+    /// # Errors
+    /// Returns [`PersistenceError::InvalidQueryTimeout`] when `seconds` is
+    /// outside `[MIN_CONNECTION_TIMEOUT_SECS, MAX_CONNECTION_TIMEOUT_SECS]`,
+    /// or a redacted error when the write fails.
+    pub fn write_query_timeout_secs(&mut self, seconds: u32) -> Result<(), PersistenceError> {
+        validate_connection_timeout_secs(seconds)
+            .map_err(|()| PersistenceError::InvalidQueryTimeout)?;
+        self.write(
+            &SettingKey::new(QUERY_TIMEOUT_SETTING_KEY),
+            &SettingValue::new(seconds.to_string()),
         )
     }
 
@@ -4145,6 +4240,56 @@ mod tests {
     }
 
     #[test]
+    fn connect_timeout_setting_round_trips_and_rejects_out_of_range() -> Result<(), PersistenceError>
+    {
+        let mut store = PersistentStore::open_in_memory()?;
+        assert_eq!(store.settings().read_connect_timeout_secs()?, None);
+        store.settings().write_connect_timeout_secs(30)?;
+        assert_eq!(store.settings().read_connect_timeout_secs()?, Some(30));
+        store.settings().write_connect_timeout_secs(1)?;
+        assert_eq!(store.settings().read_connect_timeout_secs()?, Some(1));
+        store.settings().write_connect_timeout_secs(600)?;
+        assert_eq!(store.settings().read_connect_timeout_secs()?, Some(600));
+        assert!(matches!(
+            store.settings().write_connect_timeout_secs(0),
+            Err(PersistenceError::InvalidConnectTimeout)
+        ));
+        assert!(matches!(
+            store.settings().write_connect_timeout_secs(601),
+            Err(PersistenceError::InvalidConnectTimeout)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn query_timeout_setting_round_trips_and_rejects_out_of_range() -> Result<(), PersistenceError>
+    {
+        let mut store = PersistentStore::open_in_memory()?;
+        assert_eq!(store.settings().read_query_timeout_secs()?, None);
+        store.settings().write_query_timeout_secs(90)?;
+        assert_eq!(store.settings().read_query_timeout_secs()?, Some(90));
+        store.settings().write_query_timeout_secs(1)?;
+        assert_eq!(store.settings().read_query_timeout_secs()?, Some(1));
+        store.settings().write_query_timeout_secs(600)?;
+        assert_eq!(store.settings().read_query_timeout_secs()?, Some(600));
+        assert!(matches!(
+            store.settings().write_query_timeout_secs(0),
+            Err(PersistenceError::InvalidQueryTimeout)
+        ));
+        assert!(matches!(
+            store.settings().write_query_timeout_secs(601),
+            Err(PersistenceError::InvalidQueryTimeout)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn connect_and_query_timeout_defaults_preserve_previous_hardcoded_values() {
+        assert_eq!(DEFAULT_CONNECT_TIMEOUT_SECS, 10);
+        assert_eq!(DEFAULT_QUERY_TIMEOUT_SECS, 60);
+    }
+
+    #[test]
     fn default_sort_setting_round_trips() -> Result<(), PersistenceError> {
         let mut store = PersistentStore::open_in_memory()?;
         assert_eq!(store.settings().read_default_sort()?, None);
@@ -5426,6 +5571,53 @@ mod tests {
             );
             assert_eq!(profile.access_mode(), AccessMode::ReadWrite);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn saving_an_edited_profile_updates_its_stored_access_mode() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile_id = ConnectionProfileId::new("stage-profile");
+        let original = ConnectionProfile::new(
+            profile_id.clone(),
+            "Stage",
+            "db.example.test",
+            3306,
+            "reader",
+            AccessMode::ReadOnly,
+            TlsMode::Preferred,
+            None,
+        );
+        store
+            .connection_profiles()
+            .save(&original, &CleartextCredential::new("secret"))?;
+        assert_eq!(
+            store
+                .connection_profiles()
+                .read(&profile_id)?
+                .map(|p| p.access_mode()),
+            Some(AccessMode::ReadOnly)
+        );
+
+        let edited = ConnectionProfile::new(
+            profile_id.clone(),
+            "Stage",
+            "db.example.test",
+            3306,
+            "reader",
+            AccessMode::ReadWrite,
+            TlsMode::Preferred,
+            None,
+        );
+        store
+            .connection_profiles()
+            .save(&edited, &CleartextCredential::new("secret"))?;
+
+        let reloaded = store.connection_profiles().read(&profile_id)?;
+        assert_eq!(
+            reloaded.map(|p| p.access_mode()),
+            Some(AccessMode::ReadWrite)
+        );
         Ok(())
     }
 

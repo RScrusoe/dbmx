@@ -12,6 +12,31 @@ public enum ExplorerLoadState<Value: Equatable>: Equatable {
     case failed(String)
 }
 
+/// A previewed grid write awaiting explicit confirmation. Each statement is
+/// expected to affect exactly one row; the engine rolls back otherwise.
+public struct PendingWriteConfirmation: Identifiable, Equatable {
+    public enum Action: Equatable {
+        case cellUpdate(row: Int, column: Int, newValue: String?)
+        case rowDelete(IndexSet)
+    }
+
+    public let id = UUID()
+    public let title: String
+    public let table: ExplorerTable
+    public let contextID: UUID
+    public let statements: [String]
+    public let action: Action
+
+    public var expectedRowsSummary: String {
+        switch action {
+        case .cellUpdate:
+            "Targets exactly 1 row by its primary key."
+        case .rowDelete:
+            "Runs in one transaction; each statement must delete exactly 1 row or everything is rolled back."
+        }
+    }
+}
+
 public enum ExplorerActionState: Equatable {
     case idle
     case working
@@ -446,6 +471,8 @@ public final class ExplorerViewModel: ObservableObject {
     @Published public private(set) var profileActionState: ExplorerActionState = .idle
     @Published public private(set) var completeTableExportState: ExplorerActionState = .idle
     @Published public private(set) var cellEditState: ExplorerActionState = .idle
+    /// Exact SQL awaiting the user's Confirm/Cancel before any grid write.
+    @Published public private(set) var pendingWriteConfirmation: PendingWriteConfirmation?
     @Published public private(set) var scratchpad = InvestigationScratchpad()
     @Published public var isScratchpadPresented = false
     /// Visual-only diff between the previous and current page when the last
@@ -1700,6 +1727,100 @@ public final class ExplorerViewModel: ObservableObject {
         }
     }
 
+    /// Prepares the exact-SQL confirmation for a cell save. Nothing is
+    /// written until `confirmPendingWrite()`; the SQL comes from Rust's
+    /// preview of the same plan the write executes.
+    public func requestCellUpdateConfirmation(row: Int, column: Int, newValue: String?) async {
+        guard let snapshot = loadedSnapshot,
+              snapshot.columns.indices.contains(column),
+              let identity = primaryKeyIdentity(in: snapshot, row: row)
+        else {
+            cellEditState = .failed("This cell cannot be targeted by primary key. Refresh the table and try again.")
+            return
+        }
+        let command = ExplorerCellUpdate(
+            targetColumn: snapshot.columns[column].name,
+            primaryKeyValues: identity,
+            newValue: newValue
+        )
+        await presentWriteConfirmation(
+            title: "Update \(command.targetColumn)",
+            action: .cellUpdate(row: row, column: column, newValue: newValue)
+        ) { client, table, sessionID in
+            [try await client.previewCellUpdate(table: table, sessionID: sessionID, command: command)]
+        }
+    }
+
+    /// Prepares the exact per-row DELETE confirmation for the given rows.
+    public func requestRowDeleteConfirmation(_ rows: IndexSet) async {
+        guard let snapshot = loadedSnapshot else { return }
+        let identities = rows.compactMap { primaryKeyIdentity(in: snapshot, row: $0) }
+        guard !identities.isEmpty, identities.count == rows.count else {
+            cellEditState = .failed("The selected rows cannot be targeted by primary key. Refresh the table and try again.")
+            return
+        }
+        let command = ExplorerRowDelete(rows: identities)
+        await presentWriteConfirmation(
+            title: rows.count == 1 ? "Delete 1 Row" : "Delete \(rows.count) Rows",
+            action: .rowDelete(rows)
+        ) { client, table, sessionID in
+            try await client.previewRowDelete(table: table, sessionID: sessionID, command: command)
+        }
+    }
+
+    /// Executes the confirmed write through the existing write path, which
+    /// re-targets by primary key and enforces the one-row-per-statement guard.
+    @discardableResult
+    public func confirmPendingWrite() async -> Bool {
+        guard let pending = pendingWriteConfirmation else { return false }
+        pendingWriteConfirmation = nil
+        guard pending.contextID == activeContextID, selectedTable == pending.table else {
+            cellEditState = .failed("The table changed before the write was confirmed. Nothing was written.")
+            return false
+        }
+        switch pending.action {
+        case let .cellUpdate(row, column, newValue):
+            return await updateCell(row: row, column: column, newValue: newValue)
+        case let .rowDelete(rows):
+            return await deleteRows(rows)
+        }
+    }
+
+    public func cancelPendingWrite() {
+        pendingWriteConfirmation = nil
+    }
+
+    private func presentWriteConfirmation(
+        title: String,
+        action: PendingWriteConfirmation.Action,
+        preview: (ExplorerClient, ExplorerTable, String) async throws -> [String]
+    ) async {
+        guard let snapshot = loadedSnapshot else { return }
+        let table = snapshot.table
+        let contextID = activeContextID
+        do {
+            let statements = try await preview(client, table, activeContext.id.uuidString)
+            guard !Task.isCancelled, contextID == activeContextID, selectedTable == table else { return }
+            pendingWriteConfirmation = PendingWriteConfirmation(
+                title: title,
+                table: table,
+                contextID: contextID,
+                statements: statements,
+                action: action
+            )
+        } catch {
+            cellEditState = .failed(message(for: error))
+        }
+    }
+
+    private func primaryKeyIdentity(in snapshot: ExplorerTableSnapshot, row: Int) -> [ExplorerPrimaryKeyValue]? {
+        guard snapshot.cells.indices.contains(row) else { return nil }
+        let identity = snapshot.columns.enumerated()
+            .filter { $0.element.isPrimaryKey }
+            .map { ExplorerPrimaryKeyValue(column: $0.element.name, value: snapshot.cells[row][$0.offset].displayText) }
+        return identity.isEmpty ? nil : identity
+    }
+
     public func firstPage() { guard let table = selectedTable else { return }; clearDiffHighlighting(); loadPage(table: table, request: browseRequest(offset: 0), refresh: false) }
     public func previousPage() {
         guard let snapshot = loadedSnapshot else { return }
@@ -2341,9 +2462,9 @@ public final class ExplorerViewModel: ObservableObject {
     /// a stale panel behind.
     private func resetRowDetailState() {
         cancelRowDetailResolution()
-        rowDetailResolvedCellValues = [:]
-        rowDetailColumnFilter = ""
-        rowDetailRowIndex = nil
+        if rowDetailResolvedCellValues != [:] { rowDetailResolvedCellValues = [:] }
+        if rowDetailColumnFilter != "" { rowDetailColumnFilter = "" }
+        if rowDetailRowIndex != nil { rowDetailRowIndex = nil }
     }
 
     // MARK: Command palette
@@ -3098,6 +3219,62 @@ public final class ExplorerViewModel: ObservableObject {
         }
     }
 
+    /// Inclusive range accepted for the connect and query timeout
+    /// preferences, matching the engine-side validation.
+    public static let connectionTimeoutRangeSeconds: ClosedRange<Int> = 1...600
+
+    /// The connect timeout shown in Settings, in seconds. Defaults to the
+    /// connector's built-in default until a stored override says otherwise.
+    @Published public private(set) var connectTimeoutSeconds: Int = 10
+    /// The page/general query timeout shown in Settings, in seconds. Defaults
+    /// to the connector's built-in default until a stored override says
+    /// otherwise.
+    @Published public private(set) var queryTimeoutSeconds: Int = 60
+    private var connectTimeoutSaveTask: Task<Void, Never>?
+    private var queryTimeoutSaveTask: Task<Void, Never>?
+
+    /// Loads the stored connect/query timeout overrides once for the
+    /// Settings pane. Missing or invalid stored values keep the default.
+    public func loadConnectionTimeoutPreferences() async {
+        if let stored = try? await client.readConnectTimeoutSeconds() {
+            connectTimeoutSeconds = stored
+        }
+        if let stored = try? await client.readQueryTimeoutSeconds() {
+            queryTimeoutSeconds = stored
+        }
+    }
+
+    /// Persists the connect timeout behind a short debounce. `seconds` is
+    /// clamped to `connectionTimeoutRangeSeconds` before it is shown or saved.
+    public func setConnectTimeoutSeconds(_ seconds: Int) {
+        let range = Self.connectionTimeoutRangeSeconds
+        let clamped = min(max(seconds, range.lowerBound), range.upperBound)
+        guard connectTimeoutSeconds != clamped else { return }
+        connectTimeoutSeconds = clamped
+        connectTimeoutSaveTask?.cancel()
+        connectTimeoutSaveTask = Task { [client] in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            try? await client.writeConnectTimeoutSeconds(clamped)
+        }
+    }
+
+    /// Persists the page/general query timeout behind a short debounce.
+    /// `seconds` is clamped to `connectionTimeoutRangeSeconds` before it is
+    /// shown or saved.
+    public func setQueryTimeoutSeconds(_ seconds: Int) {
+        let range = Self.connectionTimeoutRangeSeconds
+        let clamped = min(max(seconds, range.lowerBound), range.upperBound)
+        guard queryTimeoutSeconds != clamped else { return }
+        queryTimeoutSeconds = clamped
+        queryTimeoutSaveTask?.cancel()
+        queryTimeoutSaveTask = Task { [client] in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            try? await client.writeQueryTimeoutSeconds(clamped)
+        }
+    }
+
     /// Serializes the navigation identity of every tab. Row data, filters,
     /// sort, and page state are intentionally excluded: restored tabs always
     /// re-query fresh server data.
@@ -3137,10 +3314,14 @@ public final class ExplorerViewModel: ObservableObject {
         sessionSaveTask?.cancel()
         timestampModeSaveTask?.cancel()
         startupModeSaveTask?.cancel()
+        connectTimeoutSaveTask?.cancel()
+        queryTimeoutSaveTask?.cancel()
         await recentTablesSaveTask?.value
         await sessionSaveTask?.value
         await timestampModeSaveTask?.value
         await startupModeSaveTask?.value
+        await connectTimeoutSaveTask?.value
+        await queryTimeoutSaveTask?.value
 
         let recentTables = RecentTablesSnapshot(
             entries: recentTableNames.map { key, names in
@@ -3165,6 +3346,8 @@ public final class ExplorerViewModel: ObservableObject {
 
         try? await client.writeAppSetting(key: AppSettingKey.defaultTimestampMode, value: defaultTimestampMode.rawValue)
         try? await client.writeAppSetting(key: AppSettingKey.startupMode, value: startupMode.rawValue)
+        try? await client.writeConnectTimeoutSeconds(connectTimeoutSeconds)
+        try? await client.writeQueryTimeoutSeconds(queryTimeoutSeconds)
     }
 
     /// Restores the previous session's tabs when startup mode is `resume`
@@ -3531,7 +3714,7 @@ public final class ExplorerViewModel: ObservableObject {
         exactRowCountTask?.cancel()
         exactRowCountTask = nil
         exactCountedRowCountKey = nil
-        isResolvingExactCount = false
+        if isResolvingExactCount { isResolvingExactCount = false }
     }
 
     /// Drops any count so a stale total cannot outlive the page it described.
@@ -3664,8 +3847,8 @@ public final class ExplorerViewModel: ObservableObject {
         pageTask?.cancel()
         refreshStripGeneration &+= 1
         refreshStripShownAt = nil
-        isTableRefreshInFlight = false
-        retainedDataError = nil
+        if isTableRefreshInFlight { isTableRefreshInFlight = false }
+        if retainedDataError != nil { retainedDataError = nil }
         resetRowDetailState()
         let sessionID = activeContext.id.uuidString
         // A tab revisit already has the last page in the UI-owned retention
@@ -3763,6 +3946,9 @@ public final class ExplorerViewModel: ObservableObject {
 
                 let request = self.browseRequest(offset: 0)
                 self.lastBrowseAttempt = BrowseAttempt(table: table, request: request, refresh: false)
+                // The estimate depends only on the request, so it runs beside
+                // the page query instead of adding a serial round trip after it.
+                self.refreshRowCount(table: table, request: request)
                 let snapshot = try await client.browse(
                     table: table,
                     request: request,
@@ -3776,7 +3962,6 @@ public final class ExplorerViewModel: ObservableObject {
                 self.previousPageForDiff = (table, request, snapshot)
                 self.clearDiffHighlighting()
                 self.tableState = .loaded(snapshot)
-                self.refreshRowCount(table: table, request: request)
                 self.retainSnapshot(table: table, request: request, snapshot: snapshot)
                 if !restoredPreference {
                     self.installDefaultFilterRowIfNeeded(columns: snapshot.columns)
@@ -3821,11 +4006,11 @@ public final class ExplorerViewModel: ObservableObject {
         }
         if rebuilt.map(\.contentKey) == filterRows.map(\.contentKey) {
             if selectedFilterRowID == nil || !filterRows.contains(where: { $0.id == selectedFilterRowID }) {
-                selectedFilterRowID = autoSelectableFilterRowID
+                if selectedFilterRowID != autoSelectableFilterRowID { selectedFilterRowID = autoSelectableFilterRowID }
             }
         } else {
             filterRows = rebuilt
-            selectedFilterRowID = autoSelectableFilterRowID
+            if selectedFilterRowID != autoSelectableFilterRowID { selectedFilterRowID = autoSelectableFilterRowID }
         }
         if filterValidationMessage != nil { filterValidationMessage = nil }
         syncAutoRefreshFilterHold()
@@ -3924,7 +4109,7 @@ public final class ExplorerViewModel: ObservableObject {
     private func installDefaultFilterRowIfNeeded(columns: [ExplorerColumn]) {
         guard filterRows.isEmpty else { return }
         filterRows = defaultFilterRow(columns: columns).map { [$0] } ?? []
-        selectedFilterRowID = autoSelectableFilterRowID
+        if selectedFilterRowID != autoSelectableFilterRowID { selectedFilterRowID = autoSelectableFilterRowID }
     }
 
     /// Load/reload paths only preselect a row the user could actually apply:

@@ -38,12 +38,24 @@ public struct GeneratedExplorerClient: ExplorerClient {
         public let updateCell: @Sendable (ExplorerTable, String, ExplorerCellUpdate) async throws -> Void
         public let readCell: @Sendable (ExplorerTable, String, String, [ExplorerPrimaryKeyValue]) async throws -> String?
         public let deleteRows: @Sendable (ExplorerTable, String, ExplorerRowDelete) async throws -> UInt64
+        /// Exact-SQL previews rendered by Rust from the same plan the write
+        /// executes. Assigned after init so existing fakes need no changes.
+        public var previewCellUpdate: @Sendable (ExplorerTable, String, ExplorerCellUpdate) async throws -> String = { _, _, _ in
+            throw ExplorerClientError.bindingsUnavailable
+        }
+        public var previewRowDelete: @Sendable (ExplorerTable, String, ExplorerRowDelete) async throws -> [String] = { _, _, _ in
+            throw ExplorerClientError.bindingsUnavailable
+        }
         public let overview: @Sendable (ExplorerTable) async throws -> ExplorerTableOverview
         public let createTableSQL: @Sendable (ExplorerTable) async throws -> String
         public let executeQuery: @Sendable (String, String, String, Int) async throws -> ExplorerTableSnapshot
         public let completeSQL: @Sendable (String, String, String, Int) async throws -> [ExplorerSQLCompletion]
         public let readAppSetting: @Sendable (String) async throws -> String?
         public let writeAppSetting: @Sendable (String, String) async throws -> Void
+        public let readConnectTimeoutSeconds: @Sendable () async throws -> Int?
+        public let writeConnectTimeoutSeconds: @Sendable (Int) async throws -> Void
+        public let readQueryTimeoutSeconds: @Sendable () async throws -> Int?
+        public let writeQueryTimeoutSeconds: @Sendable (Int) async throws -> Void
         public let readTableBrowsePreference: @Sendable (String, String, String) async throws -> ExplorerTableBrowsePreference?
         public let saveTableBrowsePreference: @Sendable (String, String, String, ExplorerTableBrowsePreference) async throws -> Void
         public let recordSessionRestoreSummary: @Sendable (Int, Int) async throws -> Void
@@ -104,6 +116,10 @@ public struct GeneratedExplorerClient: ExplorerClient {
             },
             readAppSetting: @escaping @Sendable (String) async throws -> String? = { _ in nil },
             writeAppSetting: @escaping @Sendable (String, String) async throws -> Void = { _, _ in },
+            readConnectTimeoutSeconds: @escaping @Sendable () async throws -> Int? = { nil },
+            writeConnectTimeoutSeconds: @escaping @Sendable (Int) async throws -> Void = { _ in },
+            readQueryTimeoutSeconds: @escaping @Sendable () async throws -> Int? = { nil },
+            writeQueryTimeoutSeconds: @escaping @Sendable (Int) async throws -> Void = { _ in },
             readTableBrowsePreference: @escaping @Sendable (String, String, String) async throws -> ExplorerTableBrowsePreference? = { _, _, _ in nil },
             saveTableBrowsePreference: @escaping @Sendable (String, String, String, ExplorerTableBrowsePreference) async throws -> Void = { _, _, _, _ in },
             recordSessionRestoreSummary: @escaping @Sendable (Int, Int) async throws -> Void = { _, _ in },
@@ -143,6 +159,10 @@ public struct GeneratedExplorerClient: ExplorerClient {
             self.completeSQL = completeSQL
             self.readAppSetting = readAppSetting
             self.writeAppSetting = writeAppSetting
+            self.readConnectTimeoutSeconds = readConnectTimeoutSeconds
+            self.writeConnectTimeoutSeconds = writeConnectTimeoutSeconds
+            self.readQueryTimeoutSeconds = readQueryTimeoutSeconds
+            self.writeQueryTimeoutSeconds = writeQueryTimeoutSeconds
             self.readTableBrowsePreference = readTableBrowsePreference
             self.saveTableBrowsePreference = saveTableBrowsePreference
             self.recordSessionRestoreSummary = recordSessionRestoreSummary
@@ -300,6 +320,22 @@ public struct GeneratedExplorerClient: ExplorerClient {
         try await operations.deleteRows(table, sessionID, command)
     }
 
+    public func previewCellUpdate(
+        table: ExplorerTable,
+        sessionID: String,
+        command: ExplorerCellUpdate
+    ) async throws -> String {
+        try await operations.previewCellUpdate(table, sessionID, command)
+    }
+
+    public func previewRowDelete(
+        table: ExplorerTable,
+        sessionID: String,
+        command: ExplorerRowDelete
+    ) async throws -> [String] {
+        try await operations.previewRowDelete(table, sessionID, command)
+    }
+
     public func overview(table: ExplorerTable) async throws -> ExplorerTableOverview {
         try await operations.overview(table)
     }
@@ -332,6 +368,22 @@ public struct GeneratedExplorerClient: ExplorerClient {
 
     public func writeAppSetting(key: String, value: String) async throws {
         try await operations.writeAppSetting(key, value)
+    }
+
+    public func readConnectTimeoutSeconds() async throws -> Int? {
+        try await operations.readConnectTimeoutSeconds()
+    }
+
+    public func writeConnectTimeoutSeconds(_ seconds: Int) async throws {
+        try await operations.writeConnectTimeoutSeconds(seconds)
+    }
+
+    public func readQueryTimeoutSeconds() async throws -> Int? {
+        try await operations.readQueryTimeoutSeconds()
+    }
+
+    public func writeQueryTimeoutSeconds(_ seconds: Int) async throws {
+        try await operations.writeQueryTimeoutSeconds(seconds)
     }
 
     public func readTableBrowsePreference(
@@ -373,7 +425,7 @@ public extension GeneratedExplorerClient {
     static var live: Self {
 #if canImport(my_dbms_ffi)
         let holder = sharedLiveHolder
-        return Self(operations: .init(
+        var operations = Operations(
             profiles: {
                 try await holder.run { engine in
                     try engine.listProfiles().map(explorerProfile)
@@ -616,6 +668,10 @@ public extension GeneratedExplorerClient {
                         throw ExplorerClientError.validation(
                             message: "The rows could not be targeted safely. Refresh the table and try again."
                         )
+                    case .RowCountMismatch:
+                        throw ExplorerClientError.operation(
+                            message: "A row no longer matched exactly once, so the delete was rolled back. Refresh the table and try again."
+                        )
                     case .OperationTimedOut:
                         throw ExplorerClientError.operation(message: "The row delete timed out.")
                     default:
@@ -674,6 +730,22 @@ public extension GeneratedExplorerClient {
             writeAppSetting: { key, value in
                 try await holder.run { engine in try engine.writeAppSetting(key: key, value: value) }
             },
+            readConnectTimeoutSeconds: {
+                try await holder.run { engine in try engine.readConnectTimeoutSecs().map(Int.init) }
+            },
+            writeConnectTimeoutSeconds: { seconds in
+                try await holder.run { engine in
+                    try engine.writeConnectTimeoutSecs(seconds: UInt32(seconds))
+                }
+            },
+            readQueryTimeoutSeconds: {
+                try await holder.run { engine in try engine.readQueryTimeoutSecs().map(Int.init) }
+            },
+            writeQueryTimeoutSeconds: { seconds in
+                try await holder.run { engine in
+                    try engine.writeQueryTimeoutSecs(seconds: UInt32(seconds))
+                }
+            },
             readTableBrowsePreference: { profileID, database, table in
                 try await holder.run { engine in
                     try engine.readTableBrowsePreference(profileId: profileID, database: database, table: table)
@@ -705,7 +777,42 @@ public extension GeneratedExplorerClient {
                     bytesReclaimedEstimate: record.bytesReclaimedEstimate
                 )
             }
-        ))
+        )
+        operations.previewCellUpdate = { table, sessionID, command in
+            do {
+                return try await holder.run { engine in
+                    try engine.previewCellUpdate(
+                        sessionId: sessionID,
+                        profileId: table.database.profileID,
+                        database: table.database.name,
+                        table: table.name,
+                        input: cellUpdateInput(command)
+                    )
+                }
+            } catch let error as ExplorerError {
+                throw writePreviewError(error)
+            } catch {
+                throw ExplorerClientError.operation(message: "The SQL preview could not be prepared.")
+            }
+        }
+        operations.previewRowDelete = { table, sessionID, command in
+            do {
+                return try await holder.run { engine in
+                    try engine.previewRowDelete(
+                        sessionId: sessionID,
+                        profileId: table.database.profileID,
+                        database: table.database.name,
+                        table: table.name,
+                        input: rowDeleteInput(command)
+                    )
+                }
+            } catch let error as ExplorerError {
+                throw writePreviewError(error)
+            } catch {
+                throw ExplorerClientError.operation(message: "The SQL preview could not be prepared.")
+            }
+        }
+        return Self(operations: operations)
 #else
         Self(operations: .unavailable)
 #endif
@@ -737,8 +844,23 @@ func profileTestError(_ error: ExplorerError) -> ExplorerClientError {
         .operation(message: "The connection test could not be completed.")
     case .InvalidQuery:
         .operation(message: "The connection test could not be completed.")
-    case .QueryDecode:
+    case .QueryDecode, .RowCountMismatch:
         .operation(message: "The connection test could not be completed.")
+    case .InvalidConnectionTimeout:
+        .validation(message: "The connection timeout must be between 1 and 600 seconds.")
+    }
+}
+
+func writePreviewError(_ error: ExplorerError) -> ExplorerClientError {
+    switch error {
+    case .ReadOnly:
+        .readOnly
+    case .InvalidCellUpdate, .InvalidRowDelete:
+        .validation(message: "The change could not be targeted by primary key. Refresh the table and try again.")
+    case .OperationTimedOut:
+        .operation(message: "Preparing the SQL preview timed out.")
+    default:
+        .operation(message: "The SQL preview could not be prepared.")
     }
 }
 
@@ -756,8 +878,10 @@ func tableLoadError(_ error: ExplorerError) -> ExplorerClientError {
         .operation(message: "This table could not be loaded.")
     case .InvalidQuery:
         .validation(message: "The query is not a supported single read statement.")
-    case .QueryDecode:
+    case .QueryDecode, .RowCountMismatch:
         .operation(message: "This table could not be loaded.")
+    case .InvalidConnectionTimeout:
+        .validation(message: "The connection timeout must be between 1 and 600 seconds.")
     }
 }
 
@@ -775,12 +899,15 @@ func queryError(_ error: ExplorerError) -> ExplorerClientError {
         .operation(message: "The query could not be completed.")
     case .Persistence:
         .operation(message: "The cached schema needed by this query could not be read.")
-    case .InvalidProfile, .ProfileNotFound, .Initialization, .ReadOnly, .InvalidCellUpdate, .InvalidRowDelete:
+    case .InvalidProfile, .ProfileNotFound, .Initialization, .ReadOnly, .InvalidCellUpdate, .InvalidRowDelete,
+         .RowCountMismatch:
         .operation(message: "The query could not be completed.")
     case .QueryDecode:
         .validation(
             message: "The query ran, but a result value could not be decoded. Try casting unusual columns (for example CAST(col AS CHAR)) and run it again."
         )
+    case .InvalidConnectionTimeout:
+        .validation(message: "The connection timeout must be between 1 and 600 seconds.")
     }
 }
 
