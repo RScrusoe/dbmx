@@ -463,6 +463,10 @@ public final class ExplorerViewModel: ObservableObject {
     /// page is already displayed. The shell keeps the old grid visible and
     /// overlays progress instead of blanking the workspace.
     @Published public private(set) var isTableRefreshInFlight = false
+    /// Start of the current full-pane table load, if one is running. The shell
+    /// uses it to show elapsed time and the slow-load escape past the delay in
+    /// `slowLoadEscapeDelay`. Nil while a refresh keeps the old page visible.
+    @Published public private(set) var tableLoadStartedAt: Date?
     /// Failure message from a load that targeted an already-displayed page.
     /// The retained data stays installed; the shell shows a dismissible banner.
     @Published public private(set) var retainedDataError: String?
@@ -539,6 +543,28 @@ public final class ExplorerViewModel: ObservableObject {
     static let refreshStripMinimumDuration: TimeInterval = 0.35
     private var overviewTask: Task<Void, Never>?
     private var preferenceWriteTask: Task<Void, Never>?
+    /// Armed by explicit Apply/Clear/sort actions. Lands only when the kicked-off
+    /// load installs successfully within `durablePreferenceSaveThreshold`.
+    /// Cancelled, failed, timed-out, slower, and cache-hit loads never write,
+    /// so one bad Apply cannot poison every future open.
+    private var pendingPreferenceSave = false
+    /// Slow loads at or above this duration never overwrite the saved
+    /// preference. Internal test seam; production value is F-075's 5 seconds.
+    var durablePreferenceSaveThreshold: TimeInterval = 5
+    /// Slow-load escape appears in the loading pane past this delay.
+    static let slowLoadEscapeDelay: TimeInterval = 3
+    /// Kickoff time of the latest page load, for gating the pending save.
+    private var lastBrowseStartedAt: Date?
+    /// One-shot true-copy request for ⌘D duplicate; bypasses the preference
+    /// read once, then clears. A stale entry for another table is dropped.
+    private var pendingDuplicateRequest: (table: ExplorerTable, request: ExplorerTableBrowseRequest)?
+    /// One-shot bypass for "Open without saved filters". Skips the retained
+    /// probe, the session restore, and the preference read for one fresh load.
+    private var pendingBypassPreferenceTable: ExplorerTable?
+    /// Deferred durable visit recording (recents, quick/visited tables). Set
+    /// when a table becomes visible; consumed when its page installs so no
+    /// quality-of-life write shares the query's time.
+    private var pendingDurableVisit: ExplorerTable?
     private var queryTask: Task<Void, Never>?
     private var completeTableExportTask: Task<Void, Never>?
     private var pendingLargeTableExport: PendingCompleteTableExport?
@@ -826,6 +852,10 @@ public final class ExplorerViewModel: ObservableObject {
             let database = selectedDatabase
         else { return }
         let table = selectedTable
+        // F-075 true copy: the duplicate carries the source tab's exact
+        // applied request (filters, database sort, page size) into the new
+        // session namespace — even when slow. The escape UI stays available.
+        let sourceRequest = browseRequest(offset: 0)
         let context = ExplorerContextViewModel(client: client)
         context.updateProfiles(profiles)
         context.cloneContext(profileID: profileID, database: database)
@@ -834,6 +864,11 @@ public final class ExplorerViewModel: ObservableObject {
         activeContextID = context.id
         resetActiveBrowse()
         observeActiveContext()
+        if let table {
+            pendingDuplicateRequest = (table, sourceRequest)
+            // The copied view is wanted state: remember it when it loads fast.
+            pendingPreferenceSave = true
+        }
         context.recordRecentSelection(database)
         restoreActiveTable()
         Self.logger.notice("tab_duplicate count=\(self.contexts.count, privacy: .public) has_table=\(table != nil, privacy: .public)")
@@ -880,6 +915,7 @@ public final class ExplorerViewModel: ObservableObject {
         refreshStripShownAt = nil
         if isTableRefreshInFlight { isTableRefreshInFlight = false }
         if retainedDataError != nil { retainedDataError = nil }
+        clearTableLoadTimer()
         resetRowDetailState()
         if tableOverviewState != .idle { tableOverviewState = .idle }
         lastBrowseAttempt = nil
@@ -998,8 +1034,10 @@ public final class ExplorerViewModel: ObservableObject {
     /// location fresh for whichever tab showed it.
     private func noteVisibleTableChange(to table: ExplorerTable) {
         if !isRestoringSession {
-            recordRecentQuickConnect(table)
-            recordRecentVisitedTable(table)
+            // Durable visit recording waits for the page install (see
+            // `consumePendingDurableVisit`) so no quality-of-life write shares
+            // the query's time. History stays synchronous for back/forward.
+            pendingDurableVisit = table
         }
         let entry = TableHistoryEntry(contextID: activeContextID, table: table)
         if !isNavigatingTableHistory {
@@ -1212,7 +1250,6 @@ public final class ExplorerViewModel: ObservableObject {
         tableOverviewState = .idle
         activeContext.rememberSelectedTable(table)
         noteVisibleTableChange(to: table)
-        recordRecentTable(table)
         scheduleSessionSave()
         loadTableSession(table: table)
     }
@@ -1245,6 +1282,9 @@ public final class ExplorerViewModel: ObservableObject {
         if names.count > Self.maximumRecentTablesPerDatabase {
             names.removeLast(names.count - Self.maximumRecentTablesPerDatabase)
         }
+        // Deferred callers run on every install; skip the publish and the
+        // debounced write when nothing changed.
+        guard recentTableNames[key] != names else { return }
         recentTableNames[key] = names
         scheduleRecentTablesSave()
     }
@@ -1490,6 +1530,11 @@ public final class ExplorerViewModel: ObservableObject {
         refreshStripGeneration &+= 1
         refreshStripShownAt = nil
         isTableRefreshInFlight = false
+        clearTableLoadTimer()
+        // A cancelled load never earns its armed preference save, and a table
+        // that never displayed drops its deferred visit recording.
+        pendingPreferenceSave = false
+        if pendingDurableVisit == selectedTable { pendingDurableVisit = nil }
         if case .loading = tableState {
             tableState = .failed("Query cancelled.")
         }
@@ -1853,7 +1898,7 @@ public final class ExplorerViewModel: ObservableObject {
         sortScope = .database
         localSortOriginalCells = nil
         reloadFirstPage()
-        persistBrowsePreference()
+        pendingPreferenceSave = true
     }
     public func setSortDirection(_ value: ExplorerTableSortDirection) {
         guard sortDirection != value || sortScope != .database else { return }
@@ -1861,7 +1906,7 @@ public final class ExplorerViewModel: ObservableObject {
         sortScope = .database
         localSortOriginalCells = nil
         reloadFirstPage()
-        persistBrowsePreference()
+        pendingPreferenceSave = true
     }
     /// Database sort: server ORDER BY over the full filtered set. Part of the
     /// browse request, retained cache key, and durable preference.
@@ -1871,7 +1916,7 @@ public final class ExplorerViewModel: ObservableObject {
         sortScope = .database
         localSortOriginalCells = nil
         reloadFirstPage()
-        persistBrowsePreference()
+        pendingPreferenceSave = true
     }
     /// Current-page sort: ephemeral in-memory reorder of the loaded page.
     /// Issues no request and never touches the cache key or preferences.
@@ -1929,7 +1974,7 @@ public final class ExplorerViewModel: ObservableObject {
         sortDirection = .ascending
         sortScope = .database
         reloadFirstPage()
-        persistBrowsePreference()
+        pendingPreferenceSave = true
     }
     /// A confirmed edit/delete keeps the displayed rows but drops the saved
     /// original order: row indexes no longer map back after the mutation.
@@ -2136,7 +2181,7 @@ public final class ExplorerViewModel: ObservableObject {
         // retained session cache: rows may have changed externally while the
         // user was waiting for them.
         reloadFirstPage(refresh: true)
-        persistBrowsePreference()
+        pendingPreferenceSave = true
     }
     public func clearFilter() {
         activeFilters = []
@@ -2147,7 +2192,7 @@ public final class ExplorerViewModel: ObservableObject {
         // Clearing filters is also an explicit Apply-style action and must
         // observe rows inserted or changed outside this application.
         reloadFirstPage(refresh: true)
-        persistBrowsePreference()
+        pendingPreferenceSave = true
     }
     public func retryCurrentLoad() {
         if let attempt = lastBrowseAttempt, selectedTable == attempt.table {
@@ -3450,6 +3495,11 @@ public final class ExplorerViewModel: ObservableObject {
         pageTask?.cancel()
         lastBrowseAttempt = BrowseAttempt(table: table, request: request, refresh: refresh)
         retainedDataError = nil
+        // Kickoff stamp for the save gate. A full-pane load also stamps the
+        // escape timer; a refresh keeps the old page and its Stop affordance.
+        lastBrowseStartedAt = .now
+        let escapeStart: Date? = displaysSnapshotForTable(table) ? nil : .now
+        if tableLoadStartedAt != escapeStart { tableLoadStartedAt = escapeStart }
         let sessionID = activeContext.id.uuidString
         // Explicit refreshes always fetch, so raise the strip synchronously.
         // Setting it inside the task races the fetch and fast pages would
@@ -3543,6 +3593,11 @@ public final class ExplorerViewModel: ObservableObject {
     /// shell surfaces `retainedDataError` as a banner instead.
     private func finishFailedBrowse(table: ExplorerTable, message: String, stripGeneration: Int? = nil) {
         clearRefreshStrip(generation: stripGeneration)
+        // A failed load never earns its armed preference save, and a table
+        // that never displayed drops its deferred visit recording.
+        pendingPreferenceSave = false
+        clearTableLoadTimer()
+        if pendingDurableVisit == table { pendingDurableVisit = nil }
         if displaysSnapshotForTable(table) {
             retainedDataError = message
         } else {
@@ -3599,6 +3654,11 @@ public final class ExplorerViewModel: ObservableObject {
         tableState = .loaded(snapshot)
         refreshRowCount(table: table, request: request)
         retainSnapshot(table: table, request: request, snapshot: snapshot)
+        // Post-install quality-of-life work: the page is on screen, so the
+        // save gate, visit recording, and estimate can no longer cost the load.
+        clearTableLoadTimer()
+        maybePersistBrowsePreference()
+        consumePendingDurableVisit(table: table)
         guard canDiff, let diffBase else {
             previousPageForDiff = (table, request, snapshot)
             snapshotDiffGeneration &+= 1
@@ -3823,6 +3883,7 @@ public final class ExplorerViewModel: ObservableObject {
         refreshStripShownAt = nil
         isTableRefreshInFlight = false
         retainedDataError = nil
+        clearTableLoadTimer()
         resetRowDetailState()
         selectedTable = nil
         if !preservingTableState {
@@ -3850,6 +3911,10 @@ public final class ExplorerViewModel: ObservableObject {
         if isTableRefreshInFlight { isTableRefreshInFlight = false }
         if retainedDataError != nil { retainedDataError = nil }
         resetRowDetailState()
+        // Kickoff stamp for the save gate. "Open without saved filters"
+        // forces a fresh load even when this tab retains a page.
+        lastBrowseStartedAt = .now
+        let bypassesPreference = pendingBypassPreferenceTable == table
         let sessionID = activeContext.id.uuidString
         // A tab revisit already has the last page in the UI-owned retention
         // cache. Install it before starting the async session probe so the
@@ -3857,8 +3922,9 @@ public final class ExplorerViewModel: ObservableObject {
         // data we already have. The probe below still verifies that the Rust
         // session is current; a stale hit is refreshed in place.
         let retainedKey = RetainedSnapshotKey(contextID: activeContextID, table: table)
-        let locallyRetained = retainedSnapshots[retainedKey]
+        let locallyRetained = bypassesPreference ? nil : retainedSnapshots[retainedKey]
         if let locallyRetained {
+            clearTableLoadTimer()
             restoreBrowseControls(from: locallyRetained.request)
             // Mirrors the engine-restore path: an unfiltered request carries
             // no filter rows, so reseed the default row now instead of after
@@ -3876,22 +3942,30 @@ public final class ExplorerViewModel: ObservableObject {
             }
             refreshRowCount(table: table, request: locallyRetained.request)
             touchRetainedSnapshot(table)
+            consumePendingDurableVisit(table: table)
         } else {
             // There is no UI-owned page for this tab. Replace any page left
             // by the previous tab immediately so it cannot be mistaken for
             // the destination table while the async restore/fetch runs.
             // Browse controls are reset here (not on the retained fast path)
             // so a first-open tab never inherits the previous tab's filters.
+            // A duplicate's true-copy request is reinstalled after the reset.
             previousPageForDiff = nil
             clearDiffHighlighting()
             resetBrowseControls()
+            if let dup = pendingDuplicateRequest, dup.table == table {
+                restoreBrowseControls(from: dup.request)
+                if browsePageSize != dup.request.pageSize { browsePageSize = dup.request.pageSize }
+            }
+            tableLoadStartedAt = .now
             tableState = .loading
         }
         let retainedRequest = locallyRetained?.request
         pageTask = Task { [weak self, client] in
             guard let self else { return }
             guard !Task.isCancelled else { return }
-            if let retainedRequest,
+            if !bypassesPreference,
+               let retainedRequest,
                let retained = await self.retainedSnapshotIfCurrent(
                    table: table,
                    request: retainedRequest,
@@ -3903,6 +3977,8 @@ public final class ExplorerViewModel: ObservableObject {
                 if self.tableState != .loaded(retained) {
                     self.tableState = .loaded(retained)
                 }
+                self.clearTableLoadTimer()
+                self.consumePendingDurableVisit(table: table)
                 return
             }
             guard !Task.isCancelled else { return }
@@ -3910,9 +3986,11 @@ public final class ExplorerViewModel: ObservableObject {
                 self.isTableRefreshInFlight = true
             }
             do {
-                if let cached = try await client.restoreTableSession(sessionID: sessionID, table: table) {
+                if !bypassesPreference,
+                   let cached = try await client.restoreTableSession(sessionID: sessionID, table: table) {
                     guard !Task.isCancelled, self.selectedTable == table else { return }
                     self.isTableRefreshInFlight = false
+                    self.clearTableLoadTimer()
                     self.restoreBrowseControls(from: cached.request)
                     self.lastBrowseAttempt = BrowseAttempt(
                         table: table,
@@ -3925,6 +4003,7 @@ public final class ExplorerViewModel: ObservableObject {
                     self.refreshRowCount(table: table, request: cached.request)
                     self.retainSnapshot(table: table, request: cached.request, snapshot: cached.snapshot)
                     self.installDefaultFilterRowIfNeeded(columns: cached.snapshot.columns)
+                    self.consumePendingDurableVisit(table: table)
                     return
                 }
 
@@ -3933,22 +4012,32 @@ public final class ExplorerViewModel: ObservableObject {
                 // request itself carries the previously applied filters and
                 // sort. A stored preference always suppresses the seeded
                 // default row and heuristic default sort for this open.
+                // A duplicate's true-copy request and the
+                // open-without-filters bypass both skip the preference read.
                 var restoredPreference = false
-                if let preference = try? await client.readTableBrowsePreference(
-                    profileID: table.database.profileID,
-                    database: table.database.name,
-                    table: table.name
-                ) {
+                if let dup = self.pendingDuplicateRequest, dup.table == table {
+                    self.pendingDuplicateRequest = nil
                     guard !Task.isCancelled, self.selectedTable == table else { return }
-                    self.applyDurablePreference(preference)
-                    restoredPreference = true
+                    self.restoreBrowseControls(from: dup.request)
+                    if self.browsePageSize != dup.request.pageSize { self.browsePageSize = dup.request.pageSize }
+                    restoredPreference = !dup.request.filters.isEmpty
+                } else if self.pendingBypassPreferenceTable == table {
+                    self.pendingBypassPreferenceTable = nil
+                } else {
+                    if self.pendingBypassPreferenceTable != nil { self.pendingBypassPreferenceTable = nil }
+                    if let preference = try? await client.readTableBrowsePreference(
+                        profileID: table.database.profileID,
+                        database: table.database.name,
+                        table: table.name
+                    ) {
+                        guard !Task.isCancelled, self.selectedTable == table else { return }
+                        self.applyDurablePreference(preference)
+                        restoredPreference = true
+                    }
                 }
 
                 let request = self.browseRequest(offset: 0)
                 self.lastBrowseAttempt = BrowseAttempt(table: table, request: request, refresh: false)
-                // The estimate depends only on the request, so it runs beside
-                // the page query instead of adding a serial round trip after it.
-                self.refreshRowCount(table: table, request: request)
                 let snapshot = try await client.browse(
                     table: table,
                     request: request,
@@ -3963,6 +4052,13 @@ public final class ExplorerViewModel: ObservableObject {
                 self.clearDiffHighlighting()
                 self.tableState = .loaded(snapshot)
                 self.retainSnapshot(table: table, request: request, snapshot: snapshot)
+                // Post-install quality-of-life work only: the estimate, the
+                // save gate, and visit recording start after the page shows,
+                // never beside the query, so the page holds the full pool.
+                self.clearTableLoadTimer()
+                self.refreshRowCount(table: table, request: request)
+                self.maybePersistBrowsePreference()
+                self.consumePendingDurableVisit(table: table)
                 if !restoredPreference {
                     self.installDefaultFilterRowIfNeeded(columns: snapshot.columns)
                 }
@@ -3971,6 +4067,9 @@ public final class ExplorerViewModel: ObservableObject {
                 if let clientError = error as? ExplorerClientError, case .connection = clientError {
                     self.activeContext.markDisconnected()
                 }
+                self.pendingPreferenceSave = false
+                self.clearTableLoadTimer()
+                if self.pendingDurableVisit == table { self.pendingDurableVisit = nil }
                 self.tableState = .failed(self.message(for: error))
                 self.invalidateRowCount()
             }
@@ -4037,10 +4136,96 @@ public final class ExplorerViewModel: ObservableObject {
         syncAutoRefreshFilterHold()
     }
 
+    /// Clears the escape timer without publishing when already clear, so tab
+    /// switches between settled pages cost no extra body evaluation.
+    private func clearTableLoadTimer() {
+        if tableLoadStartedAt != nil { tableLoadStartedAt = nil }
+    }
+
+    /// Lands the armed preference save when the installing load earned it: a
+    /// fresh server success within the threshold. Cache hits never arm, and
+    /// cancelled, failed, timed-out, or slow loads clear the flag elsewhere,
+    /// so this is the single write point for durable browse preferences.
+    private func maybePersistBrowsePreference() {
+        guard pendingPreferenceSave else { return }
+        pendingPreferenceSave = false
+        guard let startedAt = lastBrowseStartedAt,
+              Date().timeIntervalSince(startedAt) <= durablePreferenceSaveThreshold
+        else { return }
+        persistBrowsePreference()
+    }
+
+    /// Records the deferred durable visit once the table's page installs.
+    /// A table that never displays (failure, cancel, supersede) drops it.
+    private func consumePendingDurableVisit(table: ExplorerTable) {
+        guard pendingDurableVisit == table else { return }
+        pendingDurableVisit = nil
+        recordRecentQuickConnect(table)
+        recordRecentVisitedTable(table)
+        recordRecentTable(table)
+    }
+
+    /// Slow-load escape: abandons the in-flight load and opens the table's
+    /// default unfiltered first page for this view only. Never persists and
+    /// never touches the saved preference.
+    public func cancelAndLoadWithoutFilters() {
+        guard let table = selectedTable else { return }
+        cancelTableLoad()
+        sortColumn = ""
+        sortDirection = .ascending
+        sortScope = .database
+        localSortOriginalCells = nil
+        activeFilters = []
+        filterRows = []
+        selectedFilterRowID = nil
+        filterValidationMessage = nil
+        syncAutoRefreshFilterHold()
+        clearDiffHighlighting()
+        loadPage(table: table, request: ExplorerTableBrowseRequest(offset: 0, pageSize: browsePageSize), refresh: false)
+    }
+
+    /// True while the last load attempt carried filters or a sort, so the
+    /// failed pane can offer "Retry without filters" next to Retry.
+    public var canRetryWithoutFilters: Bool {
+        guard let attempt = lastBrowseAttempt, selectedTable == attempt.table else { return false }
+        return !attempt.request.filters.isEmpty || attempt.request.sort != nil
+    }
+
+    /// Failed-pane escape: re-runs the current table unfiltered. Like the
+    /// loading-pane escape, this view-only load never persists.
+    public func retryWithoutFilters() {
+        guard selectedTable != nil, canRetryWithoutFilters else { return }
+        cancelAndLoadWithoutFilters()
+    }
+
+    /// Opens a table while skipping its saved preference for one fresh load.
+    /// Plain selection still restores saved filters; this is the explicit out.
+    /// The flag goes up before `select` so the session kickoff (which runs
+    /// synchronously inside it) already honors the bypass.
+    public func openTableWithoutSavedFilters(_ table: ExplorerTable) {
+        guard selectedDatabase == nil || table.database == selectedDatabase else { return }
+        pendingBypassPreferenceTable = table
+        select(table: table)
+    }
+
+    /// Replaces a table's saved preference with empty, leaving the live
+    /// session (filters, page, sort) untouched.
+    public func forgetSavedFilters(_ table: ExplorerTable) {
+        let client = client
+        Task {
+            try? await client.saveTableBrowsePreference(
+                profileID: table.database.profileID,
+                database: table.database.name,
+                table: table.name,
+                preference: ExplorerTableBrowsePreference(filters: [], sort: nil)
+            )
+        }
+    }
+
     /// Saves the applied filters and sort as the table's durable preference.
     /// Writes are serialized so rapid successive applies cannot land out of
     /// order; failures are silent because the session cache still covers this
-    /// session's revisits.
+    /// session's revisits. Only called via `maybePersistBrowsePreference`.
     private func persistBrowsePreference() {
         guard let table = selectedTable else { return }
         // Current-page sorts are ephemeral and never persisted.
@@ -4074,6 +4259,9 @@ public final class ExplorerViewModel: ObservableObject {
         selectedFilterRowID = nil
         filterValidationMessage = nil
         activeFilters = []
+        // Fresh controls mean fresh intent: any armed save from the previous
+        // table dies here. ⌘D re-arms explicitly after this reset.
+        pendingPreferenceSave = false
         syncAutoRefreshFilterHold()
         clearDiffHighlighting()
         setAutoRefreshInterval(nil)

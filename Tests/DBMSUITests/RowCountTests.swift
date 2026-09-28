@@ -100,7 +100,7 @@ final class RowCountViewModelTests: XCTestCase {
         XCTAssertEqual(client.exactRecorder.all.count, 0)
     }
 
-    func testFreshOpenEstimatesConcurrentlyWithThePageQuery() async {
+    func testFreshOpenEstimatesAfterThePageInstalls() async {
         var client = RowCountFakeClient()
         client.browseDelayMilliseconds = 400
         let viewModel = ExplorerViewModel(client: client)
@@ -112,15 +112,16 @@ final class RowCountViewModelTests: XCTestCase {
         viewModel.select(table: table)
         try? await Task.sleep(for: .milliseconds(150))
 
-        // The page is still in flight, yet the estimate already ran.
+        // The page is still in flight, and the estimate waits behind it now:
+        // F-075 serializes the count after install so the page holds the pool.
         guard case .loading = viewModel.tableState else {
             return XCTFail("page should still be loading")
         }
-        XCTAssertEqual(client.estimateRecorder.all.count, 1)
+        XCTAssertEqual(client.estimateRecorder.all.count, 0)
 
         try? await Task.sleep(for: .milliseconds(450))
         guard case .loaded = viewModel.tableState else { return XCTFail("page should load") }
-        XCTAssertEqual(client.estimateRecorder.all.count, 1, "page install must not re-estimate")
+        XCTAssertEqual(client.estimateRecorder.all.count, 1, "page install runs exactly one estimate")
         XCTAssertEqual(viewModel.rowCountState, .available(ExplorerRowCount(value: 4_212, isExact: false)))
     }
 

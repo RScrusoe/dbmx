@@ -55,6 +55,8 @@ struct TableSidebarListView: View, Equatable {
     let onCommitHighlighted: @MainActor () -> Void
     let onCopyCreateTableSQL: @MainActor (ExplorerTable) -> Void
     let onBeginCompleteExport: @MainActor (ExplorerTable, CompleteTableExportFormat) -> Void
+    let onOpenWithoutSavedFilters: @MainActor (ExplorerTable) -> Void
+    let onForgetSavedFilters: @MainActor (ExplorerTable) -> Void
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.inputs == rhs.inputs }
 
@@ -127,6 +129,17 @@ struct TableSidebarListView: View, Equatable {
                     onCopyCreateTableSQL(table)
                 }
                 .accessibilityIdentifier("copy-create-table-sql-\(table.id)")
+            }
+            Divider()
+            Section("Saved filters") {
+                Button("Open without saved filters") {
+                    onOpenWithoutSavedFilters(table)
+                }
+                .accessibilityIdentifier("open-without-filters-\(table.id)")
+                Button("Forget saved filters", role: .destructive) {
+                    onForgetSavedFilters(table)
+                }
+                .accessibilityIdentifier("forget-saved-filters-\(table.id)")
             }
             Divider()
             Section("Full table export") {

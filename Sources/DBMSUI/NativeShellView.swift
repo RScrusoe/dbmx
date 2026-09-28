@@ -1259,7 +1259,9 @@ public struct NativeShellView: View {
                             },
                             onCommitHighlighted: { commitHighlightedTable() },
                             onCopyCreateTableSQL: { copyCreateTableSQL(table: $0) },
-                            onBeginCompleteExport: { beginCompleteTableExport(table: $0, format: $1) }
+                            onBeginCompleteExport: { beginCompleteTableExport(table: $0, format: $1) },
+                            onOpenWithoutSavedFilters: { viewModel.openTableWithoutSavedFilters($0) },
+                            onForgetSavedFilters: { viewModel.forgetSavedFilters($0) }
                         )
                         .equatable()
                         .onChange(of: viewModel.tableSearchText) { _, _ in
@@ -1732,11 +1734,26 @@ public struct NativeShellView: View {
             ContentUnavailableView {
                 Label("Loading table…", systemImage: "tablecells")
             } description: {
-                Text("This query is still running.")
+                if let startedAt = viewModel.tableLoadStartedAt {
+                    TimelineView(.periodic(from: .now, by: 0.5)) { context in
+                        Text(slowLoadDescription(since: startedAt, now: context.date))
+                    }
+                } else {
+                    Text("This query is still running.")
+                }
             } actions: {
                 Button("Cancel") { viewModel.cancelTableLoad() }
                     .keyboardShortcut(.cancelAction)
                     .accessibilityIdentifier("cancel-table-load")
+                if viewModel.tableLoadStartedAt != nil {
+                    TimelineView(.periodic(from: .now, by: 0.5)) { context in
+                        if let startedAt = viewModel.tableLoadStartedAt,
+                           context.date.timeIntervalSince(startedAt) >= ExplorerViewModel.slowLoadEscapeDelay {
+                            Button("Stop and load without filters") { viewModel.cancelAndLoadWithoutFilters() }
+                                .accessibilityIdentifier("load-without-filters")
+                        }
+                    }
+                }
             }
             .accessibilityIdentifier("loading-table")
         case .empty:
@@ -1748,6 +1765,9 @@ public struct NativeShellView: View {
                 Text(message)
             } actions: {
                 Button("Retry") { viewModel.retryCurrentLoad() }
+                if viewModel.canRetryWithoutFilters {
+                    Button("Retry without filters") { viewModel.retryWithoutFilters() }
+                }
             }
         case .idle:
             if viewModel.selectedDatabase == nil, viewModel.selectedTable == nil {
@@ -2143,6 +2163,17 @@ public struct NativeShellView: View {
         guard let loadedAt else { return "Snapshot unavailable" }
         guard now.timeIntervalSince(loadedAt) >= 10 else { return "Updated just now" }
         return "Updated \(Self.relativeFreshnessFormatter.localizedString(for: loadedAt, relativeTo: now))"
+    }
+
+    /// Loading-pane copy for the slow-filter escape. Under the delay it reads
+    /// like the old static line; past it, it names the elapsed time and
+    /// points at the saved filters as the likely cause.
+    private func slowLoadDescription(since startedAt: Date, now: Date) -> String {
+        let elapsed = Int(now.timeIntervalSince(startedAt))
+        guard elapsed >= Int(ExplorerViewModel.slowLoadEscapeDelay) else {
+            return "This query is still running."
+        }
+        return "Still running after \(elapsed)s. The saved filters may be slow — you can stop and load without them."
     }
 
     private static let relativeFreshnessFormatter: RelativeDateTimeFormatter = {

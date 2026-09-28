@@ -1603,7 +1603,7 @@ final class ExplorerViewModelTests: XCTestCase {
         XCTAssertFalse(viewModel.canAddContext)
     }
 
-    func testDuplicateContextCopiesNavigationAndSelectedTableButResetsBrowseControls() async {
+    func testDuplicateContextCopiesNavigationTableAndBrowseControls() async {
         let client = makeClient()
         let viewModel = ExplorerViewModel(client: client)
         await viewModel.loadProfiles()
@@ -1626,8 +1626,11 @@ final class ExplorerViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.selectedProfileID, client.savedProfile.id)
         XCTAssertEqual(viewModel.selectedDatabase, client.database)
         XCTAssertEqual(viewModel.selectedTable, client.table)
-        XCTAssertEqual(viewModel.browsePageSize, .twentyFive)
-        XCTAssertEqual(viewModel.sortColumn, "")
+        // F-075 true copy: the duplicate carries the source tab's exact
+        // applied page size and database sort in its own session namespace.
+        XCTAssertEqual(viewModel.browsePageSize, .fifty)
+        XCTAssertEqual(viewModel.sortColumn, "id")
+        XCTAssertEqual(viewModel.sortDirection, .descending)
         XCTAssertEqual(viewModel.loadedSnapshot?.offset, 0)
 
         let duplicateID = viewModel.activeContextID
