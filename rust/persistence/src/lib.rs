@@ -6181,4 +6181,401 @@ mod tests {
         assert_eq!(newest, now);
         Ok(())
     }
+
+    #[test]
+    fn usage_retention_age_cap_removes_only_rows_older_than_cutoff() -> Result<(), PersistenceError>
+    {
+        let mut store = PersistentStore::open_in_memory()?;
+        let now = 1_800_000_000;
+        let day = 86_400;
+        let cutoff = now - MAX_USAGE_EVENT_AGE_DAYS * day;
+        // Oldest first so row ids track age; the two rows exactly on the
+        // cutoff must survive because pruning deletes `recorded_at < cutoff`.
+        let ages = [
+            now - 100 * day,
+            now - 100 * day,
+            now - 91 * day,
+            now - 91 * day,
+            cutoff,
+            cutoff,
+            now - 89 * day,
+            now,
+            now,
+        ];
+        let events: Vec<UsageEvent> = ages
+            .iter()
+            .map(|recorded_at| {
+                usage_fixture(
+                    *recorded_at,
+                    UsageEventKind::BrowsePage,
+                    Some(0),
+                    Some(false),
+                )
+            })
+            .collect();
+        store.usage_events().record_batch(&events)?;
+
+        let stats = store.usage_events().enforce_retention(now)?;
+        assert_eq!(stats.deleted_by_age, 4);
+        assert_eq!(stats.deleted_by_size, 0);
+
+        let survivors: Vec<i64> = store
+            .connection()
+            .prepare("SELECT recorded_at FROM usage_events ORDER BY id ASC")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(survivors, vec![cutoff, cutoff, now - 89 * day, now, now]);
+        let oldest: i64 = store.connection().query_row(
+            "SELECT MIN(recorded_at) FROM usage_events",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(oldest, cutoff);
+        assert!(
+            store.usage_events().estimated_bytes()?
+                <= u64::try_from(MAX_USAGE_EVENTS_BYTES).unwrap_or(u64::MAX)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn usage_retention_size_cap_deletes_exact_batch_count() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let now = 1_800_000_000;
+        // Each row costs 96 estimated bytes + 4000 text bytes = 4096 bytes.
+        // 5121 rows estimate to 20_975_616 bytes, exactly one 1000-row pass
+        // over the 20_971_520 budget, so the run must delete exactly 1000.
+        let seeded: usize = 5121;
+        let events: Vec<UsageEvent> = (0..seeded)
+            .map(|index| {
+                let mut event = UsageEvent::minimal(
+                    now - i64::try_from(seeded - index).unwrap_or(0),
+                    UsageEventKind::QueryRun,
+                );
+                event.sql_text = Some("x".repeat(4000));
+                event
+            })
+            .collect();
+        store.usage_events().record_batch(&events)?;
+        assert!(
+            store.usage_events().estimated_bytes()?
+                > u64::try_from(MAX_USAGE_EVENTS_BYTES).unwrap_or(u64::MAX)
+        );
+
+        let stats = store.usage_events().enforce_retention(now)?;
+        assert_eq!(stats.deleted_by_age, 0);
+        assert_eq!(stats.deleted_by_size, 1000);
+        assert_eq!(
+            store.usage_events().row_count()?,
+            u64::try_from(seeded - 1000).unwrap_or(0)
+        );
+        assert!(
+            store.usage_events().estimated_bytes()?
+                <= u64::try_from(MAX_USAGE_EVENTS_BYTES).unwrap_or(u64::MAX)
+        );
+        // The newest rows survive and the oldest 1000 are gone.
+        let oldest: i64 = store.connection().query_row(
+            "SELECT MIN(recorded_at) FROM usage_events",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(oldest, now - i64::try_from(seeded - 1000).unwrap_or(0));
+        let newest: i64 = store.connection().query_row(
+            "SELECT MAX(recorded_at) FROM usage_events",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(newest, now - 1);
+        Ok(())
+    }
+
+    /// Recomputes the usage-table estimate without touching the production
+    /// SQL text: `IFNULL` instead of `COALESCE`, reversed column order.
+    fn independent_usage_estimate(store: &PersistentStore) -> Result<u64, PersistenceError> {
+        let (rows, text_bytes): (i64, i64) = store.connection().query_row(
+            "SELECT COUNT(*), COALESCE(SUM(
+                LENGTH(IFNULL(sql_text, '')) + LENGTH(IFNULL(filter_summary, '')) +
+                LENGTH(IFNULL(sort_column, '')) + LENGTH(IFNULL(table_name, '')) +
+                LENGTH(IFNULL(database_name, '')) + LENGTH(IFNULL(profile_name, ''))
+            ), 0) FROM usage_events",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(u64::try_from(rows)
+            .unwrap_or(0)
+            .saturating_mul(u64::try_from(USAGE_EVENT_ESTIMATED_ROW_BYTES).unwrap_or(0))
+            .saturating_add(u64::try_from(text_bytes).unwrap_or(0)))
+    }
+
+    #[test]
+    fn usage_retention_estimate_matches_rescan_after_row_overflow_prune(
+    ) -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let now = 1_800_000_000;
+        let overflow = usize::try_from(MAX_USAGE_EVENT_ROWS + 10).unwrap_or(usize::MAX);
+        let batch = vec![UsageEvent::minimal(now, UsageEventKind::QueryRun); overflow];
+        store.usage_events().record_batch(&batch)?;
+
+        let stats = store.usage_events().enforce_retention(now)?;
+        assert_eq!(stats.deleted_by_size, 10);
+        assert_eq!(
+            store.usage_events().row_count()?,
+            u64::try_from(MAX_USAGE_EVENT_ROWS).unwrap_or(0)
+        );
+        assert_eq!(
+            store.usage_events().estimated_bytes()?,
+            independent_usage_estimate(&store)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn usage_retention_estimate_matches_rescan_after_byte_budget_prune(
+    ) -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let now = 1_800_000_000;
+        // 2600 rows at 8096 estimated bytes each: over budget but far below
+        // the row cap, so only byte-budget passes run (exactly one of 1000).
+        let mut fat = UsageEvent::minimal(now, UsageEventKind::QueryRun);
+        fat.sql_text = Some("x".repeat(8000));
+        let batch = vec![fat; 2600];
+        store.usage_events().record_batch(&batch)?;
+
+        let stats = store.usage_events().enforce_retention(now)?;
+        assert_eq!(stats.deleted_by_age, 0);
+        assert_eq!(stats.deleted_by_size, 1000);
+        assert_eq!(
+            store.usage_events().estimated_bytes()?,
+            independent_usage_estimate(&store)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn usage_retention_bytes_reclaimed_scales_with_deleted_rows() -> Result<(), PersistenceError> {
+        let per_row = u64::try_from(USAGE_EVENT_ESTIMATED_ROW_BYTES).unwrap_or(0);
+        let now = 1_800_000_000;
+        let day = 86_400;
+
+        // Age-only prune.
+        let mut store = PersistentStore::open_in_memory()?;
+        let mut events = vec![UsageEvent::minimal(now - 91 * day, UsageEventKind::BrowsePage); 3];
+        events.push(UsageEvent::minimal(now, UsageEventKind::BrowsePage));
+        events.push(UsageEvent::minimal(now, UsageEventKind::BrowsePage));
+        store.usage_events().record_batch(&events)?;
+        let stats = store.usage_events().enforce_retention(now)?;
+        assert_eq!((stats.deleted_by_age, stats.deleted_by_size), (3, 0));
+        assert_eq!(
+            stats.bytes_reclaimed_estimate,
+            (stats.deleted_by_age + stats.deleted_by_size).saturating_mul(per_row)
+        );
+
+        // Size-only prune: 3000 rows at 8096 estimated bytes each need exactly
+        // one 1000-row pass to return under budget.
+        let mut store = PersistentStore::open_in_memory()?;
+        let mut fat = UsageEvent::minimal(now, UsageEventKind::QueryRun);
+        fat.sql_text = Some("x".repeat(8000));
+        store.usage_events().record_batch(&vec![fat; 3000])?;
+        let stats = store.usage_events().enforce_retention(now)?;
+        assert_eq!((stats.deleted_by_age, stats.deleted_by_size), (0, 1000));
+        assert_eq!(
+            stats.bytes_reclaimed_estimate,
+            (stats.deleted_by_age + stats.deleted_by_size).saturating_mul(per_row)
+        );
+
+        // Mixed prune: 5 stale rows plus the same over-budget fat table.
+        let mut store = PersistentStore::open_in_memory()?;
+        let mut events = vec![UsageEvent::minimal(now - 91 * day, UsageEventKind::BrowsePage); 5];
+        let mut fat = UsageEvent::minimal(now, UsageEventKind::QueryRun);
+        fat.sql_text = Some("x".repeat(8000));
+        events.extend(vec![fat; 3000]);
+        store.usage_events().record_batch(&events)?;
+        let stats = store.usage_events().enforce_retention(now)?;
+        assert_eq!((stats.deleted_by_age, stats.deleted_by_size), (5, 1000));
+        assert_eq!(
+            stats.bytes_reclaimed_estimate,
+            (stats.deleted_by_age + stats.deleted_by_size).saturating_mul(per_row)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn usage_retention_byte_budget_prunes_in_bounded_batches() -> Result<(), PersistenceError> {
+        // Trade-off note: forcing all 64 passes to run would need more than
+        // 64 * 1000 deletions without reaching the budget. Even at the
+        // widest row (~12_736 text bytes + 96 estimate ~= 12_832 bytes) the
+        // table would hold only ~12.8 MiB after 64 passes, so staying over
+        // budget requires 65_635+ seeded rows, i.e. 500+ MiB of fixture
+        // text. Instead this pins the batch bound directly: a seed needing
+        // more than 1000 deletions must lose exactly 1000 rows per pass,
+        // never the whole overflow in one unbounded delete.
+        let mut store = PersistentStore::open_in_memory()?;
+        let now = 1_800_000_000;
+        let seeded: usize = 3000;
+        let events: Vec<UsageEvent> = (0..seeded)
+            .map(|index| {
+                let mut event = UsageEvent::minimal(
+                    now - i64::try_from(seeded - index).unwrap_or(0),
+                    UsageEventKind::QueryRun,
+                );
+                event.sql_text = Some("x".repeat(8000));
+                event
+            })
+            .collect();
+        store.usage_events().record_batch(&events)?;
+
+        let stats = store.usage_events().enforce_retention(now)?;
+        assert_eq!(stats.deleted_by_size, 1000);
+        assert!(stats.deleted_by_size <= 64 * 1000);
+        assert_eq!(
+            store.usage_events().row_count()?,
+            u64::try_from(seeded - 1000).unwrap_or(0)
+        );
+        let oldest: i64 = store.connection().query_row(
+            "SELECT MIN(recorded_at) FROM usage_events",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(oldest, now - i64::try_from(seeded - 1000).unwrap_or(0));
+        let newest: i64 = store.connection().query_row(
+            "SELECT MAX(recorded_at) FROM usage_events",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(newest, now - 1);
+
+        // A table already under budget terminates without deleting anything.
+        let mut store = PersistentStore::open_in_memory()?;
+        store.usage_events().record_batch(&[
+            UsageEvent::minimal(now, UsageEventKind::BrowsePage),
+            UsageEvent::minimal(now, UsageEventKind::TableOpen),
+        ])?;
+        let stats = store.usage_events().enforce_retention(now)?;
+        assert_eq!(stats.deleted_by_age, 0);
+        assert_eq!(stats.deleted_by_size, 0);
+        assert_eq!(store.usage_events().row_count()?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn usage_record_batch_reuses_cached_statement_across_calls() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let mut first = usage_fixture(
+            1_800_000_000,
+            UsageEventKind::BrowsePage,
+            Some(1),
+            Some(false),
+        );
+        first.profile_name = Some("analytics-ro".to_owned());
+        first.database_name = Some("tenant_a".to_owned());
+        first.table_name = Some("events".to_owned());
+        first.filter_summary = Some(r#"[{"c":"status","o":"Equal"}]"#.to_owned());
+        let mut second =
+            usage_fixture(1_800_000_001, UsageEventKind::FilterApply, None, Some(true));
+        second.sort_column = Some("created_at".to_owned());
+        second.sort_indexed = Some(true);
+        second.limit_value = Some(25);
+
+        assert_eq!(
+            store
+                .usage_events()
+                .record_batch(&[first.clone(), second.clone()])?,
+            2
+        );
+        assert_eq!(store.usage_events().record_batch(&[])?, 0);
+
+        let mut third = UsageEvent::minimal(1_800_000_002, UsageEventKind::TableOpen);
+        third.table_name = Some("placements".to_owned());
+        let mut fourth = UsageEvent::minimal(1_800_000_003, UsageEventKind::QueryRun);
+        fourth.sql_text = Some("SELECT 1".to_owned());
+        assert_eq!(store.usage_events().record_batch(&[third.clone()])?, 1);
+        assert_eq!(store.usage_events().record_batch(&[fourth.clone()])?, 1);
+
+        let fifth = usage_fixture(
+            1_800_000_004,
+            UsageEventKind::SessionProbe,
+            None,
+            Some(true),
+        );
+        assert_eq!(
+            store
+                .usage_events()
+                .record_batch(std::slice::from_ref(&fifth))?,
+            1
+        );
+
+        assert_eq!(store.usage_events().row_count()?, 5);
+        let mut round_tripped = store.usage_events().recent_events(100)?;
+        round_tripped.reverse();
+        assert_eq!(round_tripped, vec![first, second, third, fourth, fifth]);
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_at_current_version_is_repeatable_noop_preserving_data(
+    ) -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let key = SettingKey::new("noop.probe");
+        store
+            .settings()
+            .write(&key, &SettingValue::new("retained"))?;
+        store.connection().execute(
+            "CREATE TABLE migrate_noop_probe(id INTEGER PRIMARY KEY, note TEXT NOT NULL)",
+            [],
+        )?;
+        store.connection().execute(
+            "INSERT INTO migrate_noop_probe(id, note) VALUES (1, 'keep me')",
+            [],
+        )?;
+        let version = store.schema_version()?;
+
+        store.migrate(APP_MIGRATIONS)?;
+        store.migrate(APP_MIGRATIONS)?;
+
+        assert_eq!(store.schema_version()?, version);
+        assert_eq!(store.schema_version()?, CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            store.settings().read(&key)?,
+            Some(SettingValue::new("retained"))
+        );
+        let note: String = store.connection().query_row(
+            "SELECT note FROM migrate_noop_probe WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(note, "keep me");
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_rejects_newer_schema_without_touching_store() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        store.connection().execute(
+            "CREATE TABLE migrate_newer_probe(id INTEGER PRIMARY KEY, note TEXT NOT NULL)",
+            [],
+        )?;
+        store.connection().execute(
+            "INSERT INTO migrate_newer_probe(id, note) VALUES (1, 'keep me')",
+            [],
+        )?;
+        let unsupported_version = CURRENT_SCHEMA_VERSION + 1;
+        store
+            .connection()
+            .pragma_update(None, "user_version", unsupported_version)?;
+
+        assert!(matches!(
+            store.migrate(APP_MIGRATIONS),
+            Err(PersistenceError::UnsupportedSchema { found, supported })
+                if found == unsupported_version && supported == CURRENT_SCHEMA_VERSION
+        ));
+        // The failed migrate must leave the store exactly as it found it.
+        assert_eq!(store.schema_version()?, unsupported_version);
+        let note: String = store.connection().query_row(
+            "SELECT note FROM migrate_newer_probe WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(note, "keep me");
+        Ok(())
+    }
 }

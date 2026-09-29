@@ -3,6 +3,31 @@ import AppKit
 import XCTest
 
 final class ThemeAccentTests: XCTestCase {
+    private var savedAccentHex: String?
+
+    override func setUp() {
+        super.setUp()
+        savedAccentHex = UserDefaults.standard.string(forKey: Theme.accentHexDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: Theme.accentHexDefaultsKey)
+    }
+
+    override func tearDown() {
+        UserDefaults.standard.removeObject(forKey: Theme.accentHexDefaultsKey)
+        if let savedAccentHex {
+            UserDefaults.standard.set(savedAccentHex, forKey: Theme.accentHexDefaultsKey)
+        }
+        self.savedAccentHex = nil
+        super.tearDown()
+    }
+
+    private func setStoredAccentHex(_ value: String?) {
+        if let value {
+            UserDefaults.standard.set(value, forKey: Theme.accentHexDefaultsKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Theme.accentHexDefaultsKey)
+        }
+    }
+
     func testHexRoundTripPreservesCanonicalForm() {
         let samples = ["#0A7082", "#4AC9DB", "#FFFFFF", "#000000", "#FFFF00", "#1A73E8", "#D93025"]
         for hex in samples {
@@ -88,5 +113,42 @@ final class ThemeAccentTests: XCTestCase {
             }
             XCTAssertNotNil(solid)
         }
+    }
+
+    func testAccentNSMemoCachesPerStoredHex() {
+        setStoredAccentHex("#0A7082")
+        let first = Theme.accentNS
+        XCTAssertTrue(Theme.accentNS === first, "same stored hex must return the cached instance")
+        XCTAssertEqual(Theme.hexString(forAccent: first), "#0A7082")
+
+        setStoredAccentHex("#D93025")
+        let custom = Theme.accentNS
+        XCTAssertFalse(custom === first, "a different stored hex must re-resolve")
+        XCTAssertTrue(custom.isEqual(Theme.resolvedAccentNS(storedHex: "#D93025")))
+        XCTAssertEqual(Theme.hexString(forAccent: custom), "#D93025")
+
+        setStoredAccentHex(nil)
+        let defaultFromNil = Theme.accentNS
+        XCTAssertTrue(defaultFromNil.isEqual(Theme.resolvedAccentNS(storedHex: nil)))
+        XCTAssertTrue(Theme.accentNS === defaultFromNil, "nil hex must serve the stable default instance")
+
+        setStoredAccentHex("not-a-color")
+        let defaultFromInvalid = Theme.accentNS
+        XCTAssertTrue(defaultFromInvalid.isEqual(Theme.resolvedAccentNS(storedHex: "not-a-color")))
+        XCTAssertTrue(Theme.accentNS === defaultFromInvalid, "invalid hex must serve the stable default instance")
+        XCTAssertTrue(
+            defaultFromInvalid === defaultFromNil,
+            "nil and invalid hex must fall back to the identical default instance"
+        )
+
+        setStoredAccentHex("#D93025")
+        let revived = Theme.accentNS
+        XCTAssertEqual(Theme.hexString(forAccent: revived), "#D93025")
+        XCTAssertTrue(revived.isEqual(custom), "memo must not serve a stale default after a nil round trip")
+
+        setStoredAccentHex("  #0A7082  ")
+        let padded = Theme.accentNS
+        XCTAssertEqual(Theme.hexString(forAccent: padded), "#0A7082")
+        XCTAssertTrue(padded.isEqual(first), "whitespace-padded key must resolve to the same custom color")
     }
 }

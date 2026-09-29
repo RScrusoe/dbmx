@@ -151,6 +151,149 @@ final class CommandPaletteTests: XCTestCase {
         }
     }
 
+    // MARK: Pre-lowered overload equivalence
+
+    func testPreLoweredQueryCharsMatchStringOverloads() {
+        let pairs: [(query: String, target: String)] = [
+            ("", "events"),
+            ("ev", ""),
+            ("", ""),
+            ("events", "events"),
+            ("evn", "events"),
+            ("zxq", "events"),
+            ("eee", "resolve_everything_value"),
+            ("globe", "🌍 globe"),
+            ("EVENTS", "events"),
+            ("ev", "events_are_everywhere"),
+            ("events_table_name", "ev"),
+            ("Mc", "MiXeD CaSe"),
+        ]
+        for (query, target) in pairs {
+            let byStrings = FuzzyMatcher.match(query: query, target: target)
+            let byTargetChars = FuzzyMatcher.match(query: query, targetChars: Array(target.lowercased()))
+            let byBoth = FuzzyMatcher.match(
+                queryChars: Array(query.lowercased()),
+                targetChars: Array(target.lowercased())
+            )
+            XCTAssertEqual(
+                byTargetChars, byStrings,
+                "query: \(query.debugDescription) target: \(target.debugDescription)"
+            )
+            XCTAssertEqual(
+                byBoth, byStrings,
+                "query: \(query.debugDescription) target: \(target.debugDescription)"
+            )
+        }
+    }
+
+    // MARK: Rank identity against the pre-change implementation
+
+    private func searchableItem(
+        id: String,
+        title: String,
+        searchText: String? = nil,
+        rank: Int? = nil,
+        frequency: Int? = nil
+    ) -> CommandPaletteItem {
+        CommandPaletteItem(
+            id: id,
+            title: title,
+            subtitle: nil,
+            destination: .action(.refreshPage),
+            recencyRank: rank,
+            frequency: frequency,
+            searchText: searchText
+        )
+    }
+
+    /// Mirrors the pre-change `rank`: the query lowered once per candidate via
+    /// `match(query:targetChars:)` against `searchText ?? title`, with the
+    /// same score/recency/frequency/title ordering and result cap.
+    private func legacyRank(_ items: [CommandPaletteItem], query: String) -> CommandPaletteModel.RankedResults {
+        guard !query.trimmingCharacters(in: .whitespaces).isEmpty else {
+            // Same ordering key as the production recency path (no title
+            // tiebreak there); Swift's stable sort keeps tied input order.
+            let sorted = items.sorted { lhs, rhs in
+                let leftRank = lhs.recencyRank ?? Int.max
+                let rightRank = rhs.recencyRank ?? Int.max
+                if leftRank != rightRank { return leftRank < rightRank }
+                let leftFrequency = lhs.frequency ?? 0
+                let rightFrequency = rhs.frequency ?? 0
+                return leftFrequency > rightFrequency
+            }
+            let capped = Array(sorted.prefix(CommandPaletteModel.maximumResults))
+            return CommandPaletteModel.RankedResults(
+                items: capped,
+                isTruncated: sorted.count > capped.count
+            )
+        }
+        let scored: [(item: CommandPaletteItem, score: Int)] = items.compactMap { item in
+            FuzzyMatcher.match(query: query, targetChars: Array((item.searchText ?? item.title).lowercased()))
+                .map { (item, $0.score) }
+        }
+        let sorted = scored.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            let leftRank = lhs.item.recencyRank ?? Int.max
+            let rightRank = rhs.item.recencyRank ?? Int.max
+            if leftRank != rightRank { return leftRank < rightRank }
+            let leftFrequency = lhs.item.frequency ?? 0
+            let rightFrequency = rhs.item.frequency ?? 0
+            if leftFrequency != rightFrequency { return leftFrequency > rightFrequency }
+            return lhs.item.title.localizedStandardCompare(rhs.item.title) == .orderedAscending
+        }
+        let capped = Array(sorted.prefix(CommandPaletteModel.maximumResults))
+        return CommandPaletteModel.RankedResults(
+            items: capped.map(\.item),
+            isTruncated: sorted.count > capped.count
+        )
+    }
+
+    func testRankMatchesPreChangeImplementation() {
+        let model = CommandPaletteModel()
+        var items: [CommandPaletteItem] = [
+            searchableItem(id: "a", title: "tenant_alpha", searchText: "prod tenant_alpha orders", rank: 4, frequency: 2),
+            searchableItem(id: "b", title: "tenant_beta", searchText: "prod tenant_beta orders", rank: 4, frequency: 8),
+            searchableItem(id: "c", title: "tenant_gamma", rank: 4, frequency: 8),
+            searchableItem(id: "d", title: "tenant_delta", searchText: "prod tenant_delta archive", rank: 7, frequency: 99),
+            searchableItem(id: "e", title: "unrelated_table", rank: 0, frequency: 1),
+        ]
+        items += (0..<70).map { index in
+            searchableItem(id: "bulk-\(index)", title: "tenant_bulk_\(index)")
+        }
+        for query in ["tenant", "TENANT", "tenant_b", "bulk_1", "prod orders", "", "   "] {
+            let actual = model.rank(items, matching: query)
+            let expected = legacyRank(items, query: query)
+            XCTAssertEqual(
+                actual.items.map(\.id), expected.items.map(\.id),
+                "query: \(query.debugDescription)"
+            )
+            XCTAssertEqual(actual.isTruncated, expected.isTruncated, "query: \(query.debugDescription)")
+        }
+    }
+
+    func testLoweredTitleCacheHoldsBeyond4096Entries() {
+        XCTAssertEqual(CommandPaletteModel.loweredTitleCacheCapacity, 16_384)
+        let before = CommandPaletteModel.loweredTitleCache.withLock { $0.count }
+        let model = CommandPaletteModel()
+        let items = (0..<5000).map { index in
+            CommandPaletteItem(
+                id: "cache-probe-\(index)",
+                title: "cache_probe_table_\(index)",
+                subtitle: nil,
+                destination: .action(.refreshPage)
+            )
+        }
+
+        let first = model.rank(items, matching: "cache_probe")
+        let afterFirst = CommandPaletteModel.loweredTitleCache.withLock { $0.count }
+        XCTAssertEqual(afterFirst - before, 5000, "no eviction/reset while under capacity")
+
+        let second = model.rank(items, matching: "cache_probe")
+        let afterSecond = CommandPaletteModel.loweredTitleCache.withLock { $0.count }
+        XCTAssertEqual(afterSecond, afterFirst, "second pass is fully cached")
+        XCTAssertEqual(second.items.map(\.id), first.items.map(\.id))
+    }
+
     // MARK: Navigation history recent entries
 
     func testRecentEntriesAreNewestFirstAndDeduplicatedByTable() {

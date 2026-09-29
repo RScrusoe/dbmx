@@ -100,6 +100,111 @@ final class TableRowExporterTests: XCTestCase {
         )
     }
 
+    private func bytesSnapshot(_ data: Data, truncated: Bool = false) -> ExplorerTableSnapshot {
+        ExplorerTableSnapshot(
+            table: ExplorerTable(database: ExplorerDatabase(profileID: "p", name: "tenant"), name: "t"),
+            columns: [ExplorerColumn(name: "b", type: "BLOB", isNullable: true)],
+            cells: [[.bytes(data, truncated: truncated)]],
+            offset: 0,
+            hasMore: false
+        )
+    }
+
+    private func insertSQL(data: Data, truncated: Bool = false) throws -> String {
+        try TableRowExporter.render(
+            snapshot: bytesSnapshot(data, truncated: truncated),
+            selectedRows: IndexSet(integer: 0),
+            format: .insertSQL
+        )
+    }
+
+    func testInsertSQLHexEncodingMatchesLowercaseFormat() throws {
+        let cases: [(Data, String)] = [
+            (Data(), "X''"),
+            (Data([0x00]), "X'00'"),
+            (Data([0xFF]), "X'ff'"),
+            (Data([0x00, 0xFF, 0x10]), "X'00ff10'"),
+            (Data([0xDE, 0xAD, 0xBE, 0xEF]), "X'deadbeef'"),
+            // Single high nibble pins the `>> 4` / `& 0x0F` digit split.
+            (Data([0xAB]), "X'ab'"),
+        ]
+        for (data, hex) in cases {
+            XCTAssertEqual(
+                try insertSQL(data: data),
+                "INSERT INTO `t` (`b`) VALUES\n(\(hex));\n",
+                "mismatch for bytes: \(data.map { String(format: "%02x", $0) }.joined())"
+            )
+        }
+    }
+
+    func testInsertSQLHexEncodingCoversEveryByteValue() throws {
+        let allBytes = Data(0...255)
+        let expectedHex = (0...255).map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(expectedHex.count, 512)
+        XCTAssertEqual(expectedHex, expectedHex.lowercased())
+
+        XCTAssertEqual(
+            try insertSQL(data: allBytes),
+            "INSERT INTO `t` (`b`) VALUES\n(X'\(expectedHex)');\n"
+        )
+    }
+
+    func testInsertSQLTruncatedBytesRenderRetainedPrefix() throws {
+        XCTAssertEqual(
+            try insertSQL(data: Data([0xDE, 0xAD]), truncated: true),
+            "INSERT INTO `t` (`b`) VALUES\n(X'dead');\n"
+        )
+    }
+
+    func testJSONBytesRenderingIsUnchanged() throws {
+        let snapshot = ExplorerTableSnapshot(
+            table: ExplorerTable(database: ExplorerDatabase(profileID: "p", name: "tenant"), name: "t"),
+            columns: [ExplorerColumn(name: "b", type: "BLOB", isNullable: true)],
+            cells: [[.bytes(Data([0xDE, 0xAD, 0xBE, 0xEF]), truncated: false)]],
+            offset: 0,
+            hasMore: false
+        )
+        XCTAssertEqual(
+            try TableRowExporter.render(snapshot: snapshot, selectedRows: IndexSet(integer: 0), format: .json),
+            "[{\"b\":\"0xdeadbeef\"}]"
+        )
+    }
+
+    private func csvSnapshot(cells: [[ExplorerTableCell]]) -> ExplorerTableSnapshot {
+        ExplorerTableSnapshot(
+            table: ExplorerTable(database: ExplorerDatabase(profileID: "p", name: "tenant"), name: "t"),
+            columns: [ExplorerColumn(name: "note", type: "TEXT", isNullable: true)],
+            cells: cells,
+            offset: 0,
+            hasMore: false
+        )
+    }
+
+    func testCSVQuotesAndDoublesSpecialCharacters() throws {
+        let cases: [(ExplorerTableCell, String)] = [
+            (.text("a\"b", truncated: false), "\"a\"\"b\""),
+            (.text("a,b", truncated: false), "\"a,b\""),
+            (.text("a\rb", truncated: false), "\"a\rb\""),
+            (.text("a\nb", truncated: false), "\"a\nb\""),
+            (.text("a,\"b\r\nc", truncated: false), "\"a,\"\"b\r\nc\""),
+            (.null, ""),
+            (.text("", truncated: false), ""),
+            (.text("plain", truncated: false), "plain"),
+            (.text("\"", truncated: false), "\"\"\"\""),
+        ]
+        for (cell, field) in cases {
+            XCTAssertEqual(
+                try TableRowExporter.render(
+                    snapshot: csvSnapshot(cells: [[cell]]),
+                    selectedRows: IndexSet(integer: 0),
+                    format: .csv
+                ),
+                "note\r\n\(field)\r\n",
+                "mismatch for cell: \(cell)"
+            )
+        }
+    }
+
     func testEmptyOrOutOfBoundsSelectionIsRejected() {
         XCTAssertThrowsError(try TableRowExporter.render(snapshot: snapshot, selectedRows: [], format: .json)) { error in
             XCTAssertEqual(error as? TableExportError, .emptySelection)

@@ -4906,10 +4906,10 @@ mod tests {
         ExplorerEngine, ExplorerError, PoolMemo, PrimaryKeyValueInput, ProfileAccessMode,
         ProfileTlsMode, QueryInput, RecentQuickConnectRecord, RecentVisitedTableRecord,
         RowDeleteInput, RowDeleteRowInput, TableBrowseInput, TableBrowsePreferenceRecord,
-        TableFilterInput, TableFilterOperator, TablePageRecord, TableSessionCache, TableSessionKey,
-        TableSortDirection, TableSortInput, UsageEventKind, MAX_APP_SETTING_KEY_BYTES,
-        MAX_APP_SETTING_VALUE_BYTES, MAX_USAGE_BUFFER_EVENTS, SCHEMA_MEMO_MAX_ENTRIES,
-        TABLE_CATALOG_MEMO_MAX_ENTRIES, TABLE_SESSION_CACHE_MAX_BYTES,
+        TableColumnRecord, TableFilterInput, TableFilterOperator, TablePageRecord,
+        TableSessionCache, TableSessionKey, TableSortDirection, TableSortInput, UsageEventKind,
+        MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES, MAX_USAGE_BUFFER_EVENTS,
+        SCHEMA_MEMO_MAX_ENTRIES, TABLE_CATALOG_MEMO_MAX_ENTRIES, TABLE_SESSION_CACHE_MAX_BYTES,
     };
     use my_dbms_persistence::UsageEvent;
     use std::sync::{atomic::Ordering, Arc};
@@ -6859,6 +6859,220 @@ mod tests {
         page.column_chunks[0].truncated_bitmap = vec![0u8; 4_096];
         let grown = estimate_table_session_bytes(&key, &input, &page);
         assert!(grown - base >= 4_096);
+    }
+
+    fn bitmap_heavy_page(
+        schema_generation: u64,
+        chunks: usize,
+        bitmap_bytes_per_chunk: usize,
+    ) -> TablePageRecord {
+        let mut page = tiny_page(schema_generation);
+        page.column_chunks = (0..chunks)
+            .map(|_| ColumnChunk {
+                kind: ColumnKind::Text,
+                null_bitmap: vec![0u8; bitmap_bytes_per_chunk],
+                int64_values: Vec::new(),
+                float64_values: Vec::new(),
+                string_values: Vec::new(),
+                binary_values: Vec::new(),
+                truncated_bitmap: vec![0u8; bitmap_bytes_per_chunk],
+            })
+            .collect();
+        page.column_count = u32::try_from(chunks).expect("test chunk counts fit in u32");
+        page
+    }
+
+    fn rich_columns_page(schema_generation: u64) -> TablePageRecord {
+        let mut page = tiny_page(schema_generation);
+        page.columns = Some(vec![TableColumnRecord {
+            name: "id".to_owned(),
+            data_type: "bigint".to_owned(),
+            nullable: false,
+            column_key: "PRI".to_owned(),
+            is_auto_increment: true,
+        }]);
+        page.offset = 25;
+        page.has_more = true;
+        page.connection_acquire_ms = 3;
+        page.metadata_ms = 5;
+        page.query_decode_ms = 7;
+        page.pool_reused = true;
+        page.effective_sort = Some(TableSortInput {
+            column: "id".to_owned(),
+            direction: TableSortDirection::Descending,
+        });
+        page
+    }
+
+    fn assert_non_column_fields_unchanged(lowered: &TablePageRecord, full: &TablePageRecord) {
+        assert_eq!(lowered.column_chunks, full.column_chunks);
+        assert_eq!(lowered.offset, full.offset);
+        assert_eq!(lowered.page_size, full.page_size);
+        assert_eq!(lowered.has_more, full.has_more);
+        assert_eq!(lowered.row_count, full.row_count);
+        assert_eq!(lowered.column_count, full.column_count);
+        assert_eq!(lowered.schema_generation, full.schema_generation);
+        assert_eq!(lowered.connection_acquire_ms, full.connection_acquire_ms);
+        assert_eq!(lowered.metadata_ms, full.metadata_ms);
+        assert_eq!(lowered.query_decode_ms, full.query_decode_ms);
+        assert_eq!(lowered.pool_reused, full.pool_reused);
+        assert_eq!(lowered.effective_sort, full.effective_sort);
+    }
+
+    #[test]
+    fn restore_shared_matches_restore_without_mutating_cache_and_refreshes_recency() {
+        let mut cache = TableSessionCache::default();
+        let key = plain_key("tab-a");
+        let input = bare_browse_input(0);
+        let page = rich_columns_page(7);
+        cache.insert(key.clone(), input.clone(), Arc::new(page.clone()));
+
+        let (shared_input, shared_page) = cache
+            .restore_shared(&key)
+            .expect("restore_shared should hit the cached entry");
+        let restored = cache
+            .restore(&key)
+            .expect("restore should hit the same cached entry");
+        assert_eq!(shared_input, input);
+        assert_eq!(restored.input, input);
+        assert_eq!(*shared_page, page);
+        assert_eq!(restored.page, page);
+
+        let (shared_input_again, shared_page_again) = cache
+            .restore_shared(&key)
+            .expect("second restore_shared should hit again");
+        assert_eq!(shared_input_again, shared_input);
+        assert_eq!(*shared_page_again, *shared_page);
+        assert_eq!(shared_page_again.column_chunks, page.column_chunks);
+        assert_eq!(shared_page_again.schema_generation, page.schema_generation);
+        assert_eq!(shared_page_again.columns, page.columns);
+        assert_eq!(shared_page_again.effective_sort, page.effective_sort);
+
+        assert_eq!(cache.restore_shared(&plain_key("tab-missing")), None);
+
+        let half_payload = TABLE_SESSION_CACHE_MAX_BYTES / 2 - 4096;
+        let mut cache = TableSessionCache::default();
+        let key_a = plain_key("tab-a");
+        let key_b = plain_key("tab-b");
+        let key_c = plain_key("tab-c");
+        let input = bare_browse_input(0);
+        cache.insert(
+            key_a.clone(),
+            input.clone(),
+            Arc::new(text_chunk_page(1, half_payload)),
+        );
+        cache.insert(
+            key_b.clone(),
+            input.clone(),
+            Arc::new(text_chunk_page(2, half_payload)),
+        );
+
+        assert!(cache.restore_shared(&key_b).is_some());
+
+        cache.insert(
+            key_c.clone(),
+            input.clone(),
+            Arc::new(text_chunk_page(3, half_payload)),
+        );
+        assert_eq!(
+            cache.probe(&key_a, &input),
+            None,
+            "least-recently-used entry must be evicted first"
+        );
+        assert_eq!(cache.probe(&key_b, &input), Some(2));
+        assert_eq!(cache.probe(&key_c, &input), Some(3));
+    }
+
+    #[test]
+    fn bitmap_heavy_pages_evict_lru_first_under_full_bitmap_accounting() {
+        let key = plain_key("tab-a");
+        let input = bare_browse_input(0);
+        let base = estimate_table_session_bytes(&key, &input, &tiny_page(1));
+        let bitmaps = bitmap_heavy_page(1, 4, 1_024);
+        let grown = estimate_table_session_bytes(&key, &input, &bitmaps);
+        assert_eq!(grown - base, 4 * 2 * 1_024 - 40);
+
+        let half_bitmap = (TABLE_SESSION_CACHE_MAX_BYTES / 2 - 4096) / 8;
+        let mut cache = TableSessionCache::default();
+        let key_a = plain_key("tab-a");
+        let key_b = plain_key("tab-b");
+        let key_c = plain_key("tab-c");
+        let page_a = bitmap_heavy_page(1, 4, half_bitmap);
+        let page_b = bitmap_heavy_page(2, 4, half_bitmap);
+        let page_c = bitmap_heavy_page(3, 4, half_bitmap);
+        for (key, page) in [&key_a, &key_b].iter().zip([&page_a, &page_b]) {
+            cache.insert((*key).clone(), input.clone(), Arc::new((*page).clone()));
+        }
+        assert_eq!(cache.probe(&key_a, &input), Some(1));
+        assert_eq!(cache.probe(&key_b, &input), Some(2));
+
+        assert!(cache.restore_shared(&key_b).is_some());
+
+        let evictions = cache.insert(key_c.clone(), input.clone(), Arc::new(page_c.clone()));
+        assert_eq!(evictions, 1);
+        assert_eq!(
+            cache.probe(&key_a, &input),
+            None,
+            "least-recently-used entry must be evicted first"
+        );
+        assert_eq!(cache.probe(&key_b, &input), Some(2));
+        assert_eq!(cache.probe(&key_c, &input), Some(3));
+        let expected = estimate_table_session_bytes(&key_b, &input, &page_b)
+            + estimate_table_session_bytes(&key_c, &input, &page_c);
+        assert_eq!(cache.stored_bytes, expected);
+    }
+
+    #[test]
+    fn bitmap_heavy_oversized_entry_is_refused_without_evicting_others() {
+        let mut cache = TableSessionCache::default();
+        let key = plain_key("tab-a");
+        let input = bare_browse_input(0);
+        cache.insert(key.clone(), input.clone(), Arc::new(tiny_page(1)));
+        let stored_before = cache.stored_bytes;
+
+        let oversized = bitmap_heavy_page(9, 4, TABLE_SESSION_CACHE_MAX_BYTES / 4);
+        assert!(
+            estimate_table_session_bytes(&plain_key("tab-z"), &input, &oversized)
+                > TABLE_SESSION_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            cache.insert(plain_key("tab-z"), input.clone(), Arc::new(oversized)),
+            0
+        );
+
+        assert_eq!(cache.probe(&plain_key("tab-z"), &input), None);
+        assert_eq!(cache.probe(&key, &input), Some(1));
+        assert_eq!(cache.stored_bytes, stored_before);
+    }
+
+    #[test]
+    fn shared_page_lowering_covers_shared_and_owned_pages_for_match_and_mismatch() {
+        let full = rich_columns_page(11);
+
+        let cached = Arc::new(full.clone());
+        let held = Arc::clone(&cached);
+        let lowered = crate::shared_page_for_known_schema(Arc::clone(&cached), Some(11));
+        assert_eq!(lowered.columns, None);
+        assert_non_column_fields_unchanged(&lowered, &full);
+        assert_eq!(held.columns, full.columns, "cache copy stays intact");
+
+        let kept = crate::shared_page_for_known_schema(Arc::clone(&cached), Some(12));
+        assert_eq!(kept, full);
+
+        let owned = Arc::new(full.clone());
+        assert_eq!(Arc::strong_count(&owned), 1);
+        let lowered_owned = crate::shared_page_for_known_schema(owned, Some(11));
+        assert_eq!(lowered_owned.columns, None);
+        assert_non_column_fields_unchanged(&lowered_owned, &full);
+
+        let owned = Arc::new(full.clone());
+        let kept_owned = crate::shared_page_for_known_schema(owned, Some(12));
+        assert_eq!(kept_owned, full);
+
+        let cached = Arc::new(full.clone());
+        let _held = Arc::clone(&cached);
+        let kept_unknown = crate::shared_page_for_known_schema(cached, None);
+        assert_eq!(kept_unknown, full);
     }
 
     #[test]

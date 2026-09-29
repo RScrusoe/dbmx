@@ -1578,6 +1578,192 @@ async fn kitchen_temporals_decode_exactly() {
     assert_eq!(expect_time(cell_in(&page, 2, "duration")), "0:00:00");
 }
 
+fn kitchen_column_names(page: &TablePage) -> Vec<&str> {
+    page.columns
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect()
+}
+
+/// Regression pin for the `decode_row` loop rewrite: row id=2 exercises the
+/// NULL branches of signed-int, text, bytes, JSON-adjacent, and temporal
+/// cells, and every value below is exactly determined by the seed (the JSON
+/// `'[]'` is already in canonical form), so the whole ordered vector is
+/// asserted at once. Any column reordering or off-by-one fails here.
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn kitchen_row_two_decodes_as_exact_ordered_cell_vector() {
+    let explorer = live_explorer().await;
+    let page = kitchen_page(&explorer).await;
+
+    assert_eq!(
+        kitchen_column_names(&page),
+        [
+            "id",
+            "flag",
+            "small_int",
+            "regular_int",
+            "big_int",
+            "huge_unsigned",
+            "ratio",
+            "price",
+            "short_text",
+            "long_text",
+            "payload",
+            "blob_data",
+            "doc",
+            "only_date",
+            "created_at",
+            "precise_at",
+            "updated_ts",
+            "duration",
+            "status",
+            "tags",
+        ]
+    );
+
+    let expected = vec![
+        TableCellValue::UnsignedInteger(2),
+        TableCellValue::Boolean(false),
+        TableCellValue::Null,
+        TableCellValue::Null,
+        TableCellValue::SignedInteger(i64::MIN),
+        TableCellValue::UnsignedInteger(10_000_000_000_000_000_000),
+        TableCellValue::FloatingPoint(-0.5),
+        TableCellValue::Decimal("0.0001".to_owned()),
+        TableCellValue::Text {
+            value: "日本語テキスト 🚀 emoji ✓".to_owned(),
+            truncated: false,
+        },
+        TableCellValue::Null,
+        TableCellValue::Null,
+        TableCellValue::Null,
+        TableCellValue::Json {
+            value: "[]".to_owned(),
+            truncated: false,
+        },
+        // SQL-NULL temporals: the `decode_temporal_bytes` None branch, also
+        // covered field-by-field in `kitchen_temporals_decode_exactly`.
+        TableCellValue::Null,
+        TableCellValue::Null,
+        TableCellValue::Null,
+        TableCellValue::Null,
+        TableCellValue::Null,
+        TableCellValue::Text {
+            value: "archived".to_owned(),
+            truncated: false,
+        },
+        TableCellValue::Text {
+            value: String::new(),
+            truncated: false,
+        },
+    ];
+    assert_eq!(page.rows[1], expected);
+}
+
+/// Companion to the row-two pin: row id=1 covers the non-NULL int, decimal,
+/// bytes, date, and datetime cells. The `doc` cell is excluded from the
+/// vector comparison because `MySQL` normalizes JSON key order server-side and
+/// the exact normalized string is a server rendering detail, not connector
+/// behavior; it is checked separately with `contains`. The surrounding slice
+/// comparison is still position-sensitive, so a reordering or off-by-one in
+/// the new loop fails on either side of the JSON column.
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn kitchen_row_one_pins_ordered_cells_around_json() {
+    let explorer = live_explorer().await;
+    let page = kitchen_page(&explorer).await;
+
+    let full_long_text = format!("HEAD-{}", "abcdefghij".repeat(120));
+    assert_eq!(full_long_text.chars().count(), 1_205);
+    let long_head: String = full_long_text.chars().take(1_024).collect();
+
+    let expected = vec![
+        TableCellValue::UnsignedInteger(1),
+        TableCellValue::Boolean(true),
+        TableCellValue::SignedInteger(42),
+        TableCellValue::SignedInteger(-7),
+        TableCellValue::SignedInteger(i64::MAX),
+        TableCellValue::UnsignedInteger(u64::MAX),
+        TableCellValue::FloatingPoint(3.75),
+        TableCellValue::Decimal("1234567890123456.7890".to_owned()),
+        TableCellValue::Text {
+            value: "plain".to_owned(),
+            truncated: false,
+        },
+        TableCellValue::Text {
+            value: long_head,
+            truncated: true,
+        },
+        TableCellValue::Bytes {
+            value: vec![0x00, 0xFF, 0x10],
+            truncated: false,
+        },
+        TableCellValue::Bytes {
+            value: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            truncated: false,
+        },
+        TableCellValue::Date("2031-02-03".to_owned()),
+        TableCellValue::DateTime("2031-02-03 04:05:06".to_owned()),
+        TableCellValue::DateTime("2031-02-03 04:05:06.123456".to_owned()),
+        TableCellValue::DateTime("2026-01-15 08:30:00".to_owned()),
+        TableCellValue::Time("13:14:15".to_owned()),
+        TableCellValue::Text {
+            value: "active".to_owned(),
+            truncated: false,
+        },
+        TableCellValue::Text {
+            value: "alpha,beta".to_owned(),
+            truncated: false,
+        },
+    ];
+
+    let row = &page.rows[0];
+    assert_eq!(row.len(), page.columns.len());
+    let doc_position = kitchen_column_names(&page)
+        .iter()
+        .position(|name| *name == "doc")
+        .expect("types_kitchen has a doc column");
+    assert_eq!(doc_position, 12);
+    assert_eq!(&row[..doc_position], &expected[..doc_position]);
+    let (doc, doc_truncated) = expect_json(&row[doc_position]);
+    assert!(doc.contains("\"kind\": \"order\""), "got: {doc}");
+    assert!(!doc_truncated);
+    assert_eq!(&row[doc_position + 1..], &expected[doc_position..]);
+}
+
+/// Regression pin for the `decode_query_row_with_kinds` loop rewrite: the
+/// same rows decoded through `fetch_page` (`decode_row`) and through an
+/// ad-hoc `SELECT` with identical columns in identical order
+/// (`decode_query_row_with_kinds`) must produce identical ordered cell
+/// vectors. The ad-hoc path has a per-cell fallback chain for unfaithful
+/// prepared-statement metadata, but every `types_kitchen` fixture value
+/// decodes on the typed attempt, so the fallback must never fire here and
+/// both paths agree exactly (result-column metadata such as nullability is
+/// intentionally excluded: only names and rows are compared).
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn browse_and_adhoc_paths_agree_on_kitchen_rows() {
+    let explorer = live_explorer().await;
+    let browsed = kitchen_page(&explorer).await;
+
+    let columns = kitchen_column_names(&browsed).join(", ");
+    let request = QueryRequest {
+        sql: format!("SELECT {columns} FROM types_kitchen ORDER BY id"),
+        row_limit: 25,
+    };
+    let queried = explorer
+        .execute_query(FIXTURE_DB, &request)
+        .await
+        .expect("ad-hoc select over the identical kitchen columns");
+
+    assert_eq!(
+        kitchen_column_names(&queried),
+        kitchen_column_names(&browsed)
+    );
+    assert_eq!(queried.rows, browsed.rows);
+}
+
 #[tokio::test]
 #[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
 async fn execute_query_caps_decoding_on_large_table_without_sql_limit() {

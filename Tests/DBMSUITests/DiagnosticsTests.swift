@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import DBMSFFI
 import XCTest
@@ -434,5 +435,282 @@ final class DiagnosticsStoreTests: XCTestCase {
         XCTAssertTrue(store.events.isEmpty)
         XCTAssertEqual(store.totalRecordedCount, 0)
         XCTAssertEqual(store.captureState, .capturing)
+    }
+
+    // MARK: No-republish regression pins
+
+    private final class EmissionBox {
+        var count = 0
+    }
+
+    private func sampleEvent(id: UInt64, sql: String = "SELECT 1") -> DiagnosticsEvent {
+        DiagnosticsEvent(id: id, operation: .query, durationNanoseconds: 1_000, sql: sql)
+    }
+
+    private func sampleAggregate() -> DiagnosticsAggregate {
+        DiagnosticsAggregate(
+            enabled: true,
+            eventCount: 10,
+            retainedBytes: 1_000,
+            droppedEvents: 0,
+            statementCount: 10,
+            errorCount: 0,
+            timeoutCount: 0,
+            cancelledCount: 0,
+            rowsReturned: 10,
+            columnsReturned: 2,
+            bytesReturned: 500,
+            cacheHits: 1,
+            cacheMisses: 0,
+            cacheEvictions: 0,
+            poolReusedCount: 1,
+            poolNewCount: 0
+        )
+    }
+
+    private func subscribed(_ store: DiagnosticsStore, _ box: EmissionBox) -> AnyCancellable {
+        store.objectWillChange.sink { _ in box.count += 1 }
+    }
+
+    func testReapplyingIdenticalBatchPublishesNothing() {
+        let store = DiagnosticsStore()
+        let batch = DiagnosticsBatch(
+            events: [sampleEvent(id: 1), sampleEvent(id: 2, sql: "SELECT 2")],
+            aggregate: sampleAggregate(),
+            droppedCount: 1,
+            evictedCount: 2,
+            retainedByteCount: 300,
+            totalRecordedCount: 5,
+            captureState: .capturing
+        )
+        let emissions = EmissionBox()
+        let cancellable = subscribed(store, emissions)
+
+        store.apply(batch, append: false)
+        XCTAssertGreaterThan(emissions.count, 0)
+
+        emissions.count = 0
+        store.apply(batch, append: false)
+        store.apply(batch, append: true)
+        XCTAssertEqual(emissions.count, 0)
+
+        XCTAssertEqual(store.events, batch.events)
+        XCTAssertEqual(store.droppedCount, 1)
+        XCTAssertEqual(store.evictedCount, 2)
+        XCTAssertEqual(store.retainedByteCount, 300)
+        XCTAssertEqual(store.totalRecordedCount, 5)
+        XCTAssertEqual(store.aggregate, batch.aggregate)
+        _ = cancellable
+    }
+
+    func testBatchWithNewEventPublishes() {
+        let store = DiagnosticsStore()
+        let first = DiagnosticsBatch(events: [sampleEvent(id: 1)])
+        let emissions = EmissionBox()
+        let cancellable = subscribed(store, emissions)
+        store.apply(first, append: false)
+
+        emissions.count = 0
+        let second = DiagnosticsBatch(events: [sampleEvent(id: 1), sampleEvent(id: 2)])
+        store.apply(second, append: false)
+
+        XCTAssertEqual(emissions.count, 1)
+        XCTAssertEqual(store.events.map(\.id), [1, 2])
+        _ = cancellable
+    }
+
+    func testMetadataOnlyChangePublishesExactlyOnce() {
+        let store = DiagnosticsStore()
+        let events = [sampleEvent(id: 1)]
+        let emissions = EmissionBox()
+        let cancellable = subscribed(store, emissions)
+        store.apply(DiagnosticsBatch(events: events, droppedCount: 1), append: false)
+
+        emissions.count = 0
+        store.apply(DiagnosticsBatch(events: events, droppedCount: 2), append: false)
+
+        XCTAssertEqual(emissions.count, 1)
+        XCTAssertEqual(store.events, events)
+        XCTAssertEqual(store.droppedCount, 2)
+        XCTAssertEqual(store.evictedCount, 0)
+        XCTAssertEqual(store.retainedByteCount, 0)
+        XCTAssertEqual(store.totalRecordedCount, 0)
+        XCTAssertNil(store.aggregate)
+        _ = cancellable
+    }
+
+    func testCaptureStateOnlyDifferencePublishesNothing() {
+        let store = DiagnosticsStore()
+        let events = [sampleEvent(id: 1)]
+        let emissions = EmissionBox()
+        let cancellable = subscribed(store, emissions)
+        store.apply(DiagnosticsBatch(events: events, captureState: .off), append: false)
+
+        emissions.count = 0
+        store.apply(DiagnosticsBatch(events: events, captureState: .capturing), append: true)
+
+        // The store owns lifecycle state and deliberately ignores the batch field.
+        XCTAssertEqual(emissions.count, 0)
+        XCTAssertEqual(store.events, events)
+        XCTAssertEqual(store.captureState, .off)
+        _ = cancellable
+    }
+
+    func testAppendDropsDuplicateIDsInsteadOfAppendingTwice() {
+        let store = DiagnosticsStore()
+        store.apply(DiagnosticsBatch(events: [sampleEvent(id: 1), sampleEvent(id: 2)]), append: false)
+        store.apply(
+            DiagnosticsBatch(
+                events: [sampleEvent(id: 2), sampleEvent(id: 3)],
+                droppedCount: 4,
+                totalRecordedCount: 9
+            ),
+            append: true
+        )
+
+        XCTAssertEqual(store.events.map(\.id), [1, 2, 3])
+        XCTAssertEqual(store.droppedCount, 4)
+        XCTAssertEqual(store.totalRecordedCount, 9)
+    }
+
+    func testAppendEvictsOldestBeyondMaximumEvents() {
+        let store = DiagnosticsStore()
+        let maximum = DiagnosticsBuffer.defaultMaximumEvents
+        let existing = (1...maximum).map { sampleEvent(id: UInt64($0)) }
+        store.apply(DiagnosticsBatch(events: existing), append: false)
+
+        let fresh = ((maximum + 1)...(maximum + 5)).map { sampleEvent(id: UInt64($0)) }
+        store.apply(DiagnosticsBatch(events: fresh), append: true)
+
+        XCTAssertEqual(store.events.count, maximum)
+        XCTAssertEqual(store.events.first?.id, 6)
+        XCTAssertEqual(store.events.last?.id, UInt64(maximum + 5))
+    }
+
+    func testReplaceDoesNotMerge() {
+        let store = DiagnosticsStore()
+        store.apply(
+            DiagnosticsBatch(events: [sampleEvent(id: 1), sampleEvent(id: 2)], droppedCount: 7),
+            append: false
+        )
+        store.apply(DiagnosticsBatch(events: [sampleEvent(id: 3)], droppedCount: 0), append: false)
+
+        XCTAssertEqual(store.events.map(\.id), [3])
+        XCTAssertEqual(store.droppedCount, 0)
+    }
+
+    func testFilteredEventsMatchesManualFiltering() {
+        let store = DiagnosticsStore()
+        let first = sampleEvent(id: 1, sql: "SELECT * FROM orders")
+        let second = sampleEvent(id: 2, sql: "SELECT 1")
+        store.apply(DiagnosticsBatch(events: [first, second]), append: false)
+
+        store.filter = DiagnosticsFilter()
+        XCTAssertEqual(store.filteredEvents, store.events.filter { store.filter.matches($0) })
+        XCTAssertEqual(store.filteredEvents.count, 2)
+
+        store.filter = DiagnosticsFilter(text: "orders")
+        XCTAssertEqual(store.filteredEvents, store.events.filter { store.filter.matches($0) })
+        XCTAssertEqual(store.filteredEvents.map(\.id), [1])
+
+        store.filter = DiagnosticsFilter(operation: .browse)
+        XCTAssertEqual(store.filteredEvents, store.events.filter { store.filter.matches($0) })
+        XCTAssertTrue(store.filteredEvents.isEmpty)
+    }
+}
+
+/// Equivalence between the current case-insensitive search and the
+/// pre-change lowercase-contains logic, plus the pass-through fast path.
+final class DiagnosticsFilterEquivalenceTests: XCTestCase {
+    private func legacyMatches(event: DiagnosticsEvent, text: String) -> Bool {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return true }
+        let needle = text.lowercased()
+        return [
+            event.displayOperationName,
+            event.profileName,
+            event.databaseName,
+            event.tableName,
+            event.sql,
+            event.errorMessage
+        ]
+        .compactMap { $0?.lowercased() }
+        .contains { $0.contains(needle) }
+    }
+
+    private func fixtureEvent() -> DiagnosticsEvent {
+        DiagnosticsEvent(
+            id: 7,
+            operation: .browse,
+            operationName: "Fetch Table Page",
+            profileName: "Acme Prod",
+            databaseName: "tenant_alpha",
+            tableName: "OrderLines",
+            durationNanoseconds: 5_000,
+            sql: "SELECT id, total FROM OrderLines WHERE total > 100",
+            errorMessage: "Connection timed out: café unavailable"
+        )
+    }
+
+    func testSearchIsCaseInsensitiveAcrossEverySearchableField() {
+        let event = fixtureEvent()
+        let needles = [
+            "tenant_alpha",
+            "TENANT_ALPHA",
+            "TeNaNt_AlPhA",
+            "nant_al",
+            "tenant",
+            "alpha",
+            "Acme Prod",
+            "acme",
+            "table page",
+            "FETCH",
+            "ORDERLINES",
+            "where TOTAL",
+            "TIMED OUT",
+            "CAFÉ",
+            "café",
+            "cafe",
+            "",
+            "   ",
+            " tenant_alpha ",
+        ]
+        for needle in needles {
+            let filter = DiagnosticsFilter(text: needle)
+            XCTAssertEqual(
+                filter.matches(event),
+                legacyMatches(event: event, text: needle),
+                "needle: \(needle.debugDescription)"
+            )
+        }
+        // Spot-check the fields the table above exercises.
+        XCTAssertTrue(DiagnosticsFilter(text: "FETCH").matches(event))
+        XCTAssertTrue(DiagnosticsFilter(text: "acme").matches(event))
+        XCTAssertTrue(DiagnosticsFilter(text: "ALPHA").matches(event))
+        XCTAssertTrue(DiagnosticsFilter(text: "orderlines").matches(event))
+        XCTAssertTrue(DiagnosticsFilter(text: "WHERE total").matches(event))
+        XCTAssertTrue(DiagnosticsFilter(text: "timed out").matches(event))
+        XCTAssertFalse(DiagnosticsFilter(text: "cafe").matches(event))
+        XCTAssertFalse(DiagnosticsFilter(text: " tenant_alpha ").matches(event))
+    }
+
+    func testEmptyOrWhitespaceTextMatchesEveryEvent() {
+        let populated = fixtureEvent()
+        let bare = DiagnosticsEvent(id: 1, operation: .query, durationNanoseconds: 1, sql: "SELECT 1")
+        for text in ["", "   ", "\n\t "] {
+            let filter = DiagnosticsFilter(text: text)
+            XCTAssertTrue(filter.matches(populated), "text: \(text.debugDescription)")
+            XCTAssertTrue(filter.matches(bare), "text: \(text.debugDescription)")
+            XCTAssertEqual(filter.matches(bare), legacyMatches(event: bare, text: text))
+        }
+    }
+
+    func testIsPassThroughOnlyWhenNothingNarrows() {
+        XCTAssertTrue(DiagnosticsFilter().isPassThrough)
+        XCTAssertTrue(DiagnosticsFilter(text: "   ").isPassThrough)
+        XCTAssertFalse(DiagnosticsFilter(text: "x").isPassThrough)
+        XCTAssertFalse(DiagnosticsFilter(operation: .query).isPassThrough)
+        XCTAssertFalse(DiagnosticsFilter(failuresOnly: true).isPassThrough)
+        XCTAssertFalse(DiagnosticsFilter(slowOnly: true).isPassThrough)
+        XCTAssertFalse(DiagnosticsFilter(contextID: "ctx-1").isPassThrough)
     }
 }

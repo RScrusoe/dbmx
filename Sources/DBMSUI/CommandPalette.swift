@@ -341,8 +341,8 @@ public struct CommandPaletteModel: Equatable, Sendable {
         return lowered
     }
 
-    private static let loweredTitleCache = OSAllocatedUnfairLock<[String: [Character]]>(initialState: [:])
-    private static let loweredTitleCacheCapacity = 16_384
+    static let loweredTitleCache = OSAllocatedUnfairLock<[String: [Character]]>(initialState: [:])
+    static let loweredTitleCacheCapacity = 16_384
 
     private func orderingKey(for item: CommandPaletteItem) -> (Int, Int) {
         let frequency = item.frequency ?? 0

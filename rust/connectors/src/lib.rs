@@ -5869,6 +5869,30 @@ mod tests {
     }
 
     #[test]
+    fn mysql_date_mismatched_prefix_falls_back_to_whole_value() {
+        // Length byte 9 disagrees with the 2-byte total, so the whole value
+        // is decoded instead; 2 bytes are too short for a date.
+        assert_eq!(super::decode_mysql_date(&[9, 0xE8]), None);
+        // A matching prefix that still leaves fewer than 4 payload bytes.
+        assert_eq!(super::decode_mysql_date(&[1, 0xE8]), None);
+    }
+
+    #[test]
+    fn mysql_date_does_not_reject_invalid_utf8() {
+        // Only the all-ASCII-digit 10-byte input takes the UTF-8 passthrough,
+        // so a 10-byte payload with an invalid trailing byte falls through to
+        // the binary rendering instead of returning None. This pins the
+        // pre-existing semantic both `String::from_utf8(..).ok()` and
+        // `std::str::from_utf8(..).ok()` share: date text is never
+        // UTF-8-validated, unlike datetime text.
+        assert_eq!(
+            super::decode_mysql_date(&[b'2', b'0', b'2', b'4', b'-', b'0', b'1', b'-', b'1', 0xFF])
+                .as_deref(),
+            Some("12338-50-52")
+        );
+    }
+
+    #[test]
     fn temporal_text_payloads_are_copied_once_and_invalid_utf8_is_rejected() {
         assert_eq!(
             super::decode_mysql_datetime(b"2024-01-15 10:20:30.5").as_deref(),
@@ -5928,6 +5952,51 @@ mod tests {
             super::decode_mysql_datetime(&[5, 0xE8, 0x07, 1, 15, 10]),
             None
         );
+    }
+
+    #[test]
+    fn mysql_datetime_mismatched_prefix_falls_back_to_whole_value() {
+        // Length byte 8 disagrees with the 3-byte total, so the whole value
+        // is decoded instead; 3 bytes are too short for a datetime.
+        assert_eq!(super::decode_mysql_datetime(&[8, 0xE8, 0x07]), None);
+    }
+
+    #[test]
+    fn mysql_datetime_text_passthrough_preserves_valid_non_ascii_utf8() {
+        // The text branch validates UTF-8 but otherwise copies verbatim,
+        // including non-ASCII content past the 19-byte minimum.
+        let text = "2024-01-15 10:20:30é";
+        assert!(text.len() >= 19);
+        assert_eq!(
+            super::decode_mysql_datetime(text.as_bytes()).as_deref(),
+            Some(text)
+        );
+    }
+
+    #[test]
+    fn temporal_date_and_datetime_diverge_on_shared_bytes() {
+        // The borrowed-bytes change must not alias these two decoders: the
+        // same payload renders differently per kind.
+        let dashed = b"2024-01-15 10:20:30";
+        assert_eq!(
+            super::decode_mysql_datetime(dashed).as_deref(),
+            Some("2024-01-15 10:20:30")
+        );
+        assert_eq!(
+            super::decode_mysql_date(dashed).as_deref(),
+            Some("12338-50-52")
+        );
+        let digits = b"2024011500";
+        assert_eq!(
+            super::decode_mysql_date(digits).as_deref(),
+            Some("2024011500")
+        );
+        assert_eq!(
+            super::decode_mysql_datetime(digits).as_deref(),
+            Some("12338-50-52 48:49:49")
+        );
+        assert_eq!(super::decode_mysql_date(&[]), None);
+        assert_eq!(super::decode_mysql_datetime(&[]), None);
     }
 
     #[test]
