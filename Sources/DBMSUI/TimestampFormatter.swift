@@ -95,6 +95,13 @@ public struct TimestampFormatter: Sendable {
         guard mode != .raw else { return rawValue }
         if columnKind == .date { return rawValue }
 
+        // Memo hits skip parsing entirely; parsing dominates the cost of a
+        // cold render and is a pure function of the same key.
+        if mode == .utc || mode == .local {
+            let key = DisplayMemoKey(rawValue: rawValue, kind: columnKind, interpretation: interpretation, mode: mode)
+            if let hit = Self.memoizedDisplay(forKey: key) { return hit }
+        }
+
         guard let instant = Self.parse(rawValue, interpretation: interpretation) else {
             return rawValue
         }
@@ -103,13 +110,15 @@ public struct TimestampFormatter: Sendable {
         case .raw:
             return rawValue
         case .utc:
-            return Self.memoizedDisplay(
+            return Self.storeDisplay(
+                Self.isoString(from: instant, timeZone: Self.utcTimeZone),
                 forKey: Self.DisplayMemoKey(rawValue: rawValue, kind: columnKind, interpretation: interpretation, mode: mode)
-            ) { Self.isoString(from: instant, timeZone: TimeZone(identifier: "UTC")) }
+            )
         case .local:
-            return Self.memoizedDisplay(
+            return Self.storeDisplay(
+                Self.isoString(from: instant, timeZone: .current),
                 forKey: Self.DisplayMemoKey(rawValue: rawValue, kind: columnKind, interpretation: interpretation, mode: mode)
-            ) { Self.isoString(from: instant, timeZone: .current) }
+            )
         case .relative:
             // Relative labels depend on `now`, so they stay uncached.
             return Self.relativeLabel(from: instant, to: now)
@@ -163,20 +172,16 @@ public struct TimestampFormatter: Sendable {
         }
     }
 
-    private static func memoizedDisplay(
-        forKey key: DisplayMemoKey,
-        producing render: () -> String
-    ) -> String {
-        let cached = displayMemo.withLock { state -> String? in
+    private static func memoizedDisplay(forKey key: DisplayMemoKey) -> String? {
+        displayMemo.withLock { state -> String? in
             guard let entry = state.entries[key], entry.generation == state.generation else {
                 return nil
             }
             return entry.value
         }
-        if let cached { return cached }
+    }
 
-        let value = render()
-
+    private static func storeDisplay(_ value: String, forKey key: DisplayMemoKey) -> String {
         displayMemo.withLock { state in
             if state.entries.count >= displayMemoCapacity {
                 state.entries.removeAll()
@@ -184,6 +189,22 @@ public struct TimestampFormatter: Sendable {
             state.entries[key] = (state.generation, value)
         }
         return value
+    }
+
+    private static let utcTimeZone = TimeZone(identifier: "UTC")!
+
+    private static let timeZoneByIdentifier = OSAllocatedUnfairLock<[String: TimeZone]>(initialState: [:])
+
+    /// `TimeZone(identifier:)` is costly and was resolved once per rendered
+    /// cell; identifiers are few, so resolved zones are memoized.
+    private static func timeZone(identifier: String) -> TimeZone? {
+        timeZoneByIdentifier.withLock { cache in
+            if let cached = cache[identifier] { return cached }
+            guard let created = TimeZone(identifier: identifier) else { return nil }
+            if cache.count >= 32 { cache.removeAll() }
+            cache[identifier] = created
+            return created
+        }
     }
 
     private static let dateTimePattern = try! NSRegularExpression(
@@ -214,7 +235,10 @@ public struct TimestampFormatter: Sendable {
             return parseUnixEpoch(rawValue)
         }
         let sourceTimeZone = interpretation.timeZoneIdentifier
-            .flatMap(TimeZone.init(identifier:)) ?? TimeZone(identifier: "UTC")!
+            .flatMap(timeZone(identifier:)) ?? utcTimeZone
+        if sourceTimeZone == utcTimeZone, let fast = parseUTCFixedShape(rawValue) {
+            return fast
+        }
         return parseCalendarDateTime(rawValue, in: sourceTimeZone)
     }
 
@@ -228,7 +252,56 @@ public struct TimestampFormatter: Sendable {
         return Date(timeIntervalSince1970: seconds)
     }
 
-    private static func parseCalendarDateTime(_ value: String, in timeZone: TimeZone) -> Date? {
+    /// Allocation-free parse for the two dominant MySQL shapes,
+    /// "YYYY-MM-DD" and "YYYY-MM-DD HH:MM:SS", read in UTC. Returns nil for
+    /// anything else (fractions, odd shapes, pre-Gregorian years, invalid
+    /// fields) so the calendar path keeps deciding those; where it answers,
+    /// it matches that path exactly.
+    static func parseUTCFixedShape(_ value: String) -> Date? {
+        var value = value
+        return value.withUTF8 { bytes -> Date? in
+            guard bytes.count == 10 || bytes.count == 19 else { return nil }
+            func digits(_ start: Int, _ count: Int) -> Int? {
+                var result = 0
+                for offset in start..<(start + count) {
+                    let byte = bytes[offset]
+                    guard byte >= 0x30, byte <= 0x39 else { return nil }
+                    result = result * 10 + Int(byte - 0x30)
+                }
+                return result
+            }
+            guard bytes[4] == 0x2D, bytes[7] == 0x2D,
+                  let year = digits(0, 4), let month = digits(5, 2), let day = digits(8, 2)
+            else { return nil }
+            var hour = 0, minute = 0, second = 0
+            if bytes.count == 19 {
+                guard bytes[10] == 0x20, bytes[13] == 0x3A, bytes[16] == 0x3A,
+                      let parsedHour = digits(11, 2), let parsedMinute = digits(14, 2), let parsedSecond = digits(17, 2)
+                else { return nil }
+                hour = parsedHour
+                minute = parsedMinute
+                second = parsedSecond
+            }
+            guard year >= 1583, month >= 1, month <= 12, day >= 1,
+                  hour <= 23, minute <= 59, second <= 59
+            else { return nil }
+            let isLeap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+            let monthLengths = [31, isLeap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+            guard day <= monthLengths[month - 1] else { return nil }
+            // Days-from-civil (proleptic Gregorian), epoch 1970-01-01.
+            let shiftedYear = month <= 2 ? year - 1 : year
+            let era = shiftedYear / 400
+            let yearOfEra = shiftedYear - era * 400
+            let shiftedMonth = month > 2 ? month - 3 : month + 9
+            let dayOfYear = (153 * shiftedMonth + 2) / 5 + day - 1
+            let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+            let days = era * 146_097 + dayOfEra - 719_468
+            let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second
+            return Date(timeIntervalSince1970: TimeInterval(seconds))
+        }
+    }
+
+    static func parseCalendarDateTime(_ value: String, in timeZone: TimeZone) -> Date? {
         // "YYYY-MM-DD[ HH:MM:SS[.ffffff]]" — MySQL canonical shapes.
         let regex = dateTimePattern
         guard let match = regex.firstMatch(in: value, range: NSRange(value.startIndex..., in: value))

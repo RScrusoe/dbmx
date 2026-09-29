@@ -194,11 +194,10 @@ public enum TableRowExporter {
     }
 
     private static func csvField(_ value: String) -> String {
-        let escaped = value.replacingOccurrences(of: "\"", with: "\"\"")
         guard value.contains(where: { $0 == "," || $0 == "\"" || $0 == "\n" || $0 == "\r" }) else {
             return value
         }
-        return "\"\(escaped)\""
+        return "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\""
     }
 
     private static func jsonValue(cell: ExplorerTableCell, type: String) -> Any {
@@ -306,7 +305,7 @@ public enum TableRowExporter {
         case let .floatingPoint(value): return String(value)
         case let .decimal(value): return value
         case let .bytes(value, _):
-            return "X'" + value.map { String(format: "%02x", $0) }.joined() + "'"
+            return "X'" + hexString(value) + "'"
         case let .text(raw, _):
             let normalizedType = type.lowercased()
             if isNumericType(normalizedType), NSDecimalNumber(string: raw) != NSDecimalNumber.notANumber {
@@ -318,6 +317,18 @@ public enum TableRowExporter {
         case .null:
             return "NULL"
         }
+    }
+
+    private static let hexDigits = Array("0123456789abcdef".utf8)
+
+    private static func hexString<Bytes: Collection>(_ bytes: Bytes) -> String where Bytes.Element == UInt8 {
+        var output = [UInt8]()
+        output.reserveCapacity(bytes.count * 2)
+        for byte in bytes {
+            output.append(hexDigits[Int(byte >> 4)])
+            output.append(hexDigits[Int(byte & 0x0F)])
+        }
+        return String(decoding: output, as: UTF8.self)
     }
 
     private static func quoteStringLiteral(_ raw: String) -> String {

@@ -217,7 +217,12 @@ public enum FuzzyMatcher {
 
     /// Pre-lowered form for callers ranking many stable titles per keystroke.
     public static func match(query: String, targetChars: [Character]) -> FuzzyMatchResult? {
-        let queryChars = Array(query.lowercased())
+        match(queryChars: Array(query.lowercased()), targetChars: targetChars)
+    }
+
+    /// Pre-lowered query and target: the per-keystroke loop over thousands of
+    /// catalog names lowers the query once instead of once per candidate.
+    public static func match(queryChars: [Character], targetChars: [Character]) -> FuzzyMatchResult? {
         guard !queryChars.isEmpty else {
             return FuzzyMatchResult(score: 0, matchedIndexes: [])
         }
@@ -279,8 +284,9 @@ public struct CommandPaletteModel: Equatable, Sendable {
         guard !query.trimmingCharacters(in: .whitespaces).isEmpty else {
             return rankedByRecency(items)
         }
+        let queryChars = Array(query.lowercased())
         let scored: [(item: CommandPaletteItem, score: Int)] = items.compactMap { item in
-            FuzzyMatcher.match(query: query, targetChars: Self.loweredMatchChars(for: item))
+            FuzzyMatcher.match(queryChars: queryChars, targetChars: Self.loweredMatchChars(for: item))
                 .map { (item, $0.score) }
         }
         let sorted = sortedByRankingRules(scored)
@@ -336,7 +342,7 @@ public struct CommandPaletteModel: Equatable, Sendable {
     }
 
     private static let loweredTitleCache = OSAllocatedUnfairLock<[String: [Character]]>(initialState: [:])
-    private static let loweredTitleCacheCapacity = 4096
+    private static let loweredTitleCacheCapacity = 16_384
 
     private func orderingKey(for item: CommandPaletteItem) -> (Int, Int) {
         let frequency = item.frequency ?? 0

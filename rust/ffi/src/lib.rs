@@ -903,14 +903,25 @@ impl TableSessionCache {
         Some(Arc::clone(&entry.page))
     }
 
-    fn restore(&mut self, key: &TableSessionKey) -> Option<TableBrowseSessionRecord> {
+    /// Refreshes recency and hands back the shared page so the caller can
+    /// copy it into an owned FFI record after releasing the cache lock.
+    fn restore_shared(
+        &mut self,
+        key: &TableSessionKey,
+    ) -> Option<(TableBrowseInput, Arc<TablePageRecord>)> {
         let usage = self.next_usage();
         let entry = self.entries.get_mut(key)?;
         entry.last_used = usage;
-        Some(TableBrowseSessionRecord {
-            input: entry.input.clone(),
-            page: unwrap_or_clone_arc(Arc::clone(&entry.page)),
-        })
+        Some((entry.input.clone(), Arc::clone(&entry.page)))
+    }
+
+    #[cfg(test)]
+    fn restore(&mut self, key: &TableSessionKey) -> Option<TableBrowseSessionRecord> {
+        self.restore_shared(key)
+            .map(|(input, page)| TableBrowseSessionRecord {
+                input,
+                page: unwrap_or_clone_arc(page),
+            })
     }
 
     /// Returns the stored page's schema generation only when the request is
@@ -1029,11 +1040,10 @@ fn estimate_table_session_bytes(
         .saturating_add(string_bytes(&key.profile_id))
         .saturating_add(string_bytes(&key.database))
         .saturating_add(string_bytes(&key.table));
-    let bitmap_bytes = |len: usize| len.div_ceil(8);
     for chunk in &page.column_chunks {
         bytes = bytes
-            .saturating_add(bitmap_bytes(chunk.null_bitmap.len()))
-            .saturating_add(bitmap_bytes(chunk.truncated_bitmap.len()));
+            .saturating_add(chunk.null_bitmap.len())
+            .saturating_add(chunk.truncated_bitmap.len());
         bytes = bytes.saturating_add(
             chunk
                 .null_bitmap
@@ -2424,11 +2434,15 @@ impl ExplorerEngine {
             table: table.clone(),
         };
         let restore_started = Instant::now();
-        let restored = self
+        let shared = self
             .table_sessions
             .lock()
             .map_err(|_| ExplorerError::Initialization)
-            .map(|mut cache| cache.restore(&key))?;
+            .map(|mut cache| cache.restore_shared(&key))?;
+        let restored = shared.map(|(input, page)| TableBrowseSessionRecord {
+            input,
+            page: unwrap_or_clone_arc(page),
+        });
         let observed = now_unix_seconds();
         let mut event = UsageEvent::minimal(observed, UsageEventKind::SessionRestore);
         event.cache_hit = Some(restored.is_some());
@@ -4286,6 +4300,16 @@ fn shared_page_for_known_schema(
     known_schema_generation: Option<u64>,
 ) -> TablePageRecord {
     if known_schema_generation == Some(page.schema_generation) {
+        if Arc::strong_count(&page) > 1 {
+            // Shared with the cache: skip copying the column metadata the
+            // caller already holds.
+            return TablePageRecord {
+                columns: None,
+                column_chunks: page.column_chunks.clone(),
+                effective_sort: page.effective_sort.clone(),
+                ..*page
+            };
+        }
         let mut lowered = unwrap_or_clone_arc(page);
         lowered.columns = None;
         return lowered;
@@ -6808,6 +6832,33 @@ mod tests {
 
     fn tiny_page(schema_generation: u64) -> TablePageRecord {
         text_chunk_page(schema_generation, 8)
+    }
+
+    #[test]
+    fn shared_page_lowering_drops_known_columns_without_touching_cached_page() {
+        let mut page = tiny_page(5);
+        page.columns = Some(Vec::new());
+        let cached = Arc::new(page.clone());
+        let held = Arc::clone(&cached);
+
+        let lowered = crate::shared_page_for_known_schema(Arc::clone(&cached), Some(5));
+        assert_eq!(lowered.columns, None);
+        assert_eq!(lowered.column_chunks, page.column_chunks);
+        assert_eq!(held.columns, Some(Vec::new()), "cache copy stays intact");
+
+        let unknown = crate::shared_page_for_known_schema(cached, Some(6));
+        assert_eq!(unknown, page);
+    }
+
+    #[test]
+    fn session_size_estimate_counts_bitmap_bytes_in_full() {
+        let key = plain_key("tab-a");
+        let input = bare_browse_input(0);
+        let mut page = tiny_page(1);
+        let base = estimate_table_session_bytes(&key, &input, &page);
+        page.column_chunks[0].truncated_bitmap = vec![0u8; 4_096];
+        let grown = estimate_table_session_bytes(&key, &input, &page);
+        assert!(grown - base >= 4_096);
     }
 
     #[test]

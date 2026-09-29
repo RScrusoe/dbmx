@@ -293,6 +293,17 @@ public struct TableGridView: NSViewRepresentable {
         private var selectedRows: IndexSet
         private var findText: String = ""
         private var lastSeenFindText: String = ""
+        /// Resolved once per update instead of once per matching cell:
+        /// `Theme.accentNS` consults user defaults on every access.
+        private var findHighlightColor: NSColor?
+        /// Coordinator-local view of the current page's rendered matrix so the
+        /// per-cell path never rebuilds a page identity or takes the shared
+        /// memo's lock. Valid only for the recorded generation and plan
+        /// signature; dropped whenever the rendered page changes.
+        private var localMatrix: [[String]]?
+        private var localMatrixGeneration = 0
+        private var localMatrixSignature = ""
+        private(set) var renderedPageIDBuildCount = 0
         private var scrollToRow: Int?
         private var scrollGeneration = 0
         private var lastAppliedScrollGeneration = 0
@@ -334,6 +345,7 @@ public struct TableGridView: NSViewRepresentable {
             self.lastSeenDisplayGeneration = displayGeneration
             self.findText = findText
             self.lastSeenFindText = findText
+            self.findHighlightColor = findText.isEmpty ? nil : Self.findMatchBackground
             self.scrollToRow = scrollToRow
             self.scrollGeneration = scrollGeneration
             self.lastAppliedScrollGeneration = scrollGeneration
@@ -436,8 +448,9 @@ public struct TableGridView: NSViewRepresentable {
                             .foregroundColor: textField.textColor ?? NSColor.labelColor,
                         ]
                     )
+                    let matchBackground = findHighlightColor ?? Self.findMatchBackground
                     for range in matchRanges {
-                        highlighted.addAttribute(.backgroundColor, value: Self.findMatchBackground, range: range)
+                        highlighted.addAttribute(.backgroundColor, value: matchBackground, range: range)
                     }
                     textField.attributedStringValue = highlighted
                 }
@@ -512,31 +525,46 @@ public struct TableGridView: NSViewRepresentable {
             guard let renderedTextMemo else {
                 return displayTextOverride(column, cell) ?? cell.displayText
             }
-            let pageID = GridRenderedPageID(snapshot: snapshot)
-            if let matrix = renderedTextMemo.cached(
-                pageID: pageID,
-                generation: lastSeenDisplayGeneration,
-                plansSignature: renderSignature
-            ), matrix.indices.contains(row), matrix[row].indices.contains(column) {
-                return matrix[row][column]
-            }
-            // Filtered find lenses render a row subset under a different page
-            // identity; those transient views render directly instead of
-            // evicting the shared full-page matrix.
-            guard pageID.rowCount <= GridRenderedTextMemo.maxRows else {
+            if let matrix = localMatrix,
+               localMatrixGeneration == lastSeenDisplayGeneration,
+               localMatrixSignature == renderSignature
+            {
+                if matrix.indices.contains(row), matrix[row].indices.contains(column) {
+                    return matrix[row][column]
+                }
                 return displayTextOverride(column, cell) ?? cell.displayText
             }
-            let matrix = renderedTextMemo.texts(
+            renderedPageIDBuildCount += 1
+            let pageID = GridRenderedPageID(snapshot: snapshot)
+            let matrix: [[String]]
+            if let cachedMatrix = renderedTextMemo.cached(
                 pageID: pageID,
                 generation: lastSeenDisplayGeneration,
                 plansSignature: renderSignature
             ) {
-                snapshot.cells.map { cells in
-                    cells.enumerated().map { column, cell in
-                        displayTextOverride(column, cell) ?? cell.displayText
+                matrix = cachedMatrix
+            } else {
+                // Filtered find lenses render a row subset under a different page
+                // identity; those transient views render directly instead of
+                // evicting the shared full-page matrix.
+                guard pageID.rowCount <= GridRenderedTextMemo.maxRows else {
+                    return displayTextOverride(column, cell) ?? cell.displayText
+                }
+                matrix = renderedTextMemo.texts(
+                    pageID: pageID,
+                    generation: lastSeenDisplayGeneration,
+                    plansSignature: renderSignature
+                ) {
+                    snapshot.cells.map { cells in
+                        cells.enumerated().map { column, cell in
+                            displayTextOverride(column, cell) ?? cell.displayText
+                        }
                     }
                 }
             }
+            localMatrix = matrix
+            localMatrixGeneration = lastSeenDisplayGeneration
+            localMatrixSignature = renderSignature
             guard matrix.indices.contains(row), matrix[row].indices.contains(column) else {
                 return displayTextOverride(column, cell) ?? cell.displayText
             }
@@ -553,13 +581,21 @@ public struct TableGridView: NSViewRepresentable {
             let limit = autoFit
                 ? GridColumnWidthEstimator.autoFitValueTextLimit
                 : GridColumnWidthEstimator.valueTextLimit
-            let font = Self.normalFont
+            let attributes: [NSAttributedString.Key: Any] = [.font: Self.normalFont]
+            var measuredWidths: [String: CGFloat] = [:]
             let samples = GridColumnWidthEstimator.sampleIndexes(
                 rowCount: snapshot.cells.count,
                 sampleCount: GridColumnWidthEstimator.sampleRowCount
             ).map { row -> CGFloat in
                 let text = String(renderedDisplayText(row: row, column: index, cell: snapshot.cells[row][index]).prefix(limit))
-                return GridColumnWidthEstimator.measure(text, font: font) + GridColumnWidthEstimator.cellPadding
+                let textWidth: CGFloat
+                if let known = measuredWidths[text] {
+                    textWidth = known
+                } else {
+                    textWidth = (text as NSString).size(withAttributes: attributes).width
+                    measuredWidths[text] = textWidth
+                }
+                return textWidth + GridColumnWidthEstimator.cellPadding
             }
             return GridColumnWidthEstimator.width(
                 headerTextWidth: headerTextWidth,
@@ -801,10 +837,12 @@ public struct TableGridView: NSViewRepresentable {
                     tableView.removeTableColumn(column)
                 }
                 self.snapshot = snapshot
+                localMatrix = nil
                 installColumns(on: tableView)
                 isSwappingColumns = false
             } else {
                 self.snapshot = snapshot
+                localMatrix = nil
                 // Widths persist per table+column-structure in the width store.
                 // A cached page with no more rows than already measured keeps
                 // its widths; only genuinely new row volume re-measures, and
@@ -838,6 +876,7 @@ public struct TableGridView: NSViewRepresentable {
             let findTextChanged = findText != lastSeenFindText
             lastSeenFindText = findText
             self.findText = findText
+            self.findHighlightColor = findText.isEmpty ? nil : Self.findMatchBackground
             self.scrollToRow = scrollToRow
             self.scrollGeneration = scrollGeneration
             updateSortIndicator(on: tableView)
@@ -1115,11 +1154,10 @@ enum TableGridClipboard {
     }
 
     private static func csvField(_ value: String) -> String {
-        let escaped = value.replacingOccurrences(of: "\"", with: "\"\"")
         guard value.contains(where: { $0 == "," || $0 == "\"" || $0 == "\n" || $0 == "\r" }) else {
             return value
         }
-        return "\"\(escaped)\""
+        return "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\""
     }
 }
 

@@ -44,6 +44,17 @@ final class SQLEditorTextView: NSTextView {
         super.draw(dirtyRect)
     }
 
+    private static var cachedLineFill: (accent: NSColor, fill: NSColor)?
+
+    /// The band repaints on every caret move and scroll; the tinted color is
+    /// derived once per accent instance instead of once per draw.
+    private static func currentLineFill(for accent: NSColor) -> NSColor {
+        if let cached = cachedLineFill, cached.accent === accent { return cached.fill }
+        let fill = accent.withAlphaComponent(0.09)
+        cachedLineFill = (accent, fill)
+        return fill
+    }
+
     /// Paints behind the glyphs from draw(_:) instead of using a text
     /// attribute so the highlighter's setAttributes sweep can never drop it.
     private func drawCurrentLineHighlight() {
@@ -66,7 +77,7 @@ final class SQLEditorTextView: NSTextView {
             width: max(bounds.width, 1),
             height: lineRect.height
         )
-        Theme.accentNS.withAlphaComponent(0.09).setFill()
+        Self.currentLineFill(for: Theme.accentNS).setFill()
         bandRect.fill()
     }
 }
@@ -464,13 +475,24 @@ public struct SQLEditorView: NSViewRepresentable {
             parent.onCaretChange(textView.selectedRange().location)
         }
 
+        /// NSTextView reports one edit through both `didChangeText` and the
+        /// delegate, and paste adds a third call. Highlighting and completion
+        /// scheduling depend only on the text, so an already-handled string
+        /// is not processed again.
+        private var lastHandledText: String?
+        private(set) var highlightPassCount = 0
+
         func handleManualTextChange(_ textView: SQLEditorTextView) {
-            parent.text = textView.string
+            let current = textView.string
+            if let lastHandledText, lastHandledText == current { return }
+            parent.text = current
             applyHighlighting(in: textView)
             scheduleCompletions()
         }
 
         func applyHighlighting(in textView: SQLEditorTextView) {
+            highlightPassCount += 1
+            lastHandledText = textView.string
             let tokens = SQLHighlighter.tokens(in: textView.string)
             guard let storage = textView.textStorage else { return }
             SQLHighlighter.apply(tokens, to: storage, base: SQLEditorView.baseAttributes)

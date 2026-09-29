@@ -196,19 +196,30 @@ public struct DiagnosticsFilter: Sendable, Equatable {
         guard !failuresOnly || event.outcome != .success else { return false }
         guard !slowOnly || event.durationNanoseconds >= slowThresholdNanoseconds else { return false }
         guard contextID == nil || contextID == event.contextID else { return false }
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return true }
+        guard hasSearchText else { return true }
+        return Self.searchableFields(of: event).contains { field in
+            field.range(of: text, options: .caseInsensitive) != nil
+        }
+    }
 
-        let needle = text.lowercased()
-        return [
+    var hasSearchText: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// True when no criterion narrows the list, so callers can skip per-event work.
+    var isPassThrough: Bool {
+        operation == nil && !failuresOnly && !slowOnly && contextID == nil && !hasSearchText
+    }
+
+    private static func searchableFields(of event: DiagnosticsEvent) -> [String] {
+        [
             event.displayOperationName,
             event.profileName,
             event.databaseName,
             event.tableName,
             event.sql,
             event.errorMessage
-        ]
-        .compactMap { $0?.lowercased() }
-        .contains { $0.contains(needle) }
+        ].compactMap { $0 }
     }
 }
 
@@ -362,7 +373,7 @@ public final class DiagnosticsStore: ObservableObject {
     }
 
     public var filteredEvents: [DiagnosticsEvent] {
-        events.filter { filter.matches($0) }
+        filter.isPassThrough ? events : events.filter { filter.matches($0) }
     }
 
     public var summary: DiagnosticsSummary { DiagnosticsSummary(events: events, aggregate: aggregate) }
@@ -496,29 +507,35 @@ public final class DiagnosticsStore: ObservableObject {
         }
     }
 
-    private func apply(_ batch: DiagnosticsBatch, append: Bool) {
+    func apply(_ batch: DiagnosticsBatch, append: Bool) {
         if append {
             let existingIDs = Set(events.map(\.id))
-            events.append(contentsOf: batch.events.filter { !existingIDs.contains($0.id) })
-            if events.count > DiagnosticsBuffer.defaultMaximumEvents {
-                events.removeFirst(events.count - DiagnosticsBuffer.defaultMaximumEvents)
+            let fresh = batch.events.filter { !existingIDs.contains($0.id) }
+            if !fresh.isEmpty {
+                var merged = events
+                merged.append(contentsOf: fresh)
+                if merged.count > DiagnosticsBuffer.defaultMaximumEvents {
+                    merged.removeFirst(merged.count - DiagnosticsBuffer.defaultMaximumEvents)
+                }
+                events = merged
             }
-        } else {
+        } else if events != batch.events {
             events = batch.events
         }
         applyMetadata(from: batch)
         lastEventID = events.last?.id ?? lastEventID
     }
 
+    /// The store owns the UI lifecycle state (capture state is never taken from
+    /// a batch), so a stale "disabled" snapshot cannot race an async enable.
+    /// Each `@Published` write invalidates every observing view, and the
+    /// window polls every 250 ms; an idle poll must therefore publish nothing.
     private func applyMetadata(from batch: DiagnosticsBatch) {
-        // The store owns the UI lifecycle state. In particular, retaining it
-        // here avoids a stale "disabled" snapshot racing the async enable
-        // request and flipping the indicator back off.
-        droppedCount = batch.droppedCount
-        evictedCount = batch.evictedCount
-        retainedByteCount = batch.retainedByteCount
-        totalRecordedCount = batch.totalRecordedCount
-        aggregate = batch.aggregate
+        if droppedCount != batch.droppedCount { droppedCount = batch.droppedCount }
+        if evictedCount != batch.evictedCount { evictedCount = batch.evictedCount }
+        if retainedByteCount != batch.retainedByteCount { retainedByteCount = batch.retainedByteCount }
+        if totalRecordedCount != batch.totalRecordedCount { totalRecordedCount = batch.totalRecordedCount }
+        if aggregate != batch.aggregate { aggregate = batch.aggregate }
     }
 }
 

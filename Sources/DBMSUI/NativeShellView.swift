@@ -543,7 +543,7 @@ public struct NativeShellView: View {
             if selectedRowIndexes != target { selectedRowIndexes = target }
         }
         .onChange(of: tableDetailMode) { _, mode in
-            if mode == .overview { viewModel.loadTableOverview() }
+            if mode == .overview { viewModel.loadTableOverview(force: false) }
         }
         .onChange(of: viewModel.completeTableExportState) { _, state in
             switch state {

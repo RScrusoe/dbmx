@@ -82,6 +82,10 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
     private var profiles: [ExplorerProfile] = []
     private var databaseSearchTask: Task<Void, Never>?
     private var tableListTask: Task<Void, Never>?
+    /// Identity of the un-forced load `tableListTask` is running, so duplicate
+    /// requests from row/chooser/sheet paths join it instead of restarting it.
+    private var tableListInFlightDatabase: ExplorerDatabase?
+    private var databaseSearchInFlight: DatabaseSearchKey?
     private var recentDatabasesTask: Task<Void, Never>?
     private var autoSelectDefaultDatabase = true
 
@@ -168,8 +172,24 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
         tableCatalogHasMore = false
     }
 
+    private struct DatabaseSearchKey: Equatable {
+        let profileID: String
+        let query: String
+    }
+
     public func startDatabaseSearch(refresh: Bool, debounce: Bool = false) {
+        if !refresh,
+           !debounce,
+           let inFlight = databaseSearchInFlight,
+           inFlight == DatabaseSearchKey(profileID: selectedProfileID ?? "", query: databaseSearchText),
+           let task = databaseSearchTask,
+           !task.isCancelled,
+           databasesState == .loading
+        {
+            return
+        }
         databaseSearchTask?.cancel()
+        databaseSearchInFlight = nil
         guard let profileID = selectedProfileID else {
             databasesState = .idle
             databaseCatalogHasMore = false
@@ -190,7 +210,12 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
         // catalog in the same main-actor turn; this state prevents those
         // paths from starting duplicate network calls.
         databasesState = .loading
+        let searchKey = DatabaseSearchKey(profileID: profileID, query: query)
+        databaseSearchInFlight = searchKey
         databaseSearchTask = Task { [weak self, client] in
+            defer {
+                if let self, self.databaseSearchInFlight == searchKey { self.databaseSearchInFlight = nil }
+            }
             if debounce {
                 do { try await Task.sleep(nanoseconds: 180_000_000) } catch { return }
             }
@@ -266,10 +291,21 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
     }
 
     public func loadTables(in database: ExplorerDatabase, refresh: Bool) {
+        if !refresh,
+           tableListInFlightDatabase == database,
+           let task = tableListTask,
+           !task.isCancelled
+        {
+            return
+        }
         tableListTask?.cancel()
+        tableListInFlightDatabase = refresh ? nil : database
         tableListTask = Task { [weak self, client] in
             guard let self else { return }
-            self.tablesState = .loading
+            defer {
+                if self.tableListInFlightDatabase == database { self.tableListInFlightDatabase = nil }
+            }
+            if self.tablesState != .loading { self.tablesState = .loading }
             do {
                 let catalog = try await client.tables(in: database, refresh: refresh)
                 guard !Task.isCancelled, self.selectedDatabase == database else { return }
@@ -542,6 +578,7 @@ public final class ExplorerViewModel: ObservableObject {
     /// feedback instead of flashing for a single runloop.
     static let refreshStripMinimumDuration: TimeInterval = 0.35
     private var overviewTask: Task<Void, Never>?
+    private var overviewInFlightTable: ExplorerTable?
     private var preferenceWriteTask: Task<Void, Never>?
     /// Armed by explicit Apply/Clear/sort actions. Lands only when the kicked-off
     /// load installs successfully within `durablePreferenceSaveThreshold`.
@@ -1395,15 +1432,27 @@ public final class ExplorerViewModel: ObservableObject {
     /// Loads bounded table metadata separately from the paginated row page.
     /// The overview never changes the active browse filters, sort, page, or
     /// row selection.
-    public func loadTableOverview() {
+    public func loadTableOverview(force: Bool = true) {
         guard let table = selectedTable else {
             tableOverviewState = .idle
             return
         }
+        if !force,
+           overviewInFlightTable == table,
+           let task = overviewTask,
+           !task.isCancelled,
+           tableOverviewState == .loading
+        {
+            return
+        }
         overviewTask?.cancel()
-        tableOverviewState = .loading
+        overviewInFlightTable = table
+        if tableOverviewState != .loading { tableOverviewState = .loading }
         overviewTask = Task { [weak self, client] in
             guard let self else { return }
+            defer {
+                if self.overviewInFlightTable == table { self.overviewInFlightTable = nil }
+            }
             do {
                 let overview = try await client.overview(table: table)
                 guard !Task.isCancelled, self.selectedTable == table else { return }
@@ -3182,16 +3231,34 @@ public final class ExplorerViewModel: ObservableObject {
             let profileID = selectedProfileID,
             let cached = cachedDatabaseCatalog(profileID: profileID)
         else { return .empty }
-        let items = cached.items.map { database -> CommandPaletteItem in
-            let hasWarmTables = cachedTableCatalog(for: database)?.items.isEmpty == false
-            return CommandPaletteItem(
+        let items = cached.items.map { database in
+            CommandPaletteItem(
                 id: "db:\(database.name)",
                 title: database.name,
-                subtitle: hasWarmTables ? "Database · tables ready" : "Database",
+                subtitle: "Database",
                 destination: .database(database)
             )
         }
         var ranked = commandPaletteModel.rank(items, matching: query)
+        // The warm-tables lookup consults the client cache, so run it only for
+        // the bounded visible rows rather than every database per keystroke.
+        ranked = CommandPaletteModel.RankedResults(
+            items: ranked.items.map { item in
+                guard case let .database(database) = item.destination,
+                      cachedTableCatalog(for: database)?.items.isEmpty == false
+                else { return item }
+                return CommandPaletteItem(
+                    id: item.id,
+                    title: item.title,
+                    subtitle: "Database · tables ready",
+                    destination: item.destination,
+                    recencyRank: item.recencyRank,
+                    frequency: item.frequency,
+                    searchText: item.searchText
+                )
+            },
+            isTruncated: ranked.isTruncated
+        )
         if cached.hasMore && ranked.isTruncated == false && query.isEmpty {
             ranked = CommandPaletteModel.RankedResults(items: ranked.items, isTruncated: true)
         }
@@ -3525,7 +3592,9 @@ public final class ExplorerViewModel: ObservableObject {
                 // displays it: skip the FFI transfer and any state churn.
                 guard !Task.isCancelled else { return }
                 self.resetRowDetailState()
-                self.tableState = .loaded(retained)
+                // Re-assigning the identical page would still invalidate the
+                // whole shell; only publish when a different page is shown.
+                if !self.displaysExactLoad(of: retained) { self.tableState = .loaded(retained) }
                 return
             }
             // A cancel that lands between the synchronous strip raise above
@@ -3581,6 +3650,13 @@ public final class ExplorerViewModel: ObservableObject {
             guard generation == self.refreshStripGeneration else { return }
             self.isTableRefreshInFlight = false
         }
+    }
+
+    /// Cheap identity check (no cell walk): one fetch stamps a unique
+    /// `loadedAt`, and a retained page is the same object graph as displayed.
+    private func displaysExactLoad(of snapshot: ExplorerTableSnapshot) -> Bool {
+        guard case let .loaded(shown) = tableState else { return false }
+        return shown.isSameLoad(as: snapshot)
     }
 
     private func displaysSnapshotForTable(_ table: ExplorerTable) -> Bool {
@@ -3675,7 +3751,7 @@ public final class ExplorerViewModel: ObservableObject {
                     let self,
                     generation == self.snapshotDiffGeneration,
                     self.selectedTable == table,
-                    self.loadedSnapshot == snapshot
+                    self.displaysExactLoad(of: snapshot)
                 else { return }
                 self.snapshotDiff = computed
             }
@@ -4343,4 +4419,17 @@ public final class ExplorerViewModel: ObservableObject {
 
 public extension ExplorerViewModel {
     static func live() -> ExplorerViewModel { ExplorerViewModel(client: GeneratedExplorerClient.live) }
+}
+
+extension ExplorerTableSnapshot {
+    /// Compares fetch identity without walking every cell of the page.
+    func isSameLoad(as other: ExplorerTableSnapshot) -> Bool {
+        table == other.table
+            && offset == other.offset
+            && loadedAt == other.loadedAt
+            && schemaGeneration == other.schemaGeneration
+            && cells.count == other.cells.count
+            && columns.count == other.columns.count
+            && hasMore == other.hasMore
+    }
 }

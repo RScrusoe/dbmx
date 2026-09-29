@@ -85,14 +85,29 @@ enum Theme {
     /// `Theme.Syntax.key` and similar aliases stay pointer-equal across
     /// accesses, which existing highlighter tests assert.
     static var accentNS: NSColor {
-        if let hex = UserDefaults.standard.string(forKey: accentHexDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !hex.isEmpty,
-           let custom = accentNSColor(fromHex: hex)
-        {
-            return custom
-        }
-        return defaultAccentNSValue
+        accentMemo.color(forStoredHex: UserDefaults.standard.string(forKey: accentHexDefaultsKey))
     }
+
+    /// Draw paths read `accentNS` per cell/frame. Parsing the stored hex each
+    /// time allocated a scanner and a fresh color; the last resolved pair is
+    /// reused until the stored string changes.
+    private final class AccentMemo: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storedHex: String?
+        private var resolved: NSColor?
+
+        func color(forStoredHex stored: String?) -> NSColor {
+            lock.lock()
+            defer { lock.unlock() }
+            if let resolved, storedHex == stored { return resolved }
+            let color = Theme.resolvedAccentNS(storedHex: stored)
+            storedHex = stored
+            resolved = color
+            return color
+        }
+    }
+
+    private static let accentMemo = AccentMemo()
     static var accent: Color { Color(nsColor: accentNS) }
 
     /// Cached built-in adaptive teal pair. Single instances preserve the

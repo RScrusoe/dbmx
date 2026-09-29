@@ -808,10 +808,10 @@ struct ExplorerCatalogCache: Sendable {
     }
 
     private mutating func value(for key: Key) -> Value? {
-        guard var entry = entries[key] else { return nil }
-        entry.lastUsed = nextUsage()
-        entries[key] = entry
-        return entry.value
+        guard entries[key] != nil else { return nil }
+        let usage = nextUsage()
+        entries[key]?.lastUsed = usage
+        return entries[key]?.value
     }
 
     @discardableResult

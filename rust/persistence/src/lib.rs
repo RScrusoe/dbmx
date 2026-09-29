@@ -46,6 +46,29 @@ pub const MAX_USAGE_EVENT_ROWS: i64 = 131_072;
 /// rather than understates reclaimed bytes.
 pub const USAGE_EVENT_ESTIMATED_ROW_BYTES: i64 = 96;
 
+/// Statements retained per connection by the prepared-statement cache.
+/// Sized to cover the read repositories one navigation session touches
+/// without evicting and re-preparing on every call.
+const PREPARED_STATEMENT_CACHE_CAPACITY: usize = 32;
+
+/// Rows pruned per byte-budget pass in
+/// [`UsageEventRepository::enforce_retention`].
+const USAGE_EVENT_PRUNE_BATCH_ROWS: i64 = 1000;
+
+/// Upper bound on byte-budget passes so one cleanup run stays bounded even if
+/// pruning cannot reach the budget.
+const USAGE_EVENT_PRUNE_MAX_PASSES: usize = 64;
+
+/// Text bytes one usage-event row contributes, shared by the whole-table
+/// measurement and the per-row `RETURNING` payload of a prune pass so a
+/// reclaimed-rows sum is exactly the amount a rescan would have reported.
+const USAGE_EVENT_TEXT_BYTES_SQL: &str = "LENGTH(COALESCE(profile_name, '')) +
+                         LENGTH(COALESCE(database_name, '')) +
+                         LENGTH(COALESCE(table_name, '')) +
+                         LENGTH(COALESCE(sort_column, '')) +
+                         LENGTH(COALESCE(filter_summary, '')) +
+                         LENGTH(COALESCE(sql_text, ''))";
+
 /// Returns the component this adapter layer builds upon.
 #[must_use]
 pub const fn domain_component() -> &'static str {
@@ -332,9 +355,18 @@ impl PersistentStore {
                 "PRAGMA foreign_keys = ON;
                  PRAGMA busy_timeout = 5000;
                  PRAGMA journal_mode = WAL;
-                 PRAGMA synchronous = NORMAL;",
+                 PRAGMA synchronous = NORMAL;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA cache_size = -8192;
+                 PRAGMA journal_size_limit = 4194304;",
             )
-            .map_err(PersistenceError::OperationFailed)
+            .map_err(PersistenceError::OperationFailed)?;
+        // Hot-path repositories reuse cached statements; the rusqlite default
+        // of 16 slots is below the working set of one navigation session, so
+        // a smaller cache would evict and re-prepare on every call.
+        self.connection
+            .set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
+        Ok(())
     }
 
     /// Returns the current `PRAGMA user_version` value.
@@ -371,6 +403,10 @@ impl PersistentStore {
         let found = self.schema_version()?;
         if found > supported {
             return Err(PersistenceError::UnsupportedSchema { found, supported });
+        }
+
+        if found == supported {
+            return Ok(());
         }
 
         let transaction = self
@@ -686,7 +722,7 @@ impl SettingsRepository<'_> {
         let mut statement = self
             .store
             .connection
-            .prepare("SELECT value FROM app_settings WHERE key = ?1")
+            .prepare_cached("SELECT value FROM app_settings WHERE key = ?1")
             .map_err(PersistenceError::OperationFailed)?;
         let mut rows = statement
             .query([&key.0])
@@ -886,7 +922,7 @@ impl ConnectionProfileRepository<'_> {
     /// # Errors
     /// Returns a redacted operation error when the query cannot be completed.
     pub fn list(&self) -> Result<Vec<ConnectionProfile>, PersistenceError> {
-        let mut statement = self.store.connection.prepare(
+        let mut statement = self.store.connection.prepare_cached(
             "SELECT profile_id, name, host, port, username, access_mode, tls_mode, default_database, folder
              FROM connection_profiles ORDER BY name COLLATE NOCASE, profile_id",
         ).map_err(PersistenceError::OperationFailed)?;
@@ -906,7 +942,7 @@ impl ConnectionProfileRepository<'_> {
         &self,
         id: &ConnectionProfileId,
     ) -> Result<Option<ConnectionProfile>, PersistenceError> {
-        let mut statement = self.store.connection.prepare(
+        let mut statement = self.store.connection.prepare_cached(
             "SELECT profile_id, name, host, port, username, access_mode, tls_mode, default_database, folder
              FROM connection_profiles WHERE profile_id = ?1",
         ).map_err(PersistenceError::OperationFailed)?;
@@ -1068,7 +1104,7 @@ impl RecentDatabaseRepository<'_> {
         let mut statement = self
             .store
             .connection
-            .prepare(
+            .prepare_cached(
                 "SELECT database_name FROM recent_databases
                  WHERE profile_id = ?1
                  ORDER BY recency DESC, database_name ASC
@@ -1168,7 +1204,7 @@ impl RecentQuickConnectRepository<'_> {
         let mut statement = self
             .store
             .connection
-            .prepare(
+            .prepare_cached(
                 "SELECT profile_id, database_name, table_name FROM recent_quick_connects
                  ORDER BY recency DESC, profile_id ASC, database_name ASC
                  LIMIT ?1",
@@ -1281,7 +1317,7 @@ impl RecentVisitedTableRepository<'_> {
         let mut statement = self
             .store
             .connection
-            .prepare(
+            .prepare_cached(
                 "SELECT profile_id, database_name, table_name FROM recent_visited_tables
                  ORDER BY recency DESC, profile_id ASC, database_name ASC, table_name ASC
                  LIMIT ?1",
@@ -1533,7 +1569,7 @@ impl CredentialRepository<'_> {
         let mut statement = self
             .store
             .connection
-            .prepare(
+            .prepare_cached(
                 "SELECT credential_id, profile_id, cleartext_password
                  FROM credentials WHERE profile_id = ?1",
             )
@@ -1690,7 +1726,7 @@ impl TableBrowsePreferenceRepository<'_> {
         let mut statement = self
             .store
             .connection
-            .prepare(
+            .prepare_cached(
                 "SELECT filters_json, sort_column, sort_direction
                  FROM table_browse_preferences
                  WHERE profile_id = ?1 AND database_name = ?2 AND table_name = ?3",
@@ -1781,7 +1817,7 @@ impl TableSchemaCacheRepository<'_> {
         let mut statement = self
             .store
             .connection
-            .prepare(
+            .prepare_cached(
                 "SELECT columns_json, stats_json, indexes_json FROM table_schema_cache
                  WHERE profile_id = ?1 AND database_name = ?2 AND table_name = ?3",
             )
@@ -1914,7 +1950,7 @@ impl DatabaseCatalogCacheRepository<'_> {
         let mut statement = self
             .store
             .connection
-            .prepare(
+            .prepare_cached(
                 "SELECT databases_json, has_more FROM database_catalog_cache WHERE profile_id = ?1",
             )
             .map_err(PersistenceError::OperationFailed)?;
@@ -2039,7 +2075,7 @@ impl TableCatalogCacheRepository<'_> {
         let mut statement = self
             .store
             .connection
-            .prepare(
+            .prepare_cached(
                 "SELECT tables_json, has_more FROM table_catalog_cache
                  WHERE profile_id = ?1 AND database_name = ?2",
             )
@@ -2335,7 +2371,7 @@ impl UsageEventRepository<'_> {
             .map_err(PersistenceError::OperationFailed)?;
         for event in events {
             transaction
-                .execute(
+                .prepare_cached(
                     "INSERT INTO usage_events(
                         recorded_at, event_kind, offset_bucket, page_size,
                         filter_count, has_explicit_sort, refresh, cache_hit,
@@ -2344,7 +2380,9 @@ impl UsageEventRepository<'_> {
                         offset_value, filter_summary, sql_text
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-                    rusqlite::params![
+                )
+                .and_then(|mut statement| {
+                    statement.execute(rusqlite::params![
                         event.recorded_at,
                         event.kind.as_str(),
                         event.offset_bucket.map(i64::from),
@@ -2370,8 +2408,8 @@ impl UsageEventRepository<'_> {
                             .map(|offset| i64::try_from(offset).unwrap_or(i64::MAX)),
                         event.filter_summary.clone(),
                         event.sql_text.clone(),
-                    ],
-                )
+                    ])
+                })
                 .map_err(PersistenceError::OperationFailed)?;
         }
         transaction
@@ -2391,7 +2429,7 @@ impl UsageEventRepository<'_> {
         let mut statement = self
             .store
             .connection
-            .prepare(
+            .prepare_cached(
                 "SELECT event_kind, COUNT(*) FROM usage_events
                  WHERE recorded_at >= ?1
                  GROUP BY event_kind ORDER BY COUNT(*) DESC, event_kind ASC",
@@ -2429,7 +2467,7 @@ impl UsageEventRepository<'_> {
         let mut statement = self
             .store
             .connection
-            .prepare(
+            .prepare_cached(
                 "SELECT offset_bucket, COUNT(*) FROM usage_events
                  WHERE event_kind = 'browse_page' AND recorded_at >= ?1
                  GROUP BY offset_bucket ORDER BY offset_bucket ASC",
@@ -2480,7 +2518,7 @@ impl UsageEventRepository<'_> {
         let mut statement = self
             .store
             .connection
-            .prepare(
+            .prepare_cached(
                 "SELECT recorded_at, event_kind, offset_bucket, page_size,
                     filter_count, has_explicit_sort, refresh, cache_hit,
                     tab_count, duration_ms, profile_name, database_name,
@@ -2513,29 +2551,61 @@ impl UsageEventRepository<'_> {
     /// # Errors
     /// Returns a redacted error when the query cannot be completed.
     pub fn estimated_bytes(&self) -> Result<u64, PersistenceError> {
+        let (rows, text_bytes) = self.usage_event_footprint()?;
+        Ok(usage_event_estimated_bytes(rows, text_bytes))
+    }
+
+    /// Measures the table once as `(rows, stored text bytes)`.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the query cannot be completed.
+    fn usage_event_footprint(&self) -> Result<(u64, u64), PersistenceError> {
         let (rows, text_bytes): (i64, i64) = self
             .store
             .connection
             .query_row(
-                "SELECT COUNT(*),
-                    COALESCE(SUM(
-                        LENGTH(COALESCE(profile_name, '')) +
-                        LENGTH(COALESCE(database_name, '')) +
-                        LENGTH(COALESCE(table_name, '')) +
-                        LENGTH(COALESCE(sort_column, '')) +
-                        LENGTH(COALESCE(filter_summary, '')) +
-                        LENGTH(COALESCE(sql_text, ''))
-                    ), 0)
-                 FROM usage_events",
+                &format!(
+                    "SELECT COUNT(*), COALESCE(SUM({USAGE_EVENT_TEXT_BYTES_SQL}), 0)
+                 FROM usage_events"
+                ),
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(PersistenceError::OperationFailed)?;
-        let rows = u64::try_from(rows).unwrap_or(0);
-        let text_bytes = u64::try_from(text_bytes).unwrap_or(0);
-        Ok(rows
-            .saturating_mul(u64::try_from(USAGE_EVENT_ESTIMATED_ROW_BYTES).unwrap_or(0))
-            .saturating_add(text_bytes))
+        Ok((
+            u64::try_from(rows).unwrap_or(0),
+            u64::try_from(text_bytes).unwrap_or(0),
+        ))
+    }
+
+    /// Deletes the `limit` oldest rows and reports `(rows removed, text bytes
+    /// those rows contributed)` so callers can keep an exact running estimate
+    /// without rescanning the table.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the deletion cannot be completed.
+    fn delete_oldest_usage_events(&self, limit: i64) -> Result<(u64, u64), PersistenceError> {
+        let mut statement = self
+            .store
+            .connection
+            .prepare_cached(&format!(
+                "DELETE FROM usage_events WHERE id IN (
+                     SELECT id FROM usage_events ORDER BY id ASC LIMIT ?1
+                 )
+                 RETURNING {USAGE_EVENT_TEXT_BYTES_SQL}"
+            ))
+            .map_err(PersistenceError::OperationFailed)?;
+        let mut rows = statement
+            .query([limit])
+            .map_err(PersistenceError::OperationFailed)?;
+        let mut deleted = 0u64;
+        let mut text_bytes = 0u64;
+        while let Some(row) = rows.next().map_err(PersistenceError::OperationFailed)? {
+            let row_bytes: i64 = row.get(0).map_err(PersistenceError::OperationFailed)?;
+            deleted = deleted.saturating_add(1);
+            text_bytes = text_bytes.saturating_add(u64::try_from(row_bytes).unwrap_or(0));
+        }
+        Ok((deleted, text_bytes))
     }
 
     /// Deletes events older than `cutoff_unix_seconds` and reports rows removed.
@@ -2556,8 +2626,10 @@ impl UsageEventRepository<'_> {
     /// Enforces the 90-day age cap and the 20 MiB size cap, oldest rows
     /// first. The size check uses measured text bytes plus a conservative
     /// per-row estimate, so wide rows from the temporary raw-SQL analysis
-    /// flag cannot push the table past the budget. Runs only from the
-    /// idle-only cleanup task, never on the query path.
+    /// flag cannot push the table past the budget. The table is measured once
+    /// and every prune pass subtracts the text bytes it reclaimed, which keeps
+    /// the estimate exact without rescanning the table per pass. Runs only
+    /// from the idle-only cleanup task, never on the query path.
     ///
     /// # Errors
     /// Returns a redacted error when retention cannot be enforced.
@@ -2567,48 +2639,34 @@ impl UsageEventRepository<'_> {
     ) -> Result<UsagePruneStats, PersistenceError> {
         let age_cutoff = now_unix_seconds.saturating_sub(MAX_USAGE_EVENT_AGE_DAYS * 86_400);
         let deleted_by_age = self.prune_older_than(age_cutoff)?;
-        let total: i64 = self
-            .store
-            .connection
-            .query_row("SELECT COUNT(*) FROM usage_events", [], |row| row.get(0))
-            .map_err(PersistenceError::OperationFailed)?;
-        let row_overflow = total.saturating_sub(MAX_USAGE_EVENT_ROWS);
+        let budget = u64::try_from(MAX_USAGE_EVENTS_BYTES).unwrap_or(u64::MAX);
+        let (mut rows, mut text_bytes) = self.usage_event_footprint()?;
         let mut deleted_by_size = 0u64;
+
+        let row_overflow = i64::try_from(rows)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(MAX_USAGE_EVENT_ROWS);
         if row_overflow > 0 {
-            deleted_by_size = deleted_by_size.saturating_add(
-                self.store
-                    .connection
-                    .execute(
-                        "DELETE FROM usage_events WHERE id IN (
-                             SELECT id FROM usage_events ORDER BY id ASC LIMIT ?1
-                         )",
-                        [row_overflow],
-                    )
-                    .map(|changed| u64::try_from(changed).unwrap_or(u64::MAX))
-                    .map_err(PersistenceError::OperationFailed)?,
-            );
+            let (deleted, reclaimed) = self.delete_oldest_usage_events(row_overflow)?;
+            deleted_by_size = deleted_by_size.saturating_add(deleted);
+            rows = rows.saturating_sub(deleted);
+            text_bytes = text_bytes.saturating_sub(reclaimed);
         }
-        for _ in 0..64 {
-            if self.estimated_bytes()? <= u64::try_from(MAX_USAGE_EVENTS_BYTES).unwrap_or(u64::MAX)
-            {
+
+        for _ in 0..USAGE_EVENT_PRUNE_MAX_PASSES {
+            if usage_event_estimated_bytes(rows, text_bytes) <= budget {
                 break;
             }
-            let deleted = self
-                .store
-                .connection
-                .execute(
-                    "DELETE FROM usage_events WHERE id IN (
-                         SELECT id FROM usage_events ORDER BY id ASC LIMIT 1000
-                     )",
-                    [],
-                )
-                .map(|changed| u64::try_from(changed).unwrap_or(u64::MAX))
-                .map_err(PersistenceError::OperationFailed)?;
+            let (deleted, reclaimed) =
+                self.delete_oldest_usage_events(USAGE_EVENT_PRUNE_BATCH_ROWS)?;
             deleted_by_size = deleted_by_size.saturating_add(deleted);
             if deleted == 0 {
                 break;
             }
+            rows = rows.saturating_sub(deleted);
+            text_bytes = text_bytes.saturating_sub(reclaimed);
         }
+
         let deleted = deleted_by_age.saturating_add(deleted_by_size);
         let bytes_reclaimed_estimate =
             deleted.saturating_mul(u64::try_from(USAGE_EVENT_ESTIMATED_ROW_BYTES).unwrap_or(0));
@@ -2626,6 +2684,13 @@ impl PersistentStore {
     pub const fn usage_events(&mut self) -> UsageEventRepository<'_> {
         UsageEventRepository { store: self }
     }
+}
+
+/// Combines a row count and its measured text bytes into the size estimate the
+/// usage-event budget is enforced against.
+fn usage_event_estimated_bytes(rows: u64, text_bytes: u64) -> u64 {
+    rows.saturating_mul(u64::try_from(USAGE_EVENT_ESTIMATED_ROW_BYTES).unwrap_or(0))
+        .saturating_add(text_bytes)
 }
 
 fn usage_kind_from_storage(value: &str) -> Result<UsageEventKind, rusqlite::Error> {
@@ -3523,6 +3588,46 @@ mod tests {
             .connection()
             .query_row("PRAGMA synchronous", [], |row| row.get(0))?;
         assert_eq!(synchronous, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn file_store_applies_performance_pragmas() -> Result<(), PersistenceError> {
+        let directory = tempfile::tempdir().map_err(|_| PersistenceError::InvalidMigrationPlan)?;
+        let store = PersistentStore::open_file(&directory.path().join("state.sqlite"))?;
+        let temp_store: i64 = store
+            .connection()
+            .query_row("PRAGMA temp_store", [], |row| row.get(0))?;
+        assert_eq!(temp_store, 2, "temp_store must be MEMORY");
+        let cache_size: i64 = store
+            .connection()
+            .query_row("PRAGMA cache_size", [], |row| row.get(0))?;
+        assert_eq!(cache_size, -8192);
+        let busy_timeout: i64 = store
+            .connection()
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+        assert_eq!(busy_timeout, 5000);
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_an_up_to_date_store_keeps_schema_and_data() -> Result<(), PersistenceError> {
+        let directory = tempfile::tempdir().map_err(|_| PersistenceError::InvalidMigrationPlan)?;
+        let path = directory.path().join("state.sqlite");
+        let version = {
+            let mut store = PersistentStore::open_file(&path)?;
+            store
+                .settings()
+                .write(&SettingKey::new("k"), &SettingValue::new("v"))?;
+            store.schema_version()?
+        };
+        let mut reopened = PersistentStore::open_file(&path)?;
+        reopened.migrate(APP_MIGRATIONS)?;
+        assert_eq!(reopened.schema_version()?, version);
+        assert_eq!(
+            reopened.settings().read(&SettingKey::new("k"))?,
+            Some(SettingValue::new("v"))
+        );
         Ok(())
     }
 

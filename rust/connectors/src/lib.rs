@@ -2818,11 +2818,11 @@ fn column_kinds(columns: &[ColumnDescription]) -> Vec<ColumnKind> {
 
 /// Decodes one raw row against pre-parsed column kinds.
 fn decode_row(row: &MySqlRow, kinds: &[ColumnKind]) -> Result<Vec<TableCellValue>, ConnectorError> {
-    kinds
-        .iter()
-        .enumerate()
-        .map(|(index, kind)| decode_cell(row, index, *kind))
-        .collect()
+    let mut cells = Vec::with_capacity(kinds.len());
+    for (index, kind) in kinds.iter().enumerate() {
+        cells.push(decode_cell(row, index, *kind)?);
+    }
+    Ok(cells)
 }
 
 /// Ad-hoc query variant of [`decode_row`] for one streamed row, tolerating
@@ -2832,11 +2832,11 @@ fn decode_query_row_with_kinds(
     row: &MySqlRow,
     kinds: &[ColumnKind],
 ) -> Result<Vec<TableCellValue>, ConnectorError> {
-    kinds
-        .iter()
-        .enumerate()
-        .map(|(index, kind)| decode_query_cell(row, index, *kind))
-        .collect()
+    let mut cells = Vec::with_capacity(kinds.len());
+    for (index, kind) in kinds.iter().enumerate() {
+        cells.push(decode_query_cell(row, index, *kind)?);
+    }
+    Ok(cells)
 }
 
 fn decode_cell(
@@ -2908,14 +2908,14 @@ fn decode_temporal_bytes(
     kind: TemporalKind,
 ) -> Result<TableCellValue, ConnectorError> {
     let value = row
-        .try_get_unchecked::<Option<Vec<u8>>, _>(index)
+        .try_get_unchecked::<Option<&[u8]>, _>(index)
         .map_err(|_| ConnectorError::CellDecode)?;
     let Some(value) = value else {
         return Ok(TableCellValue::Null);
     };
     let rendered = match kind {
-        TemporalKind::Date => decode_mysql_date(&value),
-        TemporalKind::DateTime => decode_mysql_datetime(&value),
+        TemporalKind::Date => decode_mysql_date(value),
+        TemporalKind::DateTime => decode_mysql_datetime(value),
     }
     .ok_or(ConnectorError::CellDecode)?;
     Ok(match kind {
@@ -2926,7 +2926,7 @@ fn decode_temporal_bytes(
 
 fn decode_mysql_date(value: &[u8]) -> Option<String> {
     if value.len() == 10 && value.iter().all(u8::is_ascii_digit) {
-        return String::from_utf8(value.to_vec()).ok();
+        return std::str::from_utf8(value).ok().map(str::to_owned);
     }
     let payload = value
         .first()
@@ -2943,7 +2943,7 @@ fn decode_mysql_date(value: &[u8]) -> Option<String> {
 
 fn decode_mysql_datetime(value: &[u8]) -> Option<String> {
     if value.len() >= 19 && value[4] == b'-' {
-        return String::from_utf8(value.to_vec()).ok();
+        return std::str::from_utf8(value).ok().map(str::to_owned);
     }
     let (length, payload) = value
         .first()
@@ -5866,6 +5866,17 @@ mod tests {
         assert_eq!(super::decode_mysql_date(&[]), None);
         assert_eq!(super::decode_mysql_date(&[2, 0xE8, 0x07]), None);
         assert_eq!(super::decode_mysql_date(&[3, 0xE8, 0x07, 12]), None);
+    }
+
+    #[test]
+    fn temporal_text_payloads_are_copied_once_and_invalid_utf8_is_rejected() {
+        assert_eq!(
+            super::decode_mysql_datetime(b"2024-01-15 10:20:30.5").as_deref(),
+            Some("2024-01-15 10:20:30.5")
+        );
+        let mut invalid = b"2024-01-15 10:20:3".to_vec();
+        invalid.push(0xFF);
+        assert_eq!(super::decode_mysql_datetime(&invalid), None);
     }
 
     #[test]
