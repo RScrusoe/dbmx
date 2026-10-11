@@ -76,14 +76,18 @@ struct CommandPaletteView: View {
 
     /// Arrows, Enter, Tab, and Backspace-on-empty must win over the field's
     /// default text editing, so they run through a local event monitor while
-    /// the palette is open.
+    /// the palette is open. Escape is *not* claimed here: the shell's single
+    /// router owns it, and a second Escape consumer in a second monitor is
+    /// what made the old ordering depend on monitor registration order.
     private func installKeyMonitor() {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard viewModel.isCommandPalettePresented else { return event }
             switch event.keyCode {
-            case 125: // down arrow
+            case WindowKeyCode.downArrow:
                 moveHighlight(1)
                 return nil
-            case 126: // up arrow
+            case WindowKeyCode.upArrow:
                 moveHighlight(-1)
                 return nil
             case 36: // enter
@@ -98,9 +102,6 @@ struct CommandPaletteView: View {
                     return nil
                 }
                 return event
-            case 53: // escape — the keyboardShortcut on close also fires; keep for safety
-                viewModel.dismissCommandPalette()
-                return nil
             default:
                 return event
             }
@@ -143,7 +144,6 @@ struct CommandPaletteView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .keyboardShortcut(.escape, modifiers: [])
             .accessibilityLabel("Close palette")
         }
         .padding(.horizontal, 14)

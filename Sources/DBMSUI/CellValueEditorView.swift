@@ -32,6 +32,7 @@ struct CellValueEditorSheet: View {
     @State private var validationMessage: String?
     @State private var isLoadingFullValue = false
     @State private var fullValueLoadFailed = false
+    @State private var hasAutoCopied = false
     @State private var matchCount = 0
     @FocusState private var findFieldFocused: Bool
 
@@ -57,10 +58,10 @@ struct CellValueEditorSheet: View {
         // Show the value already present in the grid immediately. A large
         // value may be only a bounded preview, but an empty editor is much
         // worse: it hides useful content while the complete-value read is in
-        // flight and leaves nothing to inspect if that read fails.
-        _editorText = State(initialValue: initialMode == .json
-            ? CellEditorSupport.prettyPrintedJSON(value) ?? value
-            : value)
+        // flight and leaves nothing to inspect if that read fails. The shown
+        // text and the clipboard payload share one definition so they can
+        // never diverge.
+        _editorText = State(initialValue: CellEditorSupport.editorPayload(for: value))
         _isLoadingFullValue = State(initialValue: loadFullValue != nil)
     }
 
@@ -178,7 +179,7 @@ struct CellValueEditorSheet: View {
         }
         .frame(minWidth: 720, minHeight: 480)
         .task {
-            await loadCompleteValueIfNeeded()
+            await loadCompleteValueAndAutoCopy()
         }
         .onChange(of: mode) { _, newMode in
             switch newMode {
@@ -231,29 +232,54 @@ struct CellValueEditorSheet: View {
         navigationRequest = CellFindNavigationRequest(direction: direction)
     }
 
-    private func loadCompleteValueIfNeeded() async {
-        guard let loadFullValue else { return }
-        isLoadingFullValue = true
-        defer { isLoadingFullValue = false }
-        do {
-            let completeValue = try await loadFullValue()
-            guard !Task.isCancelled else { return }
-            let completeMode: CellValueEditorMode = CellEditorSupport.isJSON(completeValue) ? .json : .text
-            // Install the full text before changing the segmented control so
-            // the mode-change handler never validates the old bounded preview
-            // as though it were the complete value.
-            editorText = completeMode == .json
-                ? CellEditorSupport.prettyPrintedJSON(completeValue) ?? completeValue
-                : completeValue
-            mode = completeMode
-            validationMessage = nil
-        } catch is CancellationError {
-            return
-        } catch {
-            fullValueLoadFailed = true
-            validationMessage = (error as? LocalizedError)?.errorDescription
-                ?? "The complete cell value could not be loaded. Refresh the table and try again."
+    /// Loads the complete value when the grid supplied a bounded preview, then
+    /// puts the settled value on the clipboard.
+    ///
+    /// The copy waits for the read because a preview is a *prefix* of a large
+    /// value: copying it would look like a successful copy of a value that is
+    /// silently incomplete. Cancellation returns before copying, since a
+    /// cancelled read also leaves the preview on screen.
+    private func loadCompleteValueAndAutoCopy() async {
+        if let loadFullValue {
+            isLoadingFullValue = true
+            defer { isLoadingFullValue = false }
+            do {
+                let completeValue = try await loadFullValue()
+                guard !Task.isCancelled else { return }
+                installCompleteValue(completeValue)
+            } catch is CancellationError {
+                return
+            } catch {
+                fullValueLoadFailed = true
+                validationMessage = (error as? LocalizedError)?.errorDescription
+                    ?? "The complete cell value could not be loaded. Refresh the table and try again."
+            }
         }
+        autoCopyIfNeeded()
+    }
+
+    private func installCompleteValue(_ completeValue: String) {
+        let completeMode: CellValueEditorMode = CellEditorSupport.isJSON(completeValue) ? .json : .text
+        // Install the full text before changing the segmented control so
+        // the mode-change handler never validates the old bounded preview
+        // as though it were the complete value.
+        editorText = CellEditorSupport.editorPayload(for: completeValue)
+        mode = completeMode
+        validationMessage = nil
+    }
+
+    /// Mirrors the editor's select-all onto the clipboard, so a paste works
+    /// without a keystroke. Runs once, after the editor has settled.
+    private func autoCopyIfNeeded() {
+        let decision = CellEditorSupport.autoCopyDecision(
+            displayedText: editorText,
+            completeValueLoadFailed: fullValueLoadFailed,
+            hasAlreadyCopied: hasAutoCopied
+        )
+        guard case let .copy(payload) = decision else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(payload, forType: .string)
+        hasAutoCopied = true
     }
 }
 
@@ -332,7 +358,7 @@ private struct FindableCellTextView: NSViewRepresentable {
         textView.insertionPointColor = NSColor.labelColor
         textView.font = Self.editorFont
         textView.textContainerInset = NSSize(width: 8, height: 8)
-        textView.string = text
+        context.coordinator.installContent(text, in: textView)
         textView.onFind = onFind
         textView.onCopyAll = onCopyAll
 
@@ -375,7 +401,7 @@ private struct FindableCellTextView: NSViewRepresentable {
         textView.isEditable = isEditable
         textView.insertionPointColor = NSColor.labelColor
         if textView.string != text {
-            textView.string = text
+            context.coordinator.installContent(text, in: textView)
         }
         // JSON recoloring must precede the find pass: applying it resets all
         // storage attributes, so match painting afterwards restores the yellow.
@@ -394,21 +420,35 @@ private struct FindableCellTextView: NSViewRepresentable {
         var parent: FindableCellTextView
         private weak var textView: FindableNSTextView?
         var lastNavigationID = 0
-        private var selectedAllOnFirstInstall = false
         var highlightCache = CellFindHighlightCache()
         private var highlightedText: String?
         private var reportedMatchCount: Int?
 
         init(_ parent: FindableCellTextView) { self.parent = parent }
 
+        /// Replaces the editor's content from the model and selects all of it.
+        ///
+        /// Every write here is model-originated — the value on open, the
+        /// complete-value read replacing the bounded preview, or a JSON/Text
+        /// mode switch reformatting it. The user's own typing never comes
+        /// through here; it flows the other way, from `textDidChange` into the
+        /// binding. So the useful selection is always the whole value, and
+        /// assigning `string` alone would be wrong: it collapses the selection
+        /// to the insertion point, which is why a large cell opened without
+        /// its contents selected — the select-all performed when the view was
+        /// built was undone the moment the complete value arrived.
+        func installContent(_ text: String, in textView: FindableNSTextView) {
+            textView.string = text
+            textView.selectAll(nil)
+        }
+
         func install(textView: FindableNSTextView) {
             self.textView = textView
             highlightedText = nil
-            DispatchQueue.main.async { [weak self, weak textView] in
-                guard let self, let textView, !self.selectedAllOnFirstInstall else { return }
-                self.selectedAllOnFirstInstall = true
-                textView.window?.makeFirstResponder(textView)
-                textView.selectAll(nil)
+            DispatchQueue.main.async { [weak textView] in
+                // The sheet's window may not be key yet, so focus is claimed on
+                // the next pass rather than during `makeNSView`.
+                textView?.window?.makeFirstResponder(textView)
             }
         }
 

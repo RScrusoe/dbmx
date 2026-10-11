@@ -94,11 +94,18 @@ final class JSONLinesGoldenTests: XCTestCase {
             .appendingPathComponent("mydbms-jsonl-golden-\(UUID().uuidString).jsonl")
         defer { try? FileManager.default.removeItem(at: destination) }
 
+        let exportPage = ExplorerTableExportPage(
+            table: page.table,
+            columns: page.columns,
+            cells: page.cells,
+            hasMore: false,
+            nextPrimaryKey: nil
+        )
         let count = try await CompleteTableExporter.export(
             table: Self.table,
             format: .jsonLines,
             destination: destination,
-            loadPage: { _ in page }
+            loadPage: { _ in exportPage }
         )
 
         XCTAssertEqual(count, 4)

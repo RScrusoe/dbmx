@@ -20,17 +20,19 @@ public enum CatalogSearch {
         guard !loweredQuery.isEmpty else { return items }
         let tokens = loweredQuery.split(whereSeparator: { $0.isWhitespace })
 
-        var ranked: [(offset: Int, item: T, rank: Int)] = []
+        // Sorts offsets rather than generic items so the sort moves small
+        // tuples instead of copying each catalog element.
+        var ranked: [(offset: Int, rank: Int)] = []
         ranked.reserveCapacity(min(items.count, 64))
         for (offset, item) in items.enumerated() {
             if let rank = rank(name: item[keyPath: name], tokens: tokens, loweredQuery: loweredQuery) {
-                ranked.append((offset, item, rank))
+                ranked.append((offset, rank))
             }
         }
         ranked.sort { lhs, rhs in
             lhs.rank == rhs.rank ? lhs.offset < rhs.offset : lhs.rank < rhs.rank
         }
-        return ranked.map(\.item)
+        return ranked.map { items[$0.offset] }
     }
 
     private static func rank(

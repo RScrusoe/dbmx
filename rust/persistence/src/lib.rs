@@ -1917,6 +1917,29 @@ impl TableSchemaCacheRepository<'_> {
             .map(|_| ())
             .map_err(PersistenceError::OperationFailed)
     }
+
+    /// Deletes every cached entry for one profile's database.
+    ///
+    /// Runs after a successful ad-hoc write statement, which may have
+    /// changed any table in the database without naming it in a parseable
+    /// way.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the deletion cannot be completed.
+    pub fn invalidate_database(
+        &mut self,
+        profile_id: &ConnectionProfileId,
+        database_name: &str,
+    ) -> Result<(), PersistenceError> {
+        self.store
+            .connection
+            .execute(
+                "DELETE FROM table_schema_cache WHERE profile_id = ?1 AND database_name = ?2",
+                (profile_id.as_str(), database_name),
+            )
+            .map(|_| ())
+            .map_err(PersistenceError::OperationFailed)
+    }
 }
 
 /// A cached, bounded database-name catalog for one connection profile.

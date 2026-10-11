@@ -46,10 +46,16 @@ public struct GeneratedExplorerClient: ExplorerClient {
         public var previewRowDelete: @Sendable (ExplorerTable, String, ExplorerRowDelete) async throws -> [String] = { _, _, _ in
             throw ExplorerClientError.bindingsUnavailable
         }
+        /// Complete-table export paging, whole values only. Assigned after init
+        /// so existing fakes need no changes; the default refuses rather than
+        /// silently falling back to the truncating browse page.
+        public var exportPage: @Sendable (ExplorerTable, ExplorerTableExportRequest) async throws -> ExplorerTableExportPage = { _, _ in
+            throw ExplorerClientError.bindingsUnavailable
+        }
         public let overview: @Sendable (ExplorerTable) async throws -> ExplorerTableOverview
         public let createTableSQL: @Sendable (ExplorerTable) async throws -> String
         public let executeQuery: @Sendable (String, String, String, Int) async throws -> ExplorerTableSnapshot
-        public let completeSQL: @Sendable (String, String, String, Int) async throws -> [ExplorerSQLCompletion]
+        public let completeSQL: @Sendable (String, String, String, Int, String?) async throws -> [ExplorerSQLCompletion]
         public let readAppSetting: @Sendable (String) async throws -> String?
         public let writeAppSetting: @Sendable (String, String) async throws -> Void
         public let readConnectTimeoutSeconds: @Sendable () async throws -> Int?
@@ -111,7 +117,7 @@ public struct GeneratedExplorerClient: ExplorerClient {
             executeQuery: @escaping @Sendable (String, String, String, Int) async throws -> ExplorerTableSnapshot = { _, _, _, _ in
                 throw ExplorerClientError.bindingsUnavailable
             },
-            completeSQL: @escaping @Sendable (String, String, String, Int) async throws -> [ExplorerSQLCompletion] = { _, _, _, _ in
+            completeSQL: @escaping @Sendable (String, String, String, Int, String?) async throws -> [ExplorerSQLCompletion] = { _, _, _, _, _ in
                 throw ExplorerClientError.bindingsUnavailable
             },
             readAppSetting: @escaping @Sendable (String) async throws -> String? = { _ in nil },
@@ -344,6 +350,13 @@ public struct GeneratedExplorerClient: ExplorerClient {
         try await operations.createTableSQL(table)
     }
 
+    public func exportPage(
+        table: ExplorerTable,
+        request: ExplorerTableExportRequest
+    ) async throws -> ExplorerTableExportPage {
+        try await operations.exportPage(table, request)
+    }
+
     public func executeQuery(
         profileID: String,
         database: String,
@@ -357,9 +370,10 @@ public struct GeneratedExplorerClient: ExplorerClient {
         profileID: String,
         database: String,
         sql: String,
-        caret: Int
+        caret: Int,
+        activeTable: String?
     ) async throws -> [ExplorerSQLCompletion] {
-        try await operations.completeSQL(profileID, database, sql, caret)
+        try await operations.completeSQL(profileID, database, sql, caret, activeTable)
     }
 
     public func readAppSetting(key: String) async throws -> String? {
@@ -716,12 +730,13 @@ public extension GeneratedExplorerClient {
                     rowLimit: rowLimit
                 )
             },
-            completeSQL: { profileID, database, sql, caret in
+            completeSQL: { profileID, database, sql, caret, activeTable in
                 try await holder.completeSQL(
                     profileID: profileID,
                     database: database,
                     sql: sql,
-                    caret: caret
+                    caret: caret,
+                    activeTable: activeTable
                 )
             },
             readAppSetting: { key in
@@ -793,6 +808,39 @@ public extension GeneratedExplorerClient {
                 throw writePreviewError(error)
             } catch {
                 throw ExplorerClientError.operation(message: "The SQL preview could not be prepared.")
+            }
+        }
+        operations.exportPage = { table, request in
+            do {
+                let record = try await holder.run { engine in
+                    try engine.exportTablePage(
+                        profileId: table.database.profileID,
+                        database: table.database.name,
+                        table: table.name,
+                        // The export reports its own columns on every page so a
+                        // mid-export schema change is detected rather than
+                        // silently mixing layouts.
+                        input: tableExportInput(request),
+                        knownSchemaGeneration: nil
+                    )
+                }
+                guard let columnRecords = record.columns else {
+                    throw ExplorerClientError.operation(
+                        message: "The export page carried no column metadata."
+                    )
+                }
+                return ExplorerTableExportPage(
+                    table: table,
+                    columns: columnRecords.map(explorerColumn),
+                    cells: explorerTableCells(
+                        columnChunks: record.columnChunks,
+                        rowCount: Int(record.rowCount)
+                    ),
+                    hasMore: record.hasMore,
+                    nextPrimaryKey: record.nextPrimaryKey?.map(explorerPrimaryKeyValue)
+                )
+            } catch let error as ExplorerError {
+                throw tableLoadError(error)
             }
         }
         operations.previewRowDelete = { table, sessionID, command in
@@ -889,7 +937,7 @@ func queryError(_ error: ExplorerError) -> ExplorerClientError {
     switch error {
     case .InvalidQuery:
         .validation(
-            message: "Only one read statement (SELECT, WITH, SHOW, DESCRIBE, or EXPLAIN) can run here."
+            message: "That statement can't run on this connection: use one read statement (SELECT, WITH, SHOW, DESCRIBE, or EXPLAIN) on read-only connections, or one statement other than USE on read-write connections."
         )
     case .Connection:
         .connection(message: "The database connection failed while running this query.")
@@ -1339,14 +1387,16 @@ final class GeneratedExplorerEngineHolder: @unchecked Sendable {
         profileID: String,
         database: String,
         sql: String,
-        caret: Int
+        caret: Int,
+        activeTable: String?
     ) async throws -> [ExplorerSQLCompletion] {
         let records = try await run { engine in
             try engine.completeSql(
                 profileId: profileID,
                 database: database,
                 sqlText: sql,
-                caret: UInt64(clamping: caret)
+                caret: UInt64(clamping: caret),
+                activeTable: activeTable
             )
         }
         return records.map { record in
@@ -1637,16 +1687,24 @@ private func tableColumnRecord(_ column: ExplorerColumn) -> TableColumnRecord {
 /// Reconstitutes the UI-friendly row view once, after the ABI has transferred
 /// column-wise chunks. The per-column typing removes the per-cell discriminant
 /// from the ABI transfer without changing the AppKit-facing snapshot contract.
-private func explorerTableCells(_ record: TablePageRecord) -> [[ExplorerTableCell]] {
-    let rowCount = Int(record.rowCount)
+func explorerTableCells(_ record: TablePageRecord) -> [[ExplorerTableCell]] {
+    explorerTableCells(columnChunks: record.columnChunks, rowCount: Int(record.rowCount))
+}
+
+/// Reconstitutes rows from column-wise chunks for any page record, browse or
+/// export, so both paths decode a chunk exactly once and identically.
+func explorerTableCells(
+    columnChunks: [ColumnChunk],
+    rowCount: Int
+) -> [[ExplorerTableCell]] {
     guard rowCount > 0 else { return [] }
 
-    let chunkCount = record.columnChunks.count
+    let chunkCount = columnChunks.count
     var rows = Array(repeating: [ExplorerTableCell](), count: rowCount)
     for index in 0..<rowCount {
         rows[index].reserveCapacity(chunkCount)
     }
-    for chunk in record.columnChunks {
+    for chunk in columnChunks {
         let cells = explorerColumnCells(chunk, rowCount: rowCount)
         for (row, cell) in cells.enumerated() {
             rows[row].append(cell)
@@ -1680,9 +1738,18 @@ private func explorerColumnCells(_ chunk: ColumnChunk, rowCount: Int) -> [Explor
             } else {
                 cells.append(.null)
             }
-        case .signedInteger, .unsignedInteger:
+        case .signedInteger:
             if valueIndex < chunk.int64Values.count {
                 cells.append(.signedInteger(chunk.int64Values[valueIndex]))
+            } else {
+                cells.append(.null)
+            }
+        case .unsignedInteger:
+            // The engine sends the raw 64 bits in an `Int64` slot, so a
+            // `BIGINT UNSIGNED` above `Int64.max` survives the trip instead of
+            // collapsing to one clamped value.
+            if valueIndex < chunk.int64Values.count {
+                cells.append(.unsignedInteger(UInt64(bitPattern: chunk.int64Values[valueIndex])))
             } else {
                 cells.append(.null)
             }
@@ -1784,6 +1851,20 @@ func explorerTableOverview(_ record: TableOverviewRecord, table: ExplorerTable) 
             autoIncrementNext: record.stats.autoIncrementNext
         )
     )
+}
+
+private func tableExportInput(_ request: ExplorerTableExportRequest) -> TableExportInput {
+    TableExportInput(
+        afterPrimaryKey: request.afterPrimaryKey.map {
+            $0.map { PrimaryKeyValueInput(column: $0.column, value: $0.value) }
+        },
+        offset: UInt64(request.offset),
+        pageSize: UInt32(request.pageSize)
+    )
+}
+
+private func explorerPrimaryKeyValue(_ record: PrimaryKeyValueInput) -> ExplorerPrimaryKeyValue {
+    ExplorerPrimaryKeyValue(column: record.column, value: record.value)
 }
 
 private func tableBrowseInput(_ request: ExplorerTableBrowseRequest) -> TableBrowseInput {

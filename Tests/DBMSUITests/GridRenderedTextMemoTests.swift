@@ -20,6 +20,63 @@ final class GridRenderedTextMemoTests: XCTestCase {
         return GridRenderedPageID(snapshot: TableGridSnapshot(snapshot: source))
     }
 
+    /// A row-filtered lens over one live page: the exact shape the in-page
+    /// find produces, carrying which source rows survived.
+    private func filteredPageID(
+        sourceRowIndices: [Int],
+        loadedAt: Date = Date(timeIntervalSince1970: 1_000)
+    ) -> GridRenderedPageID {
+        let source = ExplorerTableSnapshot(
+            table: ExplorerTable(database: ExplorerDatabase(profileID: "p", name: "tenant"), name: "events"),
+            columns: [ExplorerColumn(name: "name", type: "VARCHAR", isNullable: false)],
+            cells: (0..<10).map { row in [.text("row \(row)", truncated: false)] },
+            offset: 0,
+            hasMore: false,
+            loadedAt: loadedAt
+        )
+        return GridRenderedPageID(
+            snapshot: TableGridSnapshot(
+                columns: source.columns,
+                cells: sourceRowIndices.map { source.cells[$0] },
+                sourceTable: source.table,
+                loadedAt: source.loadedAt,
+                sourceRowIndices: sourceRowIndices
+            )
+        )
+    }
+
+    /// Two searches that match the same number of rows render different text.
+    /// Without the matched indices in the key, the second search would read
+    /// back the first search's matrix and the grid would show the wrong rows.
+    func testTwoSearchesMatchingTheSameRowCountDoNotShareAnEntry() {
+        let memo = GridRenderedTextMemo()
+        let first = filteredPageID(sourceRowIndices: [1, 4])
+        let second = filteredPageID(sourceRowIndices: [2, 7])
+        XCTAssertEqual(first.rowCount, second.rowCount, "the regression needs equal row counts")
+        XCTAssertNotEqual(first, second)
+
+        memo.store([["Ada"], ["Grace"]], pageID: first, generation: 0, plansSignature: "sig")
+        XCTAssertEqual(memo.cached(pageID: first, generation: 0, plansSignature: "sig"), [["Ada"], ["Grace"]])
+        XCTAssertNil(
+            memo.cached(pageID: second, generation: 0, plansSignature: "sig"),
+            "a different row subset must never read another search's text"
+        )
+    }
+
+    func testFilteredLensNeverCollidesWithTheFullPageItCameFrom() {
+        let memo = GridRenderedTextMemo()
+        let full = pageID(rowCount: 2)
+        let filtered = filteredPageID(sourceRowIndices: [1, 4])
+        memo.store([["Ada"], ["Grace"]], pageID: filtered, generation: 0, plansSignature: "sig")
+        XCTAssertNil(memo.cached(pageID: full, generation: 0, plansSignature: "sig"))
+        // The full page keeps its own matrix.
+        memo.store([["Ada"], ["Grace"], ["Kay"]], pageID: pageID(rowCount: 2), generation: 0, plansSignature: "sig")
+        XCTAssertEqual(
+            memo.cached(pageID: filtered, generation: 0, plansSignature: "sig"),
+            [["Ada"], ["Grace"]]
+        )
+    }
+
     func testStoreAndHitReturnsSameMatrix() {
         let memo = GridRenderedTextMemo()
         let id = pageID(rowCount: 2)

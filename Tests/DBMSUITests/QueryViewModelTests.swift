@@ -14,15 +14,19 @@ private final class QueryFakeClient: ExplorerClient, @unchecked Sendable {
         let rowLimit: Int
     }
 
-    let profile = ExplorerProfile(
-        id: "profile-q", name: "Prod", host: "db.example.test", port: 3306,
-        username: "reader", accessMode: .readOnly, tlsMode: .required
-    )
-    lazy var database = ExplorerDatabase(profileID: profile.id, name: "tenant_a")
+    let profile: ExplorerProfile
+    lazy var database: ExplorerDatabase = ExplorerDatabase(profileID: profile.id, name: "tenant_a")
+
+    init(accessMode: ExplorerAccessMode = .readOnly) {
+        profile = ExplorerProfile(
+            id: "profile-q", name: "Prod", host: "db.example.test", port: 3306,
+            username: "reader", accessMode: accessMode, tlsMode: .required
+        )
+    }
 
     private let lock = NSLock()
     private var queries: [QueryCall] = []
-    private var completionRequests: [(sql: String, caret: Int)] = []
+    private var completionRequests: [(sql: String, caret: Int, activeTable: String?)] = []
     private var shouldFail = false
     private var delayNanoseconds: UInt64 = 0
     private var completionResponse: [ExplorerSQLCompletion] = []
@@ -35,7 +39,7 @@ private final class QueryFakeClient: ExplorerClient, @unchecked Sendable {
     }
 
     var recordedQueries: [QueryCall] { lock.withLock { queries } }
-    var recordedCompletionRequests: [(sql: String, caret: Int)] {
+    var recordedCompletionRequests: [(sql: String, caret: Int, activeTable: String?)] {
         lock.withLock { completionRequests }
     }
 
@@ -97,6 +101,20 @@ private final class QueryFakeClient: ExplorerClient, @unchecked Sendable {
                 message: "Only one read statement (SELECT, WITH, SHOW, DESCRIBE, or EXPLAIN) can run here."
             )
         }
+        if sql.contains("events") {
+            return ExplorerTableSnapshot(
+                table: ExplorerTable(database: self.database, name: ""),
+                columns: [
+                    ExplorerColumn(name: "id", type: "bigint", isNullable: false),
+                    ExplorerColumn(name: "created_at", type: "datetime", isNullable: true),
+                ],
+                rows: [
+                    ["1", "2026-10-08 12:00:00"],
+                ],
+                offset: 0,
+                hasMore: false
+            )
+        }
         return ExplorerTableSnapshot(
             table: ExplorerTable(database: self.database, name: ""),
             columns: [
@@ -116,17 +134,20 @@ private final class QueryFakeClient: ExplorerClient, @unchecked Sendable {
         profileID: String,
         database: String,
         sql: String,
-        caret: Int
+        caret: Int,
+        activeTable: String?
     ) async throws -> [ExplorerSQLCompletion] {
-        lock.withLock { completionRequests.append((sql, caret)) }
+        lock.withLock { completionRequests.append((sql, caret, activeTable)) }
         return lock.withLock { completionResponse }
     }
 }
 
 @MainActor
 final class QueryViewModelTests: XCTestCase {
-    private func makeViewModel() -> (ExplorerViewModel, QueryFakeClient) {
-        let client = QueryFakeClient()
+    private func makeViewModel(
+        accessMode: ExplorerAccessMode = .readOnly
+    ) -> (ExplorerViewModel, QueryFakeClient) {
+        let client = QueryFakeClient(accessMode: accessMode)
         let viewModel = ExplorerViewModel(client: client)
         viewModel.select(profile: client.profile)
         viewModel.select(database: client.database)
@@ -256,6 +277,33 @@ final class QueryViewModelTests: XCTestCase {
         XCTAssertEqual(client.recordedCompletionRequests.first?.caret, 16)
     }
 
+    func testCompletionsForwardActiveTableWhenProvided() async throws {
+        let (viewModel, client) = makeViewModel()
+
+        _ = try await viewModel.completions(
+            profileID: client.profile.id,
+            database: client.database.name,
+            sql: "SELECT ",
+            caretUTF8Offset: 7,
+            activeTable: "orders"
+        )
+
+        XCTAssertEqual(client.recordedCompletionRequests.first?.activeTable, "orders")
+    }
+
+    func testCompletionsOmitActiveTableByDefault() async throws {
+        let (viewModel, client) = makeViewModel()
+
+        _ = try await viewModel.completions(
+            profileID: client.profile.id,
+            database: client.database.name,
+            sql: "SELECT * FROM us",
+            caretUTF8Offset: 16
+        )
+
+        XCTAssertNil(client.recordedCompletionRequests.first?.activeTable)
+    }
+
     func testCanRunQueryRequiresConnectionAndDatabase() async {
         let client = QueryFakeClient()
         let viewModel = ExplorerViewModel(client: client)
@@ -274,5 +322,44 @@ final class QueryViewModelTests: XCTestCase {
             return XCTFail("Expected a validation error for decode failures")
         }
         XCTAssertTrue(message.contains("CAST"), message)
+    }
+
+    func testValidationFailureMessageDependsOnAccessMode() async {
+        let (readOnlyViewModel, readOnlyClient) = makeViewModel(accessMode: .readOnly)
+        await readOnlyViewModel.loadProfiles()
+        readOnlyClient.failNext()
+        readOnlyViewModel.runQuery(sql: "ALTER TABLE users ADD COLUMN c INT", rowLimit: 25)
+        await settle()
+        guard case let .failed(readOnlyMessage) = readOnlyViewModel.queryState else {
+            return XCTFail("Expected a failed query state")
+        }
+        XCTAssertTrue(readOnlyMessage.contains("read-only"), readOnlyMessage)
+        XCTAssertTrue(readOnlyMessage.contains("EXPLAIN ANALYZE"), readOnlyMessage)
+
+        let (writeViewModel, writeClient) = makeViewModel(accessMode: .readWrite)
+        await writeViewModel.loadProfiles()
+        writeClient.failNext()
+        writeViewModel.runQuery(sql: "USE other_db", rowLimit: 25)
+        await settle()
+        guard case let .failed(writeMessage) = writeViewModel.queryState else {
+            return XCTFail("Expected a failed query state")
+        }
+        XCTAssertTrue(writeMessage.contains("USE"), writeMessage)
+        XCTAssertFalse(writeMessage.contains("read-only"), writeMessage)
+    }
+
+    func testSuccessfulQueryRegistersColumnTypesForTimestampPlans() async throws {
+        let (viewModel, _) = makeViewModel()
+        viewModel.runQuery(sql: "SELECT * FROM events", rowLimit: 100)
+        await settle()
+        guard case let .loaded(snapshot) = viewModel.queryState else {
+            return XCTFail("Expected a loaded query result")
+        }
+        // No browse page is installed, so a timestamp plan for the query's
+        // datetime column proves the query column registry feeds resolution.
+        let plans = TimestampDisplayPlan.prepared(for: snapshot, viewModel: viewModel)
+        XCTAssertEqual(plans.count, 2)
+        XCTAssertNil(plans[0])
+        XCTAssertNotNil(plans[1])
     }
 }

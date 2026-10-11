@@ -611,6 +611,10 @@ public final class ExplorerViewModel: ObservableObject {
     /// Name → type for the installed snapshot's columns, so per-column
     /// timestamp resolution avoids rescanning the column list every body eval.
     private var loadedColumnTypes: [String: String] = [:]
+    /// Same registry for the latest executed query. Consulted only when the
+    /// browse page knows no such column, so query results get timestamp
+    /// plans without ever disturbing browse resolution.
+    private var queryColumnTypes: [String: String] = [:]
     private var previousPageForDiff: (table: ExplorerTable, request: ExplorerTableBrowseRequest, snapshot: ExplorerTableSnapshot)?
     /// Bumped whenever a new page installs or highlighting is discarded. A
     /// detached diff task checks it at apply time because `Task.isCancelled`
@@ -656,6 +660,14 @@ public final class ExplorerViewModel: ObservableObject {
     }
     private let autoRefreshScheduler: any AutoRefreshScheduler
     private var autoRefreshTimer: AutoRefreshTimerHandle?
+    /// Auto-refresh interval per table, holding only the tables that actually
+    /// had one armed. A table revisits with the cadence the user set on it
+    /// instead of inheriting whichever table was displayed last.
+    private var autoRefreshIntervals: [ExplorerTable: AutoRefreshInterval] = [:]
+    /// Identity of the table whose auto-refresh interval is in force. Only the
+    /// table it belongs to may change the cadence; switching tables restores
+    /// that table's own interval instead of inheriting the previous one.
+    private var autoRefreshIntervalTable: ExplorerTable?
     /// Invalidates a callback that was already queued when an interval was
     /// replaced or switched off. Task cancellation alone cannot prevent such
     /// a callback from reaching the main actor.
@@ -959,12 +971,18 @@ public final class ExplorerViewModel: ObservableObject {
         activeContextID = id
         observeActiveContext()
         guard let table = activeContext.selectedTable, table.database == activeContext.selectedDatabase else {
-            if selectedTable != nil { selectedTable = nil }
+            if selectedTable != nil {
+                selectedTable = nil
+                disarmAutoRefreshInterval()
+            }
             if tableState != .idle { tableState = .idle }
             invalidateRowCount()
             return
         }
-        if selectedTable != table { selectedTable = table }
+        if selectedTable != table {
+            restoreAutoRefreshInterval(for: table)
+            selectedTable = table
+        }
         noteVisibleTableChange(to: table)
         loadTableSession(table: table)
     }
@@ -1282,7 +1300,12 @@ public final class ExplorerViewModel: ObservableObject {
     }
     public func select(table: ExplorerTable) {
         guard selectedDatabase == nil || table.database == selectedDatabase else { return }
-        if selectedTable != table { resetBrowseControls() }
+        if selectedTable != table {
+            resetBrowseControls()
+            // Before the assignment, so the outgoing table's cadence is dropped
+            // rather than inherited, and the incoming table's own is installed.
+            restoreAutoRefreshInterval(for: table)
+        }
         selectedTable = table
         tableOverviewState = .idle
         activeContext.rememberSelectedTable(table)
@@ -1480,7 +1503,21 @@ public final class ExplorerViewModel: ObservableObject {
     /// The last SQL text submitted for execution. The editor owns the live
     /// text; the view model keeps only what it needs to supersede stale runs.
     @Published public private(set) var runningQuerySQL: String?
-    @Published public private(set) var queryState: ExplorerLoadState<ExplorerTableSnapshot> = .idle
+    @Published public private(set) var queryState: ExplorerLoadState<ExplorerTableSnapshot> = .idle {
+        didSet {
+            // Mirror the browse page's column-type registry so timestamp
+            // plans, header menus, and the inspector resolve query columns
+            // the same way they resolve browse columns.
+            guard case let .loaded(snapshot) = queryState else {
+                queryColumnTypes = [:]
+                return
+            }
+            queryColumnTypes = Dictionary(
+                snapshot.columns.map { ($0.name, $0.type) },
+                uniquingKeysWith: { first, _ in first }
+            )
+        }
+    }
 
     private var queryGeneration = 0
 
@@ -1533,7 +1570,7 @@ public final class ExplorerViewModel: ObservableObject {
             } catch {
                 guard !Task.isCancelled, generation == self.queryGeneration else { return }
                 self.setAutoRefresh { $0.isQueryRunning = false }
-                self.queryState = .failed(self.message(for: error))
+                self.queryState = .failed(self.queryFailureMessage(for: error, profileID: profileID))
             }
         }
     }
@@ -1544,13 +1581,15 @@ public final class ExplorerViewModel: ObservableObject {
         profileID: String,
         database: String,
         sql: String,
-        caretUTF8Offset: Int
+        caretUTF8Offset: Int,
+        activeTable: String? = nil
     ) async throws -> [ExplorerSQLCompletion] {
         try await client.completeSQL(
             profileID: profileID,
             database: database,
             sql: sql,
-            caret: caretUTF8Offset
+            caret: caretUTF8Offset,
+            activeTable: activeTable
         )
     }
 
@@ -1558,6 +1597,20 @@ public final class ExplorerViewModel: ObservableObject {
         queryTask?.cancel()
         setAutoRefresh { $0.isQueryRunning = false }
         if case .loading = queryState { queryState = .idle }
+    }
+
+    /// Validation failures from the query path are always statement-shape
+    /// rejections, so they get access-mode-specific guidance instead of the
+    /// generic FFI text. Everything else maps through the shared helper.
+    private func queryFailureMessage(for error: Error, profileID: String) -> String {
+        if case .validation = error as? ExplorerClientError {
+            let readOnly = profiles.first(where: { $0.id == profileID })?.accessMode != .readWrite
+            if readOnly {
+                return "This connection is read-only. Only one read statement (SELECT, WITH, SHOW, DESCRIBE, or EXPLAIN — including EXPLAIN ANALYZE) can run here."
+            }
+            return "Only one statement can run at a time, and USE is not allowed here — the database comes from the active tab."
+        }
+        return message(for: error)
     }
 
     /// True while a browse page is being fetched, either as the initial
@@ -1663,7 +1716,10 @@ public final class ExplorerViewModel: ObservableObject {
                     format: format,
                     destination: destination,
                     loadPage: { request in
-                        try await client.browse(table: table, request: request, refresh: true)
+                        // A dedicated whole-value, keyset-paged export query.
+                        // The browse page would truncate every value over 1 KB
+                        // and page by row offset.
+                        try await client.exportPage(table: table, request: request)
                     }
                 )
                 guard let self, !Task.isCancelled else { return }
@@ -2128,15 +2184,89 @@ public final class ExplorerViewModel: ObservableObject {
 
     /// Applies an auto-refresh mutation only when it actually changes the
     /// struct, so redundant suspension toggles never re-publish.
+    ///
+    /// The interval is excluded: it is owned by the per-table store below, so
+    /// suspension changes must never reach `didSet` and reschedule the timer.
     private func setAutoRefresh(_ transform: (inout TableAutoRefresh) -> Void) {
         var updated = autoRefresh
+        let currentInterval = updated.interval
         transform(&updated)
+        updated.interval = currentInterval
         guard updated != autoRefresh else { return }
         autoRefresh = updated
     }
 
+    /// Arms, disarms, or restores one table's auto-refresh cadence.
+    ///
+    /// The interval is per table, not per workspace: leaving a table that
+    /// refreshes every 5s must not leave the next table refreshing every 5s,
+    /// and returning to a table must find the cadence the user set there.
     public func setAutoRefreshInterval(_ interval: AutoRefreshInterval?) {
-        setAutoRefresh { $0.interval = interval }
+        // Same table, same cadence: the timer is already correct, even if it was
+        // installed by the activation path rather than by the user.
+        guard autoRefreshIntervalTable != selectedTable || autoRefresh.interval != interval
+        else { return }
+        recordAutoRefreshInterval(interval)
+    }
+
+    /// Swaps the in-force interval when the displayed table changes. Called
+    /// before the table is assigned so a stale cadence is never armed.
+    private func restoreAutoRefreshInterval(for table: ExplorerTable?) {
+        let restored = table.flatMap { autoRefreshIntervals[$0] } ?? nil
+        autoRefreshIntervalTable = table
+        guard autoRefresh.interval != restored else { return }
+        autoRefresh = {
+            var updated = autoRefresh
+            updated.interval = restored
+            return updated
+        }()
+    }
+
+    /// True while the armed interval belongs to the displayed table. Guards the
+    /// write path so closing a tab never records a cadence against whatever
+    /// table happens to be selected afterwards.
+    private var isAutoRefreshIntervalOwnedBySelection: Bool {
+        autoRefreshIntervalTable == selectedTable
+    }
+
+    /// True while the armed interval matches the displayed table's recorded
+    /// cadence, i.e. the footer pill may report it.
+    public var isAutoRefreshIntervalCurrent: Bool {
+        isAutoRefreshIntervalOwnedBySelection
+            && autoRefresh.interval == selectedTable.flatMap { autoRefreshIntervals[$0] }
+    }
+
+    /// Records one table's cadence and arms it.
+    ///
+    /// An interval with no selected table cannot belong to any table, so it is
+    /// refused rather than armed against whatever is displayed; the previous
+    /// table's schedule stays as it is.
+    private func recordAutoRefreshInterval(_ interval: AutoRefreshInterval?) {
+        guard let table = selectedTable else {
+            disarmAutoRefreshInterval()
+            return
+        }
+        autoRefreshIntervals[table] = interval
+        autoRefreshIntervalTable = table
+        guard autoRefresh.interval != interval else { return }
+        autoRefresh = {
+            var updated = autoRefresh
+            updated.interval = interval
+            return updated
+        }()
+    }
+
+    /// Drops the current interval without recording it for any table. Used when
+    /// the selected table disappears, so a removed table never resurfaces with
+    /// a cadence the user cannot see.
+    private func disarmAutoRefreshInterval() {
+        autoRefreshIntervalTable = nil
+        guard autoRefresh.interval != nil else { return }
+        autoRefresh = {
+            var updated = autoRefresh
+            updated.interval = nil
+            return updated
+        }()
     }
 
     /// One auto-refresh tick. Suspended states skip silently; the timer keeps
@@ -2245,7 +2375,21 @@ public final class ExplorerViewModel: ObservableObject {
     }
     public func retryCurrentLoad() {
         if let attempt = lastBrowseAttempt, selectedTable == attempt.table {
-            loadPage(table: attempt.table, request: attempt.request, refresh: attempt.refresh)
+            // Retry is an explicit user request for current database truth,
+            // so it must fetch — never reinstall an already-displayed stale
+            // page from cache without hitting the network. The one exception
+            // is when the failed attempt IS the displayed page: then the
+            // probe-first path stays, so a confirmed retained page restores
+            // without a transfer and without republishing table state. Any
+            // other attempt (a failed page turn, a failed fresh open) forces
+            // a network fetch.
+            let matchesDisplayed = loadedSnapshot?.table == attempt.table
+                && loadedSnapshot?.offset == attempt.request.offset
+            loadPage(
+                table: attempt.table,
+                request: attempt.request,
+                refresh: matchesDisplayed ? attempt.refresh : true
+            )
         } else if let table = selectedTable {
             // No exact attempt (fresh open cancelled or failed before its
             // first request was built): re-run the session restore path so
@@ -3056,7 +3200,7 @@ public final class ExplorerViewModel: ObservableObject {
     @Published public private(set) var timestampDisplayGeneration = 0
 
     private func columnType(of columnName: String) -> String {
-        loadedColumnTypes[columnName] ?? ""
+        loadedColumnTypes[columnName] ?? queryColumnTypes[columnName] ?? ""
     }
 
     fileprivate func cachedTableCatalog(
@@ -3971,11 +4115,19 @@ public final class ExplorerViewModel: ObservableObject {
         previousPageForDiff = nil
         clearDiffHighlighting()
         resetBrowseControls()
+        // `selectedTable` is already nil, so `resetBrowseControls` has no entry
+        // to retire. The armed interval belongs to the table being abandoned,
+        // so it is dropped without being recorded anywhere. Recorded cadences
+        // survive: the tab keeps its own interval when it is reactivated.
+        if isAutoRefreshIntervalOwnedBySelection { disarmAutoRefreshInterval() }
     }
 
     private func restoreActiveTable() {
         guard let table = activeContext.selectedTable, table.database == activeContext.selectedDatabase else { return }
-        if selectedTable != table { selectedTable = table }
+        if selectedTable != table {
+            restoreAutoRefreshInterval(for: table)
+            selectedTable = table
+        }
         noteVisibleTableChange(to: table)
         loadTableSession(table: table)
     }
@@ -4340,7 +4492,9 @@ public final class ExplorerViewModel: ObservableObject {
         pendingPreferenceSave = false
         syncAutoRefreshFilterHold()
         clearDiffHighlighting()
-        setAutoRefreshInterval(nil)
+        // Auto-refresh is deliberately untouched. It is per table, and the
+        // incoming table's own interval was already installed when the
+        // selection changed; clearing here would disarm a revisiting table.
     }
 
     /// Highlighting is purely visual and never survives a control change.

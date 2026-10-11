@@ -3,7 +3,7 @@ import AppKit
 /// One highlighted span in SQL source, expressed in UTF-16 offsets so it maps
 /// directly onto NSAttributedString ranges.
 public struct SQLToken: Equatable, Sendable {
-    public enum Kind: Equatable, Sendable {
+    public enum Kind: Hashable, Sendable {
         case keyword
         case string
         case comment
@@ -41,7 +41,7 @@ public enum SQLHighlighter {
     /// recognized case-insensitively; a word immediately followed by "(" is
     /// treated as a function even when unknown.
     public static func tokens(in text: String) -> [SQLToken] {
-        func u(_ character: Character) -> unichar { character.utf16.first ?? 0 }
+        func u(_ character: Character) -> unichar { unichar(character.asciiValue ?? 0) }
 
         var tokens: [SQLToken] = []
         let ns = text as NSString
@@ -163,10 +163,18 @@ public enum SQLHighlighter {
         base: [NSAttributedString.Key: Any]
     ) {
         let entire = NSRange(location: 0, length: storage.length)
+        // Batched so the layout manager sees one edit instead of one per token.
+        // Each kind's dictionary is built once per pass: keyword attributes
+        // create a monospaced font, which is too costly to repeat per token.
+        var attributesByKind: [SQLToken.Kind: [NSAttributedString.Key: Any]] = [:]
+        storage.beginEditing()
         storage.setAttributes(base, range: entire)
         for token in tokens where token.range.location + token.range.length <= storage.length {
-            storage.addAttributes(attributes(for: token.kind), range: token.range)
+            let attributes = attributesByKind[token.kind] ?? attributes(for: token.kind)
+            attributesByKind[token.kind] = attributes
+            storage.addAttributes(attributes, range: token.range)
         }
+        storage.endEditing()
     }
 
     public static func attributes(for kind: SQLToken.Kind) -> [NSAttributedString.Key: Any] {
@@ -184,7 +192,9 @@ public enum SQLHighlighter {
         }
     }
 
-    private static func u(_ character: Character) -> unichar { character.utf16.first ?? 0 }
+    /// ASCII only: the tokenizer compares against literals, and `asciiValue`
+    /// avoids the UTF-16 view on every comparison in the per-character loop.
+    private static func u(_ character: Character) -> unichar { unichar(character.asciiValue ?? 0) }
 
     private static func isNumberChar(_ c: unichar) -> Bool {
         (c >= u("0") && c <= u("9"))

@@ -428,16 +428,113 @@ final class AutoRefreshLogicTests: XCTestCase {
         // The retained-session restore path discards highlighting.
         XCTAssertNil(viewModel.snapshotDiff)
     }
+
+    /// Auto-refresh belongs to a table, not to the workspace.
+    ///
+    /// Two tabs with two tables made this observable: arming 5s on one table
+    /// left the other table refreshing every 5s too, because the interval was
+    /// cleared only on the uncached load path and a retained tab inherited
+    /// whatever the previous tab left armed.
+    func testAutoRefreshIntervalIsScopedToItsOwnTable() async {
+        let client = TwoTableDiffFakeClient()
+        let scheduler = ManualScheduler()
+        let viewModel = ExplorerViewModel(client: client, autoRefreshScheduler: scheduler)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.profile)
+        viewModel.select(database: client.database)
+        try? await Task.sleep(for: .milliseconds(50))
+        guard let events = viewModel.filteredTables.first(where: { $0.name == "events" }) else {
+            return XCTFail("expected events table")
+        }
+        guard let orders = viewModel.filteredTables.first(where: { $0.name == "orders" }) else {
+            return XCTFail("expected orders table")
+        }
+
+        viewModel.select(table: events)
+        try? await Task.sleep(for: .milliseconds(50))
+        viewModel.setAutoRefreshInterval(.fiveSeconds)
+        XCTAssertEqual(viewModel.autoRefresh.interval, .fiveSeconds)
+
+        // A cached table the user never armed must not inherit the cadence.
+        viewModel.select(table: orders)
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(viewModel.selectedTable, orders)
+        XCTAssertNil(viewModel.autoRefresh.interval, "orders must not inherit events' interval")
+
+        // Arming this table leaves the other one alone.
+        viewModel.setAutoRefreshInterval(.tenSeconds)
+        XCTAssertEqual(viewModel.autoRefresh.interval, .tenSeconds)
+        viewModel.select(table: events)
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(viewModel.selectedTable, events)
+        XCTAssertEqual(viewModel.autoRefresh.interval, .fiveSeconds, "events keeps its own interval")
+        XCTAssertTrue(viewModel.isAutoRefreshIntervalCurrent)
+
+        // Switching away from a table with no interval leaves nothing armed.
+        viewModel.select(table: orders)
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(viewModel.autoRefresh.interval, .tenSeconds, "orders restores its own interval")
+
+        // Disarming one table does not disarm the other.
+        viewModel.setAutoRefreshInterval(nil)
+        XCTAssertNil(viewModel.autoRefresh.interval)
+        viewModel.select(table: events)
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(viewModel.autoRefresh.interval, .fiveSeconds)
+    }
+
+    /// A cancelled tick from the previous table's schedule must not refresh the
+    /// newly selected table.
+    func testStaleAutoRefreshTimerCannotRefreshTheNextTable() async {
+        let client = TwoTableDiffFakeClient()
+        let scheduler = ManualScheduler()
+        let viewModel = ExplorerViewModel(client: client, autoRefreshScheduler: scheduler)
+        await viewModel.loadProfiles()
+        viewModel.select(profile: client.profile)
+        viewModel.select(database: client.database)
+        try? await Task.sleep(for: .milliseconds(50))
+        guard let events = viewModel.filteredTables.first(where: { $0.name == "events" }) else {
+            return XCTFail("expected events table")
+        }
+        guard let orders = viewModel.filteredTables.first(where: { $0.name == "orders" }) else {
+            return XCTFail("expected orders table")
+        }
+
+        viewModel.select(table: events)
+        try? await Task.sleep(for: .milliseconds(50))
+        viewModel.setAutoRefreshInterval(.fiveSeconds)
+        guard let eventsSchedule = scheduler.latestID else { return XCTFail("expected timer") }
+
+        viewModel.select(table: orders)
+        try? await Task.sleep(for: .milliseconds(100))
+        let before = client.servedRefreshCount
+        scheduler.fire(id: eventsSchedule)
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(
+            client.servedRefreshCount,
+            before,
+            "a schedule left over from events must not refresh orders"
+        )
+        XCTAssertEqual(viewModel.autoRefreshReloadCount, 0)
+    }
+
 }
 
-/// Two tables with distinct rows so table switches and per-table diffs are
-/// observable through the standard browse path.
-private struct TwoTableDiffFakeClient: ExplorerClient {
+/// Two tables with distinct rows so table switches, per-table diffs, and
+/// per-table auto-refresh are all observable through the standard browse path.
+private final class TwoTableDiffFakeClient: ExplorerClient, @unchecked Sendable {
     let profile = ExplorerProfile(
         id: "profile-diff", name: "Prod", host: "db.example.test", port: 3306,
         username: "reader", accessMode: .readOnly, tlsMode: .required
     )
     let database = ExplorerDatabase(profileID: "profile-diff", name: "tenant")
+
+    private let lock = NSLock()
+    private var refreshServes = 0
+
+    /// How many refresh-driven browse calls this client served. Used to prove a
+    /// stale timer does not reload the newly selected table.
+    var servedRefreshCount: Int { lock.withLock { refreshServes } }
 
     private func snapshot(_ table: ExplorerTable, rows: [[String]]) -> ExplorerTableSnapshot {
         ExplorerTableSnapshot(
@@ -468,7 +565,8 @@ private struct TwoTableDiffFakeClient: ExplorerClient {
     }
 
     func browse(table: ExplorerTable, request: ExplorerTableBrowseRequest, refresh: Bool) async throws -> ExplorerTableSnapshot {
-        switch table.name {
+        if refresh { lock.withLock { refreshServes += 1 } }
+        return switch table.name {
         case "events": snapshot(table, rows: [["1", "paid"], ["2", "open"]])
         default: snapshot(table, rows: [["10", "shipped"]])
         }

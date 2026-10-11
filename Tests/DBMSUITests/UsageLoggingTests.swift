@@ -81,7 +81,8 @@ private struct UsageFakeClient: ExplorerClient {
         profileID: String,
         database: String,
         sql: String,
-        caret: Int
+        caret: Int,
+        activeTable: String?
     ) async throws -> [ExplorerSQLCompletion] {
         calls.recordCompletion()
         return []

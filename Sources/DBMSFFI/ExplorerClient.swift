@@ -893,6 +893,69 @@ extension ExplorerClientError: LocalizedError {
     }
 }
 
+/// One bounded request for a page of complete row values, for a
+/// complete-table export.
+///
+/// `afterPrimaryKey` is an exclusive lower bound in primary-key order, so an
+/// export walks the table forward instead of by row offset and cannot repeat or
+/// skip a row while the table is being written to. `offset` applies only to a
+/// table with no primary key, where the engine returns no cursor.
+public struct ExplorerTableExportRequest: Sendable, Equatable {
+    public let afterPrimaryKey: [ExplorerPrimaryKeyValue]?
+    public let offset: Int
+    public let pageSize: Int
+
+    public init(
+        afterPrimaryKey: [ExplorerPrimaryKeyValue]? = nil,
+        offset: Int = 0,
+        pageSize: Int = 200
+    ) {
+        self.afterPrimaryKey = afterPrimaryKey
+        self.offset = offset
+        self.pageSize = pageSize
+    }
+}
+
+/// One bounded page of complete row values.
+///
+/// Values are whole, never the grid's bounded previews, and `nextPrimaryKey`
+/// is where the following page starts. It is `nil` once the table is
+/// exhausted, and `nil` for every page of a table with no primary key.
+public struct ExplorerTableExportPage: Sendable, Equatable {
+    public let table: ExplorerTable
+    public let columns: [ExplorerColumn]
+    public let cells: [[ExplorerTableCell]]
+    public let hasMore: Bool
+    public let nextPrimaryKey: [ExplorerPrimaryKeyValue]?
+
+    public init(
+        table: ExplorerTable,
+        columns: [ExplorerColumn],
+        cells: [[ExplorerTableCell]],
+        hasMore: Bool,
+        nextPrimaryKey: [ExplorerPrimaryKeyValue]?
+    ) {
+        self.table = table
+        self.columns = columns
+        self.cells = cells
+        self.hasMore = hasMore
+        self.nextPrimaryKey = nextPrimaryKey
+    }
+
+    /// A row-rendering view of this page. Only the row formatters consume it;
+    /// nothing may read `offset` from it, because an export page is positioned
+    /// by its primary-key cursor rather than by row number.
+    public var asSnapshot: ExplorerTableSnapshot {
+        ExplorerTableSnapshot(
+            table: table,
+            columns: columns,
+            cells: cells,
+            offset: 0,
+            hasMore: hasMore
+        )
+    }
+}
+
 /// A single, injectable application boundary for explorer commands.
 /// How many rows the current browse filters match in total.
 public struct ExplorerRowCount: Sendable, Equatable {
@@ -1036,6 +1099,15 @@ public protocol ExplorerClient: Sendable {
     ) async throws -> [String]
     func overview(table: ExplorerTable) async throws -> ExplorerTableOverview
     func createTableSQL(table: ExplorerTable) async throws -> String
+    /// Loads one page of complete row values for a complete-table export.
+    ///
+    /// Deliberately not `browse`: an export must not receive the grid's
+    /// bounded previews, and it must page forward by primary key so a table
+    /// being written to cannot make it repeat or skip a row.
+    func exportPage(
+        table: ExplorerTable,
+        request: ExplorerTableExportRequest
+    ) async throws -> ExplorerTableExportPage
     /// Executes one validated, bounded ad-hoc read statement against the
     /// table's database and returns one bounded result snapshot.
     func executeQuery(
@@ -1045,12 +1117,14 @@ public protocol ExplorerClient: Sendable {
         rowLimit: Int
     ) async throws -> ExplorerTableSnapshot
     /// Computes schema-aware SQL suggestions for the editor at `caret`
-    /// (a UTF-8 byte offset into `sql`).
+    /// (a UTF-8 byte offset into `sql`). `activeTable` is the browsed table,
+    /// previewed while the statement names no table yet.
     func completeSQL(
         profileID: String,
         database: String,
         sql: String,
-        caret: Int
+        caret: Int,
+        activeTable: String?
     ) async throws -> [ExplorerSQLCompletion]
     /// Reads one durable, non-secret application setting. `nil` means unset.
     func readAppSetting(key: String) async throws -> String?
@@ -1115,6 +1189,18 @@ public extension ExplorerClient {
         sessionID: String,
         command: ExplorerRowDelete
     ) async throws -> [String] {
+        throw ExplorerClientError.bindingsUnavailable
+    }
+}
+
+/// Complete-table export. Defaults throw so fakes and adapters without a Rust
+/// engine opt in explicitly, and so an accidental export can never silently
+/// fall back to the truncating browse page.
+public extension ExplorerClient {
+    func exportPage(
+        table: ExplorerTable,
+        request: ExplorerTableExportRequest
+    ) async throws -> ExplorerTableExportPage {
         throw ExplorerClientError.bindingsUnavailable
     }
 }
@@ -1246,7 +1332,8 @@ public extension ExplorerClient {
         profileID: String,
         database: String,
         sql: String,
-        caret: Int
+        caret: Int,
+        activeTable: String?
     ) async throws -> [ExplorerSQLCompletion] {
         throw ExplorerClientError.bindingsUnavailable
     }

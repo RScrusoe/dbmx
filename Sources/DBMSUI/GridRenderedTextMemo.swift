@@ -54,12 +54,19 @@ public struct GridRenderedPageID: Sendable, Equatable, Hashable {
     public let tableID: String?
     public let columnsSignature: String
     public let rowCount: Int
+    /// Source row each rendered row came from, for a row-filtered lens.
+    ///
+    /// Row count alone cannot identify a filtered page: two searches matching
+    /// the same number of rows would share one entry and the grid would keep
+    /// painting the first search's text.
+    public let sourceRowIndices: [Int]
 
     public init(snapshot: TableGridSnapshot) {
         loadedAt = snapshot.loadedAt
         tableID = snapshot.sourceTable?.id
         columnsSignature = snapshot.columns.map { "\($0.name)\($0.type)" }.joined(separator: "\u{1}")
         rowCount = snapshot.cells.count
+        sourceRowIndices = snapshot.sourceRowIndices ?? []
     }
 }
 

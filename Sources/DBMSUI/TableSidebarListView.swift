@@ -1,3 +1,4 @@
+import AppKit
 import DBMSFFI
 import SwiftUI
 
@@ -53,10 +54,16 @@ struct TableSidebarListView: View, Equatable {
     var focusedTableRegion: FocusState<TableSidebarFocus?>.Binding
     let onSelect: @MainActor (ExplorerTable) -> Void
     let onCommitHighlighted: @MainActor () -> Void
+    let onCopyTableName: @MainActor (ExplorerTable) -> Void
     let onCopyCreateTableSQL: @MainActor (ExplorerTable) -> Void
     let onBeginCompleteExport: @MainActor (ExplorerTable, CompleteTableExportFormat) -> Void
     let onOpenWithoutSavedFilters: @MainActor (ExplorerTable) -> Void
     let onForgetSavedFilters: @MainActor (ExplorerTable) -> Void
+    /// Last row click for double-click detection. A separate tap gesture
+    /// would make every single click wait out the double-tap timeout before
+    /// selecting; counting rapid re-selects in the select handler keeps
+    /// single-click instant.
+    @State private var lastClick: (tableID: String, at: Date) = ("", .distantPast)
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.inputs == rhs.inputs }
 
@@ -65,6 +72,20 @@ struct TableSidebarListView: View, Equatable {
     private var catalogRowsExcludingRecent: [ExplorerTable] {
         let recentIDs = Set(inputs.recentTables.map(\.id))
         return inputs.filteredTables.filter { !recentIDs.contains($0.id) }
+    }
+
+    /// Double-click copies the table name for pasting into the query editor:
+    /// a second select of the same row within the system double-click
+    /// interval copies as well as selecting (idempotent). Uses the system
+    /// interval rather than a tap gesture so single clicks stay instant.
+    private func handleSelect(_ table: ExplorerTable) {
+        let now = Date()
+        if lastClick.tableID == table.id,
+           now.timeIntervalSince(lastClick.at) < NSEvent.doubleClickInterval {
+            onCopyTableName(table)
+        }
+        lastClick = (table.id, now)
+        onSelect(table)
     }
 
     private var keyboardTables: [ExplorerTable] {
@@ -109,7 +130,7 @@ struct TableSidebarListView: View, Equatable {
     private func tableRow(_ table: ExplorerTable) -> some View {
         let isSelected = table.id == inputs.selectedTableID
         return Button {
-            onSelect(table)
+            handleSelect(table)
         } label: {
             HStack(spacing: 8) {
                 Label(table.name, systemImage: "tablecells")
@@ -124,6 +145,11 @@ struct TableSidebarListView: View, Equatable {
         .accessibilityIdentifier("table-\(table.id)")
         .help("⌘-click to open in a new tab")
         .contextMenu {
+            Button("Copy Table Name") {
+                onCopyTableName(table)
+            }
+            .accessibilityIdentifier("copy-table-name-\(table.id)")
+            Divider()
             Section("Table definition") {
                 Button("Copy CREATE TABLE SQL") {
                     onCopyCreateTableSQL(table)

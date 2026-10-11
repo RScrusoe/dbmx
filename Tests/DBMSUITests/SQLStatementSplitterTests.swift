@@ -60,4 +60,47 @@ final class SQLStatementSplitterTests: XCTestCase {
             "SELECT 2"
         )
     }
+
+    func testDelimiterDirectiveKeepsProcedureBodyAsOneSegment() {
+        let source = """
+            DELIMITER //
+            CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END //
+            DELIMITER ;
+            SELECT 3;
+            """
+
+        XCTAssertEqual(
+            SQLStatementSplitter.statements(in: source).map(\.text),
+            ["CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END", "SELECT 3"]
+        )
+    }
+
+    func testDelimiterDirectiveIsCaseInsensitiveAndResettable() {
+        let source = "delimiter $$\nSELECT 1 $$\nDELIMITER ;\nSELECT 2;"
+
+        XCTAssertEqual(
+            SQLStatementSplitter.statements(in: source).map(\.text),
+            ["SELECT 1", "SELECT 2"]
+        )
+    }
+
+    func testDelimiterInsideStringsAndCommentsIsIgnored() {
+        let source = "DELIMITER //\nSELECT '//', \"//\" /* // */;\nSELECT 1 //"
+
+        XCTAssertEqual(
+            SQLStatementSplitter.statements(in: source).map(\.text),
+            ["SELECT '//', \"//\" /* // */;\nSELECT 1"]
+        )
+    }
+
+    func testDelimiterDirectiveRequiresLineStart() {
+        // Mid-line, DELIMITER is ordinary text: the directive is ignored and
+        // the custom delimiter never engages, so `//` stays literal.
+        let source = "SELECT 1; DELIMITER //\nSELECT 2 //"
+
+        XCTAssertEqual(
+            SQLStatementSplitter.statements(in: source).map(\.text),
+            ["SELECT 1", "DELIMITER //\nSELECT 2 //"]
+        )
+    }
 }

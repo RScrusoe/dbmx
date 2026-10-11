@@ -31,8 +31,10 @@ pub struct ReferencedTableColumns {
 }
 
 /// Common statement keywords offered as a fallback. Kept deliberately small:
-/// the value of completion is schema names, not an SQL dictionary.
-pub const KEYWORDS: [&str; 36] = [
+/// the value of completion is schema names, not an SQL dictionary. Statement
+/// openers are included because the console runs writes and DDL on
+/// read-write profiles, not only reads.
+pub const KEYWORDS: [&str; 51] = [
     "SELECT",
     "FROM",
     "WHERE",
@@ -69,6 +71,21 @@ pub const KEYWORDS: [&str; 36] = [
     "END",
     "UNION ALL",
     "EXISTS",
+    "WITH",
+    "SHOW",
+    "DESCRIBE",
+    "EXPLAIN",
+    "ANALYZE",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "REPLACE",
+    "ALTER",
+    "CREATE",
+    "DROP",
+    "TRUNCATE",
+    "CALL",
+    "SET",
 ];
 
 /// One lexical token. Backtick-quoted identifiers keep their interior dots
@@ -191,8 +208,7 @@ pub fn referenced_tables(text: &str, bound: usize) -> Vec<TableReference> {
     let mut references = Vec::new();
     let mut index = 0usize;
     while index < tokens.len() && references.len() < bound {
-        let lowered = tokens[index].text.to_ascii_lowercase();
-        if tokens[index].quoted || (lowered != "from" && lowered != "join") {
+        if tokens[index].quoted || !opens_table_reference(&tokens, index) {
             index += 1;
             continue;
         }
@@ -240,6 +256,37 @@ pub fn referenced_tables(text: &str, bound: usize) -> Vec<TableReference> {
     references
 }
 
+/// Whether the token at `index` introduces a table name. FROM and JOIN always
+/// do. UPDATE and INTO do only as statement targets, so `ON DUPLICATE KEY
+/// UPDATE`, `FOR UPDATE`, and `SELECT ... INTO @var` never register a fake
+/// table that would hide the browsed table's columns.
+fn opens_table_reference(tokens: &[Token], index: usize) -> bool {
+    let previous = index
+        .checked_sub(1)
+        .map(|position| tokens[position].text.to_ascii_lowercase());
+    match tokens[index].text.to_ascii_lowercase().as_str() {
+        "from" | "join" => true,
+        "update" => !matches!(previous.as_deref(), Some("key" | "for")),
+        "into" => tokens.get(index + 1).is_some_and(|next| {
+            is_table_name_token(next)
+                && !matches!(
+                    next.text.to_ascii_lowercase().as_str(),
+                    "outfile" | "dumpfile"
+                )
+        }),
+        _ => false,
+    }
+}
+
+/// Identifiers and backtick-quoted names. Punctuation such as `@` or `(` can
+/// never name a table.
+fn is_table_name_token(token: &Token) -> bool {
+    token.quoted
+        || token
+            .text
+            .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+}
+
 fn is_keyword(word: &str) -> bool {
     let lowered = word.to_ascii_lowercase();
     KEYWORDS.iter().any(|k| k.to_ascii_lowercase() == lowered)
@@ -253,6 +300,12 @@ fn is_keyword(word: &str) -> bool {
 /// - ends with `x.`: columns of the table or alias `x`
 /// - last keyword is FROM/JOIN: table names
 /// - otherwise: referenced-table columns plus keywords
+///
+/// Suppressed positions (empty result, no error):
+/// - inside a string literal (`'…'` or `"…"`) or a comment (`--`, `#`,
+///   `/* … */`). Like DataGrip/DBeaver/TablePlus, the popup stays out of
+///   the way while writing literal text. Backticks do NOT suppress:
+///   `` `aud `` is a mid-identifier qualifier, not a string.
 #[must_use]
 pub fn complete(
     text: &str,
@@ -260,15 +313,34 @@ pub fn complete(
     table_names: &[String],
     referenced: &[ReferencedTableColumns],
 ) -> Vec<CompletionItem> {
+    complete_with_active_table(text, caret, table_names, referenced, None)
+}
+
+/// [`complete`] plus the table the user is browsing. That table's columns are
+/// offered only while the statement names no table yet, so a half-written
+/// `SELECT` previews it without overriding a FROM, JOIN, or UPDATE target. It
+/// also resolves qualified references (`users.`) and leads FROM/JOIN table
+/// suggestions.
+#[must_use]
+pub fn complete_with_active_table(
+    text: &str,
+    caret: usize,
+    table_names: &[String],
+    referenced: &[ReferencedTableColumns],
+    active: Option<&ReferencedTableColumns>,
+) -> Vec<CompletionItem> {
     let caret = clamp_caret(text, caret);
     let before = &text[..caret];
+    if in_string_or_comment(before) {
+        return Vec::new();
+    }
     let prefix = current_prefix(before);
 
     // Dot completion applies when a qualifier dot sits immediately before
     // the caret or before the partial word being typed.
     let head = &before[..before.len() - prefix.len()];
     if let Some(qualifier) = dot_qualifier(head) {
-        return dot_completion(&qualifier, referenced, &prefix);
+        return dot_completion(&qualifier, referenced, active, &prefix);
     }
 
     let last_keyword = tokenize(before)
@@ -278,9 +350,17 @@ pub fn complete(
         .map(|token| token.text.to_ascii_lowercase());
 
     if last_keyword.is_some_and(|keyword| keyword == "from" || keyword == "join") {
-        return suggest_tables(table_names, &prefix);
+        return suggest_tables(
+            table_names,
+            active.map(|table| table.table.as_str()),
+            &prefix,
+        );
     }
-    let mut items = suggest_columns(referenced, None, &prefix);
+    let scope: &[ReferencedTableColumns] = match (referenced.is_empty(), active) {
+        (true, Some(table)) => std::slice::from_ref(table),
+        _ => referenced,
+    };
+    let mut items = suggest_columns(scope, None, &prefix);
     items.extend(suggest_keywords(&prefix));
     items
 }
@@ -291,6 +371,73 @@ fn clamp_caret(text: &str, caret: usize) -> usize {
         caret -= 1;
     }
     caret
+}
+
+/// Reports whether `before` (the statement text up to the caret) ends inside
+/// a string literal or a comment, where suggestions would only get in the
+/// way of literal text. Backslash and doubled-quote escapes are honored so
+/// `'it''s |'` still counts as inside; backticks never suppress because a
+/// half-typed `` `aud `` is identifier input, not a string.
+fn in_string_or_comment(before: &str) -> bool {
+    enum State {
+        Code,
+        SingleQuote,
+        DoubleQuote,
+        LineComment,
+        BlockComment,
+    }
+    let mut state = State::Code;
+    let mut chars = before.chars().peekable();
+    while let Some(c) = chars.next() {
+        match state {
+            State::Code => match c {
+                '\'' => state = State::SingleQuote,
+                '"' => state = State::DoubleQuote,
+                '#' => state = State::LineComment,
+                '-' if chars.peek() == Some(&'-') => {
+                    chars.next();
+                    state = State::LineComment;
+                }
+                '/' if chars.peek() == Some(&'*') => {
+                    chars.next();
+                    state = State::BlockComment;
+                }
+                _ => {}
+            },
+            State::SingleQuote => match c {
+                '\\' => {
+                    chars.next();
+                }
+                '\'' if chars.peek() == Some(&'\'') => {
+                    chars.next();
+                }
+                '\'' => state = State::Code,
+                _ => {}
+            },
+            State::DoubleQuote => match c {
+                '\\' => {
+                    chars.next();
+                }
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                }
+                '"' => state = State::Code,
+                _ => {}
+            },
+            State::LineComment => {
+                if c == '\n' {
+                    state = State::Code;
+                }
+            }
+            State::BlockComment => {
+                if c == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    state = State::Code;
+                }
+            }
+        }
+    }
+    !matches!(state, State::Code)
 }
 
 /// The partial identifier immediately before the caret, if any.
@@ -328,9 +475,11 @@ fn dot_qualifier(head: &str) -> Option<String> {
 fn dot_completion(
     qualifier: &str,
     referenced: &[ReferencedTableColumns],
+    active: Option<&ReferencedTableColumns>,
     prefix: &str,
 ) -> Vec<CompletionItem> {
-    // An alias resolves to its table; a bare table name resolves directly.
+    // An alias resolves to its table, a bare referenced name resolves directly,
+    // and the browsed table is the last resort so `users.` works before a FROM.
     let entry = referenced
         .iter()
         .find(|r| r.alias.as_deref() == Some(qualifier))
@@ -338,23 +487,33 @@ fn dot_completion(
             referenced
                 .iter()
                 .find(|r| r.table.eq_ignore_ascii_case(qualifier))
-        });
+        })
+        .or_else(|| active.filter(|table| table.table.eq_ignore_ascii_case(qualifier)));
     let Some(entry) = entry else {
         return Vec::new();
     };
     suggest_columns(std::slice::from_ref(entry), None, prefix)
 }
 
-fn suggest_tables(table_names: &[String], prefix: &str) -> Vec<CompletionItem> {
-    table_names
+/// Table names matching `prefix`, with `preferred` (the browsed table) first.
+/// The partition is stable, so the rest keep catalog order.
+fn suggest_tables(
+    table_names: &[String],
+    preferred: Option<&str>,
+    prefix: &str,
+) -> Vec<CompletionItem> {
+    let items = table_names
         .iter()
         .filter(|name| prefix_matches(prefix, name))
         .map(|name| CompletionItem {
             kind: CompletionKind::Table,
             label: name.clone(),
             detail: "table".to_owned(),
-        })
-        .collect()
+        });
+    let (mut leading, rest): (Vec<CompletionItem>, Vec<CompletionItem>) =
+        items.partition(|item| preferred.is_some_and(|name| item.label.eq_ignore_ascii_case(name)));
+    leading.extend(rest);
+    leading
 }
 
 fn suggest_columns(
@@ -529,6 +688,108 @@ mod tests {
         let text = "SELECT missing. FROM users u";
         let items = complete(text, 14, &[], &referenced());
         assert!(items.is_empty());
+    }
+
+    fn browsed_orders() -> ReferencedTableColumns {
+        ReferencedTableColumns {
+            table: "orders".to_owned(),
+            alias: None,
+            columns: columns(&[("id", "bigint"), ("status", "varchar")]),
+        }
+    }
+
+    fn column_labels(items: &[CompletionItem]) -> Vec<&str> {
+        items
+            .iter()
+            .filter(|item| item.kind == CompletionKind::Column)
+            .map(|item| item.label.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn browsed_table_columns_preview_while_statement_names_no_table() {
+        let text = "SELECT ";
+        let active = browsed_orders();
+        let items = complete_with_active_table(text, text.len(), &[], &[], Some(&active));
+        assert_eq!(column_labels(&items), vec!["id", "status"]);
+        assert!(items.iter().any(|item| item.label == "WHERE"));
+    }
+
+    #[test]
+    fn browsed_table_columns_yield_to_statement_references() {
+        let text = "SELECT  FROM users u";
+        let active = browsed_orders();
+        let items = complete_with_active_table(text, 7, &[], &referenced(), Some(&active));
+        assert!(items.iter().all(|item| item.label != "status"));
+        assert!(items.iter().any(|item| item.label == "email"));
+    }
+
+    #[test]
+    fn browsed_table_qualifier_resolves_before_any_from() {
+        let text = "SELECT orders.";
+        let active = browsed_orders();
+        let items = complete_with_active_table(text, text.len(), &[], &[], Some(&active));
+        assert_eq!(column_labels(&items), vec!["id", "status"]);
+    }
+
+    #[test]
+    fn from_lists_browsed_table_first_and_keeps_catalog_order_for_rest() {
+        let tables = vec![
+            "audit_log".to_owned(),
+            "orders".to_owned(),
+            "users".to_owned(),
+        ];
+        let active = ReferencedTableColumns {
+            table: "users".to_owned(),
+            alias: None,
+            columns: columns(&[("id", "bigint")]),
+        };
+        let text = "SELECT * FROM ";
+        let items = complete_with_active_table(text, text.len(), &tables, &[], Some(&active));
+        assert_eq!(labels(&items), vec!["users", "audit_log", "orders"]);
+    }
+
+    #[test]
+    fn complete_without_active_table_matches_plain_completion() {
+        let text = "SELECT  FROM users u";
+        let plain = complete(text, 7, &[], &referenced());
+        let with_none = complete_with_active_table(text, 7, &[], &referenced(), None);
+        assert_eq!(labels(&plain), labels(&with_none));
+    }
+
+    #[test]
+    fn update_target_is_a_table_reference() {
+        assert_eq!(
+            referenced_tables("UPDATE users u SET u.email = 'x'", 8),
+            table_refs(&[("users", Some("u"))])
+        );
+    }
+
+    #[test]
+    fn duplicate_key_update_and_for_update_are_not_table_references() {
+        assert_eq!(
+            referenced_tables(
+                "INSERT INTO users SET id = 1 ON DUPLICATE KEY UPDATE id = id",
+                8
+            ),
+            table_refs(&[("users", None)])
+        );
+        assert_eq!(
+            referenced_tables("SELECT * FROM users WHERE id = 1 FOR UPDATE", 8),
+            table_refs(&[("users", None)])
+        );
+    }
+
+    #[test]
+    fn select_into_variable_and_outfile_are_not_table_references() {
+        assert_eq!(
+            referenced_tables("SELECT id INTO @last_id FROM users", 8),
+            table_refs(&[("users", None)])
+        );
+        assert_eq!(
+            referenced_tables("SELECT * INTO OUTFILE '/tmp/x' FROM users", 8),
+            table_refs(&[("users", None)])
+        );
     }
 
     #[test]
@@ -778,6 +1039,39 @@ mod tests {
     fn from_context_with_empty_catalog_suggests_nothing() {
         let items = complete("SELECT * FROM ", 14, &[], &[]);
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn caret_inside_single_quoted_string_suggests_nothing() {
+        let text = "SELECT * FROM users u WHERE u.email = 'a";
+        let items = complete(text, text.len(), &["users".to_owned()], &referenced());
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn caret_inside_double_quoted_string_suggests_nothing() {
+        let text = "SELECT \"partial";
+        let items = complete(text, text.len(), &[], &referenced());
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn closed_string_followed_by_code_suggests_again() {
+        let text = "SELECT 'done' FROM users u WHERE ";
+        let items = complete(text, text.len(), &["users".to_owned()], &referenced());
+        assert!(items.iter().any(|item| item.label == "id"));
+    }
+
+    #[test]
+    fn caret_inside_line_and_block_comments_suggests_nothing() {
+        let dash = "SELECT 1 -- typing a no";
+        assert!(complete(dash, dash.len(), &[], &referenced()).is_empty());
+        let hash = "SELECT 1 # typing a no";
+        assert!(complete(hash, hash.len(), &[], &referenced()).is_empty());
+        let block = "SELECT 1 /* typing a no";
+        assert!(complete(block, block.len(), &[], &referenced()).is_empty());
+        let closed = "SELECT 1 /* done */ SELECT ";
+        assert!(!complete(closed, closed.len(), &[], &referenced()).is_empty());
     }
 
     #[test]

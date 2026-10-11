@@ -167,6 +167,23 @@ final class TableGridRenderingTests: XCTestCase {
         XCTAssertEqual(tableView.numberOfRows, 1)
     }
 
+    func testCopyColumnNamePutsTheColumnNameOnTheClipboard() throws {
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("MyDBMSColumnHeaderTests"))
+
+        ColumnHeaderClipboard.copyColumnName("time_created", to: pasteboard)
+
+        XCTAssertEqual(pasteboard.string(forType: .string), "time_created")
+    }
+
+    func testCopyColumnNameReplacesEarlierClipboardContents() throws {
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("MyDBMSColumnHeaderTestsReplace"))
+        ColumnHeaderClipboard.copyColumnName("id", to: pasteboard)
+
+        ColumnHeaderClipboard.copyColumnName("email", to: pasteboard)
+
+        XCTAssertEqual(pasteboard.string(forType: .string), "email")
+    }
+
     func testClickingNativeHeaderRequestsColumnMenuInsteadOfSorting() {
         var requestedColumn: String?
         let coordinator = TableGridView.Coordinator(snapshot: .sample, onHeaderMenu: {

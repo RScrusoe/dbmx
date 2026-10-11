@@ -46,8 +46,9 @@ final class RowDetailModelCache {
 }
 
 /// The row panel and the cell inspector share the window's key-event path.
-/// Resolve Escape explicitly so a modal presented above the panel gets the
-/// first dismissal, while a later Escape can close the panel itself.
+/// Kept as the panel-local seam: `EscapeRouter` consults it so the modal-first,
+/// panel-second order has exactly one definition. Nothing installs its own
+/// Escape handling — the shell's single key monitor resolves through here.
 enum RowDetailEscapeTarget: Equatable {
     case cellInspector
     case rowDetail
@@ -94,10 +95,16 @@ enum RowDetailEscapeAction: Equatable {
 struct RowDetailPanelView: View {
     @ObservedObject var viewModel: ExplorerViewModel
     let snapshot: ExplorerTableSnapshot
-    /// Passed from the shell because the cell inspector is a sibling sheet.
+    /// Passed from the shell because the cell inspector is a sibling overlay.
     /// Keeping this as a value also lets SwiftUI reinstall the monitor when
-    /// the sheet changes presentation state.
+    /// the overlay changes presentation state.
     let cellInspectorPresented: Bool
+    /// Layers the panel cannot see for itself, supplied by the shell so the
+    /// panel's arrow monitor and the shell's Escape router read one snapshot.
+    let isDatabaseChooserPresented: Bool
+    let isGridFindVisible: Bool
+    /// True while an AppKit alert or confirmation dialog owns the key.
+    let shellAlertPresented: Bool
 
     @State private var keyMonitor: Any?
     @State private var modelCache = RowDetailModelCache()
@@ -136,7 +143,6 @@ struct RowDetailPanelView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(.bar)
                 .accessibilityIdentifier("row-detail-panel")
-                .onExitCommand { _ = handleEscape() }
                 .onAppear {
                     installKeyMonitor()
                     Task { await viewModel.resolveTruncatedRowDetailFields() }
@@ -147,9 +153,12 @@ struct RowDetailPanelView: View {
                 .onChange(of: cellInspectorPresented) { _, _ in
                     // The local monitor is installed while the panel is
                     // visible, so refresh its captured presentation state as
-                    // the sibling cell sheet opens or dismisses.
+                    // the sibling cell overlay opens or dismisses.
                     installKeyMonitor()
                 }
+                .onChange(of: isGridFindVisible) { _, _ in installKeyMonitor() }
+                .onChange(of: isDatabaseChooserPresented) { _, _ in installKeyMonitor() }
+                .onChange(of: shellAlertPresented) { _, _ in installKeyMonitor() }
                 .onDisappear {
                     if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
                     keyMonitor = nil
@@ -261,57 +270,54 @@ struct RowDetailPanelView: View {
         }
     }
 
-    /// Arrows and Escape must win over the scroll view's default handling, so
-    /// they run through a local event monitor while the panel is presented.
-    /// A sibling sheet does not remove this monitor from the window's event
-    /// path, therefore Escape is explicitly forwarded while the cell
-    /// inspector is presented. The sheet then dismisses itself, and a later
-    /// Escape reaches the panel.
+    /// Arrow walking must beat the scroll view's default handling, so it runs
+    /// through a local event monitor. The monitor deliberately claims *only*
+    /// the arrow keys: Escape is owned by the shell's single router
+    /// (`EscapeRouter`), which is the only thing that knows what is stacked
+    /// above this panel. Claiming Escape here is what used to make a forwarded
+    /// press land on nothing and fall through to AppKit's "exit full screen".
     private func installKeyMonitor() {
         // onAppear can run again for the same identity (for example after a
         // parent re-layout). Removing any previous monitor first keeps a
         // single active installation so arrow keys never walk two rows.
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard !viewModel.isCommandPalettePresented, !viewModel.isProfileEditorPresented else {
-                return event
-            }
+            guard arrowsAreOwnedByPanel else { return event }
             switch event.keyCode {
-            case 125: // down arrow
+            case WindowKeyCode.downArrow:
                 viewModel.walkRowDetail(by: 1)
                 return nil
-            case 126: // up arrow
+            case WindowKeyCode.upArrow:
                 viewModel.walkRowDetail(by: -1)
                 return nil
-            case 53: // escape
-                // Returning the event is important while the sheet is up:
-                // swallowing it here would leave the modal open while the
-                // panel closes underneath it.
-                return handleEscape() ? nil : event
             default:
                 return event
             }
         }
     }
 
-    /// One Escape press. Returns true when consumed. Shared by the local key
-    /// monitor and the `.onExitCommand` backup so Esc closes the panel even
-    /// when a focused field eats the key event before the monitor runs.
-    private func handleEscape() -> Bool {
-        switch RowDetailEscapeAction.resolve(
-            columnFilter: viewModel.rowDetailColumnFilter,
+    /// True only while the row panel is the topmost layer. The shell decides
+    /// this from the same snapshot Escape is routed from, so the panel can
+    /// never steal arrows from a modal sitting above it.
+    private var arrowsAreOwnedByPanel: Bool {
+        ArrowKeyRouter.resolve(shellState).isPanelOwner
+    }
+
+    private var shellState: EscapeLayerState {
+        EscapeLayerState(
+            alertPresented: shellAlertPresented,
+            writeConfirmationPresented: viewModel.pendingWriteConfirmation != nil,
+            profileEditorPresented: viewModel.isProfileEditorPresented,
+            databaseChooserPresented: isDatabaseChooserPresented,
+            commandPalettePresented: viewModel.isCommandPalettePresented,
             cellInspectorPresented: cellInspectorPresented,
-            rowDetailPresented: viewModel.rowDetailRowIndex != nil
-        ) {
-        case .forwardToSheet, .none:
-            return false
-        case .clearFilter:
-            viewModel.rowDetailColumnFilter = ""
-            return true
-        case .closePanel:
-            viewModel.closeRowDetail()
-            return true
-        }
+            gridFindPresented: isGridFindVisible,
+            scratchpadPresented: viewModel.isScratchpadPresented,
+            rowDetailPresented: viewModel.rowDetailRowIndex != nil,
+            rowDetailColumnFilter: viewModel.rowDetailColumnFilter,
+            tableSearchText: viewModel.tableSearchText,
+            tableSearchFocused: false
+        )
     }
 
     private func timestampRenderer(_ cell: ExplorerTableCell, _ column: ExplorerColumn) -> RenderedTimestamp? {
@@ -422,6 +428,7 @@ private struct RowDetailFieldView: View {
                     .frame(width: 7, height: 7)
                 Text(field.renderedText)
                     .font(.callout.weight(.medium).monospaced())
+                    .textSelection(.enabled)
             }
         } else {
             HStack(spacing: 6) {
@@ -526,7 +533,7 @@ private struct RowDetailJSONNodeView: View {
     var body: some View {
         switch value {
         case let .array(items):
-            container(summary: "[\(items.count)]") {
+            container {
                 ForEach(items.indices, id: \.self) { index in
                     RowDetailJSONNodeView(
                         key: "[\(index)]",
@@ -537,7 +544,7 @@ private struct RowDetailJSONNodeView: View {
                 }
             }
         case let .object(members):
-            container(summary: "{\(members.count)}") {
+            container {
                 ForEach(members) { member in
                     RowDetailJSONNodeView(
                         key: member.key,
@@ -549,22 +556,63 @@ private struct RowDetailJSONNodeView: View {
             }
         default:
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                if let key {
-                    Text(key)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                // The dot stays outside the text run: it is a status mark, not
+                // part of the value, and must not be selectable.
+                if case let .boolean(isPositive) = value {
+                    Circle()
+                        .fill(isPositive ? Theme.Status.positive : Theme.Status.danger)
+                        .frame(width: 6, height: 6)
                 }
-                leafValue
-                    .font(.caption2.monospaced())
+                Text(leafLine)
+                    .textSelection(.enabled)
                 Spacer(minLength: 0)
             }
             .padding(.leading, key == nil ? 0 : 14)
         }
     }
 
+    /// Key and value rendered as one attributed run.
+    ///
+    /// Merging them is what makes a row selectable. SwiftUI's text selection
+    /// operates inside a single `Text` and cannot drag across sibling `Text`
+    /// views, so a row built from separate key and value labels could only ever
+    /// lift one fragment at a time — you could grab the value but not the pair,
+    /// and never two rows at once. One run per row means a drag takes the whole
+    /// line, which is what "copy this node" actually means.
+    private var leafLine: AttributedString {
+        selectableLine(for: RowDetailJSONNodeText.row(key: key, value: value))
+    }
+
+    /// Builds one row as a single attributed run.
+    ///
+    /// Merging key and value is what makes a row selectable. SwiftUI's text
+    /// selection operates inside a single `Text` and cannot drag across
+    /// sibling `Text` views, so a row built from separate key and value labels
+    /// could only ever lift one fragment at a time — you could grab the value
+    /// but not the pair, and never two rows at once. One run per row means a
+    /// drag takes the whole line, which is what "copy this node" means.
+    private func selectableLine(for row: RowDetailJSONNodeText) -> AttributedString {
+        var line = AttributedString()
+        if let key = row.key {
+            var keyRun = AttributedString(key)
+            keyRun.font = .caption2.weight(.semibold)
+            keyRun.foregroundColor = .secondary
+            line.append(keyRun)
+            line.append(AttributedString(" "))
+        }
+        var valueRun = AttributedString(row.value)
+        valueRun.font = .caption2.monospaced()
+        switch value {
+        case .null, .string:
+            valueRun.foregroundColor = .secondary
+        case .boolean, .number, .array, .object:
+            break
+        }
+        line.append(valueRun)
+        return line
+    }
+
     private func container(
-        summary: String,
         @ViewBuilder children: @escaping () -> some View
     ) -> some View {
         DisclosureGroup(isExpanded: expandedBinding) {
@@ -572,19 +620,19 @@ private struct RowDetailJSONNodeView: View {
                 .padding(.leading, 10)
         } label: {
             HStack(spacing: 6) {
-                if let key {
-                    Text(key)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Text(summary)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.tertiary)
+                // Same single-run rule as leaves: a subobject's key and its
+                // child count are one selectable fragment. Selection and
+                // collapsing are independent — the disclosure triangle remains
+                // the collapse target, so dragging over the label to select
+                // never expands or collapses anything.
+                Text(selectableLine(for: RowDetailJSONNodeText.row(key: key, value: value)))
+                    .textSelection(.enabled)
                 Spacer(minLength: 0)
             }
         }
     }
+
+    
 
     private var expandedBinding: Binding<Bool> {
         Binding(
@@ -599,26 +647,4 @@ private struct RowDetailJSONNodeView: View {
         )
     }
 
-    @ViewBuilder
-    private var leafValue: some View {
-        switch value {
-        case .null:
-            Text("null").foregroundStyle(.tertiary)
-        case let .boolean(isPositive):
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(isPositive ? Theme.Status.positive : Theme.Status.danger)
-                    .frame(width: 6, height: 6)
-                Text(isPositive ? "true" : "false")
-            }
-        case let .number(text):
-            Text(text)
-        case let .string(text):
-            Text("\"\(text)\"")
-                .foregroundStyle(Color.secondary)
-                .multilineTextAlignment(.leading)
-        case .array, .object:
-            EmptyView()
-        }
     }
-}

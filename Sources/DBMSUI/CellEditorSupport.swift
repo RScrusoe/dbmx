@@ -93,6 +93,53 @@ public enum CellEditorSupport {
         }
     }
 
+    /// The single definition of "what the editor shows, and therefore what a
+    /// copy yields" for a raw database value. JSON is pretty-printed so the
+    /// pasted text is readable; every other value — including datetime
+    /// strings, which the editor *also* previews as interpreted local time —
+    /// keeps its raw database text. Copying must never rewrite a value, so
+    /// there is no third formatting rule for the clipboard.
+    public static func editorPayload(for value: String) -> String {
+        isJSON(value) ? (prettyPrintedJSON(value) ?? value) : value
+    }
+
+    /// What opening the cell value inspector should place on the clipboard.
+    public enum CellEditorAutoCopy: Equatable, Sendable {
+        /// Copy this exact payload now. It is always the text the editor
+        /// displays, so the clipboard can never disagree with a later ⌘C.
+        case copy(String)
+        /// Leave the clipboard alone.
+        case skip
+    }
+
+    /// Decides the clipboard contents when the cell value inspector opens.
+    ///
+    /// The editor selects its whole value on open so the user can copy
+    /// immediately, and mirrors that onto the clipboard so a paste needs no
+    /// extra keystroke. Three rules, each of which exists because breaking it
+    /// is silent and wrong rather than loud:
+    ///
+    /// - **One-shot.** Later typing and JSON/Text mode switches must not fight
+    ///   the user's clipboard.
+    /// - **Never a bounded preview.** A large cell opens showing a truncated
+    ///   preview until the complete-value read resolves. Copying the preview
+    ///   would hand the user truncated JSON that looks complete. When the read
+    ///   fails the preview is all there is, so nothing is copied.
+    /// - **Never empty**, so opening an empty cell cannot clear the clipboard.
+    ///
+    /// The caller must invoke this once the editor has settled on its final
+    /// text, so no "still loading" state is needed here.
+    public static func autoCopyDecision(
+        displayedText: String,
+        completeValueLoadFailed: Bool,
+        hasAlreadyCopied: Bool
+    ) -> CellEditorAutoCopy {
+        guard !hasAlreadyCopied, !completeValueLoadFailed else { return .skip }
+        let payload = editorPayload(for: displayedText)
+        guard !payload.isEmpty else { return .skip }
+        return .copy(payload)
+    }
+
     /// Formats valid JSON for the editor and otherwise preserves the value.
     public static func valueForEditing(_ value: String) -> String {
         prettyPrintedJSON(value) ?? value

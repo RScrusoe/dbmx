@@ -7,7 +7,9 @@ import SwiftUI
 @MainActor
 struct ScratchpadPanelView: View {
     @ObservedObject var viewModel: ExplorerViewModel
-    @State private var confirmClearAll = false
+    /// Held by the shell so the Escape router can tell that a confirmation
+    /// dialog owns the key and must not dismiss the panel behind it.
+    @Binding var isClearAllConfirmationPresented: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -63,7 +65,7 @@ struct ScratchpadPanelView: View {
                 .disabled(selectedEntryID == nil || selectedEntry == nil)
                 Spacer()
                 Button("Clear All", role: .destructive) {
-                    confirmClearAll = true
+                    isClearAllConfirmationPresented = true
                 }
                 .disabled(viewModel.scratchpad.isEmpty)
             }
@@ -80,7 +82,7 @@ struct ScratchpadPanelView: View {
         .shadow(color: Theme.Shadow.panel.color, radius: Theme.Shadow.panel.radius, y: Theme.Shadow.panel.y)
         .confirmationDialog(
             "Remove all \(viewModel.scratchpad.count) entries?",
-            isPresented: $confirmClearAll,
+            isPresented: $isClearAllConfirmationPresented,
             titleVisibility: .visible
         ) {
             Button("Clear All", role: .destructive) { viewModel.clearScratchpad() }

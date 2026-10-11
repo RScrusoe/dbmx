@@ -352,6 +352,69 @@ private final class FailingFirstBrowseClient: ExplorerClient, @unchecked Sendabl
     }
 }
 
+/// Fails exactly the second browse (a non-refresh page turn that fails while
+/// a page is displayed) and records every browse's refresh flag, so tests
+/// can prove Retry always reaches the network instead of reusing the failed
+/// attempt's refresh flag.
+private final class SucceedThenFailNextPageClient: ExplorerClient, @unchecked Sendable {
+    let profile: ExplorerProfile
+    let database: ExplorerDatabase
+    let table: ExplorerTable
+    private let lock = NSLock()
+    private var browseRefreshes: [Bool] = []
+    private var browseCount = 0
+    var refreshFlags: [Bool] { lock.withLock { browseRefreshes } }
+
+    init() {
+        profile = ExplorerProfile(
+            id: "profile-a", name: "Staging", host: "db.example.test", port: 3306,
+            username: "reader", accessMode: .readOnly, tlsMode: .required
+        )
+        database = ExplorerDatabase(profileID: profile.id, name: "tenant_a")
+        table = ExplorerTable(database: database, name: "users")
+    }
+
+    func profiles() async throws -> [ExplorerProfile] { [profile] }
+    func save(profile: ExplorerProfileDraft) async throws -> ExplorerProfile { self.profile }
+    func delete(profileID: String) async throws {}
+    func test(profile: ExplorerProfileDraft) async throws {}
+    func searchDatabases(
+        profileID: String,
+        query: String,
+        refresh: Bool
+    ) async throws -> ExplorerCatalogResult<ExplorerDatabase> {
+        .init(items: [database], hasMore: false)
+    }
+    func resolveDatabase(profileID: String, database: String) async throws -> ExplorerDatabase? { self.database }
+    func tables(
+        in database: ExplorerDatabase,
+        refresh: Bool
+    ) async throws -> ExplorerCatalogResult<ExplorerTable> {
+        .init(items: [table], hasMore: false)
+    }
+    func browse(
+        table: ExplorerTable,
+        request: ExplorerTableBrowseRequest,
+        refresh: Bool
+    ) async throws -> ExplorerTableSnapshot {
+        let attempt = lock.withLock {
+            browseCount += 1
+            browseRefreshes.append(refresh)
+            return browseCount
+        }
+        if attempt == 2 {
+            throw ExplorerClientError.connection(message: "The database connection failed while loading this table.")
+        }
+        return ExplorerTableSnapshot(
+            table: table,
+            columns: [ExplorerColumn(name: "id", type: "BIGINT", isNullable: false)],
+            rows: [["1"]],
+            offset: request.offset,
+            hasMore: true
+        )
+    }
+}
+
 private struct DefaultOutsideCatalogClient: ExplorerClient {
     let profile: ExplorerProfile
     let defaultDatabase: ExplorerDatabase
@@ -1367,6 +1430,38 @@ final class ExplorerViewModelTests: XCTestCase {
 
         XCTAssertEqual(Array(client.browseRecorder.all.suffix(2)), [failedRequest, failedRequest].compactMap { $0 })
         XCTAssertEqual(viewModel.loadedSnapshot?.offset, 0)
+    }
+
+    func testRetryAfterNextPageFailureForcesRefreshFetch() async {
+        let client = SucceedThenFailNextPageClient()
+        let viewModel = ExplorerViewModel(client: client)
+
+        viewModel.select(table: client.table)
+        await settle()
+        XCTAssertEqual(viewModel.loadedSnapshot?.offset, 0)
+        XCTAssertNil(viewModel.retainedDataError)
+
+        viewModel.nextPage()
+        await settle()
+
+        XCTAssertEqual(
+            viewModel.loadedSnapshot?.offset, 0,
+            "the failed page turn must keep the displayed page installed"
+        )
+        XCTAssertNotNil(
+            viewModel.retainedDataError,
+            "the failed re-read must surface as a banner over retained data"
+        )
+
+        viewModel.retryCurrentLoad()
+        await settle()
+
+        XCTAssertEqual(
+            client.refreshFlags, [false, false, true],
+            "retry must always fetch instead of reusing the failed attempt's refresh flag"
+        )
+        XCTAssertNil(viewModel.retainedDataError)
+        XCTAssertEqual(viewModel.loadedSnapshot?.offset, 25)
     }
 
     func testTableSearchFiltersLoadedCatalogInMemory() async {

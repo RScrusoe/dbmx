@@ -20,13 +20,20 @@ private final class ExportWarningFakeClient: ExplorerClient, @unchecked Sendable
 
     private let lock = NSLock()
     private var overviewBehavior: OverviewBehavior
-    private var browseOffsets: [Int] = []
+    private var exportCursors: [[ExplorerPrimaryKeyValue]?] = []
+    private var browsePageCounts: [Int] = []
 
     init(overviewBehavior: OverviewBehavior) {
         self.overviewBehavior = overviewBehavior
     }
 
-    var recordedBrowseOffsets: [Int] { lock.withLock { browseOffsets } }
+    /// One entry per export page read. The export pages by primary-key cursor,
+    /// so the first and only request carries no cursor.
+    var recordedExportCursors: [[ExplorerPrimaryKeyValue]?] { lock.withLock { exportCursors } }
+    /// How many times ordinary browsing reached this fake. An export must
+    /// leave this untouched, which is what proves the export never falls back
+    /// to the truncating browse page.
+    var recordedBrowseCalls: Int { lock.withLock { browsePageCounts.count } }
 
     func profiles() async throws -> [ExplorerProfile] { [profile] }
     func save(profile: ExplorerProfileDraft) async throws -> ExplorerProfile { self.profile }
@@ -53,13 +60,26 @@ private final class ExportWarningFakeClient: ExplorerClient, @unchecked Sendable
         request: ExplorerTableBrowseRequest,
         refresh: Bool
     ) async throws -> ExplorerTableSnapshot {
-        lock.withLock { browseOffsets.append(request.offset) }
+        lock.withLock { browsePageCounts.append(request.pageSize.rowCount) }
         return ExplorerTableSnapshot(
             table: table,
             columns: [ExplorerColumn(name: "id", type: "BIGINT", isNullable: false)],
             rows: [["1"], ["2"]],
             offset: request.offset,
             hasMore: false
+        )
+    }
+    func exportPage(
+        table: ExplorerTable,
+        request: ExplorerTableExportRequest
+    ) async throws -> ExplorerTableExportPage {
+        lock.withLock { exportCursors.append(request.afterPrimaryKey) }
+        return ExplorerTableExportPage(
+            table: table,
+            columns: [ExplorerColumn(name: "id", type: "BIGINT", isNullable: false)],
+            cells: [[.signedInteger(1)], [.signedInteger(2)]],
+            hasMore: false,
+            nextPrimaryKey: nil
         )
     }
     func overview(table: ExplorerTable) async throws -> ExplorerTableOverview {
@@ -99,7 +119,7 @@ final class ExportWarningTests: XCTestCase {
             .succeeded("Exported 2 rows to \(destination.lastPathComponent)."),
             in: viewModel
         )
-        XCTAssertEqual(client.recordedBrowseOffsets, [0])
+        XCTAssertEqual(client.recordedExportCursors, [nil])
     }
 
     func testEstimateAboveThresholdWaitsForConfirmationWithoutReadingPages() async throws {
@@ -111,7 +131,7 @@ final class ExportWarningTests: XCTestCase {
         viewModel.exportCompleteTable(table: client.table, format: .csv, destination: destination)
 
         await waitForState(.needsConfirmation(estimatedRowCount: 25_000), in: viewModel)
-        XCTAssertTrue(client.recordedBrowseOffsets.isEmpty)
+        XCTAssertTrue(client.recordedExportCursors.isEmpty)
     }
 
     func testConfirmProceedsWithCapturedRequestAndCompletes() async throws {
@@ -128,12 +148,12 @@ final class ExportWarningTests: XCTestCase {
             .succeeded("Exported 2 rows to \(destination.lastPathComponent)."),
             in: viewModel
         )
-        XCTAssertEqual(client.recordedBrowseOffsets, [0])
+        XCTAssertEqual(client.recordedExportCursors, [nil])
 
         viewModel.confirmLargeTableExport()
         viewModel.cancelLargeTableExport()
         await waitForIdleTasks(in: viewModel)
-        XCTAssertEqual(client.recordedBrowseOffsets, [0])
+        XCTAssertEqual(client.recordedExportCursors, [nil])
     }
 
     func testCancelResetsToIdleAndLaterConfirmsAreInert() async throws {
@@ -150,7 +170,7 @@ final class ExportWarningTests: XCTestCase {
 
         viewModel.confirmLargeTableExport()
         await waitForIdleTasks(in: viewModel)
-        XCTAssertTrue(client.recordedBrowseOffsets.isEmpty)
+        XCTAssertTrue(client.recordedExportCursors.isEmpty)
         XCTAssertEqual(viewModel.completeTableExportState, .idle)
     }
 
@@ -166,7 +186,7 @@ final class ExportWarningTests: XCTestCase {
             .succeeded("Exported 2 rows to \(destination.lastPathComponent)."),
             in: viewModel
         )
-        XCTAssertEqual(client.recordedBrowseOffsets, [0])
+        XCTAssertEqual(client.recordedExportCursors, [nil])
     }
 
     func testOverviewFailureNeverBlocksOrFailsExport() async throws {
@@ -181,7 +201,7 @@ final class ExportWarningTests: XCTestCase {
             .succeeded("Exported 2 rows to \(destination.lastPathComponent)."),
             in: viewModel
         )
-        XCTAssertEqual(client.recordedBrowseOffsets, [0])
+        XCTAssertEqual(client.recordedExportCursors, [nil])
     }
 
     func testExactlyTenThousandEstimatedRowsExportsImmediately() async throws {
@@ -198,7 +218,7 @@ final class ExportWarningTests: XCTestCase {
             .succeeded("Exported 2 rows to \(destination.lastPathComponent)."),
             in: viewModel
         )
-        XCTAssertEqual(client.recordedBrowseOffsets, [0])
+        XCTAssertEqual(client.recordedExportCursors, [nil])
     }
 
     func testTenThousandAndOneEstimatedRowsRequiresConfirmation() async throws {
@@ -215,7 +235,7 @@ final class ExportWarningTests: XCTestCase {
             .needsConfirmation(estimatedRowCount: CompleteTableExporter.largeTableWarningThreshold + 1),
             in: viewModel
         )
-        XCTAssertTrue(client.recordedBrowseOffsets.isEmpty)
+        XCTAssertTrue(client.recordedExportCursors.isEmpty)
     }
 
     private func waitForState(_ target: ExplorerActionState, in viewModel: ExplorerViewModel) async {
@@ -227,6 +247,24 @@ final class ExportWarningTests: XCTestCase {
         if viewModel.completeTableExportState != target {
             XCTFail("Expected \(target), got \(viewModel.completeTableExportState)")
         }
+    }
+
+    /// The export must read pages through `exportPage`, never `browse`: the
+    /// browse page caps large values at 1 KB and pages by row offset.
+    func testExportReadsPagesThroughTheExportQueryNotTheBrowsePage() async throws {
+        let client = ExportWarningFakeClient(overviewBehavior: .estimate(42))
+        let viewModel = ExplorerViewModel(client: client)
+        let destination = makeDestination()
+        defer { try? FileManager.default.removeItem(at: destination) }
+
+        viewModel.exportCompleteTable(table: client.table, format: .csv, destination: destination)
+        await waitForState(
+            .succeeded("Exported 2 rows to \(destination.lastPathComponent)."),
+            in: viewModel
+        )
+
+        XCTAssertEqual(client.recordedExportCursors, [nil])
+        XCTAssertEqual(client.recordedBrowseCalls, 0, "export must not use the browse page")
     }
 
     private func waitForIdleTasks(in _: ExplorerViewModel) async {

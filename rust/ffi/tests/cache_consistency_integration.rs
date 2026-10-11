@@ -13,9 +13,10 @@
 //!
 //! Engine methods block on the engine's internal tokio runtime, so tests stay
 //! plain `#[test]` fns and wrap only direct connector calls in a dedicated
-//! test-local runtime. DDL (schema and catalog mutations) has no engine or
-//! connector path by design — read-only query validation rejects it — so it
-//! goes through the container CLI.
+//! test-local runtime. Structural DDL for schema/catalog-mutation tests goes
+//! through the container CLI; ad-hoc DML/DDL additionally runs through the
+//! engine on read-write profiles (F-045), confined to a scratch database so
+//! it never touches shared fixtures.
 //!
 //! Fixture writes are limited to `created_ts.label` (via `id`) and
 //! `mydbms_it_extra.lonely.note` (via `id`); every mutation restores its seed
@@ -42,6 +43,10 @@ use my_dbms_persistence::{ConnectionProfileId, PersistentStore};
 
 const CONTAINER_NAME: &str = "mydbms-it-mysql";
 const EXTRA_DATABASE: &str = "mydbms_it_extra";
+/// Scratch database for the read-write guard test. DDL/DML stays out of the
+/// shared fixtures so parallel tests keep their exact table lists, and the
+/// name avoids the `dbms_it` fragment catalog tests filter on.
+const PROBE_DB: &str = "mydbms_write_probe";
 /// FFI-side bound (private const in the boundary crate) pinned here so a
 /// silent limit change surfaces as a failing contract test.
 const MAX_APP_SETTING_VALUE_BYTES: usize = 64 * 1024;
@@ -1924,12 +1929,12 @@ fn deleting_a_referenced_profile_degrades_restore_dependencies_gracefully() {
 }
 
 // ---------------------------------------------------------------------------
-// 15. Read-only depth (F-009) and query guard
+// 15. Read-only depth (F-009) and query guard (F-045)
 // ---------------------------------------------------------------------------
 
 #[test]
 #[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
-fn read_only_policy_blocks_writes_before_connecting_and_query_guard_blocks_inserts() {
+fn read_only_policy_blocks_writes_and_query_guard_runs_inserts_on_read_write() {
     let env = mysql_env();
     let (_state_dir, state_path) = state_dir();
     let runtime = test_runtime();
@@ -2021,6 +2026,11 @@ fn read_only_policy_blocks_writes_before_connecting_and_query_guard_blocks_inser
         "the connector must re-check access policy independently"
     );
 
+    // Read-write profiles run writes (F-045/T-059): the INSERT succeeds with
+    // a status page instead of `InvalidQuery`. Everything runs in a scratch
+    // database — never the shared fixtures — so parallel catalog and tab
+    // tests stay order-independent even if this test panics mid-way; the
+    // scratch name avoids the `dbms_it` fragment other tests filter on.
     let write_profile = engine
         .save_profile(profile_input(
             &env,
@@ -2029,20 +2039,77 @@ fn read_only_policy_blocks_writes_before_connecting_and_query_guard_blocks_inser
             ProfileAccessMode::ReadWrite,
         ))
         .expect("read-write profile saves");
-    assert!(
-        matches!(
-            engine.execute_query(
-                write_profile.id.clone(),
-                env.database.clone(),
-                QueryInput {
-                    sql: "INSERT INTO created_ts (id, label) VALUES (99, 'nope')".to_owned(),
-                    row_limit: 10,
-                },
-            ),
-            Err(ExplorerError::InvalidQuery)
-        ),
-        "the query guard must reject INSERT statements"
+    let _ = engine.execute_query(
+        write_profile.id.clone(),
+        env.database.clone(),
+        QueryInput {
+            sql: format!("DROP DATABASE IF EXISTS {PROBE_DB}"),
+            row_limit: 10,
+        },
     );
+    let create_db = engine
+        .execute_query(
+            write_profile.id.clone(),
+            env.database.clone(),
+            QueryInput {
+                sql: format!("CREATE DATABASE {PROBE_DB}"),
+                row_limit: 10,
+            },
+        )
+        .expect("CREATE DATABASE runs");
+    assert_eq!(create_db.row_count, 1);
+    let create_table = engine
+        .execute_query(
+            write_profile.id.clone(),
+            env.database.clone(),
+            QueryInput {
+                sql: format!(
+                    "CREATE TABLE {PROBE_DB}.t (id INT PRIMARY KEY, label VARCHAR(50) NULL)"
+                ),
+                row_limit: 10,
+            },
+        )
+        .expect("CREATE TABLE runs");
+    assert_eq!(create_table.row_count, 1);
+    let status_page = engine
+        .execute_query(
+            write_profile.id.clone(),
+            env.database.clone(),
+            QueryInput {
+                sql: format!("INSERT INTO {PROBE_DB}.t (id, label) VALUES (99, 'nope')"),
+                row_limit: 10,
+            },
+        )
+        .expect("read-write INSERT runs");
+    assert_eq!(status_page.row_count, 1);
+    assert!(
+        text_at(&status_page, column_index(&status_page, "result"), 0)
+            .unwrap_or_default()
+            .starts_with("OK, 1 row affected ("),
+        "writes report a status page"
+    );
+    let probe_page = engine
+        .execute_query(
+            write_profile.id.clone(),
+            env.database.clone(),
+            QueryInput {
+                sql: format!("SELECT id, label FROM {PROBE_DB}.t WHERE id = 99"),
+                row_limit: 10,
+            },
+        )
+        .expect("the inserted row reads back");
+    assert_eq!(probe_page.row_count, 1);
+    let drop_db = engine
+        .execute_query(
+            write_profile.id.clone(),
+            env.database.clone(),
+            QueryInput {
+                sql: format!("DROP DATABASE {PROBE_DB}"),
+                row_limit: 10,
+            },
+        )
+        .expect("the scratch database is removed");
+    assert_eq!(drop_db.row_count, 1);
     let select_page = engine
         .execute_query(
             write_profile.id,

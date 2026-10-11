@@ -5,12 +5,35 @@ import SwiftUI
 /// The Query destination: SQL editor on top, bounded results grid below.
 public struct QueryDetailView: View {
     @ObservedObject var viewModel: ExplorerViewModel
-    @State private var sql = ""
-    @State private var rowLimit = 200
+    /// Owns the editor text and row limit so leaving Query mode for Browse and
+    /// returning does not discard an in-progress query.
+    @ObservedObject var session: QueryEditorSession
+    /// Reports the suggestion panel's visibility so the shell can route Escape
+    /// to it. See `SQLEditorView.onCompletionVisibilityChange`.
+    var onCompletionVisibilityChange: (Bool) -> Void
+    /// Bumped by the shell's Escape router to dismiss the suggestion panel.
+    var completionDismissRequest: Int
+    private static let rowLimits = [25, 50, 100, 200, 500]
+
+    /// The caret lives here rather than in the session: the AppKit text view is
+    /// rebuilt with a fresh selection, so a remembered offset would run a
+    /// different statement than the caret on screen points at.
     @State private var caretUTF16Offset = 0
 
-    public init(viewModel: ExplorerViewModel) {
+    /// Read through the session so a rebuilt editor shows the retained draft.
+    var sql: String { session.sql }
+    var rowLimit: Int { session.rowLimit }
+
+    public init(
+        viewModel: ExplorerViewModel,
+        session: QueryEditorSession = QueryEditorSession(),
+        onCompletionVisibilityChange: @escaping (Bool) -> Void = { _ in },
+        completionDismissRequest: Int = 0
+    ) {
         self.viewModel = viewModel
+        self.session = session
+        self.onCompletionVisibilityChange = onCompletionVisibilityChange
+        self.completionDismissRequest = completionDismissRequest
     }
 
     public var body: some View {
@@ -49,10 +72,19 @@ public struct QueryDetailView: View {
                 .menuStyle(.borderlessButton)
                 .accessibilityLabel("Run options")
 
+                // Buttons rather than a Picker: a Picker nested in a Menu
+                // renders as its own submenu, costing an extra hover to reach
+                // values the user can see at a glance.
                 Menu {
-                    Picker("Row limit", selection: $rowLimit) {
-                        ForEach([25, 50, 100, 200, 500], id: \.self) { limit in
-                            Text("\(limit)").tag(limit)
+                    ForEach(Self.rowLimits, id: \.self) { limit in
+                        Button {
+                            session.rowLimit = limit
+                        } label: {
+                            if limit == rowLimit {
+                                Label("\(limit)", systemImage: "checkmark")
+                            } else {
+                                Text("\(limit)")
+                            }
                         }
                     }
                 } label: {
@@ -80,7 +112,7 @@ public struct QueryDetailView: View {
             .padding(.vertical, 8)
 
             SQLEditorView(
-                text: $sql,
+                text: $session.sql,
                 onRunQuery: runStatement,
                 fetchCompletions: { sqlText, caret in
                     guard
@@ -91,10 +123,13 @@ public struct QueryDetailView: View {
                         profileID: profileID,
                         database: database.name,
                         sql: sqlText,
-                        caretUTF8Offset: caret
+                        caretUTF8Offset: caret,
+                        activeTable: viewModel.selectedTable?.name
                     )) ?? []
                 },
-                onCaretChange: { caretUTF16Offset = $0 }
+                onCaretChange: { caretUTF16Offset = $0 },
+                onCompletionVisibilityChange: onCompletionVisibilityChange,
+                completionDismissRequest: completionDismissRequest
             )
             .padding(.horizontal, 12)
             .padding(.bottom, 10)
@@ -102,26 +137,24 @@ public struct QueryDetailView: View {
         .background(.bar)
     }
 
-    private var executableStatements: [SQLStatementSegment] {
-        SQLStatementSplitter.statements(in: sql)
-    }
-
     private var canRunAnySQL: Bool {
-        viewModel.canRunQuery && !executableStatements.isEmpty
+        viewModel.canRunQuery && !session.statements.isEmpty
     }
 
     private var canRunCurrentSQL: Bool {
-        canRunAnySQL && SQLStatementSplitter.statement(
+        canRunAnySQL && currentStatement != nil
+    }
+
+    private var currentStatement: SQLStatementSegment? {
+        SQLStatementSplitter.statement(
             containingUTF16Offset: caretUTF16Offset,
-            in: sql
-        ) != nil
+            in: session.statements,
+            utf16Length: session.utf16Length
+        )
     }
 
     private func runStatement() {
-        guard let statement = SQLStatementSplitter.statement(
-            containingUTF16Offset: caretUTF16Offset,
-            in: sql
-        ) else { return }
+        guard let statement = currentStatement else { return }
         viewModel.runQuery(sql: statement.text, rowLimit: rowLimit)
     }
 
@@ -133,30 +166,7 @@ public struct QueryDetailView: View {
     private var resultsPane: some View {
         switch viewModel.queryState {
         case let .loaded(snapshot):
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Text("\(snapshot.cells.count) row\(snapshot.cells.count == 1 ? "" : "s")")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    if snapshot.hasMore {
-                        Text("(limit reached — refine the query for more)")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                    }
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
-                TableGridView(
-                    snapshot: TableGridSnapshot(snapshot: snapshot),
-                    onSelectionChange: { _ in },
-                    onContextMenu: { _ in nil },
-                    onCellContextMenu: { row, column, _ in
-                        makeCellClauseMenu(snapshot: snapshot, row: row, column: column)
-                    }
-                )
-            }
-            .accessibilityIdentifier("query-results")
+            QueryResultsView(viewModel: viewModel, snapshot: snapshot)
         case .loading:
             ContentUnavailableView("Running query…", systemImage: "bolt.horizontal")
         case .empty:
@@ -175,41 +185,5 @@ public struct QueryDetailView: View {
                 description: Text("Suggestions include keywords, tables, and columns of referenced tables.")
             )
         }
-    }
-
-    /// Query results have no table browse workspace behind them, so only the
-    /// clipboard-oriented clause action applies here.
-    private func makeCellClauseMenu(snapshot: ExplorerTableSnapshot, row: Int, column: Int) -> NSMenu? {
-        guard snapshot.cells.indices.contains(row), snapshot.columns.indices.contains(column) else { return nil }
-        let explorerColumn = snapshot.columns[column]
-        let cell = snapshot.cells[row][column]
-        let menu = NSMenu(title: "Cell actions")
-        menu.autoenablesItems = false
-        let target = CellClauseMenuTarget {
-            let clause = CellFilterActions.sqlClause(
-                columnName: explorerColumn.name,
-                rawValue: cell.isNull ? nil : cell.displayText
-            )
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(clause, forType: .string)
-        }
-        let item = NSMenuItem(title: "Copy as filter clause", action: #selector(CellClauseMenuTarget.invoke(_:)), keyEquivalent: "")
-        item.target = target
-        item.representedObject = target
-        menu.addItem(item)
-        return menu
-    }
-}
-
-@MainActor
-private final class CellClauseMenuTarget: NSObject {
-    private let action: () -> Void
-
-    init(action: @escaping () -> Void) {
-        self.action = action
-    }
-
-    @objc func invoke(_ sender: Any?) {
-        action()
     }
 }

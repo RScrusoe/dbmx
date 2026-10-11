@@ -46,7 +46,14 @@ final class SQLEditorChangeDedupTests: XCTestCase {
         let coordinator = view.makeCoordinator()
         let textView = SQLEditorTextView(frame: .zero)
         coordinator.textView = textView
+        coordinator.completionController = SQLCompletionController()
         return (coordinator, textView, text, fetches)
+    }
+
+    /// Places the caret at the end of the current text, mirroring a user who
+    /// just typed the last character.
+    private func placeCaretAtEnd(_ textView: SQLEditorTextView) {
+        textView.setSelectedRange(NSRange(location: (textView.string as NSString).length, length: 0))
     }
 
     func testDuplicateNotificationsCollapseIntoSingleHighlightPass() {
@@ -109,6 +116,7 @@ final class SQLEditorChangeDedupTests: XCTestCase {
     func testDuplicateCallsProduceOneCompletionRequest() async {
         let harness = makeHarness()
         harness.textView.string = "SELECT * FROM users"
+        placeCaretAtEnd(harness.textView)
         harness.coordinator.handleManualTextChange(harness.textView)
         harness.coordinator.handleManualTextChange(harness.textView)
 
@@ -121,10 +129,12 @@ final class SQLEditorChangeDedupTests: XCTestCase {
     func testDifferentEditsProduceSeparateCompletionRequests() async {
         let harness = makeHarness()
         harness.textView.string = "SELECT 1"
+        placeCaretAtEnd(harness.textView)
         harness.coordinator.handleManualTextChange(harness.textView)
         try? await Task.sleep(for: .milliseconds(250))
 
         harness.textView.string = "SELECT 2"
+        placeCaretAtEnd(harness.textView)
         harness.coordinator.handleManualTextChange(harness.textView)
         try? await Task.sleep(for: .milliseconds(250))
 
@@ -135,6 +145,7 @@ final class SQLEditorChangeDedupTests: XCTestCase {
     func testShutdownCancelsPendingCompletionWork() async {
         let harness = makeHarness()
         harness.textView.string = "SELECT 1"
+        placeCaretAtEnd(harness.textView)
         harness.coordinator.handleManualTextChange(harness.textView)
         harness.coordinator.shutdown()
 

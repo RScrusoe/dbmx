@@ -85,4 +85,37 @@ final class SQLHighlighterTests: XCTestCase {
     func testEmptyInputProducesNoTokens() {
         XCTAssertTrue(SQLHighlighter.tokens(in: "").isEmpty)
     }
+
+    func testApplyStylesEveryTokenAndLeavesGapsAtBaseAttributes() {
+        let source = "SELECT 'a' -- note\nFROM users"
+        let base: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.labelColor]
+        let storage = NSTextStorage(string: source)
+
+        SQLHighlighter.apply(SQLHighlighter.tokens(in: source), to: storage, base: base)
+
+        let stringRange = (source as NSString).range(of: "'a'")
+        let commentRange = (source as NSString).range(of: "-- note")
+        let gapRange = (source as NSString).range(of: " ", options: [], range: NSRange(location: 6, length: 4))
+        XCTAssertEqual(
+            storage.attribute(.foregroundColor, at: stringRange.location, effectiveRange: nil) as? NSColor,
+            Theme.Syntax.string
+        )
+        XCTAssertEqual(
+            storage.attribute(.foregroundColor, at: commentRange.location, effectiveRange: nil) as? NSColor,
+            Theme.Syntax.comment
+        )
+        XCTAssertEqual(
+            storage.attribute(.foregroundColor, at: gapRange.location, effectiveRange: nil) as? NSColor,
+            NSColor.labelColor
+        )
+    }
+
+    func testApplyReplacesStaleAttributesOnRerun() {
+        let storage = NSTextStorage(string: "SELECT 1")
+        SQLHighlighter.apply(SQLHighlighter.tokens(in: "SELECT 1"), to: storage, base: [:])
+
+        SQLHighlighter.apply(SQLHighlighter.tokens(in: "x"), to: storage, base: [:])
+
+        XCTAssertNil(storage.attribute(.foregroundColor, at: 0, effectiveRange: nil))
+    }
 }

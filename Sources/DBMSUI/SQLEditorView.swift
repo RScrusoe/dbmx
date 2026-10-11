@@ -236,6 +236,9 @@ final class SQLCompletionController: NSObject, NSTableViewDataSource, NSTableVie
         super.init()
         tableView.dataSource = self
         tableView.delegate = self
+        // Double-click accepts like DataGrip; the coordinator owns insertion.
+        tableView.target = self
+        tableView.doubleAction = #selector(handleDoubleClick)
         // Belt and braces behind the child-window attachment below: any
         // miniaturize anywhere dismisses stale suggestions outright.
         NotificationCenter.default.addObserver(
@@ -255,6 +258,9 @@ final class SQLCompletionController: NSObject, NSTableViewDataSource, NSTableVie
     }
 
     var isVisible: Bool { panel.isVisible }
+    /// The row double-click action, exposed so tests pin the DataGrip-style
+    /// double-click-to-accept wiring without ordering a panel front.
+    var doubleClickAction: Selector? { tableView.doubleAction }
     /// True while the panel hides itself whenever the app deactivates, so a
     /// minimized or hidden app can never strand suggestions on screen.
     var hidesWhenAppDeactivates: Bool { panel.hidesOnDeactivate }
@@ -300,20 +306,44 @@ final class SQLCompletionController: NSObject, NSTableViewDataSource, NSTableVie
     }
 
     /// Moves the selection by `delta` rows. Returns false when the popup is
-    /// hidden or the edge is already reached so the editor can keep the key.
+    /// hidden or the edge is already reached so the editor keeps the key and
+    /// the caret can still move — swallowing arrows at the list edges trapped
+    /// keyboard navigation.
     func moveSelection(delta: Int) -> Bool {
         guard isVisible, !items.isEmpty else { return false }
-        let next = selectedIndex + delta
-        guard items.indices.contains(next) else { return true }
+        guard let next = clampedSelection(after: delta) else { return false }
         selectedIndex = next
         tableView.selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
         scrollSelectionIntoView()
         return true
     }
 
-    func accept() -> ExplorerSQLCompletion? {
-        guard isVisible, items.indices.contains(selectedIndex) else { return nil }
+    /// The selection index after moving by `delta`, or nil when the move
+    /// would leave the list. Pure over the current items so edge behavior is
+    /// unit-testable without ordering a panel front.
+    func clampedSelection(after delta: Int) -> Int? {
+        guard !items.isEmpty else { return nil }
+        let next = selectedIndex + delta
+        return items.indices.contains(next) ? next : nil
+    }
+
+    @objc func handleDoubleClick(_ sender: Any?) {
+        guard let accepted = selectedItem() else { return }
+        onAccept?(accepted)
+    }
+
+    /// The currently selected item regardless of panel visibility. A
+    /// double-click can only land on a visible row in production; ignoring
+    /// visibility here keeps the wiring unit-testable without ordering a
+    /// panel front. Key handling keeps using `accept()` below.
+    func selectedItem() -> ExplorerSQLCompletion? {
+        guard items.indices.contains(selectedIndex) else { return nil }
         return items[selectedIndex]
+    }
+
+    func accept() -> ExplorerSQLCompletion? {
+        guard isVisible else { return nil }
+        return selectedItem()
     }
 
     private func scrollSelectionIntoView() {
@@ -361,14 +391,25 @@ public struct SQLEditorView: NSViewRepresentable {
     private enum Keys {
         static let up: UInt16 = 126
         static let down: UInt16 = 125
+        static let left: UInt16 = 123
+        static let right: UInt16 = 124
         static let tab: UInt16 = 48
         static let enter: UInt16 = 36
         static let escape: UInt16 = 53
+        static let space: UInt16 = 49
     }
 
     @Binding var text: String
     var onRunQuery: () -> Void
-    var onCaretChange: (Int) -> Void
+    var onCaretChange: (Int) -> Void    /// Reports whether the suggestion panel is on screen so the window's
+    /// Escape router can rank it against every other layer. Without this the
+    /// panel is invisible to the router and Escape falls through to browse
+    /// state the user cannot see.
+    var onCompletionVisibilityChange: (Bool) -> Void
+    /// Bumped by the router to dismiss the panel. The panel is an `NSPanel`
+    /// owned by the coordinator, so the request travels as a token rather than
+    /// as a direct call, matching how the grid's scroll requests are driven.
+    var completionDismissRequest: Int
     /// Fetches suggestions for the current text and caret. Runs off the main
     /// actor; the result is applied only if the caret has not moved.
     var fetchCompletions: (_ sql: String, _ caretUTF8: Int) async -> [ExplorerSQLCompletion]
@@ -382,12 +423,16 @@ public struct SQLEditorView: NSViewRepresentable {
         text: Binding<String>,
         onRunQuery: @escaping () -> Void,
         fetchCompletions: @escaping (_ sql: String, _ caretUTF8: Int) async -> [ExplorerSQLCompletion],
-        onCaretChange: @escaping (Int) -> Void = { _ in }
+        onCaretChange: @escaping (Int) -> Void = { _ in },
+        onCompletionVisibilityChange: @escaping (Bool) -> Void = { _ in },
+        completionDismissRequest: Int = 0
     ) {
         _text = text
         self.onRunQuery = onRunQuery
         self.fetchCompletions = fetchCompletions
         self.onCaretChange = onCaretChange
+        self.onCompletionVisibilityChange = onCompletionVisibilityChange
+        self.completionDismissRequest = completionDismissRequest
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -434,6 +479,8 @@ public struct SQLEditorView: NSViewRepresentable {
 
     public func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = scrollView.documentView as? SQLEditorTextView else { return }
+        context.coordinator.parent = self
+        context.coordinator.applyDismissRequest(completionDismissRequest)
         let incoming = text
         if textView.string != incoming {
             textView.string = incoming
@@ -447,11 +494,26 @@ public struct SQLEditorView: NSViewRepresentable {
 
     @MainActor
     public final class Coordinator: NSObject, NSTextViewDelegate {
-        let parent: SQLEditorView
         weak var textView: SQLEditorTextView?
+        var parent: SQLEditorView
         var completionController: SQLCompletionController?
         private var completionTask: Task<Void, Never>?
         private var lastRequestedCaret = -1
+        private var lastDismissRequest = 0
+        private var reportedVisibility: Bool?
+        /// True once the user navigated the visible popup with ↑↓. Enter
+        /// accepts only then (Tab always accepts): without this, pressing
+        /// Enter for a newline inserts the top suggestion instead.
+        private(set) var hasExplicitSelection = false
+
+        /// Applies the window Escape router's dismissal token. Idempotent, so
+        /// it is safe to call on every SwiftUI update pass.
+        func applyDismissRequest(_ request: Int) {
+            guard lastDismissRequest != request else { return }
+            lastDismissRequest = request
+            completionController?.hide()
+            reportVisibility(false)
+        }
 
         public init(parent: SQLEditorView) {
             self.parent = parent
@@ -463,6 +525,16 @@ public struct SQLEditorView: NSViewRepresentable {
             completionTask?.cancel()
             completionTask = nil
             completionController?.hide()
+            reportVisibility(false)
+        }
+
+        /// Tells the window's Escape router whether the panel is on screen.
+        /// Only reported on change, so the SwiftUI state write it triggers
+        /// cannot feed back into another update pass.
+        private func reportVisibility(_ visible: Bool) {
+            guard reportedVisibility != visible else { return }
+            reportedVisibility = visible
+            parent.onCompletionVisibilityChange(visible)
         }
 
         public func textDidChange(_ notification: Notification) {
@@ -473,6 +545,15 @@ public struct SQLEditorView: NSViewRepresentable {
         public func textViewDidChangeSelection(_ notification: Notification) {
             guard let textView else { return }
             parent.onCaretChange(textView.selectedRange().location)
+            // A pure caret move (click, ←→↑↓ without editing) leaves a stale
+            // popup anchored to the old position: dismiss it. Typing also
+            // moves the caret but changes the text, so it keeps its panel and
+            // lets the debounced fetch re-anchor it.
+            if textView.string == lastHandledText, completionController?.isVisible == true {
+                completionController?.hide()
+                hasExplicitSelection = false
+                reportVisibility(false)
+            }
         }
 
         /// NSTextView reports one edit through both `didChangeText` and the
@@ -499,8 +580,38 @@ public struct SQLEditorView: NSViewRepresentable {
         }
 
         func scheduleCompletions() {
+            scheduleCompletions(manual: false)
+        }
+
+        /// Explicit invocation from Ctrl+Space. Bypasses the auto-trigger
+        /// gate so an empty prefix or a FROM-context still lists everything,
+        /// matching DBeaver/DataGrip's manual completion.
+        func requestManualCompletion() {
+            scheduleCompletions(manual: true)
+        }
+
+        /// Whether the caret sits where auto-completion helps: right after a
+        /// word character (`SEL|`, `us|`) or a dot (`u.|`). Anything else —
+        /// empty text, whitespace, `(`, `;`, operators — hides instead of
+        /// flooding the popup with the full keyword dump. Internal so the
+        /// trigger rule is unit-testable.
+        func shouldAutoTrigger(in textView: SQLEditorTextView) -> Bool {
+            let ns = textView.string as NSString
+            let location = textView.selectedRange().location
+            guard location > 0, location <= ns.length else { return false }
+            let previous = ns.character(at: location - 1)
+            return isWordChar(previous) || previous == 46 // .
+        }
+
+        private func scheduleCompletions(manual: Bool) {
             guard let textView else { return }
             completionTask?.cancel()
+            if !manual, !shouldAutoTrigger(in: textView) {
+                completionController?.hide()
+                hasExplicitSelection = false
+                reportVisibility(false)
+                return
+            }
             let sql = textView.string
             let caret = utf8Caret(of: sql, at: textView.selectedRange().location)
             lastRequestedCaret = caret
@@ -515,15 +626,31 @@ public struct SQLEditorView: NSViewRepresentable {
                 )
                 // A moved caret or edited text supersedes this response.
                 guard currentCaret == caret, textView.string == sql else { return }
-                self.present(items: items, in: textView)
+                self.present(items: items, in: textView, manual: manual)
             }
         }
 
-        private func present(items: [ExplorerSQLCompletion], in textView: SQLEditorTextView) {
+        private func present(items: [ExplorerSQLCompletion], in textView: SQLEditorTextView, manual: Bool) {
             guard let controller = completionController else { return }
+            // The user may have typed a space or punctuation during the
+            // debounce: an auto popup anchored there would show stale,
+            // unfiltered results, so it hides. A manual invocation keeps
+            // whatever the engine returned.
+            guard manual || shouldAutoTrigger(in: textView) else {
+                controller.hide()
+                hasExplicitSelection = false
+                reportVisibility(false)
+                return
+            }
             guard !items.isEmpty else {
                 controller.hide()
+                hasExplicitSelection = false
+                reportVisibility(false)
                 return
+            }
+            hasExplicitSelection = false
+            controller.onAccept = { [weak self] item in
+                self?.acceptAndHide(item)
             }
             let caretRange = NSRange(location: textView.selectedRange().location, length: 0)
             let caretRect = textView.firstRect(
@@ -531,31 +658,84 @@ public struct SQLEditorView: NSViewRepresentable {
                 actualRange: nil
             )
             controller.show(items: items, anchoredToScreenRect: caretRect, parent: textView.window)
+            reportVisibility(controller.isVisible)
+        }
+
+        /// Tab accepts whenever the popup is up; Enter only after the user
+        /// picked a row with ↑↓, so Enter keeps meaning "new line" while
+        /// typing. Pure and nonisolated so the key matrix is unit-testable
+        /// headlessly from any context.
+        nonisolated static func tabAcceptsSuggestion(popupVisible: Bool) -> Bool { popupVisible }
+
+        nonisolated static func enterAcceptsSuggestion(popupVisible: Bool, hasExplicitSelection: Bool) -> Bool {
+            popupVisible && hasExplicitSelection
         }
 
         func handleKey(_ event: NSEvent) -> Bool {
             guard let controller = completionController, event.type == .keyDown else { return false }
+            // Ctrl+Space invokes completion manually, bypassing the trigger
+            // gate — the DBeaver/DataGrip escape hatch when auto stays quiet.
+            if event.modifierFlags.contains(.control), event.keyCode == Keys.space {
+                requestManualCompletion()
+                return true
+            }
             switch event.keyCode {
             case Keys.up:
-                return controller.moveSelection(delta: -1)
+                if controller.moveSelection(delta: -1) {
+                    hasExplicitSelection = true
+                    return true
+                }
+                return false
             case Keys.down:
-                return controller.moveSelection(delta: 1)
-            case Keys.tab, Keys.enter:
-                if let accepted = controller.accept() {
-                    insert(completion: accepted)
+                if controller.moveSelection(delta: 1) {
+                    hasExplicitSelection = true
+                    return true
+                }
+                return false
+            case Keys.left, Keys.right:
+                // A horizontal caret move leaves the popup stale: dismiss and
+                // let the editor move the caret.
+                if controller.isVisible {
                     controller.hide()
+                    hasExplicitSelection = false
+                    reportVisibility(false)
+                }
+                return false
+            case Keys.tab:
+                guard Self.tabAcceptsSuggestion(popupVisible: controller.isVisible) else { return false }
+                if let accepted = controller.accept() {
+                    acceptAndHide(accepted)
+                    return true
+                }
+                return false
+            case Keys.enter:
+                guard Self.enterAcceptsSuggestion(
+                    popupVisible: controller.isVisible,
+                    hasExplicitSelection: hasExplicitSelection
+                ) else { return false }
+                if let accepted = controller.accept() {
+                    acceptAndHide(accepted)
                     return true
                 }
                 return false
             case Keys.escape:
                 if controller.isVisible {
                     controller.hide()
+                    hasExplicitSelection = false
+                    reportVisibility(false)
                     return true
                 }
                 return false
             default:
                 return false
             }
+        }
+
+        private func acceptAndHide(_ completion: ExplorerSQLCompletion) {
+            insert(completion: completion)
+            completionController?.hide()
+            hasExplicitSelection = false
+            reportVisibility(false)
         }
 
         private func insert(completion: ExplorerSQLCompletion) {
@@ -572,10 +752,6 @@ public struct SQLEditorView: NSViewRepresentable {
             let replacement = completion.label
             let range = NSRange(location: location, length: min(insertLength, ns.length - location))
             textView.insertText(replacement, replacementRange: range)
-            // A trailing dot keeps dot-completion flowing after accepting a table.
-            if completion.kind == .table {
-                textView.insertText(".", replacementRange: NSRange(location: location + (replacement as NSString).length, length: 0))
-            }
         }
 
         private func isWordChar(_ c: unichar) -> Bool {

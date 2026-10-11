@@ -133,14 +133,35 @@ pub struct RowDeleteRequest {
     pub rows: Vec<Vec<PrimaryKeyValue>>,
 }
 
-/// One bounded ad-hoc read query.
+/// One bounded ad-hoc query.
 ///
-/// The SQL text is validated as a single read statement before execution;
+/// The SQL text is validated as a single statement before execution; read-only
+/// profiles additionally restrict it to reads.
 /// `row_limit` caps how many rows are decoded and returned.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueryRequest {
     pub sql: String,
     pub row_limit: u32,
+}
+
+/// One bounded request for a page of *complete* row values, paged forward by
+/// primary key.
+///
+/// A complete-table export cannot reuse the browse page request: browse bounds
+/// large `TEXT` / `JSON` / `BLOB` values with a `LEFT(…, 1025)` preview and
+/// pages by `OFFSET`, which drops and repeats rows whenever the table is
+/// written to while the export runs. Paging by primary key instead makes each
+/// page a strict, restartable range of the key order.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TableExportRequest {
+    /// Exclusive lower bound: rows are read in primary-key order and only
+    /// those strictly after this tuple are returned. `None` starts at the
+    /// beginning of the table.
+    pub after_primary_key: Option<Vec<PrimaryKeyValue>>,
+    /// Byte offset used only when the table has no primary key to page by.
+    /// Primary-key paging ignores it.
+    pub offset: u64,
+    pub page_size: u32,
 }
 
 /// Non-secret configuration for a `MySQL` connection.

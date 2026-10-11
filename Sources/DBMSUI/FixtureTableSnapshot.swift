@@ -12,6 +12,14 @@ public struct TableGridSnapshot: Sendable, Equatable {
     /// Fetch time of the source live page. Live snapshots are unique per
     /// fetch, so this acts as a cheap render identity; nil for fixture grids.
     public let loadedAt: Date?
+    /// Source row each grid row came from, when this grid is a row subset of a
+    /// live page (the in-page find lens). Nil for a full page, whose identity
+    /// already follows from `loadedAt` plus the row count.
+    ///
+    /// This exists because a row subset is not identifiable by row count: two
+    /// searches matching the same number of rows render different text, so the
+    /// matched indices have to be part of any cache key that covers them.
+    public let sourceRowIndices: [Int]?
 
     /// Compatibility display projection used by fixture tests and clipboard
     /// formatting. The AppKit data source reads `cells` directly so live page
@@ -29,6 +37,7 @@ public struct TableGridSnapshot: Sendable, Equatable {
         }
         self.sourceTable = sourceTable
         self.loadedAt = nil
+        self.sourceRowIndices = nil
     }
 
     public init(snapshot: ExplorerTableSnapshot) {
@@ -41,16 +50,19 @@ public struct TableGridSnapshot: Sendable, Equatable {
         self.cells = snapshot.cells
         self.sourceTable = snapshot.table
         self.loadedAt = snapshot.loadedAt
+        self.sourceRowIndices = nil
     }
 
     /// A row-filtered projection of a live page (e.g. the in-page find lens).
     /// Shares the source identity so the grid keeps its columns and widths;
-    /// the differing row count reads as a new rendered page upstream.
+    /// `sourceRowIndices` records which source rows survive, so two different
+    /// row subsets never share a rendered page.
     public init(
         columns: [ExplorerColumn],
         cells: [[ExplorerTableCell]],
         sourceTable: ExplorerTable? = nil,
-        loadedAt: Date? = nil
+        loadedAt: Date? = nil,
+        sourceRowIndices: [Int]? = nil
     ) {
         precondition(!columns.isEmpty, "A table snapshot must contain a column")
         assert(cells.allSatisfy { $0.count == columns.count }, "Every row must match the columns")
@@ -58,18 +70,24 @@ public struct TableGridSnapshot: Sendable, Equatable {
         self.cells = cells
         self.sourceTable = sourceTable
         self.loadedAt = loadedAt
+        self.sourceRowIndices = sourceRowIndices
     }
 
     /// O(1)-ish equivalence for the AppKit update path. SwiftUI re-delivers
     /// the same snapshot on every unrelated state change; comparing full cell
     /// matrices there costs O(cells) on the main thread. Live pages compare
     /// by fetch identity instead; fixture grids fall back to deep equality.
+    ///
+    /// A row-filtered lens also compares its source indices: two searches that
+    /// match the same number of rows are different pages, and treating them as
+    /// one would leave the previous search's text on screen.
     func isSameRenderedPage(as other: TableGridSnapshot) -> Bool {
         if let loadedAt, let otherLoadedAt = other.loadedAt {
             return loadedAt == otherLoadedAt
                 && sourceTable == other.sourceTable
                 && columns == other.columns
                 && cells.count == other.cells.count
+                && sourceRowIndices == other.sourceRowIndices
         }
         return self == other
     }

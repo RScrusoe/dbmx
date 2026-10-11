@@ -50,6 +50,72 @@ final class GridRenderedMatrixTests: XCTestCase {
         return view.gridTextField.stringValue
     }
 
+    /// Two in-page find results that match the same number of rows.
+    ///
+    /// Before the matched source rows joined the page identity, both lenses
+    /// hashed to the same key, so the second search's grid painted the first
+    /// search's text.
+    func testTwoFindResultsWithEqualMatchCountsRenderTheirOwnRows() throws {
+        let memo = GridRenderedTextMemo()
+        let table = ExplorerTable(
+            database: ExplorerDatabase(profileID: "p", name: "tenant"),
+            name: "events"
+        )
+        let columns = [ExplorerColumn(name: "name", type: "VARCHAR", isNullable: false)]
+        let source = ExplorerTableSnapshot(
+            table: table,
+            columns: columns,
+            cells: [
+                [.text("Ada", truncated: false)],
+                [.text("Bob", truncated: false)],
+                [.text("Cleo", truncated: false)],
+                [.text("Dana", truncated: false)]
+            ],
+            offset: 0,
+            hasMore: false,
+            loadedAt: Date(timeIntervalSince1970: 1_000)
+        )
+
+        func lens(_ sourceRows: [Int]) -> TableGridSnapshot {
+            TableGridSnapshot(
+                columns: columns,
+                cells: sourceRows.map { source.cells[$0] },
+                sourceTable: table,
+                loadedAt: source.loadedAt,
+                sourceRowIndices: sourceRows
+            )
+        }
+
+        let coordinator = TableGridView.Coordinator(
+            snapshot: lens([0, 2]),
+            renderedTextMemo: memo,
+            renderSignature: "sig"
+        )
+        let tableView = installedTable(for: coordinator)
+        XCTAssertEqual(try renderedCellText(coordinator, tableView, row: 0), "Ada")
+        XCTAssertEqual(try renderedCellText(coordinator, tableView, row: 1), "Cleo")
+
+        // The second search also matches two rows, but different ones.
+        coordinator.update(
+            snapshot: lens([1, 3]),
+            renderedTextMemo: memo,
+            renderSignature: "sig",
+            tableView: tableView
+        )
+        XCTAssertEqual(try renderedCellText(coordinator, tableView, row: 0), "Bob")
+        XCTAssertEqual(try renderedCellText(coordinator, tableView, row: 1), "Dana")
+
+        // Returning to the first search still reads its own cached text.
+        coordinator.update(
+            snapshot: lens([0, 2]),
+            renderedTextMemo: memo,
+            renderSignature: "sig",
+            tableView: tableView
+        )
+        XCTAssertEqual(try renderedCellText(coordinator, tableView, row: 0), "Ada")
+        XCTAssertEqual(try renderedCellText(coordinator, tableView, row: 1), "Cleo")
+    }
+
     /// Same recipe as the coordinator's private `normalFont`
     /// (`monoDataFont(weight: .regular)`): system size, monospaced design.
     private func normalFont() -> NSFont {

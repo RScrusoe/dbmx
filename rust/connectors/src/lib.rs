@@ -9,12 +9,13 @@ use std::{
 use futures_util::StreamExt;
 use my_dbms_domain::{
     AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator, QueryRequest,
-    RowDeleteRequest, SortDirection, TableBrowseRequest, TableFilter, TableSort, TlsMode,
+    RowDeleteRequest, SortDirection, TableBrowseRequest, TableExportRequest, TableFilter,
+    TableSort, TlsMode,
 };
 use sqlx::{
     mysql::{
-        MySql, MySqlColumn, MySqlConnectOptions, MySqlDatabaseError, MySqlPool, MySqlPoolOptions,
-        MySqlRow, MySqlSslMode,
+        MySql, MySqlColumn, MySqlConnectOptions, MySqlConnection, MySqlDatabaseError, MySqlPool,
+        MySqlPoolOptions, MySqlRow, MySqlSslMode,
     },
     pool::PoolConnection,
     Column as _, Executor as _, Row, Statement as _, TypeInfo as _,
@@ -43,6 +44,12 @@ const MAX_IN_LIST_ITEMS: usize = 500;
 const MAX_CELL_UPDATE_VALUE_BYTES: u32 = 16 * 1024 * 1024;
 const MAX_CREATE_TABLE_SQL_BYTES: u32 = 1024 * 1024;
 const MAX_PRIMARY_KEY_COLUMNS: usize = 16;
+
+/// Applied once per pooled connection for a read-only profile. `MySQL` reads
+/// `transaction_read_only` as the default access mode for every subsequent
+/// transaction in that session, so a write that somehow reaches the server
+/// fails with a read-only error instead of committing.
+const READ_ONLY_SESSION_SETUP: &str = "SET SESSION TRANSACTION READ ONLY";
 
 /// Upper bound on how many rows one delete request may target. Well beyond
 /// any single visible page, but small enough to keep one statement's
@@ -179,6 +186,24 @@ pub struct TablePage {
     pub effective_sort: Option<TableSort>,
 }
 
+/// One bounded page of complete row values for a complete-table export.
+///
+/// Unlike [`TablePage`] this carries no `offset` and no bounded previews: the
+/// caller advances with `next_primary_key` instead of a row offset, so a table
+/// being written to during the export can neither repeat nor skip a row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableExportPage {
+    pub columns: Vec<ColumnDescription>,
+    pub rows: Vec<Vec<TableCellValue>>,
+    pub page_size: u32,
+    pub has_more: bool,
+    /// The last row's primary key, to start the following page. `None` when the
+    /// table has no primary key (the caller then advances by row count, which
+    /// is the only stable option left) and `None` once the table is exhausted.
+    pub next_primary_key: Option<Vec<my_dbms_domain::PrimaryKeyValue>>,
+    pub metrics: TableLoadMetrics,
+}
+
 /// How many rows the current browse request matches in total.
 ///
 /// `is_exact` distinguishes a measured `COUNT(*)` from an optimizer estimate
@@ -213,6 +238,8 @@ pub enum ConnectorError {
     InvalidBrowseRequest,
     #[error("database operation failed: {operation}")]
     DatabaseOperation { operation: &'static str },
+    #[error("database connection failed: {operation}")]
+    ConnectionFailed { operation: &'static str },
     #[error("database operation timed out: {operation}")]
     OperationTimedOut { operation: &'static str },
     #[error("table has no visible columns")]
@@ -227,10 +254,41 @@ pub enum ConnectorError {
     TableHasNoPrimaryKey,
     #[error("table cell could not be decoded")]
     CellDecode,
-    #[error("query is not a supported single read statement")]
+    #[error("query statement is not allowed on this connection")]
     InvalidQuery,
     #[error("write statement affected {actual} rows; expected {expected}")]
     RowCountMismatch { expected: u64, actual: u64 },
+}
+
+/// True for `sqlx` failures that mean the pooled connection (or the network
+/// path to the server) is broken rather than the statement being rejected: a
+/// dead idle connection after sleep or a VPN drop, a refused or unresolvable
+/// host, a TLS failure, or a pool that cannot hand out a connection.
+/// Server-rejected statements (`Database`), missing rows/columns, and decode
+/// problems stay `DatabaseOperation` so callers keep reporting them as
+/// query/schema failures instead of connection loss.
+fn is_sqlx_connection_error(error: &sqlx::Error) -> bool {
+    matches!(
+        error,
+        sqlx::Error::Io(_)
+            | sqlx::Error::Tls(_)
+            | sqlx::Error::Protocol(_)
+            | sqlx::Error::PoolTimedOut
+            | sqlx::Error::PoolClosed
+            | sqlx::Error::WorkerCrashed
+            | sqlx::Error::BeginFailed
+    )
+}
+
+/// Maps one `sqlx` failure to the stable connector error, preserving the
+/// connection-vs-statement distinction so the engine can drop a dead pool
+/// and the UI can report connection loss instead of schema staleness.
+fn map_sqlx_error(error: &sqlx::Error, operation: &'static str) -> ConnectorError {
+    if is_sqlx_connection_error(error) {
+        ConnectorError::ConnectionFailed { operation }
+    } else {
+        ConnectorError::DatabaseOperation { operation }
+    }
 }
 
 /// Minimal explorer interface, allowing callers to inject a fake in tests.
@@ -276,6 +334,22 @@ pub trait DatabaseExplorer {
         columns: &[ColumnDescription],
         request: &TableBrowseRequest,
     ) -> Result<TablePage, ConnectorError>;
+    /// Reads one page of complete row values for a complete-table export.
+    ///
+    /// Deliberately not [`Self::fetch_page_with_columns`]: this projects no
+    /// bounded previews and pages forward by primary key, so an export neither
+    /// truncates a value nor repeats or skips a row while the table is being
+    /// written to. `primary_key_columns` is the ordered primary-key
+    /// definition; an empty slice means the table has no primary key and the
+    /// page is paged by row offset instead.
+    async fn fetch_export_page_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        primary_key_columns: &[String],
+        request: &TableExportRequest,
+    ) -> Result<TableExportPage, ConnectorError>;
     /// Estimates how many rows the browse request's filters match, ignoring
     /// its page size, offset, and sort.
     ///
@@ -364,8 +438,10 @@ pub trait DatabaseExplorer {
     /// Returns the server's exact bounded CREATE TABLE/VIEW definition.
     async fn create_table_sql(&self, database: &str, table: &str)
         -> Result<String, ConnectorError>;
-    /// Executes one validated, bounded ad-hoc read statement against the
-    /// given default database and returns one bounded page of typed cells.
+    /// Executes one validated, bounded ad-hoc statement against the given
+    /// default database and returns one bounded page of typed cells — a row
+    /// page for queries, a single-cell status page for writes and DDL. Which
+    /// shapes may run is the connection's access-mode policy.
     async fn execute_query(
         &self,
         database: &str,
@@ -457,6 +533,15 @@ impl MySqlExplorer {
             .test_before_acquire(false)
             .idle_timeout(Some(POOL_IDLE_TIMEOUT))
             .max_lifetime(Some(POOL_MAX_LIFETIME));
+        // Server-side enforcement, not just client policy: every connection a
+        // read-only profile opens starts in a read-only transaction scope, so
+        // a statement that slips past the query validator still cannot commit
+        // a change. Read-write profiles keep the server default.
+        let pool_options = match config.access_mode {
+            AccessMode::ReadOnly => pool_options
+                .after_connect(|connection, _metadata| apply_read_only_session(connection)),
+            AccessMode::ReadWrite => pool_options,
+        };
         let pool =
             match tokio::time::timeout(connect_timeout, pool_options.connect_with(options)).await {
                 Ok(Ok(pool)) => pool,
@@ -469,9 +554,7 @@ impl MySqlExplorer {
                         elapsed_ms = elapsed_ms(started),
                         failure_kind = mysql_connection_failure_kind(&error)
                     );
-                    return Err(ConnectorError::DatabaseOperation {
-                        operation: "connect",
-                    });
+                    return Err(map_sqlx_error(&error, "connect"));
                 }
                 Err(_) => {
                     tracing::error!(
@@ -557,11 +640,7 @@ impl MySqlExplorer {
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "estimate rows",
             })
-            .and_then(|result| {
-                result.map_err(|_| ConnectorError::DatabaseOperation {
-                    operation: "estimate rows",
-                })
-            });
+            .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "estimate rows")));
         let rows = complete_diagnostic(&self.diagnostics, span, rows, |rows| DiagnosticDetails {
             rows: Some(rows.len() as u64),
             ..DiagnosticDetails::default()
@@ -579,9 +658,7 @@ impl MySqlExplorer {
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "acquire connection",
             })?
-            .map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "acquire connection",
-            })
+            .map_err(|error| map_sqlx_error(&error, "acquire connection"))
     }
 
     /// Runs the measured `COUNT(*)` for one already-built count query.
@@ -613,11 +690,7 @@ impl MySqlExplorer {
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "count rows",
             })
-            .and_then(|result| {
-                result.map_err(|_| ConnectorError::DatabaseOperation {
-                    operation: "count rows",
-                })
-            });
+            .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "count rows")));
         let counted =
             complete_diagnostic(&self.diagnostics, span, counted, |_| DiagnosticDetails {
                 rows: Some(1),
@@ -708,11 +781,7 @@ impl MySqlExplorer {
         .map_err(|_| ConnectorError::OperationTimedOut {
             operation: "describe table indexes",
         })
-        .and_then(|rows| {
-            rows.map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "describe table indexes",
-            })
-        });
+        .and_then(|rows| rows.map_err(|error| map_sqlx_error(&error, "describe table indexes")));
         let index_rows = complete_diagnostic(&self.diagnostics, index_span, index_rows, |rows| {
             DiagnosticDetails {
                 rows: Some(rows.len() as u64),
@@ -755,11 +824,7 @@ impl MySqlExplorer {
         .map_err(|_| ConnectorError::OperationTimedOut {
             operation: "describe table statistics",
         })
-        .and_then(|row| {
-            row.map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "describe table statistics",
-            })
-        });
+        .and_then(|row| row.map_err(|error| map_sqlx_error(&error, "describe table statistics")));
         let row = complete_diagnostic(&self.diagnostics, stats_span, row, |row| {
             DiagnosticDetails {
                 rows: Some(u64::from(row.is_some())),
@@ -775,6 +840,49 @@ impl MySqlExplorer {
             indexes,
             stats,
         })
+    }
+
+    /// Executes a statement with no prepared result set (a write, DDL, or a
+    /// utility with no prepared form) as one raw `COM_QUERY` and reports the
+    /// outcome as a single-cell status page (`OK, N rows affected …`). The
+    /// grid, export, and inspector treat it like any other page, so no caller
+    /// needs a second result shape.
+    async fn execute_write_statement(
+        &self,
+        connection: &mut PoolConnection<MySql>,
+        database: &str,
+        request: &QueryRequest,
+        connection_acquire_ms: u64,
+        metadata_ms: u64,
+    ) -> Result<TablePage, ConnectorError> {
+        let run_started = Instant::now();
+        let run_span =
+            self.diagnostics
+                .begin_statement("run query", Some(database), None, &request.sql, 0);
+        let executed = tokio::time::timeout(
+            self.query_timeout,
+            sqlx::raw_sql(&request.sql).execute(&mut **connection),
+        )
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "run query",
+        })
+        .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "run query")));
+        let outcome = complete_diagnostic(&self.diagnostics, run_span, executed, |done| {
+            DiagnosticDetails {
+                rows: Some(done.rows_affected()),
+                columns: Some(1),
+                ..DiagnosticDetails::default()
+            }
+        })?;
+        Ok(write_status_page(
+            outcome.rows_affected(),
+            outcome.last_insert_id(),
+            elapsed_ms(run_started),
+            request.row_limit,
+            connection_acquire_ms,
+            metadata_ms,
+        ))
     }
 }
 
@@ -792,11 +900,7 @@ impl DatabaseExplorer for MySqlExplorer {
         .map_err(|_| ConnectorError::OperationTimedOut {
             operation: "test connection",
         })
-        .and_then(|value| {
-            value.map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "test connection",
-            })
-        });
+        .and_then(|value| value.map_err(|error| map_sqlx_error(&error, "test connection")));
         complete_diagnostic(&self.diagnostics, span, result, |_| DiagnosticDetails {
             rows: Some(1),
             columns: Some(1),
@@ -826,11 +930,7 @@ impl DatabaseExplorer for MySqlExplorer {
         .map_err(|_| ConnectorError::OperationTimedOut {
             operation: "show create table",
         })
-        .and_then(|row| {
-            row.map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "show create table",
-            })
-        });
+        .and_then(|row| row.map_err(|error| map_sqlx_error(&error, "show create table")));
         let (_, create_sql) =
             complete_diagnostic(&self.diagnostics, span, result, |_| DiagnosticDetails {
                 rows: Some(1),
@@ -854,16 +954,14 @@ impl DatabaseExplorer for MySqlExplorer {
         request: &QueryRequest,
     ) -> Result<TablePage, ConnectorError> {
         validate_identifier(database, "database")?;
-        validate_query_request(request)?;
+        validate_query_request(request, self.access_mode)?;
         let acquire_started = Instant::now();
         let mut connection = tokio::time::timeout(self.query_timeout, self.pool.acquire())
             .await
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "acquire connection",
             })?
-            .map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "acquire connection",
-            })?;
+            .map_err(|error| map_sqlx_error(&error, "acquire connection"))?;
         let connection_acquire_ms = elapsed_ms(acquire_started);
 
         let metadata_started = Instant::now();
@@ -885,11 +983,7 @@ impl DatabaseExplorer for MySqlExplorer {
         .map_err(|_| ConnectorError::OperationTimedOut {
             operation: "select database",
         })
-        .and_then(|result| {
-            result.map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "select database",
-            })
-        });
+        .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "select database")));
         complete_diagnostic(&self.diagnostics, use_span, use_result, |_| {
             DiagnosticDetails::default()
         })?;
@@ -898,6 +992,9 @@ impl DatabaseExplorer for MySqlExplorer {
         // matches zero rows. Going through `prepare` (not `describe`) keeps
         // the statement in the connection's statement cache, so the execution
         // below reuses it instead of preparing the same SQL a second time.
+        // Statements with no prepared form (some utilities) or no result set
+        // (writes, DDL) fall through to the raw-execute status path instead;
+        // validation has already enforced the access-mode policy above.
         let prepare_span = self.diagnostics.begin_statement(
             "prepare query",
             Some(database),
@@ -911,12 +1008,8 @@ impl DatabaseExplorer for MySqlExplorer {
                 .map_err(|_| ConnectorError::OperationTimedOut {
                     operation: "prepare query",
                 })
-                .and_then(|result| {
-                    result.map_err(|_| ConnectorError::DatabaseOperation {
-                        operation: "prepare query",
-                    })
-                });
-        let statement = complete_diagnostic(
+                .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "prepare query")));
+        let prepared = complete_diagnostic(
             &self.diagnostics,
             prepare_span,
             statement_result,
@@ -924,14 +1017,43 @@ impl DatabaseExplorer for MySqlExplorer {
                 columns: Some(statement.columns().len() as u64),
                 ..DiagnosticDetails::default()
             },
-        )?;
+        );
+        let metadata_ms = elapsed_ms(metadata_started);
+        let statement = match prepared {
+            Ok(statement) => statement,
+            Err(_) if self.access_mode == AccessMode::ReadWrite => {
+                return self
+                    .execute_write_statement(
+                        &mut connection,
+                        database,
+                        request,
+                        connection_acquire_ms,
+                        metadata_ms,
+                    )
+                    .await;
+            }
+            Err(error) => return Err(error),
+        };
         let columns: Vec<ColumnDescription> = statement
             .columns()
             .iter()
             .map(result_column_description)
             .collect();
+        if columns.is_empty() {
+            // No result set: an OK-packet statement (a write or DDL). Reads
+            // always describe at least one column, so this branch only serves
+            // what validation admitted for the profile's access mode.
+            return self
+                .execute_write_statement(
+                    &mut connection,
+                    database,
+                    request,
+                    connection_acquire_ms,
+                    metadata_ms,
+                )
+                .await;
+        }
         validate_visible_columns(&columns)?;
-        let metadata_ms = elapsed_ms(metadata_started);
 
         let query_started = Instant::now();
         // The row cap is enforced by the stream itself, independent of any
@@ -947,9 +1069,7 @@ impl DatabaseExplorer for MySqlExplorer {
         let collect = async {
             let mut stream = sqlx_core::query::query_statement(&statement).fetch(&mut *connection);
             while let Some(row) = stream.next().await {
-                let row = row.map_err(|_| ConnectorError::DatabaseOperation {
-                    operation: "run query",
-                })?;
+                let row = row.map_err(|error| map_sqlx_error(&error, "run query"))?;
                 rows.push(decode_query_row_with_kinds(&row, &kinds)?);
                 if rows.len() >= fetch_limit as usize {
                     has_more = true;
@@ -1050,11 +1170,7 @@ impl DatabaseExplorer for MySqlExplorer {
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "list databases",
             })
-            .and_then(|result| {
-                result.map_err(|_| ConnectorError::DatabaseOperation {
-                    operation: "list databases",
-                })
-            });
+            .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "list databases")));
         let mut names =
             complete_diagnostic(&self.diagnostics, span, names, |names| DiagnosticDetails {
                 rows: Some(names.len() as u64),
@@ -1092,11 +1208,7 @@ impl DatabaseExplorer for MySqlExplorer {
         .map_err(|_| ConnectorError::OperationTimedOut {
             operation: "resolve database",
         })
-        .and_then(|result| {
-            result.map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "resolve database",
-            })
-        });
+        .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "resolve database")));
         complete_diagnostic(&self.diagnostics, span, result, |name| DiagnosticDetails {
             rows: Some(u64::from(name.is_some())),
             columns: Some(1),
@@ -1129,11 +1241,7 @@ impl DatabaseExplorer for MySqlExplorer {
         .map_err(|_| ConnectorError::OperationTimedOut {
             operation: "list tables",
         })
-        .and_then(|result| {
-            result.map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "list tables",
-            })
-        });
+        .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "list tables")));
         let mut tables = complete_diagnostic(&self.diagnostics, span, tables, |tables| {
             DiagnosticDetails {
                 rows: Some(tables.len() as u64),
@@ -1179,11 +1287,7 @@ impl DatabaseExplorer for MySqlExplorer {
         .map_err(|_| ConnectorError::OperationTimedOut {
             operation: "describe table",
         })
-        .and_then(|result| {
-            result.map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "describe table",
-            })
-        });
+        .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "describe table")));
         complete_diagnostic(
             &self.diagnostics,
             span,
@@ -1211,9 +1315,7 @@ impl DatabaseExplorer for MySqlExplorer {
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "acquire connection",
             })?
-            .map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "acquire connection",
-            })?;
+            .map_err(|error| map_sqlx_error(&error, "acquire connection"))?;
         let connection_acquire_ms = elapsed_ms(acquire_started);
 
         let metadata_started = Instant::now();
@@ -1240,11 +1342,7 @@ impl DatabaseExplorer for MySqlExplorer {
         .map_err(|_| ConnectorError::OperationTimedOut {
             operation: "describe table",
         })
-        .and_then(|result| {
-            result.map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "describe table",
-            })
-        });
+        .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "describe table")));
         let columns = complete_diagnostic(
             &self.diagnostics,
             span,
@@ -1290,9 +1388,7 @@ impl DatabaseExplorer for MySqlExplorer {
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "acquire connection",
             })?
-            .map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "acquire connection",
-            })?;
+            .map_err(|error| map_sqlx_error(&error, "acquire connection"))?;
         let connection_acquire_ms = elapsed_ms(acquire_started);
 
         fetch_page_rows(
@@ -1300,6 +1396,44 @@ impl DatabaseExplorer for MySqlExplorer {
             database,
             table,
             columns.to_vec(),
+            request,
+            FetchedMetadataTiming {
+                connection_acquire_ms,
+                metadata_ms: 0,
+                metadata_query_count: 0,
+            },
+            &self.diagnostics,
+            self.query_timeout,
+        )
+        .await
+    }
+
+    async fn fetch_export_page_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        primary_key_columns: &[String],
+        request: &TableExportRequest,
+    ) -> Result<TableExportPage, ConnectorError> {
+        validate_identifier(database, "database")?;
+        validate_identifier(table, "table")?;
+        validate_export_request(request)?;
+        let acquire_started = Instant::now();
+        let mut connection = tokio::time::timeout(self.query_timeout, self.pool.acquire())
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "acquire connection",
+            })?
+            .map_err(|error| map_sqlx_error(&error, "acquire connection"))?;
+        let connection_acquire_ms = elapsed_ms(acquire_started);
+
+        fetch_export_page_rows(
+            &mut connection,
+            database,
+            table,
+            columns,
+            primary_key_columns,
             request,
             FetchedMetadataTiming {
                 connection_acquire_ms,
@@ -1414,11 +1548,7 @@ impl DatabaseExplorer for MySqlExplorer {
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "update table cell",
             })
-            .and_then(|result| {
-                result.map_err(|_| ConnectorError::DatabaseOperation {
-                    operation: "update table cell",
-                })
-            });
+            .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "update table cell")));
         complete_diagnostic(&self.diagnostics, span, result, |result| {
             DiagnosticDetails {
                 rows: Some(result.rows_affected()),
@@ -1479,11 +1609,7 @@ impl DatabaseExplorer for MySqlExplorer {
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "read table cell",
             })
-            .and_then(|result| {
-                result.map_err(|_| ConnectorError::DatabaseOperation {
-                    operation: "read table cell",
-                })
-            });
+            .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "read table cell")));
         let row = complete_diagnostic(&self.diagnostics, span, row, |row| DiagnosticDetails {
             rows: Some(u64::from(row.is_some())),
             columns: Some(2),
@@ -1527,7 +1653,7 @@ impl DatabaseExplorer for MySqlExplorer {
         let plans =
             build_row_delete_statements(database, table, columns, primary_key_columns, request)?;
         let operation = "delete table rows";
-        let map_db = |_| ConnectorError::DatabaseOperation { operation };
+        let map_db = |error: sqlx::Error| map_sqlx_error(&error, operation);
         let transaction = async {
             let mut transaction = self.pool.begin().await.map_err(map_db)?;
             for (plan, row) in plans.iter().zip(&request.rows) {
@@ -1592,11 +1718,7 @@ async fn fetch_primary_key_columns(
     .map_err(|_| ConnectorError::OperationTimedOut {
         operation: "describe primary key",
     })
-    .and_then(|result| {
-        result.map_err(|_| ConnectorError::DatabaseOperation {
-            operation: "describe primary key",
-        })
-    });
+    .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "describe primary key")));
     let columns = complete_diagnostic(diagnostics, span, columns, |columns| DiagnosticDetails {
         rows: Some(columns.len() as u64),
         columns: Some(1),
@@ -1673,9 +1795,7 @@ async fn fetch_page_rows(
         let mut rows: Vec<Vec<TableCellValue>> = Vec::with_capacity(row_capacity);
         let mut has_more = false;
         while let Some(row) = stream.next().await {
-            let row = row.map_err(|_| ConnectorError::DatabaseOperation {
-                operation: "fetch table page",
-            })?;
+            let row = row.map_err(|error| map_sqlx_error(&error, "fetch table page"))?;
             rows.push(decode_row(&row, &kinds)?);
             if rows.len() >= fetch_limit as usize {
                 has_more = true;
@@ -1718,6 +1838,193 @@ async fn fetch_page_rows(
     })
 }
 
+/// Runs the export query and decode step shared by every complete-table export
+/// call.
+///
+/// The `page_size + 1` probe row decides `has_more` without a second query, and
+/// the cursor is taken from the last row actually returned so the next page
+/// starts exactly where this one ended.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_export_page_rows(
+    connection: &mut PoolConnection<MySql>,
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    primary_key_columns: &[String],
+    request: &TableExportRequest,
+    timing: FetchedMetadataTiming,
+    diagnostics: &DiagnosticsRecorder,
+    query_timeout: Duration,
+) -> Result<TableExportPage, ConnectorError> {
+    validate_visible_columns(columns)?;
+    let plan = build_export_query(database, table, columns, primary_key_columns, request)?;
+    let query_started = Instant::now();
+    let mut query = sqlx::query(&plan.sql);
+    for value in &plan.cursor_values {
+        query = query.bind(*value);
+    }
+    let fetch_limit = request.page_size.saturating_add(1);
+    let mut statement = diagnostics.begin_statement(
+        "fetch export page",
+        Some(database),
+        Some(table),
+        &plan.sql,
+        plan.cursor_values.len().saturating_add(2),
+    );
+    if let Some(enabled_span) = statement.as_mut() {
+        let mut values: Vec<String> = plan
+            .cursor_values
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect();
+        values.push(fetch_limit.to_string());
+        if plan.uses_keyset_paging {
+            values.push(format!("offset={}", request.offset));
+        } else {
+            values.push(request.offset.to_string());
+        }
+        diagnostics.set_parameters(enabled_span, values);
+    }
+    let kinds = column_kinds(columns);
+    let row_capacity = usize::try_from(request.page_size).unwrap_or(usize::MAX);
+    let collect = async {
+        let mut stream = query
+            .bind(i64::from(fetch_limit))
+            .bind(i64::try_from(request.offset).map_err(|_| ConnectorError::InvalidBrowseRequest)?)
+            .fetch(&mut **connection);
+        let mut rows: Vec<Vec<TableCellValue>> = Vec::with_capacity(row_capacity);
+        let mut has_more = false;
+        while let Some(row) = stream.next().await {
+            let row = row
+                .map_err(|error| map_sqlx_error(&error, "fetch export page"))
+                .and_then(|row| decode_full_row(&row, &kinds))?;
+            rows.push(row);
+            if rows.len() >= fetch_limit as usize {
+                has_more = true;
+                break;
+            }
+        }
+        Ok::<(Vec<Vec<TableCellValue>>, bool), ConnectorError>((rows, has_more))
+    };
+    let query_result = tokio::time::timeout(export_page_query_timeout(query_timeout), collect)
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "fetch export page",
+        })
+        .and_then(|result| result);
+    let (mut rows, has_more) =
+        complete_diagnostic(diagnostics, statement, query_result, |(rows, _)| {
+            DiagnosticDetails {
+                rows: Some(rows.len() as u64),
+                columns: Some(columns.len() as u64),
+                ..DiagnosticDetails::default()
+            }
+        })?;
+    rows.truncate(request.page_size as usize);
+    let query_decode_ms = elapsed_ms(query_started);
+    let next_primary_key = match (has_more, plan.cursor_column_indexes.is_empty()) {
+        (true, false) => Some(export_cursor_for_last_row(
+            rows.last().ok_or(ConnectorError::InvalidBrowseRequest)?,
+            &plan.cursor_column_indexes,
+        )?),
+        _ => None,
+    };
+    Ok(TableExportPage {
+        columns: columns.to_vec(),
+        rows,
+        page_size: request.page_size,
+        has_more,
+        next_primary_key,
+        metrics: TableLoadMetrics {
+            connection_acquire_ms: timing.connection_acquire_ms,
+            metadata_ms: timing.metadata_ms,
+            query_decode_ms,
+            metadata_query_count: timing.metadata_query_count,
+            data_query_count: 1,
+        },
+    })
+}
+
+/// Renders the last row's primary-key cells as the next page's cursor.
+///
+/// The cursor is ordered exactly as the key ordering is, so a composite key
+/// resumes in the same sequence the previous page ended in.
+fn export_cursor_for_last_row(
+    row: &[TableCellValue],
+    cursor_column_indexes: &[(usize, String)],
+) -> Result<Vec<my_dbms_domain::PrimaryKeyValue>, ConnectorError> {
+    cursor_column_indexes
+        .iter()
+        .map(|(index, column)| {
+            let value = cell_cursor_text(
+                row.get(*index)
+                    .ok_or(ConnectorError::InvalidBrowseRequest)?,
+            )?;
+            Ok(my_dbms_domain::PrimaryKeyValue {
+                column: column.clone(),
+                value,
+            })
+        })
+        .collect()
+}
+
+/// One primary-key cell as the text form used both by an export cursor and by
+/// the existing cell-edit and row-delete identity, so a row an export resumed
+/// past is exactly the row a later edit addresses.
+fn cell_cursor_text(cell: &TableCellValue) -> Result<String, ConnectorError> {
+    match cell {
+        TableCellValue::Null => Err(ConnectorError::InvalidBrowseRequest),
+        TableCellValue::Boolean(inner) => Ok(i64::from(*inner).to_string()),
+        TableCellValue::SignedInteger(inner) => Ok(inner.to_string()),
+        TableCellValue::UnsignedInteger(inner) => Ok(inner.to_string()),
+        TableCellValue::FloatingPoint(inner) => Ok(inner.to_string()),
+        TableCellValue::Decimal(inner)
+        | TableCellValue::Date(inner)
+        | TableCellValue::DateTime(inner)
+        | TableCellValue::Time(inner) => Ok(inner.clone()),
+        TableCellValue::Text { value, .. } | TableCellValue::Json { value, .. } => {
+            Ok(value.clone())
+        }
+        TableCellValue::Bytes { value, .. } => Ok(bytes_cursor_text(value)),
+    }
+}
+
+/// Hex-encodes binary key values. A primary key is never `NULL`; a byte key is
+/// still addressable because the cursor is compared as a string against the
+/// same column, and hex is the only lossless textual form available here.
+fn bytes_cursor_text(value: &[u8]) -> String {
+    let mut encoded = String::with_capacity(value.len() * 2);
+    for byte in value {
+        use std::fmt::Write;
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
+}
+
+/// Puts one freshly opened connection into a read-only transaction scope.
+///
+/// `MySQL` reads `transaction_read_only` as the default access mode for every
+/// subsequent transaction on that connection, so a statement that slips past the
+/// query validator still cannot commit. Failures propagate: sqlx discards the
+/// connection, and an unpoliced session must never reach a caller.
+fn apply_read_only_session<'connection>(
+    connection: &'connection mut MySqlConnection,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(), sqlx::Error>> + Send + 'connection>,
+> {
+    // The explicit lifetime is what `after_connect` requires: it takes a
+    // higher-ranked closure whose returned future is tied to the borrowed
+    // connection, and naming the lifetime here is the only way to build that
+    // future. `sqlx::query` is used rather than `sqlx::raw_sql` because the
+    // latter's `String`-lifetime bound defeats that inference.
+    Box::pin(async move {
+        sqlx::query(READ_ONLY_SESSION_SETUP)
+            .execute(connection)
+            .await?;
+        Ok(())
+    })
+}
+
 fn complete_diagnostic<T, F>(
     diagnostics: &DiagnosticsRecorder,
     span: Option<diagnostics::DiagnosticSpan>,
@@ -1757,6 +2064,7 @@ const fn diagnostic_error_kind(error: &ConnectorError) -> &'static str {
         ConnectorError::BoundExceeded { .. } => "bound_exceeded",
         ConnectorError::InvalidBrowseRequest => "invalid_browse_request",
         ConnectorError::DatabaseOperation { operation }
+        | ConnectorError::ConnectionFailed { operation }
         | ConnectorError::OperationTimedOut { operation } => operation,
         ConnectorError::TableHasNoColumns => "table_has_no_columns",
         ConnectorError::ReadOnly => "read_only",
@@ -1890,35 +2198,210 @@ const HEURISTIC_SORT_CANDIDATES: [&str; 6] = [
     "ts",
 ];
 
-/// Read-statement keywords accepted for ad-hoc queries. Everything else,
-/// including writes and utility statements, is rejected before any database
-/// work happens.
+/// Read-statement keywords accepted for ad-hoc queries on a read-only
+/// profile. Everything else, including writes and utility statements, is
+/// rejected before any database work happens. Read-write profiles skip this
+/// allowlist entirely (see `validate_query_statement`): any single statement
+/// the server accepts may run, except `USE`.
 const ALLOWED_QUERY_KEYWORDS: [&str; 6] = ["select", "with", "show", "describe", "desc", "explain"];
 
-fn validate_query_request(request: &QueryRequest) -> Result<(), ConnectorError> {
+fn validate_query_request(
+    request: &QueryRequest,
+    access_mode: AccessMode,
+) -> Result<(), ConnectorError> {
     validate_bound("query row limit", request.row_limit, MAX_QUERY_ROWS)?;
     if request.sql.chars().count() > MAX_QUERY_TEXT_CHARACTERS {
         return Err(ConnectorError::InvalidQuery);
     }
-    validate_query_statement(&request.sql)
+    validate_query_statement(&request.sql, access_mode)
 }
 
-/// Validates that the text is exactly one read statement. Comment stripping
+/// Validates that the text is exactly one statement. Comment stripping
 /// and semicolon detection are quote-aware so string literals containing
 /// `--`, `#`, or `;` neither bypass nor break validation.
-fn validate_query_statement(sql: &str) -> Result<(), ConnectorError> {
-    let statement = scan_read_statement(sql).ok_or(ConnectorError::InvalidQuery)?;
-    let trimmed = statement.trim();
+///
+/// `access_mode` is the profile's own policy and is enforced in addition to
+/// the statement-shape checks. A read-only profile additionally rejects
+/// everything outside the read allowlist above (plus the three shapes that
+/// survive comment stripping and keyword checks yet still change server
+/// state when `MySQL` executes them). A read-write profile may run any
+/// single statement the server accepts — `SELECT`, `EXPLAIN` (including
+/// `EXPLAIN ANALYZE`), `ANALYZE TABLE`, writes, and DDL alike — except
+/// `USE`: the database context is owned by the tab and every operation
+/// re-issues it, so a session-scoped `USE` on a shared pooled connection
+/// would only fight the UI. Server-side privileges remain the final
+/// boundary in both modes.
+fn validate_query_statement(sql: &str, access_mode: AccessMode) -> Result<(), ConnectorError> {
+    let scanned = scan_read_statement(sql).ok_or(ConnectorError::InvalidQuery)?;
+    let trimmed = scanned.statement.trim();
     let first_word = trimmed
         .split(|c: char| !c.is_ascii_alphabetic())
         .find(|word| !word.is_empty())
         .ok_or(ConnectorError::InvalidQuery)?
         .to_ascii_lowercase();
-    if ALLOWED_QUERY_KEYWORDS.contains(&first_word.as_str()) {
-        Ok(())
-    } else {
-        Err(ConnectorError::InvalidQuery)
+    if access_mode != AccessMode::ReadOnly {
+        if first_word == "use" {
+            return Err(ConnectorError::InvalidQuery);
+        }
+        return Ok(());
     }
+    if !ALLOWED_QUERY_KEYWORDS.contains(&first_word.as_str()) {
+        return Err(ConnectorError::InvalidQuery);
+    }
+    // `/*! … */` is a version comment: stripping it would leave the checker
+    // reading text the server never sees, so the statement it approves is not
+    // the statement that runs. Refuse the comment instead of guessing.
+    if scanned.has_executable_comment {
+        return Err(ConnectorError::InvalidQuery);
+    }
+    // `SELECT … INTO OUTFILE` / `INTO DUMPFILE` writes a server-side file. The
+    // statement is otherwise a legitimate read, so only the export tail is
+    // refused.
+    if has_into_outfile(trimmed) {
+        return Err(ConnectorError::InvalidQuery);
+    }
+    // `WITH` may introduce the common table expressions and then hand the
+    // statement off to any statement type, so a leading `WITH` alone proves
+    // nothing about what runs.
+    if first_word == "with" && has_top_level_write_statement(trimmed) {
+        return Err(ConnectorError::InvalidQuery);
+    }
+    Ok(())
+}
+
+/// Reports whether one validated statement may have changed schema or data,
+/// so callers can drop database-scoped caches after it succeeds. Anything
+/// outside the read shape — including a `WITH` body that hands off to a
+/// write — counts as a possible write. Unparseable text reports false: it
+/// can never have run successfully.
+#[must_use]
+pub fn query_may_write(sql: &str) -> bool {
+    let Some(scanned) = scan_read_statement(sql) else {
+        return false;
+    };
+    let trimmed = scanned.statement.trim();
+    let Some(first_word) = trimmed
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .find(|word| !word.is_empty())
+    else {
+        return false;
+    };
+    if !ALLOWED_QUERY_KEYWORDS.contains(&first_word.to_ascii_lowercase().as_str()) {
+        return true;
+    }
+    first_word.eq_ignore_ascii_case("with") && has_top_level_write_statement(trimmed)
+}
+
+/// Detects `INTO OUTFILE` / `INTO DUMPFILE` outside quotes, which `MySQL`
+/// accepts anywhere a trailing export clause may appear, including after a
+/// `WITH` body. Every other `INTO` form (a user variable) is left alone.
+fn has_into_outfile(sql: &str) -> bool {
+    let mut previous: Option<String> = None;
+    for (word, _) in outside_quote_words(sql) {
+        if previous.as_deref() == Some("into") && (word == "outfile" || word == "dumpfile") {
+            return true;
+        }
+        previous = Some(word);
+    }
+    false
+}
+
+/// Reports whether a `WITH`-led statement reduces to a write at parenthesis
+/// depth zero. Depth zero is exactly where a `WITH` body's closing parenthesis
+/// hands control back to the statement's own leading keyword, so ordinary
+/// reads inside the CTEs are ignored while `WITH … UPDATE` is not.
+fn has_top_level_write_statement(sql: &str) -> bool {
+    const WRITE_KEYWORDS: [&str; 24] = [
+        "insert",
+        "update",
+        "delete",
+        "replace",
+        "truncate",
+        "alter",
+        "drop",
+        "create",
+        "rename",
+        "grant",
+        "revoke",
+        "load",
+        "call",
+        "do",
+        "handler",
+        "prepare",
+        "execute",
+        "deallocate",
+        "import",
+        "lock",
+        "unlock",
+        "optimize",
+        "repair",
+        "set",
+    ];
+    outside_quote_words(sql)
+        .into_iter()
+        .any(|(word, depth)| depth == 0 && WRITE_KEYWORDS.contains(&word.as_str()))
+}
+
+/// Tokenizes `sql` into lowercase alphanumeric words and `(` / `)` markers,
+/// each tagged with the parenthesis depth it started at. Quoted and backticked
+/// regions are skipped entirely, so a literal such as `'update'` never reads as
+/// a keyword.
+fn outside_quote_words(sql: &str) -> Vec<(String, i32)> {
+    let mut words: Vec<(String, i32)> = Vec::new();
+    let mut pending = String::new();
+    let mut pending_depth = 0i32;
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut characters = sql.chars().peekable();
+    while let Some(character) = characters.next() {
+        if let Some(open) = quote {
+            if character == '\\' && open != '`' {
+                characters.next();
+            } else if character == open {
+                if characters.peek() == Some(&open) {
+                    characters.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' | '`' => quote = Some(character),
+            '(' => {
+                flush_pending_word(&mut pending, pending_depth, &mut words);
+                depth += 1;
+            }
+            ')' => {
+                flush_pending_word(&mut pending, pending_depth, &mut words);
+                depth = (depth - 1).max(0);
+            }
+            // `_` and `$` belong to identifiers, so `outfile_total` must stay
+            // one token rather than reading as the bare keyword `outfile`.
+            character if character.is_ascii_alphanumeric() || matches!(character, '_' | '$') => {
+                if pending_depth != depth && !pending.is_empty() {
+                    flush_pending_word(&mut pending, pending_depth, &mut words);
+                }
+                if pending.is_empty() {
+                    pending_depth = depth;
+                }
+                pending.push(character.to_ascii_lowercase());
+            }
+            _ => flush_pending_word(&mut pending, pending_depth, &mut words),
+        }
+    }
+    flush_pending_word(&mut pending, pending_depth, &mut words);
+    words
+}
+
+/// Pushes the word being accumulated, tagged with the depth it began at, so
+/// callers can tell CTE-internal words from the ones that govern the whole
+/// statement.
+fn flush_pending_word(pending: &mut String, depth: i32, words: &mut Vec<(String, i32)>) {
+    if pending.is_empty() {
+        return;
+    }
+    words.push((core::mem::take(pending), depth));
 }
 
 /// Removes comments while tracking quote state, and rejects any statement
@@ -1928,7 +2411,7 @@ fn validate_query_statement(sql: &str) -> Result<(), ConnectorError> {
 /// The trailing-content check is a separate linear scan, not recursion: a
 /// pasted wall of semicolons must cost one pass, not stack frames and
 /// quadratic copies.
-fn scan_read_statement(sql: &str) -> Option<String> {
+fn scan_read_statement(sql: &str) -> Option<ScannedStatement> {
     #[derive(PartialEq)]
     enum Quote {
         None,
@@ -1939,6 +2422,7 @@ fn scan_read_statement(sql: &str) -> Option<String> {
     let mut cleaned = String::with_capacity(sql.len());
     let mut chars = sql.chars().peekable();
     let mut quote = Quote::None;
+    let mut has_executable_comment = false;
     while let Some(c) = chars.next() {
         match quote {
             Quote::Single => {
@@ -1991,6 +2475,13 @@ fn scan_read_statement(sql: &str) -> Option<String> {
                 '#' => while chars.next_if(|&c| c != '\n').is_some() {},
                 '/' if chars.peek() == Some(&'*') => {
                     chars.next();
+                    // `/*!` and its `/*+` optimizer-hint sibling reach the
+                    // server inside a comment. The stripped text is therefore
+                    // not the text that runs, so the caller is told rather than
+                    // asked to trust the reduced statement.
+                    if chars.peek() == Some(&'!') || chars.peek() == Some(&'+') {
+                        has_executable_comment = true;
+                    }
                     loop {
                         match chars.next() {
                             None => return None,
@@ -2008,7 +2499,10 @@ fn scan_read_statement(sql: &str) -> Option<String> {
                     // even an empty string literal would be another statement.
                     let rest: String = chars.collect();
                     return if is_only_comments_and_whitespace(&rest) {
-                        Some(cleaned)
+                        Some(ScannedStatement {
+                            statement: cleaned,
+                            has_executable_comment,
+                        })
                     } else {
                         None
                     };
@@ -2017,7 +2511,17 @@ fn scan_read_statement(sql: &str) -> Option<String> {
             },
         }
     }
-    (quote == Quote::None).then_some(cleaned)
+    (quote == Quote::None).then_some(ScannedStatement {
+        statement: cleaned,
+        has_executable_comment,
+    })
+}
+
+/// One quote-aware pass over a candidate statement: the comment-free text plus
+/// whether the original contained a server-executable comment.
+struct ScannedStatement {
+    statement: String,
+    has_executable_comment: bool,
 }
 
 /// Reports whether `sql` contains nothing but whitespace and terminated
@@ -2053,6 +2557,53 @@ fn is_only_comments_and_whitespace(sql: &str) -> bool {
         }
     }
     true
+}
+
+/// Builds the single-cell status page for an OK-packet statement (a write or
+/// DDL): one `result` text column holding `OK, N rows affected …`. Row
+/// pages and status pages share `TablePage`, so the grid, export, find, and
+/// inspector all work unchanged.
+fn write_status_page(
+    rows_affected: u64,
+    last_insert_id: u64,
+    elapsed_ms: u64,
+    row_limit: u32,
+    connection_acquire_ms: u64,
+    metadata_ms: u64,
+) -> TablePage {
+    let mut message = if rows_affected == 1 {
+        "OK, 1 row affected".to_owned()
+    } else {
+        format!("OK, {rows_affected} rows affected")
+    };
+    if last_insert_id != 0 {
+        write!(message, ", last insert id {last_insert_id}").expect("string push cannot fail");
+    }
+    write!(message, " ({elapsed_ms} ms)").expect("string push cannot fail");
+    TablePage {
+        columns: vec![ColumnDescription {
+            name: "result".to_owned(),
+            data_type: "text".to_owned(),
+            nullable: false,
+            column_key: String::new(),
+            is_auto_increment: false,
+        }],
+        rows: vec![vec![TableCellValue::Text {
+            value: message,
+            truncated: false,
+        }]],
+        offset: 0,
+        page_size: row_limit,
+        has_more: false,
+        metrics: TableLoadMetrics {
+            connection_acquire_ms,
+            metadata_ms,
+            query_decode_ms: elapsed_ms,
+            metadata_query_count: 0,
+            data_query_count: 1,
+        },
+        effective_sort: None,
+    }
 }
 
 /// Builds browse-style column metadata from a prepared statement's result
@@ -2138,6 +2689,13 @@ fn table_page_query_timeout(_request: &TableBrowseRequest, query_timeout: Durati
     // request is kept as a parameter so callers can add a distinct sorted
     // budget later without changing this function's shape.
     query_timeout
+}
+
+/// An export page moves whole rows, so the ordinary grid budget can expire on a
+/// page of large values. The multiplier is a deliberate ceiling, not a default:
+/// a caller still configures the base, and the export path only widens it.
+fn export_page_query_timeout(query_timeout: Duration) -> Duration {
+    query_timeout.saturating_mul(EXPORT_TIMEOUT_MULTIPLIER)
 }
 
 fn validate_visible_columns(columns: &[ColumnDescription]) -> Result<(), ConnectorError> {
@@ -2528,6 +3086,169 @@ fn build_count_query<'a>(
     Ok((sql, filter_values))
 }
 
+/// The export query plan. `cursor_columns` is empty for a table with no
+/// primary key, which is the only case that pages by row offset.
+#[derive(Debug)]
+struct ExportQueryPlan<'a> {
+    sql: String,
+    cursor_values: Vec<&'a str>,
+    cursor_column_indexes: Vec<(usize, String)>,
+    uses_keyset_paging: bool,
+}
+
+/// Rejects out-of-bounds export pages before any database work happens.
+///
+/// An export page is bounded only by row count: values are complete, so a page
+/// of very large rows legitimately holds a lot of memory. `MAX_EXPORT_ROWS`
+/// keeps one page bounded while staying large enough that a full-table export
+/// does not become thousands of round trips.
+const MAX_EXPORT_ROWS: u32 = 200;
+const ALLOWED_EXPORT_ROWS: [u32; 4] = [25, 50, 100, 200];
+/// An export page transfers whole rows rather than 1 KB previews, so it gets a
+/// wider share of the configured budget than a grid page would.
+const EXPORT_TIMEOUT_MULTIPLIER: u32 = 4;
+
+fn validate_export_request(request: &TableExportRequest) -> Result<(), ConnectorError> {
+    validate_bound("export row limit", request.page_size, MAX_EXPORT_ROWS)?;
+    if !ALLOWED_EXPORT_ROWS.contains(&request.page_size) || request.offset > i64::MAX as u64 {
+        return Err(ConnectorError::InvalidBrowseRequest);
+    }
+    if let Some(cursor) = &request.after_primary_key {
+        if cursor.is_empty() || cursor.len() > MAX_PRIMARY_KEY_COLUMNS {
+            return Err(ConnectorError::InvalidBrowseRequest);
+        }
+        for value in cursor {
+            validate_identifier(&value.column, "primary key column")?;
+            if value.value.len() > MAX_CELL_UPDATE_VALUE_BYTES as usize {
+                return Err(ConnectorError::BoundExceeded {
+                    kind: "cell identity value",
+                    maximum: MAX_CELL_UPDATE_VALUE_BYTES,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Projects every column at full width. Unlike the browse projection this
+/// never wraps a column in `LEFT(...)`, which is the whole point: a complete
+/// export must not shorten a `TEXT`, `JSON`, or `BLOB` value.
+fn full_projections(columns: &[ColumnDescription]) -> String {
+    columns
+        .iter()
+        .map(|column| quote_identifier(&column.name))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Validates the primary-key definition the caller passed and resolves each
+/// key column to its position in the projection, so the cursor can be read
+/// straight out of a decoded row without a second query.
+///
+/// Returns an empty vector when the table has no primary key; that is not an
+/// error, because offset paging is still better than refusing to export.
+fn export_cursor_columns(
+    columns: &[ColumnDescription],
+    primary_key_columns: &[String],
+) -> Result<Vec<(usize, String)>, ConnectorError> {
+    if primary_key_columns.is_empty() {
+        return Ok(Vec::new());
+    }
+    if primary_key_columns.len() > MAX_PRIMARY_KEY_COLUMNS {
+        return Err(ConnectorError::InvalidBrowseRequest);
+    }
+    primary_key_columns
+        .iter()
+        .map(|name| {
+            validate_identifier(name, "primary key column")?;
+            let column = validated_column(columns, name)?;
+            if column.column_key != "PRI" {
+                return Err(ConnectorError::InvalidBrowseRequest);
+            }
+            let index = columns
+                .iter()
+                .position(|candidate| candidate.name == column.name)
+                .ok_or(ConnectorError::InvalidBrowseRequest)?;
+            Ok((index, column.name.clone()))
+        })
+        .collect()
+}
+
+/// Builds the keyset-paged export query.
+///
+/// Paging is `(pk1, pk2) > (?, ?)` with the same `ORDER BY`, which `MySQL`
+/// answers from the primary-key index. Because each page is a closed range of
+/// the key order, a row inserted or deleted mid-export cannot shift later rows
+/// into or out of an already-read page the way `OFFSET` does.
+fn build_export_query<'a>(
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    primary_key_columns: &[String],
+    request: &'a TableExportRequest,
+) -> Result<ExportQueryPlan<'a>, ConnectorError> {
+    validate_export_request(request)?;
+    let cursor_column_indexes = export_cursor_columns(columns, primary_key_columns)?;
+    let uses_keyset_paging = !cursor_column_indexes.is_empty();
+    let mut sql = format!(
+        "SELECT {} FROM {}.{}",
+        full_projections(columns),
+        quote_identifier(database),
+        quote_identifier(table)
+    );
+
+    let mut cursor_values: Vec<&str> = Vec::new();
+    if uses_keyset_paging {
+        let key_columns = cursor_column_indexes
+            .iter()
+            .map(|(_, name)| quote_identifier(name))
+            .collect::<Vec<_>>();
+        if let Some(cursor) = &request.after_primary_key {
+            // The cursor's own column order was validated when the request was
+            // built; re-checking here keeps a hand-built plan from binding one
+            // value against the wrong key column.
+            if cursor.len() != cursor_column_indexes.len()
+                || cursor
+                    .iter()
+                    .zip(&cursor_column_indexes)
+                    .any(|(value, (_, name))| value.column != *name)
+            {
+                return Err(ConnectorError::InvalidBrowseRequest);
+            }
+            // `write!` avoids an intermediate `String` for a statement this
+            // hot; the target is a `String`, which cannot fail to accept it.
+            write!(
+                &mut sql,
+                " WHERE ({}) > ({})",
+                key_columns.join(", "),
+                vec!["?"; key_columns.len()].join(", ")
+            )
+            .expect("writing to a String cannot fail");
+            cursor_values.extend(cursor.iter().map(|value| value.value.as_str()));
+        }
+        write!(
+            &mut sql,
+            " ORDER BY {}",
+            key_columns
+                .iter()
+                .map(|column| format!("{column} ASC"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .expect("writing to a String cannot fail");
+    }
+    // The probe row that decides `has_more` is read but discarded, and the
+    // offset binding is only consumed when offset paging is in play; the
+    // placeholder is always present so one bind order serves both modes.
+    sql.push_str(" LIMIT ? OFFSET ?");
+    Ok(ExportQueryPlan {
+        sql,
+        cursor_values,
+        cursor_column_indexes,
+        uses_keyset_paging,
+    })
+}
+
 fn build_page_query<'a>(
     database: &str,
     table: &str,
@@ -2823,6 +3544,75 @@ fn decode_row(row: &MySqlRow, kinds: &[ColumnKind]) -> Result<Vec<TableCellValue
         cells.push(decode_cell(row, index, *kind)?);
     }
     Ok(cells)
+}
+
+/// Export variant of [`decode_row`]. Identical typing, but the bounded preview
+/// step is skipped so a complete-table export carries whole values. The server
+/// side is unbounded too: the export projection never wraps a column in
+/// `LEFT(...)`, so this decoder is what keeps the grid's 1 KB preview cap from
+/// leaking into exported files.
+fn decode_full_row(
+    row: &MySqlRow,
+    kinds: &[ColumnKind],
+) -> Result<Vec<TableCellValue>, ConnectorError> {
+    let mut cells = Vec::with_capacity(kinds.len());
+    for (index, kind) in kinds.iter().enumerate() {
+        cells.push(decode_complete_cell(row, index, *kind)?);
+    }
+    Ok(cells)
+}
+
+fn decode_complete_cell(
+    row: &MySqlRow,
+    index: usize,
+    kind: ColumnKind,
+) -> Result<TableCellValue, ConnectorError> {
+    match kind {
+        ColumnKind::Boolean => decode_optional(row.try_get(index), TableCellValue::Boolean),
+        ColumnKind::SignedInteger => {
+            decode_optional(row.try_get(index), TableCellValue::SignedInteger)
+        }
+        ColumnKind::UnsignedInteger => {
+            decode_optional(row.try_get(index), TableCellValue::UnsignedInteger)
+        }
+        ColumnKind::FloatingPoint => {
+            decode_optional(row.try_get(index), TableCellValue::FloatingPoint)
+        }
+        ColumnKind::Decimal => decode_optional_unchecked(row, index, TableCellValue::Decimal),
+        ColumnKind::Text => {
+            decode_optional(row.try_get(index), |value: String| TableCellValue::Text {
+                value,
+                truncated: false,
+            })
+        }
+        ColumnKind::Bytes => {
+            decode_optional(row.try_get(index), |value: Vec<u8>| TableCellValue::Bytes {
+                value,
+                truncated: false,
+            })
+        }
+        ColumnKind::Date => decode_temporal_bytes(row, index, TemporalKind::Date),
+        ColumnKind::DateTime => decode_temporal_bytes(row, index, TemporalKind::DateTime),
+        ColumnKind::Time => decode_optional(
+            row.try_get::<Option<sqlx::mysql::types::MySqlTime>, _>(index),
+            |value| TableCellValue::Time(value.to_string()),
+        ),
+        ColumnKind::Json => decode_complete_json(row, index),
+    }
+}
+
+fn decode_complete_json(row: &MySqlRow, index: usize) -> Result<TableCellValue, ConnectorError> {
+    let value = row
+        .try_get_unchecked::<Option<Vec<u8>>, _>(index)
+        .map_err(|_| ConnectorError::CellDecode)?;
+    let Some(value) = value else {
+        return Ok(TableCellValue::Null);
+    };
+    let value = String::from_utf8(value).map_err(|_| ConnectorError::CellDecode)?;
+    Ok(TableCellValue::Json {
+        value,
+        truncated: false,
+    })
 }
 
 /// Ad-hoc query variant of [`decode_row`] for one streamed row, tolerating
@@ -3455,23 +4245,24 @@ mod tests {
 
     use my_dbms_domain::{
         AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
-        PrimaryKeyValue, RowDeleteRequest, SortDirection, TableBrowseRequest, TableFilter,
-        TableSort, TlsMode,
+        PrimaryKeyValue, RowDeleteRequest, SortDirection, TableBrowseRequest, TableExportRequest,
+        TableFilter, TableSort, TlsMode,
     };
 
     use super::TableCellValue;
     use super::{
         bounded_bytes_preview, bounded_text_preview, build_cell_read_query,
-        build_cell_update_query, build_create_table_sql_query, build_page_query,
-        build_row_delete_statements, group_index_rows, guard_row_delete, mysql_column_kind,
-        preview_cell_update_sql, preview_projections, preview_row_delete_sql,
-        projection_for_column, quote_identifier, render_page_sql, render_statement_preview,
-        require_single_row_affected, sql_literal, validate_bound, validate_cell_read_request,
-        validate_cell_update_request, validate_page_request, validate_query_request,
+        build_cell_update_query, build_create_table_sql_query, build_export_query,
+        build_page_query, build_row_delete_statements, cell_cursor_text, full_projections,
+        group_index_rows, guard_row_delete, mysql_column_kind, preview_cell_update_sql,
+        preview_projections, preview_row_delete_sql, projection_for_column, quote_identifier,
+        render_page_sql, render_statement_preview, require_single_row_affected, sql_literal,
+        validate_bound, validate_cell_read_request, validate_cell_update_request,
+        validate_export_request, validate_page_request, validate_query_request,
         validate_query_statement, validate_row_delete_request, validate_visible_columns,
-        ColumnDescription, ConnectorError, DatabaseExplorer, MySqlExplorer, ALLOWED_PAGE_ROWS,
-        COUNT_QUERY_TIMEOUT, EXACT_COUNT_ROW_LIMIT, MAX_PAGE_ROWS, MAX_QUERY_ROWS,
-        MAX_ROW_DELETE_COUNT,
+        ColumnDescription, ConnectorError, DatabaseExplorer, MySqlExplorer, ALLOWED_EXPORT_ROWS,
+        ALLOWED_PAGE_ROWS, COUNT_QUERY_TIMEOUT, EXACT_COUNT_ROW_LIMIT, MAX_EXPORT_ROWS,
+        MAX_PAGE_ROWS, MAX_QUERY_ROWS, MAX_ROW_DELETE_COUNT,
     };
 
     fn query_request(sql: &str) -> my_dbms_domain::QueryRequest {
@@ -3493,7 +4284,7 @@ mod tests {
             "EXPLAIN SELECT * FROM users",
         ] {
             assert!(
-                validate_query_statement(sql).is_ok(),
+                validate_query_statement(sql, AccessMode::ReadWrite).is_ok(),
                 "expected accept: {sql}"
             );
         }
@@ -3501,10 +4292,14 @@ mod tests {
 
     #[test]
     fn query_statement_accepts_leading_comments_and_trailing_semicolon() {
-        assert!(validate_query_statement("/* hello */ SELECT 1;").is_ok());
-        assert!(validate_query_statement("-- line note\nSELECT 1").is_ok());
-        assert!(validate_query_statement("# hash note\nSELECT 1 ; ").is_ok());
-        assert!(validate_query_statement("SELECT 1 /* trailing */;").is_ok());
+        assert!(validate_query_statement("/* hello */ SELECT 1;", AccessMode::ReadWrite).is_ok());
+        assert!(validate_query_statement("-- line note\nSELECT 1", AccessMode::ReadWrite).is_ok());
+        assert!(
+            validate_query_statement("# hash note\nSELECT 1 ; ", AccessMode::ReadWrite).is_ok()
+        );
+        assert!(
+            validate_query_statement("SELECT 1 /* trailing */;", AccessMode::ReadWrite).is_ok()
+        );
     }
 
     #[test]
@@ -3517,6 +4312,7 @@ mod tests {
             "TRUNCATE users",
             "ALTER TABLE users ADD COLUMN c INT",
             "CREATE TABLE t (id INT)",
+            "ANALYZE TABLE users",
             "SET @x = 1",
             "CALL do_thing()",
             "SELECT 1; DROP TABLE users",
@@ -3528,17 +4324,112 @@ mod tests {
             "SELECT 'unterminated",
         ] {
             assert!(
-                validate_query_statement(sql).is_err(),
-                "expected reject: {sql}"
+                validate_query_statement(sql, AccessMode::ReadOnly).is_err(),
+                "expected read-only reject: {sql}"
             );
         }
     }
 
     #[test]
+    fn query_statement_read_write_accepts_writes_ddl_and_utilities() {
+        for sql in [
+            "UPDATE users SET id = 1",
+            "INSERT INTO users VALUES (1)",
+            "DELETE FROM users",
+            "DROP TABLE users",
+            "TRUNCATE users",
+            "ALTER TABLE users ADD COLUMN c INT",
+            "CREATE TABLE t (id INT)",
+            "ANALYZE TABLE users",
+            "EXPLAIN ANALYZE SELECT * FROM users",
+            "SET @x = 1",
+            "CALL do_thing()",
+            "WITH c AS (SELECT 1) UPDATE t SET a = 1",
+        ] {
+            assert!(
+                validate_query_statement(sql, AccessMode::ReadWrite).is_ok(),
+                "expected read-write accept: {sql}"
+            );
+        }
+        // The database context is owned by the tab: `USE` would only fight
+        // the pooled connection, and stacked statements stay rejected.
+        for sql in [
+            "USE other_db",
+            "use other_db",
+            "SELECT 1; DROP TABLE users",
+            "UPDATE users SET id = 1; SELECT 2",
+            "",
+            "SELECT 'unterminated",
+        ] {
+            assert!(
+                validate_query_statement(sql, AccessMode::ReadWrite).is_err(),
+                "expected read-write reject: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_may_write_flags_only_possible_writes() {
+        for sql in [
+            "SELECT * FROM t",
+            "WITH c AS (SELECT 1) SELECT * FROM c",
+            "SHOW TABLES",
+            "DESCRIBE t",
+            "EXPLAIN SELECT * FROM t",
+            "EXPLAIN ANALYZE SELECT * FROM t",
+        ] {
+            assert!(!super::query_may_write(sql), "expected read shape: {sql}");
+        }
+        for sql in [
+            "UPDATE t SET a = 1",
+            "WITH c AS (SELECT 1) DELETE FROM t",
+            "ALTER TABLE t ADD COLUMN c INT",
+            "CREATE TABLE t (id INT)",
+            "DROP TABLE t",
+            "ANALYZE TABLE t",
+            "SET @x = 1",
+        ] {
+            assert!(super::query_may_write(sql), "expected write shape: {sql}");
+        }
+        assert!(!super::query_may_write(";;;"));
+    }
+
+    #[test]
+    fn write_status_page_reports_affected_rows_and_insert_id() {
+        let page = super::write_status_page(3, 0, 12, 200, 5, 7);
+        assert_eq!(page.columns.len(), 1);
+        assert_eq!(page.columns[0].name, "result");
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(
+            page.rows[0][0],
+            super::TableCellValue::Text {
+                value: "OK, 3 rows affected (12 ms)".to_owned(),
+                truncated: false,
+            }
+        );
+        assert!(!page.has_more);
+
+        let single = super::write_status_page(1, 42, 8, 200, 5, 7);
+        assert_eq!(
+            single.rows[0][0],
+            super::TableCellValue::Text {
+                value: "OK, 1 row affected, last insert id 42 (8 ms)".to_owned(),
+                truncated: false,
+            }
+        );
+    }
+
+    #[test]
     fn query_statement_semicolons_inside_string_literals_are_allowed() {
-        assert!(validate_query_statement("SELECT * FROM t WHERE name = 'a;b'").is_ok());
-        assert!(validate_query_statement("SELECT '--' , \"#x\" FROM t").is_ok());
-        assert!(validate_query_statement("SELECT 'it''s;' FROM t;").is_ok());
+        assert!(validate_query_statement(
+            "SELECT * FROM t WHERE name = 'a;b'",
+            AccessMode::ReadWrite
+        )
+        .is_ok());
+        assert!(
+            validate_query_statement("SELECT '--' , \"#x\" FROM t", AccessMode::ReadWrite).is_ok()
+        );
+        assert!(validate_query_statement("SELECT 'it''s;' FROM t;", AccessMode::ReadWrite).is_ok());
     }
 
     #[test]
@@ -3548,21 +4439,34 @@ mod tests {
         // overflowed the stack. This must complete in a single linear pass
         // and reject the multi-statement text.
         let wall = format!("SELECT 1{}", ";".repeat(100_000));
-        assert!(validate_query_statement(&wall).is_err());
+        assert!(validate_query_statement(&wall, AccessMode::ReadWrite).is_err());
 
         let leading_wall = format!("{}SELECT 1", ";".repeat(100_000));
-        assert!(validate_query_statement(&leading_wall).is_err());
+        assert!(validate_query_statement(&leading_wall, AccessMode::ReadWrite).is_err());
 
         let terminated = format!("SELECT {}", "1;".repeat(50_000));
-        assert!(validate_query_statement(&terminated).is_err());
+        assert!(validate_query_statement(&terminated, AccessMode::ReadWrite).is_err());
     }
 
     #[test]
     fn query_statement_trailing_comments_may_contain_semicolons_and_quotes() {
-        assert!(validate_query_statement("SELECT 1; -- it's fine ; really").is_ok());
-        assert!(validate_query_statement("SELECT 1; # hash ; note\n").is_ok());
-        assert!(validate_query_statement("SELECT 1; /* block ; with 'quotes' */").is_ok());
-        assert!(validate_query_statement("SELECT 1 -- comment ; without newline").is_ok());
+        assert!(
+            validate_query_statement("SELECT 1; -- it's fine ; really", AccessMode::ReadWrite)
+                .is_ok()
+        );
+        assert!(
+            validate_query_statement("SELECT 1; # hash ; note\n", AccessMode::ReadWrite).is_ok()
+        );
+        assert!(validate_query_statement(
+            "SELECT 1; /* block ; with 'quotes' */",
+            AccessMode::ReadWrite
+        )
+        .is_ok());
+        assert!(validate_query_statement(
+            "SELECT 1 -- comment ; without newline",
+            AccessMode::ReadWrite
+        )
+        .is_ok());
     }
 
     #[test]
@@ -3575,7 +4479,7 @@ mod tests {
             "SELECT 1; SELECT 2 -- note",
         ] {
             assert!(
-                validate_query_statement(sql).is_err(),
+                validate_query_statement(sql, AccessMode::ReadWrite).is_err(),
                 "expected reject: {sql}"
             );
         }
@@ -3586,21 +4490,21 @@ mod tests {
         let mut request = query_request("SELECT 1");
         request.row_limit = 0;
         assert_eq!(
-            validate_query_request(&request),
+            validate_query_request(&request, AccessMode::ReadWrite),
             Err(ConnectorError::BoundExceeded {
                 kind: "query row limit",
                 maximum: MAX_QUERY_ROWS
             })
         );
         request.row_limit = MAX_QUERY_ROWS + 1;
-        assert!(validate_query_request(&request).is_err());
+        assert!(validate_query_request(&request, AccessMode::ReadWrite).is_err());
         request.row_limit = 25;
         request.sql = format!(
             "SELECT {}",
             "1".repeat(super::MAX_QUERY_TEXT_CHARACTERS + 1)
         );
         assert_eq!(
-            validate_query_request(&request),
+            validate_query_request(&request, AccessMode::ReadWrite),
             Err(ConnectorError::InvalidQuery)
         );
     }
@@ -4557,6 +5461,318 @@ mod tests {
         assert!(!plan.sql.contains("ORDER BY `id` DESC"));
     }
 
+    /// A table shaped like the export cases that matter: one primary key, one
+    /// large text column, and one large JSON column.
+    fn export_columns() -> Vec<ColumnDescription> {
+        vec![
+            ColumnDescription {
+                name: "id".to_owned(),
+                data_type: "bigint unsigned".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: true,
+            },
+            ColumnDescription {
+                name: "payload".to_owned(),
+                data_type: "longtext".to_owned(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "document".to_owned(),
+                data_type: "json".to_owned(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "tenant".to_owned(),
+                data_type: "varchar(64)".to_owned(),
+                nullable: false,
+                column_key: "MUL".to_owned(),
+                is_auto_increment: false,
+            },
+        ]
+    }
+
+    fn export_request(after: Option<Vec<PrimaryKeyValue>>) -> TableExportRequest {
+        TableExportRequest {
+            after_primary_key: after,
+            offset: 0,
+            page_size: 200,
+        }
+    }
+
+    #[test]
+    fn export_projection_never_bounds_a_column() {
+        // The regression this fixes: the browse projection wraps large values
+        // in LEFT(..., 1025), which silently shortened every exported file.
+        let columns = export_columns();
+        assert_eq!(
+            full_projections(&columns),
+            "`id`, `payload`, `document`, `tenant`"
+        );
+        // The browse projection, by contrast, does bound them.
+        assert!(preview_projections(&columns).contains("LEFT(`payload`, 1025)"));
+    }
+
+    #[test]
+    fn export_query_pages_by_primary_key_without_an_offset_bound() {
+        let columns = export_columns();
+        let request = export_request(None);
+        let plan = build_export_query("shop", "orders", &columns, &["id".to_owned()], &request)
+            .expect("keyset export builds");
+
+        assert!(plan.uses_keyset_paging);
+        assert!(plan.cursor_values.is_empty());
+        assert_eq!(
+            plan.sql,
+            "SELECT `id`, `payload`, `document`, `tenant` FROM `shop`.`orders` \
+             ORDER BY `id` ASC LIMIT ? OFFSET ?"
+        );
+        assert_eq!(plan.cursor_column_indexes, vec![(0, "id".to_owned())]);
+    }
+
+    #[test]
+    fn export_query_resumes_strictly_after_the_cursor() {
+        let cursor = vec![PrimaryKeyValue {
+            column: "id".to_owned(),
+            value: "42".to_owned(),
+        }];
+        let columns = export_columns();
+        let request = export_request(Some(cursor));
+        let plan = build_export_query("shop", "orders", &columns, &["id".to_owned()], &request)
+            .expect("keyset export builds");
+
+        assert!(plan.sql.contains("WHERE (`id`) > (?)"));
+        assert!(plan.sql.contains("ORDER BY `id` ASC"));
+        assert_eq!(plan.cursor_values, ["42"]);
+    }
+
+    #[test]
+    fn export_query_orders_and_compares_a_composite_key_as_a_tuple() {
+        let columns = vec![
+            ColumnDescription {
+                name: "tenant".to_owned(),
+                data_type: "varchar(64)".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "id".to_owned(),
+                data_type: "bigint unsigned".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: false,
+            },
+        ];
+        let cursor = vec![
+            PrimaryKeyValue {
+                column: "tenant".to_owned(),
+                value: "acme".to_owned(),
+            },
+            PrimaryKeyValue {
+                column: "id".to_owned(),
+                value: "7".to_owned(),
+            },
+        ];
+        let request = export_request(Some(cursor));
+        let plan = build_export_query(
+            "shop",
+            "orders",
+            &columns,
+            &["tenant".to_owned(), "id".to_owned()],
+            &request,
+        )
+        .expect("composite keyset export builds");
+
+        assert_eq!(
+            plan.sql,
+            "SELECT `tenant`, `id` FROM `shop`.`orders` WHERE (`tenant`, `id`) > (?, ?) \
+             ORDER BY `tenant` ASC, `id` ASC LIMIT ? OFFSET ?"
+        );
+        assert_eq!(plan.cursor_values, ["acme", "7"]);
+        assert_eq!(
+            plan.cursor_column_indexes,
+            vec![(0, "tenant".to_owned()), (1, "id".to_owned())]
+        );
+    }
+
+    #[test]
+    fn export_query_rejects_a_cursor_whose_columns_do_not_match_the_key() {
+        let wrong_order = vec![
+            PrimaryKeyValue {
+                column: "id".to_owned(),
+                value: "1".to_owned(),
+            },
+            PrimaryKeyValue {
+                column: "tenant".to_owned(),
+                value: "acme".to_owned(),
+            },
+        ];
+        let columns = export_columns();
+        let request = export_request(Some(wrong_order));
+        assert_eq!(
+            build_export_query("shop", "orders", &columns, &["id".to_owned()], &request).err(),
+            Some(ConnectorError::InvalidBrowseRequest)
+        );
+
+        let unknown_column = vec![PrimaryKeyValue {
+            column: "missing".to_owned(),
+            value: "1".to_owned(),
+        }];
+        let request = export_request(Some(unknown_column));
+        assert_eq!(
+            build_export_query("shop", "orders", &columns, &["id".to_owned()], &request).err(),
+            Some(ConnectorError::InvalidBrowseRequest)
+        );
+    }
+
+    #[test]
+    fn export_query_passes_a_table_without_a_primary_key() {
+        // A keyless table cannot be keyset-paged. Offset paging is unstable
+        // under concurrent writes, but refusing to export would be worse, so
+        // the export stays available and reports no cursor.
+        let mut columns = export_columns();
+        columns[0].column_key = String::new();
+        let request = export_request(None);
+        let plan = build_export_query("shop", "events", &columns, &[], &request)
+            .expect("keyless export builds");
+
+        assert!(!plan.uses_keyset_paging);
+        assert!(!plan.sql.contains("ORDER BY"));
+        assert!(!plan.sql.contains("WHERE"));
+        assert!(plan.cursor_column_indexes.is_empty());
+    }
+
+    #[test]
+    fn export_query_rejects_a_primary_key_that_metadata_does_not_confirm() {
+        let columns = export_columns();
+        let request = export_request(None);
+        assert_eq!(
+            build_export_query("shop", "orders", &columns, &["tenant".to_owned()], &request).err(),
+            Some(ConnectorError::InvalidBrowseRequest)
+        );
+    }
+
+    #[test]
+    fn export_request_accepts_only_the_supported_page_sizes() {
+        for page_size in ALLOWED_EXPORT_ROWS {
+            let mut request = export_request(None);
+            request.page_size = page_size;
+            assert!(validate_export_request(&request).is_ok());
+        }
+        // Zero and anything past the ceiling report the bound; sizes inside the
+        // ceiling that are not one of the offered page sizes report the shape.
+        for page_size in [0, MAX_EXPORT_ROWS + 1] {
+            let mut request = export_request(None);
+            request.page_size = page_size;
+            assert_eq!(
+                validate_export_request(&request),
+                Err(ConnectorError::BoundExceeded {
+                    kind: "export row limit",
+                    maximum: MAX_EXPORT_ROWS
+                }),
+                "expected bound reject: {page_size}"
+            );
+        }
+        for page_size in [1, 24, 150] {
+            let mut request = export_request(None);
+            request.page_size = page_size;
+            assert_eq!(
+                validate_export_request(&request),
+                Err(ConnectorError::InvalidBrowseRequest),
+                "expected shape reject: {page_size}"
+            );
+        }
+        let mut oversized_offset = export_request(None);
+        oversized_offset.offset = u64::MAX;
+        assert_eq!(
+            validate_export_request(&oversized_offset),
+            Err(ConnectorError::InvalidBrowseRequest)
+        );
+        assert_eq!(
+            validate_export_request(&export_request(Some(Vec::new()))),
+            Err(ConnectorError::InvalidBrowseRequest)
+        );
+    }
+
+    #[test]
+    fn export_cursor_reads_key_cells_in_key_order() {
+        let row = vec![
+            TableCellValue::UnsignedInteger(u64::MAX),
+            TableCellValue::Text {
+                value: "row".to_owned(),
+                truncated: false,
+            },
+        ];
+        assert_eq!(
+            super::export_cursor_for_last_row(&row, &[(0, "id".to_owned())]),
+            Ok(vec![PrimaryKeyValue {
+                column: "id".to_owned(),
+                value: u64::MAX.to_string(),
+            }])
+        );
+        // A NULL key cannot address a row, so a page carrying one is refused
+        // rather than silently resumed from the wrong place.
+        assert_eq!(
+            super::export_cursor_for_last_row(&[TableCellValue::Null], &[(0, "id".to_owned())]),
+            Err(ConnectorError::InvalidBrowseRequest)
+        );
+    }
+
+    #[test]
+    fn export_cursor_renders_every_cell_kind_without_loss() {
+        assert_eq!(
+            cell_cursor_text(&TableCellValue::Boolean(true)).expect("bool"),
+            "1"
+        );
+        assert_eq!(
+            cell_cursor_text(&TableCellValue::SignedInteger(-9)).expect("signed"),
+            "-9"
+        );
+        assert_eq!(
+            cell_cursor_text(&TableCellValue::FloatingPoint(1.5)).expect("float"),
+            "1.5"
+        );
+        assert_eq!(
+            cell_cursor_text(&TableCellValue::Decimal("1.50".to_owned()).clone()).expect("decimal"),
+            "1.50"
+        );
+        assert_eq!(
+            cell_cursor_text(&TableCellValue::Date("2024-12-31".to_owned())).expect("date"),
+            "2024-12-31"
+        );
+        assert_eq!(
+            cell_cursor_text(&TableCellValue::Bytes {
+                value: vec![0x00, 0xab, 0xff],
+                truncated: false,
+            })
+            .expect("bytes"),
+            "00abff"
+        );
+        // Truncation flags never reach a cursor: an export reads whole values.
+        assert_eq!(
+            cell_cursor_text(&TableCellValue::Text {
+                value: "whole".to_owned(),
+                truncated: true,
+            })
+            .expect("text"),
+            "whole"
+        );
+    }
+
+    #[test]
+    fn export_page_timeout_widens_the_grid_budget_for_whole_rows() {
+        let configured = Duration::from_secs(30);
+        assert_eq!(
+            super::export_page_query_timeout(configured),
+            Duration::from_secs(120)
+        );
+    }
+
     #[test]
     fn page_projection_keeps_scalars_native_and_bounds_only_variable_values() {
         let projection_columns = vec![
@@ -5501,6 +6717,49 @@ mod tests {
     }
 
     #[test]
+    fn sqlx_connection_failures_classify_as_connection_failed() {
+        assert_eq!(
+            super::map_sqlx_error(
+                &sqlx::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "connection reset"
+                )),
+                "fetch table page"
+            ),
+            ConnectorError::ConnectionFailed {
+                operation: "fetch table page"
+            }
+        );
+        assert_eq!(
+            super::map_sqlx_error(&sqlx::Error::PoolTimedOut, "acquire connection"),
+            ConnectorError::ConnectionFailed {
+                operation: "acquire connection"
+            }
+        );
+        assert_eq!(
+            super::map_sqlx_error(&sqlx::Error::PoolClosed, "acquire connection"),
+            ConnectorError::ConnectionFailed {
+                operation: "acquire connection"
+            }
+        );
+        assert_eq!(
+            super::map_sqlx_error(&sqlx::Error::RowNotFound, "fetch table page"),
+            ConnectorError::DatabaseOperation {
+                operation: "fetch table page"
+            }
+        );
+        assert_eq!(
+            super::map_sqlx_error(
+                &sqlx::Error::ColumnNotFound("id".to_owned()),
+                "fetch table page"
+            ),
+            ConnectorError::DatabaseOperation {
+                operation: "fetch table page"
+            }
+        );
+    }
+
+    #[test]
     fn connection_failure_logging_uses_stable_network_categories() {
         assert_eq!(
             super::mysql_connection_failure_kind(&sqlx::Error::Io(std::io::Error::new(
@@ -5750,7 +7009,7 @@ mod tests {
             "SELECT * FROM `a``b;c`",
         ] {
             assert!(
-                validate_query_statement(sql).is_ok(),
+                validate_query_statement(sql, AccessMode::ReadWrite).is_ok(),
                 "expected accept: {sql}"
             );
         }
@@ -5758,15 +7017,19 @@ mod tests {
 
     #[test]
     fn string_escapes_keep_semicolons_inside_literals_and_quote_state_honest() {
-        assert!(validate_query_statement("SELECT 'it\\'s;a' FROM t").is_ok());
-        assert!(validate_query_statement("SELECT \"semi;colon\" FROM t").is_ok());
+        assert!(
+            validate_query_statement("SELECT 'it\\'s;a' FROM t", AccessMode::ReadWrite).is_ok()
+        );
+        assert!(
+            validate_query_statement("SELECT \"semi;colon\" FROM t", AccessMode::ReadWrite).is_ok()
+        );
         for sql in [
             "SELECT \"unterminated",
             "SELECT `unterminated",
             "SELECT /* unterminated",
         ] {
             assert!(
-                validate_query_statement(sql).is_err(),
+                validate_query_statement(sql, AccessMode::ReadWrite).is_err(),
                 "expected reject: {sql}"
             );
         }
@@ -5780,54 +7043,163 @@ mod tests {
             "SELECT 1; /* tail */",
         ] {
             assert!(
-                validate_query_statement(sql).is_ok(),
+                validate_query_statement(sql, AccessMode::ReadWrite).is_ok(),
                 "expected accept: {sql}"
             );
         }
-        assert!(validate_query_statement("SELECT 1; /* tail */ DELETE FROM users").is_err());
+        assert!(validate_query_statement(
+            "SELECT 1; /* tail */ DELETE FROM users",
+            AccessMode::ReadWrite
+        )
+        .is_err());
     }
 
     #[test]
-    fn statements_without_a_recognized_read_keyword_are_rejected() {
+    fn statements_without_a_recognized_read_keyword_are_rejected_on_read_only() {
+        // A read-only profile only runs the read allowlist; anything else is
+        // rejected before touching MySQL. A read-write profile lets the
+        // server judge an unknown single statement instead.
         for sql in ["123", "SELECTX 1", "EXPLAINIFY SELECT 1"] {
             assert!(
-                validate_query_statement(sql).is_err(),
+                validate_query_statement(sql, AccessMode::ReadOnly).is_err(),
                 "expected reject: {sql}"
             );
         }
     }
 
+    /// The comment-free text a scan produced, without the executable-comment
+    /// flag the scan now also reports.
+    fn scanned_text(sql: &str) -> Option<String> {
+        super::scan_read_statement(sql).map(|scanned| scanned.statement)
+    }
+
     #[test]
     fn scan_read_statement_returns_cleaned_single_statement_text() {
         assert_eq!(
-            super::scan_read_statement("select 1 -- note").as_deref(),
+            scanned_text("select 1 -- note").as_deref(),
             Some("select 1 ")
         );
+        assert_eq!(scanned_text("select 1 #note").as_deref(), Some("select 1 "));
         assert_eq!(
-            super::scan_read_statement("select 1 #note").as_deref(),
-            Some("select 1 ")
-        );
-        assert_eq!(
-            super::scan_read_statement("/* lead */ select 1").as_deref(),
+            scanned_text("/* lead */ select 1").as_deref(),
             Some(" select 1")
         );
         assert_eq!(
-            super::scan_read_statement("select /* mid */ 1").as_deref(),
+            scanned_text("select /* mid */ 1").as_deref(),
             Some("select  1")
         );
         assert_eq!(
-            super::scan_read_statement("select 'a''b'").as_deref(),
+            scanned_text("select 'a''b'").as_deref(),
             Some("select 'a''b'")
         );
+        assert_eq!(scanned_text("select 1;").as_deref(), Some("select 1"));
+        assert_eq!(scanned_text("select 'open"), None);
+        assert_eq!(scanned_text("select /* open"), None);
+    }
+
+    #[test]
+    fn scan_read_statement_flags_executable_comments_only_outside_quotes() {
+        for sql in [
+            "/*! UPDATE t SET a = 1 */ SELECT 1",
+            "/*!50000 SELECT 1 */",
+            "SELECT /*!50000 INTO OUTFILE '/tmp/x' */ 1",
+            "select 1 /*+ MAX_EXECUTION_TIME(1) */",
+        ] {
+            let scanned = super::scan_read_statement(sql).expect("scan succeeds");
+            assert!(
+                scanned.has_executable_comment,
+                "expected an executable-comment flag: {sql}"
+            );
+        }
+        for sql in [
+            "SELECT '/*! UPDATE t SET a = 1 */'",
+            "SELECT `/*! not a comment` FROM t",
+            "/* ordinary note */ SELECT 1",
+        ] {
+            let scanned = super::scan_read_statement(sql).expect("scan succeeds");
+            assert!(
+                !scanned.has_executable_comment,
+                "unexpected executable-comment flag: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_profiles_reject_executable_comments_that_the_checker_strips() {
+        // The whole point: stripping `/*! ... */` leaves text that looks like a
+        // plain read while MySQL still executes the hidden statement.
+        let bypass = "SELECT 1 /*!50000 , (SELECT 1 FROM (UPDATE t SET a=1) x) */";
         assert_eq!(
-            super::scan_read_statement("select 1;").as_deref(),
-            Some("select 1")
+            validate_query_statement(bypass, AccessMode::ReadOnly),
+            Err(ConnectorError::InvalidQuery)
         );
-        assert_eq!(super::scan_read_statement("select 'open").as_deref(), None);
-        assert_eq!(
-            super::scan_read_statement("select /* open").as_deref(),
-            None
+        assert!(
+            validate_query_statement(bypass, AccessMode::ReadWrite).is_ok(),
+            "a read-write profile is allowed the same text"
         );
+    }
+
+    #[test]
+    fn read_only_profiles_reject_writes_that_follow_a_with_clause() {
+        for sql in [
+            "WITH c AS (SELECT 1) UPDATE t SET a = 1",
+            "WITH c AS (SELECT 1) DELETE FROM t",
+            "WITH c AS (SELECT 1) INSERT INTO t VALUES (1)",
+            "with recursive c AS (SELECT 1) update t set a = 1 where b in (select 2)",
+        ] {
+            assert_eq!(
+                validate_query_statement(sql, AccessMode::ReadOnly),
+                Err(ConnectorError::InvalidQuery),
+                "expected read-only reject: {sql}"
+            );
+            assert!(
+                validate_query_statement(sql, AccessMode::ReadWrite).is_ok(),
+                "a read-write profile may run: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_profiles_keep_ordinary_with_reads_legal() {
+        for sql in [
+            "WITH c AS (SELECT 1) SELECT * FROM c",
+            "WITH RECURSIVE c AS (SELECT 1 UNION ALL SELECT 1 FROM c) SELECT * FROM c",
+            // A word that only looks like a keyword inside the CTE body.
+            "WITH c AS (SELECT 'update' AS label) SELECT label FROM c",
+            "WITH c AS (SELECT 1) SELECT * FROM c ORDER BY 1",
+        ] {
+            assert!(
+                validate_query_statement(sql, AccessMode::ReadOnly).is_ok(),
+                "expected read-only accept: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_profiles_reject_select_into_outfile_and_dumpfile() {
+        for sql in [
+            "SELECT * FROM t INTO OUTFILE '/tmp/dump.txt'",
+            "SELECT * FROM t INTO DUMPFILE '/tmp/dump.bin'",
+            "WITH c AS (SELECT 1) SELECT * FROM c INTO OUTFILE '/tmp/dump.txt'",
+        ] {
+            assert_eq!(
+                validate_query_statement(sql, AccessMode::ReadOnly),
+                Err(ConnectorError::InvalidQuery),
+                "expected read-only reject: {sql}"
+            );
+        }
+        // A user variable, and a column that merely contains "outfile", are not
+        // server-side file writes.
+        for sql in [
+            "SELECT 1 INTO @scratch",
+            "SELECT outfile_total FROM stats",
+            "SELECT * FROM t INTO OUTFILE_TOTAL",
+        ] {
+            assert!(
+                validate_query_statement(sql, AccessMode::ReadOnly).is_ok(),
+                "expected read-only accept: {sql}"
+            );
+        }
     }
 
     #[test]
@@ -6294,16 +7666,16 @@ mod tests {
     fn query_request_accepts_boundary_row_limits_and_exact_text_cap() {
         let mut boundary = query_request("SELECT 1");
         boundary.row_limit = MAX_QUERY_ROWS;
-        assert!(validate_query_request(&boundary).is_ok());
+        assert!(validate_query_request(&boundary, AccessMode::ReadWrite).is_ok());
 
         boundary.row_limit = 25;
         boundary.sql = format!(
             "SELECT '{}'",
             "x".repeat(super::MAX_QUERY_TEXT_CHARACTERS - 9)
         );
-        assert!(validate_query_request(&boundary).is_ok());
+        assert!(validate_query_request(&boundary, AccessMode::ReadWrite).is_ok());
         boundary.sql.push('x');
-        assert!(validate_query_request(&boundary).is_err());
+        assert!(validate_query_request(&boundary, AccessMode::ReadWrite).is_err());
     }
 
     #[test]

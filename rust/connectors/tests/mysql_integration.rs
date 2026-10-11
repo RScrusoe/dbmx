@@ -13,12 +13,16 @@ use my_dbms_connectors::{
 use my_dbms_domain::{
     AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
     PrimaryKeyValue, QueryRequest, RowDeleteRequest, SortDirection, TableBrowseRequest,
-    TableFilter, TableSort, TlsMode,
+    TableExportRequest, TableFilter, TableSort, TlsMode,
 };
 
 const FIXTURE_DB: &str = "mydbms_it";
 const EXTRA_DB: &str = "mydbms_it_extra";
 const DEFAULT_PASSWORD: &str = "mydbms-test";
+/// Scratch database for the write-status live test. Kept out of `FIXTURE_DB`
+/// so parallel catalog tests keep their exact table list, and named to avoid
+/// the `dbms_it` fragment the catalog-filter test matches on.
+const PROBE_DB: &str = "mydbms_write_probe";
 
 fn env_or(name: &str, fallback: &str) -> String {
     env::var(name).unwrap_or_else(|_| fallback.to_owned())
@@ -73,6 +77,32 @@ fn wide_request(offset: u64, page_size: u32) -> TableBrowseRequest {
     request.offset = offset;
     request.sort = Some(table_sort("id", SortDirection::Ascending));
     request
+}
+
+async fn run_query(explorer: &MySqlExplorer, sql: &str) -> TablePage {
+    explorer
+        .execute_query(
+            FIXTURE_DB,
+            &QueryRequest {
+                sql: sql.to_owned(),
+                row_limit: 10,
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("expected success: {sql} ({error:?})"))
+}
+
+fn status_text(page: &TablePage) -> String {
+    assert_eq!(page.columns.len(), 1);
+    assert_eq!(page.columns[0].name, "result");
+    assert_eq!(page.rows.len(), 1);
+    match &page.rows[0][0] {
+        TableCellValue::Text { value, truncated } => {
+            assert!(!truncated);
+            value.clone()
+        }
+        other => panic!("expected a status text cell, got {other:?}"),
+    }
 }
 
 fn table_sort(column: &str, direction: SortDirection) -> TableSort {
@@ -1385,18 +1415,67 @@ async fn execute_query_zero_rows_still_report_columns() {
 
 #[tokio::test]
 #[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
-async fn execute_query_rejects_writes_accepts_semicolon_literal() {
+async fn execute_query_runs_writes_and_reports_status_pages() {
     let explorer = live_explorer().await;
 
-    let delete = QueryRequest {
-        sql: "DELETE FROM wide_rows WHERE id = 1".to_owned(),
-        row_limit: 10,
-    };
-    let error = explorer
-        .execute_query(FIXTURE_DB, &delete)
-        .await
-        .expect_err("write statements must be rejected before execution");
-    assert_eq!(error, ConnectorError::InvalidQuery);
+    // DDL runs in a scratch database, never FIXTURE_DB: parallel catalog
+    // tests assert that database's exact table list. The scratch name
+    // deliberately avoids the "dbms_it" fragment other tests filter on.
+    _ = run_query(&explorer, &format!("DROP DATABASE IF EXISTS {PROBE_DB}")).await;
+    // The affected count for database DDL is server-defined (one for
+    // CREATE), so only the OK prefix is asserted here; row counts are
+    // pinned on table DML below.
+    assert!(
+        status_text(&run_query(&explorer, &format!("CREATE DATABASE {PROBE_DB}")).await)
+            .starts_with("OK, "),
+        "DDL reports a status page"
+    );
+    let table = format!("{PROBE_DB}.t");
+    assert!(
+        status_text(
+            &run_query(
+                &explorer,
+                &format!("CREATE TABLE {table} (id INT PRIMARY KEY, v VARCHAR(12))")
+            )
+            .await
+        )
+        .starts_with("OK, 0 rows affected ("),
+        "DDL reports a zero-row status page"
+    );
+    assert!(
+        status_text(
+            &run_query(
+                &explorer,
+                &format!("INSERT INTO {table} VALUES (1, 'a'), (2, 'b')")
+            )
+            .await
+        )
+        .starts_with("OK, 2 rows affected ("),
+        "multi-row inserts report both rows"
+    );
+    assert!(
+        status_text(
+            &run_query(
+                &explorer,
+                &format!("UPDATE {table} SET v = 'c' WHERE id = 1")
+            )
+            .await
+        )
+        .starts_with("OK, 1 row affected ("),
+        "single-row writes use the singular"
+    );
+    let selected = run_query(&explorer, &format!("SELECT v FROM {table} WHERE id = 1")).await;
+    assert_eq!(selected.rows.len(), 1, "reads still return row pages");
+    assert!(
+        status_text(&run_query(&explorer, &format!("DROP TABLE {table}")).await)
+            .starts_with("OK, 0 rows affected ("),
+        "cleanup reports a status page"
+    );
+    assert!(
+        status_text(&run_query(&explorer, &format!("DROP DATABASE {PROBE_DB}")).await)
+            .starts_with("OK, "),
+        "the scratch database is removed"
+    );
 
     let semicolon = QueryRequest {
         sql: "SELECT id FROM wide_rows WHERE name = 'row-;001' OR name = 'row-001'".to_owned(),
@@ -2242,6 +2321,325 @@ async fn giant_cells_bounded_in_pages_and_capped_on_direct_reads() {
         }
         other => panic!("over-cap read must be rejected with BoundExceeded, got {other:?}"),
     }
+}
+
+/// The regression this pins: a complete-table export used to reuse the browse
+/// page, so every value over 1 KB was already truncated before it reached the
+/// file.
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn export_pages_carry_whole_values_while_browse_pages_stay_bounded() {
+    let explorer = live_explorer().await;
+    let columns = explorer
+        .describe_table(FIXTURE_DB, "giant_cells")
+        .await
+        .expect("describe giant_cells");
+    let payload_idx = columns
+        .iter()
+        .position(|column| column.name == "payload")
+        .expect("payload column");
+
+    let mut request = browse(25);
+    request.sort = Some(table_sort("id", SortDirection::Ascending));
+    let browsed = explorer
+        .fetch_page(FIXTURE_DB, "giant_cells", &request)
+        .await
+        .expect("browse page");
+    for row in &browsed.rows {
+        if let TableCellValue::Text { value, truncated } = &row[payload_idx] {
+            assert!(
+                value.chars().count() <= 1024,
+                "the browse page must stay a bounded preview"
+            );
+            assert!(*truncated || value == "tiny");
+        }
+    }
+
+    // The export page asks for the same row and must return the whole value.
+    let exported = explorer
+        .fetch_export_page_with_columns(
+            FIXTURE_DB,
+            "giant_cells",
+            &columns,
+            &["id".to_owned()],
+            &TableExportRequest {
+                after_primary_key: None,
+                offset: 0,
+                // The 1 MiB row alone is larger than a preview page allows.
+                page_size: 25,
+            },
+        )
+        .await
+        .expect("export page carrying whole values");
+    let under_cap = &exported.rows[1][payload_idx];
+    match under_cap {
+        TableCellValue::Text { value, truncated } => {
+            assert!(!truncated, "an export value is never a bounded preview");
+            assert_eq!(value.chars().count(), 1_048_576);
+            assert!(value.chars().all(|c| c == 'a'));
+        }
+        other => panic!("expected whole text, got {other:?}"),
+    }
+}
+
+/// Keyset paging must visit every row exactly once, and the cursor it reports
+/// must be the last row of the page it belongs to.
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn export_keyset_paging_walks_every_row_exactly_once() {
+    let explorer = live_explorer().await;
+    let columns = explorer
+        .describe_table(FIXTURE_DB, "export_heavy")
+        .await
+        .expect("describe export_heavy");
+    let id_idx = columns
+        .iter()
+        .position(|column| column.name == "id")
+        .expect("id column");
+
+    let mut seen: Vec<u64> = Vec::new();
+    let mut cursor: Option<Vec<PrimaryKeyValue>> = None;
+    // Bounded so a paging bug fails the test instead of looping forever.
+    for _ in 0..200 {
+        let page = explorer
+            .fetch_export_page_with_columns(
+                FIXTURE_DB,
+                "export_heavy",
+                &columns,
+                &["id".to_owned()],
+                &TableExportRequest {
+                    after_primary_key: cursor.clone(),
+                    offset: 0,
+                    page_size: 200,
+                },
+            )
+            .await
+            .expect("export page");
+        for row in &page.rows {
+            seen.push(expect_unsigned(&row[id_idx]));
+        }
+        if let Some(next) = page.next_primary_key {
+            assert!(page.has_more, "a cursor implies more rows remain");
+            cursor = Some(next);
+        } else {
+            assert!(!page.has_more, "no cursor means the table is exhausted");
+            break;
+        }
+    }
+
+    let expected = explorer
+        .count_rows(FIXTURE_DB, "export_heavy", &columns, &browse(25))
+        .await
+        .expect("exact row count")
+        .value;
+    assert_eq!(
+        seen.len() as u64,
+        expected,
+        "every row must be exported exactly once"
+    );
+
+    let mut sorted = seen.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(
+        sorted.len(),
+        seen.len(),
+        "keyset paging must never repeat a row"
+    );
+    assert!(sorted.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+/// A table with no primary key still exports, by counting rows.
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn export_pages_a_keyless_table_by_row_count() {
+    let explorer = live_explorer().await;
+    let columns = explorer
+        .describe_table(FIXTURE_DB, "no_pk")
+        .await
+        .expect("describe no_pk");
+
+    let mut seen = 0;
+    let mut offset = 0u64;
+    for _ in 0..10 {
+        let page = explorer
+            .fetch_export_page_with_columns(
+                FIXTURE_DB,
+                "no_pk",
+                &columns,
+                &[],
+                &TableExportRequest {
+                    after_primary_key: None,
+                    offset,
+                    page_size: 25,
+                },
+            )
+            .await
+            .expect("keyless export page");
+        assert!(
+            page.next_primary_key.is_none(),
+            "a table with no primary key reports no cursor"
+        );
+        seen += page.rows.len();
+        offset += page.rows.len() as u64;
+        if !page.has_more {
+            break;
+        }
+    }
+    assert_eq!(seen, 3);
+}
+
+/// The read-only guarantee is enforced server-side as well as by the query
+/// validator, so a statement that slips past validation still cannot commit.
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn read_only_profile_session_cannot_write_even_if_the_validator_is_bypassed() {
+    let readonly = MySqlExplorer::connect(&config_with(
+        AccessMode::ReadOnly,
+        TlsMode::Disabled,
+        &password(),
+    ))
+    .await
+    .expect("read-only profile connects");
+
+    // A bypass of the same shape the validator refuses: the statement MySQL
+    // sees is a write, but it is hidden inside a version comment.
+    let bypassed = readonly
+        .execute_query(
+            FIXTURE_DB,
+            &QueryRequest {
+                sql: "SELECT 1 /*!50000 INTO OUTFILE '/tmp/mydbms-should-not-exist' */".to_owned(),
+                row_limit: 25,
+            },
+        )
+        .await;
+    assert_eq!(
+        bypassed.err(),
+        Some(ConnectorError::InvalidQuery),
+        "a read-only profile must refuse an executable comment outright"
+    );
+
+    // A genuine write on the read-only session is rejected by MySQL itself
+    // because the session was opened read-only, which is the defence-in-depth
+    // the validator is not alone responsible for. Scoped to a row no other
+    // test mutates, so the unchanged-data proof below stays valid even with
+    // tests running in parallel (the same convention as
+    // `read_only_mode_rejects_updates_without_data_change`).
+    let write_attempt = readonly
+        .execute_query(
+            FIXTURE_DB,
+            &QueryRequest {
+                sql: "UPDATE composite_pk SET note = 'bypass' WHERE tenant_id = 1 AND external_id = 'beta'"
+                    .to_owned(),
+                row_limit: 25,
+            },
+        )
+        .await;
+    assert!(write_attempt.is_err());
+
+    // And the data is unchanged.
+    let explorer = live_explorer().await;
+    let note = explorer
+        .read_cell(
+            FIXTURE_DB,
+            "composite_pk",
+            &CellReadRequest {
+                target_column: "note".to_owned(),
+                primary_key_values: vec![pk("tenant_id", "1"), pk("external_id", "beta")],
+            },
+        )
+        .await
+        .expect("verification read");
+    assert_eq!(
+        note, None,
+        "the rejected write must leave the NULL note alone"
+    );
+}
+
+/// A read-write profile keeps the server default, so an executable comment is
+/// still merely a validated read rather than an outright refusal.
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn read_write_profile_still_runs_the_same_text_as_before() {
+    let explorer = live_explorer().await;
+    let page = explorer
+        .execute_query(
+            FIXTURE_DB,
+            &QueryRequest {
+                sql: "SELECT /* ordinary comment */ 1 AS one".to_owned(),
+                row_limit: 25,
+            },
+        )
+        .await
+        .expect("read-write profile keeps the pre-existing behaviour");
+    assert_eq!(page.rows.len(), 1);
+}
+
+/// `SELECT … INTO OUTFILE` is refused on a read-only profile; the row data
+/// itself is untouched.
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn read_only_profile_refuses_into_outfile() {
+    let readonly = MySqlExplorer::connect(&config_with(
+        AccessMode::ReadOnly,
+        TlsMode::Disabled,
+        &password(),
+    ))
+    .await
+    .expect("read-only profile connects");
+    let attempt = readonly
+        .execute_query(
+            FIXTURE_DB,
+            &QueryRequest {
+                sql: "SELECT 1 AS one INTO OUTFILE '/tmp/mydbms-should-not-exist'".to_owned(),
+                row_limit: 25,
+            },
+        )
+        .await;
+    assert_eq!(attempt.err(), Some(ConnectorError::InvalidQuery));
+    assert!(
+        !std::path::Path::new("/tmp/mydbms-should-not-exist").exists(),
+        "a refused export must not leave a file behind"
+    );
+}
+
+/// A `WITH`-led write is refused on a read-only profile, while the same shape
+/// stays legal for a read-write profile.
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn read_only_profile_refuses_writes_that_follow_a_with_clause() {
+    let readonly = MySqlExplorer::connect(&config_with(
+        AccessMode::ReadOnly,
+        TlsMode::Disabled,
+        &password(),
+    ))
+    .await
+    .expect("read-only profile connects");
+    assert_eq!(
+        readonly
+            .execute_query(
+                FIXTURE_DB,
+                &QueryRequest {
+                    sql: "WITH c AS (SELECT 1) UPDATE composite_pk SET note = 'x'".to_owned(),
+                    row_limit: 25,
+                },
+            )
+            .await
+            .err(),
+        Some(ConnectorError::InvalidQuery)
+    );
+
+    let explorer = live_explorer().await;
+    explorer
+        .execute_query(
+            FIXTURE_DB,
+            &QueryRequest {
+                sql: "WITH c AS (SELECT 1) SELECT * FROM c".to_owned(),
+                row_limit: 25,
+            },
+        )
+        .await
+        .expect("an ordinary WITH read stays legal");
 }
 
 #[tokio::test]

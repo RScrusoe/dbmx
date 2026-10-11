@@ -27,6 +27,56 @@ public enum RowDetailJSONValue: Equatable, Sendable {
     }
 }
 
+/// Plain text of one rendered tree row, split into the parts a selection
+/// actually copies.
+///
+/// The tree draws each row as a single attributed run so a drag selects the
+/// whole line, because SwiftUI text selection cannot cross sibling `Text`
+/// views. This type is the text behind that run, kept separate from the
+/// styling so the copy contract is verifiable: what a drag lifts out of the
+/// panel is exactly `text`, and it must stay readable and parseable.
+public struct RowDetailJSONNodeText: Equatable, Sendable {
+    public let key: String?
+    public let value: String
+
+    public init(key: String?, value: String) {
+        self.key = key
+        self.value = value
+    }
+
+    /// The row as it appears on screen, and as it lands on the clipboard when
+    /// the user drags across it.
+    public var line: String {
+        guard let key else { return value }
+        return "\(key) \(value)"
+    }
+
+    /// Scalar display text for a node. Strings keep their quotes so a lifted
+    /// row is still valid JSON; the root of a document has no key, and a
+    /// container's `summary` is its child count in braces or brackets.
+    public static func leafValue(for value: RowDetailJSONValue) -> String {
+        switch value {
+        case .null:
+            return "null"
+        case let .boolean(isPositive):
+            return isPositive ? "true" : "false"
+        case let .number(text):
+            return text
+        case let .string(text):
+            return "\"\(text)\""
+        case let .array(items):
+            return "[\(items.count)]"
+        case let .object(members):
+            return "{\(members.count)}"
+        }
+    }
+
+    /// The row for any node, container or leaf.
+    public static func row(key: String?, value: RowDetailJSONValue) -> RowDetailJSONNodeText {
+        RowDetailJSONNodeText(key: key, value: leafValue(for: value))
+    }
+}
+
 public struct RowDetailJSONObjectMember: Equatable, Sendable, Identifiable {
     public let key: String
     public let value: RowDetailJSONValue

@@ -364,6 +364,11 @@ public struct NativeShellView: View {
     @State private var selectedRowIndexes = IndexSet()
     @State private var browseContainerWidth: CGFloat = 0
     @State private var tableDetailMode: TableDetailMode = .browse
+    /// Query editor draft, owned here because the Query destination is torn
+    /// down whenever the mode changes: text kept inside it would be lost on
+    /// every trip to Browse and back. Held via the unobserved holder, not as a
+    /// `@StateObject`, so a keystroke does not re-run the shell body.
+    @State private var queryEditorSessionHolder = QueryEditorSessionHolder()
     @State private var completeExportNotice: CompleteExportNotice?
     @State private var isLargeTableExportConfirmationPresented = false
     @State private var largeTableExportEstimate: UInt64 = 0
@@ -374,6 +379,23 @@ public struct NativeShellView: View {
     /// strip stays interactive and switching tabs never closes a modal.
     @State private var cellInspectors: [UUID: CellInspectorPresentation] = [:]
     @State private var targetedContextID: UUID?
+    /// SQL suggestion panel visibility, reported up from the query editor so
+    /// the Escape router can rank it against layers the user cannot currently
+    /// see. Browse state such as an open row panel survives a switch into
+    /// Query mode, so without this Escape closed an invisible panel.
+    @State private var isSQLCompletionPresented = false
+    /// Bumped to dismiss the suggestion panel; the panel lives inside an
+    /// `NSPanel` owned by the editor's coordinator, so the router signals it
+    /// with a token rather than reaching across.
+    @State private var sqlCompletionDismissRequest = 0
+    /// The window's single Escape owner. Every press resolves through
+    /// `EscapeRouter` here instead of through per-view monitors, so the
+    /// dismissal order is decided by layer order and never by which
+    /// `NSEvent` monitor happened to register last.
+    @State private var escapeMonitor: Any?
+    /// Owned here rather than inside the scratchpad so the Escape router can
+    /// see that a confirmation dialog owns the key.
+    @State private var isScratchpadClearAllConfirmationPresented = false
     @FocusState private var focusedTableRegion: TableSidebarFocus?
     @State private var highlightedTableID: String?
     /// Floating in-page find (⌘F). Purely presentational: it filters the
@@ -446,7 +468,10 @@ public struct NativeShellView: View {
             }
             .overlay(alignment: .bottomTrailing) {
                 if viewModel.isScratchpadPresented {
-                    ScratchpadPanelView(viewModel: viewModel)
+                    ScratchpadPanelView(
+                        viewModel: viewModel,
+                        isClearAllConfirmationPresented: $isScratchpadClearAllConfirmationPresented
+                    )
                         .padding(16)
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
@@ -481,6 +506,12 @@ public struct NativeShellView: View {
         }
         .task {
             await loadInitialState()
+        }
+        .onAppear {
+            installEscapeMonitor()
+        }
+        .onDisappear {
+            removeEscapeMonitor()
         }
         .sheet(isPresented: $viewModel.isProfileEditorPresented) {
             ProfileEditorView(viewModel: viewModel)
@@ -611,6 +642,103 @@ public struct NativeShellView: View {
             canFindInGrid: viewModel.selectedTable != nil,
             findInGrid: { viewModel.requestGridFind() }
         ))
+    }
+
+    // MARK: - Escape routing
+
+    /// Everything that can answer an Escape press, captured as one value. The
+    /// router and the row panel's arrow monitor both read this, so "what is on
+    /// top" can never be answered two different ways.
+    private var escapeLayerState: EscapeLayerState {
+        EscapeLayerState(
+            alertPresented: isSystemDialogPresented,
+            writeConfirmationPresented: viewModel.pendingWriteConfirmation != nil,
+            profileEditorPresented: viewModel.isProfileEditorPresented,
+            databaseChooserPresented: isDatabaseChooserPresented,
+            commandPalettePresented: viewModel.isCommandPalettePresented,
+            cellInspectorPresented: activeCellInspector != nil,
+            sqlCompletionPresented: isSQLCompletionPresented,
+            gridFindPresented: gridFindVisible,
+            scratchpadPresented: viewModel.isScratchpadPresented,
+            rowDetailPresented: viewModel.rowDetailRowIndex != nil,
+            rowDetailColumnFilter: viewModel.rowDetailColumnFilter,
+            tableSearchText: viewModel.tableSearchText,
+            tableSearchFocused: focusedTableRegion != nil
+        )
+    }
+
+    /// An AppKit alert or confirmation dialog runs its own modal loop and owns
+    /// Escape for its Cancel/OK buttons. The router stands down entirely while
+    /// one is up, otherwise it would close a layer *behind* the dialog.
+    private var isSystemDialogPresented: Bool {
+        completeExportNotice != nil
+            || createTableSQLNotice != nil
+            || cellEditNotice != nil
+            || isLargeTableExportConfirmationPresented
+            || isScratchpadClearAllConfirmationPresented
+    }
+
+    /// The one Escape consumer in the app. Installed for the window's lifetime
+    /// rather than per layer so a press can never be handled twice, missed
+    /// entirely, or forwarded down a chain that ends at AppKit's default
+    /// "exit full screen".
+    private func installEscapeMonitor() {
+        if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
+        escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // Modified presses are commands, not dismissals.
+            guard event.keyCode == WindowKeyCode.escape,
+                  !event.modifierFlags.contains(.command),
+                  !event.modifierFlags.contains(.option) else { return event }
+            let action = EscapeRouter.resolve(escapeLayerState)
+            guard action.isHandled else { return event }
+            perform(action)
+            // Always consume a handled press: a consumed key cannot reach
+            // AppKit, which is what kept Escape from exiting full screen.
+            return nil
+        }
+    }
+
+    private func removeEscapeMonitor() {
+        if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
+        escapeMonitor = nil
+    }
+
+    private func perform(_ action: EscapeAction) {
+        switch action {
+        case .none:
+            break
+        case .cancelWrite:
+            viewModel.cancelPendingWrite()
+        case .dismissProfileEditor:
+            viewModel.isProfileEditorPresented = false
+        case .dismissDatabaseChooser:
+            isDatabaseChooserPresented = false
+        case .dismissCommandPalette:
+            viewModel.dismissCommandPalette()
+        case .dismissCellInspector:
+            // Matches the overlay's own cancel path, including the
+            // auto-refresh suspension the inspector raises.
+            cellInspectors.removeValue(forKey: viewModel.activeContextID)
+            viewModel.isCellEditorPresentedForAutoRefresh = false
+        case .dismissSQLCompletion:
+            sqlCompletionDismissRequest += 1
+            isSQLCompletionPresented = false
+        case .closeGridFind:
+            closeGridFind()
+        case .hideScratchpad:
+            viewModel.isScratchpadPresented = false
+        case .clearRowDetailColumnFilter:
+            viewModel.rowDetailColumnFilter = ""
+        case .closeRowDetail:
+            viewModel.closeRowDetail()
+        case .clearTableSearch:
+            viewModel.tableSearchText = ""
+            highlightedTableID = nil
+            focusedTableRegion = .search
+        case .clearTableHighlight:
+            highlightedTableID = nil
+            focusedTableRegion = nil
+        }
     }
 
     private func loadInitialState() async {
@@ -1160,16 +1288,6 @@ public struct NativeShellView: View {
             guard focusedTableRegion == .list else { return }
             commitHighlightedTable()
         }
-        .onExitCommand {
-            if !viewModel.tableSearchText.isEmpty {
-                viewModel.tableSearchText = ""
-                highlightedTableID = nil
-                focusedTableRegion = .search
-            } else {
-                highlightedTableID = nil
-                focusedTableRegion = nil
-            }
-        }
         .onChange(of: viewModel.tableSearchText) { _, _ in
             // A search edit invalidates the old row identity. The next arrow
             // intentionally enters at the relevant edge of the new results.
@@ -1258,6 +1376,7 @@ public struct NativeShellView: View {
                                 }
                             },
                             onCommitHighlighted: { commitHighlightedTable() },
+                            onCopyTableName: { copyTableName($0) },
                             onCopyCreateTableSQL: { copyCreateTableSQL(table: $0) },
                             onBeginCompleteExport: { beginCompleteTableExport(table: $0, format: $1) },
                             onOpenWithoutSavedFilters: { viewModel.openTableWithoutSavedFilters($0) },
@@ -1505,6 +1624,15 @@ public struct NativeShellView: View {
                     .truncationMode(.middle)
                     .help(table.name)
                     .accessibilityIdentifier("active-table")
+                    .contextMenu {
+                        Button("Copy Table Name") {
+                            copyTableName(table)
+                        }
+                        .accessibilityIdentifier("copy-active-table-name")
+                    }
+                    .onTapGesture(count: 2) {
+                        copyTableName(table)
+                    }
             } else {
                 Text("No table selected")
                     .foregroundStyle(.secondary)
@@ -1533,7 +1661,12 @@ public struct NativeShellView: View {
     @ViewBuilder
     private var tableDetail: some View {
         if tableDetailMode == .query {
-            QueryDetailView(viewModel: viewModel)
+            QueryDetailView(
+                viewModel: viewModel,
+                session: queryEditorSessionHolder.session,
+                onCompletionVisibilityChange: { isSQLCompletionPresented = $0 },
+                completionDismissRequest: sqlCompletionDismissRequest
+            )
         } else {
             tableBrowseOrOverviewDetail
         }
@@ -1581,7 +1714,11 @@ public struct NativeShellView: View {
                             columns: snapshot.columns,
                             cells: findSourceIndices.map { snapshot.cells[$0] },
                             sourceTable: snapshot.table,
-                            loadedAt: snapshot.loadedAt
+                            loadedAt: snapshot.loadedAt,
+                            // Carried so two searches matching the same number of
+                            // rows cannot share one rendered page — or one
+                            // rendered-text memo entry.
+                            sourceRowIndices: findSourceIndices
                         )
                         : TableGridSnapshot(snapshot: snapshot)
                     let findCurrentMatch = findMatches.isEmpty
@@ -1680,7 +1817,10 @@ public struct NativeShellView: View {
                             RowDetailPanelView(
                                 viewModel: viewModel,
                                 snapshot: snapshot,
-                                cellInspectorPresented: activeCellInspector != nil
+                                cellInspectorPresented: activeCellInspector != nil,
+                                isDatabaseChooserPresented: isDatabaseChooserPresented,
+                                isGridFindVisible: gridFindVisible,
+                                shellAlertPresented: isSystemDialogPresented
                             )
                                 .frame(width: viewModel.resolvedRowDetailPanelWidth(containerWidth: browseContainerWidth))
                                 .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -1846,13 +1986,20 @@ public struct NativeShellView: View {
                 .padding(.bottom, 8)
 
             HStack(spacing: 10) {
+                // Buttons rather than a Picker: a Picker nested in a Menu
+                // renders as its own submenu, which costs an extra hover to
+                // reach four values the user can see at a glance. A checkmark
+                // on the current size carries the same state.
                 Menu {
-                    Picker("Page size", selection: Binding(
-                        get: { viewModel.browsePageSize },
-                        set: { viewModel.setBrowsePageSize($0) }
-                    )) {
-                        ForEach(ExplorerBrowsePageSize.allCases) { size in
-                            Text(size.displayName).tag(size)
+                    ForEach(ExplorerBrowsePageSize.allCases) { size in
+                        Button {
+                            viewModel.setBrowsePageSize(size)
+                        } label: {
+                            if size == viewModel.browsePageSize {
+                                Label(size.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(size.displayName)
+                            }
                         }
                     }
                 } label: {
@@ -2337,6 +2484,11 @@ public struct NativeShellView: View {
     }
 
     @MainActor
+    private func copyTableName(_ table: ExplorerTable) {
+        TableNameClipboard.copyTableName(table.name)
+    }
+
+    @MainActor
     private func copyCreateTableSQL(table: ExplorerTable) {
         Task { @MainActor in
             do {
@@ -2435,8 +2587,17 @@ public struct NativeShellView: View {
         addMenuItem(to: menu, title: "Clear Sort", enabled: isSortedColumn) {
             self.viewModel.clearSort()
         }
+        menu.addItem(.separator())
+        addMenuItem(to: menu, title: "Copy Column Name") {
+            self.copyColumnName(columnName)
+        }
         appendTimestampSection(to: menu, snapshot: snapshot, columnName: columnName)
         return menu
+    }
+
+    @MainActor
+    private func copyColumnName(_ columnName: String) {
+        ColumnHeaderClipboard.copyColumnName(columnName)
     }
 
     @MainActor
@@ -2849,9 +3010,10 @@ private struct TableFilterBar: View {
 /// Inline in-page find control (⌘F) living in the table toolbar row next to
 /// Scratchpad and Export. It expands in place — never an overlay — so it can
 /// never cover grid content. Extracted so the compiler can type-check it
-/// away from the giant shell.
+/// away from the giant shell. Shared by the browse grid and the query
+/// results grid, which wires the same lens over its own snapshot.
 @MainActor
-private struct GridFindPill: View {
+struct GridFindPill: View {
     @Binding var text: String
     let countText: String
     let hasMatches: Bool
@@ -2877,7 +3039,6 @@ private struct GridFindPill: View {
                 .frame(minWidth: 140, idealWidth: 180, maxWidth: 240)
                 .focused($fieldFocused)
                 .onSubmit { onNext() }
-                .onExitCommand { onClose() }
                 .onKeyPress(.upArrow) {
                     onPrevious()
                     return .handled

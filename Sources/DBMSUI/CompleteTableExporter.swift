@@ -55,13 +55,19 @@ public enum CompleteTableExportError: LocalizedError, Sendable, Equatable {
     }
 }
 
-/// Streams a complete table to a temporary file using bounded browse pages.
+/// Streams a complete table to a temporary file using bounded export pages.
 /// The final destination is replaced only after every page has been written,
 /// so cancellation or a failed read cannot leave a misleading partial export.
+///
+/// Pages are whole-value pages read by a dedicated export query, not browse
+/// pages: reusing a browse page would export every value over 1 KB already
+/// truncated, and its row-offset paging could repeat or drop rows while the
+/// table was being written to. Each page after the first resumes from the
+/// previous page's primary-key cursor.
 public enum CompleteTableExporter {
-    public typealias PageLoader = @Sendable (ExplorerTableBrowseRequest) async throws -> ExplorerTableSnapshot
+    public typealias PageLoader = @Sendable (ExplorerTableExportRequest) async throws -> ExplorerTableExportPage
 
-    public static let pageSize: ExplorerBrowsePageSize = .twoHundred
+    public static let pageSize = 200
     public static let largeTableWarningThreshold: UInt64 = 10_000
 
     public static func export(
@@ -114,26 +120,40 @@ public enum CompleteTableExporter {
         loadPage: @escaping PageLoader,
         progress: @escaping @Sendable (Int) -> Void
     ) async throws -> Int {
-        var page = try await loadPage(ExplorerTableBrowseRequest(pageSize: pageSize))
-        guard page.table == table, !page.columns.isEmpty else { throw CompleteTableExportError.invalidPage }
-
-        let columns = page.columns
+        var cursor: [ExplorerPrimaryKeyValue]?
         var offset = 0
         var totalRows = 0
         var wroteRows = false
+        var columns: [ExplorerColumn]?
+        var expectedNextPage = true
 
-        if format == .json {
-            try await writer.write("[")
-        } else if format == .csv, page.cells.isEmpty {
-            try await writer.write(TableRowExporter.csvHeader(columns: columns))
-        }
-
-        while true {
+        while expectedNextPage {
             try Task.checkCancellation()
-            guard page.table == table else { throw CompleteTableExportError.invalidPage }
-            guard page.columns == columns else { throw CompleteTableExportError.inconsistentColumns }
-            if page.cells.isEmpty {
+            let page = try await loadPage(
+                ExplorerTableExportRequest(
+                    afterPrimaryKey: cursor,
+                    offset: offset,
+                    pageSize: pageSize
+                )
+            )
+            guard page.table == table, !page.columns.isEmpty else {
+                throw CompleteTableExportError.invalidPage
+            }
+            if let columns {
+                guard page.columns == columns else {
+                    throw CompleteTableExportError.inconsistentColumns
+                }
+            } else {
+                columns = page.columns
+                if format == .json {
+                    try await writer.write("[")
+                } else if format == .csv, page.cells.isEmpty {
+                    try await writer.write(TableRowExporter.csvHeader(columns: page.columns))
+                }
+            }
+            guard !page.cells.isEmpty else {
                 if page.hasMore { throw CompleteTableExportError.emptyPageWithMoreRows }
+                expectedNextPage = false
                 break
             }
 
@@ -141,7 +161,7 @@ public enum CompleteTableExporter {
             switch format {
             case .csv:
                 let content = try TableRowExporter.render(
-                    snapshot: page,
+                    snapshot: page.asSnapshot,
                     selectedRows: selectedRows,
                     format: .csv,
                     options: TableExportOptions(includeColumnHeaders: !wroteRows)
@@ -149,7 +169,7 @@ public enum CompleteTableExporter {
                 try await writer.write(content)
             case .json:
                 let content = try TableRowExporter.render(
-                    snapshot: page,
+                    snapshot: page.asSnapshot,
                     selectedRows: selectedRows,
                     format: .json
                 )
@@ -160,13 +180,13 @@ public enum CompleteTableExporter {
                 }
             case .jsonLines:
                 let content = try TableRowExporter.renderJSONLines(
-                    snapshot: page,
+                    snapshot: page.asSnapshot,
                     selectedRows: selectedRows
                 )
                 try await writer.write(content)
             case .sql:
                 let content = try TableRowExporter.render(
-                    snapshot: page,
+                    snapshot: page.asSnapshot,
                     selectedRows: selectedRows,
                     format: .insertSQL
                 )
@@ -176,9 +196,21 @@ public enum CompleteTableExporter {
             wroteRows = true
             totalRows += page.cells.count
             progress(totalRows)
-            guard page.hasMore else { break }
-            offset += page.cells.count
-            page = try await loadPage(ExplorerTableBrowseRequest(offset: offset, pageSize: pageSize))
+            guard page.hasMore else {
+                expectedNextPage = false
+                break
+            }
+            // A primary key gives a closed range to resume from. Without one
+            // there is no stable ordering to resume, so the export falls back
+            // to counting rows — the only option left, and the one that can
+            // shift under concurrent writes.
+            if let nextCursor = page.nextPrimaryKey {
+                cursor = nextCursor
+                offset = 0
+            } else {
+                cursor = nil
+                offset += page.cells.count
+            }
         }
 
         if format == .json {

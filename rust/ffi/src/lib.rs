@@ -27,7 +27,7 @@ use my_dbms_connectors::{
 use my_dbms_domain::{
     AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
     PrimaryKeyValue, QueryRequest, RowDeleteRequest, SortDirection, TableBrowseRequest,
-    TableFilter, TableSort, TlsMode,
+    TableExportRequest, TableFilter, TableSort, TlsMode,
 };
 use my_dbms_persistence::{
     CachedColumn, CachedDatabaseCatalog, CachedTableCatalog, CachedTableIndex, CachedTableSchema,
@@ -570,10 +570,44 @@ pub struct TableBrowseSessionRecord {
 }
 
 /// One ordered primary-key component for a cell update.
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
 pub struct PrimaryKeyValueInput {
     pub column: String,
     pub value: String,
+}
+
+/// One bounded request for a page of complete row values.
+///
+/// `after_primary_key` is an exclusive lower bound in primary-key order, so a
+/// caller walks the table forward instead of by row offset. `offset` applies
+/// only to a table with no primary key, where no cursor exists.
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct TableExportInput {
+    pub after_primary_key: Option<Vec<PrimaryKeyValueInput>>,
+    pub offset: u64,
+    pub page_size: u32,
+}
+
+/// One bounded page of complete row values for a complete-table export.
+///
+/// Values are whole, never bounded previews. `next_primary_key` is where the
+/// following page starts; it is `None` once the table is exhausted and for
+/// every page of a table with no primary key, where the caller must instead
+/// advance by row count.
+#[derive(Clone, uniffi::Record)]
+pub struct TableExportPageRecord {
+    pub columns: Option<Vec<TableColumnRecord>>,
+    pub column_chunks: Vec<ColumnChunk>,
+    pub page_size: u32,
+    pub has_more: bool,
+    pub next_primary_key: Option<Vec<PrimaryKeyValueInput>>,
+    pub connection_acquire_ms: u64,
+    pub metadata_ms: u64,
+    pub query_decode_ms: u64,
+    pub pool_reused: bool,
+    pub row_count: u32,
+    pub column_count: u32,
+    pub schema_generation: u64,
 }
 
 /// Typed, bounded command for updating one table cell. `new_value = None`
@@ -682,7 +716,7 @@ pub enum ExplorerError {
     InvalidCellUpdate,
     #[error("row delete request is invalid")]
     InvalidRowDelete,
-    #[error("query is not a supported single read statement")]
+    #[error("query statement is not allowed on this connection")]
     InvalidQuery,
     #[error("query result could not be decoded")]
     QueryDecode,
@@ -1004,6 +1038,21 @@ impl TableSessionCache {
             .filter(|key| {
                 key.profile_id == profile_id && key.database == database && key.table == table
             })
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in keys {
+            self.remove(&key);
+        }
+    }
+
+    /// Drops every retained snapshot for one database. Runs after a
+    /// successful ad-hoc write, which may have changed any table in the
+    /// database without naming it in a parseable way.
+    fn remove_database(&mut self, profile_id: &str, database: &str) {
+        let keys = self
+            .entries
+            .keys()
+            .filter(|key| key.profile_id == profile_id && key.database == database)
             .cloned()
             .collect::<Vec<_>>();
         for key in keys {
@@ -2107,9 +2156,11 @@ impl ExplorerEngine {
         })
     }
 
-    /// Executes one validated, bounded ad-hoc read statement and returns one
-    /// bounded page of typed cells. The engine rejects non-read statements
-    /// before any database work happens.
+    /// Executes one validated, bounded ad-hoc statement and returns one
+    /// bounded page of typed cells — a row page for queries, a single-cell
+    /// status page (`OK, N rows affected …`) for writes and DDL. Which shapes
+    /// may run is the profile's access-mode policy, enforced before any
+    /// database work happens.
     pub fn execute_query(
         &self,
         profile_id: String,
@@ -2122,6 +2173,7 @@ impl ExplorerEngine {
         } else {
             None
         };
+        let may_write = my_dbms_connectors::query_may_write(&input.sql);
         let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(&profile_id)?;
         let request = QueryRequest {
             sql: input.sql,
@@ -2134,6 +2186,9 @@ impl ExplorerEngine {
                 .map(|page| table_page_record(page, pool_reused, connection_ms))
                 .map_err(|error| map_query_error(&error))
         })?;
+        if may_write {
+            self.invalidate_database_scope(&profile_id, &database)?;
+        }
         let observed = now_unix_seconds();
         let mut event = UsageEvent::minimal(observed, UsageEventKind::QueryRun);
         event.database_name = Some(database);
@@ -2147,56 +2202,61 @@ impl ExplorerEngine {
 
     /// Computes Tier-2 autocomplete suggestions for the SQL editor: keywords,
     /// tables from the active database catalog, and columns for the tables
-    /// referenced by the statement text. Column metadata resolves through the
-    /// durable schema cache; unknown or unresolvable tables contribute no
-    /// column suggestions instead of failing.
+    /// referenced by the statement text. `active_table` is the table the user is
+    /// browsing, so its columns resolve even before the statement names a table.
+    /// Column metadata resolves through the durable schema cache; unknown or
+    /// unresolvable tables contribute no column suggestions instead of failing.
     pub fn complete_sql(
         &self,
         profile_id: String,
         database: String,
         sql_text: String,
         caret: u64,
+        active_table: Option<String>,
     ) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
         validate_profile_id(&profile_id)?;
         let references = completion::referenced_tables(&sql_text, MAX_COMPLETION_REFERENCED_TABLES);
         let table_names: Vec<String> = self
             .table_catalog(profile_id.clone(), database.clone(), false)?
             .tables;
+        let active_table = active_table.filter(|name| !name.is_empty());
         let mut resolved: Vec<ReferencedTableColumns> = Vec::with_capacity(references.len());
-        if !references.is_empty() {
+        let mut active: Option<ReferencedTableColumns> = None;
+        if !references.is_empty() || active_table.is_some() {
             let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
             for reference in references {
-                // An unresolvable table (renamed, dropped, or inaccessible)
-                // simply contributes no columns.
-                if let Ok(columns) =
-                    self.columns_for_table(&profile_id, &database, &reference.table, &explorer)
-                {
-                    resolved.push(ReferencedTableColumns {
-                        table: reference.table,
-                        alias: reference.alias,
-                        columns: columns
-                            .iter()
-                            .map(|column| (column.name.clone(), column.data_type.clone()))
-                            .collect(),
-                    });
-                }
+                resolved.extend(self.completion_table_columns(
+                    &profile_id,
+                    &database,
+                    reference.table,
+                    reference.alias,
+                    &explorer,
+                ));
+            }
+            if let Some(table) = active_table {
+                active =
+                    self.completion_table_columns(&profile_id, &database, table, None, &explorer);
             }
         }
         let caret = usize::try_from(caret).unwrap_or(0);
-        Ok(
-            completion::complete(&sql_text, caret, &table_names, &resolved)
-                .into_iter()
-                .map(|item| SqlCompletionRecord {
-                    kind: match item.kind {
-                        CompletionKind::Keyword => SqlCompletionKind::Keyword,
-                        CompletionKind::Table => SqlCompletionKind::Table,
-                        CompletionKind::Column => SqlCompletionKind::Column,
-                    },
-                    label: item.label,
-                    detail: item.detail,
-                })
-                .collect(),
+        Ok(completion::complete_with_active_table(
+            &sql_text,
+            caret,
+            &table_names,
+            &resolved,
+            active.as_ref(),
         )
+        .into_iter()
+        .map(|item| SqlCompletionRecord {
+            kind: match item.kind {
+                CompletionKind::Keyword => SqlCompletionKind::Keyword,
+                CompletionKind::Table => SqlCompletionKind::Table,
+                CompletionKind::Column => SqlCompletionKind::Column,
+            },
+            label: item.label,
+            detail: item.detail,
+        })
+        .collect())
     }
 
     /// Fetches one bounded offset page with an optional validated sort and filter.
@@ -2218,6 +2278,56 @@ impl ExplorerEngine {
             .map(|page| page_for_known_schema(page, known_schema_generation));
         log_table_page_result(&result, started);
         result
+    }
+
+    /// Fetches one page of complete row values for a complete-table export.
+    ///
+    /// This is deliberately not [`Self::browse_page`]: export values are whole,
+    /// and pages advance by primary key rather than by row offset. Reusing the
+    /// browse page silently truncated every value over 1 KB and could repeat or
+    /// drop rows while the table was being written to. The export never enters
+    /// the tab session cache, so it cannot disturb the page the grid shows.
+    pub fn export_table_page(
+        &self,
+        profile_id: String,
+        database: String,
+        table: String,
+        input: TableExportInput,
+        known_schema_generation: Option<u64>,
+    ) -> Result<TableExportPageRecord, ExplorerError> {
+        validate_profile_id(&profile_id)?;
+        let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(&profile_id)?;
+        let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+        // A table with no primary key cannot be keyset-paged; the connector
+        // reports that by returning no cursor, and the caller advances by row
+        // count. A missing primary key is therefore not an error here.
+        let primary_keys = self
+            .primary_keys_for_table(
+                &profile_id,
+                &database,
+                &table,
+                &explorer,
+                map_cell_update_error,
+            )
+            .ok()
+            .map(|keys| keys.as_ref().clone())
+            .unwrap_or_default();
+        let request = export_request(input);
+        self.runtime
+            .block_on(async {
+                explorer
+                    .fetch_export_page_with_columns(
+                        &database,
+                        &table,
+                        columns.as_slice(),
+                        primary_keys.as_slice(),
+                        &request,
+                    )
+                    .await
+                    .map(|page| export_page_record(page, pool_reused, connection_ms))
+                    .map_err(|error| map_export_error(&error))
+            })
+            .map(|record| export_page_for_known_schema(record, known_schema_generation))
     }
 
     /// Estimates the rows the browse request's filters match, ignoring page
@@ -2781,6 +2891,49 @@ impl ExplorerEngine {
     ) -> Result<TablePageRecord, ExplorerError> {
         let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(profile_id)?;
         let columns = self.columns_for_table(profile_id, database, table, &explorer)?;
+        let request = browse_request(input.clone());
+        let first = self.runtime.block_on(async {
+            explorer
+                .fetch_page_with_columns(database, table, columns.as_slice(), &request)
+                .await
+        });
+        match first {
+            Ok(page) => Ok(table_page_record(page, pool_reused, connection_ms)),
+            Err(error) if is_retryable_browse_error(&error) => {
+                self.fetch_browse_page_with_fresh_state(profile_id, database, table, input)
+            }
+            Err(error) => Err(map_connector_error(&error)),
+        }
+    }
+
+    /// Retries one browse that failed against cached schema or a pooled
+    /// connection that died while the machine slept or the network dropped.
+    /// The stale pool is evicted so the retry dials fresh, columns are
+    /// described live, and the durable schema cache is rewritten only when
+    /// that live describe succeeds — a network that is still down therefore
+    /// keeps the last good cached schema instead of deleting it. A retry
+    /// failure maps through the normal connector mapping, so a connection
+    /// that is still down surfaces as a connection error (which a later
+    /// Retry or Cmd-R can clear) instead of a sticky schema banner.
+    fn fetch_browse_page_with_fresh_state(
+        &self,
+        profile_id: &str,
+        database: &str,
+        table: &str,
+        input: TableBrowseInput,
+    ) -> Result<TablePageRecord, ExplorerError> {
+        if let Ok(mut explorers) = self.explorers.lock() {
+            explorers.remove(profile_id);
+        }
+        let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(profile_id)?;
+        let columns: Vec<ColumnDescription> = self
+            .runtime
+            .block_on(async { explorer.describe_table(database, table).await })
+            .map_err(|error| map_connector_error(&error))?;
+        self.write_cached_schema(profile_id, database, table, &columns, None, &[])?;
+        let key = (profile_id.to_owned(), database.to_owned(), table.to_owned());
+        let columns = Arc::new(columns);
+        self.remember_columns(key, Arc::clone(&columns))?;
         let request = browse_request(input);
         self.runtime.block_on(async {
             explorer
@@ -2959,6 +3112,30 @@ impl ExplorerEngine {
             .map_err(|_| ExplorerError::Persistence)?
             .ok_or(ExplorerError::ProfileNotFound)
             .map(|profile| profile.default_database().map(ToOwned::to_owned))
+    }
+
+    /// Resolves one table's columns for completion. A table that cannot be
+    /// resolved (renamed, dropped, or inaccessible) yields `None`, so it
+    /// contributes no column suggestions instead of failing the request.
+    fn completion_table_columns(
+        &self,
+        profile_id: &str,
+        database: &str,
+        table: String,
+        alias: Option<String>,
+        explorer: &MySqlExplorer,
+    ) -> Option<ReferencedTableColumns> {
+        let columns = self
+            .columns_for_table(profile_id, database, &table, explorer)
+            .ok()?;
+        Some(ReferencedTableColumns {
+            table,
+            alias,
+            columns: columns
+                .iter()
+                .map(|column| (column.name.clone(), column.data_type.clone()))
+                .collect(),
+        })
     }
 
     /// Returns the columns for one table, preferring the in-process memo and
@@ -3319,6 +3496,42 @@ impl ExplorerEngine {
             .table_schema_cache()
             .invalidate(&ConnectionProfileId::new(profile_id), database, table)
             .map_err(|_| ExplorerError::Persistence)?;
+        Ok(())
+    }
+
+    /// Drops every cached artifact a write statement may have stale-dated for
+    /// one database: the in-process column and primary-key memos, the durable
+    /// schema rows, the retained browse sessions, and the table-name catalog
+    /// (DDL may add or drop tables). Runs after a successful ad-hoc write so
+    /// the next browse re-describes live instead of serving pre-write
+    /// metadata. Reads never call this.
+    fn invalidate_database_scope(
+        &self,
+        profile_id: &str,
+        database: &str,
+    ) -> Result<(), ExplorerError> {
+        {
+            let mut memo = self
+                .schema_memo
+                .lock()
+                .map_err(|_| ExplorerError::Initialization)?;
+            memo.entries
+                .retain(|key, _| !(key.0 == profile_id && key.1 == database));
+            memo.primary_keys
+                .retain(|key, _| !(key.0 == profile_id && key.1 == database));
+        }
+        {
+            let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+            store
+                .table_schema_cache()
+                .invalidate_database(&ConnectionProfileId::new(profile_id), database)
+                .map_err(|_| ExplorerError::Persistence)?;
+        }
+        self.table_sessions
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?
+            .remove_database(profile_id, database);
+        self.invalidate_cached_table_catalog(profile_id, database)?;
         Ok(())
     }
 
@@ -4009,6 +4222,22 @@ fn table_browse_preference_record(
     }
 }
 
+fn export_request(input: TableExportInput) -> TableExportRequest {
+    TableExportRequest {
+        after_primary_key: input.after_primary_key.map(|cursor| {
+            cursor
+                .into_iter()
+                .map(|value| PrimaryKeyValue {
+                    column: value.column,
+                    value: value.value,
+                })
+                .collect()
+        }),
+        offset: input.offset,
+        page_size: input.page_size,
+    }
+}
+
 fn browse_request(input: TableBrowseInput) -> TableBrowseRequest {
     TableBrowseRequest {
         offset: input.offset,
@@ -4244,6 +4473,20 @@ fn row_delete_request(input: RowDeleteInput) -> RowDeleteRequest {
     }
 }
 
+/// Reinterprets an unsigned value's 64 bits as the signed wire slot. This is
+/// a bit-level reinterpretation, not a numeric conversion: the sign bit is part
+/// of the payload, so it must not be checked, masked, or saturated.
+fn unsigned_to_wire_bits(value: u64) -> i64 {
+    i64::from_be_bytes(value.to_be_bytes())
+}
+
+/// Inverse of [`unsigned_to_wire_bits`], used by the tests that prove the
+/// round trip preserves every `u64`.
+#[cfg(test)]
+fn unsigned_from_wire_bits(wire: i64) -> u64 {
+    u64::from_be_bytes(wire.to_be_bytes())
+}
+
 fn table_page_record(page: TablePage, pool_reused: bool, connection_ms: u64) -> TablePageRecord {
     let started = Instant::now();
     let row_count = u32::try_from(page.rows.len()).unwrap_or(u32::MAX);
@@ -4278,6 +4521,50 @@ fn page_for_known_schema(
     mut page: TablePageRecord,
     known_schema_generation: Option<u64>,
 ) -> TablePageRecord {
+    if known_schema_generation == Some(page.schema_generation) {
+        page.columns = None;
+    }
+    page
+}
+
+fn export_page_record(
+    page: my_dbms_connectors::TableExportPage,
+    pool_reused: bool,
+    connection_ms: u64,
+) -> TableExportPageRecord {
+    let row_count = u32::try_from(page.rows.len()).unwrap_or(u32::MAX);
+    let column_count = u32::try_from(page.columns.len()).unwrap_or(u32::MAX);
+    let schema_generation = table_schema_generation(&page.columns);
+    TableExportPageRecord {
+        columns: Some(page.columns.into_iter().map(column_record).collect()),
+        column_chunks: column_chunks(page.rows),
+        page_size: page.page_size,
+        has_more: page.has_more,
+        next_primary_key: page.next_primary_key.map(|cursor| {
+            cursor
+                .into_iter()
+                .map(|value| PrimaryKeyValueInput {
+                    column: value.column,
+                    value: value.value,
+                })
+                .collect()
+        }),
+        connection_acquire_ms: connection_ms.saturating_add(page.metrics.connection_acquire_ms),
+        metadata_ms: page.metrics.metadata_ms,
+        query_decode_ms: page.metrics.query_decode_ms,
+        pool_reused,
+        row_count,
+        column_count,
+        schema_generation,
+    }
+}
+
+/// Applies the same known-schema rule as [`page_for_known_schema`] to an
+/// export page.
+fn export_page_for_known_schema(
+    mut page: TableExportPageRecord,
+    known_schema_generation: Option<u64>,
+) -> TableExportPageRecord {
     if known_schema_generation == Some(page.schema_generation) {
         page.columns = None;
     }
@@ -4416,11 +4703,16 @@ impl ColumnChunkBuilder {
         match value {
             TableCellValue::Boolean(inner) => self.int64_values.push(i64::from(inner)),
             TableCellValue::SignedInteger(inner) => self.int64_values.push(inner),
-            // Page values are bounded previews; values beyond `i64` saturate
-            // instead of failing a whole page load.
+            // The wire slot is `i64`, but a `BIGINT UNSIGNED` column reaches
+            // almost twice `i64::MAX`. Saturating here would report every such
+            // value as the same number, and when the column is the primary key
+            // that turns a copy, a filter, and an edit into a wrong-row
+            // operation. The bits travel unchanged, reinterpreted rather than
+            // converted, and the Swift side reads them back as
+            // `UInt64(bitPattern:)`.
             TableCellValue::UnsignedInteger(inner) => {
-                self.int64_values
-                    .push(i64::try_from(inner).unwrap_or(i64::MAX));
+                let wire: i64 = unsigned_to_wire_bits(inner);
+                self.int64_values.push(wire);
             }
             TableCellValue::FloatingPoint(inner) => self.float64_values.push(inner),
             TableCellValue::Decimal(inner)
@@ -4530,6 +4822,7 @@ fn elapsed_us(started: Instant) -> u64 {
 fn map_connector_error(error: &ConnectorError) -> ExplorerError {
     match error {
         ConnectorError::OperationTimedOut { .. } => ExplorerError::OperationTimedOut,
+        ConnectorError::ConnectionFailed { .. } => ExplorerError::Connection,
         _ => ExplorerError::Explorer,
     }
 }
@@ -4537,7 +4830,24 @@ fn map_connector_error(error: &ConnectorError) -> ExplorerError {
 fn map_query_error(error: &ConnectorError) -> ExplorerError {
     match error {
         ConnectorError::OperationTimedOut { .. } => ExplorerError::OperationTimedOut,
+        ConnectorError::ConnectionFailed { .. } => ExplorerError::Connection,
         ConnectorError::InvalidQuery | ConnectorError::BoundExceeded { .. } => {
+            ExplorerError::InvalidQuery
+        }
+        ConnectorError::CellDecode | ConnectorError::TableHasNoColumns => {
+            ExplorerError::QueryDecode
+        }
+        _ => ExplorerError::Explorer,
+    }
+}
+
+/// An export page is whole rows, so a decode failure is a real failure to read
+/// the row rather than a preview that was merely too large to show.
+fn map_export_error(error: &ConnectorError) -> ExplorerError {
+    match error {
+        ConnectorError::OperationTimedOut { .. } => ExplorerError::OperationTimedOut,
+        ConnectorError::ConnectionFailed { .. } => ExplorerError::Connection,
+        ConnectorError::InvalidBrowseRequest | ConnectorError::BoundExceeded { .. } => {
             ExplorerError::InvalidQuery
         }
         ConnectorError::CellDecode | ConnectorError::TableHasNoColumns => {
@@ -4550,6 +4860,7 @@ fn map_query_error(error: &ConnectorError) -> ExplorerError {
 fn map_cell_update_error(error: &ConnectorError) -> ExplorerError {
     match error {
         ConnectorError::OperationTimedOut { .. } => ExplorerError::OperationTimedOut,
+        ConnectorError::ConnectionFailed { .. } => ExplorerError::Connection,
         ConnectorError::ReadOnly => ExplorerError::ReadOnly,
         ConnectorError::InvalidCellUpdate
         | ConnectorError::TableHasNoPrimaryKey
@@ -4562,6 +4873,7 @@ fn map_cell_update_error(error: &ConnectorError) -> ExplorerError {
 fn map_row_delete_error(error: &ConnectorError) -> ExplorerError {
     match error {
         ConnectorError::OperationTimedOut { .. } => ExplorerError::OperationTimedOut,
+        ConnectorError::ConnectionFailed { .. } => ExplorerError::Connection,
         ConnectorError::ReadOnly => ExplorerError::ReadOnly,
         ConnectorError::InvalidRowDelete
         | ConnectorError::TableHasNoPrimaryKey
@@ -4577,6 +4889,17 @@ fn map_connection_error(error: &ConnectorError) -> ExplorerError {
         ConnectorError::OperationTimedOut { .. } => ExplorerError::OperationTimedOut,
         _ => ExplorerError::Connection,
     }
+}
+
+/// Browse failures worth one retry with a fresh pool and live schema: a
+/// broken pooled connection, or a statement the server rejected (usually
+/// columns cached before an external schema change). Timeouts, validation,
+/// and decode failures are deterministic and must not be retried.
+fn is_retryable_browse_error(error: &ConnectorError) -> bool {
+    matches!(
+        error,
+        ConnectorError::ConnectionFailed { .. } | ConnectorError::DatabaseOperation { .. }
+    )
 }
 
 /// Filters a cached, full database catalog locally: whitespace-separated
@@ -4902,14 +5225,15 @@ mod tests {
         usage_transition_kinds, validate_app_setting, validate_database_name, validate_profile_id,
         validate_session_id, BrowsePageSize, BufferedUsageEvent, CachedDatabaseCatalog,
         CachedTableCatalog, CellReadInput, CellUpdateInput, ColumnChunk, ColumnDescription,
-        ColumnKind, ConnectionProfileInput, EngineHealth, EngineHealthError, EngineStatus,
-        ExplorerEngine, ExplorerError, PoolMemo, PrimaryKeyValueInput, ProfileAccessMode,
-        ProfileTlsMode, QueryInput, RecentQuickConnectRecord, RecentVisitedTableRecord,
-        RowDeleteInput, RowDeleteRowInput, TableBrowseInput, TableBrowsePreferenceRecord,
-        TableColumnRecord, TableFilterInput, TableFilterOperator, TablePageRecord,
-        TableSessionCache, TableSessionKey, TableSortDirection, TableSortInput, UsageEventKind,
-        MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES, MAX_USAGE_BUFFER_EVENTS,
-        SCHEMA_MEMO_MAX_ENTRIES, TABLE_CATALOG_MEMO_MAX_ENTRIES, TABLE_SESSION_CACHE_MAX_BYTES,
+        ColumnKind, ConnectionProfileInput, ConnectorError, EngineHealth, EngineHealthError,
+        EngineStatus, ExplorerEngine, ExplorerError, PoolMemo, PrimaryKeyValueInput,
+        ProfileAccessMode, ProfileTlsMode, QueryInput, RecentQuickConnectRecord,
+        RecentVisitedTableRecord, RowDeleteInput, RowDeleteRowInput, TableBrowseInput,
+        TableBrowsePreferenceRecord, TableColumnRecord, TableFilterInput, TableFilterOperator,
+        TablePageRecord, TableSessionCache, TableSessionKey, TableSortDirection, TableSortInput,
+        UsageEventKind, MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES,
+        MAX_USAGE_BUFFER_EVENTS, SCHEMA_MEMO_MAX_ENTRIES, TABLE_CATALOG_MEMO_MAX_ENTRIES,
+        TABLE_SESSION_CACHE_MAX_BYTES,
     };
     use my_dbms_persistence::UsageEvent;
     use std::sync::{atomic::Ordering, Arc};
@@ -4917,6 +5241,75 @@ mod tests {
     use my_dbms_connectors::diagnostics::{
         DiagnosticDetails, DiagnosticOutcome, DiagnosticsRecorder,
     };
+
+    /// PERF-1 measurement harness; run with
+    /// `cargo test -p my-dbms-ffi --release perf1_boundary -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing harness, prints numbers"]
+    fn perf1_boundary_cost_500x30() {
+        use my_dbms_connectors::TableCellValue as V;
+        use std::time::Instant;
+        use uniffi::{Lift, Lower};
+        let build_rows = |wide_text: bool| -> Vec<Vec<V>> {
+            (0..500_i64)
+                .map(|r| {
+                    (0..30_i64)
+                        .map(|c| match c % 6 {
+                            0 => V::SignedInteger(r * 31 + c),
+                            1 => V::Text {
+                                value: if wide_text {
+                                    "x".repeat(400)
+                                } else {
+                                    format!("value-{r}-{c}")
+                                },
+                                truncated: false,
+                            },
+                            2 => V::DateTime("2026-09-29 10:11:12".to_string()),
+                            3 => V::FloatingPoint(f64::from(i32::try_from(r).unwrap_or(0)) * 0.5),
+                            4 => V::Null,
+                            _ => V::Decimal(format!("{r}.{c:02}")),
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        for wide in [false, true] {
+            let started = Instant::now();
+            let chunks = column_chunks(build_rows(wide));
+            let build = started.elapsed();
+            let record = TablePageRecord {
+                columns: None,
+                column_chunks: chunks,
+                offset: 0,
+                page_size: 500,
+                has_more: true,
+                connection_acquire_ms: 0,
+                metadata_ms: 0,
+                query_decode_ms: 0,
+                pool_reused: true,
+                row_count: 500,
+                column_count: 30,
+                schema_generation: 1,
+                effective_sort: None,
+            };
+            let shared = Arc::new(record);
+            let started = Instant::now();
+            let cloned = super::shared_page_for_known_schema(Arc::clone(&shared), Some(1));
+            let clone = started.elapsed();
+            let started = Instant::now();
+            let buffer = <TablePageRecord as Lower<crate::UniFfiTag>>::lower(cloned);
+            let lower = started.elapsed();
+            let bytes = buffer.len();
+            let started = Instant::now();
+            let lifted =
+                <TablePageRecord as Lift<crate::UniFfiTag>>::try_lift(buffer).expect("lift");
+            let lift = started.elapsed();
+            assert_eq!(lifted.row_count, 500);
+            println!(
+                "perf1 wide_text={wide} build_chunks={build:?} clone={clone:?} lower={lower:?} lift(rust-side proxy for swift decode)={lift:?} bytes={bytes}"
+            );
+        }
+    }
 
     #[test]
     fn health_is_one_typed_bounded_record() {
@@ -4927,6 +5320,112 @@ mod tests {
                 version: "1.2.3".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn connection_failures_map_to_connection_error_and_retry_browse() {
+        assert!(matches!(
+            super::map_connector_error(&ConnectorError::ConnectionFailed {
+                operation: "fetch table page"
+            }),
+            ExplorerError::Connection
+        ));
+        assert!(matches!(
+            super::map_connector_error(&ConnectorError::DatabaseOperation {
+                operation: "fetch table page"
+            }),
+            ExplorerError::Explorer
+        ));
+        assert!(matches!(
+            super::map_query_error(&ConnectorError::ConnectionFailed {
+                operation: "run query"
+            }),
+            ExplorerError::Connection
+        ));
+        assert!(super::is_retryable_browse_error(
+            &ConnectorError::ConnectionFailed {
+                operation: "acquire connection"
+            }
+        ));
+        assert!(super::is_retryable_browse_error(
+            &ConnectorError::DatabaseOperation {
+                operation: "fetch table page"
+            }
+        ));
+        assert!(!super::is_retryable_browse_error(
+            &ConnectorError::OperationTimedOut {
+                operation: "fetch table page"
+            }
+        ));
+        assert!(!super::is_retryable_browse_error(
+            &ConnectorError::InvalidBrowseRequest
+        ));
+    }
+
+    #[test]
+    fn write_invalidation_drops_only_the_written_database_scope() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let profile = engine.save_profile(input("")).expect("profile saves");
+
+        let columns = fixture_columns();
+        engine
+            .write_cached_schema(&profile.id, "tenant_a", "orders", &columns, None, &[])
+            .expect("cache write should succeed");
+        engine
+            .write_cached_schema(&profile.id, "tenant_b", "orders", &columns, None, &[])
+            .expect("cache write should succeed");
+        let key_a = (
+            profile.id.clone(),
+            "tenant_a".to_owned(),
+            "orders".to_owned(),
+        );
+        let key_b = (
+            profile.id.clone(),
+            "tenant_b".to_owned(),
+            "orders".to_owned(),
+        );
+        // Populate the in-process memo for both databases.
+        assert!(engine
+            .cached_columns(&key_a, &profile.id, "tenant_a", "orders")
+            .expect("read should succeed")
+            .is_some());
+        assert!(engine
+            .cached_columns(&key_b, &profile.id, "tenant_b", "orders")
+            .expect("read should succeed")
+            .is_some());
+
+        engine
+            .invalidate_database_scope(&profile.id, "tenant_a")
+            .expect("invalidation should succeed");
+
+        assert!(engine
+            .read_cached_columns(&profile.id, "tenant_a", "orders")
+            .expect("read should succeed")
+            .is_none());
+        assert!(engine
+            .read_cached_columns(&profile.id, "tenant_b", "orders")
+            .expect("read should succeed")
+            .is_some());
+        assert!(!engine
+            .schema_memo
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&key_a));
+        assert!(engine
+            .schema_memo
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&key_b));
     }
 
     #[test]
@@ -8003,7 +8502,7 @@ mod tests {
     }
 
     #[test]
-    fn column_chunks_dense_pages_keep_zero_bitmaps_dense_order_and_saturate_unsigned() {
+    fn column_chunks_dense_pages_keep_zero_bitmaps_dense_order_and_preserve_unsigned_bits() {
         use my_dbms_connectors::TableCellValue as V;
 
         let rows: Vec<Vec<V>> = (0..10)
@@ -8018,12 +8517,18 @@ mod tests {
             (0..10).map(i64::from).collect::<Vec<i64>>()
         );
 
-        let saturated = column_chunks(vec![vec![V::UnsignedInteger(u64::MAX)]]);
-        assert_eq!(saturated[0].kind, ColumnKind::UnsignedInteger);
-        assert_eq!(saturated[0].int64_values, [i64::MAX]);
-
-        let boundary = column_chunks(vec![vec![V::UnsignedInteger(i64::MAX as u64)]]);
-        assert_eq!(boundary[0].int64_values, [i64::MAX]);
+        // Every `u64` must survive the `i64` wire slot bit-for-bit: a clamped
+        // value would make a `BIGINT UNSIGNED` primary key address the wrong
+        // row on copy, filter, and edit alike.
+        for value in [0u64, 1, 15_000, i64::MAX as u64, u64::MAX] {
+            let chunk = column_chunks(vec![vec![V::UnsignedInteger(value)]]);
+            assert_eq!(chunk[0].kind, ColumnKind::UnsignedInteger);
+            assert_eq!(
+                super::unsigned_from_wire_bits(chunk[0].int64_values[0]),
+                value,
+                "unsigned value {value} must round-trip"
+            );
+        }
 
         let zero = column_chunks(vec![vec![V::UnsignedInteger(0)]]);
         assert_eq!(zero[0].int64_values, [0]);
@@ -8391,6 +8896,7 @@ mod tests {
             "tenant_a".to_owned(),
             "SELECT ".to_owned(),
             7,
+            None,
         );
         assert!(completion.is_err());
         assert_eq!(usage_buffer_len(&engine), 0);
