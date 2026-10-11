@@ -2039,6 +2039,7 @@ impl ExplorerEngine {
             validate_profile_id(&profile_id)?;
             let cached = if refresh {
                 self.invalidate_cached_table_catalog(&profile_id, &database)?;
+                self.invalidate_database_schema(&profile_id, &database)?;
                 self.diagnostics.record_signal(
                     "table_catalog_cache",
                     Some(&database),
@@ -3436,13 +3437,17 @@ impl ExplorerEngine {
             .read(&ConnectionProfileId::new(profile_id), database, table)
             .map_err(|_| ExplorerError::Persistence)
             .map(|cached| {
-                cached.map(|schema| {
-                    schema
-                        .columns
-                        .into_iter()
-                        .map(column_description_from_cached)
-                        .collect()
-                })
+                cached
+                    .map(|schema| {
+                        schema
+                            .columns
+                            .into_iter()
+                            .map(column_description_from_cached)
+                            .collect::<Vec<_>>()
+                    })
+                    // Empty rows predate the rule that missing tables are never
+                    // persisted; reading them as misses lets the table be described.
+                    .filter(|columns| !columns.is_empty())
             })
     }
 
@@ -3455,6 +3460,12 @@ impl ExplorerEngine {
         stats: Option<&TableStats>,
         indexes: &[TableIndexDescription],
     ) -> Result<(), ExplorerError> {
+        // A table always has at least one column, so an empty description means
+        // the table is missing. Persisting that would mask the table once it is
+        // created, until the next database-scope invalidation.
+        if columns.is_empty() {
+            return Ok(());
+        }
         let schema = CachedTableSchema {
             columns: columns.iter().map(cached_column_from_description).collect(),
             stats: stats.map(cached_table_stats),
@@ -3499,13 +3510,11 @@ impl ExplorerEngine {
         Ok(())
     }
 
-    /// Drops every cached artifact a write statement may have stale-dated for
-    /// one database: the in-process column and primary-key memos, the durable
-    /// schema rows, the retained browse sessions, and the table-name catalog
-    /// (DDL may add or drop tables). Runs after a successful ad-hoc write so
-    /// the next browse re-describes live instead of serving pre-write
-    /// metadata. Reads never call this.
-    fn invalidate_database_scope(
+    /// Drops the in-process column and primary-key memos and the durable schema
+    /// rows for one database, leaving retained browse sessions untouched. Runs
+    /// on explicit catalog refresh and after writes so tables created or
+    /// altered outside the memo's view are described again.
+    fn invalidate_database_schema(
         &self,
         profile_id: &str,
         database: &str,
@@ -3520,13 +3529,25 @@ impl ExplorerEngine {
             memo.primary_keys
                 .retain(|key, _| !(key.0 == profile_id && key.1 == database));
         }
-        {
-            let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-            store
-                .table_schema_cache()
-                .invalidate_database(&ConnectionProfileId::new(profile_id), database)
-                .map_err(|_| ExplorerError::Persistence)?;
-        }
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        store
+            .table_schema_cache()
+            .invalidate_database(&ConnectionProfileId::new(profile_id), database)
+            .map_err(|_| ExplorerError::Persistence)
+    }
+
+    /// Drops every cached artifact a write statement may have stale-dated for
+    /// one database: the in-process column and primary-key memos, the durable
+    /// schema rows, the retained browse sessions, and the table-name catalog
+    /// (DDL may add or drop tables). Runs after a successful ad-hoc write so
+    /// the next browse re-describes live instead of serving pre-write
+    /// metadata. Reads never call this.
+    fn invalidate_database_scope(
+        &self,
+        profile_id: &str,
+        database: &str,
+    ) -> Result<(), ExplorerError> {
+        self.invalidate_database_schema(profile_id, database)?;
         self.table_sessions
             .lock()
             .map_err(|_| ExplorerError::Initialization)?
@@ -5235,7 +5256,7 @@ mod tests {
         MAX_USAGE_BUFFER_EVENTS, SCHEMA_MEMO_MAX_ENTRIES, TABLE_CATALOG_MEMO_MAX_ENTRIES,
         TABLE_SESSION_CACHE_MAX_BYTES,
     };
-    use my_dbms_persistence::UsageEvent;
+    use my_dbms_persistence::{CachedTableSchema, ConnectionProfileId, UsageEvent};
     use std::sync::{atomic::Ordering, Arc};
 
     use my_dbms_connectors::diagnostics::{
@@ -6348,6 +6369,70 @@ mod tests {
         engine
             .invalidate_cached_columns(&profile.id, "tenant_a", "orders")
             .expect("cache invalidate should succeed");
+        assert_eq!(
+            engine
+                .read_cached_columns(&profile.id, "tenant_a", "orders")
+                .expect("cache read should succeed"),
+            None
+        );
+    }
+
+    #[test]
+    fn missing_table_lookups_are_never_persisted() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let profile = engine.save_profile(input("")).expect("profile saves");
+
+        engine
+            .write_cached_schema(&profile.id, "tenant_a", "orders", &[], None, &[])
+            .expect("an empty description is skipped, not treated as an error");
+
+        assert!(engine
+            .store
+            .lock()
+            .unwrap()
+            .table_schema_cache()
+            .read(&ConnectionProfileId::new(&profile.id), "tenant_a", "orders")
+            .expect("cache read should succeed")
+            .is_none());
+    }
+
+    #[test]
+    fn legacy_empty_schema_rows_read_as_misses() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let profile = engine.save_profile(input("")).expect("profile saves");
+        engine
+            .store
+            .lock()
+            .unwrap()
+            .table_schema_cache()
+            .write(
+                &ConnectionProfileId::new(&profile.id),
+                "tenant_a",
+                "orders",
+                &CachedTableSchema {
+                    columns: Vec::new(),
+                    stats: None,
+                    indexes: Vec::new(),
+                },
+            )
+            .expect("legacy empty row can be written directly");
+
         assert_eq!(
             engine
                 .read_cached_columns(&profile.id, "tenant_a", "orders")

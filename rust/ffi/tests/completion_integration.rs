@@ -198,3 +198,94 @@ fn table_completion_without_browsed_table_still_lists_live_tables() {
     assert!(table_labels(&items).contains("created_ts"));
     assert!(column_labels(&items).is_empty());
 }
+
+/// Table created outside the engine by this test only; always dropped on exit.
+const REFRESH_PROBE_TABLE: &str = "completion_refresh_probe";
+const CONTAINER_NAME: &str = "mydbms-it-mysql";
+
+/// Runs one statement through the container CLI. Used only for DDL, which the
+/// engine does not expose; cleanup callers ignore the result.
+fn docker_mysql(admin_password: &str, statement: &str) -> std::process::Output {
+    std::process::Command::new("docker")
+        .args([
+            "exec",
+            CONTAINER_NAME,
+            "mysql",
+            "-uroot",
+            &format!("--password={admin_password}"),
+            "-e",
+            statement,
+        ])
+        .output()
+        .expect("docker CLI runs")
+}
+
+/// Drops the probe table when the test ends, including after a failed assertion.
+struct DropProbeTable {
+    admin_password: String,
+    qualified_table: String,
+}
+
+impl Drop for DropProbeTable {
+    fn drop(&mut self) {
+        // Best effort: a failed cleanup must not replace the test's own panic.
+        let _ = docker_mysql(
+            &self.admin_password,
+            &format!("DROP TABLE IF EXISTS {}", self.qualified_table),
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+fn table_created_outside_the_app_is_described_after_explicit_catalog_refresh() {
+    let env = mysql_env();
+    let (_state_dir, engine, profile_id) = engine_with_profile(&env);
+    let qualified_table = format!("`{}`.`{REFRESH_PROBE_TABLE}`", env.database);
+    docker_mysql(
+        &env.password,
+        &format!("DROP TABLE IF EXISTS {qualified_table}"),
+    );
+    let _cleanup = DropProbeTable {
+        admin_password: env.password.clone(),
+        qualified_table: qualified_table.clone(),
+    };
+    let text = "SELECT ";
+    let complete = || {
+        engine
+            .complete_sql(
+                profile_id.clone(),
+                env.database.clone(),
+                text.to_owned(),
+                text.len() as u64,
+                Some(REFRESH_PROBE_TABLE.to_owned()),
+            )
+            .expect("completion succeeds for the browsed table")
+    };
+
+    assert!(column_labels(&complete()).is_empty());
+
+    let create = format!(
+        "CREATE TABLE {qualified_table} (probe_id INT PRIMARY KEY, probe_label VARCHAR(20) NULL)"
+    );
+    let created = docker_mysql(&env.password, &create);
+    assert!(
+        created.status.success(),
+        "DDL failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+
+    assert!(
+        column_labels(&complete()).is_empty(),
+        "a missing-table lookup stays memoized until an explicit catalog refresh"
+    );
+
+    engine
+        .table_catalog(profile_id.clone(), env.database.clone(), true)
+        .expect("explicit catalog refresh succeeds");
+
+    assert_eq!(
+        column_labels(&complete()),
+        expected(&["probe_id", "probe_label"])
+    );
+}
