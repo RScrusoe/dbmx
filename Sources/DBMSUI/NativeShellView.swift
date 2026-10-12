@@ -1266,16 +1266,14 @@ public struct NativeShellView: View {
                 }
                     .focused($focusedTableRegion, equals: .search)
                     // TextField normally reserves the arrows for caret
-                    // movement. Route the first arrow into the same visible
-                    // table sequence used by the list, matching the database
-                    // chooser's search behavior.
+                    // movement. Focus never leaves this field, so it handles
+                    // every arrow press; a focused List would consume later
+                    // arrows itself and strand the highlight.
                     .onKeyPress(.upArrow) {
-                        guard focusedTableRegion == .search else { return .ignored }
                         moveTableHighlight(.up)
                         return .handled
                     }
                     .onKeyPress(.downArrow) {
-                        guard focusedTableRegion == .search else { return .ignored }
                         moveTableHighlight(.down)
                         return .handled
                     }
@@ -1290,7 +1288,6 @@ public struct NativeShellView: View {
             moveTableHighlight(direction)
         }
         .onSubmit {
-            guard focusedTableRegion == .list else { return }
             commitHighlightedTable()
         }
         .onChange(of: viewModel.tableSearchText) { _, _ in
@@ -1371,7 +1368,6 @@ public struct NativeShellView: View {
                                 highlightedTableID: highlightedTableID,
                                 isListFocused: focusedTableRegion == .list
                             ),
-                            focusedTableRegion: $focusedTableRegion,
                             onSelect: { table in
                                 if NSEvent.modifierFlags.contains(.command) {
                                     viewModel.openTable(inNewTab: table)
@@ -1380,7 +1376,6 @@ public struct NativeShellView: View {
                                     viewModel.select(table: table)
                                 }
                             },
-                            onCommitHighlighted: { commitHighlightedTable() },
                             onCopyTableName: { copyTableName($0) },
                             onCopyCreateTableSQL: { copyCreateTableSQL(table: $0) },
                             onBeginCompleteExport: { beginCompleteTableExport(table: $0, format: $1) },
@@ -1395,6 +1390,12 @@ public struct NativeShellView: View {
                             if let topID = keyboardTables.first?.id {
                                 proxy.scrollTo(topID, anchor: .top)
                             }
+                        }
+                        .onChange(of: highlightedTableID) { _, newID in
+                            // The list never holds focus, so nothing else scrolls
+                            // the keyboard preview into view.
+                            guard let newID else { return }
+                            proxy.scrollTo(newID, anchor: .center)
                         }
                     }
                 }
@@ -1431,7 +1432,6 @@ public struct NativeShellView: View {
             direction: direction
         ) else { return }
         highlightedTableID = nextID
-        focusedTableRegion = .list
     }
 
     private func commitHighlightedTable() {
@@ -3323,7 +3323,7 @@ private struct FilterRowView: View {
 struct DatabaseChooserView: View {
     @ObservedObject var viewModel: ExplorerViewModel
     @Binding var isPresented: Bool
-    @FocusState private var focusedRegion: DatabaseChooserFocus?
+    @FocusState private var isSearchFocused: Bool
     @State private var highlightedDatabaseID: String?
 
     var body: some View {
@@ -3349,18 +3349,17 @@ struct DatabaseChooserView: View {
             HStack(spacing: 8) {
                 TextField("Search databases", text: $viewModel.databaseSearchText)
                     .textFieldStyle(.roundedBorder)
-                    .focused($focusedRegion, equals: .search)
+                    .focused($isSearchFocused)
                     // TextField consumes arrow keys for caret movement before
-                    // the container's onMoveCommand can see them. Handle the
-                    // chooser's two navigation keys at the focused control so
-                    // the first arrow immediately enters the database list.
+                    // the container's onMoveCommand can see them. Focus never
+                    // leaves this field, so it handles every arrow press; a
+                    // focused List would consume later arrows and strand the
+                    // highlight.
                     .onKeyPress(.upArrow) {
-                        guard focusedRegion == .search else { return .ignored }
                         moveHighlight(.up)
                         return .handled
                     }
                     .onKeyPress(.downArrow) {
-                        guard focusedRegion == .search else { return .ignored }
                         moveHighlight(.down)
                         return .handled
                     }
@@ -3386,10 +3385,6 @@ struct DatabaseChooserView: View {
             moveHighlight(direction)
         }
         .onSubmit {
-            // Return in the search field keeps editing/search behavior intact.
-            // Once an arrow has moved focus into the list, Return connects the
-            // highlighted database just like pressing the Done button.
-            guard focusedRegion == .list else { return }
             commitHighlightedDatabase()
         }
         .onChange(of: keyboardDatabaseIDs) { _, _ in
@@ -3402,7 +3397,7 @@ struct DatabaseChooserView: View {
         }
         .onAppear {
             highlightedDatabaseID = viewModel.selectedDatabase?.id
-            focusedRegion = .search
+            isSearchFocused = true
             if viewModel.databasesState == .idle {
                 viewModel.startDatabaseSearch(refresh: false)
             }
@@ -3467,17 +3462,10 @@ struct DatabaseChooserView: View {
                 }
             }
             .listStyle(.inset)
-            .focusable()
-            .focused($focusedRegion, equals: .list)
-            .onKeyPress(.return) {
-                guard focusedRegion == .list else { return .ignored }
-                commitHighlightedDatabase()
-                return .handled
-            }
             .onChange(of: highlightedDatabaseID) { _, newValue in
-                // Keyboard moves must bring the highlighted row into view;
-                // the row buttons below never claim focus themselves, so
-                // this is the only path that keeps the highlight visible.
+                // Keyboard moves must bring the highlighted row into view.
+                // Focus stays in the search field, so this is the only path
+                // that keeps the highlight visible.
                 guard let newValue else { return }
                 proxy.scrollTo(newValue, anchor: .center)
             }
@@ -3502,9 +3490,8 @@ struct DatabaseChooserView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        // Rows are click targets only; keyboard focus must stay on the list
-        // container so its own arrow key moved the highlight exactly once
-        // instead of racing AppKit's per-row focus traversal.
+        // Rows are click targets only. Keyboard focus stays in the search
+        // field, so rows never take focus.
         .focusEffectDisabled()
         .focusable(false)
         .background(
@@ -3555,17 +3542,11 @@ struct DatabaseChooserView: View {
             direction: direction
         ) else { return }
         highlightedDatabaseID = nextID
-        focusedRegion = .list
     }
 
     private var selectedProfile: ExplorerProfile? {
         viewModel.profiles.first { $0.id == viewModel.selectedProfileID }
     }
-}
-
-private enum DatabaseChooserFocus: Hashable {
-    case search
-    case list
 }
 
 private enum ConnectionSidebarFocus: Hashable {

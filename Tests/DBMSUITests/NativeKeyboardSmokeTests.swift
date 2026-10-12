@@ -55,6 +55,66 @@ final class NativeKeyboardSmokeTests: XCTestCase {
         XCTAssertFalse(isPresented, "Return should commit and dismiss the chooser")
     }
 
+    func testDatabaseSearchRepeatedDownWalksTheListBeforeReturn() async throws {
+        let client = NativeKeyboardSmokeClient(
+            profiles: [profile],
+            databases: [database, secondDatabase],
+            tables: [table, secondTable]
+        )
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.activeContext.select(profile: profile, loadDatabaseCatalog: false)
+        viewModel.startDatabaseSearch(refresh: false)
+
+        var isPresented = true
+        let chooser = DatabaseChooserView(
+            viewModel: viewModel,
+            isPresented: Binding(
+                get: { isPresented },
+                set: { isPresented = $0 }
+            )
+        )
+        let (window, host) = makeWindow(chooser)
+        defer { window.orderOut(nil) }
+        try focus(accessibilityID: "database-search", in: host, window: window)
+
+        try sendKey(.down, to: window)
+        try sendKey(.down, to: window)
+        try sendKey(.return, to: window)
+        XCTAssertEqual(viewModel.selectedDatabase, secondDatabase, "Second Down must advance the preview")
+        XCTAssertFalse(isPresented)
+    }
+
+    func testDatabaseSearchUpArrowWalksBackBeforeReturn() async throws {
+        let client = NativeKeyboardSmokeClient(
+            profiles: [profile],
+            databases: [database, secondDatabase],
+            tables: [table, secondTable]
+        )
+        let viewModel = ExplorerViewModel(client: client)
+        await viewModel.loadProfiles()
+        viewModel.activeContext.select(profile: profile, loadDatabaseCatalog: false)
+        viewModel.startDatabaseSearch(refresh: false)
+
+        var isPresented = true
+        let chooser = DatabaseChooserView(
+            viewModel: viewModel,
+            isPresented: Binding(
+                get: { isPresented },
+                set: { isPresented = $0 }
+            )
+        )
+        let (window, host) = makeWindow(chooser)
+        defer { window.orderOut(nil) }
+        try focus(accessibilityID: "database-search", in: host, window: window)
+
+        try sendKey(.down, to: window)
+        try sendKey(.down, to: window)
+        try sendKey(.up, to: window)
+        try sendKey(.return, to: window)
+        XCTAssertEqual(viewModel.selectedDatabase, database, "Up must move the preview back one row")
+    }
+
     func testTableSearchDownThenReturnPreviewsBeforeOpening() async throws {
         let viewModel = try await makeTableViewModel()
         let (window, host) = makeWindow(NativeShellView(viewModel: viewModel))
@@ -66,6 +126,31 @@ final class NativeKeyboardSmokeTests: XCTestCase {
 
         try sendKey(.return, to: window)
         XCTAssertEqual(viewModel.selectedTable, table)
+    }
+
+    func testTableSearchRepeatedDownWalksTheListBeforeReturn() async throws {
+        let viewModel = try await makeTableViewModel()
+        let (window, host) = makeWindow(NativeShellView(viewModel: viewModel))
+        defer { window.orderOut(nil) }
+        try focus(accessibilityID: "table-search", in: host, window: window)
+
+        try sendKey(.down, to: window)
+        try sendKey(.down, to: window)
+        try sendKey(.return, to: window)
+        XCTAssertEqual(viewModel.selectedTable, secondTable, "Second Down must advance the preview")
+    }
+
+    func testTableSearchUpArrowWalksBackBeforeReturn() async throws {
+        let viewModel = try await makeTableViewModel()
+        let (window, host) = makeWindow(NativeShellView(viewModel: viewModel))
+        defer { window.orderOut(nil) }
+        try focus(accessibilityID: "table-search", in: host, window: window)
+
+        try sendKey(.down, to: window)
+        try sendKey(.down, to: window)
+        try sendKey(.up, to: window)
+        try sendKey(.return, to: window)
+        XCTAssertEqual(viewModel.selectedTable, table, "Up must move the preview back one row")
     }
 
     func testConnectionListDownThenReturnPreviewsBeforeActivating() async throws {

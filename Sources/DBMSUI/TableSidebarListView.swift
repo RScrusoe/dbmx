@@ -51,9 +51,7 @@ struct TableSidebarListInputs: Equatable {
 /// the main-actor-bound callbacks run.
 struct TableSidebarListView: View, Equatable {
     let inputs: TableSidebarListInputs
-    var focusedTableRegion: FocusState<TableSidebarFocus?>.Binding
     let onSelect: @MainActor (ExplorerTable) -> Void
-    let onCommitHighlighted: @MainActor () -> Void
     let onCopyTableName: @MainActor (ExplorerTable) -> Void
     let onCopyCreateTableSQL: @MainActor (ExplorerTable) -> Void
     let onBeginCompleteExport: @MainActor (ExplorerTable, CompleteTableExportFormat) -> Void
@@ -117,13 +115,6 @@ struct TableSidebarListView: View, Equatable {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(.clear)
-        .focusable()
-        .focused(focusedTableRegion, equals: .list)
-        .onKeyPress(.return) {
-            guard inputs.isListFocused else { return .ignored }
-            onCommitHighlighted()
-            return .handled
-        }
         .accessibilityIdentifier("table-list")
     }
 
