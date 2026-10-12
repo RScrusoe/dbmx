@@ -65,14 +65,17 @@ public enum TableExportError: LocalizedError, Sendable, Equatable {
 /// `ExplorerTableSnapshot` still works for fixtures, but live pages no longer
 /// need to infer numbers or NULL from display text during export.
 public enum TableRowExporter {
+    /// `columnIndexes` limits the export to those snapshot columns, kept in
+    /// table order. Nil exports every column; an empty set exports none and throws.
     public static func render(
         snapshot: ExplorerTableSnapshot,
         selectedRows: IndexSet,
         format: TableExportFormat,
-        options: TableExportOptions = .init()
+        options: TableExportOptions = .init(),
+        columnIndexes: IndexSet? = nil
     ) throws -> String {
         let rows = try selectedRowsInBounds(snapshot: snapshot, selectedRows: selectedRows)
-        let columns = exportColumns(snapshot: snapshot, options: options)
+        let columns = exportColumns(snapshot: snapshot, options: options, columnIndexes: columnIndexes)
         guard !columns.isEmpty else { throw TableExportError.noColumnsAfterPrimaryKeyExclusion }
 
         switch format {
@@ -103,9 +106,11 @@ public enum TableRowExporter {
 
     private static func exportColumns(
         snapshot: ExplorerTableSnapshot,
-        options: TableExportOptions
+        options: TableExportOptions,
+        columnIndexes: IndexSet? = nil
     ) -> [(index: Int, column: ExplorerColumn)] {
         snapshot.columns.enumerated().compactMap { index, column in
+            guard columnIndexes?.contains(index) ?? true else { return nil }
             guard options.includeAutoIncrementPrimaryKey || !column.isPrimaryKey else { return nil }
             return (index, column)
         }

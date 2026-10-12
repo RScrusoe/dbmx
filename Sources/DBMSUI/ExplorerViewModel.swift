@@ -354,11 +354,15 @@ public final class ExplorerContextViewModel: ObservableObject, Identifiable {
         return true
     }
 
+    /// Looks up a table by name in the loaded catalog without selecting it.
+    func loadedTable(named name: String) -> ExplorerTable? {
+        guard case let .loaded(tables) = tablesState else { return nil }
+        return tables.first(where: { $0.name == name })
+    }
+
     /// Remembers a restored table by name once its catalog has loaded.
     func selectTable(named name: String) -> ExplorerTable? {
-        guard case let .loaded(tables) = tablesState,
-              let table = tables.first(where: { $0.name == name })
-        else { return nil }
+        guard let table = loadedTable(named: name) else { return nil }
         rememberSelectedTable(table)
         return table
     }
@@ -578,6 +582,9 @@ public final class ExplorerViewModel: ObservableObject {
     /// feedback instead of flashing for a single runloop.
     static let refreshStripMinimumDuration: TimeInterval = 0.35
     private var overviewTask: Task<Void, Never>?
+    /// Pending same-named table reopen after a database switch. Any other browse
+    /// change cancels it so a stale reopen never overrides a newer choice.
+    private var tableReopenTask: Task<Void, Never>?
     private var overviewInFlightTable: ExplorerTable?
     private var preferenceWriteTask: Task<Void, Never>?
     /// Armed by explicit Apply/Clear/sort actions. Lands only when the kicked-off
@@ -1285,6 +1292,7 @@ public final class ExplorerViewModel: ObservableObject {
         // normal debugging need (diff two tables side by side, keep a stable
         // reference while drilling elsewhere); use ⌘D to duplicate instead
         // when the table and session should carry over.
+        let outgoingTableName = selectedTable?.name
         resetActiveBrowse()
         let previousDatabase = activeContext.selectedDatabase
         activeContext.select(database: database)
@@ -1293,6 +1301,33 @@ public final class ExplorerViewModel: ObservableObject {
         }
         scheduleSessionSave()
         Self.logger.notice("context_stage database_selected")
+        if let outgoingTableName,
+           let previousDatabase,
+           previousDatabase != database,
+           previousDatabase.profileID == database.profileID
+        {
+            reopenTable(named: outgoingTableName, in: database)
+        }
+    }
+
+    /// Reopens the outgoing table in a sibling database of the same cluster when
+    /// that database has a table with the same name. The new catalog may still be
+    /// loading, so the lookup waits for it. `select(table:)` is the normal open
+    /// path, so the table opens as if it were picked from the sidebar, with no
+    /// outgoing filters or sort carried over.
+    private func reopenTable(named tableName: String, in database: ExplorerDatabase) {
+        let context = activeContext
+        tableReopenTask?.cancel()
+        tableReopenTask = Task { [weak self] in
+            await context.waitForTableCatalog()
+            guard let self,
+                  !Task.isCancelled,
+                  self.activeContextID == context.id,
+                  context.selectedDatabase == database,
+                  let table = context.loadedTable(named: tableName)
+            else { return }
+            self.select(table: table)
+        }
     }
     public func loadTables(in database: ExplorerDatabase, refresh: Bool) {
         if refresh { Self.logger.notice("table_catalog_refresh") }
@@ -1300,6 +1335,8 @@ public final class ExplorerViewModel: ObservableObject {
     }
     public func select(table: ExplorerTable) {
         guard selectedDatabase == nil || table.database == selectedDatabase else { return }
+        // An explicit pick wins over a reopen still waiting on its catalog.
+        tableReopenTask?.cancel()
         if selectedTable != table {
             resetBrowseControls()
             // Before the assignment, so the outgoing table's cadence is dropped
@@ -4097,6 +4134,7 @@ public final class ExplorerViewModel: ObservableObject {
     private func resetActiveBrowse(preservingTableState: Bool = false) {
         pageTask?.cancel()
         overviewTask?.cancel()
+        tableReopenTask?.cancel()
         cellUpdateGeneration &+= 1
         cellEditState = .idle
         refreshStripGeneration &+= 1

@@ -362,6 +362,9 @@ public struct NativeShellView: View {
     @StateObject private var viewModel: ExplorerViewModel
     @State private var isDatabaseChooserPresented = false
     @State private var selectedRowIndexes = IndexSet()
+    /// Table-level, not page-local: it survives paging, refresh, and sorting,
+    /// and clears only when the tab or the table changes.
+    @State private var columnSelection = GridColumnSelection()
     @State private var browseContainerWidth: CGFloat = 0
     @State private var tableDetailMode: TableDetailMode = .browse
     /// Query editor draft, owned here because the Query destination is torn
@@ -552,10 +555,12 @@ public struct NativeShellView: View {
             // never suspends the foreground tab's refresh.
             isDatabaseChooserPresented = false
             selectedRowIndexes.removeAll()
+            clearColumnSelection()
             viewModel.isCellEditorPresentedForAutoRefresh = cellInspectors[viewModel.activeContextID] != nil
         }
         .onChange(of: viewModel.selectedTable) { _, newTable in
             selectedRowIndexes.removeAll()
+            clearColumnSelection()
             tableDetailMode = .browse
             // A table switch in the active tab discards that tab's inspector
             // as stale. Other tabs keep theirs. On a tab switch both the
@@ -1402,6 +1407,12 @@ public struct NativeShellView: View {
     /// Skipped when already empty so the swap costs no extra body evaluation.
     private func clearGridSelection() {
         if !selectedRowIndexes.isEmpty { selectedRowIndexes.removeAll() }
+        clearColumnSelection()
+    }
+
+    /// Skipped when already empty for the same reason as `clearGridSelection`.
+    private func clearColumnSelection() {
+        if !columnSelection.isEmpty { columnSelection = GridColumnSelection() }
     }
 
     private var keyboardTables: [ExplorerTable] {
@@ -1795,7 +1806,9 @@ public struct NativeShellView: View {
                             scrollToRow: findScrollTarget,
                             scrollGeneration: gridFindScrollGeneration,
                             renderedTextMemo: gridRenderedMemo,
-                            renderSignature: plansSignature
+                            renderSignature: plansSignature,
+                            selectedColumns: columnSelection,
+                            onColumnSelectionChange: { columnSelection = $0 }
                         )
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .accessibilityIdentifier("live-table-grid")
@@ -2431,14 +2444,19 @@ public struct NativeShellView: View {
             Divider()
             completeTableExportSection(for: snapshot.table)
         } label: {
-            Label(
-                selectedRowIndexes.isEmpty ? "Export" : "Export (\(selectedRowIndexes.count))",
-                systemImage: "square.and.arrow.up"
-            )
+            Label(exportMenuTitle, systemImage: "square.and.arrow.up")
         }
         .menuStyle(.borderedButton)
         .accessibilityIdentifier("table-export-menu")
         .help("Export selected rows or the full table")
+    }
+
+    private var exportMenuTitle: String {
+        guard !selectedRowIndexes.isEmpty else { return "Export" }
+        guard let columnIndexes = columnSelection.exportColumnIndexes else {
+            return "Export (\(selectedRowIndexes.count))"
+        }
+        return "Export (\(selectedRowIndexes.count) rows, \(columnIndexes.count) cols)"
     }
 
     @ViewBuilder
@@ -2527,36 +2545,40 @@ public struct NativeShellView: View {
         selectedRows: IndexSet
     ) -> NSMenu? {
         guard !selectedRows.isEmpty else { return nil }
+        let columnIndexes = columnSelection.exportColumnIndexes
         let menu = NSMenu(title: "Export selected rows")
         menu.autoenablesItems = false
-        let heading = NSMenuItem(title: "Export \(selectedRows.count) selected row\(selectedRows.count == 1 ? "" : "s")", action: nil, keyEquivalent: "")
+        let rowTitle = "\(selectedRows.count) selected row\(selectedRows.count == 1 ? "" : "s")"
+        let headingTitle = columnIndexes.map { "Export \(rowTitle) × \($0.count) column\($0.count == 1 ? "" : "s")" }
+            ?? "Export \(rowTitle)"
+        let heading = NSMenuItem(title: headingTitle, action: nil, keyEquivalent: "")
         heading.isEnabled = false
         menu.addItem(heading)
         menu.addItem(.separator())
         addExportMenuItem(to: menu, title: "Copy as JSON") {
-            self.performExport(snapshot: snapshot, selectedRows: selectedRows, format: .json, includePrimaryKey: true, saveToFile: false)
+            self.performExport(snapshot: snapshot, selectedRows: selectedRows, columnIndexes: columnIndexes, format: .json, includePrimaryKey: true, saveToFile: false)
         }
         addExportMenuItem(to: menu, title: "Copy as CSV") {
-            self.performExport(snapshot: snapshot, selectedRows: selectedRows, format: .csv, includePrimaryKey: true, saveToFile: false)
+            self.performExport(snapshot: snapshot, selectedRows: selectedRows, columnIndexes: columnIndexes, format: .csv, includePrimaryKey: true, saveToFile: false)
         }
         addExportMenuItem(to: menu, title: "Copy as INSERT SQL") {
-            self.performExport(snapshot: snapshot, selectedRows: selectedRows, format: .insertSQL, includePrimaryKey: true, saveToFile: false)
+            self.performExport(snapshot: snapshot, selectedRows: selectedRows, columnIndexes: columnIndexes, format: .insertSQL, includePrimaryKey: true, saveToFile: false)
         }
         addExportMenuItem(to: menu, title: "Copy as INSERT SQL (omit primary-key columns)") {
-            self.performExport(snapshot: snapshot, selectedRows: selectedRows, format: .insertSQL, includePrimaryKey: false, saveToFile: false)
+            self.performExport(snapshot: snapshot, selectedRows: selectedRows, columnIndexes: columnIndexes, format: .insertSQL, includePrimaryKey: false, saveToFile: false)
         }
         menu.addItem(.separator())
         addExportMenuItem(to: menu, title: "Export JSON…") {
-            self.performExport(snapshot: snapshot, selectedRows: selectedRows, format: .json, includePrimaryKey: true, saveToFile: true)
+            self.performExport(snapshot: snapshot, selectedRows: selectedRows, columnIndexes: columnIndexes, format: .json, includePrimaryKey: true, saveToFile: true)
         }
         addExportMenuItem(to: menu, title: "Export CSV…") {
-            self.performExport(snapshot: snapshot, selectedRows: selectedRows, format: .csv, includePrimaryKey: true, saveToFile: true)
+            self.performExport(snapshot: snapshot, selectedRows: selectedRows, columnIndexes: columnIndexes, format: .csv, includePrimaryKey: true, saveToFile: true)
         }
         addExportMenuItem(to: menu, title: "Export INSERT SQL…") {
-            self.performExport(snapshot: snapshot, selectedRows: selectedRows, format: .insertSQL, includePrimaryKey: true, saveToFile: true)
+            self.performExport(snapshot: snapshot, selectedRows: selectedRows, columnIndexes: columnIndexes, format: .insertSQL, includePrimaryKey: true, saveToFile: true)
         }
         addExportMenuItem(to: menu, title: "Export INSERT SQL (omit primary-key columns)…") {
-            self.performExport(snapshot: snapshot, selectedRows: selectedRows, format: .insertSQL, includePrimaryKey: false, saveToFile: true)
+            self.performExport(snapshot: snapshot, selectedRows: selectedRows, columnIndexes: columnIndexes, format: .insertSQL, includePrimaryKey: false, saveToFile: true)
         }
         return menu
     }
@@ -2586,6 +2608,17 @@ public struct NativeShellView: View {
         menu.addItem(.separator())
         addMenuItem(to: menu, title: "Clear Sort", enabled: isSortedColumn) {
             self.viewModel.clearSort()
+        }
+        menu.addItem(.separator())
+        addMenuItem(
+            to: menu,
+            title: "Select Column",
+            state: columnSelection.indexes.contains(columnIndex) ? .on : .off
+        ) {
+            self.columnSelection = self.columnSelection.applying(.replace, to: columnIndex)
+        }
+        addMenuItem(to: menu, title: "Clear Column Selection", enabled: !columnSelection.isEmpty) {
+            self.clearColumnSelection()
         }
         menu.addItem(.separator())
         addMenuItem(to: menu, title: "Copy Column Name") {
@@ -2817,6 +2850,7 @@ public struct NativeShellView: View {
         performExport(
             snapshot: snapshot,
             selectedRows: selectedRowIndexes,
+            columnIndexes: columnSelection.exportColumnIndexes,
             format: format,
             includePrimaryKey: includePrimaryKey,
             saveToFile: saveToFile
@@ -2827,6 +2861,7 @@ public struct NativeShellView: View {
     private func performExport(
         snapshot: ExplorerTableSnapshot,
         selectedRows: IndexSet,
+        columnIndexes: IndexSet?,
         format: TableExportFormat,
         includePrimaryKey: Bool,
         saveToFile: Bool
@@ -2836,7 +2871,8 @@ public struct NativeShellView: View {
                 snapshot: snapshot,
                 selectedRows: selectedRows,
                 format: format,
-                options: TableExportOptions(includeAutoIncrementPrimaryKey: includePrimaryKey)
+                options: TableExportOptions(includeAutoIncrementPrimaryKey: includePrimaryKey),
+                columnIndexes: columnIndexes
             )
             if saveToFile {
                 saveExport(content: content, snapshot: snapshot, format: format)

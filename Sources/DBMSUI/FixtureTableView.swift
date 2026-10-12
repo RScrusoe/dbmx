@@ -46,6 +46,11 @@ public struct TableGridView: NSViewRepresentable {
     /// Must change whenever the override's output for identical cells may
     /// change; the memo treats a mismatch as a miss.
     public let renderSignature: String
+    /// Header column picks. Drives the header/cell tint and the clipboard scope.
+    public let selectedColumns: GridColumnSelection
+    /// Nil disables column selection, so header ⌘/⇧-clicks fall through to the
+    /// existing header menu. Query results use this to stay unchanged.
+    public let onColumnSelectionChange: (@MainActor (GridColumnSelection) -> Void)?
 
     public init(
         snapshot: TableGridSnapshot,
@@ -66,7 +71,9 @@ public struct TableGridView: NSViewRepresentable {
         scrollGeneration: Int = 0,
         widthStore: GridColumnWidthStore = .shared,
         renderedTextMemo: GridRenderedTextMemo? = nil,
-        renderSignature: String = ""
+        renderSignature: String = "",
+        selectedColumns: GridColumnSelection = GridColumnSelection(),
+        onColumnSelectionChange: (@MainActor (GridColumnSelection) -> Void)? = nil
     ) {
         self.snapshot = snapshot
         self.sortColumn = sortColumn
@@ -87,6 +94,8 @@ public struct TableGridView: NSViewRepresentable {
         self.widthStore = widthStore
         self.renderedTextMemo = renderedTextMemo
         self.renderSignature = renderSignature
+        self.selectedColumns = selectedColumns
+        self.onColumnSelectionChange = onColumnSelectionChange
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -106,7 +115,9 @@ public struct TableGridView: NSViewRepresentable {
             displayGeneration: displayGeneration,
             widthStore: widthStore,
             renderedTextMemo: renderedTextMemo,
-            renderSignature: renderSignature
+            renderSignature: renderSignature,
+            selectedColumns: selectedColumns,
+            onColumnSelectionChange: onColumnSelectionChange
         )
     }
 
@@ -201,6 +212,8 @@ public struct TableGridView: NSViewRepresentable {
             scrollGeneration: scrollGeneration,
             renderedTextMemo: renderedTextMemo,
             renderSignature: renderSignature,
+            selectedColumns: selectedColumns,
+            onColumnSelectionChange: onColumnSelectionChange,
             tableView: tableView
         )
     }
@@ -269,6 +282,8 @@ public struct TableGridView: NSViewRepresentable {
         private var widthStore: GridColumnWidthStore
         private var renderedTextMemo: GridRenderedTextMemo?
         private var renderSignature: String
+        private var columnSelection: GridColumnSelection
+        private var onColumnSelectionChange: (@MainActor (GridColumnSelection) -> Void)?
         /// Page identity the column widths were last measured for. Returning
         /// to a cached page with the same key and no more rows skips the
         /// NSString re-measure entirely; manual resizes stay in the store.
@@ -327,7 +342,9 @@ public struct TableGridView: NSViewRepresentable {
             scrollGeneration: Int = 0,
             widthStore: GridColumnWidthStore = .shared,
             renderedTextMemo: GridRenderedTextMemo? = nil,
-            renderSignature: String = ""
+            renderSignature: String = "",
+            selectedColumns: GridColumnSelection = GridColumnSelection(),
+            onColumnSelectionChange: (@MainActor (GridColumnSelection) -> Void)? = nil
         ) {
             self.snapshot = snapshot
             self.sortColumn = sortColumn
@@ -337,6 +354,8 @@ public struct TableGridView: NSViewRepresentable {
             self.onSelectionChange = onSelectionChange
             self.onContextMenu = onContextMenu
             self.selectedRows = selectedRows
+            self.columnSelection = selectedColumns
+            self.onColumnSelectionChange = onColumnSelectionChange
             self.onCellDoubleClick = onCellDoubleClick
             self.onCellContextMenu = onCellContextMenu
             self.diff = diff
@@ -397,6 +416,7 @@ public struct TableGridView: NSViewRepresentable {
             textField.isEditable = false
             textField.isSelectable = false
             textField.stringValue = displayText
+            gridCell.showsColumnSelection = columnSelection.indexes.contains(columnIndex)
             // Refresh highlighting is purely visual. New rows get a green row
             // tint; changed cells highlight only the affected cell. The flag
             // tracks whether this reused view already carries the highlight so
@@ -689,12 +709,35 @@ public struct TableGridView: NSViewRepresentable {
         public func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
             guard
                 let index = tableView.tableColumns.firstIndex(of: tableColumn),
-                snapshot.columns.indices.contains(index),
+                snapshot.columns.indices.contains(index)
+            else { return }
+            if
+                let onColumnSelectionChange,
+                let gesture = GridColumnSelection.gesture(for: NSApp.currentEvent?.modifierFlags ?? [])
+            {
+                onColumnSelectionChange(columnSelection.applying(gesture, to: index))
+                return
+            }
+            guard
                 let menu = onHeaderMenu(snapshot.columns[index].name),
                 let headerView = tableView.headerView,
                 let event = NSApp.currentEvent
             else { return }
             NSMenu.popUpContextMenu(menu, with: event, for: headerView)
+        }
+
+        /// Column tint is presentation only. A change repaints the header and
+        /// the cells AppKit already shows; no text is re-rendered or refetched.
+        /// Cells scrolled in later pick up their state in `viewFor`.
+        private func applyColumnSelectionAppearance(on tableView: NSTableView) {
+            (tableView.headerView as? GridHeaderView)?.selectedColumnIndexes = columnSelection.indexes
+            let visibleRows = tableView.rows(in: tableView.visibleRect)
+            for row in visibleRows.location..<NSMaxRange(visibleRows) {
+                for column in tableView.tableColumns.indices {
+                    let cell = tableView.view(atColumn: column, row: row, makeIfNecessary: false) as? TableGridCellView
+                    cell?.showsColumnSelection = columnSelection.indexes.contains(column)
+                }
+            }
         }
 
         func activateCell(row: Int, column: Int) {
@@ -817,6 +860,8 @@ public struct TableGridView: NSViewRepresentable {
             scrollGeneration: Int = 0,
             renderedTextMemo: GridRenderedTextMemo? = nil,
             renderSignature: String = "",
+            selectedColumns: GridColumnSelection = GridColumnSelection(),
+            onColumnSelectionChange: (@MainActor (GridColumnSelection) -> Void)? = nil,
             tableView: NSTableView
         ) {
             let snapshotChanged = !snapshot.isSameRenderedPage(as: self.snapshot)
@@ -861,6 +906,12 @@ public struct TableGridView: NSViewRepresentable {
             self.onSelectionChange = onSelectionChange
             self.onContextMenu = onContextMenu
             self.selectedRows = selectedRows
+            let columnSelectionChanged = selectedColumns != columnSelection
+            columnSelection = selectedColumns
+            self.onColumnSelectionChange = onColumnSelectionChange
+            if columnSelectionChanged || snapshotChanged {
+                applyColumnSelectionAppearance(on: tableView)
+            }
             self.onCellDoubleClick = onCellDoubleClick
             self.onCellContextMenu = onCellContextMenu
             self.diff = diff
@@ -929,7 +980,11 @@ public struct TableGridView: NSViewRepresentable {
                 NSSound.beep()
                 return
             }
-            let csv = TableGridClipboard.csv(snapshot: snapshot, selectedRows: selectedRows)
+            let csv = TableGridClipboard.csv(
+                snapshot: snapshot,
+                selectedRows: selectedRows,
+                columnIndexes: columnSelection.exportColumnIndexes
+            )
             guard !csv.isEmpty else {
                 NSSound.beep()
                 return
@@ -974,6 +1029,18 @@ final class TableGridCellView: NSTableCellView {
     let gridTextField = NSTextField(labelWithString: "")
     var onDoubleClick: (() -> Void)?
     var showsDiffHighlight = false
+    /// Painted here rather than on the layer: the layer background already
+    /// carries the refresh-diff wash, and the two must stack, not overwrite.
+    var showsColumnSelection = false {
+        didSet {
+            guard showsColumnSelection != oldValue else { return }
+            needsDisplay = true
+        }
+    }
+    private static let columnSelectionFill = Theme.nsAdaptive(
+        light: NSColor(srgbRed: 0.05, green: 0.47, blue: 0.55, alpha: 0.10),
+        dark: NSColor(srgbRed: 0.29, green: 0.79, blue: 0.86, alpha: 0.12)
+    )
 
     init(identifier: NSUserInterfaceItemIdentifier) {
         super.init(frame: .zero)
@@ -1001,6 +1068,13 @@ final class TableGridCellView: NSTableCellView {
     }
 
     private static let horizontalInset: CGFloat = 9
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard showsColumnSelection else { return }
+        Self.columnSelectionFill.setFill()
+        dirtyRect.fill()
+    }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
@@ -1102,6 +1176,28 @@ public enum GridHeaderTitles {
 final class GridHeaderView: NSTableHeaderView {
     var contextMenuHandler: (@MainActor (NSEvent, NSTableView) -> NSMenu?)?
     var dividerDoubleClickHandler: (@MainActor (Int) -> Void)?
+    var selectedColumnIndexes = IndexSet() {
+        didSet {
+            guard selectedColumnIndexes != oldValue else { return }
+            needsDisplay = true
+        }
+    }
+    private static let selectedColumnFill = Theme.nsAdaptive(
+        light: NSColor(srgbRed: 0.05, green: 0.47, blue: 0.55, alpha: 0.22),
+        dark: NSColor(srgbRed: 0.29, green: 0.79, blue: 0.86, alpha: 0.24)
+    )
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard !selectedColumnIndexes.isEmpty, let tableView = superview as? NSTableView else { return }
+        Self.selectedColumnFill.setFill()
+        for index in selectedColumnIndexes where tableView.tableColumns.indices.contains(index) {
+            let rect = headerRect(ofColumn: index)
+            if rect.intersects(dirtyRect) {
+                rect.fill()
+            }
+        }
+    }
 
     override func menu(for event: NSEvent) -> NSMenu? {
         if let handler = contextMenuHandler, let tableView = superview as? NSTableView {
@@ -1131,16 +1227,19 @@ final class GridHeaderView: NSTableHeaderView {
 /// The grid receives an immutable page, so copying never performs another
 /// database request and never depends on which cell views AppKit virtualized.
 enum TableGridClipboard {
-    static func csv(snapshot: TableGridSnapshot, selectedRows: IndexSet) -> String {
+    /// Nil copies every column; a set limits both the header and the rows to
+    /// those snapshot columns, in table order.
+    static func csv(snapshot: TableGridSnapshot, selectedRows: IndexSet, columnIndexes: IndexSet? = nil) -> String {
         let validRows = selectedRows.compactMap { index -> [ExplorerTableCell]? in
             guard snapshot.cells.indices.contains(index) else { return nil }
             return snapshot.cells[index]
         }
-        guard !validRows.isEmpty, !snapshot.columns.isEmpty else { return "" }
+        let columns = snapshot.columns.indices.filter { columnIndexes?.contains($0) ?? true }
+        guard !validRows.isEmpty, !columns.isEmpty else { return "" }
 
-        var lines = [snapshot.columns.map { csvField($0.name) }.joined(separator: ",")]
+        var lines = [columns.map { csvField(snapshot.columns[$0].name) }.joined(separator: ",")]
         lines.append(contentsOf: validRows.map { row in
-            snapshot.columns.indices.map { index in
+            columns.map { index in
                 csvField(cell: row[index])
             }
             .joined(separator: ",")
