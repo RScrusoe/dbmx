@@ -134,10 +134,11 @@ public struct TableGridView: NSViewRepresentable {
         }
         let headerView = GridHeaderView()
         headerView.contextMenuHandler = { [weak coordinator = context.coordinator] event, tableView in
-            guard let coordinator else { return nil }
-            let point = tableView.convert(event.locationInWindow, from: nil)
-            let column = tableView.column(at: point)
-            return coordinator.headerContextMenuForColumn(column)
+            guard let coordinator, let header = tableView.headerView else { return nil }
+            // The table's column lookup only covers its body; a point in the
+            // header resolves to no column there, so ask the header itself.
+            let point = header.convert(event.locationInWindow, from: nil)
+            return coordinator.headerContextMenuForColumn(header.column(at: point))
         }
         headerView.dividerDoubleClickHandler = { [weak tableView, weak coordinator = context.coordinator] index in
             guard let tableView, let coordinator else { return }
@@ -1073,7 +1074,9 @@ final class TableGridCellView: NSTableCellView {
         super.draw(dirtyRect)
         guard showsColumnSelection else { return }
         Self.columnSelectionFill.setFill()
-        dirtyRect.fill()
+        // The fill is confined to this cell; a dirty rect that spans the row
+        // would otherwise tint every column the row shows.
+        dirtyRect.intersection(bounds).fill()
     }
 
     @available(*, unavailable)
@@ -1189,7 +1192,9 @@ final class GridHeaderView: NSTableHeaderView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        guard !selectedColumnIndexes.isEmpty, let tableView = superview as? NSTableView else { return }
+        // The header lives in the scroll view's header clip view, so its
+        // superview is never the table; `tableView` is the owning table.
+        guard !selectedColumnIndexes.isEmpty, let tableView else { return }
         Self.selectedColumnFill.setFill()
         for index in selectedColumnIndexes where tableView.tableColumns.indices.contains(index) {
             let rect = headerRect(ofColumn: index)
@@ -1200,7 +1205,7 @@ final class GridHeaderView: NSTableHeaderView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        if let handler = contextMenuHandler, let tableView = superview as? NSTableView {
+        if let handler = contextMenuHandler, let tableView {
             if let menu = handler(event, tableView) {
                 return menu
             }
