@@ -1884,29 +1884,37 @@ public struct NativeShellView: View {
                 }
             }
         case .loading:
-            ContentUnavailableView {
-                Label("Loading table…", systemImage: "tablecells")
-            } description: {
-                if let startedAt = viewModel.tableLoadStartedAt {
-                    TimelineView(.periodic(from: .now, by: 0.5)) { context in
-                        Text(slowLoadDescription(since: startedAt, now: context.date))
+            VStack(spacing: 0) {
+                // The filters in flight stay visible so the user can judge
+                // whether a slow query is still worth waiting for. Editing is
+                // disabled because the column list only arrives with the rows.
+                tableLoadingFilterBar
+                Divider()
+                ContentUnavailableView {
+                    Label("Loading table…", systemImage: "tablecells")
+                } description: {
+                    if let startedAt = viewModel.tableLoadStartedAt {
+                        TimelineView(.periodic(from: .now, by: 0.5)) { context in
+                            Text(slowLoadDescription(since: startedAt, now: context.date))
+                        }
+                    } else {
+                        Text("This query is still running.")
                     }
-                } else {
-                    Text("This query is still running.")
-                }
-            } actions: {
-                Button("Cancel") { viewModel.cancelTableLoad() }
-                    .keyboardShortcut(.cancelAction)
-                    .accessibilityIdentifier("cancel-table-load")
-                if viewModel.tableLoadStartedAt != nil {
-                    TimelineView(.periodic(from: .now, by: 0.5)) { context in
-                        if let startedAt = viewModel.tableLoadStartedAt,
-                           context.date.timeIntervalSince(startedAt) >= ExplorerViewModel.slowLoadEscapeDelay {
-                            Button("Stop and load without filters") { viewModel.cancelAndLoadWithoutFilters() }
-                                .accessibilityIdentifier("load-without-filters")
+                } actions: {
+                    Button("Cancel") { viewModel.cancelTableLoad() }
+                        .keyboardShortcut(.cancelAction)
+                        .accessibilityIdentifier("cancel-table-load")
+                    if viewModel.tableLoadStartedAt != nil {
+                        TimelineView(.periodic(from: .now, by: 0.5)) { context in
+                            if let startedAt = viewModel.tableLoadStartedAt,
+                               context.date.timeIntervalSince(startedAt) >= ExplorerViewModel.slowLoadEscapeDelay {
+                                Button("Stop and load without filters") { viewModel.cancelAndLoadWithoutFilters() }
+                                    .accessibilityIdentifier("load-without-filters")
+                            }
                         }
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .accessibilityIdentifier("loading-table")
         case .empty:
@@ -1982,6 +1990,18 @@ public struct NativeShellView: View {
         case .empty:
             ContentUnavailableView("No overview metadata", systemImage: "info.circle")
         }
+    }
+
+    private var tableLoadingFilterBar: some View {
+        TableFilterBar(
+            viewModel: viewModel,
+            columns: [],
+            isCellInspectorPresented: activeCellInspector != nil,
+            isGridFindVisible: gridFindVisible
+        )
+            .disabled(true)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
     }
 
     private func tableToolbar(snapshot: ExplorerTableSnapshot, findMatches: [GridFindMatch]) -> some View {
@@ -3203,29 +3223,45 @@ private struct FilterRowView: View {
         .accessibilityLabel(enableLabel)
     }
 
+    /// Without a column list (table still loading) a picker would show a blank
+    /// selection, so the saved column is shown as plain text instead.
+    @ViewBuilder
     private var columnPicker: some View {
-        Picker("Column", selection: Binding(
-            get: { row.column },
-            set: { viewModel.setFilterRowColumn(row.id, column: $0) }
-        )) {
-            Text("Column").tag("")
-            ForEach(columns) { column in Text(column.name).tag(column.name) }
+        if columns.isEmpty {
+            Text(row.column.isEmpty ? "Column" : row.column)
+                .lineLimit(1)
+                .frame(minWidth: 130, maxWidth: 200, alignment: .leading)
+        } else {
+            Picker("Column", selection: Binding(
+                get: { row.column },
+                set: { viewModel.setFilterRowColumn(row.id, column: $0) }
+            )) {
+                Text("Column").tag("")
+                ForEach(columns) { column in Text(column.name).tag(column.name) }
+            }
+            .labelsHidden()
+            .frame(minWidth: 130, maxWidth: 200)
         }
-        .labelsHidden()
-        .frame(minWidth: 130, maxWidth: 200)
     }
 
+    @ViewBuilder
     private var operatorPicker: some View {
-        Picker("Operator", selection: Binding(
-            get: { row.operator },
-            set: { viewModel.setFilterRowOperator(row.id, operator: $0) }
-        )) {
-            ForEach(operators) { operation in
-                Text(operation.displayName).tag(operation)
+        if columns.isEmpty {
+            Text(row.operator.displayName)
+                .lineLimit(1)
+                .frame(minWidth: 135, maxWidth: 190, alignment: .leading)
+        } else {
+            Picker("Operator", selection: Binding(
+                get: { row.operator },
+                set: { viewModel.setFilterRowOperator(row.id, operator: $0) }
+            )) {
+                ForEach(operators) { operation in
+                    Text(operation.displayName).tag(operation)
+                }
             }
+            .labelsHidden()
+            .frame(minWidth: 135, maxWidth: 190)
         }
-        .labelsHidden()
-        .frame(minWidth: 135, maxWidth: 190)
     }
 
     @ViewBuilder

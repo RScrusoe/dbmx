@@ -526,9 +526,13 @@ impl MySqlExplorer {
                 .query_timeout_secs
                 .unwrap_or(DEFAULT_QUERY_TIMEOUT_SECS),
         ));
+        // `connect_with` opens every `min_connections` connection serially
+        // before returning, so each extra warm connection delays the first
+        // page by a full handshake. One keeps a connection ready for the page
+        // that opens first; the pool grows on demand for concurrent queries.
         let pool_options = MySqlPoolOptions::new()
             .max_connections(4)
-            .min_connections(2)
+            .min_connections(1)
             .acquire_timeout(ACQUIRE_TIMEOUT)
             .test_before_acquire(false)
             .idle_timeout(Some(POOL_IDLE_TIMEOUT))
