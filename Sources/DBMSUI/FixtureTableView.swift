@@ -459,9 +459,11 @@ public struct TableGridView: NSViewRepresentable {
             // In-page find is highlight-only. Ranges are computed on the same
             // rendered text the cell shows, so timestamp display modes and
             // find highlighting always agree.
+            var hasFindHit = false
             if !findText.isEmpty {
                 let matchRanges = CellEditorSupport.findMatchNSRanges(in: displayText, query: findText)
-                if !matchRanges.isEmpty {
+                hasFindHit = !matchRanges.isEmpty
+                if hasFindHit {
                     let highlighted = NSMutableAttributedString(
                         string: displayText,
                         attributes: [
@@ -476,6 +478,7 @@ public struct TableGridView: NSViewRepresentable {
                     textField.attributedStringValue = highlighted
                 }
             }
+            gridCell.showsFindHit = hasFindHit
             gridCell.onDoubleClick = { [weak self] in
                 self?.activateCell(row: row, column: columnIndex)
             }
@@ -1038,6 +1041,15 @@ final class TableGridCellView: NSTableCellView {
             needsDisplay = true
         }
     }
+    /// Whole-cell wash for a find hit. Drawn here so it stays visible on a
+    /// selected row, where the navigated match's row is always selected.
+    var showsFindHit = false {
+        didSet {
+            guard showsFindHit != oldValue else { return }
+            needsDisplay = true
+        }
+    }
+    private static let findHitFill = NSColor.systemYellow.withAlphaComponent(0.35)
     private static let columnSelectionFill = Theme.nsAdaptive(
         light: NSColor(srgbRed: 0.05, green: 0.47, blue: 0.55, alpha: 0.10),
         dark: NSColor(srgbRed: 0.29, green: 0.79, blue: 0.86, alpha: 0.12)
@@ -1072,11 +1084,16 @@ final class TableGridCellView: NSTableCellView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
+        // The fills are confined to this cell; a dirty rect that spans the row
+        // would otherwise tint every column the row shows.
+        let cellRect = dirtyRect.intersection(bounds)
+        if showsFindHit {
+            Self.findHitFill.setFill()
+            cellRect.fill()
+        }
         guard showsColumnSelection else { return }
         Self.columnSelectionFill.setFill()
-        // The fill is confined to this cell; a dirty rect that spans the row
-        // would otherwise tint every column the row shows.
-        dirtyRect.intersection(bounds).fill()
+        cellRect.fill()
     }
 
     @available(*, unavailable)

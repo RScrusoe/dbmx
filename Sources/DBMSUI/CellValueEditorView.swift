@@ -457,6 +457,7 @@ private struct FindableCellTextView: NSViewRepresentable {
             parent.text = textView.string
             applySyntaxHighlighting()
             highlight(query: parent.query)
+            reportMatchCount()
         }
 
         /// The JSON editor is deliberately a plain text box: no syntax
@@ -475,23 +476,27 @@ private struct FindableCellTextView: NSViewRepresentable {
             let fullRange = NSRange(location: 0, length: storage.length)
             storage.beginEditing()
             storage.removeAttribute(.backgroundColor, range: fullRange)
-            if !ranges.isEmpty {
-                for range in ranges {
-                    storage.addAttribute(
-                        .backgroundColor,
-                        value: NSColor.systemYellow.withAlphaComponent(0.45),
-                        range: range
-                    )
-                }
+            storage.removeAttribute(.foregroundColor, range: fullRange)
+            // Dark text keeps matches legible on the brighter yellow wash.
+            for range in ranges {
+                storage.addAttribute(.backgroundColor, value: Self.matchBackground, range: range)
+                storage.addAttribute(.foregroundColor, value: NSColor.black, range: range)
             }
             storage.endEditing()
         }
+
+        private static let matchBackground = NSColor.systemYellow.withAlphaComponent(0.75)
 
         func reportMatchCount() {
             let count = highlightCache.matchRanges.count
             guard count != reportedMatchCount ?? -1 else { return }
             reportedMatchCount = count
-            parent.onMatchCountChange(count)
+            // Deferred out of the update pass: writing SwiftUI state from
+            // inside updateNSView is undefined behavior and dropped the count,
+            // leaving the label at "0 matches" beside live highlights.
+            DispatchQueue.main.async { [onMatchCountChange = parent.onMatchCountChange] in
+                onMatchCountChange(count)
+            }
         }
 
         func selectMatch(direction: CellFindDirection) {
