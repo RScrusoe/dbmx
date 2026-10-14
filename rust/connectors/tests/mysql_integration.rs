@@ -303,6 +303,14 @@ async fn connect_succeeds_with_valid_config() {
 
 #[tokio::test]
 #[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn connect_opens_exactly_one_warm_connection() {
+    let explorer = live_explorer().await;
+
+    assert_eq!(explorer.open_connection_count(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
 async fn connect_wrong_password_returns_categorized_error() {
     let bad_config = config_with(
         AccessMode::ReadOnly,

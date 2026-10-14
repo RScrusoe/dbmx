@@ -469,6 +469,14 @@ impl MySqlExplorer {
             .await
     }
 
+    /// Number of physical connections the pool currently holds, idle or in use.
+    /// Exposed so tests can pin the warm-connection floor that keeps first
+    /// paint from paying an extra handshake.
+    #[must_use]
+    pub fn open_connection_count(&self) -> u32 {
+        self.pool.size()
+    }
+
     /// Opens a pool using a caller-owned diagnostics recorder. The recorder is
     /// off by default; cloning this shared handle occurs only during pool
     /// construction, never per query.
