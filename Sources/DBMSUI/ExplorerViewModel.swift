@@ -3591,7 +3591,9 @@ public final class ExplorerViewModel: ObservableObject {
         sessionSaveTask?.cancel()
         sessionSaveTask = Task { [weak self, client] in
             try? await Task.sleep(nanoseconds: Self.sessionSaveDebounceNanoseconds)
-            guard !Task.isCancelled, let self else { return }
+            // Re-checked at fire time: a save scheduled before restore began
+            // must not capture a snapshot whose tables are still resolving.
+            guard !Task.isCancelled, let self, !self.isRestoringSession else { return }
             let session = self.currentSavedSession()
             guard session != self.lastPersistedSession else { return }
             self.lastPersistedSession = session
@@ -3629,8 +3631,11 @@ public final class ExplorerViewModel: ObservableObject {
         await quickConnectSaveTask?.value
         await recentVisitedSaveTask?.value
 
+        // Quitting mid-restore keeps the last complete snapshot on disk. The
+        // in-flight one has not resolved its saved tables yet, so writing it
+        // would drop them on the next launch.
         let session = currentSavedSession()
-        if session != lastPersistedSession {
+        if !isRestoringSession, session != lastPersistedSession {
             lastPersistedSession = session
             if let json = session.encodedJSON() {
                 try? await client.writeAppSetting(key: AppSettingKey.savedSession, value: json)

@@ -311,6 +311,41 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertNil(viewModel.selectedProfileID)
     }
 
+    func testQuittingMidRestoreKeepsSavedTablesOnDisk() async throws {
+        let gate = RestoreCatalogGate()
+        let (client, firstDatabase, firstTable, secondTable) = makeFixtures(tableCatalogGate: gate)
+        let savedJSON = savedSessionJSON(
+            tabs: [
+                SavedSessionTab(profileID: profile.id, databaseName: firstDatabase.name, tableName: firstTable.name),
+                SavedSessionTab(profileID: profile.id, databaseName: secondTable.database.name, tableName: secondTable.name),
+            ],
+            activeIndex: 1
+        )
+        client.seedSetting(AppSettingKey.savedSession, savedJSON)
+        let viewModel = ExplorerViewModel(client: client)
+
+        await viewModel.loadProfiles()
+        let restoreTask = Task { @MainActor in
+            await viewModel.restoreLastSessionIfEnabled()
+        }
+        _ = try await Self.waitUntil { () -> Bool? in
+            guard viewModel.contexts.count == 2,
+                  viewModel.contexts.allSatisfy({ $0.tablesState == .loading })
+            else { return nil }
+            return true
+        }
+
+        // Quit while the table catalogs are still loading. The in-flight
+        // snapshot has databases but no tables yet, so it must not replace the
+        // saved navigation.
+        await viewModel.flushPendingSaves()
+        XCTAssertEqual(client.storedSetting(AppSettingKey.savedSession), savedJSON)
+
+        await gate.open()
+        await restoreTask.value
+        XCTAssertEqual(viewModel.activeContext.selectedTable, secondTable)
+    }
+
     func testScheduleSessionSaveWritesDebouncedSnapshot() async throws {
         let (client, firstDatabase, firstTable, _) = makeFixtures()
         let viewModel = ExplorerViewModel(client: client)
