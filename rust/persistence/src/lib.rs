@@ -16,7 +16,7 @@ use thiserror::Error;
 pub const COMPONENT_NAME: &str = "persistence";
 
 /// Latest schema owned by this crate.
-pub const CURRENT_SCHEMA_VERSION: u32 = 13;
+pub const CURRENT_SCHEMA_VERSION: u32 = 14;
 pub const MAX_RECENT_DATABASES_PER_PROFILE: usize = 5;
 const MAX_RECENT_DATABASES_PER_PROFILE_SQL: i64 = 5;
 pub const MAX_RECENT_QUICK_CONNECTS: usize = 10;
@@ -88,6 +88,8 @@ pub enum PersistenceError {
     InvalidMigrationPlan,
     #[error("persistent state schema version {found} is newer than supported version {supported}")]
     UnsupportedSchema { found: u32, supported: u32 },
+    #[error("profile belongs to an unsupported database engine")]
+    UnsupportedProfileEngine,
     #[error("recent database is invalid")]
     InvalidRecentDatabase,
     #[error("recent quick connect is invalid")]
@@ -307,6 +309,14 @@ pub const APP_MIGRATIONS: &[Migration] = &[
                   ON usage_events(recorded_at);
               CREATE INDEX usage_events_kind_recorded_at
                   ON usage_events(event_kind, recorded_at);",
+    },
+    // Shared with the Rune branch: additive fields preserve shared state.
+    Migration {
+        version: 14,
+        name: "add engine and d1 account to connection profiles",
+        sql: "ALTER TABLE connection_profiles ADD COLUMN engine TEXT NOT NULL DEFAULT 'mysql'
+                  CHECK(engine IN ('mysql', 'd1'));
+              ALTER TABLE connection_profiles ADD COLUMN d1_account_id TEXT;",
     },
 ];
 
@@ -924,7 +934,7 @@ impl ConnectionProfileRepository<'_> {
     pub fn list(&self) -> Result<Vec<ConnectionProfile>, PersistenceError> {
         let mut statement = self.store.connection.prepare_cached(
             "SELECT profile_id, name, host, port, username, access_mode, tls_mode, default_database, folder
-             FROM connection_profiles ORDER BY name COLLATE NOCASE, profile_id",
+             FROM connection_profiles WHERE engine = 'mysql' ORDER BY name COLLATE NOCASE, profile_id",
         ).map_err(PersistenceError::OperationFailed)?;
         let profiles = statement
             .query_map([], connection_profile_from_row)
@@ -944,7 +954,7 @@ impl ConnectionProfileRepository<'_> {
     ) -> Result<Option<ConnectionProfile>, PersistenceError> {
         let mut statement = self.store.connection.prepare_cached(
             "SELECT profile_id, name, host, port, username, access_mode, tls_mode, default_database, folder
-             FROM connection_profiles WHERE profile_id = ?1",
+             FROM connection_profiles WHERE profile_id = ?1 AND engine = 'mysql'",
         ).map_err(PersistenceError::OperationFailed)?;
         let mut rows = statement
             .query([id.as_str()])
@@ -974,7 +984,7 @@ impl ConnectionProfileRepository<'_> {
             .connection
             .transaction()
             .map_err(PersistenceError::OperationFailed)?;
-        transaction
+        let changed = transaction
             .execute(
                 "INSERT INTO connection_profiles(
                 profile_id, name, host, port, username, access_mode, tls_mode, default_database, folder
@@ -984,7 +994,8 @@ impl ConnectionProfileRepository<'_> {
                 username = excluded.username, access_mode = excluded.access_mode,
                 tls_mode = excluded.tls_mode,
                 default_database = excluded.default_database,
-                folder = excluded.folder",
+                folder = excluded.folder
+             WHERE connection_profiles.engine = 'mysql'",
                 (
                     profile.id.as_str(),
                     profile.name(),
@@ -998,6 +1009,9 @@ impl ConnectionProfileRepository<'_> {
                 ),
             )
             .map_err(PersistenceError::OperationFailed)?;
+        if changed == 0 {
+            return Err(PersistenceError::UnsupportedProfileEngine);
+        }
         transaction.execute(
             "INSERT INTO credentials(credential_id, profile_id, cleartext_password)
              VALUES (?1, ?2, ?3)
@@ -1025,13 +1039,13 @@ impl ConnectionProfileRepository<'_> {
             .map_err(PersistenceError::OperationFailed)?;
         transaction
             .execute(
-                "DELETE FROM credentials WHERE profile_id = ?1",
+                "DELETE FROM credentials WHERE profile_id = ?1 AND EXISTS (SELECT 1 FROM connection_profiles WHERE profile_id = ?1 AND engine = 'mysql')",
                 [id.as_str()],
             )
             .map_err(PersistenceError::OperationFailed)?;
         let changed = transaction
             .execute(
-                "DELETE FROM connection_profiles WHERE profile_id = ?1",
+                "DELETE FROM connection_profiles WHERE profile_id = ?1 AND engine = 'mysql'",
                 [id.as_str()],
             )
             .map_err(PersistenceError::OperationFailed)?;
@@ -1539,7 +1553,7 @@ impl CredentialRepository<'_> {
             .connection
             .query_row(
                 "INSERT INTO credentials(credential_id, profile_id, cleartext_password)
-                 VALUES (?1, ?2, ?3)
+                 SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM connection_profiles WHERE profile_id = ?2 AND engine != 'mysql')
                  ON CONFLICT(profile_id) DO UPDATE SET
                    cleartext_password = excluded.cleartext_password
                  RETURNING credential_id, profile_id, cleartext_password",
@@ -1571,7 +1585,7 @@ impl CredentialRepository<'_> {
             .connection
             .prepare_cached(
                 "SELECT credential_id, profile_id, cleartext_password
-                 FROM credentials WHERE profile_id = ?1",
+                 FROM credentials WHERE profile_id = ?1 AND NOT EXISTS (SELECT 1 FROM connection_profiles WHERE profile_id = ?1 AND engine != 'mysql')",
             )
             .map_err(PersistenceError::OperationFailed)?;
         let mut rows = statement
@@ -1593,7 +1607,9 @@ impl CredentialRepository<'_> {
             .execute(
                 "UPDATE credentials
                  SET profile_id = ?1, cleartext_password = ?2
-                 WHERE credential_id = ?3",
+                 WHERE credential_id = ?3
+                   AND NOT EXISTS (SELECT 1 FROM connection_profiles WHERE profile_id = ?1 AND engine != 'mysql')
+                   AND NOT EXISTS (SELECT 1 FROM connection_profiles WHERE profile_id = credentials.profile_id AND engine != 'mysql')",
                 (
                     credential.profile_id.as_str(),
                     credential.credential.expose(),
@@ -1612,7 +1628,7 @@ impl CredentialRepository<'_> {
         self.store
             .connection
             .execute(
-                "DELETE FROM credentials WHERE profile_id = ?1",
+                "DELETE FROM credentials WHERE profile_id = ?1 AND NOT EXISTS (SELECT 1 FROM connection_profiles WHERE profile_id = ?1 AND engine != 'mysql')",
                 [profile_id.as_str()],
             )
             .map(|changed| changed != 0)
@@ -3486,6 +3502,123 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    // Independently construct a historical v13 store, without using the current
+    // opener or any v14 migration from the implementation under test.
+    fn historical_v13_fixture(path: &Path) -> Result<(), PersistenceError> {
+        let connection = Connection::open(path).map_err(PersistenceError::OpenFailed)?;
+        for migration in &APP_MIGRATIONS[..13] {
+            connection.execute_batch(migration.sql)?;
+        }
+        connection.execute_batch(
+            "INSERT INTO connection_profiles(profile_id, name, host, port, username, access_mode, tls_mode, default_database, folder)
+             VALUES ('mysql-fixture', 'MySQL fixture', 'example.test', 3306, 'reader', 'read_only', 'required', 'tenant', 'group');
+             INSERT INTO credentials(credential_id, profile_id, cleartext_password)
+             VALUES ('credential:mysql-fixture', 'mysql-fixture', 'synthetic-mysql-password');
+             PRAGMA user_version = 13;",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn v13_upgrade_preserves_mysql_profile_and_credential() -> Result<(), PersistenceError> {
+        let directory = tempfile::tempdir().map_err(|_| PersistenceError::InvalidMigrationPlan)?;
+        let path = directory.path().join("v13.sqlite");
+        historical_v13_fixture(&path)?;
+        let mut store = PersistentStore::open_file(&path)?;
+        assert_eq!(store.schema_version()?, 14);
+        let profile = store
+            .connection_profiles()
+            .read(&ConnectionProfileId::new("mysql-fixture"))?
+            .unwrap();
+        assert_eq!(profile.name(), "MySQL fixture");
+        assert_eq!(profile.host(), "example.test");
+        assert_eq!(profile.default_database(), Some("tenant"));
+        assert_eq!(profile.folder(), Some("group"));
+        let credential = store
+            .credentials()
+            .read(&CredentialProfileId::new("mysql-fixture"))?
+            .unwrap();
+        assert_eq!(credential.credential().expose(), "synthetic-mysql-password");
+        let fields: (String, Option<String>) = store.connection().query_row(
+            "SELECT engine, d1_account_id FROM connection_profiles WHERE profile_id = 'mysql-fixture'", [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(fields, ("mysql".into(), None));
+        Ok(())
+    }
+
+    #[test]
+    fn historical_v14_reopens_and_protects_d1_profile() -> Result<(), PersistenceError> {
+        let directory = tempfile::tempdir().map_err(|_| PersistenceError::InvalidMigrationPlan)?;
+        let path = directory.path().join("v14.sqlite");
+        historical_v13_fixture(&path)?;
+        {
+            let connection = Connection::open(&path).map_err(PersistenceError::OpenFailed)?;
+            // Literal historical migration: keep this independent of APP_MIGRATIONS[13].
+            connection.execute_batch(
+                "ALTER TABLE connection_profiles ADD COLUMN engine TEXT NOT NULL DEFAULT 'mysql' CHECK(engine IN ('mysql', 'd1'));
+                 ALTER TABLE connection_profiles ADD COLUMN d1_account_id TEXT;
+                 INSERT INTO connection_profiles(profile_id, name, host, port, username, access_mode, tls_mode, engine, d1_account_id)
+                 VALUES ('d1-fixture', 'D1 fixture', 'example.test', 3306, 'reader', 'read_only', 'required', 'd1', 'synthetic-account');
+                 INSERT INTO credentials(credential_id, profile_id, cleartext_password)
+                 VALUES ('credential:d1-fixture', 'd1-fixture', 'synthetic-d1-secret');
+                 PRAGMA user_version = 14;",
+            )?;
+        }
+        for _ in 0..2 {
+            let mut store = PersistentStore::open_file(&path)?;
+            assert_eq!(store.schema_version()?, 14);
+            let profiles = store.connection_profiles().list()?;
+            assert_eq!(profiles.len(), 1);
+            assert_eq!(profiles[0].id().as_str(), "mysql-fixture");
+            assert!(store
+                .connection_profiles()
+                .read(&ConnectionProfileId::new("d1-fixture"))?
+                .is_none());
+            let mysql = store
+                .credentials()
+                .read(&CredentialProfileId::new("mysql-fixture"))?
+                .unwrap();
+            assert_eq!(mysql.credential().expose(), "synthetic-mysql-password");
+            assert!(store
+                .credentials()
+                .read(&CredentialProfileId::new("d1-fixture"))?
+                .is_none());
+            let d1_credential = stored("credential:d1-fixture", "d1-fixture", "replacement");
+            assert!(store
+                .credentials()
+                .create_or_replace(&d1_credential)
+                .is_err());
+            assert!(!store.credentials().update(&d1_credential)?);
+            assert!(!store
+                .credentials()
+                .delete(&CredentialProfileId::new("d1-fixture"))?);
+            let conflicting = recent_profile("d1-fixture");
+            assert!(store
+                .connection_profiles()
+                .save(&conflicting, &CleartextCredential::new("replacement"))
+                .is_err());
+            let deleted = store
+                .connection_profiles()
+                .delete(&ConnectionProfileId::new("d1-fixture"));
+            assert!(!matches!(deleted, Ok(true)));
+            let row: (String, String, String, String) = store.connection().query_row(
+                "SELECT p.name, p.engine, p.d1_account_id, c.cleartext_password FROM connection_profiles p JOIN credentials c ON p.profile_id = c.profile_id WHERE p.profile_id = 'd1-fixture'", [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+            assert_eq!(
+                row,
+                (
+                    "D1 fixture".into(),
+                    "d1".into(),
+                    "synthetic-account".into(),
+                    "synthetic-d1-secret".into()
+                )
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn empty_store_migrates_and_current_store_is_idempotent() -> Result<(), PersistenceError> {
