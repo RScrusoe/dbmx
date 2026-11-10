@@ -1,0 +1,122 @@
+diff --git a/crates/rune/src/platform/reopen.rs b/crates/rune/src/platform/reopen.rs
+index ebc05ed..2e7f07e 100644
+--- a/crates/rune/src/platform/reopen.rs
++++ b/crates/rune/src/platform/reopen.rs
+@@ -55,7 +55,7 @@ pub(crate) fn stamp() -> u64 { HIDES.fetch_add(1, Ordering::Relaxed) + 1 }
+ pub(crate) fn appkit_handles(sent: bool, appkit_sees_visible: bool) -> bool { !sent || appkit_sees_visible }
+ 
+ #[cfg(target_os = "macos")]
+-pub(crate) use mac::{accessory, front, install, unhide};
++pub(crate) use mac::{accessory, front, install, install_quit, unhide};
+ 
+ #[cfg(target_os = "macos")]
+ mod mac {
+@@ -69,6 +69,8 @@ mod mac {
+     thread_local! {
+         /// Sends the reopen to Rune's loop; false once the loop is gone.
+         static REOPEN: RefCell<Option<Box<dyn Fn() -> bool>>> = const { RefCell::new(None) };
++        static QUIT: RefCell<Option<Box<dyn Fn() -> bool>>> = const { RefCell::new(None) };
++        static QUIT_HOOKED: Cell<*const AnyClass> = const { Cell::new(std::ptr::null()) };
+         /// The delegate class Rune added the method to.
+         static HOOKED: Cell<*const AnyClass> = const { Cell::new(std::ptr::null()) };
+     }
+@@ -116,6 +118,49 @@ mod mac {
+         REOPEN.with(|r| if let Ok(mut r) = r.try_borrow_mut() { *r = Some(Box::new(reopen)); });
+     }
+ 
++    // NSApplicationTerminateReply: Cancel = 0, Now = 1. Cancel AppKit's direct
++    // process termination only after Rune accepted the event-loop exit request.
++    extern "C" fn should_terminate(_: *mut AnyObject, _: Sel, _: *mut AnyObject) -> usize {
++        let sent = std::panic::catch_unwind(|| {
++            QUIT.with(|q| q.try_borrow().ok().and_then(|f| f.as_ref().map(|f| f())).unwrap_or(false))
++        }).unwrap_or(false);
++        if sent { 0 } else { 1 }
++    }
++
++    pub(crate) fn install_quit(quit: impl Fn() -> bool + 'static) {
++        let Some(mtm) = MainThreadMarker::new() else { return };
++        let app = NSApplication::sharedApplication(mtm);
++        let selector = sel!(applicationShouldTerminate:);
++        // SAFETY: main-thread optional delegate method, NSInteger-sized reply.
++        // Never replace another delegate's termination policy.
++        unsafe {
++            let delegate: *mut AnyObject = msg_send![&app, delegate];
++            let Some(delegate) = delegate.as_ref() else { return };
++            let class = delegate.class();
++            if !QUIT_HOOKED.with(|h| std::ptr::eq(h.get(), class)) {
++                let answers: bool = msg_send![delegate, respondsToSelector: selector];
++                if answers { return; }
++                if !class_addMethod(class, selector, should_terminate as *const c_void, c"Q@:@".as_ptr()).as_bool() {
++                    return;
++                }
++                QUIT_HOOKED.with(|h| h.set(class));
++                let _: () = msg_send![&app, setDelegate: delegate];
++            }
++        }
++        QUIT.with(|q| *q.borrow_mut() = Some(Box::new(quit)));
++    }
++
++    #[test]
++    fn native_quit_defers_termination_only_when_loop_accepts_exit() {
++        let selector = sel!(applicationShouldTerminate:);
++        for (accepted, expected) in [(true, 0), (false, 1)] {
++            QUIT.with(|q| *q.borrow_mut() = Some(Box::new(move || accepted)));
++            assert_eq!(should_terminate(std::ptr::null_mut(), selector, std::ptr::null_mut()), expected);
++        }
++        QUIT.with(|q| *q.borrow_mut() = None);
++        assert_eq!(should_terminate(std::ptr::null_mut(), selector, std::ptr::null_mut()), 1);
++    }
++
+     /// The app has no Dock icon now (`App::accessory`, `AppHandle::set_dock_icon(false)`).
+     pub(crate) fn accessory() -> bool {
+         let Some(mtm) = MainThreadMarker::new() else { return false };
+diff --git a/crates/rune/src/window.rs b/crates/rune/src/window.rs
+index ec7d5e1..8751821 100644
+--- a/crates/rune/src/window.rs
++++ b/crates/rune/src/window.rs
+@@ -89,6 +89,7 @@ pub(crate) enum WakeEvent {
+     /// The app was reopened (macOS: its Dock icon clicked); for `Windows`, not one host.
+     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+     Reopen,
++    Quit,
+     /// An assistive client asked something of a surface's accessibility tree (`crate::a11y`):
+     /// the host answers at the end of the turn this wakes.
+     #[cfg_attr(not(feature = "accessibility"), allow(dead_code))]
+@@ -264,6 +265,8 @@ impl ApplicationHandler<WakeEvent> for Windows {
+         {
+             let proxy = self.proxy.clone();
+             crate::platform::reopen::install(move || proxy.send_event(WakeEvent::Reopen).is_ok());
++            let proxy = self.proxy.clone();
++            crate::platform::reopen::install_quit(move || proxy.send_event(WakeEvent::Quit).is_ok());
+         }
+         crate::open_url::incoming::settle();
+         // A window opened at launch took it; a GPU kept for a later one would sit idle until then.
+@@ -275,6 +278,15 @@ impl ApplicationHandler<WakeEvent> for Windows {
+             WakeEvent::DisplayTick(i) | WakeEvent::App(i) | WakeEvent::Live(i) | WakeEvent::Window(i, _) | WakeEvent::Focus(i)
+                 | WakeEvent::Position(i, _) | WakeEvent::Level(i, _) | WakeEvent::Place(i, _) | WakeEvent::Frame(i, _)
+                 | WakeEvent::A11y(i) => *i,
++            WakeEvent::Quit => {
++                // Preserve OS Quit's close callbacks before requesting the
++                // explicit exit that lets App::run return to its caller.
++                if !event_loop.exiting() {
++                    for host in self.hosts.iter_mut().flatten() { host.terminate(); }
++                }
++                event_loop.exit();
++                return;
++            }
+             WakeEvent::Reopen => {
+                 self.reopen(event_loop);
+                 self.cleanup(event_loop);
+diff --git a/crates/rune/src/window/events.rs b/crates/rune/src/window/events.rs
+index 6f0a2fe..99df731 100644
+--- a/crates/rune/src/window/events.rs
++++ b/crates/rune/src/window/events.rs
+@@ -136,7 +136,7 @@ impl<S: 'static> Host<S> {
+                 self.shell(event_loop);
+             }
+             WakeEvent::A11y(_) => self.a11y_receive(),
+-            WakeEvent::Reopen | WakeEvent::Turn => {}
++            WakeEvent::Quit | WakeEvent::Reopen | WakeEvent::Turn => {}
+         }
+     }
+ 

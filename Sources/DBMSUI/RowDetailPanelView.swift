@@ -524,7 +524,7 @@ struct RowDetailPanelDivider: View {
 /// One recursive node of the rendered JSON tree. A concrete struct keeps the
 /// recursive type explicit; DisclosureGroups collapse per path.
 @MainActor
-private struct RowDetailJSONNodeView: View {
+struct RowDetailJSONNodeView: View {
     let key: String?
     let value: RowDetailJSONValue
     let path: String

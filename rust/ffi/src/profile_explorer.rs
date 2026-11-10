@@ -1,0 +1,339 @@
+//! Engine dispatch for a connection profile. The FFI holds one of these per
+//! profile so the rest of the engine can keep calling the shared
+//! [`DatabaseExplorer`] surface regardless of which database is behind it.
+
+use my_dbms_connectors::{
+    d1::D1Explorer, CatalogPage, ColumnDescription, ConnectorError, DatabaseExplorer, DatabaseName,
+    MySqlExplorer, TableExportPage, TableName, TableOverview, TablePage, TableRowCount,
+};
+use my_dbms_domain::{
+    CellReadRequest, CellUpdateRequest, QueryRequest, RowDeleteRequest, TableBrowseRequest,
+    TableExportRequest,
+};
+
+#[derive(Clone)]
+pub(crate) enum ProfileExplorer {
+    MySql(MySqlExplorer),
+    D1(D1Explorer),
+}
+
+impl ProfileExplorer {
+    pub(crate) async fn describe_primary_key(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<Vec<String>, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => explorer.describe_primary_key(database, table).await,
+            Self::D1(explorer) => explorer.describe_primary_key(database, table).await,
+        }
+    }
+
+    pub(crate) async fn table_overview(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<TableOverview, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => explorer.table_overview(database, table).await,
+            Self::D1(explorer) => explorer.table_overview(database, table).await,
+        }
+    }
+}
+
+impl DatabaseExplorer for ProfileExplorer {
+    async fn test_connection(&self) -> Result<(), ConnectorError> {
+        match self {
+            Self::MySql(explorer) => explorer.test_connection().await,
+            Self::D1(explorer) => explorer.test_connection().await,
+        }
+    }
+
+    async fn list_databases(
+        &self,
+        search: Option<&str>,
+        limit: u32,
+    ) -> Result<CatalogPage<DatabaseName>, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => explorer.list_databases(search, limit).await,
+            Self::D1(explorer) => explorer.list_databases(search, limit).await,
+        }
+    }
+
+    async fn resolve_database(
+        &self,
+        database: &str,
+    ) -> Result<Option<DatabaseName>, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => explorer.resolve_database(database).await,
+            Self::D1(explorer) => explorer.resolve_database(database).await,
+        }
+    }
+
+    async fn list_tables(&self, database: &str) -> Result<CatalogPage<TableName>, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => explorer.list_tables(database).await,
+            Self::D1(explorer) => explorer.list_tables(database).await,
+        }
+    }
+
+    async fn describe_table(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<Vec<ColumnDescription>, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => explorer.describe_table(database, table).await,
+            Self::D1(explorer) => explorer.describe_table(database, table).await,
+        }
+    }
+
+    async fn fetch_page(
+        &self,
+        database: &str,
+        table: &str,
+        request: &TableBrowseRequest,
+    ) -> Result<TablePage, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => explorer.fetch_page(database, table, request).await,
+            Self::D1(explorer) => explorer.fetch_page(database, table, request).await,
+        }
+    }
+
+    async fn fetch_page_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &TableBrowseRequest,
+    ) -> Result<TablePage, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => {
+                explorer
+                    .fetch_page_with_columns(database, table, columns, request)
+                    .await
+            }
+            Self::D1(explorer) => {
+                explorer
+                    .fetch_page_with_columns(database, table, columns, request)
+                    .await
+            }
+        }
+    }
+
+    async fn fetch_export_page_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        primary_key_columns: &[String],
+        request: &TableExportRequest,
+    ) -> Result<TableExportPage, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => {
+                explorer
+                    .fetch_export_page_with_columns(
+                        database,
+                        table,
+                        columns,
+                        primary_key_columns,
+                        request,
+                    )
+                    .await
+            }
+            Self::D1(explorer) => {
+                explorer
+                    .fetch_export_page_with_columns(
+                        database,
+                        table,
+                        columns,
+                        primary_key_columns,
+                        request,
+                    )
+                    .await
+            }
+        }
+    }
+
+    async fn estimate_rows(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &TableBrowseRequest,
+    ) -> Result<TableRowCount, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => {
+                explorer
+                    .estimate_rows(database, table, columns, request)
+                    .await
+            }
+            Self::D1(explorer) => {
+                explorer
+                    .estimate_rows(database, table, columns, request)
+                    .await
+            }
+        }
+    }
+
+    async fn count_rows(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &TableBrowseRequest,
+    ) -> Result<TableRowCount, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => explorer.count_rows(database, table, columns, request).await,
+            Self::D1(explorer) => explorer.count_rows(database, table, columns, request).await,
+        }
+    }
+
+    async fn update_cell(
+        &self,
+        database: &str,
+        table: &str,
+        request: &CellUpdateRequest,
+    ) -> Result<(), ConnectorError> {
+        match self {
+            Self::MySql(explorer) => explorer.update_cell(database, table, request).await,
+            Self::D1(explorer) => explorer.update_cell(database, table, request).await,
+        }
+    }
+
+    async fn update_cell_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        primary_key_columns: &[String],
+        request: &CellUpdateRequest,
+    ) -> Result<(), ConnectorError> {
+        match self {
+            Self::MySql(explorer) => {
+                explorer
+                    .update_cell_with_columns(
+                        database,
+                        table,
+                        columns,
+                        primary_key_columns,
+                        request,
+                    )
+                    .await
+            }
+            Self::D1(explorer) => {
+                explorer
+                    .update_cell_with_columns(
+                        database,
+                        table,
+                        columns,
+                        primary_key_columns,
+                        request,
+                    )
+                    .await
+            }
+        }
+    }
+
+    async fn read_cell(
+        &self,
+        database: &str,
+        table: &str,
+        request: &CellReadRequest,
+    ) -> Result<Option<String>, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => explorer.read_cell(database, table, request).await,
+            Self::D1(explorer) => explorer.read_cell(database, table, request).await,
+        }
+    }
+
+    async fn read_cell_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        primary_key_columns: &[String],
+        request: &CellReadRequest,
+    ) -> Result<Option<String>, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => {
+                explorer
+                    .read_cell_with_columns(database, table, columns, primary_key_columns, request)
+                    .await
+            }
+            Self::D1(explorer) => {
+                explorer
+                    .read_cell_with_columns(database, table, columns, primary_key_columns, request)
+                    .await
+            }
+        }
+    }
+
+    async fn delete_rows(
+        &self,
+        database: &str,
+        table: &str,
+        request: &RowDeleteRequest,
+    ) -> Result<u64, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => explorer.delete_rows(database, table, request).await,
+            Self::D1(explorer) => explorer.delete_rows(database, table, request).await,
+        }
+    }
+
+    async fn delete_rows_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        primary_key_columns: &[String],
+        request: &RowDeleteRequest,
+    ) -> Result<u64, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => {
+                explorer
+                    .delete_rows_with_columns(
+                        database,
+                        table,
+                        columns,
+                        primary_key_columns,
+                        request,
+                    )
+                    .await
+            }
+            Self::D1(explorer) => {
+                explorer
+                    .delete_rows_with_columns(
+                        database,
+                        table,
+                        columns,
+                        primary_key_columns,
+                        request,
+                    )
+                    .await
+            }
+        }
+    }
+
+    async fn create_table_sql(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<String, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => explorer.create_table_sql(database, table).await,
+            Self::D1(explorer) => explorer.create_table_sql(database, table).await,
+        }
+    }
+
+    async fn execute_query(
+        &self,
+        database: &str,
+        request: &QueryRequest,
+    ) -> Result<TablePage, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => explorer.execute_query(database, request).await,
+            Self::D1(explorer) => explorer.execute_query(database, request).await,
+        }
+    }
+}

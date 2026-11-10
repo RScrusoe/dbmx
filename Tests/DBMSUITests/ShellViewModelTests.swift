@@ -1,4 +1,5 @@
 @testable import DBMSUI
+import AppKit
 import DBMSFFI
 import Foundation
 import XCTest
@@ -879,6 +880,51 @@ final class ExplorerViewModelTests: XCTestCase {
         let didWrite = await viewModel.confirmPendingWrite()
         XCTAssertTrue(didWrite)
         XCTAssertEqual(deleteRecorder.command, ExplorerRowDelete(rows: [[ExplorerPrimaryKeyValue(column: "id", value: "7")]]))
+    }
+
+    /// Confirming a delete first copies the affected rows' full INSERT SQL so
+    /// the delete stays reversible by hand. Nothing is copied while the
+    /// confirmation is only previewed: cancelling must not replace the
+    /// clipboard.
+    func testRowDeleteConfirmationCopiesInsertBackupOnConfirm() async {
+        let deleteRecorder = RowDeleteRecorder()
+        let viewModel = await makeWriteConfirmationViewModel(cellRecorder: CellUpdateRecorder(), deleteRecorder: deleteRecorder)
+
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("sentinel", forType: .string)
+
+        await viewModel.requestRowDeleteConfirmation(IndexSet(integer: 0))
+        XCTAssertEqual(
+            NSPasteboard.general.string(forType: .string),
+            "sentinel",
+            "Previewing a delete must not replace the clipboard."
+        )
+
+        let didWrite = await viewModel.confirmPendingWrite()
+        XCTAssertTrue(didWrite)
+        XCTAssertEqual(
+            NSPasteboard.general.string(forType: .string),
+            "INSERT INTO `users` (`id`, `email`) VALUES\n(7, 'old@example.test');\n"
+        )
+        XCTAssertEqual(
+            deleteRecorder.command,
+            ExplorerRowDelete(rows: [[ExplorerPrimaryKeyValue(column: "id", value: "7")]]),
+            "The copied backup rows are the rows the delete targets."
+        )
+    }
+
+    func testRowDeleteCancelLeavesTheClipboardUntouched() async {
+        let deleteRecorder = RowDeleteRecorder()
+        let viewModel = await makeWriteConfirmationViewModel(cellRecorder: CellUpdateRecorder(), deleteRecorder: deleteRecorder)
+
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("sentinel", forType: .string)
+
+        await viewModel.requestRowDeleteConfirmation(IndexSet(integer: 0))
+        viewModel.cancelPendingWrite()
+        XCTAssertNil(viewModel.pendingWriteConfirmation)
+        XCTAssertNil(deleteRecorder.command)
+        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "sentinel")
     }
 
     func testFullCellReadUsesPrimaryKeyAndReturnsCompleteValue() async throws {

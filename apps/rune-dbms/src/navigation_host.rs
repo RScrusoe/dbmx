@@ -1,0 +1,1461 @@
+//! Rune application adapters for the existing navigation palette and evidence pad.
+use super::*;
+use command_palette::{Action, Database, Destination, Item, Layer, Model, Profile, Query, Table};
+use command_palette_view::{CommandPaletteHost, CommandPaletteViewState};
+use scratchpad::{
+    InvestigationScratchpad, ScratchpadEntry, ScratchpadEntryId, ScratchpadRowLocation,
+};
+use scratchpad_view::{ScratchpadHost, ScratchpadPanelState};
+
+#[derive(Clone)]
+pub(super) struct PendingHistoryNavigation {
+    previous: tabs::TabWorkspace,
+    target: (String, String, String, String),
+}
+
+/// The Swift commands are Control-minus and Control-plus. Keep them out of
+/// text inputs and modal editors; the browse grid remains a valid focus target.
+pub(super) fn history_shortcut(event: &rune::KeyEvent, focused: Option<&str>) -> bool {
+    if !event.mods.ctrl || event.mods.cmd {
+        return false;
+    }
+    if !matches!(focused, None | Some("browse-grid")) {
+        return false;
+    }
+    matches!(&event.key, rune::Key::Text(key) if key == "-" || key == "+")
+}
+
+pub(super) fn step_table_history(state: &mut State, forward: bool) {
+    begin_table_history_step(state, forward, |state| {
+        super::tabs_host::restore_active(state, true);
+    });
+}
+
+/// Cancels an unfinished jump when another navigation action takes ownership.
+/// A normal table choice keeps the tab that received the jump; tab operations
+/// restore the exact prior workspace before continuing.
+pub(super) fn cancel_pending_history(state: &mut State, keep_active_tab: bool) -> bool {
+    let Some(pending) = state.pending_history_navigation.take() else {
+        return false;
+    };
+    let active_id = keep_active_tab
+        .then(|| {
+            state
+                .tabs
+                .as_ref()
+                .map(|workspace| workspace.active().id.clone())
+        })
+        .flatten();
+    state.tabs = Some(pending.previous);
+    if let Some(id) = active_id {
+        let _ = state
+            .tabs
+            .as_mut()
+            .and_then(|workspace| workspace.select_id(&id).ok().flatten());
+    }
+    true
+}
+
+fn begin_table_history_step(state: &mut State, forward: bool, activate: impl FnOnce(&mut State)) {
+    super::stash_active_browse_state(state);
+    super::tabs_host::snapshot_active(state);
+    let Some(previous) = state.tabs.clone() else {
+        return;
+    };
+    let effect = state
+        .tabs
+        .as_mut()
+        .and_then(|workspace| workspace.step_history(forward));
+    let Some(tabs::Effect::Activate {
+        tab_id, identity, ..
+    }) = effect
+    else {
+        return;
+    };
+    let (Some(profile), Some(database), Some(table)) =
+        (identity.profile_id, identity.database, identity.table)
+    else {
+        state.tabs = Some(previous);
+        return;
+    };
+    state.pending_history_navigation = Some(PendingHistoryNavigation {
+        previous,
+        target: (tab_id, profile, database, table),
+    });
+    activate(state);
+}
+
+/// Successful page installation is the history commit point. The workspace
+/// step already moved the stacks, so a history jump itself must not be recorded
+/// as a fresh visit.
+pub(super) fn page_installed(
+    state: &mut State,
+    tab_id: &str,
+    profile: &str,
+    database: &str,
+    table: &str,
+) {
+    let is_current = state.tabs.as_ref().is_some_and(|workspace| {
+        let active = workspace.active();
+        active.id == tab_id
+            && active.identity.profile_id.as_deref() == Some(profile)
+            && active.identity.database.as_deref() == Some(database)
+            && active.identity.table.as_deref() == Some(table)
+    });
+    if !is_current {
+        return;
+    }
+    let matches_pending = state
+        .pending_history_navigation
+        .as_ref()
+        .is_some_and(|pending| {
+            pending.target == (tab_id.into(), profile.into(), database.into(), table.into())
+        });
+    if matches_pending {
+        state.pending_history_navigation = None;
+        super::tabs_host::persist_navigation(state);
+    } else if let Some(workspace) = state.tabs.as_mut() {
+        workspace.record_visible_table();
+    }
+}
+
+/// A failed current jump rolls back its stack movement and selected context.
+/// The failed page callback is already fenced by tab, session, and generation.
+pub(super) fn page_failed(
+    state: &mut State,
+    tab_id: &str,
+    profile: &str,
+    database: &str,
+    table: &str,
+) {
+    let matches_pending = state
+        .pending_history_navigation
+        .as_ref()
+        .is_some_and(|pending| {
+            pending.target == (tab_id.into(), profile.into(), database.into(), table.into())
+        });
+    if !matches_pending {
+        return;
+    }
+    let pending = state.pending_history_navigation.take().unwrap();
+    state.tabs = Some(pending.previous);
+    super::tabs_host::restore_active(state, true);
+    super::tabs_host::persist_navigation(state);
+}
+
+#[cfg(test)]
+mod history_shortcut_tests {
+    use super::*;
+    use rune::{Key, KeyEvent};
+
+    fn event(key: &str, ctrl: bool, cmd: bool) -> KeyEvent {
+        let mut event = KeyEvent {
+            key: Key::Text(key.into()),
+            mods: Default::default(),
+        };
+        event.mods.ctrl = ctrl;
+        event.mods.cmd = cmd;
+        event
+    }
+
+    #[test]
+    fn history_shortcuts_match_swift_and_leave_text_editing_alone() {
+        assert!(history_shortcut(&event("-", true, false), None));
+        assert!(history_shortcut(
+            &event("+", true, false),
+            Some("browse-grid")
+        ));
+        assert!(!history_shortcut(
+            &event("-", true, false),
+            Some("filter-value")
+        ));
+        assert!(!history_shortcut(&event("-", false, false), None));
+        assert!(!history_shortcut(&event("-", true, true), None));
+        assert!(!history_shortcut(&event("x", true, false), None));
+    }
+
+    #[test]
+    fn fake_page_completion_commits_back_and_forward_without_re_recording_jumps() {
+        let mut state = State::default();
+        let mut workspace =
+            tabs::TabWorkspace::new(|| ("history-tab".into(), "history-session".into()));
+        workspace.active_mut().identity = tabs::TabIdentity {
+            profile_id: Some("profile".into()),
+            database: Some("database".into()),
+            table: Some("a".into()),
+        };
+        workspace.record_visible_table();
+        workspace.active_mut().identity.table = Some("b".into());
+        workspace.record_visible_table();
+        workspace.active_mut().identity.table = Some("c".into());
+        workspace.record_visible_table();
+        state.tabs = Some(workspace);
+
+        let fake_page_completion = |state: &mut State| {
+            let (tab_id, profile, database, table) = {
+                let tab = state.tabs.as_ref().unwrap().active();
+                (
+                    tab.id.clone(),
+                    tab.identity.profile_id.clone().unwrap(),
+                    tab.identity.database.clone().unwrap(),
+                    tab.identity.table.clone().unwrap(),
+                )
+            };
+            page_installed(state, &tab_id, &profile, &database, &table);
+        };
+        begin_table_history_step(&mut state, false, fake_page_completion);
+        assert_eq!(
+            state
+                .tabs
+                .as_ref()
+                .unwrap()
+                .active()
+                .identity
+                .table
+                .as_deref(),
+            Some("b")
+        );
+        assert!(state.pending_history_navigation.is_none());
+        assert_eq!(state.tabs.as_ref().unwrap().history().back_stack().len(), 1);
+
+        begin_table_history_step(&mut state, true, fake_page_completion);
+        assert_eq!(
+            state
+                .tabs
+                .as_ref()
+                .unwrap()
+                .active()
+                .identity
+                .table
+                .as_deref(),
+            Some("c")
+        );
+        assert!(state.pending_history_navigation.is_none());
+        assert_eq!(state.tabs.as_ref().unwrap().history().back_stack().len(), 2);
+    }
+
+    #[test]
+    fn cancelled_stale_jump_cannot_pollute_the_next_successful_visit() {
+        let mut state = State::default();
+        let mut workspace =
+            tabs::TabWorkspace::new(|| ("history-tab".into(), "history-session".into()));
+        workspace.active_mut().identity = tabs::TabIdentity {
+            profile_id: Some("profile".into()),
+            database: Some("database".into()),
+            table: Some("a".into()),
+        };
+        workspace.record_visible_table();
+        workspace.active_mut().identity.table = Some("b".into());
+        workspace.record_visible_table();
+        workspace.active_mut().identity.table = Some("c".into());
+        workspace.record_visible_table();
+        state.tabs = Some(workspace);
+
+        begin_table_history_step(&mut state, false, |_| {});
+        assert_eq!(
+            state
+                .tabs
+                .as_ref()
+                .unwrap()
+                .active()
+                .identity
+                .table
+                .as_deref(),
+            Some("b")
+        );
+        assert!(cancel_pending_history(&mut state, true));
+        state.tabs.as_mut().unwrap().active_mut().identity.table = Some("d".into());
+        page_installed(&mut state, "history-tab", "profile", "database", "b");
+        assert!(!state.tabs.as_ref().unwrap().history().can_forward());
+        page_installed(&mut state, "history-tab", "profile", "database", "d");
+        assert_eq!(
+            state
+                .tabs
+                .as_ref()
+                .unwrap()
+                .history()
+                .back_stack()
+                .last()
+                .unwrap()
+                .table,
+            "c"
+        );
+        assert!(state.pending_history_navigation.is_none());
+    }
+}
+
+pub(super) fn show_palette(state: &mut State) {
+    cache_active_catalogs(state);
+    next_generation(&mut state.palette_generation);
+    state.palette_open = true;
+    state.palette_error = None;
+    state.palette_loading = false;
+    state.palette_ui = CommandPaletteViewState::default();
+    state.palette_ui.query.focused = true;
+    state.palette_layer = Layer::Default;
+    rerank(state);
+}
+
+fn switch_layer(state: &mut State, layer: Layer) {
+    if state.palette_layer != layer {
+        next_generation(&mut state.palette_generation);
+        state.palette_loading = false;
+        state.palette_layer = layer;
+    }
+}
+
+fn cache_active_catalogs(state: &mut State) {
+    if let Some(profile_id) = state.profile.as_ref() {
+        state
+            .palette_database_catalogs
+            .entry(profile_id.clone())
+            .or_insert_with(|| state.databases.clone());
+        if let Some(database) = state.database.as_ref() {
+            state
+                .palette_table_catalogs
+                .entry((profile_id.clone(), database.clone()))
+                .or_insert_with(|| state.tables.clone());
+        }
+    }
+}
+
+fn action_candidates() -> Vec<Item> {
+    Action::ALL
+        .into_iter()
+        .map(|action| {
+            let mut item = Item::action(action);
+            item.subtitle = Some(match action {
+                Action::DuplicateTab => {
+                    "Duplicate the current context with its applied request.".into()
+                }
+                Action::NewTab => "Open a blank context tab.".into(),
+                Action::ExportTable => "Save every row from the current table.".into(),
+                Action::OpenDiagnostics => "Open the session query and performance trace.".into(),
+                Action::BrowseTable => {
+                    "Browse a connection and its database using the current workspace.".into()
+                }
+                _ => item.subtitle.take().unwrap_or_default(),
+            });
+            item
+        })
+        .collect()
+}
+
+fn rerank(state: &mut State) {
+    let query = state.palette_ui.query.text.clone();
+    let parsed = Query::parse(&query, &state.palette_layer);
+    state.palette_layer = parsed.layer;
+    if parsed.text != query {
+        let focused = state.palette_ui.query.focused;
+        state.palette_ui.query.replace_text(parsed.text.clone());
+        state.palette_ui.query.focused = focused;
+    }
+    let items = candidates(state);
+    state.palette_results = Model.rank(&items, &parsed.text);
+    state.palette_ui.highlight.reset();
+}
+
+fn candidates(state: &State) -> Vec<Item> {
+    let mut items = Vec::new();
+    let profiles = || {
+        state
+            .profiles
+            .iter()
+            .map(|profile| Profile {
+                id: profile.id.clone(),
+                name: profile.name.clone(),
+                host: profile.host.clone(),
+                port: profile.port,
+                access_mode: match profile.access_mode {
+                    ProfileAccessMode::ReadOnly => "Read only",
+                    ProfileAccessMode::ReadWrite => "Read/write",
+                }
+                .into(),
+            })
+            .collect::<Vec<_>>()
+    };
+    match &state.palette_layer {
+        Layer::Default => {
+            items.extend(action_candidates());
+            for profile in profiles() {
+                items.push(Item {
+                    id: format!("connection:{}", profile.id),
+                    title: profile.name.clone(),
+                    subtitle: Some(format!(
+                        "{}:{} · {}",
+                        profile.host, profile.port, profile.access_mode
+                    )),
+                    destination: Destination::Connection(profile),
+                    recency_rank: None,
+                    frequency: None,
+                    search_text: None,
+                });
+            }
+            if let (Some(profile_id), Some(database)) = (&state.profile, &state.database) {
+                for table in &state.tables {
+                    let table = Table {
+                        database: Database {
+                            profile_id: profile_id.clone(),
+                            name: database.clone(),
+                        },
+                        name: table.clone(),
+                    };
+                    items.push(Item::table(
+                        table,
+                        "table:",
+                        Some("Current database".into()),
+                    ));
+                }
+            }
+            for recent in &state.quick_connects {
+                let profile = state
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id == recent.profile_id);
+                let Some(profile) = profile else { continue };
+                let table = Table {
+                    database: Database {
+                        profile_id: recent.profile_id.clone(),
+                        name: recent.database_name.clone(),
+                    },
+                    name: recent.table_name.clone(),
+                };
+                items.push(Item {
+                    id: format!(
+                        "recent:{}:{}:{}",
+                        recent.profile_id, recent.database_name, recent.table_name
+                    ),
+                    title: format!("{}.{}", recent.database_name, recent.table_name),
+                    subtitle: Some(format!("Recent · {}", profile.name)),
+                    destination: Destination::RecentDestination {
+                        table,
+                        context_id: recent.profile_id.clone(),
+                    },
+                    recency_rank: None,
+                    frequency: None,
+                    search_text: Some(format!(
+                        "{} {} {}",
+                        profile.name, recent.database_name, recent.table_name
+                    )),
+                });
+            }
+        }
+        Layer::Connections => {
+            for profile in profiles() {
+                items.push(Item {
+                    id: format!("connection:{}", profile.id),
+                    title: profile.name.clone(),
+                    subtitle: Some(format!(
+                        "{}:{} · {}",
+                        profile.host, profile.port, profile.access_mode
+                    )),
+                    destination: Destination::Connection(profile),
+                    recency_rank: None,
+                    frequency: None,
+                    search_text: None,
+                });
+            }
+        }
+        Layer::BrowseDatabases { profile_id } => {
+            let databases = state.palette_database_catalogs.get(profile_id).or_else(|| {
+                (state.profile.as_deref() == Some(profile_id)).then_some(&state.databases)
+            });
+            if let Some(databases) = databases {
+                items.extend(databases.iter().map(|name| {
+                    Item::database(
+                        Database {
+                            profile_id: profile_id.clone(),
+                            name: name.clone(),
+                        },
+                        "database:",
+                    )
+                }));
+            }
+        }
+        Layer::BrowseTables { database } | Layer::Tables { database } => {
+            let key = (database.profile_id.clone(), database.name.clone());
+            let tables = state.palette_table_catalogs.get(&key).or_else(|| {
+                (state.profile.as_deref() == Some(database.profile_id.as_str())
+                    && state.database.as_deref() == Some(database.name.as_str()))
+                .then_some(&state.tables)
+            });
+            if let Some(tables) = tables {
+                items.extend(tables.iter().map(|name| {
+                    Item::table(
+                        Table {
+                            database: database.clone(),
+                            name: name.clone(),
+                        },
+                        "table:",
+                        None,
+                    )
+                }));
+            }
+        }
+        Layer::Databases => {
+            if let Some(profile_id) = &state.profile {
+                let databases = state
+                    .palette_database_catalogs
+                    .get(profile_id)
+                    .unwrap_or(&state.databases);
+                items.extend(databases.iter().map(|name| {
+                    Item::database(
+                        Database {
+                            profile_id: profile_id.clone(),
+                            name: name.clone(),
+                        },
+                        "database:",
+                    )
+                }));
+            }
+        }
+        Layer::RecentTables => {
+            for recent in &state.quick_connects {
+                let table = Table {
+                    database: Database {
+                        profile_id: recent.profile_id.clone(),
+                        name: recent.database_name.clone(),
+                    },
+                    name: recent.table_name.clone(),
+                };
+                items.push(Item {
+                    id: format!(
+                        "recent:{}:{}:{}",
+                        recent.profile_id, recent.database_name, recent.table_name
+                    ),
+                    title: format!("{}.{}", recent.database_name, recent.table_name),
+                    subtitle: Some("Recent table".into()),
+                    destination: Destination::RecentDestination {
+                        table,
+                        context_id: recent.profile_id.clone(),
+                    },
+                    recency_rank: None,
+                    frequency: None,
+                    search_text: None,
+                });
+            }
+        }
+        Layer::Actions => items.extend(action_candidates()),
+    }
+    items
+}
+
+fn load_database_catalog(state: &mut State, profile_id: String, refresh: bool) {
+    if state.palette_loading {
+        return;
+    }
+    if !refresh && state.palette_database_catalogs.contains_key(&profile_id) {
+        rerank(state);
+        return;
+    }
+    let Some(engine) = state.engine.clone() else {
+        state.palette_error = Some("Database catalog unavailable: engine is not ready.".into());
+        return;
+    };
+    let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+        state.palette_error = Some("Database catalog unavailable: app handle is missing.".into());
+        return;
+    };
+    let generation = next_generation(&mut state.palette_generation);
+    state.palette_loading = true;
+    state.palette_error = None;
+    let profile_check = profile_id.clone();
+    std::thread::spawn(move || {
+        let result = engine::database_catalog(engine, profile_id);
+        handle.update(move |state, _| {
+            if state.palette_open && state.palette_generation == generation && matches!(state.palette_layer, Layer::BrowseDatabases { ref profile_id } if profile_id == &profile_check) {
+                state.palette_loading = false;
+                match result {
+                    Ok(databases) => {
+                        state.palette_database_catalogs.insert(profile_check.clone(), databases.clone());
+                        if state.profile.as_deref() == Some(profile_check.as_str()) {
+                            state.databases = databases;
+                        }
+                        state.palette_error = None;
+                    }
+                    Err(error) => state.palette_error = Some(error),
+                }
+                rerank(state);
+            }
+        });
+    });
+}
+
+fn load_table_catalog(state: &mut State, database: Database, refresh: bool) {
+    if state.palette_loading {
+        return;
+    }
+    if !refresh
+        && state
+            .palette_table_catalogs
+            .contains_key(&(database.profile_id.clone(), database.name.clone()))
+    {
+        rerank(state);
+        return;
+    }
+    let Some(engine) = state.engine.clone() else {
+        state.palette_error = Some("Table catalog unavailable: engine is not ready.".into());
+        return;
+    };
+    let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+        state.palette_error = Some("Table catalog unavailable: app handle is missing.".into());
+        return;
+    };
+    let generation = next_generation(&mut state.palette_generation);
+    state.palette_loading = true;
+    state.palette_error = None;
+    let profile = database.profile_id.clone();
+    let name = database.name.clone();
+    std::thread::spawn(move || {
+        let result = engine::table_catalog(engine, profile.clone(), name.clone(), refresh);
+        handle.update(move |state, _| {
+            if state.palette_open && state.palette_generation == generation && matches!(&state.palette_layer, Layer::BrowseTables { database: current } | Layer::Tables { database: current } if current == &database) {
+                state.palette_loading = false;
+                match result {
+                    Ok(tables) => {
+                        state
+                            .palette_table_catalogs
+                            .insert((profile.clone(), name.clone()), tables.clone());
+                        if state.profile.as_deref() == Some(profile.as_str()) && state.database.as_deref() == Some(name.as_str()) {
+                            state.tables = tables;
+                        }
+                        state.palette_error = None;
+                    }
+                    Err(error) => state.palette_error = Some(error),
+                }
+                rerank(state);
+            }
+        });
+    });
+}
+
+impl CommandPaletteHost for State {
+    fn palette_view_state(&self) -> &CommandPaletteViewState {
+        &self.palette_ui
+    }
+    fn palette_view_state_mut(&mut self) -> &mut CommandPaletteViewState {
+        &mut self.palette_ui
+    }
+    fn palette_layer(&self) -> &Layer {
+        &self.palette_layer
+    }
+    fn palette_results(&self) -> &command_palette::RankedResults {
+        &self.palette_results
+    }
+    fn palette_loading(&self) -> bool {
+        self.palette_loading
+    }
+    fn palette_error(&self) -> Option<&str> {
+        self.palette_error.as_deref()
+    }
+    fn palette_query_changed(&mut self) {
+        let previous_layer = self.palette_layer.clone();
+        rerank(self);
+        if self.palette_layer != previous_layer {
+            next_generation(&mut self.palette_generation);
+            self.palette_loading = false;
+            self.palette_error = None;
+        }
+        if let Layer::BrowseDatabases { profile_id } = self.palette_layer.clone() {
+            load_database_catalog(self, profile_id, false);
+        }
+        if let Layer::BrowseTables { database } | Layer::Tables { database } =
+            self.palette_layer.clone()
+        {
+            load_table_catalog(self, database, false);
+        }
+    }
+    fn palette_select(&mut self, item: Item, keep_open: bool) {
+        match item.destination {
+            Destination::Connection(profile) => {
+                switch_layer(
+                    self,
+                    Layer::BrowseDatabases {
+                        profile_id: profile.id.clone(),
+                    },
+                );
+                self.palette_ui.query.replace_text("");
+                self.palette_error = None;
+                rerank(self);
+                load_database_catalog(self, profile.id, false);
+            }
+            Destination::Database(database) => match self.palette_layer {
+                Layer::BrowseDatabases { .. } => {
+                    switch_layer(
+                        self,
+                        Layer::BrowseTables {
+                            database: database.clone(),
+                        },
+                    );
+                    self.palette_ui.query.replace_text("");
+                    rerank(self);
+                    load_table_catalog(self, database, false);
+                }
+                Layer::Databases
+                    if self.profile.as_deref() == Some(database.profile_id.as_str()) =>
+                {
+                    choose_database(self, database.name);
+                    self.palette_open = keep_open;
+                }
+                _ => {
+                    self.status =
+                        "Unavailable: this database belongs to a different active connection."
+                            .into()
+                }
+            },
+            Destination::Table(table) | Destination::RecentDestination { table, .. } => {
+                if self.profile.as_deref() == Some(table.database.profile_id.as_str())
+                    && self.database.as_deref() == Some(table.database.name.as_str())
+                {
+                    let already_retained =
+                        self.table.as_deref() == Some(table.name.as_str()) && self.has_page;
+                    if !already_retained {
+                        choose_table(self, table.name, false);
+                    }
+                    if !keep_open {
+                        self.palette_dismiss();
+                    }
+                } else {
+                    open_table_destination(self, table);
+                    if !keep_open {
+                        self.palette_dismiss();
+                    }
+                }
+            }
+            Destination::Action(action) => match action {
+                Action::BrowseTable => {
+                    switch_layer(self, Layer::Connections);
+                    self.palette_ui.query.replace_text("");
+                    rerank(self);
+                }
+                Action::RecentTables => {
+                    switch_layer(self, Layer::RecentTables);
+                    self.palette_ui.query.replace_text("");
+                    rerank(self);
+                }
+                Action::ChangeDatabase => {
+                    if let Some(profile_id) = self.profile.clone() {
+                        switch_layer(self, Layer::Databases);
+                        self.palette_ui.query.replace_text("");
+                        rerank(self);
+                        load_database_catalog(self, profile_id, false);
+                    } else {
+                        self.status =
+                            "Unavailable: select a connection before changing databases.".into();
+                    }
+                }
+                Action::ChangeTable => {
+                    if let (Some(profile_id), Some(name)) =
+                        (self.profile.clone(), self.database.clone())
+                    {
+                        let database = Database { profile_id, name };
+                        switch_layer(
+                            self,
+                            Layer::Tables {
+                                database: database.clone(),
+                            },
+                        );
+                        self.palette_ui.query.replace_text("");
+                        rerank(self);
+                        load_table_catalog(self, database, false);
+                    } else {
+                        self.status =
+                            "Unavailable: select a database before changing tables.".into();
+                    }
+                }
+                Action::RefreshPage => {
+                    if let Some(table) = self.table.clone() {
+                        choose_table(self, table, true);
+                    } else {
+                        self.status = "Unavailable: no table is open.".into();
+                    }
+                }
+                Action::ReloadTables => {
+                    if self.database.is_some() {
+                        refresh_table_catalog(self);
+                    } else {
+                        self.status = "Unavailable: no database is open.".into();
+                    }
+                }
+                Action::RefreshDatabaseCatalog => {
+                    if let Some(profile) = self.profile.clone() {
+                        load_database_catalog(self, profile, true);
+                    } else {
+                        self.status = "Unavailable: no connection is selected.".into();
+                    }
+                }
+                Action::ClearFilters => {
+                    self.browse.filters.clear();
+                    self.filter_editor
+                        .install_applied(&self.grid.column_metadata(), &[]);
+                    self.browse.filter_draft = self.filter_editor.draft_rows();
+                    self.filter_value.replace_text("");
+                    self.filter_column = None;
+                    self.browse.offset = 0;
+                    if self.table.is_some() {
+                        request_table_page(self, true, None);
+                    } else {
+                        self.status = "Unavailable: no table is open.".into();
+                    }
+                }
+                Action::OpenSettings => {
+                    self.palette_dismiss();
+                    show_settings(self);
+                }
+                Action::DuplicateTab => {
+                    self.palette_dismiss();
+                    tabs_host::duplicate(self);
+                }
+                Action::NewTab => {
+                    self.palette_dismiss();
+                    tabs_host::add(self);
+                }
+                Action::ExportTable => {
+                    self.palette_dismiss();
+                    complete_table_export_dispatch::open(self);
+                }
+                Action::OpenDiagnostics => {
+                    self.palette_dismiss();
+                    if self.route != Route::Diagnostics {
+                        open_diagnostics(self);
+                    }
+                }
+            },
+            Destination::Tab { .. } => {
+                self.status = "Unavailable: this tab destination is not available.".into()
+            }
+            Destination::LoadDatabaseCatalog { profile_id } => {
+                load_database_catalog(self, profile_id, false)
+            }
+            Destination::LoadTableCatalog(database) => load_table_catalog(self, database, false),
+        }
+    }
+    fn palette_back(&mut self) -> bool {
+        if let Some(layer) = Query::exit(&self.palette_layer) {
+            switch_layer(self, layer);
+            self.palette_ui.query.replace_text("");
+            self.palette_error = None;
+            rerank(self);
+            true
+        } else {
+            false
+        }
+    }
+    fn palette_dismiss(&mut self) {
+        self.palette_open = false;
+        self.palette_loading = false;
+        next_generation(&mut self.palette_generation);
+        self.palette_layer = Layer::Default;
+        self.palette_error = None;
+        self.palette_results = command_palette::RankedResults::default();
+        self.palette_ui.query.replace_text("");
+    }
+    fn palette_refresh(&mut self) {
+        match self.palette_layer.clone() {
+            Layer::BrowseDatabases { profile_id } => load_database_catalog(self, profile_id, true),
+            Layer::Databases => {
+                if let Some(profile_id) = self.profile.clone() {
+                    load_database_catalog(self, profile_id, true);
+                }
+            }
+            Layer::BrowseTables { database } | Layer::Tables { database } => {
+                load_table_catalog(self, database, true)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Quick Jump is a new-tab action in Swift. Tab creation owns source-state
+/// snapshotting; after it succeeds, install the destination context directly
+/// because the palette already validated its profile/database/table catalog.
+fn open_table_destination(state: &mut State, table: Table) {
+    if !state
+        .profiles
+        .iter()
+        .any(|profile| profile.id == table.database.profile_id)
+    {
+        state.status = "Unavailable: this connection profile no longer exists.".into();
+        return;
+    }
+
+    let previous_tab = tabs_host::active_tab_id(state);
+    tabs_host::add(state);
+    if tabs_host::active_tab_id(state) == previous_tab {
+        // Match Swift's bounded-tab fallback: when full, reuse the active tab.
+        state.status = "Tab limit reached; opening this table in the current tab.".into();
+    }
+
+    super::invalidate_query_context(state);
+    super::next_generation(&mut state.database_catalog_generation);
+    super::next_generation(&mut state.table_catalog_generation);
+    state.profile = Some(table.database.profile_id);
+    state.database = Some(table.database.name);
+    state.table = None;
+    state.has_page = false;
+    state.grid_has_more = false;
+    state.grid = grid::GridState::default();
+    state.grid_key = None;
+    state.browse = browse::BrowseState::default();
+    state.filter_editor = filter_editor::FilterEditorModel::default();
+    state.filter_editor_key = None;
+    state.inspector = None;
+    state.loading = false;
+    state.error = None;
+    super::choose_table(state, table.name, false);
+}
+
+/// A return intent belongs to one accepted page request in one tab session.
+#[derive(Clone)]
+pub(super) struct PendingScratchpadReturn {
+    entry: ScratchpadEntry,
+    tab: String,
+    session: String,
+    generation: u64,
+}
+
+pub(super) fn apply_pending_scratchpad_return(
+    state: &mut State,
+    tab: &str,
+    session: &str,
+    profile: &str,
+    database: &str,
+    table: &str,
+    generation: u64,
+) {
+    let Some(pending) = state.pending_scratchpad_return.as_ref() else {
+        return;
+    };
+    if pending.tab != tab || pending.session != session || pending.generation != generation {
+        return;
+    }
+    if pending.entry.provenance.profile_id != profile
+        || pending.entry.provenance.database_name != database
+        || pending.entry.table_name != table
+        || tabs_host::active_tab_id(state) != tab
+        || tabs_host::active_session_id(state) != session
+        || state.page_generation != generation
+        || !state.has_page
+    {
+        return;
+    }
+    let entry = state.pending_scratchpad_return.take().unwrap().entry;
+    ScratchpadHost::scratchpad_navigate(state, entry);
+}
+
+impl ScratchpadHost for State {
+    fn scratchpad(&self) -> &InvestigationScratchpad {
+        &self.scratchpad
+    }
+    fn scratchpad_panel_state(&self) -> &ScratchpadPanelState {
+        &self.scratchpad_ui
+    }
+    fn scratchpad_panel_state_mut(&mut self) -> &mut ScratchpadPanelState {
+        &mut self.scratchpad_ui
+    }
+    fn scratchpad_remove_entry(&mut self, id: ScratchpadEntryId) {
+        self.scratchpad.remove(id);
+    }
+    fn scratchpad_clear_all(&mut self) {
+        self.scratchpad.clear();
+    }
+    fn scratchpad_navigate(&mut self, entry: ScratchpadEntry) {
+        self.pending_scratchpad_return = None;
+        let target_tab = self.tabs.as_ref().and_then(|tabs| {
+            tabs.tabs()
+                .iter()
+                .find(|tab| {
+                    tab.identity.profile_id.as_deref() == Some(entry.provenance.profile_id.as_str())
+                        && tab.identity.database.as_deref()
+                            == Some(entry.provenance.database_name.as_str())
+                        && tab.identity.table.as_deref() == Some(entry.table_name.as_str())
+                })
+                .or_else(|| {
+                    tabs.tabs().iter().find(|tab| {
+                        tab.identity.profile_id.as_deref()
+                            == Some(entry.provenance.profile_id.as_str())
+                            && tab.identity.database.as_deref()
+                                == Some(entry.provenance.database_name.as_str())
+                    })
+                })
+        });
+        if let Some(target_tab) = target_tab {
+            if target_tab.id != tabs_host::active_tab_id(self) {
+                let id = target_tab.id.clone();
+                tabs_host::select(self, &id);
+            }
+        }
+        let matching_context = self.profile.as_deref()
+            == Some(entry.provenance.profile_id.as_str())
+            && self.database.as_deref() == Some(entry.provenance.database_name.as_str());
+        if matching_context && self.table.as_deref() != Some(entry.table_name.as_str()) {
+            super::choose_table(self, entry.table_name.clone(), false);
+        }
+        if matching_context && !self.has_page {
+            self.pending_scratchpad_return = Some(PendingScratchpadReturn {
+                entry,
+                tab: tabs_host::active_tab_id(self),
+                session: tabs_host::active_session_id(self),
+                generation: self.page_generation,
+            });
+            self.status = "Returning to captured row…".into();
+            return;
+        }
+        if self.profile.as_deref() != Some(entry.provenance.profile_id.as_str())
+            || self.database.as_deref() != Some(entry.provenance.database_name.as_str())
+            || self.table.as_deref() != Some(entry.table_name.as_str())
+            || !self.has_page
+        {
+            self.status = if entry.provenance.primary_key_values.is_empty() {
+                "This capture has no primary key; row navigation is unavailable.".into()
+            } else {
+                "Unavailable: the captured table page is not retained in this Rune workspace."
+                    .into()
+            };
+            return;
+        }
+        let columns = self
+            .grid
+            .column_metadata()
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
+        let rows = (0..self.grid.row_count())
+            .map(|row| {
+                (0..self.grid.column_count())
+                    .map(|column| self.grid.raw_cell_value(row, column).map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        match scratchpad::locate_row(
+            &entry,
+            self.table.as_deref().unwrap_or_default(),
+            &columns,
+            &rows,
+        ) {
+            ScratchpadRowLocation::SelectedRow(row) => {
+                if let Some(id) = self.grid.row_identity_at(row).map(str::to_owned) {
+                    self.grid.table_state_mut().select(id);
+                    self.inspector = grid::inspector::inspect_row(&self.grid, row);
+                    self.status = "Returned to captured row in retained page".into();
+                }
+            }
+            ScratchpadRowLocation::PrimaryKeyFilters(keys) => {
+                self.install_scratchpad_filter_keys(keys);
+                self.status = "Primary key filters ready; apply them to locate the row.".into();
+            }
+            ScratchpadRowLocation::Unlocatable => {
+                self.status =
+                    "This capture has no primary key; row navigation is unavailable.".into()
+            }
+        }
+    }
+    fn scratchpad_close(&mut self) {
+        self.scratchpad_open = false;
+    }
+}
+
+impl State {
+    fn install_scratchpad_filters(&mut self, entry: &ScratchpadEntry) {
+        self.install_scratchpad_filter_keys(entry.provenance.primary_key_values.clone());
+    }
+
+    fn install_scratchpad_filter_keys(&mut self, keys: Vec<scratchpad::ScratchpadPrimaryKeyValue>) {
+        self.browse.filters = keys
+            .into_iter()
+            .map(|key| TableFilterInput {
+                column: key.column,
+                operator: TableFilterOperator::Equal,
+                value: Some(key.value),
+                second_value: None,
+            })
+            .collect();
+        self.filter_editor
+            .install_applied(&self.grid.column_metadata(), &self.browse.filters);
+        self.browse.filter_draft = self.filter_editor.draft_rows();
+        self.filter_column = self.browse.filters.first().map(|f| f.column.clone());
+        self.filter_value.replace_text(
+            self.browse
+                .filters
+                .first()
+                .and_then(|f| f.value.clone())
+                .unwrap_or_default(),
+        );
+        self.browse.offset = 0;
+    }
+}
+
+pub(super) fn capture_cell(state: &mut State, row: usize, column: usize) {
+    let (Some(profile_id), Some(database_name), Some(table_name)) = (
+        state.profile.clone(),
+        state.database.clone(),
+        state.table.clone(),
+    ) else {
+        state.status = "Unavailable: raw cell source is no longer present.".into();
+        return;
+    };
+    if row >= state.grid.row_count() || column >= state.grid.column_count() {
+        state.status = "Unavailable: raw cell source is no longer present.".into();
+        return;
+    }
+    if state.grid.cell_is_truncated(row, column) {
+        state.status = "Unavailable: this cell is only a truncated preview.".into();
+        return;
+    }
+    let metadata = state.grid.column_metadata();
+    let Some(column_name) = metadata.get(column).map(|column| column.name.clone()) else {
+        return;
+    };
+    let keys = metadata
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.column_key == "PRI")
+        .map(|(index, column)| (index, column.name.clone()))
+        .collect::<Vec<_>>();
+    let row_values = (0..state.grid.column_count())
+        .map(|index| state.grid.raw_cell_value(row, index).map(str::to_owned))
+        .collect::<Vec<_>>();
+    let entry = ScratchpadEntry::capture(
+        table_name,
+        column_name,
+        state.grid.raw_cell_value(row, column),
+        profile_id,
+        database_name,
+        &keys,
+        &row_values,
+    );
+    state.scratchpad.add(entry);
+    state.status = "Cell added to scratchpad".into();
+}
+
+/// Capture a complete inspector value while leaving the immutable grid preview untouched.
+pub(super) fn capture_inspector_cell(state: &mut State, row: usize, column: usize) {
+    // Complete retained cells do not depend on a full-value worker being polled.
+    // Still require the inspector to own this exact row before using the grid.
+    if !state.grid.cell_is_truncated(row, column)
+        && state.inspector.as_ref().is_some_and(|inspector| {
+            inspector.row_index == row
+                && state.grid.row_identity_at(row) == Some(inspector.row_identity.as_str())
+        })
+    {
+        capture_cell(state, row, column);
+        return;
+    }
+    let Some(inspector) = state.inspector.as_ref().filter(|i| {
+        i.row_index == row
+            && state.grid.row_identity_at(row) == Some(i.row_identity.as_str())
+            && inspector_dispatch::values_current(state)
+    }) else {
+        state.status = "Unavailable: resolved inspector value is no longer current.".into();
+        return;
+    };
+    let Some(cell) = inspector.cells.get(column).filter(|c| !c.truncated) else {
+        state.status = "Unavailable: resolved inspector value is no longer current.".into();
+        return;
+    };
+    let (Some(profile_id), Some(database_name), Some(table_name)) = (
+        state.profile.clone(),
+        state.database.clone(),
+        state.table.clone(),
+    ) else {
+        return;
+    };
+    let metadata = state.grid.column_metadata();
+    let keys = metadata
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.column_key == "PRI")
+        .map(|(i, c)| (i, c.name.clone()))
+        .collect::<Vec<_>>();
+    let values = inspector
+        .cells
+        .iter()
+        .map(|c| c.value.clone())
+        .collect::<Vec<_>>();
+    if keys
+        .iter()
+        .any(|(i, _)| inspector.cells.get(*i).is_none_or(|c| c.truncated))
+    {
+        state.status = "Unavailable: primary key value is incomplete.".into();
+        return;
+    }
+    let entry = ScratchpadEntry::capture(
+        table_name,
+        cell.column_name.clone(),
+        cell.value.as_deref(),
+        profile_id,
+        database_name,
+        &keys,
+        &values,
+    );
+    state.scratchpad.add(entry);
+    state.status = "Cell added to scratchpad".into();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolved_inspector(state: &mut State, value: Option<&str>) {
+        super::super::fixture_inspector_scene(state);
+        inspector_dispatch::poll(state);
+        let inspector = state.inspector.as_mut().unwrap();
+        let cell = &mut inspector.cells[4];
+        cell.value = value.map(str::to_owned);
+        cell.rendered_value = cell.value.clone();
+        cell.truncated = false;
+    }
+
+    #[test]
+    fn inspector_add_captures_resolved_raw_json_and_distinguishes_nulls() {
+        for (value, is_null, expected) in [
+            (
+                Some(" {\"b\": 2, \"a\": 1} "),
+                false,
+                " {\"b\": 2, \"a\": 1} ",
+            ),
+            (Some("NULL"), false, "NULL"),
+            (None, true, ""),
+        ] {
+            let mut state = State::default();
+            resolved_inspector(&mut state, value);
+            let preview = state.grid.raw_cell_value(2, 4).map(str::to_owned);
+            capture_inspector_cell(&mut state, 2, 4);
+            let entry = &state.scratchpad.entries()[0];
+            assert_eq!(entry.value, expected);
+            assert_eq!(entry.is_null_value, is_null);
+            assert_eq!(state.grid.raw_cell_value(2, 4), preview.as_deref());
+            assert!(state.grid.cell_is_truncated(2, 4));
+        }
+    }
+
+    #[test]
+    fn inspector_add_rejects_stale_row_context_and_incomplete_primary_keys() {
+        for change in 0..4 {
+            let mut state = State::default();
+            resolved_inspector(&mut state, Some("complete"));
+            match change {
+                0 => state.inspector.as_mut().unwrap().row_index = 1,
+                1 => state.inspector.as_mut().unwrap().row_identity = "stale-row".into(),
+                2 => state.page_generation += 1,
+                _ => state.inspector.as_mut().unwrap().cells[0].truncated = true,
+            }
+            capture_inspector_cell(&mut state, 2, 4);
+            assert!(state.scratchpad.is_empty(), "change {change}");
+        }
+        let mut state = State::default();
+        resolved_inspector(&mut state, Some("complete"));
+        state.inspector.as_mut().unwrap().cells[4].truncated = true;
+        capture_inspector_cell(&mut state, 2, 4);
+        assert!(state.scratchpad.is_empty());
+    }
+
+    #[test]
+    fn palette_cross_context_open_keeps_source_tab_sql_filter_and_selection() {
+        let mut state = State::default();
+        super::super::fixture_null_scratchpad_scene(&mut state);
+        tabs_host::initialize(&mut state, None);
+        tabs_host::navigation_changed(&mut state);
+        let source_tab = tabs_host::active_tab_id(&state);
+        state.query_model.editor.text = "SELECT source draft".into();
+        let columns = state.grid.column_metadata();
+        let selected_row = state.grid.row_identity_at(2).unwrap().to_owned();
+        state.grid.table_state_mut().select(selected_row.clone());
+        state.browse.filters = vec![TableFilterInput {
+            column: "id".into(),
+            operator: TableFilterOperator::Equal,
+            value: Some("3".into()),
+            second_value: None,
+        }];
+        state
+            .filter_editor
+            .install_applied(&columns, &state.browse.filters);
+
+        let mut second_profile = state.profiles[0].clone();
+        second_profile.id = "fixture-profile-02".into();
+        second_profile.name = "Other fixture connection".into();
+        state.profiles.push(second_profile);
+        let destination = Table {
+            database: Database {
+                profile_id: "fixture-profile-02".into(),
+                name: "other_database".into(),
+            },
+            name: "other_table".into(),
+        };
+        CommandPaletteHost::palette_select(
+            &mut state,
+            Item::table(destination, "table:", None),
+            false,
+        );
+
+        assert_eq!(state.tabs.as_ref().unwrap().tabs().len(), 2);
+        assert_ne!(tabs_host::active_tab_id(&state), source_tab);
+        let source = state
+            .tabs
+            .as_ref()
+            .unwrap()
+            .tabs()
+            .iter()
+            .find(|tab| tab.id == source_tab)
+            .unwrap();
+        assert_eq!(source.sql, "SELECT source draft");
+        let key = format!(
+            "{}:{}",
+            source_tab,
+            super::super::grid_table_key("fixture-profile", "fixture_database", "fixture_events")
+        );
+        let retained = state.ui_sessions.get(&key);
+        assert_eq!(
+            retained.filters,
+            vec![TableFilterInput {
+                column: "id".into(),
+                operator: TableFilterOperator::Equal,
+                value: Some("3".into()),
+                second_value: None,
+            }]
+        );
+        assert_eq!(
+            retained.selected_row.as_deref(),
+            Some(selected_row.as_str())
+        );
+        assert_eq!(source.identity.table.as_deref(), Some("fixture_events"));
+    }
+
+    #[test]
+    fn scratchpad_pending_return_waits_for_exact_page_and_preserves_newer_intent() {
+        let mut state = State::default();
+        super::super::fixture_null_scratchpad_scene(&mut state);
+        tabs_host::initialize(&mut state, None);
+        let entry = ScratchpadEntry::capture(
+            "fixture_events",
+            "note",
+            None,
+            "fixture-profile",
+            "fixture_database",
+            &[(0, "id".into()), (1, "event".into())],
+            &[Some("3".into()), Some("invoice.created".into()), None],
+        );
+        state.has_page = false;
+        ScratchpadHost::scratchpad_navigate(&mut state, entry);
+        assert!(state.pending_scratchpad_return.is_some());
+        let tab = tabs_host::active_tab_id(&state);
+        let session = tabs_host::active_session_id(&state);
+        let generation = state.page_generation;
+        state.has_page = true;
+        apply_pending_scratchpad_return(
+            &mut state,
+            &tab,
+            &session,
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+            generation.wrapping_add(1),
+        );
+        assert!(state.pending_scratchpad_return.is_some());
+        apply_pending_scratchpad_return(
+            &mut state,
+            &tab,
+            "another-session",
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+            generation,
+        );
+        assert!(state.pending_scratchpad_return.is_some());
+        apply_pending_scratchpad_return(
+            &mut state,
+            &tab,
+            &session,
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+            generation,
+        );
+        assert!(state.pending_scratchpad_return.is_none());
+        assert_eq!(state.grid.selected_row_indices(), [2]);
+    }
+
+    #[test]
+    fn scratchpad_return_selects_the_retained_null_row_by_its_primary_key() {
+        let mut state = State::default();
+        super::super::fixture_null_scratchpad_scene(&mut state);
+        let entry = ScratchpadEntry::capture(
+            "fixture_events",
+            "note",
+            None,
+            "fixture-profile",
+            "fixture_database",
+            &[(0, "id".into()), (1, "event".into())],
+            &[Some("3".into()), Some("invoice.created".into()), None],
+        );
+        let expected_row = state.grid.row_identity_at(2).unwrap().to_owned();
+        ScratchpadHost::scratchpad_navigate(&mut state, entry);
+        assert_eq!(state.grid.selected_row_indices(), [2]);
+        assert_eq!(
+            state.grid.table_state().cursor(),
+            Some(expected_row.as_str())
+        );
+        assert_eq!(state.status, "Returned to captured row in retained page");
+    }
+
+    #[test]
+    fn scratchpad_return_switches_to_inactive_database_tab_and_waits_for_its_page() {
+        let mut state = State::default();
+        super::super::fixture_null_scratchpad_scene(&mut state);
+        tabs_host::initialize(&mut state, None);
+        let source = tabs_host::active_tab_id(&state);
+        tabs_host::add(&mut state);
+        let target = tabs_host::active_tab_id(&state);
+        state.profile = Some("fixture-profile".into());
+        state.database = Some("fixture_database".into());
+        state.table = Some("fixture_events".into());
+        tabs_host::navigation_changed(&mut state);
+        tabs_host::select(&mut state, &source);
+        let entry = ScratchpadEntry::capture(
+            "fixture_events",
+            "note",
+            None,
+            "fixture-profile",
+            "fixture_database",
+            &[(0, "id".into()), (1, "event".into())],
+            &[Some("3".into()), Some("invoice.created".into()), None],
+        );
+        ScratchpadHost::scratchpad_navigate(&mut state, entry);
+        assert_eq!(tabs_host::active_tab_id(&state), target);
+        assert_eq!(state.database.as_deref(), Some("fixture_database"));
+        assert!(state.pending_scratchpad_return.is_some());
+        assert!(!state.has_page);
+    }
+
+    #[test]
+    fn superseding_table_navigation_cancels_pending_scratchpad_return() {
+        let mut state = State::default();
+        super::super::fixture_null_scratchpad_scene(&mut state);
+        state.has_page = false;
+        let entry = ScratchpadEntry::capture(
+            "fixture_events",
+            "note",
+            Some("captured".into()),
+            "fixture-profile",
+            "fixture_database",
+            &[(0, "id".into())],
+            &[Some("3".into())],
+        );
+        ScratchpadHost::scratchpad_navigate(&mut state, entry);
+        assert!(state.pending_scratchpad_return.is_some());
+        tabs_host::navigation_changed(&mut state);
+        assert!(state.pending_scratchpad_return.is_none());
+        state.has_page = true;
+        let generation = state.page_generation;
+        apply_pending_scratchpad_return(
+            &mut state,
+            "rune-tab-1",
+            "rune-tab-session-1",
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+            generation,
+        );
+        assert_eq!(state.status, "Returning to captured row…");
+    }
+}

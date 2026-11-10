@@ -1,0 +1,208 @@
+//! Clicked-row table context actions mounted by the Rune sidebar.
+use crate::*;
+use my_dbms_ffi::TableBrowsePreferenceRecord;
+use rune::{PopupItem, PopupMenu, Tx};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Target {
+    pub profile_id: String,
+    pub database: String,
+    pub table: String,
+    pub tab_id: String,
+}
+
+#[derive(Default)]
+pub(super) struct HostState {
+    pub(super) generation: u64,
+}
+
+pub(super) fn target(state: &State, table: &str) -> Option<Target> {
+    Some(Target {
+        profile_id: state.profile.clone()?,
+        database: state.database.clone()?,
+        table: table.to_owned(),
+        tab_id: state.tabs.as_ref().map(|tabs| tabs.active().id.clone())?,
+    })
+}
+
+pub(super) fn target_current(state: &State, target: &Target, generation: u64) -> bool {
+    state.table_sidebar.generation == generation
+        && state.profile.as_deref() == Some(target.profile_id.as_str())
+        && state.database.as_deref() == Some(target.database.as_str())
+        && state.tabs.as_ref().map(|tabs| tabs.active().id.as_str()) == Some(target.tab_id.as_str())
+}
+
+pub(super) fn menu() -> PopupMenu {
+    PopupMenu::new()
+        .item(PopupItem::new("copy-table-name", "Copy Table Name"))
+        .item(PopupItem::new(
+            "copy-create-table-sql",
+            "Copy CREATE TABLE SQL",
+        ))
+        .item(PopupItem::new(
+            "open-without-saved-filters",
+            "Open without saved filters",
+        ))
+        .item(PopupItem::new(
+            "forget-saved-filters",
+            "Forget saved filters",
+        ))
+        .item(PopupItem::new("export-csv", "Export CSV…"))
+        .item(PopupItem::new("export-json", "Export JSON…"))
+        .item(PopupItem::new("export-jsonl", "Export JSON Lines…"))
+        .item(PopupItem::new("export-sql", "Export SQL INSERTs…"))
+}
+
+pub(super) fn export_format(picked: &str) -> Option<complete_table_export_host::Format> {
+    match picked {
+        "export-csv" => Some(complete_table_export_host::Format::Csv),
+        "export-json" => Some(complete_table_export_host::Format::Json),
+        "export-jsonl" => Some(complete_table_export_host::Format::JsonLines),
+        "export-sql" => Some(complete_table_export_host::Format::Sql),
+        _ => None,
+    }
+}
+
+pub(super) fn empty_saved_preference() -> TableBrowsePreferenceRecord {
+    TableBrowsePreferenceRecord {
+        filters: Vec::new(),
+        sort: None,
+    }
+}
+
+pub(super) fn dispatch(state: &mut State, target: Target, picked: Option<&str>, tx: &mut Tx) {
+    match picked {
+        Some("copy-table-name") => tx.copy(target.table.clone()),
+        Some("copy-create-table-sql") => copy_create_sql(state, target.clone()),
+        Some("open-without-saved-filters") => open_without_filters(state, &target),
+        Some("forget-saved-filters") => forget_saved_filters(state, target.clone()),
+        Some(action) if export_format(action).is_some() => {
+            complete_table_export_dispatch::open_for_target(
+                state,
+                complete_table_export_host::ExportContext {
+                    profile_id: target.profile_id.clone(),
+                    database: target.database.clone(),
+                    table: target.table.clone(),
+                    estimated_rows: None,
+                },
+                export_format(action).expect("format was checked"),
+                tx,
+            );
+        }
+        _ => {}
+    }
+    let _ = tx;
+}
+
+fn open_without_filters(state: &mut State, target: &Target) {
+    if state.profile.as_deref() != Some(target.profile_id.as_str())
+        || state.database.as_deref() != Some(target.database.as_str())
+        || state.tabs.as_ref().map(|tabs| tabs.active().id.as_str()) != Some(target.tab_id.as_str())
+    {
+        return;
+    }
+    state.sidebar_bypass_target = Some((
+        target.profile_id.clone(),
+        target.database.clone(),
+        target.table.clone(),
+    ));
+    // `choose_table` first retains the outgoing table's browse state. It
+    // consumes this one-shot key only when constructing the destination.
+    choose_table(state, target.table.clone(), true);
+}
+
+fn copy_create_sql(state: &mut State, target: Target) {
+    state.table_sidebar.generation = state.table_sidebar.generation.wrapping_add(1);
+    let generation = state.table_sidebar.generation;
+    let Some(engine) = state.engine.clone() else {
+        state.status = "Unavailable: the database engine is not ready.".into();
+        return;
+    };
+    let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+        state.status = "Unavailable: the app is not ready.".into();
+        return;
+    };
+    std::thread::spawn(move || {
+        let result = engine.create_table_sql(
+            target.profile_id.clone(),
+            target.database.clone(),
+            target.table.clone(),
+        );
+        handle.update(move |state, tx| {
+            apply_create_sql_result(state, &target, generation, result, tx);
+        });
+    });
+}
+
+pub(super) fn apply_create_sql_result<E>(
+    state: &mut State,
+    target: &Target,
+    generation: u64,
+    result: Result<String, E>,
+    tx: &mut Tx,
+) -> bool {
+    if !target_current(state, target, generation) {
+        return false;
+    }
+    match result {
+        Ok(sql) => {
+            tx.copy(sql);
+            state.status = "CREATE TABLE SQL copied".into();
+            state.error = None;
+        }
+        Err(_) => {
+            state.status = "Could not copy CREATE TABLE SQL".into();
+            state.error = Some(
+                "The table definition could not be read. Check the connection and try again."
+                    .into(),
+            );
+        }
+    }
+    true
+}
+
+fn forget_saved_filters(state: &mut State, target: Target) {
+    state.table_sidebar.generation = state.table_sidebar.generation.wrapping_add(1);
+    let generation = state.table_sidebar.generation;
+    let Some(engine) = state.engine.clone() else {
+        state.status = "Unavailable: the database engine is not ready.".into();
+        return;
+    };
+    let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+        state.status = "Unavailable: the app is not ready.".into();
+        return;
+    };
+    std::thread::spawn(move || {
+        let result = engine.save_table_browse_preference(
+            target.profile_id.clone(),
+            target.database.clone(),
+            target.table.clone(),
+            empty_saved_preference(),
+        );
+        handle.update(move |state, _| {
+            apply_forget_result(state, &target, generation, result);
+        });
+    });
+}
+
+pub(super) fn apply_forget_result<E>(
+    state: &mut State,
+    target: &Target,
+    generation: u64,
+    result: Result<(), E>,
+) -> bool {
+    if !target_current(state, target, generation) {
+        return false;
+    }
+    match result {
+        Ok(()) => {
+            state.status = "Saved filters forgotten".into();
+            state.error = None;
+        }
+        Err(_) => {
+            state.status = "Could not forget saved filters".into();
+            state.error = Some("Saved filters could not be updated.".into());
+        }
+    }
+    true
+}

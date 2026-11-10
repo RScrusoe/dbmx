@@ -1,0 +1,688 @@
+//! Rune presentation for the native shell's bounded context-tab strip.
+//!
+//! This module owns no tabs and performs no workspace or engine operations. The host supplies
+//! an immutable presentation snapshot, keeps the small menu state, and handles callbacks. The
+//! view emits intent only: select, add, close, duplicate, and reorder.
+
+use rune::{col, icon, row, text, Color, Cursor, Cx, El, Key, KeyEvent, TextStyle, Tx};
+use rune_kit::{Kit, Menu, MenuItem};
+
+pub const MAX_VISIBLE_TABS: usize = 8;
+const TAB_MIN_WIDTH: f32 = 84.0;
+const TAB_MAX_WIDTH: f32 = 176.0;
+const TAB_HEIGHT: f32 = 30.0;
+
+/// Host-provided immutable data for one tab. `title` is the full Swift title
+/// (`profile · database › table`) so this view can retain its current label rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabPresentation {
+    pub id: String,
+    pub title: String,
+    pub can_duplicate: bool,
+}
+
+impl TabPresentation {
+    pub fn new(id: impl Into<String>, title: impl Into<String>, can_duplicate: bool) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            can_duplicate,
+        }
+    }
+
+    /// Swift shows the table name as the compact label, keeping the full path in its tooltip.
+    pub fn label(&self) -> (&str, Option<&str>) {
+        if let Some((_, table)) = self.title.split_once("› ") {
+            (table, Some(self.title.as_str()))
+        } else {
+            (self.title.as_str(), None)
+        }
+    }
+}
+
+/// Active-tab accent and its quiet background wash, supplied by the shell's
+/// existing user-configurable accent preference.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabsViewAccent {
+    pub color: Color,
+    pub wash: Color,
+}
+
+/// The only mutable state this presentation needs. Keep it in the host so a
+/// redraw can retain an open context menu without giving the view tab ownership.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TabsViewState {
+    pub context_menu: Option<TabContextMenuState>,
+    pub hovered_tab_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabContextMenuState {
+    pub tab_id: String,
+    pub point: [f32; 2],
+}
+
+/// Minimal state and event boundary required to mount [`view`]. Implementations
+/// should update their tab/workspace model in response to the callbacks.
+pub trait TabsViewHost: 'static {
+    fn tabs_view_items(&self) -> &[TabPresentation];
+    fn tabs_view_active_id(&self) -> &str;
+    fn tabs_view_can_add(&self) -> bool;
+    fn tabs_view_accent(&self) -> TabsViewAccent;
+    fn tabs_view_state(&self) -> &TabsViewState;
+    fn tabs_view_state_mut(&mut self) -> &mut TabsViewState;
+
+    fn tabs_view_select(&mut self, id: &str);
+    fn tabs_view_add(&mut self);
+    fn tabs_view_close(&mut self, id: &str);
+    fn tabs_view_duplicate(&mut self, id: &str);
+    /// Request moving `id` to the supplied destination index in current order.
+    fn tabs_view_reorder(&mut self, id: &str, destination_index: usize);
+}
+
+/// Build a compact, horizontally scrolling tab strip. Append `overlays` to the
+/// host's root after this element, following the pattern used by Rune menu views.
+pub fn view<H: TabsViewHost>(host: &H, _: &mut Cx<H>, kit: &Kit, overlays: &mut Vec<El>) -> El {
+    let items = host.tabs_view_items();
+    let active_id = host.tabs_view_active_id().to_owned();
+    let accent = host.tabs_view_accent();
+    let count = items.len().min(MAX_VISIBLE_TABS);
+    let mut contents = row()
+        .key("context-tab-strip-items")
+        .h(TAB_HEIGHT)
+        .gap(4.0)
+        .center_y()
+        .px(10.0);
+
+    for item in items.iter().take(MAX_VISIBLE_TABS) {
+        let id = item.id.clone();
+        let active = id == active_id;
+        let (label, tooltip) = item.label();
+        let label = label.to_owned();
+        let help = tooltip.map(str::to_owned).unwrap_or_else(|| label.clone());
+        let close_visible =
+            active || host.tabs_view_state().hovered_tab_id.as_deref() == Some(&item.id);
+        let context_id = item.id.clone();
+        let close = if close_visible {
+            row()
+                .key(format!("context-tab-close-{id}"))
+                .size(14.0, 14.0)
+                .center_y()
+                .items_center()
+                .radius(7.0)
+                .hover(kit.c.hover)
+                .cursor(Cursor::Pointer)
+                .role("button")
+                .focusable(true)
+                .on_key(handle_key::<H>)
+                .label(format!("Close {label}"))
+                .on_press_tx(move |host: &mut H, _: &mut Tx| host.tabs_view_close(&id))
+                .child(
+                    text("×")
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(kit.c.text_muted),
+                )
+        } else {
+            row()
+                .key(format!("context-tab-close-{id}"))
+                .size(14.0, 14.0)
+                .a11y_hidden()
+                .child(
+                    text("×")
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(Color::TRANSPARENT),
+                )
+        };
+
+        let tab_id = item.id.clone();
+        let mut tab = col()
+            .key(format!("context-tab-{}", item.id))
+            .h(TAB_HEIGHT)
+            .min_w(TAB_MIN_WIDTH)
+            .max_w(TAB_MAX_WIDTH)
+            .grow(1.0)
+            .shrink()
+            .radius(kit.radius.sm)
+            .fill(if active {
+                accent.wash
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .hover(kit.c.hover)
+            .cursor(Cursor::Pointer)
+            .role("tab")
+            .focusable(true)
+            .focus_selected(active)
+            .on_key(handle_key::<H>)
+            .label(label.clone())
+            .help(help)
+            .on_press_tx({
+                let id = item.id.clone();
+                move |host: &mut H, _: &mut Tx| host.tabs_view_select(&id)
+            })
+            .on_hover_change(move |host: &mut H, hovering, _| {
+                let state = host.tabs_view_state_mut();
+                if hovering {
+                    state.hovered_tab_id = Some(tab_id.clone());
+                } else if state.hovered_tab_id.as_deref() == Some(&tab_id) {
+                    state.hovered_tab_id = None;
+                }
+            })
+            .on_secondary_press(move |host: &mut H, point, _| {
+                host.tabs_view_state_mut().context_menu = Some(TabContextMenuState {
+                    tab_id: context_id.clone(),
+                    point: [point.x, point.y],
+                });
+            });
+        let body = row()
+            .key(format!("context-tab-body-{}", item.id))
+            .h(TAB_HEIGHT - 2.0)
+            .gap(5.0)
+            .center_y()
+            .px(8.0)
+            .child(
+                icon(&rune_theme_opencode::icons::OUTLINE_PAIR, 12.0).color(if active {
+                    accent.color
+                } else {
+                    kit.c.icon_muted
+                }),
+            )
+            .child(
+                text(label)
+                    .font(TextStyle::new(11.0, if active { 500.0 } else { 400.0 }))
+                    .color(kit.c.text_base)
+                    .truncate_middle()
+                    .grow(1.0),
+            )
+            .child(close);
+        tab = tab.child(body).child(
+            row()
+                .key(format!("context-tab-active-mark-{}", item.id))
+                .h(2.0)
+                .mx(8.0)
+                .radius(1.0)
+                .fill(if active {
+                    accent.color
+                } else {
+                    Color::TRANSPARENT
+                }),
+        );
+        contents = contents.child(tab);
+    }
+
+    let add_enabled = host.tabs_view_can_add() && count < MAX_VISIBLE_TABS;
+    let add = row()
+        .key("add-context-tab")
+        .size(28.0, TAB_HEIGHT)
+        .center_y()
+        .items_center()
+        .radius(kit.radius.sm)
+        .cursor(if add_enabled {
+            Cursor::Pointer
+        } else {
+            Cursor::Default
+        })
+        .role("button")
+        .focusable(true)
+        .on_key(handle_key::<H>)
+        .label(if add_enabled {
+            "New tab"
+        } else {
+            "Maximum 8 tabs"
+        })
+        .help(if add_enabled {
+            "New context tab (⌘T)"
+        } else {
+            "Maximum 8 tabs"
+        })
+        .dim(if add_enabled { 1.0 } else { 0.45 })
+        .on_press_tx(move |host: &mut H, _: &mut Tx| {
+            if add_enabled {
+                host.tabs_view_add();
+            }
+        })
+        .child(icon(&rune_theme_opencode::icons::PLUS, 14.0).color(kit.c.icon_muted));
+    contents = contents.child(add);
+
+    let mut strip = row()
+        .key("context-tab-strip")
+        .w_full()
+        .h(TAB_HEIGHT + 8.0)
+        .min_w(0.0)
+        .items_center()
+        .role("tablist")
+        .label("Context tabs")
+        .focusable(true)
+        .focus_group()
+        .on_key(handle_key::<H>);
+    strip = strip.child(
+        row()
+            .key("context-tab-strip-scroll")
+            .w_full()
+            .h_full()
+            .min_w(0.0)
+            .scroll_x()
+            .child(contents),
+    );
+
+    let menu_state = host.tabs_view_state().context_menu.clone();
+    if let Some(menu_state) = menu_state {
+        if let Some(index) = items
+            .iter()
+            .take(MAX_VISIBLE_TABS)
+            .position(|item| item.id == menu_state.tab_id)
+        {
+            let item = items[index].clone();
+            let menu_key = format!("context-tab-menu-{}", item.id);
+            let close_id = item.id.clone();
+            let duplicate_id = item.id.clone();
+            let left_id = item.id.clone();
+            let right_id = item.id.clone();
+            let menu = Menu::new(menu_key)
+                .at(menu_state.point[0], menu_state.point[1])
+                .open(true)
+                .item(
+                    MenuItem::new("Duplicate Tab")
+                        .shortcut("⌘D")
+                        .disabled(!item.can_duplicate || !host.tabs_view_can_add())
+                        .on_select_tx(move |host: &mut H, _| {
+                            host.tabs_view_state_mut().context_menu = None;
+                            host.tabs_view_duplicate(&duplicate_id);
+                        }),
+                )
+                .item(
+                    MenuItem::new("Move Left")
+                        .disabled(index == 0)
+                        .on_select_tx(move |host: &mut H, _| {
+                            host.tabs_view_state_mut().context_menu = None;
+                            host.tabs_view_reorder(&left_id, index.saturating_sub(1));
+                        }),
+                )
+                .item(
+                    MenuItem::new("Move Right")
+                        .disabled(index + 1 >= count)
+                        .on_select_tx(move |host: &mut H, _| {
+                            host.tabs_view_state_mut().context_menu = None;
+                            host.tabs_view_reorder(
+                                &right_id,
+                                (index + 1).min(count.saturating_sub(1)),
+                            );
+                        }),
+                )
+                .separator()
+                .item(MenuItem::new("Close Tab").shortcut("⌘W").on_select_tx(
+                    move |host: &mut H, _| {
+                        host.tabs_view_state_mut().context_menu = None;
+                        host.tabs_view_close(&close_id);
+                    },
+                ))
+                .on_close(|host: &mut H| host.tabs_view_state_mut().context_menu = None);
+            let _ = menu.build(kit, overlays);
+        }
+    }
+    strip
+}
+
+fn handle_key<H: TabsViewHost>(host: &mut H, event: &KeyEvent, _: &mut Tx) -> bool {
+    if event.is_command('t') {
+        if host.tabs_view_can_add() && host.tabs_view_items().len() < MAX_VISIBLE_TABS {
+            host.tabs_view_add();
+        }
+        return true;
+    }
+    if event.is_command('w') {
+        let id = host.tabs_view_active_id().to_owned();
+        host.tabs_view_close(&id);
+        return true;
+    }
+    if event.is_command('d') {
+        let id = host.tabs_view_active_id().to_owned();
+        let can_duplicate = host
+            .tabs_view_items()
+            .iter()
+            .take(MAX_VISIBLE_TABS)
+            .find(|item| item.id == id)
+            .is_some_and(|item| item.can_duplicate);
+        if can_duplicate && host.tabs_view_can_add() {
+            host.tabs_view_duplicate(&id);
+        }
+        return true;
+    }
+    let active = host.tabs_view_active_id().to_owned();
+    let items = host
+        .tabs_view_items()
+        .iter()
+        .take(MAX_VISIBLE_TABS)
+        .collect::<Vec<_>>();
+    let Some(current) = items.iter().position(|item| item.id == active) else {
+        return false;
+    };
+    let destination = match event.key {
+        Key::Left => current.checked_sub(1),
+        Key::Right => (current + 1 < items.len()).then_some(current + 1),
+        Key::Home => Some(0),
+        Key::End => items.len().checked_sub(1),
+        Key::Tab if event.mods.ctrl => Some(if event.mods.shift {
+            current
+                .checked_sub(1)
+                .unwrap_or(items.len().saturating_sub(1))
+        } else {
+            (current + 1) % items.len()
+        }),
+        _ => None,
+    };
+    if let Some(index) = destination {
+        if let Some(id) = items.get(index).map(|item| item.id.clone()) {
+            host.tabs_view_select(&id);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Host {
+        items: Vec<TabPresentation>,
+        active: String,
+        state: TabsViewState,
+        actions: Vec<String>,
+        add_ok: bool,
+    }
+    impl TabsViewHost for Host {
+        fn tabs_view_items(&self) -> &[TabPresentation] {
+            &self.items
+        }
+        fn tabs_view_active_id(&self) -> &str {
+            &self.active
+        }
+        fn tabs_view_can_add(&self) -> bool {
+            self.add_ok
+        }
+        fn tabs_view_accent(&self) -> TabsViewAccent {
+            TabsViewAccent {
+                color: rune::color::hex("#4ac9d8").unwrap(),
+                wash: rune::color::hex("#304d50").unwrap(),
+            }
+        }
+        fn tabs_view_state(&self) -> &TabsViewState {
+            &self.state
+        }
+        fn tabs_view_state_mut(&mut self) -> &mut TabsViewState {
+            &mut self.state
+        }
+        fn tabs_view_select(&mut self, id: &str) {
+            self.actions.push(format!("select:{id}"));
+            self.active = id.into();
+        }
+        fn tabs_view_add(&mut self) {
+            self.actions.push("add".into());
+        }
+        fn tabs_view_close(&mut self, id: &str) {
+            self.actions.push(format!("close:{id}"));
+        }
+        fn tabs_view_duplicate(&mut self, id: &str) {
+            self.actions.push(format!("duplicate:{id}"));
+        }
+        fn tabs_view_reorder(&mut self, id: &str, to: usize) {
+            self.actions.push(format!("reorder:{id}:{to}"));
+        }
+    }
+    fn runtime_view(host: &Host, cx: &mut Cx<Host>) -> El {
+        let kit = rune_theme_opencode::kit(cx.system_dark());
+        let mut overlays = Vec::new();
+        let strip = view(host, cx, kit, &mut overlays);
+        let mut root = row().child(strip);
+        for overlay in overlays {
+            root = root.child(overlay);
+        }
+        root
+    }
+    #[test]
+    fn runtime_strip_renders_bounded_labels_add_and_context_menu() {
+        use rune::{Env, Runtime};
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let host = Host {
+                items: vec![
+                    TabPresentation::new("one", "Local · tenant › customers", true),
+                    TabPresentation::new("two", "Local · tenant › orders", true),
+                ],
+                active: "one".into(),
+                add_ok: true,
+                state: TabsViewState {
+                    context_menu: Some(TabContextMenuState {
+                        tab_id: "one".into(),
+                        point: [100.0, 40.0],
+                    }),
+                    ..TabsViewState::default()
+                },
+                ..Host::default()
+            };
+            let mut runtime = Runtime::new(host, runtime_view, size, Env::new(true, 1.0));
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+            assert!(elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("context-tab-one")));
+            assert!(elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("context-tab-close-one")));
+            assert!(elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("add-context-tab")));
+            assert!(elements
+                .iter()
+                .any(|e| e.text.as_deref() == Some("customers")));
+            runtime.frame(0.1);
+            assert!(runtime
+                .elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Move Right")));
+            assert!(runtime
+                .elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Duplicate Tab")));
+            let target = runtime
+                .elements()
+                .into_iter()
+                .find(|e| e.text.as_deref() == Some("Move Right"))
+                .unwrap()
+                .rect;
+            let (x, y) = (target[0] + target[2] / 2.0, target[1] + target[3] / 2.0);
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.2);
+            assert_eq!(runtime.state.actions, ["reorder:one:1"]);
+            assert!(runtime.state.state.context_menu.is_none());
+            let accessibility = runtime.accessibility_json();
+            let tab = &accessibility["children"][0]["children"][0]["children"][0]["children"][0];
+            assert_eq!(tab["key"], "context-tab-one", "{accessibility}");
+            assert_eq!(tab["states"][0], "selected", "{accessibility}");
+        }
+    }
+    #[test]
+    fn runtime_pointer_and_keyboard_emit_host_intents_only() {
+        use rune::{Env, Runtime};
+        let host = Host {
+            items: vec![
+                TabPresentation::new("one", "profile", true),
+                TabPresentation::new("two", "profile2", true),
+            ],
+            active: "one".into(),
+            add_ok: true,
+            ..Host::default()
+        };
+        let mut runtime = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let second_tab = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("context-tab-two"))
+            .unwrap()
+            .rect;
+        let (x, y) = (
+            second_tab[0] + second_tab[2] / 2.0,
+            second_tab[1] + second_tab[3] / 2.0,
+        );
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.05);
+        let add = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("add-context-tab"))
+            .unwrap()
+            .rect;
+        let (x, y) = (add[0] + add[2] / 2.0, add[1] + add[3] / 2.0);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.1);
+        assert_eq!(runtime.state.actions, ["select:two", "add"]);
+        runtime.key(KeyEvent {
+            key: Key::Left,
+            mods: Default::default(),
+        });
+        runtime.frame(0.1);
+        runtime.key(KeyEvent {
+            key: Key::Command('d'),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(0.1);
+        assert_eq!(
+            runtime.state.actions,
+            ["select:two", "add", "select:one", "duplicate:one"]
+        );
+        runtime.key(KeyEvent {
+            key: Key::Command('w'),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(0.1);
+        assert_eq!(
+            runtime.state.actions,
+            [
+                "select:two",
+                "add",
+                "select:one",
+                "duplicate:one",
+                "close:one"
+            ]
+        );
+        runtime.frame(0.2);
+        let close = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("context-tab-close-one"))
+            .unwrap()
+            .rect;
+        let (x, y) = (close[0] + close[2] / 2.0, close[1] + close[3] / 2.0);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.3);
+        assert_eq!(
+            runtime.state.actions,
+            [
+                "select:two",
+                "add",
+                "select:one",
+                "duplicate:one",
+                "close:one",
+                "close:one"
+            ]
+        );
+    }
+
+    #[test]
+    fn runtime_caps_rendered_tabs_at_eight_even_if_host_snapshot_is_larger() {
+        use rune::{Env, Runtime};
+        let host = Host {
+            items: (0..10)
+                .map(|index| {
+                    TabPresentation::new(format!("{index}"), format!("profile {index}"), true)
+                })
+                .collect(),
+            active: "0".into(),
+            add_ok: true,
+            ..Host::default()
+        };
+        let mut runtime = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        for index in 0..MAX_VISIBLE_TABS {
+            assert!(elements.iter().any(|element| {
+                element.key.as_deref() == Some(&format!("context-tab-{index}"))
+            }));
+        }
+        assert!(!elements
+            .iter()
+            .any(|element| { element.key.as_deref() == Some("context-tab-8") }));
+        let add = elements
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("add-context-tab"))
+            .unwrap()
+            .rect;
+        let (x, y) = (add[0] + add[2] / 2.0, add[1] + add[3] / 2.0);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.1);
+        assert!(runtime.state.actions.is_empty());
+    }
+
+    #[test]
+    fn headless_tab_strip_png_and_tree_render_at_both_shell_sizes() {
+        use rune::tooling::{headless, Args};
+
+        let dir = std::env::temp_dir().join(format!("mydbms-tabs-view-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (width, height) in [(900u32, 620u32), (1280, 800)] {
+            let png_path = dir.join(format!("{width}x{height}.png"));
+            let tree_path = dir.join(format!("{width}x{height}.json"));
+            let args = Args::parse_from(
+                [
+                    "--snap".into(),
+                    png_path.to_string_lossy().into_owned(),
+                    "--tree".into(),
+                    tree_path.to_string_lossy().into_owned(),
+                    "--size".into(),
+                    format!("{width}x{height}"),
+                    "--scale".into(),
+                    "1".into(),
+                    "--theme".into(),
+                    "dark".into(),
+                ]
+                .into(),
+            );
+            let spec = rune::AppSpec::new(
+                "Context tabs",
+                (width as f32, height as f32),
+                || Host {
+                    items: vec![
+                        TabPresentation::new("one", "Local · tenant › customers", true),
+                        TabPresentation::new("two", "Local · tenant › orders", true),
+                    ],
+                    active: "one".into(),
+                    add_ok: true,
+                    ..Host::default()
+                },
+                runtime_view,
+            );
+            headless(rune::App::new(spec).windowless(), args);
+            let png = std::fs::read(png_path).expect("tab strip PNG");
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), width);
+            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), height);
+            let tree = std::fs::read_to_string(tree_path).expect("tab strip element tree");
+            assert!(tree.contains("context-tab-one"), "{tree}");
+            assert!(tree.contains("add-context-tab"), "{tree}");
+        }
+    }
+}

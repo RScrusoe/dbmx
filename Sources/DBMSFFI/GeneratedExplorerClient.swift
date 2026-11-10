@@ -468,10 +468,10 @@ public extension GeneratedExplorerClient {
                         _ = try await holder.run { engine in try engine.testConnection(input: input) }
                     }
                 } catch let error as ExplorerError {
-                    throw profileTestError(error)
+                    throw profileTestError(error, engine: draft.engine)
                 } catch {
                     throw ExplorerClientError.connection(
-                        message: "The MySQL connection could not be tested."
+                        message: "The \(draft.engine.displayName) connection could not be tested."
                     )
                 }
             },
@@ -868,18 +868,16 @@ public extension GeneratedExplorerClient {
 }
 
 #if canImport(my_dbms_ffi)
-func profileTestError(_ error: ExplorerError) -> ExplorerClientError {
+func profileTestError(_ error: ExplorerError, engine: ExplorerDatabaseEngine) -> ExplorerClientError {
     switch error {
     case .InvalidProfile:
         .validation(message: "The connection profile is invalid.")
     case .ProfileNotFound:
         .connection(message: "The saved password for this profile is unavailable.")
     case .Connection:
-        .connection(
-            message: "MySQL could not establish a connection. Check the host, port, credentials, and TLS setting."
-        )
+        .connection(message: engine.connectionFailedMessage)
     case .OperationTimedOut:
-        .connection(message: "The MySQL connection timed out.")
+        .connection(message: engine.connectionTimedOutMessage)
     case .Explorer:
         .connection(
             message: "The connection succeeded, but the default database could not be verified."
@@ -896,6 +894,20 @@ func profileTestError(_ error: ExplorerError) -> ExplorerClientError {
         .operation(message: "The connection test could not be completed.")
     case .InvalidConnectionTimeout:
         .validation(message: "The connection timeout must be between 1 and 600 seconds.")
+    }
+}
+
+private extension ExplorerDatabaseEngine {
+    /// The test failure must name the engine that actually failed, or a D1
+    /// test that never touched MySQL reads as "testing with MySQL".
+    var connectionFailedMessage: String {
+        self == .mySQL
+            ? "MySQL could not establish a connection. Check the host, port, credentials, and TLS setting."
+            : "Cloudflare D1 could not connect. Check the D1 database name and that wrangler is installed and logged in."
+    }
+
+    var connectionTimedOutMessage: String {
+        self == .mySQL ? "The MySQL connection timed out." : "The Cloudflare D1 connection timed out."
     }
 }
 
@@ -1645,7 +1657,9 @@ private func connectionProfileInput(_ draft: ExplorerProfileDraft) -> Connection
         accessMode: profileAccessMode(draft.accessMode),
         tlsMode: profileTLSMode(draft.tlsMode),
         defaultDatabase: draft.defaultDatabase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draft.defaultDatabase,
-        folder: draft.folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draft.folder
+        folder: draft.folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draft.folder,
+        engine: profileEngine(draft.engine),
+        d1AccountId: draft.d1AccountID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draft.d1AccountID
     )
 }
 
@@ -1659,7 +1673,9 @@ private func explorerProfile(_ record: ConnectionProfileRecord) -> ExplorerProfi
         accessMode: explorerAccessMode(record.accessMode),
         tlsMode: explorerTLSMode(record.tlsMode),
         defaultDatabase: record.defaultDatabase,
-        folder: record.folder
+        folder: record.folder,
+        engine: explorerDatabaseEngine(record.engine),
+        d1AccountID: record.d1AccountId
     )
 }
 
@@ -2065,6 +2081,20 @@ private func tableFilterOperator(_ value: ExplorerTableFilterOperator) -> TableF
     case .doesNotHaveJsonPath: .doesNotHaveJsonPath
     case .isNull: .isNull
     case .isNotNull: .isNotNull
+    }
+}
+
+private func profileEngine(_ value: ExplorerDatabaseEngine) -> ProfileEngine {
+    switch value {
+    case .mySQL: .mySql
+    case .d1: .d1
+    }
+}
+
+private func explorerDatabaseEngine(_ value: ProfileEngine) -> ExplorerDatabaseEngine {
+    switch value {
+    case .mySql: .mySQL
+    case .d1: .d1
     }
 }
 

@@ -1,0 +1,608 @@
+//! Rune view for the reusable multi-row table filter editor.
+//! The host owns retained [`FilterEditorModel`] state and schedules effects.
+
+use super::filter_editor::{
+    available_operators, FilterEditorEffect, FilterEditorModel, FilterOperator,
+};
+use my_dbms_ffi::TableColumnRecord;
+use rune::{col, row, spacer, text, Cx, El, ScrollSpec};
+use rune_kit::{Button, ButtonVariant, Kit, Select, SelectAppearance, TextInput};
+
+pub trait FilterEditorHost: 'static {
+    fn filter_editor(&self) -> &FilterEditorModel;
+    fn filter_editor_mut(&mut self) -> &mut FilterEditorModel;
+    fn filter_columns(&self) -> Vec<TableColumnRecord>;
+    /// Called only at Apply/Clear. Implementations enqueue work off-thread.
+    fn filter_editor_effect(&mut self, effect: FilterEditorEffect);
+    /// Mirrors the text field for older shell shortcuts while edits remain local.
+    fn filter_value_changed(&mut self, _value: &str) {}
+    fn filter_column_changed(&mut self, _value: &str) {}
+    fn filter_column_select_open_changed(&mut self, _open: bool) {}
+    /// Apply column-aware time conversion here; identity conversion is valid
+    /// for ordinary columns and keeps this reusable component timezone-free.
+    fn convert_filter_value(&self, column: &str, value: &str) -> String {
+        let _ = column;
+        value.to_owned()
+    }
+    /// Supply the Swift-style local-time/UTC note only when the host has
+    /// authoritative datetime-column metadata and timezone context.
+    fn filter_value_hint(&self, column: &str) -> Option<String> {
+        let _ = column;
+        None
+    }
+}
+
+pub fn view<H: FilterEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit, overlays: &mut Vec<El>) -> El {
+    let m = host.filter_editor();
+    let columns = host.filter_columns();
+    let c = &kit.c;
+    let all_enabled = !m.rows.is_empty() && m.rows.iter().all(|r| r.enabled);
+    // Keep the controls available at the same compact widths as the Swift
+    // filter bar. The helper text may wrap before the action buttons do.
+    let mut header = row()
+        .w_full()
+        .flex_wrap()
+        .center_y()
+        .gap(8.0)
+        .child(text("Filters"))
+        .child(text("All enabled rows use AND").color(c.text_muted))
+        .child(spacer().grow(1.0));
+    header = header.child(
+        Button::new(if all_enabled {
+            "Uncheck all"
+        } else {
+            "Check all"
+        })
+        .variant(ButtonVariant::Neutral)
+        .disabled(m.rows.is_empty())
+        .on_press(|h: &mut H| {
+            let enabled = !h.filter_editor().rows.iter().all(|r| r.enabled);
+            h.filter_editor_mut().set_all_enabled(enabled);
+        })
+        .build(kit)
+        .key("filter-editor-toggle-all"),
+    );
+    header = header.child(
+        Button::new("Add filter")
+            .variant(ButtonVariant::Neutral)
+            .on_press(|h: &mut H| {
+                let cols = h.filter_columns().to_vec();
+                h.filter_editor_mut().add_row(&cols);
+            })
+            .build(kit)
+            .key("filter-editor-add"),
+    );
+    header = header.child(
+        Button::new("Clear filters")
+            .variant(ButtonVariant::Neutral)
+            .on_press(|h: &mut H| {
+                let cols = h.filter_columns().to_vec();
+                {
+                    let m = h.filter_editor_mut();
+                    m.applied.clear();
+                    m.reset_default(&cols);
+                }
+                h.filter_editor_effect(FilterEditorEffect::Clear);
+            })
+            .build(kit)
+            .key("filter-editor-clear"),
+    );
+    header = header.child(
+        Button::new("Apply filters")
+            .variant(ButtonVariant::Submit)
+            .on_press(|h: &mut H| {
+                let cols = h.filter_columns().to_vec();
+                let prepared = {
+                    let m = h.filter_editor();
+                    m.prepare(&cols, |col, val| h.convert_filter_value(col, val))
+                };
+                match prepared {
+                    Ok(filters) => {
+                        h.filter_editor_mut().mark_applied(filters.clone());
+                        h.filter_editor_effect(FilterEditorEffect::Apply(filters));
+                    }
+                    Err(error) => h.filter_editor_mut().validation = Some(error),
+                }
+            })
+            .build(kit)
+            .key("filter-editor-apply"),
+    );
+
+    let mut content = col().w_full().gap(7.0).padding(8.0).child(header);
+    for row_state in &m.rows {
+        let id = row_state.id;
+        let first_row = m.rows.first().is_some_and(|r| r.id == id);
+        let columns_names = columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>();
+        let current_column = (!row_state.column.is_empty()).then_some(row_state.column.as_str());
+        let column_select = Select::new(format!("filter-column-{id}"), &columns_names)
+            .label("Column")
+            .placeholder("Column")
+            .appearance(SelectAppearance::Field)
+            .width(150.0)
+            .current(current_column)
+            .open(row_state.column_open)
+            .on_toggle(move |h: &mut H| {
+                let open = h
+                    .filter_editor_mut()
+                    .row_mut(id)
+                    .map(|r| {
+                        r.column_open = !r.column_open;
+                        r.column_open
+                    })
+                    .unwrap_or(false);
+                h.filter_column_select_open_changed(open);
+            })
+            .on_close(move |h: &mut H| {
+                if let Some(r) = h.filter_editor_mut().row_mut(id) {
+                    r.column_open = false;
+                }
+                h.filter_column_select_open_changed(false);
+            })
+            .on_choose(move |h: &mut H, value: &str, _| {
+                let cols = h.filter_columns().to_vec();
+                h.filter_editor_mut()
+                    .set_column(id, value.to_owned(), &cols);
+                h.filter_column_changed(value);
+                if let Some(r) = h.filter_editor_mut().row_mut(id) {
+                    r.column_open = false;
+                }
+                h.filter_column_select_open_changed(false);
+            })
+            .build(kit, overlays);
+        let operators = available_operators(columns.iter().find(|c| c.name == row_state.column));
+        let op_labels = operators.iter().map(|op| op.label()).collect::<Vec<_>>();
+        let operator_select = Select::new(format!("filter-operator-{id}"), &op_labels)
+            .label("Operator")
+            .placeholder("Operator")
+            .appearance(SelectAppearance::Field)
+            .width(155.0)
+            .current(Some(row_state.operator.label()))
+            .open(row_state.operator_open)
+            .disabled(row_state.column.is_empty())
+            .on_toggle(move |h: &mut H| {
+                if let Some(r) = h.filter_editor_mut().row_mut(id) {
+                    r.operator_open = !r.operator_open
+                }
+            })
+            .on_close(move |h: &mut H| {
+                if let Some(r) = h.filter_editor_mut().row_mut(id) {
+                    r.operator_open = false
+                }
+            })
+            .on_choose(move |h: &mut H, value: &str, _| {
+                if let Some(op) = operators.iter().copied().find(|op| op.label() == value) {
+                    h.filter_editor_mut().set_operator(id, op);
+                }
+                if let Some(r) = h.filter_editor_mut().row_mut(id) {
+                    r.operator_open = false;
+                }
+            })
+            .build(kit, overlays);
+
+        let column_select = if first_row {
+            rune::el().key("filter-column-trigger").child(column_select)
+        } else {
+            column_select
+        };
+        let mut line = row()
+            .w_full()
+            .flex_wrap()
+            .center_y()
+            .gap(5.0)
+            .child(
+                Button::new(if row_state.enabled { "☑" } else { "□" })
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(move |h: &mut H| {
+                        let enabled = h
+                            .filter_editor()
+                            .rows
+                            .iter()
+                            .find(|r| r.id == id)
+                            .is_some_and(|r| !r.enabled);
+                        h.filter_editor_mut().set_enabled(id, enabled);
+                    })
+                    .build(kit)
+                    .label(if row_state.enabled {
+                        "Disable filter"
+                    } else {
+                        "Enable filter"
+                    })
+                    .key(format!("filter-enabled-{id}")),
+            )
+            .child(column_select)
+            .child(operator_select);
+        // Keep the same controls in one compact row as the Swift editor. At
+        // narrow widths Rune wraps the value fields without a fixed indent.
+        if row_state.operator.requires_value() {
+            let edit = TextInput::new(&row_state.value_edit)
+                .label(
+                    if matches!(
+                        row_state.operator,
+                        FilterOperator::InList | FilterOperator::NotInList
+                    ) {
+                        "Values, comma-separated"
+                    } else if row_state.operator.requires_second_value() {
+                        "From"
+                    } else {
+                        "Value"
+                    },
+                )
+                .placeholder(
+                    if matches!(
+                        row_state.operator,
+                        FilterOperator::InList | FilterOperator::NotInList
+                    ) {
+                        "Values, comma-separated"
+                    } else if row_state.operator.requires_second_value() {
+                        "From"
+                    } else {
+                        "Value"
+                    },
+                )
+                .width(Some(160.0))
+                .on_edit(move |h: &mut H| {
+                    &mut h
+                        .filter_editor_mut()
+                        .row_mut(id)
+                        .expect("filter row retained")
+                        .value_edit
+                })
+                .on_change(move |h: &mut H, _| {
+                    let value = h
+                        .filter_editor_mut()
+                        .row_mut(id)
+                        .map(|r| r.value_edit.text.clone())
+                        .unwrap_or_default();
+                    h.filter_editor_mut().edit_value(id, false, value.clone());
+                    h.filter_value_changed(&value);
+                })
+                .build(kit)
+                .key(format!("filter-value-{id}"));
+            line = if first_row {
+                line.child(rune::el().key("filter-value").child(edit))
+            } else {
+                line.child(edit)
+            };
+            if row_state.operator.requires_second_value() {
+                let second = TextInput::new(&row_state.second_value_edit)
+                    .label("To")
+                    .placeholder("To")
+                    .width(Some(160.0))
+                    .on_edit(move |h: &mut H| {
+                        &mut h
+                            .filter_editor_mut()
+                            .row_mut(id)
+                            .expect("filter row retained")
+                            .second_value_edit
+                    })
+                    .on_change(move |h: &mut H, _| {
+                        let value = h
+                            .filter_editor_mut()
+                            .row_mut(id)
+                            .map(|r| r.second_value_edit.text.clone())
+                            .unwrap_or_default();
+                        h.filter_editor_mut().edit_value(id, true, value.clone());
+                        h.filter_value_changed(&value);
+                    })
+                    .build(kit)
+                    .key(format!("filter-second-value-{id}"));
+                line = line.child(second);
+            }
+        }
+        line = line.child(
+            Button::new("Remove")
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |h: &mut H| {
+                    let cols = h.filter_columns().to_vec();
+                    h.filter_editor_mut().remove_row(id, &cols);
+                    let prepared = {
+                        let m = h.filter_editor();
+                        m.prepare(&cols, |col, val| h.convert_filter_value(col, val))
+                    };
+                    match prepared {
+                        Ok(filters) => {
+                            h.filter_editor_mut().mark_applied(filters.clone());
+                            h.filter_editor_effect(FilterEditorEffect::Apply(filters));
+                        }
+                        Err(error) => h.filter_editor_mut().validation = Some(error),
+                    }
+                })
+                .build(kit)
+                .key(format!("filter-remove-{id}")),
+        );
+        let mut row_content = col().w_full().child(line.key(format!("filter-row-{id}")));
+        if row_state.operator.requires_value() && !row_state.displayed_value().is_empty() {
+            if let Some(hint) = host.filter_value_hint(&row_state.column) {
+                row_content =
+                    row_content.child(text(hint).font(kit.ty.ui_compact).color(c.text_muted));
+            }
+        }
+        content = content.child(row_content);
+    }
+    if let Some(error) = m.validation {
+        content = content.child(text(error.message()).color(c.danger.fg));
+    }
+    content.scroll(ScrollSpec {
+        stick_bottom: false,
+    })
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+    use my_dbms_ffi::TableFilterOperator;
+    use rune::tooling::{headless, Args};
+    use rune::{App, AppSpec, Env, Key, KeyEvent, Runtime};
+
+    #[derive(Default)]
+    struct Host {
+        model: FilterEditorModel,
+        columns: Vec<TableColumnRecord>,
+        effects: Vec<FilterEditorEffect>,
+    }
+    impl FilterEditorHost for Host {
+        fn filter_editor(&self) -> &FilterEditorModel {
+            &self.model
+        }
+        fn filter_editor_mut(&mut self) -> &mut FilterEditorModel {
+            &mut self.model
+        }
+        fn filter_columns(&self) -> Vec<TableColumnRecord> {
+            self.columns.clone()
+        }
+        fn filter_editor_effect(&mut self, e: FilterEditorEffect) {
+            self.effects.push(e)
+        }
+    }
+    fn runtime_view(h: &Host, cx: &mut Cx<Host>) -> El {
+        let kit = rune_theme_opencode::kit(cx.system_dark());
+        let mut overlays = Vec::new();
+        let mut root = col().child(view(h, cx, &kit, &mut overlays));
+        for overlay in overlays {
+            root = root.child(overlay);
+        }
+        root
+    }
+    fn synthetic_host() -> Host {
+        let mut h = Host::default();
+        h.columns = vec![
+            TableColumnRecord {
+                name: "id".into(),
+                data_type: "int".into(),
+                nullable: false,
+                column_key: "PRI".into(),
+                is_auto_increment: false,
+            },
+            TableColumnRecord {
+                name: "email".into(),
+                data_type: "varchar(255)".into(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+            TableColumnRecord {
+                name: "created_at".into(),
+                data_type: "datetime".into(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+            TableColumnRecord {
+                name: "amount".into(),
+                data_type: "decimal(8,2)".into(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ];
+        h.model
+            .rows
+            .push(super::super::filter_editor::FilterRow::new(
+                "amount".into(),
+                FilterOperator::Between,
+                true,
+                "10".into(),
+                "20".into(),
+            ));
+        h.model.selected_row = h.model.rows.first().map(|r| r.id);
+        h
+    }
+    fn headless_view(h: &Host, cx: &mut Cx<Host>) -> El {
+        runtime_view(h, cx)
+    }
+    fn click(rt: &mut Runtime<Host>, key: &str) {
+        let r = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .expect(key)
+            .rect;
+        let p = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        rt.pointer_down(p.0, p.1);
+        rt.pointer_up(p.0, p.1);
+        rt.frame(1.0 / 60.0);
+    }
+    #[test]
+    fn runtime_second_value_operator_and_apply_keep_draft_apart_from_keystrokes() {
+        let mut host = Host::default();
+        host.columns = vec![TableColumnRecord {
+            name: "amount".into(),
+            data_type: "decimal(8,2)".into(),
+            nullable: false,
+            column_key: String::new(),
+            is_auto_increment: false,
+        }];
+        host.model
+            .rows
+            .push(super::super::filter_editor::FilterRow::new(
+                "amount".into(),
+                FilterOperator::Equal,
+                true,
+                "".into(),
+                "".into(),
+            ));
+        let id = host.model.rows[0].id;
+        let mut rt = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        click(&mut rt, &format!("filter-operator-{id}-trigger"));
+        let mut option = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some("Between"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "Between option; operator={:?}; elements={:?}",
+                    rt.state.model.rows[0].operator,
+                    rt.elements()
+                        .iter()
+                        .map(|e| (&e.key, &e.text))
+                        .collect::<Vec<_>>()
+                )
+            })
+            .rect;
+        for _ in 0..3 {
+            rt.wheel(320.0, 160.0, -100.0);
+            rt.frame(0.1);
+            option = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.text.as_deref() == Some("Between"))
+                .expect("Between stays in popup")
+                .rect;
+            if option[1] + option[3] < 275.0 {
+                break;
+            }
+        }
+        let p = (option[0] + option[2] / 2.0, option[1] + option[3] / 2.0);
+        rt.pointer_down(p.0, p.1);
+        rt.pointer_up(p.0, p.1);
+        rt.frame(0.1);
+        assert_eq!(rt.state.model.rows[0].operator, FilterOperator::Between);
+        assert!(rt
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(format!("filter-second-value-{id}").as_str())));
+        assert!(rt.state.effects.is_empty());
+        click(&mut rt, &format!("filter-value-{id}"));
+        rt.key(KeyEvent {
+            key: Key::Text("1".into()),
+            mods: Default::default(),
+        });
+        click(&mut rt, &format!("filter-second-value-{id}"));
+        rt.key(KeyEvent {
+            key: Key::Text("9".into()),
+            mods: Default::default(),
+        });
+        rt.frame(0.2);
+        click(&mut rt, "filter-editor-apply");
+        assert_eq!(rt.state.effects.len(), 1);
+        assert!(
+            matches!(&rt.state.effects[0],FilterEditorEffect::Apply(v) if v[0].operator==TableFilterOperator::Between && v[0].value.as_deref()==Some("1") && v[0].second_value.as_deref()==Some("9"))
+        );
+    }
+    #[test]
+    fn both_reference_layout_sizes_render() {
+        for size in [(620.0, 205.0), (900.0, 620.0), (1280.0, 800.0)] {
+            let h = synthetic_host();
+            let mut rt = Runtime::new(h, runtime_view, size, Env::new(true, 1.0));
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let id = rt.state.model.rows[0].id;
+            for key in [
+                "filter-editor-apply",
+                "filter-editor-add",
+                "filter-editor-clear",
+            ] {
+                assert!(
+                    elements.iter().any(|e| e.key.as_deref() == Some(key)),
+                    "missing {key} at {size:?}"
+                );
+            }
+            assert!(elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some(format!("filter-column-{id}-trigger").as_str())));
+            assert!(elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some(format!("filter-second-value-{id}").as_str())));
+            for e in elements.iter().filter(|e| {
+                e.key.as_deref().is_some_and(|k| {
+                    k.starts_with("filter-editor-")
+                        || k.starts_with("filter-row-")
+                        || k.starts_with("filter-column-")
+                        || k.starts_with("filter-operator-")
+                        || k.starts_with("filter-value-")
+                        || k.starts_with("filter-second-value-")
+                        || k.starts_with("filter-enabled-")
+                        || k.starts_with("filter-remove-")
+                })
+            }) {
+                assert!(
+                    e.rect[0] >= 0.0
+                        && e.rect[1] >= 0.0
+                        && e.rect[0] + e.rect[2] <= size.0 + 1.0
+                        && e.rect[1] + e.rect[3] <= size.1 + 1.0,
+                    "element {:?} outside {size:?}: {:?}",
+                    e.key,
+                    e.rect
+                );
+            }
+            let artifact_dir = std::env::var_os("RUNE_FILTER_ARTIFACT_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::env::temp_dir().join("rune-filter-harness"));
+            std::fs::create_dir_all(&artifact_dir).unwrap();
+            let tree = elements
+                .iter()
+                .filter(|e| {
+                    e.key.as_deref().is_some_and(|k| {
+                        k.starts_with("filter-editor-")
+                            || k.starts_with("filter-row-")
+                            || k.starts_with("filter-column-")
+                            || k.starts_with("filter-operator-")
+                            || k.starts_with("filter-value-")
+                            || k.starts_with("filter-second-value-")
+                            || k.starts_with("filter-enabled-")
+                            || k.starts_with("filter-remove-")
+                    })
+                })
+                .map(|e| format!("{:?} {:?} {:?}", e.key, e.text, e.rect))
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(
+                artifact_dir.join(format!("tree-{}x{}.txt", size.0 as u32, size.1 as u32)),
+                tree,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn rune_headless_pngs_render_at_both_requested_sizes() {
+        for (width, height) in [(620u32, 205u32), (900, 620), (1280, 800)] {
+            let dir = std::env::var_os("RUNE_FILTER_ARTIFACT_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::env::temp_dir().join("rune-filter-harness"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("filter-editor-{width}x{height}.png"));
+            let spec = AppSpec::new(
+                "Filter editor",
+                (width as f32, height as f32),
+                synthetic_host,
+                headless_view,
+            );
+            let args = Args::parse_from(vec![
+                "rune".into(),
+                "--scale".into(),
+                "1".into(),
+                "--snap".into(),
+                path.to_string_lossy().into_owned(),
+                "--at".into(),
+                "0".into(),
+            ]);
+            headless(App::new(spec).windowless(), args);
+            let png = std::fs::read(path).expect("Rune headless PNG");
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), width);
+            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), height);
+        }
+    }
+}

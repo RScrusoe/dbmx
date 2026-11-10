@@ -35,9 +35,9 @@ use my_dbms_connectors::{ConnectorError, DatabaseExplorer, MySqlExplorer};
 use my_dbms_domain::{AccessMode, CellUpdateRequest, ConnectionConfig, PrimaryKeyValue, TlsMode};
 use my_dbms_ffi::{
     BrowsePageSize, CellUpdateInput, ColumnKind, ConnectionProfileInput, ExplorerEngine,
-    ExplorerError, PrimaryKeyValueInput, ProfileAccessMode, ProfileTlsMode, QueryInput,
-    TableBrowseInput, TableFilterInput, TableFilterOperator, TablePageRecord, TableSortDirection,
-    TableSortInput,
+    ExplorerError, PrimaryKeyValueInput, ProfileAccessMode, ProfileEngine, ProfileTlsMode,
+    QueryInput, TableBrowseInput, TableFilterInput, TableFilterOperator, TablePageRecord,
+    TableSortDirection, TableSortInput,
 };
 use my_dbms_persistence::{ConnectionProfileId, PersistentStore};
 
@@ -146,6 +146,8 @@ fn profile_input(
         tls_mode: ProfileTlsMode::Disabled,
         default_database: database.map(ToOwned::to_owned),
         folder: None,
+        engine: ProfileEngine::MySql,
+        d1_account_id: None,
     }
 }
 

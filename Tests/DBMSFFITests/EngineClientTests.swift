@@ -8,17 +8,36 @@ final class EngineClientTests: XCTestCase {
 #if canImport(my_dbms_ffi)
     func testMapsGeneratedProfileConnectionFailuresToActionableErrors() {
         XCTAssertEqual(
-            profileTestError(.Connection),
+            profileTestError(.Connection, engine: .mySQL),
             .connection(
                 message: "MySQL could not establish a connection. Check the host, port, credentials, and TLS setting."
             )
         )
         XCTAssertEqual(
-            profileTestError(.OperationTimedOut),
+            profileTestError(.OperationTimedOut, engine: .mySQL),
             .connection(message: "The MySQL connection timed out.")
         )
         XCTAssertEqual(
-            profileTestError(.Explorer),
+            profileTestError(.Explorer, engine: .mySQL),
+            .connection(
+                message: "The connection succeeded, but the default database could not be verified."
+            )
+        )
+    }
+
+    func testMapsGeneratedProfileConnectionFailuresToEngineAwareErrors() {
+        XCTAssertEqual(
+            profileTestError(.Connection, engine: .d1),
+            .connection(
+                message: "Cloudflare D1 could not connect. Check the D1 database name and that wrangler is installed and logged in."
+            )
+        )
+        XCTAssertEqual(
+            profileTestError(.OperationTimedOut, engine: .d1),
+            .connection(message: "The Cloudflare D1 connection timed out.")
+        )
+        XCTAssertEqual(
+            profileTestError(.Explorer, engine: .d1),
             .connection(
                 message: "The connection succeeded, but the default database could not be verified."
             )

@@ -1,0 +1,1136 @@
+//! Mounted connection context actions and their worker-thread boundary.
+use crate::*;
+use my_dbms_ffi::{ConnectionProfileRecord, ExplorerEngine};
+use rune::{col, text, Tx};
+use rune_kit::Kit;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::{Condvar, Mutex};
+
+#[derive(Default)]
+pub struct ProfileMutationCoordinator {
+    state: Mutex<MutationQueues>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct MutationQueues {
+    next_id: u64,
+    by_profile: HashMap<String, VecDeque<u64>>,
+    latest_successful_by_profile: HashMap<String, u64>,
+}
+
+/// A FIFO slot reserved synchronously when a profile mutation is requested.
+/// Workers wait here, never on Rune's UI thread.
+pub struct ProfileMutationTicket {
+    coordinator: Arc<ProfileMutationCoordinator>,
+    profile_id: String,
+    id: u64,
+}
+
+impl ProfileMutationCoordinator {
+    pub fn enqueue(self: &Arc<Self>, profile_id: impl Into<String>) -> ProfileMutationTicket {
+        let profile_id = profile_id.into();
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.next_id = state.next_id.wrapping_add(1);
+        let id = state.next_id;
+        state
+            .by_profile
+            .entry(profile_id.clone())
+            .or_default()
+            .push_back(id);
+        ProfileMutationTicket {
+            coordinator: self.clone(),
+            profile_id,
+            id,
+        }
+    }
+
+    pub fn latest_successful(&self, profile_id: &str) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .latest_successful_by_profile
+            .get(profile_id)
+            .copied()
+    }
+}
+
+impl ProfileMutationTicket {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn run_result<R, E>(self, operation: impl FnOnce() -> Result<R, E>) -> Result<R, E> {
+        let mut state = self
+            .coordinator
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while state
+            .by_profile
+            .get(&self.profile_id)
+            .and_then(|queue| queue.front())
+            .copied()
+            != Some(self.id)
+        {
+            state = self
+                .coordinator
+                .changed
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        drop(state);
+        let result = operation();
+        if result.is_ok() {
+            self.coordinator
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .latest_successful_by_profile
+                .insert(self.profile_id.clone(), self.id);
+        }
+        result
+    }
+}
+
+impl Drop for ProfileMutationTicket {
+    fn drop(&mut self) {
+        let mut state = self
+            .coordinator
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(queue) = state.by_profile.get_mut(&self.profile_id) {
+            if queue.front().copied() == Some(self.id) {
+                queue.pop_front();
+            } else {
+                queue.retain(|id| *id != self.id);
+            }
+            if queue.is_empty() {
+                state.by_profile.remove(&self.profile_id);
+            }
+        }
+        self.coordinator.changed.notify_all();
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Status {
+    #[default]
+    Idle,
+    Working(String),
+    Succeeded(String),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeleteToken {
+    profile_id: String,
+    profile_name: String,
+    operation_generation: u64,
+    display_generation: u64,
+    profile_revision: u64,
+    mutation_id: Option<u64>,
+}
+
+pub trait DeleteProfileApi: Send + Sync + 'static {
+    fn delete_profile(&self, profile_id: String) -> Result<bool, String>;
+}
+
+pub struct FfiDeleteProfileApi(Arc<ExplorerEngine>);
+
+impl FfiDeleteProfileApi {
+    pub fn new(engine: Arc<ExplorerEngine>) -> Self {
+        Self(engine)
+    }
+}
+
+impl DeleteProfileApi for FfiDeleteProfileApi {
+    fn delete_profile(&self, profile_id: String) -> Result<bool, String> {
+        self.0
+            .delete_profile(profile_id)
+            .map_err(|_| "The operation could not be completed.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use my_dbms_ffi::RecentQuickConnectRecord;
+    use rune::{Env, Runtime};
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    struct MutationStore {
+        profiles: Mutex<HashSet<String>>,
+        fail_delete: bool,
+    }
+
+    impl MutationStore {
+        fn new(profile_id: &str, fail_delete: bool) -> Self {
+            Self {
+                profiles: Mutex::new(HashSet::from([profile_id.to_owned()])),
+                fail_delete,
+            }
+        }
+        fn save(&self, profile_id: &str) {
+            self.profiles.lock().unwrap().insert(profile_id.to_owned());
+        }
+        fn contains(&self, profile_id: &str) -> bool {
+            self.profiles.lock().unwrap().contains(profile_id)
+        }
+    }
+
+    impl DeleteProfileApi for MutationStore {
+        fn delete_profile(&self, profile_id: String) -> Result<bool, String> {
+            if self.fail_delete {
+                return Err("delete failed".into());
+            }
+            Ok(self.profiles.lock().unwrap().remove(&profile_id))
+        }
+    }
+
+    struct FakeDelete {
+        result: Mutex<Result<bool, String>>,
+        requested_id: Mutex<Option<String>>,
+    }
+
+    impl FakeDelete {
+        fn new(result: Result<bool, String>) -> Self {
+            Self {
+                result: Mutex::new(result),
+                requested_id: Mutex::new(None),
+            }
+        }
+    }
+
+    impl DeleteProfileApi for FakeDelete {
+        fn delete_profile(&self, profile_id: String) -> Result<bool, String> {
+            *self.requested_id.lock().unwrap() = Some(profile_id);
+            self.result.lock().unwrap().clone()
+        }
+    }
+
+    fn runtime() -> Runtime<State> {
+        let mut state = connections::fixture_state();
+        state.profile = Some("fixture-profile-01".into());
+        Runtime::new(state, crate::view, (900.0, 620.0), Env::new(true, 1.0))
+    }
+
+    fn click(runtime: &mut Runtime<State>, key: &str) {
+        runtime.frame(0.0);
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("mounted element {key}"))
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_move(point.0, point.1);
+        runtime.frame(0.1);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn clicked_profile_menu_and_edit_use_clicked_id_without_selecting_it() {
+        let mut runtime = runtime();
+        runtime.frame(0.0);
+        let row = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("connection-profile-fixture-profile-02"))
+            .expect("mounted clicked profile row")
+            .rect;
+        let point = (row[0] + row[2] / 2.0, row[1] + row[3] / 2.0);
+        runtime.secondary_down(point.0, point.1);
+        runtime.secondary_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+
+        assert_eq!(runtime.state.profile.as_deref(), Some("fixture-profile-01"));
+        assert_eq!(
+            runtime.state.profile_action_menu_profile_id.as_deref(),
+            Some("fixture-profile-02")
+        );
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("profile-delete-fixture-profile-02")));
+        let menu = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("profile-edit-fixture-profile-02"))
+            .expect("mounted edit action");
+        assert!(menu.rect[0] >= 0.0 && menu.rect[1] >= 0.0);
+
+        click(&mut runtime, "profile-edit-fixture-profile-02");
+        let editor = runtime.state.profile_editor.as_ref().expect("saved editor");
+        assert_eq!(editor.form.id.as_deref(), Some("fixture-profile-02"));
+        assert_eq!(editor.form.name, "Demo cluster 02");
+        assert!(editor.form.password.is_empty());
+        assert!(!editor.form.replace_saved_password);
+        assert_eq!(runtime.state.profile.as_deref(), Some("fixture-profile-01"));
+    }
+
+    #[test]
+    fn mounted_delete_action_targets_clicked_profile_without_confirmation() {
+        let mut runtime = runtime();
+        runtime.frame(0.0);
+        let row = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("connection-profile-fixture-profile-02"))
+            .expect("mounted clicked profile row")
+            .rect;
+        let point = (row[0] + row[2] / 2.0, row[1] + row[3] / 2.0);
+        runtime.secondary_down(point.0, point.1);
+        runtime.secondary_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+
+        click(&mut runtime, "profile-delete-fixture-profile-02");
+        assert_eq!(runtime.state.profile.as_deref(), Some("fixture-profile-01"));
+        assert!(runtime
+            .state
+            .profiles
+            .iter()
+            .any(|profile| profile.id == "fixture-profile-02"));
+        assert!(matches!(
+            &runtime.state.profile_action_status,
+            Status::Failed(message) if message == "The operation could not be completed."
+        ));
+    }
+
+    #[test]
+    fn runtime_fake_delete_success_and_failure_are_fenced_and_failure_keeps_data() {
+        let mut runtime = runtime();
+        runtime.state.saved_session = startup_session::decode_saved_session(Some(
+            r#"{"tabs":[{"profileID":"fixture-profile-02","databaseName":"tenant_02","tableName":"events"},{"profileID":"fixture-profile-01","databaseName":null,"tableName":null}],"activeTabIndex":1}"#,
+        ));
+        runtime
+            .state
+            .palette_database_catalogs
+            .insert("fixture-profile-02".into(), vec!["tenant_02".into()]);
+        runtime.state.palette_table_catalogs.insert(
+            ("fixture-profile-02".into(), "tenant_02".into()),
+            vec!["events".into()],
+        );
+        runtime.state.palette_open = true;
+        runtime.state.palette_loading = true;
+        runtime.state.palette_generation = 17;
+        runtime.state.palette_layer = command_palette::Layer::BrowseTables {
+            database: command_palette::Database {
+                profile_id: "fixture-profile-02".into(),
+                name: "tenant_02".into(),
+            },
+        };
+        runtime
+            .state
+            .palette_results
+            .items
+            .push(command_palette::Item {
+                id: "connection:fixture-profile-02".into(),
+                title: "Demo cluster 02".into(),
+                subtitle: None,
+                destination: command_palette::Destination::Connection(command_palette::Profile {
+                    id: "fixture-profile-02".into(),
+                    name: "Demo cluster 02".into(),
+                    host: "db.example.invalid".into(),
+                    port: 3306,
+                    access_mode: "Read only".into(),
+                }),
+                recency_rank: None,
+                frequency: None,
+                search_text: None,
+            });
+        let before = runtime.state.profiles.len();
+        let token = begin_delete(&mut runtime.state, "fixture-profile-02").unwrap();
+        let fake = FakeDelete::new(Err("The operation could not be completed.".into()));
+        let result = fake.delete_profile("fixture-profile-02".into());
+        assert_eq!(
+            fake.requested_id.lock().unwrap().as_deref(),
+            Some("fixture-profile-02")
+        );
+        complete_delete(&mut runtime.state, token, result);
+        assert_eq!(runtime.state.profiles.len(), before);
+        assert!(runtime
+            .state
+            .quick_connects
+            .iter()
+            .any(|item| item.profile_id == "fixture-profile-02"));
+        assert_eq!(
+            runtime.state.saved_session.as_ref().unwrap().tabs[0].profile_id,
+            "fixture-profile-02"
+        );
+        assert!(runtime
+            .state
+            .palette_database_catalogs
+            .contains_key("fixture-profile-02"));
+        assert!(runtime
+            .state
+            .palette_table_catalogs
+            .contains_key(&("fixture-profile-02".into(), "tenant_02".into())));
+        assert!(runtime
+            .state
+            .palette_results
+            .items
+            .iter()
+            .any(|item| item.id == "connection:fixture-profile-02"));
+        assert!(matches!(
+            runtime.state.profile_action_status,
+            Status::Failed(_)
+        ));
+
+        let token = begin_delete(&mut runtime.state, "fixture-profile-02").unwrap();
+        let fake = FakeDelete::new(Ok(true));
+        let result = fake.delete_profile("fixture-profile-02".into());
+        complete_delete(&mut runtime.state, token, result);
+        assert_eq!(runtime.state.profiles.len(), before - 1);
+        assert!(runtime
+            .state
+            .quick_connects
+            .iter()
+            .all(|item| item.profile_id != "fixture-profile-02"));
+        let saved = runtime.state.saved_session.as_ref().unwrap();
+        assert!(saved.tabs[0].is_blank());
+        assert_eq!(saved.tabs[1].profile_id, "fixture-profile-01");
+        assert!(!runtime
+            .state
+            .palette_database_catalogs
+            .contains_key("fixture-profile-02"));
+        assert!(!runtime
+            .state
+            .palette_table_catalogs
+            .contains_key(&("fixture-profile-02".into(), "tenant_02".into())));
+        assert!(runtime.state.palette_results.items.is_empty());
+        assert_eq!(runtime.state.palette_generation, 18);
+        assert!(!runtime.state.palette_loading);
+        assert_eq!(
+            runtime.state.palette_layer,
+            command_palette::Layer::Connections
+        );
+        assert!(matches!(
+            &runtime.state.profile_action_status,
+            Status::Succeeded(message) if message == "Deleted Demo cluster 02."
+        ));
+    }
+
+    #[test]
+    fn stale_delete_completion_cannot_remove_a_recreated_same_id_profile() {
+        let mut runtime = runtime();
+        let token = begin_delete(&mut runtime.state, "fixture-profile-02").unwrap();
+        let original = runtime
+            .state
+            .profiles
+            .iter()
+            .find(|profile| profile.id == "fixture-profile-02")
+            .unwrap()
+            .clone();
+        profile_saved(&mut runtime.state, &original.id);
+        complete_delete(&mut runtime.state, token, Ok(true));
+        assert!(runtime
+            .state
+            .profiles
+            .iter()
+            .any(|profile| profile.id == original.id));
+    }
+
+    #[test]
+    fn later_save_runs_after_delete_and_store_and_ui_keep_the_recreated_profile() {
+        let mut runtime = runtime();
+        let profile_id = "fixture-profile-02";
+        let store = MutationStore::new(profile_id, false);
+        let mut delete = begin_delete(&mut runtime.state, profile_id).unwrap();
+        let delete_ticket = runtime.state.profile_mutations.enqueue(profile_id);
+        delete.mutation_id = Some(delete_ticket.id());
+
+        // A later save receives a later FIFO slot and only a successful save supersedes delete.
+        let save_ticket = runtime.state.profile_mutations.enqueue(profile_id);
+        let save_id = save_ticket.id();
+        let delete_result = delete_ticket.run_result(|| store.delete_profile(profile_id.into()));
+        let saved = save_ticket
+            .run_result(|| {
+                store.save(profile_id);
+                Ok::<_, ()>(
+                    runtime
+                        .state
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == profile_id)
+                        .unwrap()
+                        .clone(),
+                )
+            })
+            .unwrap();
+
+        complete_delete(&mut runtime.state, delete, delete_result);
+        upsert_imported_profile(&mut runtime.state, save_id, saved);
+        assert!(store.contains(profile_id));
+        assert!(runtime.state.profiles.iter().any(|p| p.id == profile_id));
+    }
+
+    #[test]
+    fn earlier_save_then_later_delete_leaves_store_and_ui_deleted_even_if_save_callback_is_late() {
+        let mut runtime = runtime();
+        let profile_id = "fixture-profile-02";
+        let store = MutationStore::new(profile_id, false);
+        let save_ticket = runtime.state.profile_mutations.enqueue(profile_id);
+        let save_id = save_ticket.id();
+        let mut delete = begin_delete(&mut runtime.state, profile_id).unwrap();
+        let delete_ticket = runtime.state.profile_mutations.enqueue(profile_id);
+        delete.mutation_id = Some(delete_ticket.id());
+
+        let saved = save_ticket
+            .run_result(|| {
+                store.save(profile_id);
+                Ok::<_, ()>(
+                    runtime
+                        .state
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == profile_id)
+                        .unwrap()
+                        .clone(),
+                )
+            })
+            .unwrap();
+        let delete_result = delete_ticket.run_result(|| store.delete_profile(profile_id.into()));
+        complete_delete(&mut runtime.state, delete, delete_result);
+        upsert_imported_profile(&mut runtime.state, save_id, saved);
+
+        assert!(!store.contains(profile_id));
+        assert!(!runtime.state.profiles.iter().any(|p| p.id == profile_id));
+    }
+
+    #[test]
+    fn failed_delete_preserves_persisted_and_visible_profile() {
+        let mut runtime = runtime();
+        let profile_id = "fixture-profile-02";
+        let store = MutationStore::new(profile_id, true);
+        let mut delete = begin_delete(&mut runtime.state, profile_id).unwrap();
+        let ticket = runtime.state.profile_mutations.enqueue(profile_id);
+        delete.mutation_id = Some(ticket.id());
+        let result = ticket.run_result(|| store.delete_profile(profile_id.into()));
+        complete_delete(&mut runtime.state, delete, result);
+
+        assert!(store.contains(profile_id));
+        assert!(runtime.state.profiles.iter().any(|p| p.id == profile_id));
+        assert!(matches!(
+            runtime.state.profile_action_status,
+            Status::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn successful_delete_survives_a_later_failed_delete_callback() {
+        let mut runtime = runtime();
+        let profile_id = "fixture-profile-02";
+        let store = MutationStore::new(profile_id, false);
+        let mut first_delete = begin_delete(&mut runtime.state, profile_id).unwrap();
+        let first_ticket = runtime.state.profile_mutations.enqueue(profile_id);
+        first_delete.mutation_id = Some(first_ticket.id());
+        let mut second_delete = begin_delete(&mut runtime.state, profile_id).unwrap();
+        let second_ticket = runtime.state.profile_mutations.enqueue(profile_id);
+        second_delete.mutation_id = Some(second_ticket.id());
+
+        let first_result = first_ticket.run_result(|| store.delete_profile(profile_id.into()));
+        let second_result = second_ticket.run_result(|| Err::<bool, _>("delete failed".into()));
+        assert_eq!(first_result, Ok(true));
+        assert!(second_result.is_err());
+        assert!(!store.contains(profile_id));
+
+        complete_delete(&mut runtime.state, first_delete, first_result);
+        complete_delete(&mut runtime.state, second_delete, second_result);
+
+        assert!(!runtime
+            .state
+            .profiles
+            .iter()
+            .any(|profile| profile.id == profile_id));
+    }
+
+    #[test]
+    fn failed_delete_callback_after_later_success_does_not_change_profile_data() {
+        let mut runtime = runtime();
+        let profile_id = "fixture-profile-02";
+        let mut delete = begin_delete(&mut runtime.state, profile_id).unwrap();
+        let delete_ticket = runtime.state.profile_mutations.enqueue(profile_id);
+        delete.mutation_id = Some(delete_ticket.id());
+        let save_ticket = runtime.state.profile_mutations.enqueue(profile_id);
+        let saved = runtime
+            .state
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .unwrap()
+            .clone();
+
+        let delete_result = delete_ticket.run_result(|| Err::<bool, _>("delete failed".into()));
+        let save_id = save_ticket.id();
+        let saved = save_ticket.run_result(|| Ok::<_, ()>(saved)).unwrap();
+        upsert_imported_profile(&mut runtime.state, save_id, saved);
+        complete_delete(&mut runtime.state, delete, delete_result);
+
+        assert!(runtime
+            .state
+            .profiles
+            .iter()
+            .any(|profile| profile.id == profile_id));
+    }
+
+    #[test]
+    fn failed_later_save_does_not_leave_a_successful_delete_as_a_ui_phantom() {
+        let mut runtime = runtime();
+        let profile_id = "fixture-profile-02";
+        let store = MutationStore::new(profile_id, false);
+        let mut delete = begin_delete(&mut runtime.state, profile_id).unwrap();
+        let delete_ticket = runtime.state.profile_mutations.enqueue(profile_id);
+        delete.mutation_id = Some(delete_ticket.id());
+        let failed_save = runtime.state.profile_mutations.enqueue(profile_id);
+
+        let delete_result = delete_ticket.run_result(|| store.delete_profile(profile_id.into()));
+        let save_result: Result<(), &str> = failed_save.run_result(|| Err("save failed"));
+        assert!(save_result.is_err());
+        complete_delete(&mut runtime.state, delete, delete_result);
+
+        assert!(!store.contains(profile_id));
+        assert!(!runtime.state.profiles.iter().any(|p| p.id == profile_id));
+    }
+
+    #[test]
+    fn mutations_for_different_profiles_do_not_wait_on_each_other() {
+        let coordinator = Arc::new(ProfileMutationCoordinator::default());
+        let first_profile_ticket = coordinator.enqueue("profile-one");
+        let second_profile_ticket = coordinator.enqueue("profile-two");
+        let result = second_profile_ticket.run_result(|| Ok::<_, ()>("completed"));
+        assert_eq!(result.unwrap(), "completed");
+        drop(first_profile_ticket);
+    }
+
+    fn tab(profile: &str, serial: usize) -> tabs::TabWorkspace {
+        let mut workspace = tabs::TabWorkspace::new(|| ("tab-0".into(), "session-0".into()));
+        workspace.active_mut().identity.profile_id = Some(profile.into());
+        workspace.active_mut().id = format!("tab-{serial}-0");
+        workspace.active_mut().session_id = format!("session-{serial}-0");
+        workspace
+    }
+
+    #[test]
+    fn deleting_profile_blanks_only_its_active_and_inactive_tabs() {
+        let mut runtime = runtime();
+        let mut workspace = tab("fixture-profile-02", 2);
+        workspace
+            .add_blank(|| ("tab-2-1".into(), "session-2-1".into()))
+            .unwrap();
+        workspace.active_mut().identity.profile_id = Some("fixture-profile-01".into());
+        workspace
+            .add_blank(|| ("tab-2-2".into(), "session-2-2".into()))
+            .unwrap();
+        workspace.active_mut().identity.profile_id = Some("fixture-profile-02".into());
+        let original_sessions = workspace
+            .tabs()
+            .iter()
+            .map(|tab| tab.session_id.clone())
+            .collect::<Vec<_>>();
+        runtime.state.tabs = Some(workspace);
+        runtime.state.profile = Some("fixture-profile-02".into());
+        runtime.state.quick_connects.push(RecentQuickConnectRecord {
+            profile_id: "fixture-profile-02".into(),
+            database_name: "tenant_02".into(),
+            table_name: "events".into(),
+        });
+        let token = begin_delete(&mut runtime.state, "fixture-profile-02").unwrap();
+        complete_delete(&mut runtime.state, token, Ok(true));
+        let tabs = runtime.state.tabs.as_ref().unwrap().tabs();
+        assert_eq!(tabs.len(), 3);
+        assert!(tabs[0].identity.profile_id.is_none());
+        assert_eq!(
+            tabs[1].identity.profile_id.as_deref(),
+            Some("fixture-profile-01")
+        );
+        assert!(tabs[2].identity.profile_id.is_none());
+        assert_ne!(tabs[0].session_id, original_sessions[0]);
+        assert_eq!(tabs[1].session_id, original_sessions[1]);
+        assert_ne!(tabs[2].session_id, original_sessions[2]);
+        assert_eq!(runtime.state.tabs.as_ref().unwrap().active_index(), 2);
+        assert!(runtime.state.profile.is_none());
+    }
+
+    fn visual_state(mode: u8) -> State {
+        let mut state = connections::fixture_state();
+        state.profile = Some("fixture-profile-01".into());
+        match mode {
+            0 => state.profile_action_menu_profile_id = Some("fixture-profile-02".into()),
+            1 => {
+                state.profile_action_status =
+                    Status::Failed("The operation could not be completed.".into())
+            }
+            _ => state.profile_action_status = Status::Succeeded("Deleted Demo cluster 02.".into()),
+        }
+        state
+    }
+
+    fn visual_menu() -> State {
+        visual_state(0)
+    }
+    fn visual_error() -> State {
+        visual_state(1)
+    }
+    fn visual_success() -> State {
+        visual_state(2)
+    }
+
+    #[test]
+    fn mounted_profile_action_pngs_and_trees_fit_reference_sizes() {
+        use rune::tooling::{headless, Args};
+        let artifact_dir = std::env::temp_dir().join("mydbms-profile-actions-visual-qa");
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+        for (width, height) in [(900u32, 620u32), (1280, 800)] {
+            for (suffix, factory) in [
+                ("menu", visual_menu as fn() -> State),
+                ("error", visual_error as fn() -> State),
+                ("success", visual_success as fn() -> State),
+            ] {
+                let mut runtime = Runtime::new(
+                    factory(),
+                    crate::view,
+                    (width as f32, height as f32),
+                    Env::new(true, 1.0),
+                );
+                runtime.frame(0.0);
+                let elements = runtime.elements();
+                let tree = elements
+                    .iter()
+                    .cloned()
+                    .into_iter()
+                    .filter(|element| {
+                        element.key.as_deref().is_some_and(|key| {
+                            key.starts_with("connection-profile-")
+                                || key.starts_with("profile-actions-menu-")
+                                || key.starts_with("profile-edit-")
+                                || key.starts_with("profile-delete-")
+                                || key.starts_with("profile-action-status-")
+                        })
+                    })
+                    .map(|element| {
+                        format!("{:?} {:?} {:?}", element.key, element.text, element.rect)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if suffix != "menu" {
+                    let status = elements
+                        .iter()
+                        .find(|element| {
+                            element
+                                .key
+                                .as_deref()
+                                .is_some_and(|key| key.starts_with("profile-action-status-"))
+                        })
+                        .expect("mounted profile action status");
+                    let scroll = elements
+                        .iter()
+                        .find(|element| element.key.as_deref() == Some("connection-sidebar-scroll"))
+                        .expect("mounted scroll viewport");
+                    let overlaps = status.rect[0] < scroll.rect[0] + scroll.rect[2]
+                        && scroll.rect[0] < status.rect[0] + status.rect[2]
+                        && status.rect[1] < scroll.rect[1] + scroll.rect[3]
+                        && scroll.rect[1] < status.rect[1] + status.rect[3];
+                    assert!(
+                        !overlaps,
+                        "{suffix} status {:?} overlaps visible profile list {:?} at {width}x{height}",
+                        status.rect, scroll.rect
+                    );
+                    assert!(status.rect[1] + status.rect[3] <= height as f32);
+                }
+                let stem = format!("profile-actions-{suffix}-{width}x{height}");
+                std::fs::write(artifact_dir.join(format!("{stem}.tree.txt")), &tree).unwrap();
+                let path = artifact_dir.join(format!("{stem}.png"));
+                let spec = AppSpec::new(
+                    "MyDBMS Rune connection actions",
+                    (width as f32, height as f32),
+                    factory,
+                    crate::view,
+                );
+                let args = Args::parse_from(vec![
+                    "rune".into(),
+                    "--scale".into(),
+                    "1".into(),
+                    "--snap".into(),
+                    path.to_string_lossy().into_owned(),
+                    "--at".into(),
+                    "0".into(),
+                ]);
+                headless(App::new(spec).windowless(), args);
+                let png = std::fs::read(&path).expect("profile action PNG");
+                assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+                assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), width);
+                assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), height);
+                match suffix {
+                    "menu" => assert!(tree.contains("profile-actions-menu-fixture-profile-02")),
+                    "error" => assert!(tree.contains("profile-action-status-error")),
+                    _ => assert!(tree.contains("profile-action-status-success")),
+                }
+            }
+        }
+    }
+}
+
+pub fn toggle_menu(state: &mut State, profile_id: String) {
+    state.profile_action_menu_profile_id = (state.profile_action_menu_profile_id.as_deref()
+        != Some(profile_id.as_str()))
+    .then_some(profile_id);
+}
+
+pub fn close_menu(state: &mut State) {
+    state.profile_action_menu_profile_id = None;
+}
+
+/// Opens the saved record named by the action, without selecting it for browse.
+pub fn edit_profile(state: &mut State, profile_id: &str) {
+    let Some(profile) = state
+        .profiles
+        .iter()
+        .find(|profile| profile.id == profile_id)
+        .cloned()
+    else {
+        return;
+    };
+    state.profile_action_menu_profile_id = None;
+    state.profile_action_status = Status::Idle;
+    state.quick_connect_pending = None;
+    next_generation(&mut state.quick_connect_generation);
+    next_generation(&mut state.profile_editor_session_id);
+    state.profile_editor = Some(profile_editor::ProfileEditorState::from_saved_profile(
+        &profile,
+    ));
+}
+
+pub fn profile_saved(state: &mut State, profile_id: &str) {
+    let revision = state
+        .profile_revisions
+        .entry(profile_id.to_owned())
+        .or_default();
+    *revision = revision.wrapping_add(1);
+    let generation = state
+        .profile_delete_generation
+        .entry(profile_id.to_owned())
+        .or_default();
+    *generation = generation.wrapping_add(1);
+}
+
+pub fn upsert_imported_profile(
+    state: &mut State,
+    mutation_id: u64,
+    saved: ConnectionProfileRecord,
+) {
+    if state.profile_mutations.latest_successful(&saved.id) == Some(mutation_id) {
+        crate::upsert_profile(&mut state.profiles, saved);
+    }
+}
+
+pub fn begin_delete(state: &mut State, profile_id: &str) -> Option<DeleteToken> {
+    let profile = state.profiles.iter().find(|p| p.id == profile_id)?;
+    let profile_name = profile.name.clone();
+    let operation_generation = {
+        let generation = state
+            .profile_delete_generation
+            .entry(profile_id.to_owned())
+            .or_default();
+        *generation = generation.wrapping_add(1);
+        *generation
+    };
+    state.profile_action_generation = state.profile_action_generation.wrapping_add(1);
+    let display_generation = state.profile_action_generation;
+    state.profile_action_status = Status::Working(profile_name.clone());
+    state.profile_action_menu_profile_id = None;
+    Some(DeleteToken {
+        profile_id: profile_id.to_owned(),
+        profile_name,
+        operation_generation,
+        display_generation,
+        profile_revision: *state.profile_revisions.get(profile_id).unwrap_or(&0),
+        mutation_id: None,
+    })
+}
+
+pub fn request_delete(state: &mut State, profile_id: &str, _tx: &mut Tx) {
+    let Some(mut token) = begin_delete(state, profile_id) else {
+        return;
+    };
+    let Some(engine) = state.engine.clone() else {
+        complete_delete(
+            state,
+            token,
+            Err("The operation could not be completed.".into()),
+        );
+        return;
+    };
+    let Some(handle) = ACTIVE_HANDLE.with(|handle| handle.lock().ok().and_then(|h| h.clone()))
+    else {
+        complete_delete(
+            state,
+            token,
+            Err("The operation could not be completed.".into()),
+        );
+        return;
+    };
+    let ticket = state.profile_mutations.enqueue(profile_id);
+    token.mutation_id = Some(ticket.id());
+    dispatch_delete(
+        token,
+        Arc::new(FfiDeleteProfileApi::new(engine)),
+        handle,
+        ticket,
+    );
+}
+
+fn dispatch_delete(
+    token: DeleteToken,
+    api: Arc<dyn DeleteProfileApi>,
+    handle: rune::AppHandle<State>,
+    ticket: ProfileMutationTicket,
+) {
+    std::thread::spawn(move || {
+        let result = ticket.run_result(|| api.delete_profile(token.profile_id.clone()));
+        handle.update(move |state, _| complete_delete(state, token, result));
+    });
+}
+
+pub fn complete_delete(state: &mut State, token: DeleteToken, result: Result<bool, String>) {
+    let latest_successful = state.profile_mutations.latest_successful(&token.profile_id);
+    if token
+        .mutation_id
+        .is_some_and(|id| latest_successful.is_some_and(|latest| latest > id))
+    {
+        return;
+    }
+    let is_latest_successful_mutation =
+        token.mutation_id.is_some() && token.mutation_id == latest_successful;
+    if state
+        .profile_delete_generation
+        .get(&token.profile_id)
+        .copied()
+        != Some(token.operation_generation)
+        && !is_latest_successful_mutation
+    {
+        return;
+    }
+    if state
+        .profile_revisions
+        .get(&token.profile_id)
+        .copied()
+        .unwrap_or(0)
+        != token.profile_revision
+        || !state.profiles.iter().any(|p| p.id == token.profile_id)
+    {
+        return;
+    }
+    match result {
+        Err(message) => {
+            if state.profile_action_generation == token.display_generation {
+                state.profile_action_status = Status::Failed(message);
+            }
+        }
+        Ok(_deleted) => {
+            clear_deleted_profile_contexts(state, &token.profile_id);
+            state.profiles.retain(|p| p.id != token.profile_id);
+            state
+                .quick_connects
+                .retain(|q| q.profile_id != token.profile_id);
+            if let Some(session) = state.saved_session.as_mut() {
+                session.clear_missing_profiles(|id| id != token.profile_id);
+            }
+            state.palette_database_catalogs.remove(&token.profile_id);
+            state
+                .palette_table_catalogs
+                .retain(|(profile_id, _), _| profile_id != &token.profile_id);
+            state
+                .palette_results
+                .items
+                .retain(|item| !destination_uses_profile(&item.destination, &token.profile_id));
+            if palette_layer_uses_profile(&state.palette_layer, &token.profile_id) {
+                next_generation(&mut state.palette_generation);
+                state.palette_loading = false;
+                state.palette_error = None;
+            }
+            if state.palette_open
+                && palette_layer_uses_profile(&state.palette_layer, &token.profile_id)
+            {
+                state.palette_layer = command_palette::Layer::Connections;
+            }
+            state.profile_revisions.remove(&token.profile_id);
+            state.profile_delete_generation.remove(&token.profile_id);
+            if state.profile_action_generation == token.display_generation {
+                state.profile_action_status =
+                    Status::Succeeded(format!("Deleted {}.", token.profile_name));
+            }
+        }
+    }
+}
+
+fn palette_layer_uses_profile(layer: &command_palette::Layer, profile_id: &str) -> bool {
+    use command_palette::Layer;
+    match layer {
+        Layer::BrowseDatabases { profile_id: id } => id == profile_id,
+        Layer::BrowseTables { database } | Layer::Tables { database } => {
+            database.profile_id == profile_id
+        }
+        _ => false,
+    }
+}
+
+fn destination_uses_profile(destination: &command_palette::Destination, profile_id: &str) -> bool {
+    use command_palette::Destination;
+    match destination {
+        Destination::Connection(profile) => profile.id == profile_id,
+        Destination::Database(database) => database.profile_id == profile_id,
+        Destination::Table(table) | Destination::RecentDestination { table, .. } => {
+            table.database.profile_id == profile_id
+        }
+        Destination::LoadDatabaseCatalog { profile_id: id } => id == profile_id,
+        Destination::LoadTableCatalog(database) => database.profile_id == profile_id,
+        Destination::Tab { .. } | Destination::Action(_) => false,
+    }
+}
+
+fn clear_deleted_profile_contexts(state: &mut State, profile_id: &str) {
+    let affected_tab_ids = state
+        .tabs
+        .as_ref()
+        .map(|tabs| {
+            tabs.tabs()
+                .iter()
+                .filter(|tab| tab.identity.profile_id.as_deref() == Some(profile_id))
+                .map(|tab| tab.id.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    for tab_id in &affected_tab_ids {
+        state.query_tab_runtime.remove(tab_id);
+        state.browse_presentation.reset_tab(tab_id);
+        state.browse_refresh.dispose_tab(tab_id);
+    }
+    let mut tab_sequence = state.tab_sequence;
+    if let Some(tabs) = state.tabs.as_mut() {
+        let active_index = tabs.active_index();
+        let tab_count = tabs.tabs().len();
+        for index in 0..tab_count {
+            if tabs.select(index).is_ok()
+                && tabs.active().identity.profile_id.as_deref() == Some(profile_id)
+            {
+                tab_sequence = tab_sequence.wrapping_add(1);
+                let session_id = format!("rune-tab-session-{tab_sequence}");
+                let active = tabs.active_mut();
+                active.session_id = session_id;
+                active.identity = tabs::TabIdentity::default();
+                active.initial_request = None;
+                active
+                    .table_ui
+                    .retain(|(key, _)| key.profile_id != profile_id);
+            }
+        }
+        let _ = tabs.select(active_index);
+    }
+    state.tab_sequence = tab_sequence;
+    if state.profile.as_deref() == Some(profile_id) {
+        return_to_connections(state);
+    }
+    tabs_host::navigation_changed(state);
+    if state
+        .quick_connect_pending
+        .as_ref()
+        .is_some_and(|target| target.profile_id == profile_id)
+    {
+        next_generation(&mut state.quick_connect_generation);
+        state.quick_connect_pending = None;
+        state.loading = false;
+    }
+    if state
+        .query_context_key
+        .as_ref()
+        .is_some_and(|key| key.0 == profile_id)
+    {
+        invalidate_query_context(state);
+    }
+    state.profile_action_menu_profile_id = None;
+}
+
+pub fn menu(profile_id: &str, kit: &Kit) -> rune::El {
+    let edit_id = profile_id.to_owned();
+    let delete_id = profile_id.to_owned();
+    let edit_label = text("Edit Connection")
+        .font(kit.ty.ui)
+        .color(kit.c.text_base);
+    let delete_label = text("Delete Connection")
+        .font(kit.ty.ui)
+        .color(kit.c.danger.fg);
+    col()
+        .key(format!("profile-actions-menu-{profile_id}"))
+        .w(196.0)
+        .gap(2.0)
+        .padding(4.0)
+        .radius(7.0)
+        .fill(kit.c.layer_01)
+        .border(1.0, kit.c.border_muted)
+        .shadow(4.0, 14.0, rune::Color::BLACK)
+        .child(
+            row()
+                .key(format!("profile-edit-{profile_id}"))
+                .w_full()
+                .h(26.0)
+                .px(8.0)
+                .center_y()
+                .radius(5.0)
+                .hover(kit.c.layer_02)
+                .press(kit.c.layer_03)
+                .cursor(rune::Cursor::Pointer)
+                .role("button")
+                .label("Edit Connection")
+                .child(edit_label)
+                .on_press(move |state: &mut State| edit_profile(state, &edit_id)),
+        )
+        .child(
+            row()
+                .key(format!("profile-delete-{profile_id}"))
+                .w_full()
+                .h(26.0)
+                .px(8.0)
+                .center_y()
+                .radius(5.0)
+                .hover(kit.c.layer_02)
+                .press(kit.c.layer_03)
+                .cursor(rune::Cursor::Pointer)
+                .role("button")
+                .label("Delete Connection")
+                .child(delete_label)
+                .on_press_tx(move |state: &mut State, tx| request_delete(state, &delete_id, tx)),
+        )
+}
+
+pub fn status_view(state: &State, kit: &Kit) -> Option<rune::El> {
+    match &state.profile_action_status {
+        Status::Idle => None,
+        Status::Working(name) => Some(
+            text(format!("Deleting {name}…"))
+                .key("profile-action-status-working")
+                .font(kit.ty.small)
+                .color(kit.c.text_muted),
+        ),
+        Status::Succeeded(message) => Some(
+            text(message.clone())
+                .key("profile-action-status-success")
+                .font(kit.ty.small)
+                .color(kit.c.success.fg),
+        ),
+        Status::Failed(message) => Some(
+            text(message.clone())
+                .key("profile-action-status-error")
+                .font(kit.ty.small)
+                .color(kit.c.danger.fg),
+        ),
+    }
+}
+
+#[allow(dead_code)]
+fn _profile_record_is_typed(_: &ConnectionProfileRecord) {}

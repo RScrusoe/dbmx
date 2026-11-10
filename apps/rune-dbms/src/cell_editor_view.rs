@@ -1,0 +1,1515 @@
+//! Persistent Rune full-value cell editor and host worker contract.
+//!
+//! Embed [`CellEditorModel`] in the app state and mount [`view`]. Host methods
+//! only enqueue requests; FFI must run on a worker. Completion functions return
+//! to the Rune thread and reject stale controller results. This view deliberately
+//! keeps the editable value in one `TextEdit`; JSON formatting happens only at
+//! explicit mode/save boundaries and tree rendering stays capped.
+
+use super::{
+    cell_editor::{
+        CellEditorController, CellEditorError, CellPreviewRequest, CellPreviewResult,
+        CellReadRequest, CellReadResult, CellTarget, CellUpdateRequest, CellUpdateResult,
+        CellValue, PendingCellUpdate,
+    },
+    grid::GridState,
+};
+use my_dbms_ffi::{PrimaryKeyValueInput, ProfileAccessMode};
+use rune::{col, rich, row, text, Cx, El, ScrollSpec, Span, TextEdit, TextStyle};
+use rune_kit::{Button, ButtonVariant, Kit};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CellEditorMode {
+    #[default]
+    Text,
+    Json,
+    Tree,
+}
+
+fn automatic_copy_payload(text: &str, incomplete: bool, is_null: bool) -> Option<String> {
+    use unicode_segmentation::UnicodeSegmentation;
+    (!incomplete && !is_null && !text.is_empty() && text.graphemes(true).take(51).count() <= 50)
+        .then(|| text.to_owned())
+}
+
+fn pretty_json(input: &str) -> Option<String> {
+    if input.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(input).ok()?;
+    serde_json::to_string_pretty(&value).ok()
+}
+
+fn compact_json(input: &str) -> String {
+    if input.len() > 16 * 1024 * 1024 {
+        return input.to_owned();
+    }
+    serde_json::from_str::<serde_json::Value>(input)
+        .ok()
+        .and_then(|v| serde_json::to_string(&v).ok())
+        .unwrap_or_else(|| input.to_owned())
+}
+
+fn json_tree_count(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Object(map) => map.len(),
+        serde_json::Value::Array(items) => items.len(),
+        _ => 0,
+    }
+}
+
+fn json_path_child(parent: &str, key: &str) -> String {
+    format!("{parent}/{}", key.replace('~', "~0").replace('/', "~1"))
+}
+
+fn json_container_paths(
+    value: &serde_json::Value,
+    path: &str,
+    paths: &mut BTreeSet<String>,
+    remaining: &mut usize,
+) {
+    if *remaining == 0 {
+        return;
+    }
+    match value {
+        serde_json::Value::Object(map) if !map.is_empty() => {
+            paths.insert(path.to_owned());
+            *remaining -= 1;
+            for (key, child) in map {
+                json_container_paths(child, &json_path_child(path, key), paths, remaining);
+            }
+        }
+        serde_json::Value::Array(items) if !items.is_empty() => {
+            paths.insert(path.to_owned());
+            *remaining -= 1;
+            for (index, child) in items.iter().enumerate() {
+                json_container_paths(
+                    child,
+                    &json_path_child(path, &index.to_string()),
+                    paths,
+                    remaining,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn json_tree_node<H: CellEditorHost>(
+    value: &serde_json::Value,
+    label: &str,
+    path: &str,
+    depth: usize,
+    model: &CellEditorModel,
+    kit: &Kit,
+    nodes: &mut usize,
+) -> El {
+    *nodes += 1;
+    let expandable = json_tree_count(value) > 0;
+    let collapsed = model.collapsed_json_paths.contains(path);
+    let display = match value {
+        serde_json::Value::Object(map) => format!("{{{} keys}}", map.len()),
+        serde_json::Value::Array(items) => format!("[{} items]", items.len()),
+        _ => value.to_string(),
+    };
+    let line = if label == "$" {
+        display.clone()
+    } else {
+        format!("{label}: {display}")
+    };
+    let value_color = match value {
+        serde_json::Value::String(_) => kit.c.success.fg,
+        serde_json::Value::Number(_) => kit.c.warning.fg,
+        serde_json::Value::Bool(_) | serde_json::Value::Null => kit.c.danger.fg,
+        _ => kit.c.text_base,
+    };
+    let spans = if label == "$" {
+        vec![Span::new(0, line.len()).color(value_color)]
+    } else {
+        vec![
+            Span::new(0, label.len()).color(kit.c.info.fg),
+            Span::new(label.len() + 2, line.len()).color(value_color),
+        ]
+    };
+    let mut row_el = row()
+        .key(format!("cell-editor-json-node-{path}"))
+        .w_full()
+        .h(24.0)
+        .center_y()
+        .pl((depth as f32 * 16.0).min(256.0))
+        .gap(2.0);
+    if expandable {
+        let toggle_path = path.to_owned();
+        let disclosure = Button::new(if collapsed { "▸" } else { "▾" })
+            .variant(ButtonVariant::Neutral)
+            .on_press(move |host: &mut H| {
+                let paths = &mut host.cell_editor_mut().collapsed_json_paths;
+                if !paths.insert(toggle_path.clone()) {
+                    paths.remove(&toggle_path);
+                }
+            })
+            .build(kit);
+        row_el = row_el.child(disclosure);
+    } else {
+        row_el = row_el.child(text(" ").w(25.0));
+    }
+    row_el = row_el.child(
+        rich(line, spans)
+            .font(TextStyle::new(12.0, 430.0).mono())
+            .w_full()
+            .h(24.0),
+    );
+    let mut node = col().w_full().child(row_el);
+    if expandable && !collapsed && depth < 200 && *nodes < 5_000 {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    if *nodes >= 5_000 {
+                        break;
+                    }
+                    node = node.child(json_tree_node::<H>(
+                        child,
+                        key,
+                        &json_path_child(path, key),
+                        depth + 1,
+                        model,
+                        kit,
+                        nodes,
+                    ));
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    if *nodes >= 5_000 {
+                        break;
+                    }
+                    let label = format!("[{index}]");
+                    node = node.child(json_tree_node::<H>(
+                        child,
+                        &label,
+                        &json_path_child(path, &index.to_string()),
+                        depth + 1,
+                        model,
+                        kit,
+                        nodes,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    node
+}
+
+fn navigate_match(model: &mut CellEditorModel, forward: bool) {
+    let query = model.find.text.to_lowercase();
+    if query.is_empty() {
+        return;
+    }
+    let mut haystack = String::new();
+    let mut source_offsets = vec![0; 1];
+    for (source_start, character) in model.editor.text.char_indices() {
+        let source_end = source_start + character.len_utf8();
+        let lowered = character.to_lowercase().to_string();
+        if let Some(last) = source_offsets.last_mut() {
+            *last = source_start;
+        }
+        haystack.push_str(&lowered);
+        for _ in lowered.bytes() {
+            source_offsets.push(source_start);
+        }
+        if let Some(last) = source_offsets.last_mut() {
+            *last = source_end;
+        }
+    }
+    let mut matches = Vec::new();
+    let mut cursor = 0;
+    while cursor <= haystack.len() {
+        let Some(offset) = haystack[cursor..].find(&query) else {
+            break;
+        };
+        let start = cursor + offset;
+        let end = start + query.len();
+        if let (Some(&source_start), Some(&source_end)) =
+            (source_offsets.get(start), source_offsets.get(end))
+        {
+            matches.push(source_start..source_end);
+        }
+        cursor = start + query.len().max(1);
+    }
+    if matches.is_empty() {
+        return;
+    }
+    let current = model.editor.anchor.min(model.editor.focus);
+    let index = if forward {
+        matches
+            .iter()
+            .position(|range| range.start > current)
+            .unwrap_or(0)
+    } else {
+        matches
+            .iter()
+            .rposition(|range| range.start < current)
+            .unwrap_or(matches.len() - 1)
+    };
+    let range = &matches[index];
+    model.editor.set_selection(range.start, range.end);
+}
+
+/// Captures a safe immutable cell target from one displayed page. Primary-key
+/// columns are emitted in their page metadata order with their exact raw text.
+/// A no-primary-key row remains inspectable, but cannot be targeted for a full
+/// read or write. Truncated key cells and SQL NULL keys are always rejected.
+#[allow(clippy::too_many_arguments)]
+pub fn target_from_grid(
+    grid: &GridState,
+    row: usize,
+    column: usize,
+    session_id: String,
+    profile_id: String,
+    database: String,
+    table: String,
+    context_generation: u64,
+    access_mode: ProfileAccessMode,
+) -> Result<CellTarget, CellEditorError> {
+    let columns = grid.column_metadata();
+    let metadata = columns.get(column).ok_or(CellEditorError::InvalidTarget)?;
+    let row_identity = grid
+        .row_identity_at(row)
+        .ok_or(CellEditorError::InvalidTarget)?
+        .to_owned();
+    let mut keys = Vec::new();
+    for (index, item) in columns.iter().enumerate() {
+        if item.column_key == "PRI" {
+            let value = grid
+                .raw_cell_value(row, index)
+                .filter(|_| !grid.cell_is_truncated(row, index))
+                .ok_or(CellEditorError::InvalidTarget)?;
+            keys.push(PrimaryKeyValueInput {
+                column: item.name.clone(),
+                value: value.to_owned(),
+            });
+        }
+    }
+    CellTarget::new(
+        session_id,
+        profile_id,
+        database,
+        table,
+        metadata.name.clone(),
+        row_identity,
+        context_generation,
+        access_mode,
+        keys,
+    )
+}
+
+/// Build an inspectable model from the current bounded page. Invalid or absent
+/// primary-key targeting does not hide the page value; it simply disables full
+/// reads and writes. The captured `GridState` must represent the immutable page
+/// that opened this editor and must not be reused for a later page.
+#[allow(clippy::too_many_arguments)]
+pub fn model_from_grid(
+    grid: &GridState,
+    row: usize,
+    column: usize,
+    session_id: String,
+    profile_id: String,
+    database: String,
+    table: String,
+    context_generation: u64,
+    access_mode: ProfileAccessMode,
+) -> Result<CellEditorModel, CellEditorError> {
+    let columns = grid.column_metadata();
+    let raw = grid.raw_cell_value(row, column);
+    if column >= columns.len() || row >= grid.row_count() {
+        return Err(CellEditorError::InvalidTarget);
+    }
+    let truncated = grid.cell_is_truncated(row, column);
+    let initial = raw.map_or(CellValue::Null, |value| CellValue::Text(value.to_owned()));
+    let target = target_from_grid(
+        grid,
+        row,
+        column,
+        session_id,
+        profile_id,
+        database,
+        table,
+        context_generation,
+        access_mode,
+    )
+    .ok();
+    Ok(CellEditorModel::new(
+        target,
+        initial,
+        truncated,
+        access_mode == ProfileAccessMode::ReadOnly,
+    ))
+}
+
+/// Persistent state. Host retains this while the inspector is mounted; the
+/// draft survives ordinary rerenders without cloning the complete value.
+pub struct CellEditorModel {
+    pub editor: TextEdit,
+    pub find: TextEdit,
+    pub mode: CellEditorMode,
+    pub is_null: bool,
+    pub target: Option<CellTarget>,
+    pub controller: Option<CellEditorController>,
+    pub read_only: bool,
+    pub truncated: bool,
+    pub loading: bool,
+    pub saving: bool,
+    pub closed: bool,
+    pub message: String,
+    pub error: Option<String>,
+    pub confirmation: Option<PendingCellUpdate>,
+    pub collapsed_json_paths: BTreeSet<String>,
+    pending_auto_copy: Option<String>,
+    has_automatically_copied: bool,
+}
+
+impl CellEditorModel {
+    /// Opens a page cell. `target == None` intentionally supports safe
+    /// inspection of no-PK rows while disabling full reads and writes.
+    pub fn new(
+        target: Option<CellTarget>,
+        initial: CellValue,
+        truncated: bool,
+        read_only: bool,
+    ) -> Self {
+        let read_only = read_only
+            || target
+                .as_ref()
+                .is_some_and(|target| target.access_mode == ProfileAccessMode::ReadOnly);
+        let raw_editor_text = match &initial {
+            CellValue::Null => String::new(),
+            CellValue::Text(value) => value.clone(),
+        };
+        let initial_json = pretty_json(&raw_editor_text);
+        let editor_text = initial_json.clone().unwrap_or(raw_editor_text);
+        let controller = target
+            .clone()
+            .map(|target| CellEditorController::new(target, initial.clone(), truncated));
+        Self {
+            has_automatically_copied: false,
+            pending_auto_copy: automatic_copy_payload(
+                &editor_text,
+                truncated,
+                matches!(initial, CellValue::Null),
+            ),
+            editor: TextEdit::new(editor_text),
+            find: TextEdit::new(""),
+            mode: if initial_json.is_some() {
+                CellEditorMode::Json
+            } else {
+                CellEditorMode::Text
+            },
+            is_null: matches!(initial, CellValue::Null),
+            target,
+            controller,
+            read_only,
+            truncated,
+            loading: false,
+            saving: false,
+            closed: false,
+            message: if truncated {
+                "Preview only. Load the complete value before editing.".into()
+            } else if read_only {
+                "Read-only inspection".into()
+            } else {
+                "Edit the value, then preview the SQL update.".into()
+            },
+            error: None,
+            confirmation: None,
+            collapsed_json_paths: BTreeSet::new(),
+        }
+    }
+
+    /// Consumed only when opening or after an accepted complete-value read.
+    pub fn take_automatic_copy(&mut self) -> Option<String> {
+        let payload = self.pending_auto_copy.take();
+        self.has_automatically_copied |= payload.is_some();
+        payload
+    }
+
+    pub fn editable(&self) -> bool {
+        !self.read_only && !self.truncated && self.target.is_some() && !self.loading && !self.saving
+    }
+
+    pub fn draft_changed(&mut self) {
+        self.pending_auto_copy = None;
+        self.confirmation = None;
+        self.error = None;
+        if let Some(controller) = self.controller.as_mut() {
+            controller.invalidate_draft();
+        }
+    }
+
+    pub fn begin_full_value_read(&mut self) -> Result<CellReadRequest, CellEditorError> {
+        if self.read_only && self.target.is_none() {
+            return Err(CellEditorError::InvalidTarget);
+        }
+        let controller = self
+            .controller
+            .as_mut()
+            .ok_or(CellEditorError::InvalidTarget)?;
+        self.pending_auto_copy = None;
+        self.loading = true;
+        self.error = None;
+        Ok(controller.begin_read())
+    }
+
+    pub fn begin_preview(&mut self) -> Result<CellPreviewRequest, CellEditorError> {
+        if !self.editable() {
+            return Err(if self.read_only {
+                CellEditorError::ReadOnly
+            } else if self.truncated {
+                CellEditorError::TruncatedPreview
+            } else {
+                CellEditorError::InvalidTarget
+            });
+        }
+        let value = if self.is_null {
+            CellValue::Null
+        } else {
+            CellValue::Text(compact_json(&self.editor.text))
+        };
+        let controller = self
+            .controller
+            .as_mut()
+            .ok_or(CellEditorError::InvalidTarget)?;
+        controller.edit(value)?;
+        controller.begin_preview()
+    }
+
+    pub fn begin_confirm(&mut self) -> Result<CellUpdateRequest, CellEditorError> {
+        if self.read_only {
+            return Err(CellEditorError::ReadOnly);
+        }
+        let current_value = if self.is_null {
+            CellValue::Null
+        } else {
+            CellValue::Text(compact_json(&self.editor.text))
+        };
+        let Some(controller) = self.controller.as_ref() else {
+            return Err(CellEditorError::InvalidTarget);
+        };
+        if controller.value() != &current_value {
+            self.draft_changed();
+            return Err(CellEditorError::InvalidConfirmation);
+        }
+        let confirmation = self
+            .confirmation
+            .take()
+            .ok_or(CellEditorError::InvalidConfirmation)?;
+        let controller = self
+            .controller
+            .as_mut()
+            .ok_or(CellEditorError::InvalidTarget)?;
+        let request = controller.begin_confirm(&confirmation)?;
+        self.saving = true;
+        Ok(request)
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some(controller) = self.controller.as_mut() {
+            controller.cancel();
+        }
+        self.confirmation = None;
+        self.closed = true;
+    }
+}
+
+/// Host callbacks enqueue these synchronous controller operations on workers.
+/// Completion functions below are called on the app thread.
+pub trait CellEditorHost: 'static {
+    fn cell_editor(&self) -> &CellEditorModel;
+    fn cell_editor_mut(&mut self) -> &mut CellEditorModel;
+    fn dispatch_cell_read(&mut self, request: CellReadRequest);
+    fn dispatch_cell_preview(&mut self, request: CellPreviewRequest);
+    fn dispatch_cell_update(&mut self, request: CellUpdateRequest);
+    fn close_cell_editor(&mut self);
+}
+
+/// Accept a completed read on the UI thread and install its complete value.
+pub fn read_completed<H: CellEditorHost>(host: &mut H, result: CellReadResult) {
+    let model = host.cell_editor_mut();
+    let Some(controller) = model.controller.as_mut() else {
+        return;
+    };
+    match controller.accept_read(result) {
+        Ok(()) => {
+            match controller.value() {
+                CellValue::Null => {
+                    model.is_null = true;
+                    model.editor = TextEdit::new("");
+                }
+                CellValue::Text(value) => {
+                    model.is_null = false;
+                    let pretty = pretty_json(value);
+                    model.mode = if pretty.is_some() {
+                        CellEditorMode::Json
+                    } else {
+                        CellEditorMode::Text
+                    };
+                    model.editor = TextEdit::new(pretty.unwrap_or_else(|| value.clone()));
+                }
+            }
+            model.pending_auto_copy = if model.has_automatically_copied {
+                None
+            } else {
+                automatic_copy_payload(&model.editor.text, false, model.is_null)
+            };
+            model.truncated = false;
+            model.loading = false;
+            model.error = None;
+            model.message = "Complete value loaded".into();
+        }
+        Err(CellEditorError::StaleRequest | CellEditorError::Cancelled) => {}
+        Err(error) => {
+            model.loading = false;
+            set_error(model, error);
+        }
+    }
+}
+
+pub fn preview_completed<H: CellEditorHost>(host: &mut H, result: CellPreviewResult) {
+    let model = host.cell_editor_mut();
+    let Some(controller) = model.controller.as_mut() else {
+        return;
+    };
+    match controller.accept_preview(result) {
+        Ok(confirmation) => {
+            model.message = "Review the SQL, then confirm the update.".into();
+            model.error = None;
+            model.confirmation = Some(confirmation);
+        }
+        Err(CellEditorError::StaleRequest | CellEditorError::Cancelled) => {}
+        Err(error) => set_error(model, error),
+    }
+}
+
+pub fn update_completed<H: CellEditorHost>(host: &mut H, result: CellUpdateResult) {
+    let model = host.cell_editor_mut();
+    let Some(controller) = model.controller.as_mut() else {
+        return;
+    };
+    match controller.accept_update(result) {
+        Ok(()) => {
+            model.confirmation = None;
+            model.saving = false;
+            model.message = "Cell updated".into();
+            model.error = None;
+            model.closed = true;
+        }
+        Err(CellEditorError::StaleRequest | CellEditorError::Cancelled) => {}
+        Err(error) => {
+            model.saving = false;
+            set_error(model, error)
+        }
+    }
+}
+
+fn set_error(model: &mut CellEditorModel, error: CellEditorError) {
+    model.message = error.message().into();
+    model.error = Some(error.message().into());
+}
+
+fn insert_newline(model: &mut CellEditorModel) {
+    model.editor.insert("\n");
+    model.draft_changed();
+}
+
+pub fn view<H: CellEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
+    let model = host.cell_editor();
+    let t = &kit.c;
+    let can_read = model.truncated && model.target.is_some() && !model.loading;
+    let can_preview =
+        model.editable() && model.confirmation.is_none() && model.mode != CellEditorMode::Tree;
+    let has_confirmation = model.confirmation.is_some();
+    let switch_mode = Button::new(match model.mode {
+        CellEditorMode::Text => "JSON",
+        CellEditorMode::Json
+            if serde_json::from_str::<serde_json::Value>(&model.editor.text).is_ok() =>
+        {
+            "Tree"
+        }
+        CellEditorMode::Json | CellEditorMode::Tree => "Text",
+    })
+    .variant(ButtonVariant::Neutral)
+    .disabled(model.loading)
+    .on_press(|host: &mut H| {
+        let model = host.cell_editor_mut();
+        match model.mode {
+            CellEditorMode::Text => {
+                if let Some(pretty) = pretty_json(&model.editor.text) {
+                    model.editor.replace_text(pretty);
+                    model.mode = CellEditorMode::Json;
+                    model.error = None;
+                } else {
+                    model.error =
+                        Some("This value is not valid JSON; it remains editable as text.".into());
+                }
+            }
+            CellEditorMode::Json => {
+                if serde_json::from_str::<serde_json::Value>(&model.editor.text).is_ok() {
+                    model.mode = CellEditorMode::Tree;
+                } else {
+                    model.mode = CellEditorMode::Text;
+                    model.error = None;
+                }
+            }
+            CellEditorMode::Tree => {
+                let compact = compact_json(&model.editor.text);
+                if compact != model.editor.text {
+                    model.editor.replace_text(compact);
+                    model.draft_changed();
+                }
+                model.mode = CellEditorMode::Text;
+            }
+        }
+    })
+    .build(kit);
+    let copy = Button::new("Copy All")
+        .variant(ButtonVariant::Neutral)
+        .on_press_tx(|host: &mut H, tx: &mut rune::Tx| {
+            let model = host.cell_editor();
+            if !model.truncated && !model.loading && !model.is_null && !model.editor.text.is_empty()
+            {
+                tx.copy(&model.editor.text);
+            }
+        })
+        .build(kit);
+    let read = Button::new(if model.loading {
+        "Loading…"
+    } else {
+        "Load complete value"
+    })
+    .variant(ButtonVariant::Neutral)
+    .disabled(!can_read)
+    .on_press(|host: &mut H| {
+        let request = host.cell_editor_mut().begin_full_value_read().ok();
+        if let Some(request) = request {
+            host.dispatch_cell_read(request);
+        }
+    })
+    .build(kit);
+    let preview = Button::new("Preview update")
+        .variant(ButtonVariant::Submit)
+        .disabled(!can_preview)
+        .on_press(|host: &mut H| {
+            let request = {
+                let model = host.cell_editor_mut();
+                match model.begin_preview() {
+                    Ok(request) => {
+                        model.error = None;
+                        model.message = "Preparing SQL preview…".into();
+                        Some(request)
+                    }
+                    Err(error) => {
+                        set_error(model, error);
+                        None
+                    }
+                }
+            };
+            if let Some(request) = request {
+                host.dispatch_cell_preview(request);
+            }
+        })
+        .build(kit);
+    let confirm = Button::new("Confirm update")
+        .variant(ButtonVariant::Submit)
+        .disabled(!has_confirmation)
+        .on_press(|host: &mut H| {
+            let request = {
+                let model = host.cell_editor_mut();
+                match model.begin_confirm() {
+                    Ok(request) => {
+                        model.message = "Updating cell…".into();
+                        model.error = None;
+                        Some(request)
+                    }
+                    Err(error) => {
+                        set_error(model, error);
+                        None
+                    }
+                }
+            };
+            if let Some(request) = request {
+                host.dispatch_cell_update(request);
+            }
+        })
+        .build(kit);
+    let null_toggle = Button::new(if model.is_null {
+        "Use text value"
+    } else {
+        "Set SQL NULL"
+    })
+    .variant(ButtonVariant::Neutral)
+    .disabled(!model.editable())
+    .on_press(|host: &mut H| {
+        let model = host.cell_editor_mut();
+        if model.editable() {
+            model.is_null = !model.is_null;
+            model.draft_changed();
+        }
+    })
+    .build(kit);
+    let cancel = Button::new("Cancel")
+        .variant(ButtonVariant::Neutral)
+        .on_press(|host: &mut H| {
+            {
+                let model = host.cell_editor_mut();
+                model.cancel();
+            }
+            host.close_cell_editor();
+        })
+        .build(kit);
+
+    let mut toolbar = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text(
+                model
+                    .target
+                    .as_ref()
+                    .map_or("Cell value", |target| target.target_column.as_str()),
+            )
+            .font(TextStyle::new(15.0, 620.0))
+            .color(t.text_base),
+        )
+        .child(rune::spacer().grow(1.0))
+        .child(switch_mode);
+    if model.mode == CellEditorMode::Tree {
+        toolbar = toolbar
+            .child(
+                Button::new("Expand All")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(|host: &mut H| {
+                        host.cell_editor_mut().collapsed_json_paths.clear();
+                    })
+                    .build(kit),
+            )
+            .child(
+                Button::new("Collapse All")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(|host: &mut H| {
+                        let model = host.cell_editor_mut();
+                        let mut paths = BTreeSet::new();
+                        let mut remaining = 5_000;
+                        if let Ok(value) =
+                            serde_json::from_str::<serde_json::Value>(&model.editor.text)
+                        {
+                            json_container_paths(&value, "$", &mut paths, &mut remaining);
+                        }
+                        model.collapsed_json_paths = paths;
+                    })
+                    .build(kit),
+            );
+    }
+    toolbar = toolbar.child(copy).child(read);
+
+    let mut body = col()
+        .key("cell-editor")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .gap(10.0)
+        .padding(14.0)
+        .fill(t.bg_base)
+        .child(toolbar)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text("Find")
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(t.text_muted),
+                )
+                .child(
+                    rune::text_input(&model.find, TextStyle::new(12.0, 430.0))
+                        .key("cell-editor-find")
+                        .grow(1.0)
+                        .min_w(100.0)
+                        .h(30.0)
+                        .placeholder("Find in this value", t.text_faint)
+                        .on_edit(|host: &mut H| &mut host.cell_editor_mut().find),
+                )
+                .child(
+                    Button::new("Previous")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|host: &mut H| {
+                            let model = host.cell_editor_mut();
+                            navigate_match(model, false);
+                        })
+                        .build(kit),
+                )
+                .child(
+                    Button::new("Next")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|host: &mut H| {
+                            let model = host.cell_editor_mut();
+                            navigate_match(model, true);
+                        })
+                        .build(kit),
+                ),
+        )
+        .child(
+            col()
+                .key("cell-editor-input-frame")
+                .w_full()
+                .grow(1.0)
+                .min_h(100.0)
+                .padding(2.0)
+                .radius(8.0)
+                .fill(t.layer_01)
+                .border(1.0, t.border_muted)
+                .child(if model.mode == CellEditorMode::Tree {
+                    match serde_json::from_str::<serde_json::Value>(&model.editor.text) {
+                        Ok(value) => {
+                            let mut nodes = 0;
+                            col()
+                                .key("cell-editor-json-tree")
+                                .w_full()
+                                .h_full()
+                                .min_h(0.0)
+                                .scroll(ScrollSpec {
+                                    stick_bottom: false,
+                                })
+                                .child(json_tree_node::<H>(
+                                    &value, "$", "$", 0, model, kit, &mut nodes,
+                                ))
+                        }
+                        Err(_) => text("Invalid JSON")
+                            .key("cell-editor-json-tree")
+                            .color(t.text_muted)
+                            .w_full()
+                            .h_full(),
+                    }
+                } else {
+                    rune::text_input(&model.editor, TextStyle::new(13.0, 450.0).mono().lh(20.0))
+                        .key("cell-editor-text")
+                        .w_full()
+                        .h_full()
+                        .color(t.text_base)
+                        .caret(t.text_base, kit.selection())
+                        .placeholder("Cell value", t.text_faint)
+                        .disabled(
+                            !model.editable()
+                                || model.is_null
+                                || model.mode == CellEditorMode::Tree,
+                        )
+                        .on_edit(|host: &mut H| &mut host.cell_editor_mut().editor)
+                        .on_input_change(|host: &mut H, _| {
+                            host.cell_editor_mut().draft_changed();
+                        })
+                        .on_submit(|host: &mut H, _| {
+                            insert_newline(host.cell_editor_mut());
+                        })
+                }),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(null_toggle)
+                .child(rune::spacer().grow(1.0))
+                .child(preview)
+                .child(confirm)
+                .child(cancel),
+        )
+        .child(
+            text(model.error.as_deref().unwrap_or(&model.message))
+                .key("cell-editor-status")
+                .font(TextStyle::new(12.0, 430.0))
+                .color(if model.error.is_some() {
+                    t.danger.fg
+                } else {
+                    t.text_muted
+                })
+                .w_full(),
+        );
+
+    if let Some(confirmation) = &model.confirmation {
+        body = body.child(
+            col()
+                .key("cell-editor-confirmation")
+                .w_full()
+                .h(140.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .padding(10.0)
+                .radius(6.0)
+                .fill(t.layer_01)
+                .border(1.0, t.border_muted)
+                .child(
+                    text("SQL preview")
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(t.text_base),
+                )
+                .child(
+                    text(confirmation.sql.as_str())
+                        .font(TextStyle::new(11.0, 430.0).mono())
+                        .color(t.text_muted)
+                        .w_full(),
+                ),
+        );
+    }
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cell_editor::CellEditorApi;
+    use my_dbms_ffi::CellUpdateInput;
+
+    #[test]
+    fn rich_value_helpers_pretty_compact_preserve_text_and_build_tree() {
+        let pretty = pretty_json(r#"{"a":[1,true]}"#).unwrap();
+        assert!(pretty.contains('\n'));
+        assert_eq!(compact_json(&pretty), r#"{"a":[1,true]}"#);
+        assert_eq!(compact_json("ordinary  text"), "ordinary  text");
+        let value: serde_json::Value = serde_json::from_str(&pretty).unwrap();
+        assert_eq!(json_tree_count(&value), 1);
+        assert_eq!(json_path_child("$", "a/b~c"), "$/a~1b~0c");
+    }
+
+    #[test]
+    fn json_tree_expand_collapse_paths_cover_nested_objects_and_arrays() {
+        let value: serde_json::Value =
+            serde_json::from_str(r#"{"items":[{"name":"synthetic"},null],"empty":{}}"#).unwrap();
+        let mut paths = BTreeSet::new();
+        let mut remaining = 5_000;
+        json_container_paths(&value, "$", &mut paths, &mut remaining);
+        assert_eq!(
+            paths,
+            BTreeSet::from(["$".to_owned(), "$/items".to_owned(), "$/items/0".to_owned(),])
+        );
+        let mut limited_paths = BTreeSet::new();
+        let mut remaining = 2;
+        json_container_paths(&value, "$", &mut limited_paths, &mut remaining);
+        assert_eq!(limited_paths.len(), 2);
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn json_opens_pretty_while_controller_keeps_original_value() {
+        let raw = r#"{"x":[1]}"#;
+        let model = CellEditorModel::new(None, CellValue::Text(raw.into()), false, true);
+        assert_eq!(model.mode, CellEditorMode::Json);
+        assert!(model.editor.text.contains('\n'));
+        assert_eq!(model.editor.text, pretty_json(raw).unwrap());
+    }
+
+    #[test]
+    fn oversized_or_invalid_json_is_never_rewritten() {
+        assert!(pretty_json(&"{".repeat(16 * 1024 * 1024 + 1)).is_none());
+        assert_eq!(compact_json("{invalid"), "{invalid");
+    }
+
+    #[test]
+    fn find_navigation_selects_case_insensitive_utf8_byte_ranges() {
+        let mut model = CellEditorModel::new(None, CellValue::Text("éCHO!".into()), false, true);
+        model.find.replace_text("cho");
+        navigate_match(&mut model, true);
+        assert_eq!(model.editor.selected(), "CHO");
+    }
+
+    #[test]
+    fn find_previous_advances_and_wraps_across_selected_matches() {
+        let mut model =
+            CellEditorModel::new(None, CellValue::Text("one one one".into()), false, true);
+        model.find.replace_text("one");
+        model.editor.set_selection(8, 11);
+        navigate_match(&mut model, false);
+        assert_eq!(model.editor.anchor, 4);
+        navigate_match(&mut model, false);
+        assert_eq!(model.editor.anchor, 0);
+        navigate_match(&mut model, false);
+        assert_eq!(model.editor.anchor, 8);
+        navigate_match(&mut model, true);
+        assert_eq!(model.editor.anchor, 0);
+    }
+
+    #[test]
+    fn save_compacts_valid_json_in_text_mode_and_preserves_invalid_json() {
+        for (draft, expected) in [("{ \"x\": 1 }", "{\"x\":1}"), ("{invalid", "{invalid")] {
+            let mut model = CellEditorModel::new(
+                Some(target(ProfileAccessMode::ReadWrite)),
+                CellValue::Text("old".into()),
+                false,
+                false,
+            );
+            model.mode = CellEditorMode::Text;
+            model.editor.replace_text(draft);
+            model.begin_preview().unwrap();
+            assert_eq!(
+                model.controller.as_ref().unwrap().value(),
+                &CellValue::Text(expected.into())
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_copy_is_one_shot_complete_nonempty_and_grapheme_bounded() {
+        let mut model = CellEditorModel::new(None, CellValue::Text("👩‍💻".repeat(50)), false, true);
+        assert!(model.take_automatic_copy().is_some());
+        assert!(model.take_automatic_copy().is_none());
+        assert!(automatic_copy_payload(&"a".repeat(51), false, false).is_none());
+        assert!(automatic_copy_payload("prefix", true, false).is_none());
+        assert!(automatic_copy_payload("", false, false).is_none());
+        assert!(automatic_copy_payload("NULL", false, true).is_none());
+        let mut edited = CellEditorModel::new(None, CellValue::Text("short".into()), false, true);
+        edited.draft_changed();
+        assert!(edited.take_automatic_copy().is_none());
+    }
+
+    struct Host {
+        model: CellEditorModel,
+    }
+
+    impl CellEditorHost for Host {
+        fn cell_editor(&self) -> &CellEditorModel {
+            &self.model
+        }
+
+        fn cell_editor_mut(&mut self) -> &mut CellEditorModel {
+            &mut self.model
+        }
+
+        fn dispatch_cell_read(&mut self, _request: CellReadRequest) {}
+
+        fn dispatch_cell_preview(&mut self, _request: CellPreviewRequest) {}
+
+        fn dispatch_cell_update(&mut self, _request: CellUpdateRequest) {}
+
+        fn close_cell_editor(&mut self) {}
+    }
+
+    struct SuccessApi;
+
+    impl CellEditorApi for SuccessApi {
+        fn read_cell(&self, _target: &CellTarget) -> Result<Option<String>, CellEditorError> {
+            Ok(Some("complete value".into()))
+        }
+
+        fn preview_cell_update(
+            &self,
+            _target: &CellTarget,
+            _input: CellUpdateInput,
+        ) -> Result<String, CellEditorError> {
+            Ok("UPDATE `records` SET `body` = 'new' WHERE `id` = '17'".into())
+        }
+
+        fn update_cell(
+            &self,
+            _target: &CellTarget,
+            _input: CellUpdateInput,
+        ) -> Result<(), CellEditorError> {
+            Ok(())
+        }
+    }
+
+    fn tree_test_view(host: &Host, cx: &mut Cx<Host>) -> El {
+        view(host, cx, &Kit::neutral(true))
+    }
+
+    #[test]
+    fn rune_tree_scene_renders_and_collapses_nested_json_at_narrow_and_wide_sizes() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut model = CellEditorModel::new(
+                None,
+                CellValue::Text(
+                    r#"{"account":{"name":"synthetic","enabled":true},"items":[3]}"#.into(),
+                ),
+                false,
+                true,
+            );
+            model.mode = CellEditorMode::Tree;
+            model.collapsed_json_paths.insert("$/account".into());
+            let host = Host { model };
+            let mut runtime =
+                rune::Runtime::new(host, tree_test_view, size, rune::Env::new(true, 1.0));
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+            let by_key = |key: &str| {
+                elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+            };
+            let account = by_key("cell-editor-json-node-$/account").unwrap();
+            assert!(by_key("cell-editor-json-node-$/account/name").is_none());
+            assert!(account.visible[2] > 0.0 && account.visible[3] > 0.0);
+
+            let disclosure = elements
+                .iter()
+                .find(|element| element.role == "button" && element.label.as_deref() == Some("▸"))
+                .unwrap();
+            let x = disclosure.rect[0] + disclosure.rect[2] / 2.0;
+            let y = disclosure.rect[1] + disclosure.rect[3] / 2.0;
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(1.0 / 60.0);
+            let elements = runtime.elements();
+            assert!(elements.iter().any(|element| {
+                element.key.as_deref() == Some("cell-editor-json-node-$/account/name")
+                    && element.visible[2] > 0.0
+                    && element.visible[3] > 0.0
+            }));
+        }
+    }
+
+    struct FailureApi;
+
+    impl CellEditorApi for FailureApi {
+        fn read_cell(&self, _target: &CellTarget) -> Result<Option<String>, CellEditorError> {
+            Err(CellEditorError::ApiFailure)
+        }
+
+        fn preview_cell_update(
+            &self,
+            _target: &CellTarget,
+            _input: CellUpdateInput,
+        ) -> Result<String, CellEditorError> {
+            Err(CellEditorError::ApiFailure)
+        }
+
+        fn update_cell(
+            &self,
+            _target: &CellTarget,
+            _input: CellUpdateInput,
+        ) -> Result<(), CellEditorError> {
+            Err(CellEditorError::ApiFailure)
+        }
+    }
+
+    fn target(mode: ProfileAccessMode) -> CellTarget {
+        CellTarget::new(
+            "tab".into(),
+            "profile".into(),
+            "tenant".into(),
+            "records".into(),
+            "body".into(),
+            "row".into(),
+            1,
+            mode,
+            vec![PrimaryKeyValueInput {
+                column: "id".into(),
+                value: "17".into(),
+            }],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn read_only_and_no_key_values_remain_inspectable_but_not_editable() {
+        let readonly = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadOnly)),
+            CellValue::Text("inspect".into()),
+            false,
+            true,
+        );
+        assert_eq!(readonly.editor.text, "inspect");
+        assert!(!readonly.editable());
+
+        let mut no_key =
+            CellEditorModel::new(None, CellValue::Text("page snapshot".into()), false, false);
+        assert_eq!(no_key.editor.text, "page snapshot");
+        assert!(!no_key.editable());
+        assert!(matches!(
+            no_key.begin_preview(),
+            Err(CellEditorError::InvalidTarget)
+        ));
+    }
+
+    #[test]
+    fn truncated_snapshot_requires_a_targeted_full_read_before_editing() {
+        let mut model = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Text("prefix".into()),
+            true,
+            false,
+        );
+        assert!(!model.editable());
+        assert!(matches!(
+            model.begin_preview(),
+            Err(CellEditorError::TruncatedPreview)
+        ));
+        assert!(model.begin_full_value_read().is_ok());
+        assert!(model.loading);
+    }
+
+    #[test]
+    fn null_toggle_and_empty_text_are_distinct() {
+        let null = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Null,
+            false,
+            false,
+        );
+        let text = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Text(String::new()),
+            false,
+            false,
+        );
+        assert!(null.is_null);
+        assert!(!text.is_null);
+        assert_eq!(null.editor.text, text.editor.text);
+    }
+
+    #[test]
+    fn editing_invalidates_confirmation_and_cancel_closes_session() {
+        let mut model = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Text("old".into()),
+            false,
+            false,
+        );
+        model.editor.text = "new".into();
+        let _ = model.begin_preview().unwrap();
+        // A worker-produced confirmation is attached by preview_completed;
+        // controller invalidation rejects it even if a completion races here.
+        model.confirmation = Some(PendingCellUpdate {
+            token: 1,
+            sql: "UPDATE `records` SET `body` = 'new' WHERE `id` = '17'".into(),
+        });
+        model.draft_changed();
+        assert!(model.confirmation.is_none());
+        model.cancel();
+        assert!(model.closed);
+    }
+
+    #[test]
+    fn confirm_rechecks_the_exact_current_text_even_if_change_callback_was_missed() {
+        let mut host = Host {
+            model: CellEditorModel::new(
+                Some(target(ProfileAccessMode::ReadWrite)),
+                CellValue::Text("old".into()),
+                false,
+                false,
+            ),
+        };
+        host.model.editor.text = "new".into();
+        let request = host.model.begin_preview().unwrap();
+        preview_completed(
+            &mut host,
+            CellEditorController::run_preview(&SuccessApi, request),
+        );
+        assert!(host.model.confirmation.is_some());
+
+        // Simulate a mutation path that did not invoke Rune's change callback.
+        host.model.editor.text = "new\n".into();
+        assert!(matches!(
+            host.model.begin_confirm(),
+            Err(CellEditorError::InvalidConfirmation)
+        ));
+        assert!(host.model.confirmation.is_none());
+        assert!(matches!(
+            host.model
+                .controller
+                .as_mut()
+                .unwrap()
+                .begin_confirm(&PendingCellUpdate {
+                    token: 1,
+                    sql: "UPDATE `records` SET `body` = 'new' WHERE `id` = '17'".into(),
+                }),
+            Err(CellEditorError::InvalidConfirmation)
+        ));
+    }
+
+    #[test]
+    fn submitted_newline_invalidates_a_preview_and_its_pending_worker_result() {
+        let mut model = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Text("old".into()),
+            false,
+            false,
+        );
+        model.editor.text = "new".into();
+        let request = model.begin_preview().unwrap();
+        let result = CellEditorController::run_preview(&SuccessApi, request);
+        model.confirmation = Some(PendingCellUpdate {
+            token: 1,
+            sql: "preview".into(),
+        });
+
+        insert_newline(&mut model);
+        assert_eq!(model.editor.text, "new\n");
+        assert!(model.confirmation.is_none());
+        assert!(matches!(
+            model.controller.as_mut().unwrap().accept_preview(result),
+            Err(CellEditorError::StaleRequest)
+        ));
+    }
+
+    #[test]
+    fn stale_read_completion_does_not_clear_newer_loading_state_or_status() {
+        let mut host = Host {
+            model: CellEditorModel::new(
+                Some(target(ProfileAccessMode::ReadWrite)),
+                CellValue::Text("prefix".into()),
+                true,
+                false,
+            ),
+        };
+        let old_request = host.model.begin_full_value_read().unwrap();
+        let old_result = CellEditorController::run_read(&SuccessApi, old_request);
+        let _newer_request = host.model.begin_full_value_read().unwrap();
+        host.model.message = "newer read is loading".into();
+        host.model.error = None;
+
+        read_completed(&mut host, old_result);
+        assert!(host.model.loading);
+        assert_eq!(host.model.message, "newer read is loading");
+        assert!(host.model.error.is_none());
+    }
+
+    #[test]
+    fn cancelled_read_completion_keeps_loading_state_until_current_request_finishes() {
+        let mut host = Host {
+            model: CellEditorModel::new(
+                Some(target(ProfileAccessMode::ReadWrite)),
+                CellValue::Text("prefix".into()),
+                true,
+                false,
+            ),
+        };
+        let request = host.model.begin_full_value_read().unwrap();
+        host.model.controller.as_mut().unwrap().cancel();
+        host.model.message = "replacement read is loading".into();
+        let result = CellEditorController::run_read(&SuccessApi, request);
+
+        read_completed(&mut host, result);
+        assert!(host.model.loading);
+        assert_eq!(host.model.message, "replacement read is loading");
+        assert!(host.model.error.is_none());
+    }
+
+    #[test]
+    fn stale_preview_completion_does_not_replace_current_status_with_an_error() {
+        let mut host = Host {
+            model: CellEditorModel::new(
+                Some(target(ProfileAccessMode::ReadWrite)),
+                CellValue::Text("old".into()),
+                false,
+                false,
+            ),
+        };
+        host.model.editor.text = "new".into();
+        let request = host.model.begin_preview().unwrap();
+        let result = CellEditorController::run_preview(&SuccessApi, request);
+        host.model.draft_changed();
+        host.model.message = "newer draft is being reviewed".into();
+        host.model.error = None;
+
+        preview_completed(&mut host, result);
+        assert_eq!(host.model.message, "newer draft is being reviewed");
+        assert!(host.model.error.is_none());
+        assert!(host.model.confirmation.is_none());
+    }
+
+    #[test]
+    fn cancelled_update_completion_does_not_clear_saving_state_or_show_an_error() {
+        let mut host = Host {
+            model: CellEditorModel::new(
+                Some(target(ProfileAccessMode::ReadWrite)),
+                CellValue::Text("old".into()),
+                false,
+                false,
+            ),
+        };
+        host.model.editor.text = "new".into();
+        let preview = host.model.begin_preview().unwrap();
+        preview_completed(
+            &mut host,
+            CellEditorController::run_preview(&SuccessApi, preview),
+        );
+        let update = host.model.begin_confirm().unwrap();
+        host.model.controller.as_mut().unwrap().cancel();
+        host.model.message = "replacement save is in progress".into();
+        host.model.error = None;
+        let result = CellEditorController::run_confirmed_update(&SuccessApi, update);
+
+        update_completed(&mut host, result);
+        assert!(host.model.saving);
+        assert_eq!(host.model.message, "replacement save is in progress");
+        assert!(host.model.error.is_none());
+        assert!(!host.model.closed);
+    }
+
+    #[test]
+    fn current_worker_failures_still_finish_their_operation_and_show_redacted_errors() {
+        let mut read_host = Host {
+            model: CellEditorModel::new(
+                Some(target(ProfileAccessMode::ReadWrite)),
+                CellValue::Text("prefix".into()),
+                true,
+                false,
+            ),
+        };
+        let request = read_host.model.begin_full_value_read().unwrap();
+        read_completed(
+            &mut read_host,
+            CellEditorController::run_read(&FailureApi, request),
+        );
+        assert!(!read_host.model.loading);
+        assert_eq!(
+            read_host.model.error.as_deref(),
+            Some(CellEditorError::ApiFailure.message())
+        );
+
+        let mut preview_host = Host {
+            model: CellEditorModel::new(
+                Some(target(ProfileAccessMode::ReadWrite)),
+                CellValue::Text("old".into()),
+                false,
+                false,
+            ),
+        };
+        preview_host.model.editor.text = "new".into();
+        let request = preview_host.model.begin_preview().unwrap();
+        preview_completed(
+            &mut preview_host,
+            CellEditorController::run_preview(&FailureApi, request),
+        );
+        assert_eq!(
+            preview_host.model.error.as_deref(),
+            Some(CellEditorError::ApiFailure.message())
+        );
+
+        let mut update_host = Host {
+            model: CellEditorModel::new(
+                Some(target(ProfileAccessMode::ReadWrite)),
+                CellValue::Text("old".into()),
+                false,
+                false,
+            ),
+        };
+        update_host.model.editor.text = "new".into();
+        let preview = update_host.model.begin_preview().unwrap();
+        preview_completed(
+            &mut update_host,
+            CellEditorController::run_preview(&SuccessApi, preview),
+        );
+        let request = update_host.model.begin_confirm().unwrap();
+        update_completed(
+            &mut update_host,
+            CellEditorController::run_confirmed_update(&FailureApi, request),
+        );
+        assert!(!update_host.model.saving);
+        assert_eq!(
+            update_host.model.error.as_deref(),
+            Some(CellEditorError::ApiFailure.message())
+        );
+    }
+}

@@ -1,0 +1,762 @@
+//! Mounts typed grid cell intents onto the existing Browse and SQL workspaces.
+use super::*;
+use crate::cell_editor::{CellEditorController, CellReadResult};
+use crate::grid::cell_menu::{CellMenuIntent as Intent, CellTarget, CellValue};
+use crate::grid::GridStateAccess;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_READ_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) struct PendingRead {
+    model: cell_editor_view::CellEditorModel,
+    target: CellTarget,
+    intent: Intent,
+    route: Route,
+    tab_id: String,
+    generation: u64,
+    operation_id: u64,
+}
+
+pub(super) fn dispatch(state: &mut State, target: CellTarget, intent: Intent, tx: &mut Tx) {
+    // A new user action supersedes any outstanding read for a prior menu.
+    state.pending_cell_menu_read = None;
+    let grid = state.grid_state();
+    if !target_is_current(grid, &target) {
+        state.error = Some("Cell action expired. Open the menu again.".into());
+        return;
+    }
+    let tab_id = active_tab_id(state);
+    let generation = if state.route == Route::Sql {
+        state.query_generation
+    } else {
+        state.page_generation
+    };
+    if state.route == Route::Browse
+        && (!state.has_page
+            || state.grid_key.as_deref() != Some(target.table_key.as_str())
+            || state
+                .profile
+                .as_deref()
+                .zip(state.database.as_deref())
+                .zip(state.table.as_deref())
+                .map(|((profile, database), table)| grid_table_key(profile, database, table))
+                .as_deref()
+                != Some(target.table_key.as_str())
+            || state.tabs.as_ref().is_some_and(|tabs| {
+                let identity = &tabs.active().identity;
+                identity.profile_id.as_deref() != state.profile.as_deref()
+                    || identity.database.as_deref() != state.database.as_deref()
+                    || identity.table.as_deref() != state.table.as_deref()
+            }))
+    {
+        state.error = Some("Cell action expired because its table or page changed.".into());
+        return;
+    }
+    if matches!(target.value, CellValue::Truncated) {
+        resolve_truncated(state, target, intent, tab_id, generation);
+        return;
+    }
+    perform(state, &target, intent, canonical(&target.value), tx);
+}
+
+fn canonical(value: &CellValue) -> cell_filter_actions::CanonicalCellValue {
+    use cell_filter_actions::CanonicalCellValue as C;
+    match value {
+        CellValue::Null => C::Null,
+        CellValue::Complete(v) => C::Complete(v.clone()),
+        CellValue::Truncated => C::Truncated,
+    }
+}
+
+fn resolve_truncated(
+    state: &mut State,
+    target: CellTarget,
+    intent: Intent,
+    tab_id: String,
+    generation: u64,
+) {
+    if state.route != Route::Browse {
+        state.error = Some(
+            "This SQL result preview cannot be resolved safely to a source table cell.".into(),
+        );
+        return;
+    }
+    let (Some(profile), Some(database), Some(table)) = (
+        state.profile.clone(),
+        state.database.clone(),
+        state.table.clone(),
+    ) else {
+        return;
+    };
+    let access = state
+        .profiles
+        .iter()
+        .find(|p| p.id == profile)
+        .map(|p| p.access_mode)
+        .unwrap_or(ProfileAccessMode::ReadOnly);
+    let model = match cell_editor_view::model_from_grid(
+        &state.grid,
+        target.source_row,
+        target.schema_column,
+        format!("cell-menu:{}:{}", tab_id, generation),
+        profile,
+        database,
+        table,
+        generation,
+        access,
+    ) {
+        Ok(model) => model,
+        Err(_) => {
+            state.error =
+                Some("This cell has no safe ordered primary key for a complete read.".into());
+            return;
+        }
+    };
+    let mut model = model;
+    let request = match model.begin_full_value_read() {
+        Ok(request) => request,
+        Err(_) => {
+            state.error =
+                Some("This cell has no safe ordered primary key for a complete read.".into());
+            return;
+        }
+    };
+    let Some(engine) = state.engine.clone() else {
+        state.error = Some("Engine unavailable".into());
+        return;
+    };
+    let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+        return;
+    };
+    let operation_id = NEXT_READ_ID.fetch_add(1, Ordering::Relaxed);
+    state.pending_cell_menu_read = Some(PendingRead {
+        model,
+        target: target.clone(),
+        intent,
+        route: state.route,
+        tab_id,
+        generation,
+        operation_id,
+    });
+    std::thread::spawn(move || {
+        let result =
+            CellEditorController::run_read(&cell_editor::FfiCellEditorApi::new(engine), request);
+        handle.update(move |s, tx| complete_read(s, operation_id, result, tx));
+    });
+    state.status = "Loading complete cell value".into();
+}
+
+struct ResolvedRead {
+    target: CellTarget,
+    intent: Intent,
+    value: cell_filter_actions::CanonicalCellValue,
+}
+
+fn resolve_read(
+    state: &mut State,
+    operation_id: u64,
+    result: CellReadResult,
+) -> Result<Option<ResolvedRead>, ()> {
+    // A worker callback can only consume the intent that launched that exact
+    // operation. A late callback leaves a newer intent for its own worker.
+    if !state
+        .pending_cell_menu_read
+        .as_ref()
+        .is_some_and(|pending| pending.operation_id == operation_id)
+    {
+        return Ok(None);
+    }
+    let Some(mut pending) = state.pending_cell_menu_read.take() else {
+        return Ok(None);
+    };
+    let tab_id = active_tab_id(state);
+    let generation = if pending.route == Route::Sql {
+        state.query_generation
+    } else {
+        state.page_generation
+    };
+    let grid = if pending.route == Route::Sql {
+        &state.query_grid
+    } else {
+        &state.grid
+    };
+    let browse_context_is_current = pending.route != Route::Browse
+        || (state.has_page
+            && state.grid_key.as_deref() == Some(pending.target.table_key.as_str())
+            && state
+                .profile
+                .as_deref()
+                .zip(state.database.as_deref())
+                .zip(state.table.as_deref())
+                .map(|((profile, database), table)| grid_table_key(profile, database, table))
+                .as_deref()
+                == Some(pending.target.table_key.as_str())
+            && state.tabs.as_ref().is_none_or(|tabs| {
+                let identity = &tabs.active().identity;
+                identity.profile_id.as_deref() == state.profile.as_deref()
+                    && identity.database.as_deref() == state.database.as_deref()
+                    && identity.table.as_deref() == state.table.as_deref()
+            }));
+    if state.route != pending.route
+        || tab_id != pending.tab_id
+        || generation != pending.generation
+        || !browse_context_is_current
+        || !target_is_current(grid, &pending.target)
+    {
+        return Ok(None);
+    }
+    let Some(controller) = pending.model.controller.as_mut() else {
+        return Ok(None);
+    };
+    if controller.accept_read(result).is_err() {
+        return Err(());
+    }
+    let value = match controller.value() {
+        cell_editor::CellValue::Null => CellValue::Null,
+        cell_editor::CellValue::Text(v) => CellValue::Complete(v.clone()),
+    };
+    pending.target.value = value.clone();
+    Ok(Some(ResolvedRead {
+        target: pending.target,
+        intent: pending.intent,
+        value: canonical(&value),
+    }))
+}
+
+fn complete_read(state: &mut State, operation_id: u64, result: CellReadResult, tx: &mut Tx) {
+    complete_read_with(
+        state,
+        operation_id,
+        result,
+        |state, target, intent, value| perform(state, target, intent, value, tx),
+    );
+}
+
+fn complete_read_with(
+    state: &mut State,
+    operation_id: u64,
+    result: CellReadResult,
+    apply: impl FnOnce(&mut State, &CellTarget, Intent, cell_filter_actions::CanonicalCellValue),
+) {
+    match resolve_read(state, operation_id, result) {
+        Ok(Some(resolved)) => apply(state, &resolved.target, resolved.intent, resolved.value),
+        Ok(None) => {}
+        Err(()) => state.error = Some("Could not load the complete cell value.".into()),
+    }
+}
+
+fn perform(
+    state: &mut State,
+    target: &CellTarget,
+    intent: Intent,
+    value: cell_filter_actions::CanonicalCellValue,
+    tx: &mut Tx,
+) {
+    let sql_route = state.route == Route::Sql;
+    match intent {
+        Intent::CopyValue => match &value {
+            cell_filter_actions::CanonicalCellValue::Null => tx.copy("NULL"),
+            cell_filter_actions::CanonicalCellValue::Complete(v) => tx.copy(v.clone()),
+            _ => return,
+        },
+        Intent::Filter(_operator) if sql_route => {
+            state.error = Some("Browse filters cannot be applied to SQL result cells.".into())
+        }
+        Intent::Filter(operator) => {
+            let columns = state.grid.column_metadata();
+            let column = columns.iter().find(|c| c.name == target.column_name);
+            match cell_filter_actions::filter_row(column, operator, &value) {
+                Ok(Some(action)) => {
+                    let added = action.into_filter_input();
+                    let mut filters = state.browse.filters.clone();
+                    filters.push(added.clone());
+                    let mut drafts = state.filter_editor.draft_rows();
+                    drafts.push(filter_editor::FilterRowDraft {
+                        enabled: true,
+                        column: added.column.clone(),
+                        operator,
+                        value: added.value.clone().unwrap_or_default(),
+                        second_value: String::new(),
+                    });
+                    state.filter_editor.restore(&columns, &filters, &drafts);
+                    state.browse.filters = filters;
+                    state.browse.filter_draft = state.filter_editor.draft_rows();
+                    state.browse.offset = 0;
+                    state
+                        .filter_value
+                        .replace_text(added.value.unwrap_or_default());
+                    state.filter_column = Some(added.column);
+                    request_table_page(state, true, None);
+                    state.status = "Cell filter applied".into();
+                    state.error = None;
+                }
+                Ok(None) => state.error = Some("This value cannot be used by that filter.".into()),
+                Err(_) => {
+                    state.error = Some("Load the complete cell value before filtering.".into())
+                }
+            }
+        }
+        Intent::CopyFilterClause => {
+            match cell_filter_actions::sql_clause(&target.column_name, &value) {
+                Ok(clause) => {
+                    tx.copy(clause);
+                    state.status = "Filter clause copied".into();
+                    state.error = None;
+                }
+                Err(_) => {
+                    state.error =
+                        Some("Load the complete cell value before copying a filter clause.".into())
+                }
+            }
+        }
+        Intent::AddToScratchpad if sql_route => {
+            let columns = state.query_grid.column_metadata();
+            let raw = match &value {
+                cell_filter_actions::CanonicalCellValue::Null => None,
+                cell_filter_actions::CanonicalCellValue::Complete(v) => Some(v.clone()),
+                _ => {
+                    state.error = Some("Load the complete cell value before capturing it.".into());
+                    return;
+                }
+            };
+            if target.source_row >= state.query_grid.row_count()
+                || target.schema_column >= columns.len()
+                || state
+                    .query_grid
+                    .cell_is_truncated(target.source_row, target.schema_column)
+            {
+                state.error = Some("This SQL result cell is only a truncated preview.".into());
+                return;
+            }
+            let primary_keys = columns
+                .iter()
+                .enumerate()
+                .filter(|(_, column)| column.column_key == "PRI")
+                .map(|(index, column)| (index, column.name.clone()))
+                .collect::<Vec<_>>();
+            if primary_keys.iter().any(|(index, _)| {
+                state
+                    .query_grid
+                    .cell_is_truncated(target.source_row, *index)
+            }) {
+                state.error = Some(
+                    "Scratchpad capture needs complete primary-key values; rerun this query first."
+                        .into(),
+                );
+                return;
+            }
+            let row_values = (0..columns.len())
+                .map(|index| {
+                    state
+                        .query_grid
+                        .raw_cell_value(target.source_row, index)
+                        .map(str::to_owned)
+                })
+                .collect::<Vec<_>>();
+            let (Some(profile), Some(database)) = (state.profile.clone(), state.database.clone())
+            else {
+                state.error = Some("SQL result source context is no longer present.".into());
+                return;
+            };
+            let entry = scratchpad::ScratchpadEntry::capture(
+                state.table.clone().unwrap_or_else(|| "SQL result".into()),
+                target.column_name.clone(),
+                raw.as_deref(),
+                profile,
+                database,
+                &primary_keys,
+                &row_values,
+            );
+            state.scratchpad.add(entry);
+            state.status = "SQL result cell added to scratchpad".into();
+            state.error = None;
+        }
+        Intent::AddToScratchpad => {
+            let columns = state.grid.column_metadata();
+            let raw = match &value {
+                cell_filter_actions::CanonicalCellValue::Null => None,
+                cell_filter_actions::CanonicalCellValue::Complete(v) => Some(v.clone()),
+                _ => {
+                    state.error = Some("Load the complete cell value before capturing it.".into());
+                    return;
+                }
+            };
+            let primary_keys = columns
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.column_key == "PRI")
+                .map(|(i, c)| (i, c.name.clone()))
+                .collect::<Vec<_>>();
+            if primary_keys
+                .iter()
+                .any(|(index, _)| state.grid.cell_is_truncated(target.source_row, *index))
+            {
+                state.error = Some("Scratchpad capture needs complete primary-key values; refresh this page first.".into());
+                return;
+            }
+            let row_values = (0..columns.len())
+                .map(|i| {
+                    state
+                        .grid
+                        .raw_cell_value(target.source_row, i)
+                        .map(str::to_owned)
+                })
+                .collect::<Vec<_>>();
+            let entry = scratchpad::ScratchpadEntry::capture(
+                state.table.clone().unwrap_or_default(),
+                target.column_name.clone(),
+                raw.as_deref(),
+                state.profile.clone().unwrap_or_default(),
+                state.database.clone().unwrap_or_default(),
+                &primary_keys,
+                &row_values,
+            );
+            state.scratchpad.add(entry);
+            state.status = "Cell added to scratchpad".into();
+            state.error = None;
+        }
+        Intent::CopyLocalIso => {
+            let Some(raw) = (match &value {
+                cell_filter_actions::CanonicalCellValue::Complete(v) => Some(v.as_str()),
+                _ => None,
+            }) else {
+                return;
+            };
+            let zone = timestamp_host::system_local_zone();
+            let Some(zone) = zone else {
+                state.error = Some("Local time zone is unavailable.".into());
+                return;
+            };
+            let Some(iso) = timestamp_formatter::local_iso(
+                raw,
+                timestamp_formatter::Interpretation::default(),
+                &zone,
+            ) else {
+                state.error = Some("This value cannot be converted to local ISO.".into());
+                return;
+            };
+            tx.copy(iso);
+            state.status = "Local ISO value copied".into();
+            state.error = None;
+        }
+        Intent::Open if !sql_route => {
+            cell_host::open(state, target.source_row, target.schema_column)
+        }
+        Intent::Open => {
+            state.error = Some("SQL result cells cannot be opened as editable table cells.".into())
+        }
+    }
+}
+
+fn active_tab_id(state: &State) -> String {
+    state
+        .tabs
+        .as_ref()
+        .map(|tabs| tabs.active().id.clone())
+        .unwrap_or_default()
+}
+
+/// Column identity embeds schema generation; raw/null/truncation checks also
+/// prevent a same-index replacement from inheriting an old menu target.
+fn target_is_current(grid: &grid::GridState, target: &CellTarget) -> bool {
+    let columns = grid.column_metadata();
+    let Some(column) = columns.get(target.schema_column) else {
+        return false;
+    };
+    if grid.table_key() != target.table_key
+        || grid.column_identity_at(target.schema_column) != Some(target.column_identity.as_str())
+        || grid.row_identity_at(target.source_row).is_none()
+        || column.name != target.column_name
+        || column.data_type != target.data_type
+    {
+        return false;
+    }
+    let current = if grid.cell_is_truncated(target.source_row, target.schema_column) {
+        CellValue::Truncated
+    } else if grid
+        .raw_cell_value(target.source_row, target.schema_column)
+        .is_none()
+    {
+        CellValue::Null
+    } else {
+        CellValue::Complete(
+            grid.raw_cell_value(target.source_row, target.schema_column)
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    };
+    current == target.value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cell_editor::{CellEditorApi, CellEditorError};
+    use crate::filter_editor::FilterOperator;
+
+    struct FakeApi(Result<Option<String>, CellEditorError>);
+
+    impl CellEditorApi for FakeApi {
+        fn read_cell(
+            &self,
+            _target: &cell_editor::CellTarget,
+        ) -> Result<Option<String>, CellEditorError> {
+            self.0.clone()
+        }
+
+        fn preview_cell_update(
+            &self,
+            _target: &cell_editor::CellTarget,
+            _input: my_dbms_ffi::CellUpdateInput,
+        ) -> Result<String, CellEditorError> {
+            unreachable!("cell menu only issues reads")
+        }
+
+        fn update_cell(
+            &self,
+            _target: &cell_editor::CellTarget,
+            _input: my_dbms_ffi::CellUpdateInput,
+        ) -> Result<(), CellEditorError> {
+            unreachable!("cell menu only issues reads")
+        }
+    }
+
+    fn fixture() -> State {
+        let mut state = State::default();
+        super::super::fixture_grid_scene(&mut state);
+        state
+    }
+
+    fn menu_target(grid: &grid::GridState, row: usize, column: usize) -> CellTarget {
+        let metadata = grid.column_metadata();
+        let value = if grid.cell_is_truncated(row, column) {
+            CellValue::Truncated
+        } else if let Some(raw) = grid.raw_cell_value(row, column) {
+            CellValue::Complete(raw.to_owned())
+        } else {
+            CellValue::Null
+        };
+        CellTarget {
+            table_key: grid.table_key().to_owned(),
+            schema_generation: 1,
+            source_row: row,
+            schema_column: column,
+            column_identity: grid.column_identity_at(column).unwrap().to_owned(),
+            column_name: metadata[column].name.clone(),
+            data_type: metadata[column].data_type.clone(),
+            value,
+        }
+    }
+
+    fn start_fake_read(
+        state: &mut State,
+        operation_id: u64,
+        intent: Intent,
+    ) -> cell_editor::CellReadRequest {
+        let target = menu_target(&state.grid, 2, 4);
+        assert_eq!(target.value, CellValue::Truncated);
+        let profile = state.profile.clone().unwrap();
+        let database = state.database.clone().unwrap();
+        let table = state.table.clone().unwrap();
+        let tab_id = active_tab_id(state);
+        let generation = state.page_generation;
+        let mut model = cell_editor_view::model_from_grid(
+            &state.grid,
+            target.source_row,
+            target.schema_column,
+            format!("cell-menu:{tab_id}:{generation}"),
+            profile,
+            database,
+            table,
+            generation,
+            ProfileAccessMode::ReadOnly,
+        )
+        .unwrap();
+        let request = model.begin_full_value_read().unwrap();
+        state.pending_cell_menu_read = Some(PendingRead {
+            model,
+            target,
+            intent,
+            route: state.route,
+            tab_id,
+            generation,
+            operation_id,
+        });
+        request
+    }
+
+    fn fake_result(
+        api_result: Result<Option<String>, CellEditorError>,
+        request: cell_editor::CellReadRequest,
+    ) -> CellReadResult {
+        CellEditorController::run_read(&FakeApi(api_result), request)
+    }
+
+    #[test]
+    fn complete_read_uses_full_value_and_the_exact_requested_action() {
+        let mut state = fixture();
+        let request = start_fake_read(&mut state, 40, Intent::CopyFilterClause);
+        let mut applied = None;
+        complete_read_with(
+            &mut state,
+            40,
+            fake_result(Ok(Some("{\"full\":true}".into())), request),
+            |_, target, intent, value| applied = Some((target.clone(), intent, value)),
+        );
+        let (target, intent, value) = applied.expect("matching completion applies its action");
+        assert_eq!(intent, Intent::CopyFilterClause);
+        assert_eq!(target.value, CellValue::Complete("{\"full\":true}".into()));
+        assert_eq!(
+            value,
+            cell_filter_actions::CanonicalCellValue::Complete("{\"full\":true}".into())
+        );
+        assert!(state.pending_cell_menu_read.is_none());
+    }
+
+    #[test]
+    fn old_completion_cannot_consume_a_newer_pending_action() {
+        let mut state = fixture();
+        let old_request = start_fake_read(&mut state, 50, Intent::CopyValue);
+        let newer_request = start_fake_read(&mut state, 51, Intent::CopyFilterClause);
+        let old_result = fake_result(Ok(Some("old full value".into())), old_request);
+
+        let mut applied = false;
+        complete_read_with(&mut state, 50, old_result, |_, _, _, _| applied = true);
+        assert!(!applied);
+        assert_eq!(
+            state
+                .pending_cell_menu_read
+                .as_ref()
+                .map(|pending| pending.operation_id),
+            Some(51)
+        );
+
+        let new_result = fake_result(Ok(Some("new full value".into())), newer_request);
+        complete_read_with(&mut state, 51, new_result, |_, target, intent, value| {
+            applied = true;
+            assert_eq!(intent, Intent::CopyFilterClause);
+            assert_eq!(target.value, CellValue::Complete("new full value".into()));
+            assert_eq!(
+                value,
+                cell_filter_actions::CanonicalCellValue::Complete("new full value".into())
+            );
+        });
+        assert!(applied);
+        assert!(state.pending_cell_menu_read.is_none());
+    }
+
+    #[test]
+    fn changed_route_tab_page_or_schema_invalidates_without_resolving_intent() {
+        for context_change in ["route", "tab", "page", "schema"] {
+            let mut state = fixture();
+            let request = start_fake_read(&mut state, 60, Intent::CopyValue);
+            match context_change {
+                "route" => state.route = Route::Sql,
+                "tab" => state.tabs.as_mut().unwrap().active_mut().id = "other-tab".into(),
+                "page" => state.page_generation += 1,
+                "schema" => {
+                    state
+                        .pending_cell_menu_read
+                        .as_mut()
+                        .unwrap()
+                        .target
+                        .column_identity = "replacement-schema-column".into();
+                }
+                _ => unreachable!(),
+            }
+            let result = fake_result(Ok(Some("must not escape".into())), request);
+
+            let mut applied = false;
+            complete_read_with(&mut state, 60, result, |_, _, _, _| applied = true);
+            assert!(!applied, "{context_change}");
+            assert!(state.pending_cell_menu_read.is_none(), "{context_change}");
+            assert!(state.browse.filters.is_empty(), "{context_change}");
+            assert!(state.error.is_none(), "{context_change}");
+        }
+    }
+
+    #[test]
+    fn failed_worker_read_returns_safe_error_and_never_resolves_partial_value() {
+        let mut state = fixture();
+        let request = start_fake_read(&mut state, 70, Intent::Filter(FilterOperator::Equal));
+        let result = fake_result(Err(CellEditorError::ApiFailure), request);
+
+        complete_read_with(&mut state, 70, result, |_, _, _, _| {
+            panic!("failed read must not apply the truncated preview")
+        });
+        assert!(state.pending_cell_menu_read.is_none());
+        assert!(state.browse.filters.is_empty());
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Could not load the complete cell value.")
+        );
+    }
+
+    #[test]
+    fn truncated_sql_preview_and_missing_safe_key_cannot_start_a_full_read() {
+        let mut state = fixture();
+        state.route = Route::Sql;
+        let sql_target = menu_target(&state.grid, 2, 4);
+        let tab_id = active_tab_id(&state);
+        let generation = state.query_generation;
+        resolve_truncated(
+            &mut state,
+            sql_target,
+            Intent::CopyValue,
+            tab_id,
+            generation,
+        );
+        assert!(state.pending_cell_menu_read.is_none());
+        assert!(state
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("SQL result preview"));
+
+        state.route = Route::Browse;
+        state.error = None;
+        let table_key = grid_table_key("fixture-profile", "fixture_database", "no_pk_table");
+        let page = TablePageRecord {
+            columns: Some(vec![TableColumnRecord {
+                name: "payload".into(),
+                data_type: "TEXT".into(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            }]),
+            column_chunks: vec![ColumnChunk {
+                kind: ColumnKind::Text,
+                null_bitmap: Vec::new(),
+                int64_values: Vec::new(),
+                float64_values: Vec::new(),
+                string_values: vec!["bounded preview".into()],
+                binary_values: Vec::new(),
+                truncated_bitmap: vec![1],
+            }],
+            offset: 0,
+            page_size: 25,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 1,
+            column_count: 1,
+            schema_generation: 2,
+            effective_sort: None,
+        };
+        state
+            .grid
+            .install_page(grid::prepare_page(table_key.clone(), &page, None).unwrap());
+        state.grid_key = Some(table_key);
+        let target = menu_target(&state.grid, 0, 0);
+        let tab_id = active_tab_id(&state);
+        let generation = state.page_generation;
+        resolve_truncated(&mut state, target, Intent::CopyValue, tab_id, generation);
+        assert!(state.pending_cell_menu_read.is_none());
+        assert_eq!(
+            state.error.as_deref(),
+            Some("This cell has no safe ordered primary key for a complete read.")
+        );
+    }
+}

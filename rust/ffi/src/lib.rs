@@ -2,7 +2,8 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, Once,
@@ -10,8 +11,10 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+use my_dbms_connectors::d1 as d1_connector;
 use my_dbms_connectors::{
     completion::{self, CompletionKind, ReferencedTableColumns},
+    d1::{d1_search_path, d1_working_dir, locate_wrangler, D1Explorer},
     diagnostics::{
         DiagnosticCacheState as ConnectorDiagnosticCacheState,
         DiagnosticDetails as ConnectorDiagnosticDetails,
@@ -25,9 +28,9 @@ use my_dbms_connectors::{
     TableOverview, TablePage, TableStats, MAX_LIST_RESULTS,
 };
 use my_dbms_domain::{
-    AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
-    PrimaryKeyValue, QueryRequest, RowDeleteRequest, SortDirection, TableBrowseRequest,
-    TableExportRequest, TableFilter, TableSort, TlsMode,
+    AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, ConnectionEngine,
+    FilterOperator, PrimaryKeyValue, QueryRequest, RowDeleteRequest, SortDirection,
+    TableBrowseRequest, TableExportRequest, TableFilter, TableSort, TlsMode,
 };
 use my_dbms_persistence::{
     CachedColumn, CachedDatabaseCatalog, CachedTableCatalog, CachedTableIndex, CachedTableSchema,
@@ -35,10 +38,13 @@ use my_dbms_persistence::{
     CredentialProfileId, PersistentStore, RecentQuickConnect, RecentVisitedTable, SettingKey,
     SettingValue, TableBrowsePreference, UsageEvent, UsageEventKind,
 };
+use profile_explorer::ProfileExplorer;
 use tracing_subscriber::{
     filter::{LevelFilter, Targets},
     layer::{Layer, SubscriberExt},
 };
+
+mod profile_explorer;
 
 /// Stable identifier for this workspace component.
 pub const COMPONENT_NAME: &str = "ffi";
@@ -232,41 +238,28 @@ pub fn test_draft_connection(input: ConnectionProfileInput) -> Result<(), Explor
         source = "draft",
         default_database_present
     );
-    let config = ConnectionConfig {
-        host: profile.host().to_owned(),
-        port: profile.port(),
-        username: profile.username().to_owned(),
-        password: input.password,
-        access_mode: profile.access_mode(),
-        tls_mode: profile.tls_mode(),
-        // No persistent store is opened on this draft path, so the draft
-        // test always uses the connector's built-in defaults.
-        connect_timeout_secs: None,
-        query_timeout_secs: None,
-    };
+    // No persistent store is opened on this draft path, so the draft test
+    // always uses the connector's built-in timeout defaults.
+    let target = ProfileTarget::resolve(&profile, input.password, None, None)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()
         .map_err(|_| ExplorerError::Initialization)?;
     let result = runtime.block_on(async {
-        let explorer = MySqlExplorer::connect(&config)
-            .await
-            .map_err(|error| map_connection_error(&error))?;
-        explorer
-            .test_connection()
-            .await
-            .map_err(|error| map_connection_error(&error))?;
-        if let Some(database) = profile.default_database() {
-            let resolved = explorer
-                .resolve_database(database)
-                .await
-                .map_err(|error| map_connector_error(&error))?;
-            if resolved.is_none() {
-                return Err(ExplorerError::Explorer);
-            }
-        }
-        Ok(())
+        let explorer = match target {
+            ProfileTarget::MySql(config) => ProfileExplorer::MySql(
+                MySqlExplorer::connect(&config)
+                    .await
+                    .map_err(|error| map_connection_error(&error))?,
+            ),
+            ProfileTarget::D1 {
+                database,
+                account_id,
+                access_mode,
+            } => d1_profile_explorer(database, account_id, access_mode),
+        };
+        verify_profile_connection(&explorer, profile.default_database()).await
     });
     log_connection_test_result(&result, started, "draft");
     result
@@ -287,6 +280,16 @@ pub enum ProfileTlsMode {
     Required,
 }
 
+/// Database engine behind a connection profile.
+///
+/// `D1` profiles reach Cloudflare D1 through the `wrangler` CLI: their
+/// `default_database` is the D1 database name and host/port/TLS are unused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
+pub enum ProfileEngine {
+    MySql,
+    D1,
+}
+
 /// A saved connection profile returned to Swift. Passwords never appear here.
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
 pub struct ConnectionProfileRecord {
@@ -300,6 +303,9 @@ pub struct ConnectionProfileRecord {
     pub default_database: Option<String>,
     /// Optional one-level grouping label. Empty groups are not persisted.
     pub folder: Option<String>,
+    pub engine: ProfileEngine,
+    /// Cloudflare account ID for `D1` profiles, when the default account is not used.
+    pub d1_account_id: Option<String>,
 }
 
 /// Input used to save a connection profile.
@@ -321,6 +327,9 @@ pub struct ConnectionProfileInput {
     pub default_database: Option<String>,
     /// Optional one-level grouping label for the saved connection.
     pub folder: Option<String>,
+    pub engine: ProfileEngine,
+    /// Cloudflare account ID for `D1` profiles. Empty means the wrangler default.
+    pub d1_account_id: Option<String>,
 }
 
 impl std::fmt::Debug for ConnectionProfileInput {
@@ -338,6 +347,8 @@ impl std::fmt::Debug for ConnectionProfileInput {
             .field("tls_mode", &self.tls_mode)
             .field("default_database", &self.default_database)
             .field("folder", &self.folder)
+            .field("engine", &self.engine)
+            .field("d1_account_id", &self.d1_account_id)
             .finish()
     }
 }
@@ -737,7 +748,7 @@ pub struct ExplorerEngine {
     diagnostics: Arc<DiagnosticsRecorder>,
     /// Memoized connection pools keyed by profile, each stamped with the
     /// profile-mutation epoch it was built from (see [`Self::pool_epoch`]).
-    explorers: Mutex<PoolMemo<MySqlExplorer>>,
+    explorers: Mutex<PoolMemo<ProfileExplorer>>,
     table_sessions: Mutex<TableSessionCache>,
     /// In-memory usage-event buffer. Browse/query/probe hooks push small
     /// structs here (string clones plus integers, no I/O); the debounced
@@ -1534,37 +1545,13 @@ impl ExplorerEngine {
             let query_timeout_secs = store.settings().read_query_timeout_secs().unwrap_or(None);
             (password, connect_timeout_secs, query_timeout_secs)
         };
-        let config = ConnectionConfig {
-            host: profile.host().to_owned(),
-            port: profile.port(),
-            username: profile.username().to_owned(),
-            password,
-            access_mode: profile.access_mode(),
-            tls_mode: profile.tls_mode(),
-            connect_timeout_secs,
-            query_timeout_secs,
-        };
-        let default_database = profile.default_database().map(ToOwned::to_owned);
+        let target =
+            ProfileTarget::resolve(&profile, password, connect_timeout_secs, query_timeout_secs)?;
         let result = self.runtime.block_on(async {
-            let explorer =
-                MySqlExplorer::connect_with_diagnostics(&config, Arc::clone(&self.diagnostics))
-                    .await
-                    .map_err(|error| map_connection_error(&error))?;
-            explorer
-                .test_connection()
+            let explorer = open_pool_explorer(target, Arc::clone(&self.diagnostics))
                 .await
                 .map_err(|error| map_connection_error(&error))?;
-            if let Some(database) = default_database {
-                if explorer
-                    .resolve_database(&database)
-                    .await
-                    .map_err(|error| map_connector_error(&error))?
-                    .is_none()
-                {
-                    return Err(ExplorerError::Explorer);
-                }
-            }
-            Ok(())
+            verify_profile_connection(&explorer, profile.default_database()).await
         });
         log_connection_test_result(&result, started, "input");
         result
@@ -2826,13 +2813,22 @@ impl ExplorerEngine {
             &explorer,
             map_cell_update_error,
         )?;
-        preview_cell_update_sql(
-            &database,
-            &table,
-            columns.as_slice(),
-            primary_keys.as_slice(),
-            &cell_update_request(input),
-        )
+        let request = cell_update_request(input);
+        match &explorer {
+            ProfileExplorer::D1(_) => d1_connector::preview_cell_update_sql(
+                &table,
+                columns.as_slice(),
+                primary_keys.as_slice(),
+                &request,
+            ),
+            ProfileExplorer::MySql(_) => preview_cell_update_sql(
+                &database,
+                &table,
+                columns.as_slice(),
+                primary_keys.as_slice(),
+                &request,
+            ),
+        }
         .map_err(|error| map_cell_update_error(&error))
     }
 
@@ -2860,13 +2856,22 @@ impl ExplorerEngine {
             &explorer,
             map_row_delete_error,
         )?;
-        preview_row_delete_sql(
-            &database,
-            &table,
-            columns.as_slice(),
-            primary_keys.as_slice(),
-            &row_delete_request(input),
-        )
+        let request = row_delete_request(input);
+        match &explorer {
+            ProfileExplorer::D1(_) => d1_connector::preview_row_delete_sql(
+                &table,
+                columns.as_slice(),
+                primary_keys.as_slice(),
+                &request,
+            ),
+            ProfileExplorer::MySql(_) => preview_row_delete_sql(
+                &database,
+                &table,
+                columns.as_slice(),
+                primary_keys.as_slice(),
+                &request,
+            ),
+        }
         .map_err(|error| map_row_delete_error(&error))
     }
 }
@@ -2948,7 +2953,7 @@ impl ExplorerEngine {
     fn explorer_for_profile(
         &self,
         profile_id: &str,
-    ) -> Result<(MySqlExplorer, bool, u64), ExplorerError> {
+    ) -> Result<(ProfileExplorer, bool, u64), ExplorerError> {
         validate_profile_id(profile_id)?;
         let started = Instant::now();
         let epoch = self.pool_epoch.load(Ordering::Acquire);
@@ -2983,8 +2988,8 @@ impl ExplorerEngine {
             phase = "start",
             explorer_reused = false
         );
-        let config = match self.connection_config(profile_id) {
-            Ok(config) => config,
+        let target = match self.profile_target(profile_id) {
+            Ok(target) => target,
             Err(error) => {
                 tracing::error!(
                     event = "explorer_pool_acquire",
@@ -2999,10 +3004,7 @@ impl ExplorerEngine {
         };
         let Ok(explorer) = self
             .runtime
-            .block_on(MySqlExplorer::connect_with_diagnostics(
-                &config,
-                Arc::clone(&self.diagnostics),
-            ))
+            .block_on(open_pool_explorer(target, Arc::clone(&self.diagnostics)))
         else {
             tracing::error!(
                 event = "explorer_pool_acquire",
@@ -3074,7 +3076,7 @@ impl ExplorerEngine {
         Ok(())
     }
 
-    fn connection_config(&self, profile_id: &str) -> Result<ConnectionConfig, ExplorerError> {
+    fn profile_target(&self, profile_id: &str) -> Result<ProfileTarget, ExplorerError> {
         validate_profile_id(profile_id)?;
         let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
         let profile = store
@@ -3089,16 +3091,12 @@ impl ExplorerEngine {
             .ok_or(ExplorerError::ProfileNotFound)?;
         let connect_timeout_secs = store.settings().read_connect_timeout_secs().unwrap_or(None);
         let query_timeout_secs = store.settings().read_query_timeout_secs().unwrap_or(None);
-        Ok(ConnectionConfig {
-            host: profile.host().to_owned(),
-            port: profile.port(),
-            username: profile.username().to_owned(),
-            password: credential.credential().expose().to_owned(),
-            access_mode: profile.access_mode(),
-            tls_mode: profile.tls_mode(),
+        ProfileTarget::resolve(
+            &profile,
+            credential.credential().expose().to_owned(),
             connect_timeout_secs,
             query_timeout_secs,
-        })
+        )
     }
 
     fn default_database_for_profile(
@@ -3124,7 +3122,7 @@ impl ExplorerEngine {
         database: &str,
         table: String,
         alias: Option<String>,
-        explorer: &MySqlExplorer,
+        explorer: &ProfileExplorer,
     ) -> Option<ReferencedTableColumns> {
         let columns = self
             .columns_for_table(profile_id, database, &table, explorer)
@@ -3147,7 +3145,7 @@ impl ExplorerEngine {
         profile_id: &str,
         database: &str,
         table: &str,
-        explorer: &MySqlExplorer,
+        explorer: &ProfileExplorer,
     ) -> Result<Arc<Vec<ColumnDescription>>, ExplorerError> {
         let key = (profile_id.to_owned(), database.to_owned(), table.to_owned());
         if let Some(columns) = self.cached_columns(&key, profile_id, database, table)? {
@@ -3279,7 +3277,7 @@ impl ExplorerEngine {
         profile_id: &str,
         database: &str,
         table: &str,
-        explorer: &MySqlExplorer,
+        explorer: &ProfileExplorer,
         map_error: impl FnOnce(&ConnectorError) -> ExplorerError,
     ) -> Result<Arc<Vec<String>>, ExplorerError> {
         let key = (profile_id.to_owned(), database.to_owned(), table.to_owned());
@@ -3898,11 +3896,9 @@ impl ExplorerEngine {
 fn profile_from_input(input: &ConnectionProfileInput) -> Result<ConnectionProfile, ExplorerError> {
     validate_profile_id(&input.id)?;
     if input.name.trim().is_empty()
-        || input.host.trim().is_empty()
-        || input.port == 0
         || input.name.len() > 256
-        || input.host.len() > 255
         || input.username.len() > 256
+        || !engine_fields_are_valid(input)
         || input
             .folder
             .as_ref()
@@ -3914,25 +3910,155 @@ fn profile_from_input(input: &ConnectionProfileInput) -> Result<ConnectionProfil
     {
         return Err(ExplorerError::InvalidProfile);
     }
-    let access_mode = access_mode_from_ffi(input.access_mode);
-    Ok(ConnectionProfile::new_with_folder(
-        ConnectionProfileId::new(&input.id),
-        input.name.trim(),
-        input.host.trim(),
-        input.port,
-        input.username.trim(),
-        access_mode,
-        tls_mode_from_ffi(input.tls_mode),
-        input
+    let folder = input
+        .folder
+        .clone()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    match input.engine {
+        ProfileEngine::MySql => Ok(ConnectionProfile::new_with_folder(
+            ConnectionProfileId::new(&input.id),
+            input.name.trim(),
+            input.host.trim(),
+            input.port,
+            input.username.trim(),
+            access_mode_from_ffi(input.access_mode),
+            tls_mode_from_ffi(input.tls_mode),
+            input
+                .default_database
+                .clone()
+                .filter(|value| !value.is_empty()),
+            folder,
+        )),
+        // D1 has no transport settings, so the TLS field from the form is
+        // intentionally ignored; access mode is honored like any profile because
+        // D1 writes run through the wrangler CLI on the user's own login.
+        ProfileEngine::D1 => Ok(ConnectionProfile::new_d1(
+            ConnectionProfileId::new(&input.id),
+            input.name.trim(),
+            input.default_database.clone().unwrap_or_default(),
+            input
+                .d1_account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            access_mode_from_ffi(input.access_mode),
+            folder,
+        )),
+    }
+}
+
+/// Host/port are required only for `MySQL`; a D1 profile needs its database name.
+fn engine_fields_are_valid(input: &ConnectionProfileInput) -> bool {
+    match input.engine {
+        ProfileEngine::MySql => {
+            !input.host.trim().is_empty() && input.port != 0 && input.host.len() <= 255
+        }
+        ProfileEngine::D1 => input
             .default_database
-            .clone()
-            .filter(|value| !value.is_empty()),
-        input
-            .folder
-            .clone()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty()),
-    ))
+            .as_deref()
+            .is_some_and(|value| !value.is_empty()),
+    }
+}
+
+/// Everything needed to open a profile's explorer, resolved from a saved or draft profile.
+enum ProfileTarget {
+    MySql(ConnectionConfig),
+    D1 {
+        database: String,
+        account_id: Option<String>,
+        access_mode: AccessMode,
+    },
+}
+
+impl ProfileTarget {
+    fn resolve(
+        profile: &ConnectionProfile,
+        password: String,
+        connect_timeout_secs: Option<u32>,
+        query_timeout_secs: Option<u32>,
+    ) -> Result<Self, ExplorerError> {
+        match profile.engine() {
+            ConnectionEngine::MySql => Ok(Self::MySql(ConnectionConfig {
+                host: profile.host().to_owned(),
+                port: profile.port(),
+                username: profile.username().to_owned(),
+                password,
+                access_mode: profile.access_mode(),
+                tls_mode: profile.tls_mode(),
+                connect_timeout_secs,
+                query_timeout_secs,
+            })),
+            ConnectionEngine::D1 => Ok(Self::D1 {
+                database: profile
+                    .default_database()
+                    .ok_or(ExplorerError::InvalidProfile)?
+                    .to_owned(),
+                account_id: profile.d1_account_id().map(ToOwned::to_owned),
+                access_mode: profile.access_mode(),
+            }),
+        }
+    }
+}
+
+/// Builds a `wrangler`-backed explorer. No network connection is opened here:
+/// each D1 operation is a `wrangler` invocation, so failures surface on first use.
+fn d1_profile_explorer(
+    database: String,
+    account_id: Option<String>,
+    access_mode: AccessMode,
+) -> ProfileExplorer {
+    let home = std::env::var_os("HOME").map_or_else(PathBuf::new, PathBuf::from);
+    let working_dir = d1_working_dir(&home);
+    // A missing working directory makes every spawn fail before wrangler starts.
+    fs::create_dir_all(&working_dir).ok();
+    ProfileExplorer::D1(
+        D1Explorer::new(locate_wrangler(&home, None), database, account_id)
+            .with_access_mode(access_mode)
+            .with_search_path(d1_search_path(&home))
+            .with_working_dir(working_dir),
+    )
+}
+
+async fn open_pool_explorer(
+    target: ProfileTarget,
+    diagnostics: Arc<DiagnosticsRecorder>,
+) -> Result<ProfileExplorer, ConnectorError> {
+    match target {
+        ProfileTarget::MySql(config) => {
+            MySqlExplorer::connect_with_diagnostics(&config, diagnostics)
+                .await
+                .map(ProfileExplorer::MySql)
+        }
+        ProfileTarget::D1 {
+            database,
+            account_id,
+            access_mode,
+        } => Ok(d1_profile_explorer(database, account_id, access_mode)),
+    }
+}
+
+/// Shared connection check: the engine answers, and the default database (if
+/// any) exists.
+async fn verify_profile_connection(
+    explorer: &ProfileExplorer,
+    default_database: Option<&str>,
+) -> Result<(), ExplorerError> {
+    explorer
+        .test_connection()
+        .await
+        .map_err(|error| map_connection_error(&error))?;
+    if let Some(database) = default_database {
+        let resolved = explorer
+            .resolve_database(database)
+            .await
+            .map_err(|error| map_connector_error(&error))?;
+        if resolved.is_none() {
+            return Err(ExplorerError::Explorer);
+        }
+    }
+    Ok(())
 }
 
 fn validate_profile_id(profile_id: &str) -> Result<(), ExplorerError> {
@@ -3997,6 +4123,15 @@ fn profile_record(profile: &ConnectionProfile) -> ConnectionProfileRecord {
         tls_mode: tls_mode_to_ffi(profile.tls_mode()),
         default_database: profile.default_database().map(ToOwned::to_owned),
         folder: profile.folder().map(ToOwned::to_owned),
+        engine: profile_engine_to_ffi(profile.engine()),
+        d1_account_id: profile.d1_account_id().map(ToOwned::to_owned),
+    }
+}
+
+const fn profile_engine_to_ffi(value: ConnectionEngine) -> ProfileEngine {
+    match value {
+        ConnectionEngine::MySql => ProfileEngine::MySql,
+        ConnectionEngine::D1 => ProfileEngine::D1,
     }
 }
 
@@ -4887,6 +5022,7 @@ fn map_cell_update_error(error: &ConnectorError) -> ExplorerError {
         | ConnectorError::TableHasNoPrimaryKey
         | ConnectorError::BoundExceeded { .. }
         | ConnectorError::InvalidIdentifier { .. } => ExplorerError::InvalidCellUpdate,
+        ConnectorError::RowCountMismatch { .. } => ExplorerError::RowCountMismatch,
         _ => ExplorerError::Explorer,
     }
 }
@@ -5241,20 +5377,20 @@ mod tests {
         column_chunks, column_record, diagnostics_snapshot_record, engine_health_for_version,
         estimate_table_session_bytes, explorer_error_kind, filter_database_catalog,
         filter_summary_json, offset_bucket, page_for_known_schema, profile_from_input,
-        sanitize_usage_event, table_filter_operator, table_overview_record, table_page_record,
-        table_schema_generation, table_sort_from_input, test_draft_connection, truncate_to,
-        usage_transition_kinds, validate_app_setting, validate_database_name, validate_profile_id,
-        validate_session_id, BrowsePageSize, BufferedUsageEvent, CachedDatabaseCatalog,
-        CachedTableCatalog, CellReadInput, CellUpdateInput, ColumnChunk, ColumnDescription,
-        ColumnKind, ConnectionProfileInput, ConnectorError, EngineHealth, EngineHealthError,
-        EngineStatus, ExplorerEngine, ExplorerError, PoolMemo, PrimaryKeyValueInput,
-        ProfileAccessMode, ProfileTlsMode, QueryInput, RecentQuickConnectRecord,
-        RecentVisitedTableRecord, RowDeleteInput, RowDeleteRowInput, TableBrowseInput,
-        TableBrowsePreferenceRecord, TableColumnRecord, TableFilterInput, TableFilterOperator,
-        TablePageRecord, TableSessionCache, TableSessionKey, TableSortDirection, TableSortInput,
-        UsageEventKind, MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES,
-        MAX_USAGE_BUFFER_EVENTS, SCHEMA_MEMO_MAX_ENTRIES, TABLE_CATALOG_MEMO_MAX_ENTRIES,
-        TABLE_SESSION_CACHE_MAX_BYTES,
+        profile_record, sanitize_usage_event, table_filter_operator, table_overview_record,
+        table_page_record, table_schema_generation, table_sort_from_input, test_draft_connection,
+        truncate_to, usage_transition_kinds, validate_app_setting, validate_database_name,
+        validate_profile_id, validate_session_id, BrowsePageSize, BufferedUsageEvent,
+        CachedDatabaseCatalog, CachedTableCatalog, CellReadInput, CellUpdateInput, ColumnChunk,
+        ColumnDescription, ColumnKind, ConnectionProfileInput, ConnectorError, EngineHealth,
+        EngineHealthError, EngineStatus, ExplorerEngine, ExplorerError, PoolMemo,
+        PrimaryKeyValueInput, ProfileAccessMode, ProfileEngine, ProfileTarget, ProfileTlsMode,
+        QueryInput, RecentQuickConnectRecord, RecentVisitedTableRecord, RowDeleteInput,
+        RowDeleteRowInput, TableBrowseInput, TableBrowsePreferenceRecord, TableColumnRecord,
+        TableFilterInput, TableFilterOperator, TablePageRecord, TableSessionCache, TableSessionKey,
+        TableSortDirection, TableSortInput, UsageEventKind, MAX_APP_SETTING_KEY_BYTES,
+        MAX_APP_SETTING_VALUE_BYTES, MAX_USAGE_BUFFER_EVENTS, SCHEMA_MEMO_MAX_ENTRIES,
+        TABLE_CATALOG_MEMO_MAX_ENTRIES, TABLE_SESSION_CACHE_MAX_BYTES,
     };
     use my_dbms_persistence::{CachedTableSchema, ConnectionProfileId, UsageEvent};
     use std::sync::{atomic::Ordering, Arc};
@@ -5740,6 +5876,8 @@ mod tests {
             tls_mode: ProfileTlsMode::Required,
             default_database: None,
             folder: None,
+            engine: ProfileEngine::MySql,
+            d1_account_id: None,
         }
     }
 
@@ -5764,6 +5902,110 @@ mod tests {
             profile_from_input(&tunnel_input).expect("host and port should be sufficient");
 
         assert!(profile.username().is_empty());
+    }
+
+    fn d1_input(database: Option<&str>) -> ConnectionProfileInput {
+        ConnectionProfileInput {
+            id: "d1-shop1".to_owned(),
+            name: "shop1 prod".to_owned(),
+            host: String::new(),
+            port: 0,
+            username: String::new(),
+            password: String::new(),
+            replace_saved_password: true,
+            access_mode: ProfileAccessMode::ReadWrite,
+            tls_mode: ProfileTlsMode::Disabled,
+            default_database: database.map(str::to_owned),
+            folder: None,
+            engine: ProfileEngine::D1,
+            d1_account_id: Some("  acct-123  ".to_owned()),
+        }
+    }
+
+    #[test]
+    fn d1_profile_input_requires_database_name() {
+        assert!(matches!(
+            profile_from_input(&d1_input(None)),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            profile_from_input(&d1_input(Some(""))),
+            Err(ExplorerError::InvalidProfile)
+        ));
+    }
+
+    #[test]
+    fn d1_profile_input_preserves_access_mode_and_trims_account_id() {
+        let profile = profile_from_input(&d1_input(Some("shop1-prod"))).expect("valid D1 profile");
+
+        assert_eq!(profile.engine(), my_dbms_domain::ConnectionEngine::D1);
+        assert_eq!(profile.access_mode(), my_dbms_domain::AccessMode::ReadWrite);
+        assert_eq!(profile.default_database(), Some("shop1-prod"));
+        assert_eq!(profile.d1_account_id(), Some("acct-123"));
+        let record = profile_record(&profile);
+        assert_eq!(record.engine, ProfileEngine::D1);
+        assert_eq!(record.d1_account_id.as_deref(), Some("acct-123"));
+    }
+
+    #[test]
+    fn d1_profile_target_uses_database_and_account_instead_of_transport_fields() {
+        let profile = profile_from_input(&d1_input(Some("shop1-prod"))).expect("valid D1 profile");
+
+        let target = ProfileTarget::resolve(&profile, String::new(), None, None)
+            .expect("D1 profile resolves");
+
+        match target {
+            ProfileTarget::D1 {
+                database,
+                account_id,
+                access_mode,
+            } => {
+                assert_eq!(database, "shop1-prod");
+                assert_eq!(account_id.as_deref(), Some("acct-123"));
+                // The form's choice is honored instead of being forced to
+                // read-only, because D1 edits run through the wrangler CLI on
+                // the user's own login.
+                assert_eq!(access_mode, my_dbms_domain::AccessMode::ReadWrite);
+            }
+            ProfileTarget::MySql(_) => panic!("a D1 profile must never resolve to a MySQL target"),
+        }
+    }
+
+    #[test]
+    fn d1_read_only_profile_rejects_writes_before_running_wrangler() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let mut input = d1_input(Some("shop1-prod"));
+        input.access_mode = ProfileAccessMode::ReadOnly;
+        let profile = engine
+            .save_profile(input)
+            .expect("D1 profile saves without contacting Cloudflare");
+        assert_eq!(profile.engine, ProfileEngine::D1);
+
+        let error = engine
+            .update_cell(
+                "tab-a".to_owned(),
+                profile.id,
+                "shop1-prod".to_owned(),
+                "orders".to_owned(),
+                CellUpdateInput {
+                    target_column: "status".to_owned(),
+                    primary_key_values: vec![PrimaryKeyValueInput {
+                        column: "id".to_owned(),
+                        value: "1".to_owned(),
+                    }],
+                    new_value: None,
+                },
+            )
+            .expect_err("D1 profile must reject writes");
+        assert!(matches!(error, ExplorerError::ReadOnly));
     }
 
     #[test]
@@ -8922,6 +9164,8 @@ mod tests {
                 tls_mode: ProfileTlsMode::Preferred,
                 default_database: None,
                 folder: None,
+                engine: ProfileEngine::MySql,
+                d1_account_id: None,
             })
             .expect("profile should save");
         let mut input = browse_input(0, BrowsePageSize::TwentyFive);
@@ -9084,6 +9328,8 @@ mod tests {
                 tls_mode: ProfileTlsMode::Preferred,
                 default_database: None,
                 folder: None,
+                engine: ProfileEngine::MySql,
+                d1_account_id: None,
             })
             .expect("profile should save");
         engine

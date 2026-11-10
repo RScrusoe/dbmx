@@ -1,0 +1,649 @@
+//! Rune presentation for the layered command palette.
+//!
+//! The host owns query parsing/ranking inputs, catalog loading, navigation and
+//! action side effects. It exposes the existing `command_palette::RankedResults`
+//! (already capped at 50) and handles the callbacks below. Rows are keyed by
+//! stable item id plus occurrence so duplicate ids remain separate render rows.
+
+use super::{
+    command_palette::{Destination, Item, Layer, RankedResults},
+    palette_highlight::PaletteHighlight,
+};
+use rune::{col, row, spacer, text, Cx, El, Key, ScrollSpec, TextEdit, TextStyle, Tx};
+use rune_kit::{Button, ButtonVariant, Kit, TextInput};
+use std::collections::HashMap;
+
+const LIST_KEY: &str = "command-palette-results";
+const RESULT_LIMIT: usize = 50;
+
+/// Minimal state the host keeps while this view is mounted.
+#[derive(Default)]
+pub struct CommandPaletteViewState {
+    pub query: TextEdit,
+    pub highlight: PaletteHighlight,
+}
+
+/// Narrow boundary between presentation and the application shell.
+///
+/// `palette_results` must be produced by `command_palette::Model::rank` from
+/// host-owned candidate snapshots. `palette_query_changed` reparses the text
+/// with `Query::parse`, obtains candidates for that layer, and refreshes the
+/// ranked results. Neither this view nor its callbacks perform I/O.
+pub trait CommandPaletteHost: 'static {
+    fn palette_view_state(&self) -> &CommandPaletteViewState;
+    fn palette_view_state_mut(&mut self) -> &mut CommandPaletteViewState;
+    fn palette_layer(&self) -> &Layer;
+    fn palette_results(&self) -> &RankedResults;
+    fn palette_loading(&self) -> bool;
+    fn palette_error(&self) -> Option<&str>;
+
+    /// Reparse and rerank after field edits; reset the highlight as well.
+    /// On presentation, set `palette_view_state_mut().query.focused = true`.
+    fn palette_query_changed(&mut self);
+    /// Commit the typed item. `keep_open` is true for Tab chaining.
+    fn palette_select(&mut self, item: Item, keep_open: bool);
+    /// Return to the preceding layer for Backspace on an empty field.
+    fn palette_back(&mut self) -> bool;
+    fn palette_dismiss(&mut self);
+    fn palette_refresh(&mut self);
+}
+
+/// Mount as an overlay above the host's regular content.
+pub fn view<H: CommandPaletteHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
+    let result = host.palette_results();
+    let items = result
+        .items
+        .iter()
+        .take(RESULT_LIMIT)
+        .cloned()
+        .collect::<Vec<_>>();
+    let state = host.palette_view_state();
+    let layer = host.palette_layer();
+    let can_refresh = matches!(
+        layer,
+        Layer::BrowseDatabases { .. }
+            | Layer::BrowseTables { .. }
+            | Layer::Databases
+            | Layer::Tables { .. }
+    );
+    let c = &kit.c;
+
+    let field = TextInput::new(&state.query)
+        .label("Search command palette")
+        .placeholder("Search…")
+        .text_style(TextStyle::new(18.0, 430.0).lh(24.0))
+        .height(48.0)
+        .width(None)
+        .plain()
+        .on_edit(|host: &mut H| &mut host.palette_view_state_mut().query)
+        .on_change(|host: &mut H, _| {
+            host.palette_view_state_mut().highlight.reset();
+            host.palette_query_changed();
+        })
+        .on_key(|host: &mut H, event, tx| handle_key(host, event, tx));
+
+    let refresh = if can_refresh {
+        Some(
+            Button::new(if host.palette_loading() {
+                "Loading…"
+            } else {
+                "Refresh catalog"
+            })
+            .variant(ButtonVariant::Neutral)
+            .disabled(host.palette_loading())
+            .on_press(|host: &mut H| host.palette_refresh())
+            .build(kit)
+            .key("command-palette-refresh"),
+        )
+    } else {
+        None
+    };
+    let close = Button::new("Close")
+        .variant(ButtonVariant::Neutral)
+        .on_press(|host: &mut H| host.palette_dismiss())
+        .build(kit)
+        .key("command-palette-close");
+
+    let mut header = row()
+        .w_full()
+        .center_y()
+        .gap(10.0)
+        .child(
+            text(layer.label())
+                .role("status")
+                .font(TextStyle::new(12.0, 620.0))
+                .color(c.text_muted),
+        )
+        .child(
+            text(layer_hint(layer))
+                .font(TextStyle::new(11.0, 430.0))
+                .color(c.text_faint)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    if let Some(refresh) = refresh {
+        header = header.child(refresh);
+    }
+    header = header.child(close);
+
+    let results = if !items.is_empty() {
+        let mut occurrences: HashMap<&str, usize> = HashMap::new();
+        let mut rows = Vec::with_capacity(items.len() + 1);
+        for (index, item) in items.iter().enumerate() {
+            let occurrence = occurrences.entry(item.id.as_str()).or_default();
+            let key = row_key(&item.id, *occurrence);
+            *occurrence += 1;
+            rows.push(result_row::<H>(
+                item,
+                index,
+                key,
+                host.palette_view_state().highlight.index as usize,
+                kit,
+            ));
+        }
+        let mut body = col()
+            .key(LIST_KEY)
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .gap(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+        for item_row in rows {
+            body = body.child(item_row);
+        }
+        if result.is_truncated {
+            body = body.child(
+                text("Refine your search to see more")
+                    .font(TextStyle::new(11.0, 430.0))
+                    .color(c.text_muted)
+                    .h(32.0)
+                    .center_y()
+                    .pl(14.0)
+                    .label("More results are available; refine your search"),
+            );
+        }
+        body
+    } else {
+        empty_state::<H>(host, layer, kit)
+    };
+
+    let count_text = format!(
+        "{} result{}",
+        items.len(),
+        if items.len() == 1 { "" } else { "s" }
+    );
+    let footer = row()
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(key_hint("↑↓", "Navigate", kit))
+        .child(key_hint("↩", "Select", kit))
+        .child(key_hint("⇥", "Keep open", kit))
+        .child(key_hint("esc", "Close", kit))
+        .child(spacer())
+        .child(
+            text(count_text)
+                .font(TextStyle::new(11.0, 430.0))
+                .color(c.text_faint),
+        );
+
+    let card = col()
+        .key("command-palette-card")
+        .role("dialog")
+        .label("Command palette")
+        .description("Search cached destinations and actions.")
+        .w(620.0)
+        .max_w(620.0)
+        .h(480.0)
+        .max_h(480.0)
+        .min_h(0.0)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_muted)
+        .shadow(18.0, 36.0, c.scrim.alpha(0.45))
+        .child(header)
+        .child(rune::el().w_full().h(1.0).fill(c.border_muted))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text("⌕")
+                        .font(TextStyle::new(20.0, 430.0))
+                        .color(c.text_muted)
+                        .label("Search"),
+                )
+                .child(field.build(kit)),
+        )
+        .child(rune::el().w_full().h(1.0).fill(c.border_muted))
+        .child(results.grow(1.0).min_h(0.0))
+        .child(rune::el().w_full().h(1.0).fill(c.border_muted))
+        .child(footer)
+        .modal(true, |host: &mut H| host.palette_dismiss());
+
+    col()
+        .key("command-palette-overlay")
+        .w_full()
+        .h_full()
+        .center()
+        .padding(32.0)
+        .fill(c.scrim.alpha(0.42))
+        .child(card)
+}
+
+fn handle_key<H: CommandPaletteHost>(host: &mut H, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    match key_intent(&event.key, host.palette_view_state().query.text.is_empty()) {
+        Some(PaletteKey::Down) => {
+            move_highlight(host, 1, tx);
+            true
+        }
+        Some(PaletteKey::Up) => {
+            move_highlight(host, -1, tx);
+            true
+        }
+        Some(PaletteKey::Select) => {
+            select_highlighted(host, false);
+            true
+        }
+        Some(PaletteKey::KeepOpen) => {
+            select_highlighted(host, true);
+            true
+        }
+        Some(PaletteKey::Dismiss) => {
+            host.palette_dismiss();
+            true
+        }
+        Some(PaletteKey::Back) => {
+            let handled = host.palette_back();
+            if handled {
+                host.palette_view_state_mut().highlight.reset();
+                host.palette_query_changed();
+            }
+            handled
+        }
+        None => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteKey {
+    Down,
+    Up,
+    Select,
+    KeepOpen,
+    Dismiss,
+    Back,
+}
+
+fn key_intent(key: &Key, query_empty: bool) -> Option<PaletteKey> {
+    match key {
+        Key::Down => Some(PaletteKey::Down),
+        Key::Up => Some(PaletteKey::Up),
+        Key::Enter => Some(PaletteKey::Select),
+        Key::Tab => Some(PaletteKey::KeepOpen),
+        Key::Escape => Some(PaletteKey::Dismiss),
+        Key::Backspace if query_empty => Some(PaletteKey::Back),
+        _ => None,
+    }
+}
+
+fn move_highlight<H: CommandPaletteHost>(host: &mut H, delta: i64, tx: &mut Tx) {
+    let items = host.palette_results().items.len().min(RESULT_LIMIT);
+    let mut highlight = host.palette_view_state().highlight;
+    highlight.move_by(delta, items);
+    let selected_index = highlight.index as usize;
+    let request_scroll = highlight.should_scroll;
+    highlight.consume_scroll_request();
+    host.palette_view_state_mut().highlight = highlight;
+    if request_scroll {
+        if let Some(item) = host.palette_results().items.get(selected_index) {
+            let occurrence = host.palette_results().items[..selected_index]
+                .iter()
+                .filter(|previous| previous.id == item.id)
+                .count();
+            tx.scroll_into_view_in(LIST_KEY, row_key(&item.id, occurrence));
+        }
+    }
+}
+
+fn select_highlighted<H: CommandPaletteHost>(host: &mut H, keep_open: bool) {
+    let index = host.palette_view_state().highlight.index.max(0) as usize;
+    if let Some(item) = host
+        .palette_results()
+        .items
+        .get(index)
+        .filter(|_| index < RESULT_LIMIT)
+        .cloned()
+    {
+        host.palette_select(item, keep_open);
+    }
+}
+
+fn result_row<H: CommandPaletteHost>(
+    item: &Item,
+    index: usize,
+    key: String,
+    selected: usize,
+    kit: &Kit,
+) -> El {
+    let chosen = index == selected;
+    let c = &kit.c;
+    let title = item.title.clone();
+    let subtitle = item.subtitle.clone().unwrap_or_default();
+    let item_copy = item.clone();
+    let icon = match &item.destination {
+        Destination::Table(_) => "▦",
+        Destination::Database(_) => "◉",
+        Destination::Connection(_) => "⇄",
+        Destination::LoadDatabaseCatalog { .. } | Destination::LoadTableCatalog(_) => "↓",
+        Destination::Tab { .. } => "▣",
+        Destination::RecentDestination { .. } => "◷",
+        Destination::Action(_) => "ϟ",
+    };
+    let mut item_row = row()
+        .key(key)
+        .w_full()
+        .h(40.0)
+        .center_y()
+        .gap(10.0)
+        .pl(14.0)
+        .pr(14.0)
+        .radius(6.0)
+        .fill(if chosen {
+            kit.selection().alpha(0.28)
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .label(if subtitle.is_empty() {
+            title.clone()
+        } else {
+            format!("{title}, {subtitle}")
+        })
+        .description(if chosen {
+            "Selected. Press Return to open."
+        } else {
+            "Press Return to open."
+        });
+    item_row = item_row.child(
+        text(icon)
+            .w(18.0)
+            .center()
+            .font(TextStyle::new(15.0, 500.0))
+            .color(c.text_muted)
+            .label(row_kind(item)),
+    );
+    let mut copy = col().grow(1.0).min_w(0.0).gap(1.0).child(
+        text(title)
+            .font(TextStyle::new(13.0, 470.0))
+            .color(c.text_base)
+            .truncate(),
+    );
+    if !subtitle.is_empty() {
+        copy = copy.child(
+            text(subtitle)
+                .font(TextStyle::new(11.0, 430.0))
+                .color(c.text_muted)
+                .truncate(),
+        );
+    }
+    item_row = item_row.child(copy);
+    if chosen {
+        item_row = item_row.child(
+            text("↩")
+                .font(TextStyle::new(12.0, 500.0))
+                .color(c.text_muted)
+                .label("Selected result"),
+        );
+    }
+    item_row
+        .on_hover_change(move |host: &mut H, inside, _| {
+            if inside {
+                let count = host.palette_results().items.len().min(RESULT_LIMIT);
+                host.palette_view_state_mut()
+                    .highlight
+                    .hover(index as i64, count);
+            }
+        })
+        .on_press(move |host: &mut H| {
+            let count = host.palette_results().items.len().min(RESULT_LIMIT);
+            host.palette_view_state_mut()
+                .highlight
+                .hover(index as i64, count);
+            host.palette_select(item_copy.clone(), false);
+        })
+}
+
+fn empty_state<H: CommandPaletteHost>(host: &H, layer: &Layer, kit: &Kit) -> El {
+    let c = &kit.c;
+    let state = if host.palette_loading() {
+        text("◌  Loading catalog…").color(c.text_muted)
+    } else if let Some(error) = host.palette_error() {
+        col()
+            .w_full()
+            .center()
+            .gap(8.0)
+            .child(
+                text(error)
+                    .color(c.danger.fg)
+                    .label("Catalog loading failed"),
+            )
+            .child(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(|host: &mut H| host.palette_refresh())
+                    .build(kit),
+            )
+    } else {
+        text(empty_message(layer)).color(c.text_muted)
+    };
+    col()
+        .key("command-palette-empty")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .center()
+        .child(state)
+}
+
+fn empty_message(layer: &Layer) -> String {
+    match layer {
+        Layer::Default => "No recent destinations or open tabs yet".into(),
+        Layer::Connections => "No connections found".into(),
+        Layer::RecentTables => "No recent tables yet — open a table and it will appear here".into(),
+        Layer::BrowseDatabases { .. } | Layer::Databases => "No databases match".into(),
+        Layer::BrowseTables { database } | Layer::Tables { database } => {
+            format!("No tables match {}", database.name)
+        }
+        Layer::Actions => "No matching action".into(),
+    }
+}
+
+fn layer_hint(layer: &Layer) -> &'static str {
+    match layer {
+        Layer::Default => "Browse destinations · db: databases · > actions",
+        Layer::Connections => "Search connections — Return chooses one",
+        Layer::BrowseDatabases { .. } => "Search cached databases — Return chooses one",
+        Layer::BrowseTables { .. } => "Search cached tables — Return opens one",
+        Layer::RecentTables => "Recent tables — Return reopens in a new tab",
+        Layer::Databases => "Search databases — Return opens its tables",
+        Layer::Tables { .. } => "Search tables in this database",
+        Layer::Actions => "Run an action",
+    }
+}
+
+fn row_key(id: &str, occurrence: usize) -> String {
+    format!("command-palette-result:{}:{occurrence}", id.len()) + id
+}
+
+fn row_kind(item: &Item) -> &'static str {
+    match &item.destination {
+        Destination::Table(_) => "Table",
+        Destination::Database(_) => "Database",
+        Destination::Connection(_) => "Connection",
+        Destination::LoadDatabaseCatalog { .. } | Destination::LoadTableCatalog(_) => {
+            "Load catalog"
+        }
+        Destination::Tab { .. } => "Open tab",
+        Destination::RecentDestination { .. } => "Recent table",
+        Destination::Action(_) => "Action",
+    }
+}
+
+fn key_hint(key: &str, meaning: &str, kit: &Kit) -> El {
+    row()
+        .gap(4.0)
+        .child(
+            text(key)
+                .font(TextStyle::new(10.0, 550.0))
+                .color(kit.c.text_muted)
+                .padding(3.0)
+                .radius(4.0)
+                .fill(kit.c.layer_02)
+                .label(key),
+        )
+        .child(
+            text(meaning)
+                .font(TextStyle::new(10.0, 430.0))
+                .color(kit.c.text_faint),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command_palette::{Action, Database};
+
+    #[test]
+    fn duplicate_ids_get_distinct_occurrence_keys() {
+        assert_ne!(row_key("same", 0), row_key("same", 1));
+        assert_ne!(row_key("same", 0), row_key("other", 0));
+    }
+
+    #[test]
+    fn navigation_wraps_and_hover_does_not_request_scrolling() {
+        let mut highlight = PaletteHighlight::default();
+        highlight.move_by(-1, 3);
+        assert_eq!(highlight.index, 2);
+        assert!(highlight.should_scroll);
+        highlight.hover(1, 3);
+        assert_eq!(highlight.index, 1);
+        assert!(!highlight.should_scroll);
+        highlight.move_by(1, 0);
+        assert_eq!(highlight.index, 1);
+    }
+
+    #[test]
+    fn keyboard_intents_preserve_text_editing_and_map_palette_commands() {
+        assert_eq!(key_intent(&Key::Down, true), Some(PaletteKey::Down));
+        assert_eq!(key_intent(&Key::Up, true), Some(PaletteKey::Up));
+        assert_eq!(key_intent(&Key::Enter, true), Some(PaletteKey::Select));
+        assert_eq!(key_intent(&Key::Tab, true), Some(PaletteKey::KeepOpen));
+        assert_eq!(key_intent(&Key::Escape, false), Some(PaletteKey::Dismiss));
+        assert_eq!(key_intent(&Key::Backspace, true), Some(PaletteKey::Back));
+        assert_eq!(key_intent(&Key::Backspace, false), None);
+        assert_eq!(key_intent(&Key::Text("x".into()), false), None);
+    }
+
+    #[test]
+    fn empty_copy_and_title_helpers_are_accessible() {
+        assert_eq!(empty_message(&Layer::Actions), "No matching action");
+        let item = Item::action(Action::NewTab);
+        assert_eq!(row_kind(&item), "Action");
+        assert_eq!(RESULT_LIMIT, 50);
+        let _database = Database {
+            profile_id: "p".into(),
+            name: "tenant".into(),
+        };
+    }
+
+    struct TestHost {
+        ui: CommandPaletteViewState,
+        layer: Layer,
+        results: RankedResults,
+        selected: Vec<(String, bool)>,
+        dismissed: bool,
+    }
+
+    impl CommandPaletteHost for TestHost {
+        fn palette_view_state(&self) -> &CommandPaletteViewState {
+            &self.ui
+        }
+        fn palette_view_state_mut(&mut self) -> &mut CommandPaletteViewState {
+            &mut self.ui
+        }
+        fn palette_layer(&self) -> &Layer {
+            &self.layer
+        }
+        fn palette_results(&self) -> &RankedResults {
+            &self.results
+        }
+        fn palette_loading(&self) -> bool {
+            false
+        }
+        fn palette_error(&self) -> Option<&str> {
+            None
+        }
+        fn palette_query_changed(&mut self) {
+            self.ui.highlight.reset();
+        }
+        fn palette_select(&mut self, item: Item, keep_open: bool) {
+            self.selected.push((item.id, keep_open));
+        }
+        fn palette_back(&mut self) -> bool {
+            false
+        }
+        fn palette_dismiss(&mut self) {
+            self.dismissed = true;
+        }
+        fn palette_refresh(&mut self) {}
+    }
+
+    #[test]
+    fn mounted_query_routes_navigation_chaining_selection_and_escape() {
+        let items = vec![
+            Item::action(Action::NewTab),
+            Item::action(Action::OpenSettings),
+        ];
+        let expected = items[1].id.clone();
+        let mut ui = CommandPaletteViewState::default();
+        ui.query.focused = true;
+        let host = TestHost {
+            ui,
+            layer: Layer::Actions,
+            results: RankedResults {
+                items,
+                is_truncated: false,
+            },
+            selected: vec![],
+            dismissed: false,
+        };
+        let mut runtime = rune::Runtime::new(
+            host,
+            |host, cx| view(host, cx, &Kit::neutral(true)),
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        for (step, key) in [Key::Down, Key::Tab, Key::Enter, Key::Escape]
+            .into_iter()
+            .enumerate()
+        {
+            runtime.key(rune::KeyEvent {
+                key,
+                mods: Default::default(),
+            });
+            runtime.frame((step + 1) as f64 * 0.1);
+        }
+        assert_eq!(
+            runtime.state.selected,
+            vec![(expected.clone(), true), (expected, false)]
+        );
+        assert!(runtime.state.dismissed);
+    }
+}

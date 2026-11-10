@@ -1,0 +1,32 @@
+[package]
+name = "rune-dbms"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.lints.rust]
+warnings = "deny"
+
+[dependencies]
+rune = { path = "vendor/rune", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend", "native-file-dialog", "ogg-audio", "svg"] }
+rune-kit = { path = "vendor/rune-kit" }
+rune-theme-opencode = { path = "vendor/rune-theme-opencode" }
+my-dbms-ffi = { path = "../../rust/ffi" }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+plist = "1.10.3"
+sha2 = "0.11.1"
+serde = { version = "1.0.229", features = ["derive"] }
+unicode-segmentation = "1.13.3"
+
+jiff = "=0.2.40"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFPreferences", "CFPropertyList", "CFString"] }

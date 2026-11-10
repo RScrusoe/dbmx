@@ -1,0 +1,3737 @@
+//! Rune `Table` adapter for one bounded FFI browse page.
+//!
+//! This module never fetches data. The owner of the application state implements
+//! [`GridStateAccess`], keeps each table's `GridState` in its retained UI session,
+//! calls [`prepare_page`] on a worker after a typed FFI result, installs the
+//! prepared projection in [`GridState`] on the UI thread, and passes its async
+//! sort request through [`build`]. The page is the only row set held here.
+//!
+//! Rows with primary-key metadata use an opaque hash of typed key values and table
+//! identity, so selection survives sorting and page changes without putting
+//! database values in element keys. Without a primary key, identity uses the
+//! bounded page offset and row ordinal; this is stable only for that page snapshot.
+//! The adapter exposes safe selected-row CSV/typed JSON through the corresponding
+//! [`GridState`] export methods and a bounded typed inspector through [`inspector::inspect_row`]. To wire copy
+//! in the shell, call `state.grid.selected_rows_csv()` from a toolbar/menu action,
+//! pass successful text to Rune's `tx.copy(csv)`, and surface `ExportError` as
+//! safe UI feedback. Serialization is pure and never touches the OS clipboard.
+//! `build_with_actions` callbacks receive current bounded-page row indices; retain
+//! inspector identity with the table session and keep database fetches out of event
+//! callbacks. Diff highlighting is visual-only; sort scope is selected in the
+//! browse toolbar before using a column header. Current-page find is bounded to
+//! the installed page.
+//! No embedded AppKit surface is assumed.
+//!
+//! SQL NULL is an empty CSV field, literal `NULL` remains text, and any
+//! selected truncated preview rejects the entire export. The visual ` …` suffix
+//! never enters the export input. For a table without a
+//! primary key, clear selection when replacing a page with a fresh result snapshot:
+//! its fallback identity is positional because cell contents are never row keys.
+
+use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use crate::local_page_sort::{self, CellValue, Direction};
+use crate::snapshot_diff::SnapshotDiff;
+use my_dbms_ffi::{
+    ColumnChunk, ColumnKind, TableColumnRecord, TablePageRecord, TableSortDirection,
+};
+use rune::{el, text, Align, El, Tx};
+use rune_kit::{root, Cell, Menu, MenuEntry, MenuItem, SortDir, Table, TableColumn, TableState};
+
+#[path = "grid_cell_menu.rs"]
+pub mod cell_menu;
+
+#[path = "clipboard_export.rs"]
+mod clipboard_export;
+#[path = "grid_find.rs"]
+pub mod grid_find;
+#[path = "inspector.rs"]
+pub mod inspector;
+pub use clipboard_export::{
+    ExportColumn, ExportError, ExportOptions, TypedExportFormat, TypedExportPage,
+};
+
+#[derive(Clone, Debug)]
+struct GridColumn {
+    id: String,
+    name: String,
+    data_type: String,
+    kind: ColumnKind,
+    primary_key: bool,
+    metadata: TableColumnRecord,
+}
+
+#[derive(Clone, Debug)]
+struct GridRow {
+    id: String,
+    values: Vec<String>,
+    raw_values: Vec<Option<String>>,
+    truncated: Vec<bool>,
+    nulls: Vec<bool>,
+}
+
+/// A UI-owned projection of one bounded `TablePageRecord` plus Rune's table state.
+#[derive(Default)]
+pub struct GridState {
+    table_key: String,
+    schema_generation: Option<u64>,
+    columns: Vec<GridColumn>,
+    column_indices: std::collections::HashMap<String, usize>,
+    rows: Vec<GridRow>,
+    /// Cell under the pointer, used to preserve Rune Table's row click target
+    /// (and therefore its full selection behavior) while opening exact cells.
+    hovered_cell: Option<(usize, usize)>,
+    pending_cell_activation: Option<(usize, usize)>,
+    find_query: String,
+    find_matches: Vec<grid_find::GridFindMatch>,
+    find_current: usize,
+    table: TableState,
+    local_order: Option<Vec<usize>>,
+    local_sort_enabled: bool,
+    database_sort: Option<(String, SortDir)>,
+    diff: Option<Arc<SnapshotDiff>>,
+    header_menu: Option<(usize, (f32, f32))>,
+    selected_columns: std::collections::BTreeSet<usize>,
+    column_anchor: Option<usize>,
+    cell_menu: Option<(cell_menu::CellTarget, (f32, f32))>,
+    local_sort_error: Option<String>,
+}
+
+/// Decoded, bounded page projection. Construct this away from the UI thread;
+/// installing it only swaps vectors and resets small interaction state.
+pub struct PreparedGridPage {
+    table_key: String,
+    schema_generation: u64,
+    effective_sort: Option<(String, SortDir)>,
+    columns: Vec<GridColumn>,
+    rows: Vec<GridRow>,
+}
+
+/// Bounded raw input copied for background page-local sorting.
+pub struct LocalSortSource {
+    pub table_key: String,
+    pub column: usize,
+    pub column_name: String,
+    pub column_type: String,
+    pub direction: Direction,
+    pub kinds: Vec<ColumnKind>,
+    pub rows: Vec<Vec<(Option<String>, bool)>>,
+}
+
+pub fn prepare_local_sort(
+    source: LocalSortSource,
+) -> Option<(String, String, SortDir, Vec<usize>)> {
+    if source.column >= source.kinds.len()
+        || source
+            .rows
+            .iter()
+            .any(|row| row.len() != source.kinds.len())
+    {
+        return None;
+    }
+    let rows = source
+        .rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .map(|(index, (raw, truncated))| -> Option<CellValue> {
+                    Some(match raw {
+                        None => CellValue::Null,
+                        Some(value) if *truncated => CellValue::TruncatedText(value.clone()),
+                        Some(value) => match source.kinds[index] {
+                            ColumnKind::Boolean => CellValue::Boolean(
+                                value == "1" || value.eq_ignore_ascii_case("true"),
+                            ),
+                            ColumnKind::SignedInteger => value
+                                .parse()
+                                .map(CellValue::Signed)
+                                .unwrap_or_else(|_| CellValue::Text(value.clone())),
+                            ColumnKind::UnsignedInteger => value
+                                .parse()
+                                .map(CellValue::Unsigned)
+                                .unwrap_or_else(|_| CellValue::Text(value.clone())),
+                            ColumnKind::FloatingPoint => value
+                                .parse()
+                                .map(CellValue::Float)
+                                .unwrap_or_else(|_| CellValue::Text(value.clone())),
+                            ColumnKind::Decimal => CellValue::Decimal(value.clone()),
+                            ColumnKind::Date => CellValue::Date(value.clone()),
+                            ColumnKind::DateTime => CellValue::DateTime(value.clone()),
+                            ColumnKind::Time => CellValue::Time(value.clone()),
+                            ColumnKind::Bytes => CellValue::Bytes(decode_hex_bytes(value)?),
+                            ColumnKind::Json | ColumnKind::Text | ColumnKind::Null => {
+                                CellValue::Text(value.clone())
+                            }
+                        },
+                    })
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let indexes = local_page_sort::sorted_row_indexes(
+        &rows,
+        source.column,
+        Some(&source.column_type),
+        source.direction,
+    )?;
+    let direction = match source.direction {
+        Direction::Ascending => SortDir::Ascending,
+        Direction::Descending => SortDir::Descending,
+    };
+    Some((source.table_key, source.column_name, direction, indexes))
+}
+
+fn decode_hex_bytes(value: &str) -> Option<Vec<u8>> {
+    let bytes = value.strip_prefix("0x")?.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    bytes
+        .chunks_exact(2)
+        .map(|pair| {
+            let pair = std::str::from_utf8(pair).ok()?;
+            u8::from_str_radix(pair, 16).ok()
+        })
+        .collect()
+}
+
+fn is_timestamp_type(data_type: &str) -> bool {
+    crate::timestamp_formatter::TimestampKind::from_mysql_type(data_type).is_some()
+}
+
+/// Owned, bounded raw input for rebuilding presentation text off the UI thread.
+#[derive(Clone)]
+pub struct TimestampSourceSnapshot {
+    pub table_key: String,
+    pub data_types: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub truncated: Vec<Vec<bool>>,
+}
+
+/// Supplies the grid state when the Rune app has other state in its root model.
+pub trait GridStateAccess {
+    fn grid_state(&self) -> &GridState;
+    fn grid_state_mut(&mut self) -> &mut GridState;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridError {
+    MissingColumnMetadata,
+    InvalidPageShape,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderSortScope {
+    Database,
+    CurrentPage,
+    Clear,
+}
+
+/// Timestamp display actions available from a timestamp column's header menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderTimestampAction {
+    Raw,
+    Local,
+    Utc,
+    Relative,
+    UseGlobalDefault,
+}
+
+/// Captured browse context used to reject a menu action after navigation or a
+/// page/schema replacement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeaderTimestampContext {
+    pub profile_id: String,
+    pub database: String,
+    pub table: String,
+    pub tab_id: String,
+    pub page_generation: u64,
+    pub schema_generation: u64,
+}
+
+/// Current checked state and captured identity for one timestamp column menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeaderTimestampOptions {
+    pub mode: crate::settings::TimestampDisplayMode,
+    pub use_global_default: bool,
+    pub context: HeaderTimestampContext,
+}
+
+impl GridState {
+    /// Install a decoded page. `prepared` should be produced on a background
+    /// worker by [`prepare_page`] so decoding/formatting does not block Rune.
+    pub fn install_page(&mut self, prepared: PreparedGridPage) {
+        let new_table = self.table_key != prepared.table_key;
+        let schema_changed = self.schema_generation != Some(prepared.schema_generation);
+        if new_table || schema_changed {
+            self.clear_column_selection();
+            self.table = TableState::new()
+                .key(format!("grid:{}", prepared.table_key))
+                .multi_select(true);
+        }
+        self.table_key = prepared.table_key;
+        self.schema_generation = Some(prepared.schema_generation);
+        self.columns = prepared.columns;
+        self.column_indices = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| (column.id.clone(), index))
+            .collect();
+        self.rows = prepared.rows;
+        self.local_order = None;
+        self.diff = None;
+        self.hovered_cell = None;
+        self.pending_cell_activation = None;
+        self.header_menu = None;
+        self.cell_menu = None;
+        self.find_query.clear();
+        self.find_matches.clear();
+        self.find_current = 0;
+        if let Some((name, direction)) = prepared.effective_sort {
+            self.database_sort = Some((name.clone(), direction));
+            if let Some(column) = self.columns.iter().find(|column| column.name == name) {
+                self.table.set_sort(column.id.clone(), direction);
+            } else {
+                self.table.clear_sort();
+            }
+        } else {
+            self.database_sort = None;
+            self.table.clear_sort();
+        }
+    }
+
+    pub fn column_metadata(&self) -> Vec<TableColumnRecord> {
+        self.columns
+            .iter()
+            .map(|column| column.metadata.clone())
+            .collect()
+    }
+
+    pub fn schema_generation(&self) -> Option<u64> {
+        self.schema_generation
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+    pub fn visible_row_count(&self) -> usize {
+        if self.find_query.is_empty() {
+            self.rows.len()
+        } else {
+            grid_find::visible_source_indices(&self.find_matches).len()
+        }
+    }
+
+    pub fn set_local_sort_enabled(&mut self, enabled: bool) {
+        self.local_sort_enabled = enabled;
+        if !enabled {
+            self.local_order = None;
+            if let Some((column, direction)) = &self.database_sort {
+                if let Some(column) = self.columns.iter().find(|item| &item.name == column) {
+                    self.table.set_sort(column.id.clone(), *direction);
+                }
+            } else {
+                self.table.clear_sort();
+            }
+        }
+        self.reorder_find_matches();
+    }
+
+    pub fn local_sort_enabled(&self) -> bool {
+        self.local_sort_enabled
+    }
+    pub fn local_sort_error(&self) -> Option<&str> {
+        self.local_sort_error.as_deref()
+    }
+
+    pub fn install_diff(&mut self, diff: Option<Arc<SnapshotDiff>>) {
+        self.diff = diff;
+    }
+
+    pub fn diff(&self) -> Option<&SnapshotDiff> {
+        self.diff.as_deref()
+    }
+
+    pub fn reset_diff(&mut self) {
+        self.diff = None;
+    }
+
+    pub fn apply_local_sort(&mut self, column_name: &str, direction: SortDir) -> bool {
+        let Some(source) = self.local_sort_source(column_name, direction) else {
+            return false;
+        };
+        let result = prepare_local_sort(source);
+        self.install_local_sort_result(result)
+    }
+
+    pub fn local_sort_source(
+        &self,
+        column_name: &str,
+        direction: SortDir,
+    ) -> Option<LocalSortSource> {
+        let column = self
+            .columns
+            .iter()
+            .position(|column| column.name == column_name)?;
+        Some(LocalSortSource {
+            table_key: self.table_key.clone(),
+            column,
+            column_name: column_name.to_owned(),
+            column_type: self.columns[column].data_type.clone(),
+            direction: match direction {
+                SortDir::Ascending => Direction::Ascending,
+                SortDir::Descending => Direction::Descending,
+            },
+            kinds: self.columns.iter().map(|column| column.kind).collect(),
+            rows: self
+                .rows
+                .iter()
+                .map(|row| {
+                    row.raw_values
+                        .iter()
+                        .enumerate()
+                        .map(|(index, value)| {
+                            (
+                                value.clone(),
+                                row.truncated.get(index).copied().unwrap_or(false),
+                            )
+                        })
+                        .collect()
+                })
+                .collect(),
+        })
+    }
+
+    pub fn table_key(&self) -> &str {
+        &self.table_key
+    }
+
+    pub fn install_local_sort_result(
+        &mut self,
+        result: Option<(String, String, SortDir, Vec<usize>)>,
+    ) -> bool {
+        self.local_sort_error = None;
+        let Some((table_key, column_name, direction, order)) = result else {
+            self.local_sort_error = Some(
+                "Local sorting is unavailable because this page contains truncated values.".into(),
+            );
+            return false;
+        };
+        if self.table_key != table_key {
+            return false;
+        }
+        if order.len() != self.rows.len() || order.iter().any(|&row| row >= self.rows.len()) {
+            return false;
+        }
+        let Some(column) = self
+            .columns
+            .iter()
+            .find(|column| column.name == column_name)
+        else {
+            return false;
+        };
+        self.local_order = Some(order);
+        self.table.set_sort(column.id.clone(), direction);
+        self.reorder_find_matches();
+        true
+    }
+
+    fn reorder_find_matches(&mut self) {
+        let Some(order) = &self.local_order else {
+            self.find_matches.sort_by_key(|hit| hit.row);
+            self.find_current = 0;
+            return;
+        };
+        let mut rank = vec![usize::MAX; self.rows.len()];
+        for (position, source) in order.iter().copied().enumerate() {
+            if let Some(slot) = rank.get_mut(source) {
+                *slot = position;
+            }
+        }
+        self.find_matches
+            .sort_by_key(|hit| rank.get(hit.row).copied().unwrap_or(usize::MAX));
+        self.find_current = 0;
+    }
+
+    pub fn set_find_query(&mut self, query: String) {
+        let trimmed = query.trim();
+        if self.find_query == trimmed {
+            return;
+        }
+        self.find_query = trimmed.to_owned();
+        self.find_matches = grid_find::matches(
+            &self
+                .rows
+                .iter()
+                .map(|row| row.values.clone())
+                .collect::<Vec<_>>(),
+            &self.find_query,
+        );
+        self.find_current = 0;
+        self.reorder_find_matches();
+    }
+
+    pub fn find_query(&self) -> &str {
+        &self.find_query
+    }
+    pub fn find_count(&self) -> usize {
+        self.find_matches.len()
+    }
+    pub fn find_hit(&self, row: usize, column: usize) -> bool {
+        self.find_matches
+            .iter()
+            .any(|hit| hit.row == row && hit.column == column)
+    }
+    pub fn remember_hovered_cell_for_row(&mut self, row: usize) {
+        let hovered = self
+            .hovered_cell
+            .filter(|(hovered_row, _)| *hovered_row == row);
+        if self.pending_cell_activation.is_none() || hovered.is_some() {
+            self.pending_cell_activation = hovered;
+        }
+    }
+    pub fn take_pending_cell_activation(&mut self) -> Option<(usize, usize)> {
+        self.pending_cell_activation.take()
+    }
+    pub fn find_count_text(&self) -> String {
+        grid_find::count_text(self.find_current, self.find_matches.len(), &self.find_query)
+    }
+    pub fn find_next(&mut self) {
+        self.find_current = grid_find::next_index(self.find_current, self.find_matches.len());
+        self.select_current_find_row();
+    }
+    pub fn find_previous(&mut self) {
+        self.find_current = grid_find::previous_index(self.find_current, self.find_matches.len());
+        self.select_current_find_row();
+    }
+    pub fn reveal_current_find(&mut self, tx: &mut Tx) {
+        if let Some(hit) = self.find_matches.get(self.find_current) {
+            if let Some(id) = self.row_id(hit.row).map(str::to_owned) {
+                self.table.reveal(id, tx);
+            }
+        }
+    }
+    fn select_current_find_row(&mut self) {
+        if let Some(hit) = self.find_matches.get(self.find_current) {
+            if let Some(id) = self.row_id(hit.row).map(str::to_owned) {
+                self.table.select(id);
+            }
+        }
+    }
+    fn visible_source_row(&self, visible: usize) -> Option<usize> {
+        if self.find_query.is_empty() {
+            return self
+                .local_order
+                .as_ref()
+                .and_then(|order| order.get(visible).copied())
+                .or_else(|| (visible < self.rows.len()).then_some(visible));
+        }
+        if let Some(order) = &self.local_order {
+            return order
+                .iter()
+                .copied()
+                .filter(|source| self.find_matches.iter().any(|hit| hit.row == *source))
+                .nth(visible);
+        }
+        grid_find::visible_source_indices(&self.find_matches)
+            .get(visible)
+            .copied()
+    }
+
+    pub fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    pub fn selected_column(&self) -> Option<usize> {
+        self.selected_columns.iter().next().copied()
+    }
+    /// Menu selection replaces the entire column scope.
+    pub fn select_column(&mut self, column: usize) {
+        self.clear_column_selection();
+        if column < self.columns.len() {
+            self.selected_columns.insert(column);
+            self.column_anchor = Some(column);
+        }
+    }
+    /// Command-click toggles a column; command takes precedence over shift.
+    pub fn toggle_column(&mut self, column: usize) {
+        if column >= self.columns.len() {
+            return;
+        }
+        if !self.selected_columns.remove(&column) {
+            self.selected_columns.insert(column);
+        }
+        self.column_anchor = Some(column);
+    }
+    /// Shift-click replaces the scope with a range from the stable anchor.
+    pub fn extend_column(&mut self, column: usize) {
+        if column >= self.columns.len() {
+            return;
+        }
+        let anchor = *self.column_anchor.get_or_insert(column);
+        self.selected_columns = (anchor.min(column)..=anchor.max(column)).collect();
+    }
+    pub fn clear_column_selection(&mut self) {
+        self.selected_columns.clear();
+        self.column_anchor = None;
+    }
+    pub fn export_column_scope(&self) -> Option<Vec<usize>> {
+        (!self.selected_columns.is_empty()).then(|| self.selected_columns.iter().copied().collect())
+    }
+
+    /// Rune's stable identity for the row at a current page index.
+    pub fn row_identity_at(&self, index: usize) -> Option<&str> {
+        self.row_id(index)
+    }
+    pub fn visible_row_identity_at(&self, index: usize) -> Option<&str> {
+        self.visible_source_row(index)
+            .and_then(|source| self.row_id(source))
+    }
+
+    /// Rune's namespaced identity for the schema column at an index.
+    pub fn column_identity_at(&self, index: usize) -> Option<&str> {
+        self.columns.get(index).map(|column| column.id.as_str())
+    }
+
+    pub fn table_state(&self) -> &TableState {
+        &self.table
+    }
+
+    pub fn table_state_mut(&mut self) -> &mut TableState {
+        &mut self.table
+    }
+
+    fn row_id(&self, index: usize) -> Option<&str> {
+        self.rows.get(index).map(|row| row.id.as_str())
+    }
+
+    fn cell(&self, row: usize, column_id: &str) -> Option<&str> {
+        let column = *self.column_indices.get(column_id)?;
+        let Some(source_row) = self.visible_source_row(row) else {
+            return None;
+        };
+        self.rows
+            .get(source_row)
+            .and_then(|item| item.values.get(column))
+            .map(String::as_str)
+    }
+
+    fn cell_is_null(&self, row: usize, column_id: &str) -> bool {
+        let Some(column) = self.column_indices.get(column_id) else {
+            return false;
+        };
+        let Some(source_row) = self.visible_source_row(row) else {
+            return false;
+        };
+        self.rows
+            .get(source_row)
+            .and_then(|item| item.nulls.get(*column))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Raw cell value for clipboard serialization. SQL NULL is `None`; display
+    /// labels and truncation markers are never returned here.
+    pub fn raw_cell_value(&self, row: usize, column: usize) -> Option<&str> {
+        self.rows.get(row)?.raw_values.get(column)?.as_deref()
+    }
+
+    /// Presentation value used by grid/inspector/find. Clipboard and edit
+    /// paths must continue to use `raw_cell_value`.
+    pub fn display_cell_value(&self, row: usize, column: usize) -> Option<&str> {
+        self.rows.get(row)?.values.get(column).map(String::as_str)
+    }
+
+    pub fn timestamp_source_snapshot(&self) -> TimestampSourceSnapshot {
+        TimestampSourceSnapshot {
+            table_key: self.table_key.clone(),
+            data_types: self
+                .columns
+                .iter()
+                .map(|column| column.data_type.clone())
+                .collect(),
+            rows: self.rows.iter().map(|row| row.raw_values.clone()).collect(),
+            truncated: self.rows.iter().map(|row| row.truncated.clone()).collect(),
+        }
+    }
+
+    /// Replaces only presentation strings and find matches for the same
+    /// retained page. Returns false if a newer page has been installed.
+    pub fn install_timestamp_projection(
+        &mut self,
+        table_key: &str,
+        values: Vec<Vec<String>>,
+    ) -> bool {
+        if self.table_key != table_key
+            || values.len() != self.rows.len()
+            || values.iter().any(|row| row.len() != self.columns.len())
+        {
+            return false;
+        }
+        for (row, values) in self.rows.iter_mut().zip(values) {
+            row.values = values;
+        }
+        self.find_matches = grid_find::matches(
+            &self
+                .rows
+                .iter()
+                .map(|row| row.values.clone())
+                .collect::<Vec<_>>(),
+            &self.find_query,
+        );
+        self.find_current = 0;
+        true
+    }
+
+    /// Whether the FFI marked this cell's non-NULL value as a bounded preview.
+    pub fn cell_is_truncated(&self, row: usize, column: usize) -> bool {
+        self.rows
+            .get(row)
+            .and_then(|item| item.truncated.get(column))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Selected bounded page rows, in canonical ascending page-index order.
+    pub fn selected_row_indices(&self) -> Vec<usize> {
+        (0..self.rows.len())
+            .filter(|&index| {
+                self.row_id(index)
+                    .is_some_and(|id| self.table.is_selected(id))
+            })
+            .collect()
+    }
+
+    /// Copy all columns for selected rows in schema order using the Swift CSV
+    /// convention: SQL NULL is empty and literal `NULL` remains text. Any
+    /// truncated preview in a selected row rejects the entire export.
+    pub fn selected_rows_csv(&self) -> Result<String, ExportError> {
+        let selected = self.selected_row_indices();
+        if selected.is_empty() {
+            return Err(ExportError::EmptySelection);
+        }
+        let scope = self.export_column_scope();
+        let checked_columns = scope
+            .as_deref()
+            .map(<[usize]>::to_vec)
+            .unwrap_or_else(|| (0..self.column_count()).collect());
+        for &row in &selected {
+            if checked_columns
+                .iter()
+                .any(|&column| self.cell_is_truncated(row, column))
+            {
+                return Err(ExportError::TruncatedPreview);
+            }
+        }
+        let headers = self
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
+        let rows = self
+            .rows
+            .iter()
+            .map(|row| row.raw_values.clone())
+            .collect::<Vec<_>>();
+        clipboard_export::export_csv(&headers, &rows, &selected, scope.as_deref())
+    }
+
+    /// Export the selected bounded page rows as typed JSON in schema order.
+    /// It reads only the installed snapshot and rejects any selected preview.
+    pub fn selected_rows_json(&self) -> Result<String, ExportError> {
+        let selected = self.selected_row_indices();
+        if selected.is_empty() {
+            return Err(ExportError::EmptySelection);
+        }
+        let scope = self.export_column_scope();
+        let checked_columns = scope
+            .clone()
+            .unwrap_or_else(|| (0..self.column_count()).collect());
+        for &row in &selected {
+            if checked_columns
+                .iter()
+                .any(|&column| self.cell_is_truncated(row, column))
+            {
+                return Err(ExportError::TruncatedPreview);
+            }
+        }
+        let headers = self
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
+        let data_types = self
+            .columns
+            .iter()
+            .map(|column| column.data_type.clone())
+            .collect::<Vec<_>>();
+        let kinds = self
+            .columns
+            .iter()
+            .map(|column| column.kind)
+            .collect::<Vec<_>>();
+        let rows = self
+            .rows
+            .iter()
+            .map(|row| row.raw_values.clone())
+            .collect::<Vec<_>>();
+        clipboard_export::export_typed_json(
+            &headers,
+            &data_types,
+            &kinds,
+            &rows,
+            &selected,
+            scope.as_deref(),
+        )
+    }
+
+    /// Export selected rows using the typed serializer. `table_name` must come
+    /// from validated host context; the synthetic grid identity is never parsed.
+    pub fn selected_rows_typed(
+        &self,
+        table_name: &str,
+        format: TypedExportFormat,
+        options: &ExportOptions,
+    ) -> Result<String, ExportError> {
+        let (page, selected) = self.selected_export_snapshot(table_name)?;
+        clipboard_export::export_typed_page(&page, &selected, format, options)
+    }
+
+    /// Capture the selected rows and all serializer inputs as owned bounded data.
+    /// Workers can safely retain this value while the visible page changes.
+    pub fn selected_export_snapshot(
+        &self,
+        table_name: &str,
+    ) -> Result<(TypedExportPage, Vec<usize>), ExportError> {
+        let selected = self.selected_row_indices();
+        if selected.is_empty() {
+            return Err(ExportError::EmptySelection);
+        }
+        let columns = self
+            .columns
+            .iter()
+            .map(|column| ExportColumn {
+                name: column.name.clone(),
+                data_type: column.data_type.clone(),
+                kind: column.kind,
+                is_primary_key: column.primary_key,
+            })
+            .collect();
+        let rows = self.rows.iter().map(|row| row.raw_values.clone()).collect();
+        let truncated = self.rows.iter().map(|row| row.truncated.clone()).collect();
+        let page = TypedExportPage {
+            table: table_name.to_owned(),
+            columns,
+            rows,
+            truncated,
+        };
+        Ok((page, selected))
+    }
+
+    pub fn render_export_snapshot(
+        page: &TypedExportPage,
+        selected: &[usize],
+        format: TypedExportFormat,
+        options: &ExportOptions,
+    ) -> Result<String, ExportError> {
+        clipboard_export::export_typed_page(page, selected, format, options)
+    }
+}
+
+/// Decode one bounded FFI page away from the UI thread. If `page.columns` is
+/// absent, pass the caller's cached metadata only when it belongs to the same
+/// table and schema generation.
+/// `table_key` should be the stable profile/database/table identity.
+pub fn prepare_page(
+    table_key: impl Into<String>,
+    page: &TablePageRecord,
+    cached_columns: Option<&[TableColumnRecord]>,
+) -> Result<PreparedGridPage, GridError> {
+    prepare_page_with_timestamps(
+        table_key,
+        page,
+        cached_columns,
+        crate::settings::TimestampDisplayMode::Raw,
+        0,
+    )
+}
+
+/// Decode and format one bounded page on its caller's worker. Raw values stay
+/// untouched in `raw_values`; only the presentation projection and find index
+/// see the rendered timestamp text.
+pub fn prepare_page_with_timestamps(
+    table_key: impl Into<String>,
+    page: &TablePageRecord,
+    cached_columns: Option<&[TableColumnRecord]>,
+    timestamp_mode: crate::settings::TimestampDisplayMode,
+    now: i64,
+) -> Result<PreparedGridPage, GridError> {
+    let table_key = table_key.into();
+    if page.row_count > page.page_size || page.column_chunks.len() != page.column_count as usize {
+        return Err(GridError::InvalidPageShape);
+    }
+
+    let metadata = match &page.columns {
+        Some(columns) => columns.clone(),
+        None => cached_columns
+            .ok_or(GridError::MissingColumnMetadata)?
+            .to_vec(),
+    };
+    if metadata.len() != page.column_count as usize {
+        return Err(GridError::InvalidPageShape);
+    }
+
+    let columns: Vec<GridColumn> = metadata
+        .into_iter()
+        .enumerate()
+        .map(|(index, column)| GridColumn {
+            id: format!(
+                "{}|schema:{}|column:{}:{}",
+                table_key.len(),
+                table_key,
+                page.schema_generation,
+                column.name
+            ),
+            name: column.name.clone(),
+            data_type: column.data_type.clone(),
+            kind: page.column_chunks[index].kind,
+            primary_key: column.column_key == "PRI",
+            metadata: column,
+        })
+        .collect();
+    let row_count = page.row_count as usize;
+    let timestamp_renderer =
+        crate::timestamp_host::TimestampRenderContext::new(timestamp_mode, now);
+    let primary_keys = columns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, column)| column.primary_key.then_some(index))
+        .collect::<Vec<_>>();
+    let mut rows: Vec<GridRow> = (0..row_count)
+        .map(|row| {
+            let decoded = (0..columns.len())
+                .map(|column| decode_page_cell(page, column, row))
+                .collect::<Vec<_>>();
+            let values = decoded
+                .iter()
+                .enumerate()
+                .map(|(column, (raw, truncated))| match raw {
+                    None => "NULL".to_owned(),
+                    Some(value) => {
+                        let rendered = timestamp_renderer.render(value, &columns[column].data_type);
+                        if *truncated {
+                            format!("{rendered} …")
+                        } else {
+                            rendered
+                        }
+                    }
+                })
+                .collect::<Vec<_>>();
+            let raw_values = decoded.iter().map(|(raw, _)| raw.clone()).collect();
+            let truncated = decoded.iter().map(|(_, truncated)| *truncated).collect();
+            let nulls = decoded.iter().map(|(raw, _)| raw.is_none()).collect();
+            let id = row_identity(&table_key, page, row, &primary_keys, &columns);
+            GridRow {
+                id,
+                values,
+                raw_values,
+                truncated,
+                nulls,
+            }
+        })
+        .collect();
+    // Even inconsistent primary-key metadata must not give Rune duplicate
+    // element identities. Disambiguate every member of a duplicate group.
+    let mut identity_counts = HashMap::new();
+    for row in &rows {
+        *identity_counts.entry(row.id.clone()).or_insert(0usize) += 1;
+    }
+    for (ordinal, row) in rows.iter_mut().enumerate() {
+        if identity_counts[&row.id] > 1 {
+            row.id = format!("{}:duplicate:{}:{}", row.id, page.offset, ordinal);
+        }
+    }
+    Ok(PreparedGridPage {
+        table_key,
+        schema_generation: page.schema_generation,
+        effective_sort: page.effective_sort.as_ref().map(|sort| {
+            let direction = match sort.direction {
+                TableSortDirection::Ascending => SortDir::Ascending,
+                TableSortDirection::Descending => SortDir::Descending,
+            };
+            (sort.column.clone(), direction)
+        }),
+        columns,
+        rows,
+    })
+}
+
+/// Build the upstream Rune table over the current page. `on_sort` must issue the
+/// corresponding bounded FFI request; this adapter does not sort displayed values
+/// locally or claim that a header click has changed the database result order.
+pub fn build<S: GridStateAccess + 'static>(
+    state: &S,
+    kit: &rune_kit::Kit,
+    on_sort: impl Fn(&mut S, &str, SortDir, &mut Tx) + 'static,
+) -> El {
+    build_with_actions(state, kit, on_sort, None, None)
+}
+
+/// Build the grid with optional row navigation callbacks. These callbacks run
+/// on the app state and receive an index into the current bounded page; they
+/// should open the existing inspector/session state and must not fetch inside
+/// Rune's event callback.
+pub fn build_with_actions<S: GridStateAccess + 'static>(
+    state: &S,
+    kit: &rune_kit::Kit,
+    on_sort: impl Fn(&mut S, &str, SortDir, &mut Tx) + 'static,
+    on_select: Option<fn(&mut S, usize, &mut Tx)>,
+    on_inspect: Option<fn(&mut S, usize, &mut Tx)>,
+) -> El {
+    build_with_cell_actions(state, kit, on_sort, on_select, on_inspect, None)
+}
+
+/// Build the grid with optional row actions and exact cell activation. The cell
+/// callback receives a bounded-page row index and schema column index. Cell
+/// hover tracking leaves pointer presses on Rune's row element, preserving its
+/// existing selection semantics while routing a double press to the cell.
+pub fn build_with_cell_actions<S: GridStateAccess + 'static>(
+    state: &S,
+    kit: &rune_kit::Kit,
+    on_sort: impl Fn(&mut S, &str, SortDir, &mut Tx) + 'static,
+    on_select: Option<fn(&mut S, usize, &mut Tx)>,
+    on_inspect: Option<fn(&mut S, usize, &mut Tx)>,
+    on_cell_open: Option<fn(&mut S, usize, usize, &mut Tx)>,
+) -> El {
+    build_with_cell_menu_actions(
+        state,
+        kit,
+        on_sort,
+        on_select,
+        on_inspect,
+        on_cell_open,
+        None,
+    )
+}
+
+/// Build the grid with typed exact-cell context-menu and open dispatch.
+/// Targets identify the immutable source-page row and schema column, even
+/// when the visible page is locally sorted or filtered by find. The host owns
+/// clipboard, full-value resolution, filter mutation, and scratchpad work.
+pub fn build_with_cell_menu_actions<S: GridStateAccess + 'static>(
+    state: &S,
+    kit: &rune_kit::Kit,
+    on_sort: impl Fn(&mut S, &str, SortDir, &mut Tx) + 'static,
+    on_select: Option<fn(&mut S, usize, &mut Tx)>,
+    on_inspect: Option<fn(&mut S, usize, &mut Tx)>,
+    on_cell_open: Option<fn(&mut S, usize, usize, &mut Tx)>,
+    on_cell_intent: Option<fn(&mut S, cell_menu::CellTarget, cell_menu::CellMenuIntent, &mut Tx)>,
+) -> El {
+    build_with_header_menu_actions(
+        state,
+        kit,
+        on_sort,
+        on_select,
+        on_inspect,
+        on_cell_open,
+        on_cell_intent,
+        None,
+    )
+}
+
+/// Additive header-menu adapter. Existing grid builders retain their original menu behavior.
+pub fn build_with_header_menu_actions<S: GridStateAccess + 'static>(
+    state: &S,
+    kit: &rune_kit::Kit,
+    on_sort: impl Fn(&mut S, &str, SortDir, &mut Tx) + 'static,
+    on_select: Option<fn(&mut S, usize, &mut Tx)>,
+    on_inspect: Option<fn(&mut S, usize, &mut Tx)>,
+    on_cell_open: Option<fn(&mut S, usize, usize, &mut Tx)>,
+    on_cell_intent: Option<fn(&mut S, cell_menu::CellTarget, cell_menu::CellMenuIntent, &mut Tx)>,
+    on_header_sort: Option<fn(&mut S, &str, HeaderSortScope, SortDir, &mut Tx)>,
+) -> El {
+    build_with_header_menu_actions_and_timestamps(
+        state,
+        kit,
+        on_sort,
+        on_select,
+        on_inspect,
+        on_cell_open,
+        on_cell_intent,
+        on_header_sort,
+        None,
+        None,
+    )
+}
+
+/// Header menu adapter with optional per-column timestamp display actions.
+/// Existing grid callers keep the original header menu unless both timestamp
+/// callbacks are provided.
+pub fn build_with_header_menu_actions_and_timestamps<S: GridStateAccess + 'static>(
+    state: &S,
+    kit: &rune_kit::Kit,
+    on_sort: impl Fn(&mut S, &str, SortDir, &mut Tx) + 'static,
+    on_select: Option<fn(&mut S, usize, &mut Tx)>,
+    on_inspect: Option<fn(&mut S, usize, &mut Tx)>,
+    on_cell_open: Option<fn(&mut S, usize, usize, &mut Tx)>,
+    on_cell_intent: Option<fn(&mut S, cell_menu::CellTarget, cell_menu::CellMenuIntent, &mut Tx)>,
+    on_header_sort: Option<fn(&mut S, &str, HeaderSortScope, SortDir, &mut Tx)>,
+    on_timestamp_options: Option<fn(&S, &str) -> Option<HeaderTimestampOptions>>,
+    on_timestamp_action: Option<
+        fn(&mut S, &str, &HeaderTimestampContext, HeaderTimestampAction, &mut Tx),
+    >,
+) -> El {
+    let cell_font = kit.ty.mono.features("'tnum' 1");
+    let cell_text = kit.c.text_base;
+    let muted_text = kit.c.text_muted;
+    let find_wash = kit.c.text_accent.alpha(0.14);
+    let diff_wash = kit.c.success.fg.alpha(0.14);
+    let columns = state
+        .grid_state()
+        .columns
+        .iter()
+        .map(|column| {
+            let numeric = is_numeric_type(&column.data_type);
+            let table_column = TableColumn::new(column.id.clone(), column.name.clone())
+                .width(default_column_width(column))
+                .min(72.0)
+                .sortable();
+            if numeric {
+                table_column.align(Align::End)
+            } else {
+                table_column
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let mut table = Table::new(table_state, table_state_mut, row_count, row_id::<S>)
+        .name("Database table rows")
+        .zebra(true)
+        .cell(move |state: &S, row, column_id| {
+            let Some(value) = state.grid_state().cell(row, column_id) else {
+                return Cell::text("").muted();
+            };
+            let source_row = state
+                .grid_state()
+                .visible_source_row(row)
+                .unwrap_or(usize::MAX);
+            let is_null = state.grid_state().cell_is_null(row, column_id);
+            let column_index = state
+                .grid_state()
+                .column_indices
+                .get(column_id)
+                .copied()
+                .unwrap_or(usize::MAX);
+            let changed = state.grid_state().diff.as_ref().is_some_and(|diff| {
+                diff.changed_cell_set
+                    .contains(&crate::snapshot_diff::DiffCell {
+                        row: source_row,
+                        column: column_index,
+                    })
+            });
+            let added = state
+                .grid_state()
+                .diff
+                .as_ref()
+                .is_some_and(|diff| diff.added_rows.contains(&source_row));
+            if on_cell_open.is_some() || on_cell_intent.is_some() {
+                let Some(column) = state
+                    .grid_state()
+                    .columns
+                    .iter()
+                    .position(|column| column.id == column_id)
+                else {
+                    return Cell::text(value).mono().muted();
+                };
+                let value = value.to_owned();
+                let content = text(value.clone())
+                    .font(cell_font)
+                    .color(if is_null { muted_text } else { cell_text })
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0)
+                    .help_when_truncated(value);
+                let row_index = source_row;
+                let content = el()
+                    .w_full()
+                    .h_full()
+                    .center_y()
+                    .child(content)
+                    .on_hover_change(move |state: &mut S, inside, _| {
+                        let grid = state.grid_state_mut();
+                        if inside {
+                            grid.hovered_cell = Some((row_index, column));
+                        } else if grid.hovered_cell == Some((row_index, column)) {
+                            grid.hovered_cell = None;
+                        }
+                    });
+                let content = if changed || added {
+                    el().w_full().h_full().fill(diff_wash).child(content)
+                } else if state.grid_state().find_hit(source_row, column) {
+                    el().w_full().h_full().fill(find_wash).child(content)
+                } else {
+                    content
+                };
+                Cell::el(content)
+            } else if is_null {
+                let hit = state.grid_state().find_hit(
+                    state
+                        .grid_state()
+                        .visible_source_row(row)
+                        .unwrap_or(usize::MAX),
+                    state.grid_state().column_indices[column_id],
+                );
+                let content = text(value)
+                    .font(cell_font)
+                    .color(muted_text)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0);
+                let cell = el().w_full().h_full().center_y().child(content);
+                Cell::el(if changed || added {
+                    cell.fill(diff_wash)
+                } else if hit {
+                    cell.fill(find_wash)
+                } else {
+                    cell
+                })
+            } else {
+                let hit = state.grid_state().find_hit(
+                    state
+                        .grid_state()
+                        .visible_source_row(row)
+                        .unwrap_or(usize::MAX),
+                    state.grid_state().column_indices[column_id],
+                );
+                let content = text(value)
+                    .font(cell_font)
+                    .color(cell_text)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0);
+                let cell = el().w_full().h_full().center_y().child(content);
+                Cell::el(if changed || added {
+                    cell.fill(diff_wash)
+                } else if hit {
+                    cell.fill(find_wash)
+                } else {
+                    cell
+                })
+            }
+        })
+        .on_sort(move |state, id, direction, tx| {
+            if let Some(name) = state
+                .grid_state()
+                .columns
+                .iter()
+                .find(|column| column.id == id)
+                .map(|column| column.name.clone())
+            {
+                on_sort(state, &name, direction, tx);
+            }
+        });
+    // The header-sort adapter identifies Browse; other grid builders retain
+    // their existing header behavior (including SQL results).
+    if on_header_sort.is_some() {
+        table = table.on_header_press(|state, id, anchor, tx| {
+            let Some(column) = state.grid_state().column_indices.get(id).copied() else {
+                return false;
+            };
+            let modifiers = tx.modifiers();
+            if modifiers.cmd {
+                state.grid_state_mut().toggle_column(column);
+            } else if modifiers.shift {
+                state.grid_state_mut().extend_column(column);
+            } else {
+                let [x, y, _, height] = anchor.unwrap_or([0.0; 4]);
+                state.grid_state_mut().header_menu = Some((column, (x, y + height)));
+            }
+            true
+        });
+    }
+    if let Some(callback) = on_select {
+        table = table.on_select(move |state, id, tx| {
+            if let Some(row) = row_index_for_id(state.grid_state(), id) {
+                callback(state, row, tx);
+            }
+        });
+    }
+    let open_intent = on_cell_intent;
+    if on_cell_open.is_some() || on_inspect.is_some() || open_intent.is_some() {
+        table = table.on_open(move |state, id, tx| {
+            if let Some(row) = row_index_for_id(state.grid_state(), id) {
+                let hovered_column = cell_column_for_row(state.grid_state(), row);
+                if let Some(column) = hovered_column {
+                    if let Some(callback) = open_intent {
+                        if let Some(target) = cell_menu::target_at(state.grid_state(), row, column)
+                        {
+                            callback(state, target, cell_menu::CellMenuIntent::Open, tx);
+                        }
+                    } else if let Some(callback) = on_cell_open {
+                        callback(state, row, column, tx);
+                    }
+                } else if let Some(callback) = on_inspect {
+                    callback(state, row, tx);
+                }
+            }
+        });
+    }
+    if on_header_sort.is_some() {
+        table = table.selected_columns(state.grid_state().selected_columns.iter().filter_map(
+            |&index| {
+                state
+                    .grid_state()
+                    .columns
+                    .get(index)
+                    .map(|column| column.id.clone())
+            },
+        ));
+    }
+    for column in columns {
+        table = table.column(column);
+    }
+    let header_columns = state
+        .grid_state()
+        .columns
+        .iter()
+        .map(|column| {
+            let width = state
+                .grid_state()
+                .table_state()
+                .column_width(&column.id)
+                .unwrap_or_else(|| default_column_width(column))
+                .max(72.0);
+            (column.name.clone(), width)
+        })
+        .collect::<Vec<_>>();
+    let table =
+        table
+            .build(state, kit)
+            .on_secondary_press_local(move |state: &mut S, event, _tx| {
+                // Rune Table's header is 30 points tall and sits above the body.
+                if event.x < 0.0 {
+                    return;
+                }
+                state.grid_state_mut().header_menu = None;
+                state.grid_state_mut().cell_menu = None;
+                if !(0.0..30.0).contains(&event.y) {
+                    if let (Some(_callback), Some((row, column))) =
+                        (on_cell_intent, state.grid_state().hovered_cell)
+                    {
+                        if let Some(target) = cell_menu::target_at(state.grid_state(), row, column)
+                        {
+                            if let Some(id) = state.grid_state().row_id(row).map(str::to_owned) {
+                                if !state.grid_state().table_state().is_selected(&id) {
+                                    state.grid_state_mut().table_state_mut().select(id);
+                                }
+                            }
+                            state.grid_state_mut().cell_menu = Some((target, (event.x, event.y)));
+                        }
+                    }
+                    return;
+                }
+                let mut edge = 0.0;
+                if let Some((index, _)) =
+                    header_columns.iter().enumerate().find(|(_, (_, width))| {
+                        let inside = event.x >= edge && event.x < edge + *width;
+                        edge += *width;
+                        inside
+                    })
+                {
+                    let point = event.window();
+                    state.grid_state_mut().header_menu = Some((index, (point.x, point.y)));
+                }
+            });
+    let mut overlays = Vec::new();
+    if let Some((index, point)) = state.grid_state().header_menu {
+        if let Some(column_name) = state
+            .grid_state()
+            .columns
+            .get(index)
+            .map(|column| column.name.clone())
+        {
+            let copied_name = column_name.clone();
+            let header_sort_name = copied_name.clone();
+            let header_sort_name2 = copied_name.clone();
+            let header_sort_name3 = copied_name.clone();
+            let header_sort_name4 = copied_name.clone();
+            let header_sort_name5 = copied_name.clone();
+            let can_sort_locally = state
+                .grid_state()
+                .rows
+                .iter()
+                .all(|row| !row.truncated.get(index).copied().unwrap_or(false));
+            let database_sort = state.grid_state().database_sort.as_ref();
+            let database_ascending = state.grid_state().local_order.is_none()
+                && database_sort
+                    .is_some_and(|(name, dir)| name == &column_name && *dir == SortDir::Ascending);
+            let database_descending = state.grid_state().local_order.is_none()
+                && database_sort
+                    .is_some_and(|(name, dir)| name == &column_name && *dir == SortDir::Descending);
+            let local_ascending = state.grid_state().local_order.is_some()
+                && state.grid_state().table_state().sort()
+                    == Some((
+                        state.grid_state().columns[index].id.as_str(),
+                        SortDir::Ascending,
+                    ));
+            let local_descending = state.grid_state().local_order.is_some()
+                && state.grid_state().table_state().sort()
+                    == Some((
+                        state.grid_state().columns[index].id.as_str(),
+                        SortDir::Descending,
+                    ));
+            let timestamp_menu_item = match (on_timestamp_options, on_timestamp_action) {
+                (Some(options_callback), Some(action_callback)) => {
+                    options_callback(state, &column_name).map(|options| {
+                        let mut entries = Vec::new();
+                        for (mode, label, action) in [
+                            (
+                                crate::settings::TimestampDisplayMode::Raw,
+                                "Raw",
+                                HeaderTimestampAction::Raw,
+                            ),
+                            (
+                                crate::settings::TimestampDisplayMode::Local,
+                                "Local",
+                                HeaderTimestampAction::Local,
+                            ),
+                            (
+                                crate::settings::TimestampDisplayMode::Utc,
+                                "UTC",
+                                HeaderTimestampAction::Utc,
+                            ),
+                            (
+                                crate::settings::TimestampDisplayMode::Relative,
+                                "Relative",
+                                HeaderTimestampAction::Relative,
+                            ),
+                        ] {
+                            let column = column_name.clone();
+                            let context = options.context.clone();
+                            entries.push(MenuEntry::item(
+                                MenuItem::new(label)
+                                    .checked(options.mode == mode)
+                                    .on_select_tx(move |state: &mut S, tx| {
+                                        action_callback(state, &column, &context, action, tx);
+                                        state.grid_state_mut().header_menu = None;
+                                    }),
+                            ));
+                        }
+                        entries.push(MenuEntry::Separator);
+                        let column = column_name.clone();
+                        let context = options.context.clone();
+                        entries.push(MenuEntry::item(
+                            MenuItem::new("Use global default")
+                                .checked(options.use_global_default)
+                                .on_select_tx(move |state: &mut S, tx| {
+                                    action_callback(
+                                        state,
+                                        &column,
+                                        &context,
+                                        HeaderTimestampAction::UseGlobalDefault,
+                                        tx,
+                                    );
+                                    state.grid_state_mut().header_menu = None;
+                                }),
+                        ));
+                        let mode_label = match options.mode {
+                            crate::settings::TimestampDisplayMode::Raw => "Raw",
+                            crate::settings::TimestampDisplayMode::Local => "Local",
+                            crate::settings::TimestampDisplayMode::Utc => "UTC",
+                            crate::settings::TimestampDisplayMode::Relative => "Relative",
+                        };
+                        MenuItem::new(format!("Timestamp display ({mode_label})"))
+                            .submenu(entries, true)
+                    })
+                }
+                _ => None,
+            };
+            let mut header_menu = Menu::new("grid-column-header")
+                .trigger(el())
+                .open(true)
+                .min_width(248.0)
+                .at(point.0, point.1)
+                .item(
+                    MenuItem::new("Sort Database Ascending")
+                        .checked(database_ascending)
+                        .disabled(on_header_sort.is_none())
+                        .on_select_tx(move |state: &mut S, tx| {
+                            if let Some(callback) = on_header_sort {
+                                callback(
+                                    state,
+                                    &header_sort_name,
+                                    HeaderSortScope::Database,
+                                    SortDir::Ascending,
+                                    tx,
+                                );
+                            }
+                            state.grid_state_mut().header_menu = None;
+                        }),
+                )
+                .item(
+                    MenuItem::new("Sort Database Descending")
+                        .checked(database_descending)
+                        .disabled(on_header_sort.is_none())
+                        .on_select_tx(move |state: &mut S, tx| {
+                            if let Some(callback) = on_header_sort {
+                                callback(
+                                    state,
+                                    &header_sort_name2,
+                                    HeaderSortScope::Database,
+                                    SortDir::Descending,
+                                    tx,
+                                );
+                            }
+                            state.grid_state_mut().header_menu = None;
+                        }),
+                )
+                .separator()
+                .item(
+                    MenuItem::new("Sort Current Page Ascending")
+                        .checked(local_ascending)
+                        .disabled(!can_sort_locally || on_header_sort.is_none())
+                        .on_select_tx(move |state: &mut S, tx| {
+                            if let Some(callback) = on_header_sort {
+                                callback(
+                                    state,
+                                    &header_sort_name3,
+                                    HeaderSortScope::CurrentPage,
+                                    SortDir::Ascending,
+                                    tx,
+                                );
+                            }
+                            state.grid_state_mut().header_menu = None;
+                        }),
+                )
+                .item(
+                    MenuItem::new("Sort Current Page Descending")
+                        .checked(local_descending)
+                        .disabled(!can_sort_locally || on_header_sort.is_none())
+                        .on_select_tx(move |state: &mut S, tx| {
+                            if let Some(callback) = on_header_sort {
+                                callback(
+                                    state,
+                                    &header_sort_name4,
+                                    HeaderSortScope::CurrentPage,
+                                    SortDir::Descending,
+                                    tx,
+                                );
+                            }
+                            state.grid_state_mut().header_menu = None;
+                        }),
+                )
+                .separator()
+                .item(
+                    MenuItem::new("Clear Sort")
+                        .disabled(on_header_sort.is_none())
+                        .on_select_tx(move |state: &mut S, tx| {
+                            if let Some(callback) = on_header_sort {
+                                callback(
+                                    state,
+                                    &header_sort_name5,
+                                    HeaderSortScope::Clear,
+                                    SortDir::Ascending,
+                                    tx,
+                                );
+                            }
+                            state.grid_state_mut().header_menu = None;
+                        }),
+                )
+                .separator()
+                .item(
+                    MenuItem::new("Select Column")
+                        .checked(state.grid_state().selected_columns.contains(&index))
+                        .on_select_tx(move |state: &mut S, _tx| {
+                            state.grid_state_mut().select_column(index);
+                            state.grid_state_mut().header_menu = None;
+                        }),
+                )
+                .item(
+                    MenuItem::new("Clear Column Selection")
+                        .disabled(state.grid_state().selected_column().is_none())
+                        .on_select_tx(|state: &mut S, _tx| {
+                            state.grid_state_mut().clear_column_selection();
+                            state.grid_state_mut().header_menu = None;
+                        }),
+                );
+            if let Some(timestamp_menu_item) = timestamp_menu_item {
+                header_menu = header_menu
+                    .separator()
+                    .item(timestamp_menu_item)
+                    .separator();
+            }
+            header_menu
+                .item(
+                    MenuItem::new("Copy Column Name").on_select_tx(move |state: &mut S, tx| {
+                        tx.copy(copied_name.clone());
+                        state.grid_state_mut().header_menu = None;
+                    }),
+                )
+                .on_close(|state: &mut S| state.grid_state_mut().header_menu = None)
+                .build(kit, &mut overlays);
+        }
+    }
+    if let Some((target, point)) = state.grid_state().cell_menu.clone() {
+        if let Some(callback) = on_cell_intent {
+            let mut menu = Menu::new("grid-cell-menu")
+                .trigger(el())
+                .open(true)
+                .at(point.0, point.1);
+            for action in cell_menu::actions_for_target(&target) {
+                let item_target = target.clone();
+                menu = menu.item(MenuItem::new(action.label()).on_select_tx(
+                    move |state: &mut S, tx| {
+                        callback(state, item_target.clone(), action, tx);
+                        state.grid_state_mut().cell_menu = None;
+                    },
+                ));
+            }
+            menu.on_close(|state: &mut S| state.grid_state_mut().cell_menu = None)
+                .build(kit, &mut overlays);
+        }
+    }
+    // Keep the mounted Table itself as the normal root: callers assign its
+    // semantic focus key (for example browse-grid). A permanent overlay wrapper
+    // would take that key away from the focusable grid and break focused copy.
+    if overlays.is_empty() {
+        table
+    } else {
+        root(table, overlays)
+    }
+}
+
+fn cell_column_for_row(grid: &GridState, row: usize) -> Option<usize> {
+    grid.hovered_cell
+        .filter(|(hovered_row, column)| *hovered_row == row && *column < grid.column_count())
+        .map(|(_, column)| column)
+}
+
+fn row_index_for_id(grid: &GridState, id: &str) -> Option<usize> {
+    (0..grid.rows.len()).find(|&row| grid.row_id(row) == Some(id))
+}
+
+fn table_state<S: GridStateAccess>(state: &S) -> &TableState {
+    state.grid_state().table_state()
+}
+
+fn table_state_mut<S: GridStateAccess>(state: &mut S) -> &mut TableState {
+    state.grid_state_mut().table_state_mut()
+}
+
+fn row_count<S: GridStateAccess>(state: &S) -> usize {
+    state.grid_state().visible_row_count()
+}
+
+fn row_id<'a, S: GridStateAccess>(state: &'a S, index: usize) -> Cow<'a, str> {
+    Cow::Borrowed(
+        state
+            .grid_state()
+            .visible_row_identity_at(index)
+            .unwrap_or_default(),
+    )
+}
+
+fn is_numeric_type(data_type: &str) -> bool {
+    let name = data_type.to_ascii_lowercase();
+    [
+        "int", "decimal", "numeric", "float", "double", "real", "bit",
+    ]
+    .iter()
+    .any(|needle| name.contains(needle))
+}
+
+fn default_column_width(column: &GridColumn) -> f32 {
+    let numeric = is_numeric_type(&column.data_type);
+    let id_like = column.name.eq_ignore_ascii_case("id") || column.name.ends_with("_id");
+    let timestamp_like = ["timestamp", "datetime", "date", "time"]
+        .iter()
+        .any(|needle| column.data_type.to_ascii_lowercase().contains(needle));
+    if id_like && numeric {
+        92.0
+    } else if timestamp_like {
+        190.0
+    } else if numeric {
+        120.0
+    } else {
+        220.0
+    }
+}
+
+fn row_identity(
+    table_key: &str,
+    page: &TablePageRecord,
+    row: usize,
+    primary_keys: &[usize],
+    columns: &[GridColumn],
+) -> String {
+    let mut hasher = DefaultHasher::new();
+    table_key.hash(&mut hasher);
+    page.schema_generation.hash(&mut hasher);
+    if primary_keys.is_empty() {
+        page.offset.hash(&mut hasher);
+        row.hash(&mut hasher);
+        format!("{table_key}:row:{:016x}", hasher.finish())
+    } else {
+        if primary_keys.iter().any(|&index| {
+            let Some(chunk) = page.column_chunks.get(index) else {
+                return true;
+            };
+            let slot = (0..row)
+                .filter(|&previous| !bitmap_bit(&chunk.null_bitmap, previous))
+                .count();
+            bitmap_bit(&chunk.null_bitmap, row) || bitmap_bit(&chunk.truncated_bitmap, slot)
+        }) {
+            // A NULL or previewed primary-key component cannot identify a full
+            // row. Stay unique within this bounded page without hashing other
+            // cell values.
+            page.offset.hash(&mut hasher);
+            row.hash(&mut hasher);
+            return format!("{table_key}:row:{:016x}", hasher.finish());
+        }
+        for index in primary_keys {
+            columns[*index].id.hash(&mut hasher);
+            if let Some(chunk) = page.column_chunks.get(*index) {
+                hash_chunk_value(chunk, row, &mut hasher);
+            }
+        }
+        format!("{table_key}:pk:{:016x}", hasher.finish())
+    }
+}
+
+fn bitmap_bit(bitmap: &[u8], bit: usize) -> bool {
+    bitmap
+        .get(bit / 8)
+        .is_some_and(|byte| byte & (1 << (bit % 8)) != 0)
+}
+
+/// Decode one columnar page cell to a raw optional value and truncation flag.
+/// The display projection adds `"NULL"` and `" …"` separately.
+fn decode_page_cell(page: &TablePageRecord, column: usize, row: usize) -> (Option<String>, bool) {
+    let Some(chunk) = page.column_chunks.get(column) else {
+        return (Some(String::new()), false);
+    };
+    if bitmap_bit(&chunk.null_bitmap, row) || chunk.kind == ColumnKind::Null {
+        return (None, false);
+    }
+    let slot = (0..row)
+        .filter(|&previous| !bitmap_bit(&chunk.null_bitmap, previous))
+        .count();
+    let value = match chunk.kind {
+        ColumnKind::Null => return (None, false),
+        ColumnKind::Boolean => chunk.int64_values.get(slot).map(|value| {
+            if *value == 0 {
+                "0".to_owned()
+            } else {
+                "1".to_owned()
+            }
+        }),
+        ColumnKind::SignedInteger => chunk.int64_values.get(slot).map(ToString::to_string),
+        ColumnKind::UnsignedInteger => chunk
+            .int64_values
+            .get(slot)
+            .map(|value| (*value as u64).to_string()),
+        ColumnKind::FloatingPoint => chunk.float64_values.get(slot).map(ToString::to_string),
+        ColumnKind::Decimal
+        | ColumnKind::Text
+        | ColumnKind::Date
+        | ColumnKind::DateTime
+        | ColumnKind::Time
+        | ColumnKind::Json => chunk.string_values.get(slot).cloned(),
+        ColumnKind::Bytes => chunk.binary_values.get(slot).map(|bytes| {
+            let mut value = String::with_capacity(2 + bytes.len() * 2);
+            value.push_str("0x");
+            for byte in bytes {
+                value.push_str(&format!("{byte:02x}"));
+            }
+            value
+        }),
+    };
+    let truncated = bitmap_bit(&chunk.truncated_bitmap, slot);
+    (Some(value.unwrap_or_default()), truncated)
+}
+
+fn hash_chunk_value(chunk: &ColumnChunk, row: usize, hasher: &mut DefaultHasher) {
+    let is_null = chunk
+        .null_bitmap
+        .get(row / 8)
+        .is_some_and(|byte| byte & (1 << (row % 8)) != 0);
+    is_null.hash(hasher);
+    if is_null || chunk.kind == ColumnKind::Null {
+        return;
+    }
+    let index = (0..row)
+        .filter(|previous| {
+            chunk
+                .null_bitmap
+                .get(previous / 8)
+                .map_or(true, |byte| byte & (1 << (previous % 8)) == 0)
+        })
+        .count();
+    if let Some(value) = chunk.string_values.get(index) {
+        0_u8.hash(hasher);
+        value.hash(hasher);
+    } else if let Some(value) = chunk.int64_values.get(index) {
+        1_u8.hash(hasher);
+        value.hash(hasher);
+    } else if let Some(value) = chunk.float64_values.get(index) {
+        2_u8.hash(hasher);
+        value.to_bits().hash(hasher);
+    } else if let Some(value) = chunk.binary_values.get(index) {
+        3_u8.hash(hasher);
+        value.hash(hasher);
+    } else {
+        255_u8.hash(hasher);
+        row.hash(hasher);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use my_dbms_ffi::{ColumnChunk, ColumnKind, TableSortInput};
+
+    fn page(values: &[i64]) -> TablePageRecord {
+        TablePageRecord {
+            columns: Some(vec![TableColumnRecord {
+                name: "id".into(),
+                data_type: "bigint".into(),
+                nullable: false,
+                column_key: "PRI".into(),
+                is_auto_increment: false,
+            }]),
+            column_chunks: vec![ColumnChunk {
+                kind: ColumnKind::SignedInteger,
+                null_bitmap: vec![],
+                int64_values: values.to_vec(),
+                float64_values: vec![],
+                string_values: vec![],
+                binary_values: vec![],
+                truncated_bitmap: vec![],
+            }],
+            offset: 0,
+            page_size: 25,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: values.len() as u32,
+            column_count: 1,
+            schema_generation: 7,
+            effective_sort: None,
+        }
+    }
+
+    fn text_page(values: &[Option<&str>], truncated: &[u8], offset: u64) -> TablePageRecord {
+        let mut null_bitmap = vec![0_u8; values.len().div_ceil(8)];
+        let mut string_values = Vec::new();
+        for (row, value) in values.iter().enumerate() {
+            match value {
+                Some(value) => string_values.push((*value).to_owned()),
+                None => null_bitmap[row / 8] |= 1 << (row % 8),
+            }
+        }
+        TablePageRecord {
+            columns: Some(vec![TableColumnRecord {
+                name: "note".into(),
+                data_type: "text".into(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            }]),
+            column_chunks: vec![ColumnChunk {
+                kind: ColumnKind::Text,
+                null_bitmap,
+                int64_values: vec![],
+                float64_values: vec![],
+                string_values,
+                binary_values: vec![],
+                truncated_bitmap: truncated.to_vec(),
+            }],
+            offset,
+            page_size: 25,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: values.len() as u32,
+            column_count: 1,
+            schema_generation: 7,
+            effective_sort: None,
+        }
+    }
+
+    #[test]
+    fn local_sort_source_decodes_bytes_and_rejects_malformed_hex() {
+        let source = LocalSortSource {
+            table_key: "profile/db/blob_table".into(),
+            column: 0,
+            column_name: "payload".into(),
+            column_type: "blob".into(),
+            direction: Direction::Ascending,
+            kinds: vec![ColumnKind::Bytes],
+            rows: vec![
+                vec![(Some("0x0200".into()), false)],
+                vec![(Some("0x01ff".into()), false)],
+            ],
+        };
+        assert_eq!(
+            prepare_local_sort(source),
+            Some((
+                "profile/db/blob_table".into(),
+                "payload".into(),
+                SortDir::Ascending,
+                vec![1, 0],
+            ))
+        );
+
+        let malformed = LocalSortSource {
+            table_key: "profile/db/blob_table".into(),
+            column: 0,
+            column_name: "payload".into(),
+            column_type: "blob".into(),
+            direction: Direction::Ascending,
+            kinds: vec![ColumnKind::Bytes],
+            rows: vec![vec![(Some("0x0g".into()), false)]],
+        };
+        assert!(prepare_local_sort(malformed).is_none());
+    }
+
+    #[test]
+    fn timestamp_mode_changes_display_and_find_but_keeps_raw_copy_value() {
+        let mut page = text_page(&[Some("2024-01-02 03:04:05")], &[], 0);
+        page.columns.as_mut().unwrap()[0].name = "created_at".into();
+        page.columns.as_mut().unwrap()[0].data_type = "datetime".into();
+        let prepared = prepare_page_with_timestamps(
+            "profile/db/events",
+            &page,
+            None,
+            crate::settings::TimestampDisplayMode::Relative,
+            1_704_164_645,
+        )
+        .unwrap();
+        let mut grid = GridState::default();
+        grid.install_page(prepared);
+        assert_eq!(grid.display_cell_value(0, 0), Some("in 0 sec."));
+        assert_eq!(grid.raw_cell_value(0, 0), Some("2024-01-02 03:04:05"));
+        grid.set_find_query("in 0 sec.".into());
+        assert_eq!(grid.find_count(), 1);
+
+        let raw = prepare_page_with_timestamps(
+            "profile/db/events",
+            &page,
+            None,
+            crate::settings::TimestampDisplayMode::Raw,
+            1_704_164_645,
+        )
+        .unwrap();
+        grid.install_page(raw);
+        assert_eq!(grid.display_cell_value(0, 0), Some("2024-01-02 03:04:05"));
+        assert_eq!(grid.raw_cell_value(0, 0), Some("2024-01-02 03:04:05"));
+    }
+
+    #[test]
+    fn primary_key_row_identity_survives_page_reordering() {
+        let mut state = GridState::default();
+        state.install_page(prepare_page("profile/db/table", &page(&[11, 29]), None).unwrap());
+        let first = state.row_id(0).unwrap().to_owned();
+        let second = state.row_id(1).unwrap().to_owned();
+        let column_id = state.columns[0].id.clone();
+        state
+            .table_state_mut()
+            .set_column_width(column_id.clone(), 240.0);
+        state.table_state_mut().select(first.clone());
+
+        state.install_page(prepare_page("profile/db/table", &page(&[29, 11]), None).unwrap());
+        assert_eq!(state.row_id(0), Some(second.as_str()));
+        assert_eq!(state.row_id(1), Some(first.as_str()));
+        assert!(state.table_state().is_selected(&first));
+        assert_eq!(state.table_state().column_width(&column_id), Some(240.0));
+    }
+
+    #[test]
+    fn duplicate_primary_keys_have_distinct_page_scoped_identities() {
+        let mut state = GridState::default();
+        state.install_page(prepare_page("profile/db/table", &page(&[11, 11, 29]), None).unwrap());
+        assert_ne!(state.row_id(0), state.row_id(1));
+        let first = state.row_id(0).unwrap().to_owned();
+        state.table_state_mut().select(first);
+        assert!(!state.table_state().is_selected(state.row_id(1).unwrap()));
+        let mut next = page(&[11, 11, 29]);
+        next.offset = 25;
+        let next = prepare_page("profile/db/table", &next, None).unwrap();
+        assert_ne!(state.row_id(0), Some(next.rows[0].id.as_str()));
+    }
+
+    #[test]
+    fn switching_tables_resets_selection_and_column_widths() {
+        let mut state = GridState::default();
+        state.install_page(prepare_page("profile/db/first", &page(&[11]), None).unwrap());
+        let old_row = state.row_identity_at(0).unwrap().to_owned();
+        let old_column = state.column_identity_at(0).unwrap().to_owned();
+        state.table_state_mut().select(old_row.clone());
+        state
+            .table_state_mut()
+            .set_column_width(old_column.clone(), 240.0);
+
+        state.install_page(prepare_page("profile/db/second", &page(&[11]), None).unwrap());
+
+        assert_eq!(state.table_state().selected_len(), 0);
+        assert_eq!(state.table_state().column_width(&old_column), None);
+        assert_ne!(state.row_identity_at(0), Some(old_row.as_str()));
+    }
+
+    #[test]
+    fn display_null_and_truncation_markers_never_enter_raw_export_values() {
+        let mut state = GridState::default();
+        let page = text_page(&[None, Some("NULL"), Some("preview")], &[0b0000_0010], 0);
+        state.install_page(prepare_page("profile/db/table", &page, None).unwrap());
+        let column_id = state.columns[0].id.clone();
+
+        assert_eq!(state.cell(0, &column_id), Some("NULL"));
+        assert!(state.cell_is_null(0, &column_id));
+        assert_eq!(state.raw_cell_value(0, 0), None);
+        assert!(!state.cell_is_truncated(0, 0));
+        assert_eq!(state.cell(1, &column_id), Some("NULL"));
+        assert!(!state.cell_is_null(1, &column_id));
+        assert_eq!(state.raw_cell_value(1, 0), Some("NULL"));
+        assert_eq!(state.cell(2, &column_id), Some("preview …"));
+        assert_eq!(state.raw_cell_value(2, 0), Some("preview"));
+        assert!(state.cell_is_truncated(2, 0));
+    }
+
+    #[test]
+    fn selected_csv_uses_schema_order_and_rejects_truncated_preview() {
+        let mut state = GridState::default();
+        let page = text_page(&[None, Some("NULL"), Some("preview")], &[0b0000_0010], 0);
+        state.install_page(prepare_page("profile/db/table", &page, None).unwrap());
+        let null_row = state.row_identity_at(0).unwrap().to_owned();
+        state.table_state_mut().select(null_row);
+        assert_eq!(state.selected_rows_csv().unwrap(), "note\r\n\r\n");
+        let second = state.row_identity_at(1).unwrap().to_owned();
+        state.table_state_mut().select(second);
+        assert_eq!(state.selected_row_indices(), vec![1]);
+        assert_eq!(state.selected_rows_csv().unwrap(), "note\r\nNULL\r\n");
+        assert_eq!(state.selected_rows_json().unwrap(), r#"[{"note":"NULL"}]"#);
+
+        let truncated = state.row_identity_at(2).unwrap().to_owned();
+        state.table_state_mut().select(truncated);
+        assert_eq!(
+            state.selected_rows_csv().unwrap_err(),
+            ExportError::TruncatedPreview
+        );
+        assert_eq!(
+            state.selected_rows_json().unwrap_err(),
+            ExportError::TruncatedPreview
+        );
+    }
+
+    #[test]
+    fn find_lens_maps_noncontiguous_visible_rows_to_source_for_copy_and_activation() {
+        let mut state = GridState::default();
+        let page = text_page(
+            &[Some("skip"), Some("HIT one"), Some("skip"), Some("hit two")],
+            &[0],
+            0,
+        );
+        state.install_page(prepare_page("profile/db/table", &page, None).unwrap());
+        let source_one = state.row_identity_at(1).unwrap().to_owned();
+        state.set_find_query(" hit ".into());
+        assert_eq!(state.visible_row_count(), 2);
+        assert_eq!(state.visible_row_identity_at(0), Some(source_one.as_str()));
+        assert_eq!(row_index_for_id(&state, &source_one), Some(1));
+        assert_eq!(state.cell(0, &state.columns[0].id), Some("HIT one"));
+        assert_eq!(state.selected_row_indices(), Vec::<usize>::new());
+
+        state.find_next();
+        assert_eq!(state.selected_row_indices(), vec![3]);
+        assert_eq!(state.selected_rows_csv().unwrap(), "note\r\nhit two\r\n");
+        state.find_next();
+        assert_eq!(state.selected_row_indices(), vec![1]);
+        state.find_next(); // wrap to second match
+        assert_eq!(state.selected_row_indices(), vec![3]);
+        assert_eq!(state.find_count_text(), "2 of 2");
+        state.find_previous();
+        assert_eq!(state.selected_row_indices(), vec![1]);
+        assert_eq!(state.find_count_text(), "1 of 2");
+
+        state.set_find_query(String::new());
+        assert_eq!(state.visible_row_count(), 4);
+        assert_eq!(state.selected_row_indices(), vec![1]);
+        assert_eq!(state.raw_cell_value(1, 0), Some("HIT one"));
+    }
+
+    #[test]
+    fn typed_export_uses_filtered_source_row_and_explicit_quoted_table() {
+        let mut state = GridState::default();
+        let page = text_page(
+            &[
+                Some("skip"),
+                Some("hit O'Reilly"),
+                Some("skip"),
+                Some("hit second"),
+            ],
+            &[0],
+            0,
+        );
+        state.install_page(prepare_page("opaque/context/key", &page, None).unwrap());
+        state.set_find_query("hit".into());
+        state.find_next();
+        assert_eq!(state.selected_row_indices(), vec![3]);
+        assert_eq!(
+            state
+                .selected_rows_typed(
+                    "user`events",
+                    TypedExportFormat::JsonLines,
+                    &ExportOptions::default()
+                )
+                .unwrap(),
+            "{\"note\":\"hit second\"}\n"
+        );
+        state.find_previous();
+        assert_eq!(state.selected_row_indices(), vec![1]);
+        assert_eq!(
+            state
+                .selected_rows_typed(
+                    "user`events",
+                    TypedExportFormat::InsertSql,
+                    &ExportOptions::default()
+                )
+                .unwrap(),
+            "INSERT INTO `user``events` (`note`) VALUES\n('hit O''Reilly');\n"
+        );
+    }
+
+    #[test]
+    fn typed_export_preserves_null_types_and_options() {
+        let mut state = GridState::default();
+        state.install_page(prepare_page("context", &page(&[11]), None).unwrap());
+        let id = state.row_id(0).unwrap().to_owned();
+        state.table_state_mut().select(id);
+        assert_eq!(
+            state
+                .selected_rows_typed(
+                    "records",
+                    TypedExportFormat::Json,
+                    &ExportOptions::default()
+                )
+                .unwrap(),
+            r#"[{"id":11}]"#
+        );
+        let mut options = ExportOptions::default();
+        options.include_column_headers = false;
+        assert_eq!(
+            state
+                .selected_rows_typed("records", TypedExportFormat::Csv, &options)
+                .unwrap(),
+            "11\r\n"
+        );
+        options.include_primary_key = false;
+        assert_eq!(
+            state
+                .selected_rows_typed("records", TypedExportFormat::InsertSql, &options)
+                .unwrap_err(),
+            ExportError::NoColumns
+        );
+        options.include_primary_key = true;
+        options.column_scope = Some(vec![99]);
+        assert!(state
+            .selected_rows_typed("records", TypedExportFormat::Json, &options)
+            .is_err());
+
+        state.install_page(
+            prepare_page("text", &text_page(&[None, Some("NULL")], &[0], 0), None).unwrap(),
+        );
+        for (index, expected) in [(0, r#"[{"note":null}]"#), (1, r#"[{"note":"NULL"}]"#)] {
+            let id = state.row_id(index).unwrap().to_owned();
+            state.table_state_mut().select(id);
+            assert_eq!(
+                state
+                    .selected_rows_typed(
+                        "records",
+                        TypedExportFormat::Json,
+                        &ExportOptions::default()
+                    )
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn typed_export_refuses_empty_truncated_and_malformed_snapshots() {
+        let mut state = GridState::default();
+        assert_eq!(
+            state
+                .selected_rows_typed(
+                    "records",
+                    TypedExportFormat::Json,
+                    &ExportOptions::default()
+                )
+                .unwrap_err(),
+            ExportError::EmptySelection
+        );
+        state.install_page(
+            prepare_page("text", &text_page(&[Some("preview")], &[1], 0), None).unwrap(),
+        );
+        let id = state.row_id(0).unwrap().to_owned();
+        state.table_state_mut().select(id);
+        assert_eq!(
+            state
+                .selected_rows_typed(
+                    "records",
+                    TypedExportFormat::InsertSql,
+                    &ExportOptions::default()
+                )
+                .unwrap_err(),
+            ExportError::TruncatedPreview
+        );
+        state.rows[0].truncated.clear();
+        assert_eq!(
+            state
+                .selected_rows_typed(
+                    "records",
+                    TypedExportFormat::Json,
+                    &ExportOptions::default()
+                )
+                .unwrap_err(),
+            ExportError::InvalidSnapshot
+        );
+    }
+
+    #[test]
+    fn immutable_selected_export_capture_survives_visible_page_change() {
+        let mut state = GridState::default();
+        state.install_page(
+            prepare_page(
+                "profile/db/table",
+                &text_page(&[Some("captured")], &[0], 0),
+                None,
+            )
+            .unwrap(),
+        );
+        let row = state.row_identity_at(0).unwrap().to_owned();
+        state.table_state_mut().select(row);
+        let (page, selected) = state.selected_export_snapshot("records").unwrap();
+        state.install_page(
+            prepare_page(
+                "profile/db/table",
+                &text_page(&[Some("replacement")], &[0], 25),
+                None,
+            )
+            .unwrap(),
+        );
+        let content = GridState::render_export_snapshot(
+            &page,
+            &selected,
+            TypedExportFormat::Json,
+            &ExportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(content, r#"[{"note":"captured"}]"#);
+    }
+
+    #[test]
+    fn selected_json_exports_typed_numeric_snapshot_values() {
+        let mut state = GridState::default();
+        state.install_page(prepare_page("profile/db/table", &page(&[11, 29]), None).unwrap());
+        let row_id = state.row_identity_at(0).unwrap().to_owned();
+        state.table_state_mut().select(row_id);
+        assert_eq!(state.selected_rows_json().unwrap(), r#"[{"id":11}]"#);
+    }
+
+    #[test]
+    fn selected_json_uses_actual_chunk_kind_when_metadata_disagrees() {
+        let mut typed_page = page(&[1]);
+        typed_page.columns.as_mut().unwrap()[0].data_type = "text".into();
+        typed_page.column_chunks[0].kind = ColumnKind::Boolean;
+        let mut state = GridState::default();
+        state.install_page(prepare_page("profile/db/table", &typed_page, None).unwrap());
+        let row_id = state.row_identity_at(0).unwrap().to_owned();
+        state.table_state_mut().select(row_id);
+        assert_eq!(state.selected_rows_json().unwrap(), r#"[{"id":true}]"#);
+    }
+
+    #[test]
+    fn inspector_preserves_null_type_and_truncation_state() {
+        let mut state = GridState::default();
+        let page = text_page(&[None, Some("partial")], &[0b0000_0001], 0);
+        state.install_page(prepare_page("profile/db/table", &page, None).unwrap());
+        let null_cell = inspector::inspect_row(&state, 0).unwrap().cells.remove(0);
+        let preview = inspector::inspect_row(&state, 1).unwrap().cells.remove(0);
+        assert_eq!(null_cell.value, None);
+        assert_eq!(null_cell.data_type, "text");
+        assert!(!null_cell.truncated);
+        assert_eq!(preview.value.as_deref(), Some("partial"));
+        assert!(preview.truncated);
+    }
+
+    #[test]
+    fn no_primary_key_row_identity_uses_page_and_ordinal_not_cell_contents() {
+        let first = prepare_page(
+            "profile/db/table",
+            &text_page(&[Some("before")], &[], 25),
+            None,
+        )
+        .unwrap();
+        let second = prepare_page(
+            "profile/db/table",
+            &text_page(&[Some("after")], &[], 25),
+            None,
+        )
+        .unwrap();
+        assert_eq!(first.rows[0].id, second.rows[0].id);
+        let other_page = prepare_page(
+            "profile/db/table",
+            &text_page(&[Some("before")], &[], 50),
+            None,
+        )
+        .unwrap();
+        assert_ne!(first.rows[0].id, other_page.rows[0].id);
+    }
+
+    #[test]
+    fn column_ids_include_table_and_schema_generation() {
+        let page = page(&[7]);
+        let first = prepare_page("profile/db/first", &page, None).unwrap();
+        let other_table = prepare_page("profile/db/second", &page, None).unwrap();
+        let mut other_generation_page = page.clone();
+        other_generation_page.schema_generation += 1;
+        let other_generation =
+            prepare_page("profile/db/first", &other_generation_page, None).unwrap();
+        assert_ne!(first.columns[0].id, other_table.columns[0].id);
+        assert_ne!(first.columns[0].id, other_generation.columns[0].id);
+    }
+
+    #[test]
+    fn page_adapter_rejects_rows_above_reported_page_bound() {
+        let mut malformed = page(&[11]);
+        malformed.page_size = 0;
+        assert_eq!(
+            prepare_page("profile/db/table", &malformed, None).err(),
+            Some(GridError::InvalidPageShape)
+        );
+    }
+
+    #[test]
+    fn schema_generation_change_resets_stale_selection_sort_and_width_state() {
+        let mut first_page = page(&[11, 29]);
+        first_page.effective_sort = Some(TableSortInput {
+            column: "id".into(),
+            direction: TableSortDirection::Descending,
+        });
+        let mut state = GridState::default();
+        state.install_page(prepare_page("profile/db/table", &first_page, None).unwrap());
+        let old_column = state.column_identity_at(0).unwrap().to_owned();
+        let selected = state.row_identity_at(0).unwrap().to_owned();
+        state
+            .table_state_mut()
+            .set_column_width(old_column.clone(), 240.0);
+        state.table_state_mut().select(selected.clone());
+        assert_eq!(
+            state.table_state().sort(),
+            Some((old_column.as_str(), SortDir::Descending))
+        );
+
+        let mut changed_schema = first_page;
+        changed_schema.schema_generation += 1;
+        changed_schema.effective_sort = None;
+        state.install_page(prepare_page("profile/db/table", &changed_schema, None).unwrap());
+
+        assert_eq!(state.table_state().selected_len(), 0);
+        assert_eq!(state.table_state().cursor(), None);
+        assert_eq!(state.table_state().sort(), None);
+        assert_eq!(state.table_state().column_width(&old_column), None);
+        assert_ne!(state.column_identity_at(0), Some(old_column.as_str()));
+    }
+
+    #[test]
+    fn page_chunk_types_decode_without_coercing_decimal_or_binary_values() {
+        let columns = [
+            ("enabled", "boolean"),
+            ("large_unsigned", "bigint unsigned"),
+            ("ratio", "double"),
+            ("amount", "decimal(10,2)"),
+            ("created_on", "date"),
+            ("payload", "blob"),
+            ("details", "json"),
+        ]
+        .into_iter()
+        .map(|(name, data_type)| TableColumnRecord {
+            name: name.into(),
+            data_type: data_type.into(),
+            nullable: false,
+            column_key: String::new(),
+            is_auto_increment: false,
+        })
+        .collect();
+        let chunk =
+            |kind, int64_values, float64_values, string_values, binary_values| ColumnChunk {
+                kind,
+                null_bitmap: vec![],
+                int64_values,
+                float64_values,
+                string_values,
+                binary_values,
+                truncated_bitmap: vec![],
+            };
+        let page = TablePageRecord {
+            columns: Some(columns),
+            column_chunks: vec![
+                chunk(ColumnKind::Boolean, vec![1], vec![], vec![], vec![]),
+                chunk(
+                    ColumnKind::UnsignedInteger,
+                    vec![i64::MIN],
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+                chunk(
+                    ColumnKind::FloatingPoint,
+                    vec![],
+                    vec![1.25],
+                    vec![],
+                    vec![],
+                ),
+                chunk(
+                    ColumnKind::Decimal,
+                    vec![],
+                    vec![],
+                    vec!["001.20".into()],
+                    vec![],
+                ),
+                chunk(
+                    ColumnKind::Date,
+                    vec![],
+                    vec![],
+                    vec!["2026-11-07".into()],
+                    vec![],
+                ),
+                chunk(
+                    ColumnKind::Bytes,
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![vec![0, 255]],
+                ),
+                chunk(
+                    ColumnKind::Json,
+                    vec![],
+                    vec![],
+                    vec![r#"{"x":1}"#.into()],
+                    vec![],
+                ),
+            ],
+            offset: 0,
+            page_size: 25,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 1,
+            column_count: 7,
+            schema_generation: 7,
+            effective_sort: None,
+        };
+
+        let mut state = GridState::default();
+        state.install_page(prepare_page("profile/db/table", &page, None).unwrap());
+
+        assert_eq!(state.raw_cell_value(0, 0), Some("1"));
+        assert_eq!(state.raw_cell_value(0, 1), Some("9223372036854775808"));
+        assert_eq!(state.raw_cell_value(0, 2), Some("1.25"));
+        assert_eq!(state.raw_cell_value(0, 3), Some("001.20"));
+        assert_eq!(state.raw_cell_value(0, 4), Some("2026-11-07"));
+        assert_eq!(state.raw_cell_value(0, 5), Some("0x00ff"));
+        assert_eq!(state.raw_cell_value(0, 6), Some(r#"{"x":1}"#));
+    }
+
+    struct CellActivationState {
+        grid: GridState,
+        opened: Vec<(usize, usize)>,
+        header_sorts: Vec<(String, HeaderSortScope, SortDir)>,
+    }
+
+    impl GridStateAccess for CellActivationState {
+        fn grid_state(&self) -> &GridState {
+            &self.grid
+        }
+
+        fn grid_state_mut(&mut self) -> &mut GridState {
+            &mut self.grid
+        }
+    }
+
+    fn record_open(state: &mut CellActivationState, row: usize, column: usize, _: &mut Tx) {
+        state.opened.push((row, column));
+    }
+
+    fn record_header_sort(
+        state: &mut CellActivationState,
+        column: &str,
+        scope: HeaderSortScope,
+        direction: SortDir,
+        _: &mut Tx,
+    ) {
+        state
+            .header_sorts
+            .push((column.to_owned(), scope, direction));
+    }
+
+    #[derive(Default)]
+    struct TimestampHeaderState {
+        grid: GridState,
+        actions: Vec<(String, HeaderTimestampContext, HeaderTimestampAction)>,
+    }
+
+    impl GridStateAccess for TimestampHeaderState {
+        fn grid_state(&self) -> &GridState {
+            &self.grid
+        }
+
+        fn grid_state_mut(&mut self) -> &mut GridState {
+            &mut self.grid
+        }
+    }
+
+    fn timestamp_header_options(
+        state: &TimestampHeaderState,
+        column: &str,
+    ) -> Option<HeaderTimestampOptions> {
+        let metadata = state
+            .grid
+            .column_metadata()
+            .into_iter()
+            .find(|metadata| metadata.name == column)?;
+        crate::timestamp_host::is_timestamp_type(&metadata.data_type).then_some(
+            HeaderTimestampOptions {
+                mode: crate::settings::TimestampDisplayMode::Utc,
+                use_global_default: false,
+                context: HeaderTimestampContext {
+                    profile_id: "profile-a".into(),
+                    database: "tenant-a".into(),
+                    table: "events".into(),
+                    tab_id: "tab-a".into(),
+                    page_generation: 5,
+                    schema_generation: 7,
+                },
+            },
+        )
+    }
+
+    fn record_timestamp_header_action(
+        state: &mut TimestampHeaderState,
+        column: &str,
+        context: &HeaderTimestampContext,
+        action: HeaderTimestampAction,
+        _: &mut Tx,
+    ) {
+        state
+            .actions
+            .push((column.to_owned(), context.clone(), action));
+    }
+
+    fn timestamp_header_view(
+        state: &TimestampHeaderState,
+        cx: &mut rune::Cx<TimestampHeaderState>,
+    ) -> El {
+        let kit = rune_theme_opencode::kit(cx.system_dark());
+        build_with_header_menu_actions_and_timestamps(
+            state,
+            &kit,
+            |_, _, _, _| {},
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(timestamp_header_options),
+            Some(record_timestamp_header_action),
+        )
+    }
+
+    fn activation_view(state: &CellActivationState, cx: &mut rune::Cx<CellActivationState>) -> El {
+        let kit = rune_theme_opencode::kit(cx.system_dark());
+        build_with_header_menu_actions(
+            state,
+            &kit,
+            |_, _, _, _| {},
+            None,
+            None,
+            Some(record_open),
+            None,
+            Some(record_header_sort),
+        )
+    }
+
+    struct CellMenuState {
+        grid: GridState,
+        intents: Vec<(cell_menu::CellTarget, cell_menu::CellMenuIntent)>,
+    }
+
+    impl GridStateAccess for CellMenuState {
+        fn grid_state(&self) -> &GridState {
+            &self.grid
+        }
+
+        fn grid_state_mut(&mut self) -> &mut GridState {
+            &mut self.grid
+        }
+    }
+
+    fn record_cell_intent(
+        state: &mut CellMenuState,
+        target: cell_menu::CellTarget,
+        intent: cell_menu::CellMenuIntent,
+        _: &mut Tx,
+    ) {
+        state.intents.push((target, intent));
+    }
+
+    fn cell_menu_view(state: &CellMenuState, cx: &mut rune::Cx<CellMenuState>) -> El {
+        let kit = rune_theme_opencode::kit(cx.system_dark());
+        build_with_cell_menu_actions(
+            state,
+            &kit,
+            |_, _, _, _| {},
+            None,
+            None,
+            None,
+            Some(record_cell_intent),
+        )
+    }
+
+    fn open_cell_menu(
+        runtime: &mut rune::Runtime<CellMenuState>,
+        column_id: &str,
+    ) -> Vec<rune::ElementInfo> {
+        runtime.frame(0.0);
+        let cell = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| element.role == "gridcell" && element.path.contains(column_id))
+            .max_by(|left, right| left.rect[1].total_cmp(&right.rect[1]))
+            .expect("cell exists in requested schema column");
+        let point = (cell.rect[0] + 20.0, cell.rect[1] + cell.rect[3] / 2.0);
+        runtime.pointer_move(point.0, point.1);
+        runtime.frame(1.0 / 120.0);
+        runtime.secondary_down(point.0, point.1);
+        runtime.frame(1.0 / 120.0);
+        runtime.secondary_up(point.0, point.1);
+        runtime.frame(1.0 / 120.0);
+        runtime.elements()
+    }
+
+    fn choose_menu_item(runtime: &mut rune::Runtime<CellMenuState>, label: &str) {
+        let item = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.role == "menuitem" && element.label.as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("menu item {label:?} is mounted"));
+        let point = (item.rect[0] + 30.0, item.rect[1] + item.rect[3] / 2.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 120.0);
+    }
+
+    fn activation_page() -> TablePageRecord {
+        TablePageRecord {
+            columns: Some(vec![
+                TableColumnRecord {
+                    name: "id".into(),
+                    data_type: "bigint".into(),
+                    nullable: false,
+                    column_key: "PRI".into(),
+                    is_auto_increment: false,
+                },
+                TableColumnRecord {
+                    name: "note".into(),
+                    data_type: "text".into(),
+                    nullable: true,
+                    column_key: String::new(),
+                    is_auto_increment: false,
+                },
+            ]),
+            column_chunks: vec![
+                ColumnChunk {
+                    kind: ColumnKind::SignedInteger,
+                    null_bitmap: vec![],
+                    int64_values: vec![11, 29],
+                    float64_values: vec![],
+                    string_values: vec![],
+                    binary_values: vec![],
+                    truncated_bitmap: vec![],
+                },
+                ColumnChunk {
+                    kind: ColumnKind::Text,
+                    null_bitmap: vec![],
+                    int64_values: vec![],
+                    float64_values: vec![],
+                    string_values: vec!["first row".into(), "second row".into()],
+                    binary_values: vec![],
+                    truncated_bitmap: vec![],
+                },
+            ],
+            offset: 0,
+            page_size: 25,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 2,
+            column_count: 2,
+            schema_generation: 7,
+            effective_sort: None,
+        }
+    }
+
+    #[test]
+    fn column_scope_toggle_range_and_reset_keep_schema_order() {
+        let mut fixture = activation_page();
+        let mut third_column = fixture.columns.as_ref().unwrap()[1].clone();
+        third_column.name = "third".into();
+        fixture.columns.as_mut().unwrap().push(third_column);
+        fixture.column_chunks.push(fixture.column_chunks[1].clone());
+        fixture.column_count = 3;
+        let mut state = GridState::default();
+        state.install_page(prepare_page("profile/db/table", &fixture, None).unwrap());
+        state.toggle_column(2);
+        state.toggle_column(0);
+        assert_eq!(state.export_column_scope(), Some(vec![0, 2]));
+        state.extend_column(2);
+        assert_eq!(state.export_column_scope(), Some(vec![0, 1, 2]));
+        state.extend_column(1);
+        assert_eq!(state.export_column_scope(), Some(vec![0, 1]));
+        state.toggle_column(0);
+        assert_eq!(state.export_column_scope(), Some(vec![1]));
+        state.select_column(2);
+        assert_eq!(state.export_column_scope(), Some(vec![2]));
+        state.install_page(prepare_page("profile/db/table", &fixture, None).unwrap());
+        assert_eq!(state.export_column_scope(), Some(vec![2]));
+        fixture.schema_generation += 1;
+        state.install_page(prepare_page("profile/db/table", &fixture, None).unwrap());
+        assert_eq!(state.export_column_scope(), None);
+        state.extend_column(1);
+        assert_eq!(state.export_column_scope(), Some(vec![1]));
+        state.install_page(prepare_page("profile/db/other", &fixture, None).unwrap());
+        assert_eq!(state.export_column_scope(), None);
+    }
+
+    #[test]
+    fn multi_column_copy_uses_source_row_and_preserves_null_and_types() {
+        let mut fixture = activation_page();
+        fixture.column_chunks[1].null_bitmap = vec![0b10];
+        fixture.column_chunks[1].string_values = vec!["first row".into()];
+        let mut state = GridState::default();
+        state.install_page(prepare_page("profile/db/table", &fixture, None).unwrap());
+        state.install_local_sort_result(Some((
+            "profile/db/table".into(),
+            "id".into(),
+            SortDir::Descending,
+            vec![1, 0],
+        )));
+        let row = state.row_identity_at(1).unwrap().to_owned();
+        state.table_state_mut().select(row);
+        state.toggle_column(1);
+        state.toggle_column(0);
+        assert_eq!(state.export_column_scope(), Some(vec![0, 1]));
+        assert_eq!(state.selected_rows_csv().unwrap(), "id,note\r\n29,\r\n");
+        assert_eq!(
+            state.selected_rows_json().unwrap(),
+            r#"[{"id":29,"note":null}]"#
+        );
+        state.toggle_column(1);
+        assert_eq!(state.selected_rows_json().unwrap(), r#"[{"id":29}]"#);
+    }
+
+    #[test]
+    fn cell_activation_uses_double_press_source_row_and_non_first_column() {
+        let mut state = CellActivationState {
+            grid: GridState::default(),
+            opened: Vec::new(),
+            header_sorts: Vec::new(),
+        };
+        state
+            .grid
+            .install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+        let column_id = state.grid.column_identity_at(1).unwrap().to_owned();
+        let mut runtime = rune::Runtime::new(
+            state,
+            activation_view,
+            (900.0, 300.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+
+        let cell = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| element.role == "gridcell" && element.path.contains(&column_id))
+            .max_by(|left, right| left.rect[1].total_cmp(&right.rect[1]))
+            .expect("second row's non-first grid cell is rendered");
+        let (x, y) = (cell.rect[0] + 20.0, cell.rect[1] + cell.rect[3] / 2.0);
+
+        runtime.pointer_move(x, y);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_down(x, y);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 120.0);
+        assert!(
+            runtime.state.opened.is_empty(),
+            "single click must not activate a cell"
+        );
+        assert_eq!(runtime.state.grid.selected_row_indices(), [1]);
+
+        for _ in 0..12 {
+            runtime.frame(1.0 / 120.0);
+        }
+        runtime.pointer_down(x, y);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 120.0);
+        assert_eq!(runtime.state.opened, [(1, 1)]);
+        assert_eq!(runtime.state.grid.selected_row_indices(), [1]);
+        assert_eq!(runtime.state.grid.raw_cell_value(1, 1), Some("second row"));
+    }
+
+    #[test]
+    fn secondary_click_non_first_column_dispatches_exact_typed_target() {
+        let mut state = CellMenuState {
+            grid: GridState::default(),
+            intents: Vec::new(),
+        };
+        state
+            .grid
+            .install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+        let column_id = state.grid.column_identity_at(1).unwrap().to_owned();
+        let mut runtime = rune::Runtime::new(
+            state,
+            cell_menu_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        let elements = open_cell_menu(&mut runtime, &column_id);
+        assert!(elements.iter().any(|element| {
+            element.role == "menuitem" && element.label.as_deref() == Some("Copy as filter clause")
+        }));
+        choose_menu_item(&mut runtime, "Copy as filter clause");
+        let (target, intent) = &runtime.state.intents[0];
+        assert_eq!(*intent, cell_menu::CellMenuIntent::CopyFilterClause);
+        assert_eq!(target.source_row, 1);
+        assert_eq!(target.schema_column, 1);
+        assert_eq!(target.column_identity, column_id);
+        assert_eq!(target.column_name, "note");
+        assert_eq!(
+            target.value,
+            cell_menu::CellValue::Complete("second row".into())
+        );
+        assert_eq!(runtime.state.grid.selected_row_indices(), [1]);
+    }
+
+    #[test]
+    fn secondary_click_target_maps_through_local_sort_and_find() {
+        let mut state = CellMenuState {
+            grid: GridState::default(),
+            intents: Vec::new(),
+        };
+        state
+            .grid
+            .install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+        state.grid.set_local_sort_enabled(true);
+        assert!(state.grid.apply_local_sort("id", SortDir::Descending));
+        state.grid.set_find_query("second".into());
+        let column_id = state.grid.column_identity_at(1).unwrap().to_owned();
+        let mut runtime = rune::Runtime::new(
+            state,
+            cell_menu_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        open_cell_menu(&mut runtime, &column_id);
+        choose_menu_item(&mut runtime, "Filter = this value");
+        let (target, intent) = &runtime.state.intents[0];
+        assert_eq!(target.source_row, 1);
+        assert_eq!(target.schema_column, 1);
+        assert_eq!(
+            target.value,
+            cell_menu::CellValue::Complete("second row".into())
+        );
+        assert_eq!(
+            *intent,
+            cell_menu::CellMenuIntent::Filter(crate::filter_editor::FilterOperator::Equal)
+        );
+    }
+
+    #[test]
+    fn exact_cell_double_click_dispatches_open_intent_with_source_target() {
+        let mut state = CellMenuState {
+            grid: GridState::default(),
+            intents: Vec::new(),
+        };
+        state
+            .grid
+            .install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+        let column_id = state.grid.column_identity_at(1).unwrap().to_owned();
+        let mut runtime = rune::Runtime::new(
+            state,
+            cell_menu_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        let cell = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| element.role == "gridcell" && element.path.contains(&column_id))
+            .max_by(|left, right| left.rect[1].total_cmp(&right.rect[1]))
+            .expect("second row in the non-first column is mounted");
+        let point = (cell.rect[0] + 20.0, cell.rect[1] + cell.rect[3] / 2.0);
+        runtime.pointer_move(point.0, point.1);
+        runtime.frame(1.0 / 120.0);
+        for _ in 0..12 {
+            runtime.frame(1.0 / 120.0);
+        }
+        runtime.pointer_down(point.0, point.1);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 120.0);
+
+        let (target, intent) = &runtime.state.intents[0];
+        assert_eq!(*intent, cell_menu::CellMenuIntent::Open);
+        assert_eq!((target.source_row, target.schema_column), (1, 1));
+        assert_eq!(
+            target.value,
+            cell_menu::CellValue::Complete("second row".into())
+        );
+    }
+
+    #[test]
+    fn cell_menu_targets_keep_null_and_text_null_distinct_and_drop_truncated_preview() {
+        let mut grid = GridState::default();
+        grid.install_page(
+            prepare_page(
+                "profile/db/table",
+                &text_page(&[None, Some("NULL"), Some("partial")], &[0b0000_0010], 0),
+                None,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            cell_menu::target_at(&grid, 0, 0).unwrap().value,
+            cell_menu::CellValue::Null
+        );
+        assert_eq!(
+            cell_menu::target_at(&grid, 1, 0).unwrap().value,
+            cell_menu::CellValue::Complete("NULL".into())
+        );
+        let target = cell_menu::target_at(&grid, 2, 0).unwrap();
+        assert_eq!(target.value, cell_menu::CellValue::Truncated);
+        assert!(cell_menu::actions_for_target(&target)
+            .contains(&cell_menu::CellMenuIntent::CopyFilterClause));
+    }
+
+    #[test]
+    fn truncated_menu_dispatches_resolution_intent_without_preview() {
+        let mut page = activation_page();
+        page.column_chunks[1].truncated_bitmap = vec![0b0000_0010];
+        let mut state = CellMenuState {
+            grid: GridState::default(),
+            intents: Vec::new(),
+        };
+        state
+            .grid
+            .install_page(prepare_page("profile/db/table", &page, None).unwrap());
+        let column_id = state.grid.column_identity_at(1).unwrap().to_owned();
+        let mut runtime = rune::Runtime::new(
+            state,
+            cell_menu_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        open_cell_menu(&mut runtime, &column_id);
+        choose_menu_item(&mut runtime, "Copy as filter clause");
+        let (target, intent) = &runtime.state.intents[0];
+        assert_eq!(*intent, cell_menu::CellMenuIntent::CopyFilterClause);
+        assert_eq!(target.source_row, 1);
+        assert_eq!(target.value, cell_menu::CellValue::Truncated);
+    }
+
+    #[test]
+    fn grid_keeps_its_semantic_focus_key_when_no_overlay_is_open() {
+        let mut state = CellMenuState {
+            grid: GridState::default(),
+            intents: Vec::new(),
+        };
+        state
+            .grid
+            .install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+        let mut runtime = rune::Runtime::new(
+            state,
+            |state, cx| cell_menu_view(state, cx).key("browse-grid"),
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        assert!(runtime.elements().iter().any(|element| {
+            element.role == "grid" && element.key.as_deref() == Some("browse-grid")
+        }));
+    }
+
+    #[test]
+    fn mounted_cell_menu_renders_png_and_accessibility_tree_at_shell_sizes() {
+        use rune::tooling::{headless, Args};
+
+        let output =
+            std::env::temp_dir().join(format!("mydbms-grid-cell-menu-{}", std::process::id()));
+        std::fs::create_dir_all(&output).unwrap();
+        for (width, height) in [(900u32, 620u32), (1280, 800)] {
+            let png = output.join(format!("{width}x{height}.png"));
+            let tree = output.join(format!("{width}x{height}.json"));
+            let args = Args::parse_from(
+                [
+                    "--snap".into(),
+                    png.to_string_lossy().into_owned(),
+                    "--tree".into(),
+                    tree.to_string_lossy().into_owned(),
+                    "--size".into(),
+                    format!("{width}x{height}"),
+                    "--scale".into(),
+                    "1".into(),
+                    "--theme".into(),
+                    "dark".into(),
+                ]
+                .into(),
+            );
+            let spec = rune::AppSpec::new(
+                "Database cell menu",
+                (width as f32, height as f32),
+                || {
+                    let mut state = CellMenuState {
+                        grid: GridState::default(),
+                        intents: Vec::new(),
+                    };
+                    state.grid.install_page(
+                        prepare_page("profile/db/table", &activation_page(), None).unwrap(),
+                    );
+                    let target = cell_menu::target_at(&state.grid, 1, 1).unwrap();
+                    state.grid.cell_menu = Some((target, (180.0, 120.0)));
+                    state
+                },
+                cell_menu_view,
+            );
+            headless(rune::App::new(spec).windowless(), args);
+            let image = std::fs::read(&png).expect("cell-menu PNG");
+            assert_eq!(&image[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(u32::from_be_bytes(image[16..20].try_into().unwrap()), width);
+            assert_eq!(
+                u32::from_be_bytes(image[20..24].try_into().unwrap()),
+                height
+            );
+            let tree = std::fs::read_to_string(tree).expect("cell-menu element tree");
+            assert!(tree.contains("Copy as filter clause"), "{tree}");
+            assert!(tree.contains("Add to scratchpad"), "{tree}");
+        }
+    }
+
+    #[test]
+    fn mounted_header_menu_renders_png_and_accessibility_tree_at_shell_sizes() {
+        use rune::tooling::{headless, Args};
+
+        let output = std::env::temp_dir().join(format!(
+            "mydbms-grid-timestamp-header-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&output).unwrap();
+        for (width, height) in [(900u32, 620u32), (1280, 800)] {
+            let png = output.join(format!("{width}x{height}.png"));
+            let tree = output.join(format!("{width}x{height}.json"));
+            let args = Args::parse_from(
+                [
+                    "--snap".into(),
+                    png.to_string_lossy().into_owned(),
+                    "--tree".into(),
+                    tree.to_string_lossy().into_owned(),
+                    "--size".into(),
+                    format!("{width}x{height}"),
+                    "--scale".into(),
+                    "1".into(),
+                    "--theme".into(),
+                    "dark".into(),
+                ]
+                .into(),
+            );
+            let spec = rune::AppSpec::new(
+                "Timestamp column menu",
+                (width as f32, height as f32),
+                || {
+                    let mut page = activation_page();
+                    page.columns.as_mut().unwrap()[1].data_type = "DATETIME".into();
+                    let mut state = TimestampHeaderState {
+                        grid: GridState::default(),
+                        actions: Vec::new(),
+                    };
+                    state
+                        .grid
+                        .install_page(prepare_page("profile/db/table", &page, None).unwrap());
+                    state.grid.header_menu = Some((1, (180.0, 70.0)));
+                    state
+                },
+                timestamp_header_view,
+            );
+            headless(rune::App::new(spec).windowless(), args);
+            let image = std::fs::read(&png).expect("header-menu PNG");
+            assert_eq!(&image[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(u32::from_be_bytes(image[16..20].try_into().unwrap()), width);
+            assert_eq!(
+                u32::from_be_bytes(image[20..24].try_into().unwrap()),
+                height
+            );
+            let tree = std::fs::read_to_string(tree).expect("header-menu accessibility tree");
+            assert!(tree.contains("Sort Database Ascending"), "{tree}");
+            assert!(tree.contains("Sort Current Page Descending"), "{tree}");
+            assert!(tree.contains("Select Column"), "{tree}");
+            assert!(tree.contains("Copy Column Name"), "{tree}");
+            assert!(tree.contains("Timestamp display (UTC)"), "{tree}");
+            assert!(tree.contains("Use global default"), "{tree}");
+        }
+    }
+
+    #[test]
+    fn header_context_menu_copies_the_exact_clicked_non_first_column_name() {
+        let mut state = CellActivationState {
+            grid: GridState::default(),
+            opened: Vec::new(),
+            header_sorts: Vec::new(),
+        };
+        state
+            .grid
+            .install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+        let exact_name = "résumé`quoted";
+        state.grid.columns[1].name = exact_name.to_owned();
+        let first_id = state.grid.column_identity_at(0).unwrap().to_owned();
+        let column_id = state.grid.column_identity_at(1).unwrap().to_owned();
+        state
+            .grid
+            .table
+            .set_sort(first_id.clone(), SortDir::Ascending);
+        state.grid.table.set_column_width(first_id.clone(), 245.0);
+        state.grid.table.set_column_width(column_id.clone(), 287.0);
+        let mut runtime = rune::Runtime::new(
+            state,
+            activation_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        runtime.frame(0.0);
+
+        let header = runtime
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.role == "columnheader" && element.key.as_deref() == Some(&column_id)
+            })
+            .expect("second column header is mounted");
+        let (hx, hy) = (header.rect[0] + 40.0, header.rect[1] + header.rect[3] / 2.0);
+        runtime.secondary_down(hx, hy);
+        runtime.secondary_up(hx, hy);
+        runtime.frame(1.0 / 120.0);
+
+        assert!(
+            runtime.elements().iter().any(|element| {
+                element.role == "menuitem" && element.label.as_deref() == Some("Copy Column Name")
+            }),
+            "the actual header context menu is mounted"
+        );
+        assert_eq!(
+            runtime.state.grid.table.sort(),
+            Some((first_id.as_str(), SortDir::Ascending))
+        );
+        assert_eq!(
+            runtime.state.grid.table.column_width(&column_id),
+            Some(287.0)
+        );
+
+        let item = runtime
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.role == "menuitem" && element.label.as_deref() == Some("Copy Column Name")
+            })
+            .expect("copy action is in the mounted menu");
+        let (x, y) = (item.rect[0] + 30.0, item.rect[1] + item.rect[3] / 2.0);
+        runtime.pointer_down(x, y);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 120.0);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some(exact_name)
+        );
+        assert_eq!(
+            runtime.state.grid.table.sort(),
+            Some((first_id.as_str(), SortDir::Ascending))
+        );
+        assert_eq!(
+            runtime.state.grid.table.column_width(&column_id),
+            Some(287.0)
+        );
+    }
+
+    #[test]
+    fn mounted_selected_column_tints_header_and_cells() {
+        let mut state = CellActivationState {
+            grid: GridState::default(),
+            opened: Vec::new(),
+            header_sorts: Vec::new(),
+        };
+        state
+            .grid
+            .install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+        let ids: Vec<_> = (0..2)
+            .map(|i| state.grid.column_identity_at(i).unwrap().to_owned())
+            .collect();
+        let mut runtime = rune::Runtime::new(
+            state,
+            activation_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        runtime.frame(1.0);
+        let fills = |runtime: &rune::Runtime<CellActivationState>| {
+            let elements = runtime.elements();
+            let find = |role, id: &str| {
+                elements
+                    .iter()
+                    .find(|e| e.role == role && e.key.as_deref() == Some(id) && !e.exiting)
+                    .unwrap()
+                    .fill
+            };
+            (
+                find("columnheader", &ids[0]),
+                find("columnheader", &ids[1]),
+                find("gridcell", &ids[0]),
+                find("gridcell", &ids[1]),
+            )
+        };
+        let before = fills(&runtime);
+        runtime.update(|state, _| state.grid.toggle_column(1));
+        runtime.frame(1.0);
+        runtime.frame(1.0);
+        let after = fills(&runtime);
+        assert_ne!(before.1, after.1);
+        assert_ne!(before.3, after.3);
+        assert_eq!(before.0, after.0);
+        assert_eq!(before.2, after.2);
+    }
+
+    #[test]
+    fn selected_columns_render_at_shell_sizes() {
+        use rune::tooling::{headless, Args};
+        let output =
+            std::env::temp_dir().join(format!("mydbms-grid-selection-{}", std::process::id()));
+        std::fs::create_dir_all(&output).unwrap();
+        for (width, height) in [(900u32, 620u32), (1280, 800)] {
+            let png = output.join(format!("{width}x{height}.png"));
+            let tree = output.join(format!("{width}x{height}.json"));
+            let args = Args::parse_from(
+                [
+                    "--snap".into(),
+                    png.to_string_lossy().into_owned(),
+                    "--tree".into(),
+                    tree.to_string_lossy().into_owned(),
+                    "--size".into(),
+                    format!("{width}x{height}"),
+                    "--scale".into(),
+                    "1".into(),
+                    "--theme".into(),
+                    "dark".into(),
+                ]
+                .into(),
+            );
+            let spec = rune::AppSpec::new(
+                "Selected columns",
+                (width as f32, height as f32),
+                || {
+                    let mut state = CellActivationState {
+                        grid: GridState::default(),
+                        opened: Vec::new(),
+                        header_sorts: Vec::new(),
+                    };
+                    state.grid.install_page(
+                        prepare_page("profile/db/table", &activation_page(), None).unwrap(),
+                    );
+                    state.grid.toggle_column(1);
+                    state
+                },
+                activation_view,
+            );
+            headless(rune::App::new(spec).windowless(), args);
+            let image = std::fs::read(&png).unwrap();
+            assert_eq!(&image[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(u32::from_be_bytes(image[16..20].try_into().unwrap()), width);
+            assert_eq!(
+                u32::from_be_bytes(image[20..24].try_into().unwrap()),
+                height
+            );
+            let tree = std::fs::read_to_string(tree).unwrap();
+            assert!(
+                tree.contains("columnheader")
+                    && tree.contains("note")
+                    && tree.contains("first row"),
+                "{tree}"
+            );
+        }
+        eprintln!("selected-column render artifacts: {}", output.display());
+    }
+
+    #[test]
+    fn mounted_header_modifier_gestures_keep_sort_and_stable_anchor() {
+        let mut fixture = activation_page();
+        let mut third = fixture.columns.as_ref().unwrap()[1].clone();
+        third.name = "third".into();
+        fixture.columns.as_mut().unwrap().push(third);
+        fixture.column_chunks.push(fixture.column_chunks[1].clone());
+        fixture.column_count = 3;
+        let mut state = CellActivationState {
+            grid: GridState::default(),
+            opened: Vec::new(),
+            header_sorts: Vec::new(),
+        };
+        state
+            .grid
+            .install_page(prepare_page("profile/db/table", &fixture, None).unwrap());
+        let ids: Vec<_> = (0..3)
+            .map(|i| state.grid.column_identity_at(i).unwrap().to_owned())
+            .collect();
+        let mut runtime = rune::Runtime::new(
+            state,
+            activation_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        fn click(runtime: &mut rune::Runtime<CellActivationState>, id: &str, mods: rune::Mods) {
+            runtime.physical_input(rune::PhysicalInput::Modifiers(mods));
+            let header = runtime
+                .elements()
+                .into_iter()
+                .find(|e| e.role == "columnheader" && e.key.as_deref() == Some(id))
+                .unwrap();
+            let (x, y) = (header.rect[0] + 30.0, header.rect[1] + header.rect[3] / 2.0);
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(1.0 / 120.0);
+        }
+        let cmd = rune::Mods {
+            cmd: true,
+            ..Default::default()
+        };
+        let shift = rune::Mods {
+            shift: true,
+            ..Default::default()
+        };
+        click(&mut runtime, &ids[0], cmd);
+        click(
+            &mut runtime,
+            &ids[2],
+            rune::Mods {
+                cmd: true,
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(runtime.state.grid.export_column_scope(), Some(vec![0, 2]));
+        click(&mut runtime, &ids[1], shift);
+        assert_eq!(runtime.state.grid.export_column_scope(), Some(vec![1, 2]));
+        click(&mut runtime, &ids[0], shift);
+        assert_eq!(
+            runtime.state.grid.export_column_scope(),
+            Some(vec![0, 1, 2])
+        );
+        assert!(runtime.state.grid.table_state().sort().is_none());
+        click(&mut runtime, &ids[0], rune::Mods::default());
+        assert!(runtime.state.grid.table_state().sort().is_none());
+        assert_eq!(runtime.state.grid.header_menu, Some((0, (0.0, 30.0))));
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.label.as_deref() == Some("Sort Database Ascending")));
+        let sort = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.label.as_deref() == Some("Sort Database Ascending"))
+            .unwrap();
+        let (x, y) = (sort.rect[0] + 30.0, sort.rect[1] + sort.rect[3] / 2.0);
+        runtime.pointer_down(x, y);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 120.0);
+        assert_eq!(
+            runtime.state.header_sorts,
+            vec![(
+                "id".to_owned(),
+                HeaderSortScope::Database,
+                SortDir::Ascending
+            )]
+        );
+        assert_eq!(
+            runtime.state.grid.export_column_scope(),
+            Some(vec![0, 1, 2])
+        );
+    }
+
+    #[test]
+    fn legacy_grid_plain_header_click_still_sorts() {
+        fn legacy_view(state: &CellActivationState, cx: &mut rune::Cx<CellActivationState>) -> El {
+            let kit = rune_theme_opencode::kit(cx.system_dark());
+            build_with_cell_actions(
+                state,
+                &kit,
+                |state, name, direction, _| {
+                    state.header_sorts.push((
+                        name.to_owned(),
+                        HeaderSortScope::Database,
+                        direction,
+                    ));
+                },
+                None,
+                None,
+                None,
+            )
+        }
+        let mut state = CellActivationState {
+            grid: GridState::default(),
+            opened: Vec::new(),
+            header_sorts: Vec::new(),
+        };
+        state
+            .grid
+            .install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+        let id = state.grid.column_identity_at(1).unwrap().to_owned();
+        let mut runtime = rune::Runtime::new(
+            state,
+            legacy_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        let header = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "columnheader" && e.key.as_deref() == Some(&id))
+            .unwrap();
+        let (x, y) = (header.rect[0] + 30.0, header.rect[1] + header.rect[3] / 2.0);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 120.0);
+        assert_eq!(
+            runtime.state.header_sorts,
+            vec![(
+                "note".to_owned(),
+                HeaderSortScope::Database,
+                SortDir::Ascending
+            )]
+        );
+        assert!(runtime.state.grid.header_menu.is_none());
+    }
+
+    #[test]
+    fn mounted_header_menu_selects_and_clears_column_scope_for_selected_row_copy() {
+        let mut state = CellActivationState {
+            grid: GridState::default(),
+            opened: Vec::new(),
+            header_sorts: Vec::new(),
+        };
+        state
+            .grid
+            .install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+        let column_id = state.grid.column_identity_at(1).unwrap().to_owned();
+        let mut runtime = rune::Runtime::new(
+            state,
+            activation_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        let header = runtime
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.role == "columnheader" && element.key.as_deref() == Some(&column_id)
+            })
+            .unwrap();
+        let (hx, hy) = (header.rect[0] + 40.0, header.rect[1] + header.rect[3] / 2.0);
+        runtime.secondary_down(hx, hy);
+        runtime.secondary_up(hx, hy);
+        runtime.frame(1.0 / 120.0);
+        let select = runtime
+            .elements()
+            .into_iter()
+            .find(|element| {
+                (element.role == "menuitem" || element.role == "menuitemcheckbox")
+                    && element.label.as_deref() == Some("Select Column")
+            })
+            .expect("Select Column action");
+        let (x, y) = (select.rect[0] + 30.0, select.rect[1] + select.rect[3] / 2.0);
+        runtime.pointer_down(x, y);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 120.0);
+        assert_eq!(runtime.state.grid.selected_column(), Some(1));
+        assert_eq!(runtime.state.grid.export_column_scope(), Some(vec![1]));
+        let row = runtime.state.grid.row_identity_at(0).unwrap().to_owned();
+        runtime.state.grid.table_state_mut().select(row);
+        assert!(runtime
+            .state
+            .grid
+            .selected_rows_csv()
+            .unwrap()
+            .starts_with("note\r\n"));
+
+        let mut clear_state = CellActivationState {
+            grid: GridState::default(),
+            opened: Vec::new(),
+            header_sorts: Vec::new(),
+        };
+        clear_state
+            .grid
+            .install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+        clear_state.grid.select_column(1);
+        let mut clear_runtime = rune::Runtime::new(
+            clear_state,
+            activation_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        clear_runtime.frame(0.0);
+        let header = clear_runtime
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.role == "columnheader" && element.key.as_deref() == Some(&column_id)
+            })
+            .unwrap();
+        let (hx, hy) = (header.rect[0] + 40.0, header.rect[1] + header.rect[3] / 2.0);
+        clear_runtime.secondary_down(hx, hy);
+        clear_runtime.secondary_up(hx, hy);
+        clear_runtime.frame(1.0 / 120.0);
+        let clear = clear_runtime
+            .elements()
+            .into_iter()
+            .find(|element| {
+                (element.role == "menuitem" || element.role == "menuitemcheckbox")
+                    && element.label.as_deref() == Some("Clear Column Selection")
+            })
+            .expect("Clear Column Selection action");
+        let (x, y) = (clear.rect[0] + 30.0, clear.rect[1] + clear.rect[3] / 2.0);
+        clear_runtime.pointer_down(x, y);
+        clear_runtime.frame(1.0 / 120.0);
+        clear_runtime.pointer_up(x, y);
+        clear_runtime.frame(1.0 / 120.0);
+        assert_eq!(clear_runtime.state.grid.selected_column(), None);
+    }
+
+    #[test]
+    fn mounted_header_menu_dispatches_each_sort_scope_and_direction() {
+        for (label, scope, direction) in [
+            (
+                "Sort Database Ascending",
+                HeaderSortScope::Database,
+                SortDir::Ascending,
+            ),
+            (
+                "Sort Database Descending",
+                HeaderSortScope::Database,
+                SortDir::Descending,
+            ),
+            (
+                "Sort Current Page Ascending",
+                HeaderSortScope::CurrentPage,
+                SortDir::Ascending,
+            ),
+            (
+                "Sort Current Page Descending",
+                HeaderSortScope::CurrentPage,
+                SortDir::Descending,
+            ),
+            ("Clear Sort", HeaderSortScope::Clear, SortDir::Ascending),
+        ] {
+            let mut state = CellActivationState {
+                grid: GridState::default(),
+                opened: Vec::new(),
+                header_sorts: Vec::new(),
+            };
+            state
+                .grid
+                .install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+            let column_id = state.grid.column_identity_at(1).unwrap().to_owned();
+            state
+                .grid
+                .table
+                .set_column_width(state.grid.column_identity_at(0).unwrap().to_owned(), 245.0);
+            state.grid.table.set_column_width(column_id.clone(), 287.0);
+            let mut runtime = rune::Runtime::new(
+                state,
+                activation_view,
+                (900.0, 620.0),
+                rune::Env::new(false, 1.0),
+            );
+            runtime.frame(0.0);
+            let header = runtime
+                .elements()
+                .into_iter()
+                .find(|element| {
+                    element.role == "columnheader" && element.key.as_deref() == Some(&column_id)
+                })
+                .unwrap();
+            let (hx, hy) = (header.rect[0] + 40.0, header.rect[1] + header.rect[3] / 2.0);
+            runtime.secondary_down(hx, hy);
+            runtime.secondary_up(hx, hy);
+            runtime.frame(1.0 / 120.0);
+            let sort = runtime
+                .elements()
+                .into_iter()
+                .find(|element| {
+                    (element.role == "menuitem" || element.role == "menuitemcheckbox")
+                        && element.label.as_deref() == Some(label)
+                })
+                .expect("sort action");
+            let (x, y) = (sort.rect[0] + 30.0, sort.rect[1] + sort.rect[3] / 2.0);
+            runtime.pointer_down(x, y);
+            runtime.frame(1.0 / 120.0);
+            runtime.pointer_up(x, y);
+            runtime.frame(1.0 / 120.0);
+            assert_eq!(
+                runtime.state.header_sorts,
+                vec![("note".to_owned(), scope, direction)]
+            );
+        }
+    }
+
+    #[test]
+    fn mounted_timestamp_header_submenu_preserves_existing_items_and_dispatches_scoped_modes() {
+        let mut page = activation_page();
+        page.columns.as_mut().unwrap()[1].data_type = "DATETIME".into();
+        let mut state = TimestampHeaderState::default();
+        state
+            .grid
+            .install_page(prepare_page("profile-a/tenant-a/events", &page, None).unwrap());
+        state.grid.header_menu = Some((1, (180.0, 70.0)));
+        let mut runtime = rune::Runtime::new(
+            state,
+            timestamp_header_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+
+        for label in [
+            "Timestamp display (UTC)",
+            "Raw",
+            "Local",
+            "UTC",
+            "Relative",
+            "Use global default",
+            "Sort Database Ascending",
+            "Select Column",
+            "Clear Column Selection",
+            "Copy Column Name",
+        ] {
+            let elements = runtime.elements();
+            assert!(
+                elements.iter().any(|element| {
+                    (element.role == "menuitem" || element.role == "menuitemcheckbox")
+                        && element.label.as_deref() == Some(label)
+                }),
+                "timestamp header menu item {label:?} is mounted; labels={:?}",
+                elements
+                    .iter()
+                    .filter_map(|element| element.label.clone())
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        let choose = |runtime: &mut rune::Runtime<TimestampHeaderState>, label: &str| {
+            let item = runtime
+                .elements()
+                .into_iter()
+                .find(|element| {
+                    (element.role == "menuitem" || element.role == "menuitemcheckbox")
+                        && element.label.as_deref() == Some(label)
+                })
+                .unwrap_or_else(|| panic!("header menu action {label:?} is mounted"));
+            let point = (item.rect[0] + 30.0, item.rect[1] + item.rect[3] / 2.0);
+            runtime.pointer_down(point.0, point.1);
+            runtime.frame(1.0 / 120.0);
+            runtime.pointer_up(point.0, point.1);
+            runtime.frame(1.0 / 120.0);
+        };
+        choose(&mut runtime, "Raw");
+        runtime.update(|state, _| state.grid.header_menu = Some((1, (180.0, 70.0))));
+        runtime.frame(1.0 / 120.0);
+        choose(&mut runtime, "Use global default");
+        assert_eq!(
+            runtime.state.actions,
+            vec![
+                (
+                    "note".into(),
+                    HeaderTimestampContext {
+                        profile_id: "profile-a".into(),
+                        database: "tenant-a".into(),
+                        table: "events".into(),
+                        tab_id: "tab-a".into(),
+                        page_generation: 5,
+                        schema_generation: 7,
+                    },
+                    HeaderTimestampAction::Raw,
+                ),
+                (
+                    "note".into(),
+                    HeaderTimestampContext {
+                        profile_id: "profile-a".into(),
+                        database: "tenant-a".into(),
+                        table: "events".into(),
+                        tab_id: "tab-a".into(),
+                        page_generation: 5,
+                        schema_generation: 7,
+                    },
+                    HeaderTimestampAction::UseGlobalDefault,
+                ),
+            ]
+        );
+        assert!(runtime.state.grid.header_menu.is_none());
+    }
+
+    #[test]
+    fn browse_and_sql_grid_column_selections_are_isolated() {
+        let page = activation_page();
+        let mut browse_grid = GridState::default();
+        let mut sql_grid = GridState::default();
+        browse_grid.install_page(prepare_page("profile/db/browse", &page, None).unwrap());
+        sql_grid.install_page(prepare_page("profile/db/query-results", &page, None).unwrap());
+        browse_grid.select_column(1);
+        assert_eq!(browse_grid.export_column_scope(), Some(vec![1]));
+        assert_eq!(sql_grid.export_column_scope(), None);
+        sql_grid.select_column(0);
+        assert_eq!(browse_grid.export_column_scope(), Some(vec![1]));
+        assert_eq!(sql_grid.export_column_scope(), Some(vec![0]));
+    }
+}

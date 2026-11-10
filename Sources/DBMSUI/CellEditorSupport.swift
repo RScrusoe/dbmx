@@ -13,6 +13,7 @@ public enum CellEditorPresentation: Sendable, Equatable {
 /// modal editor and the save value when committing the editor contents.
 public enum CellEditorSupport {
     public static let defaultInlineCharacterLimit = 160
+    public static let automaticCopyCharacterLimit = 50
 
     /// Returns `.modal` for structured JSON, JSON-typed columns, multiline
     /// values, or values longer than the inline limit. Empty and short,
@@ -137,6 +138,7 @@ public enum CellEditorSupport {
         guard !hasAlreadyCopied, !completeValueLoadFailed else { return .skip }
         let payload = editorPayload(for: displayedText)
         guard !payload.isEmpty else { return .skip }
+        guard displayedText.count <= automaticCopyCharacterLimit else { return .skip }
         return .copy(payload)
     }
 

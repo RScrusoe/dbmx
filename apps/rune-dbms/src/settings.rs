@@ -1,0 +1,385 @@
+//! Bounded pure-Rust settings model for the Rune migration.
+//!
+//! This module owns typed decoding/encoding and validation for the app settings
+//! that are actually exposed through the Settings pane. It performs no I/O and
+//! holds no user state. Persistence goes through an injectable adapter that maps
+//! onto the existing generic setting and typed timeout FFI calls.
+
+use std::fmt;
+
+/// Keys used in the durable `app_settings` store. These mirror the Swift
+/// `AppSettingKey` constants exactly.
+pub mod keys {
+    pub const STARTUP_MODE: &str = "startup.mode";
+    pub const SAVED_SESSION: &str = "session.tabs";
+    pub const RECENT_TABLES: &str = "navigation.recentTables";
+    pub const DEFAULT_TIMESTAMP_MODE: &str = "display.defaultTimestampMode";
+}
+
+/// Startup behavior chosen in Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupMode {
+    Resume,
+    Fresh,
+}
+
+impl StartupMode {
+    pub const STANDARD: Self = Self::Resume;
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resume => "resume",
+            Self::Fresh => "fresh",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "resume" => Some(Self::Resume),
+            "fresh" => Some(Self::Fresh),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for StartupMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How a datetime column's raw canonical value is rendered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimestampDisplayMode {
+    Raw,
+    Local,
+    Utc,
+    Relative,
+}
+
+impl TimestampDisplayMode {
+    pub const DEFAULT: Self = Self::Relative;
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Local => "local",
+            Self::Utc => "utc",
+            Self::Relative => "relative",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "raw" => Some(Self::Raw),
+            "local" => Some(Self::Local),
+            "utc" => Some(Self::Utc),
+            "relative" => Some(Self::Relative),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for TimestampDisplayMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Inclusive value range enforced for both connection and query timeouts.
+pub const MIN_TIMEOUT_SECONDS: u32 = 1;
+pub const MAX_TIMEOUT_SECONDS: u32 = 600;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsError {
+    InvalidStartupMode(String),
+    InvalidTimestampMode(String),
+    TimeoutOutOfRange(u32),
+}
+
+impl fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidStartupMode(value) => {
+                write!(f, "invalid startup mode: {value}")
+            }
+            Self::InvalidTimestampMode(value) => {
+                write!(f, "invalid timestamp display mode: {value}")
+            }
+            Self::TimeoutOutOfRange(value) => {
+                write!(f, "timeout out of range (1..=600): {value}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
+pub fn validate_timeout(seconds: u32) -> Result<(), SettingsError> {
+    if (MIN_TIMEOUT_SECONDS..=MAX_TIMEOUT_SECONDS).contains(&seconds) {
+        Ok(())
+    } else {
+        Err(SettingsError::TimeoutOutOfRange(seconds))
+    }
+}
+
+/// Typed view of the settings actually present in the Settings pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppSettings {
+    pub startup_mode: StartupMode,
+    pub default_timestamp_mode: TimestampDisplayMode,
+    pub connect_timeout_seconds: Option<u32>,
+    pub query_timeout_seconds: Option<u32>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            startup_mode: StartupMode::STANDARD,
+            default_timestamp_mode: TimestampDisplayMode::DEFAULT,
+            connect_timeout_seconds: None,
+            query_timeout_seconds: None,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn validate(&self) -> Result<(), SettingsError> {
+        if let Some(seconds) = self.connect_timeout_seconds {
+            validate_timeout(seconds)?;
+        }
+        if let Some(seconds) = self.query_timeout_seconds {
+            validate_timeout(seconds)?;
+        }
+        Ok(())
+    }
+}
+
+/// Engine defaults surfaced in the UI when no override has been saved.
+pub const DEFAULT_CONNECT_TIMEOUT_SECONDS: u32 = 10;
+pub const DEFAULT_QUERY_TIMEOUT_SECONDS: u32 = 60;
+
+impl AppSettings {
+    pub fn effective_connect_timeout_seconds(&self) -> u32 {
+        self.connect_timeout_seconds
+            .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECONDS)
+    }
+
+    pub fn effective_query_timeout_seconds(&self) -> u32 {
+        self.query_timeout_seconds
+            .unwrap_or(DEFAULT_QUERY_TIMEOUT_SECONDS)
+    }
+}
+
+/// Injectable adapter over the existing FFI read/write calls. Implementations
+/// must not perform blocking I/O beyond the underlying FFI call and must not
+/// log secrets.
+pub trait SettingsStore {
+    type Error: std::error::Error;
+
+    fn read_app_setting(&self, key: &str) -> Result<Option<String>, Self::Error>;
+    fn write_app_setting(&self, key: &str, value: &str) -> Result<(), Self::Error>;
+    // Use the existing typed FFI methods, preserving engine validation/defaults.
+    fn read_connect_timeout_secs(&self) -> Result<Option<u32>, Self::Error>;
+    fn read_query_timeout_secs(&self) -> Result<Option<u32>, Self::Error>;
+    fn write_connect_timeout_secs(&self, seconds: u32) -> Result<(), Self::Error>;
+    fn write_query_timeout_secs(&self, seconds: u32) -> Result<(), Self::Error>;
+}
+
+/// Decode a single setting value into a typed field. Returns `None` when the
+/// stored value is absent or unparseable, preserving the caller's default.
+pub fn decode_startup_mode(value: Option<&str>) -> Option<StartupMode> {
+    value.and_then(StartupMode::parse)
+}
+
+pub fn decode_timestamp_mode(value: Option<&str>) -> Option<TimestampDisplayMode> {
+    value.and_then(TimestampDisplayMode::parse)
+}
+
+pub fn decode_timeout(value: Option<&str>) -> Option<u32> {
+    value
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .filter(|seconds| (MIN_TIMEOUT_SECONDS..=MAX_TIMEOUT_SECONDS).contains(seconds))
+}
+
+/// Load all settings from a store, applying defaults for missing/invalid values.
+pub fn load_settings<S: SettingsStore>(store: &S) -> Result<AppSettings, S::Error> {
+    let startup = store
+        .read_app_setting(keys::STARTUP_MODE)?
+        .as_deref()
+        .and_then(StartupMode::parse)
+        .unwrap_or(StartupMode::STANDARD);
+    let timestamp = store
+        .read_app_setting(keys::DEFAULT_TIMESTAMP_MODE)?
+        .as_deref()
+        .and_then(TimestampDisplayMode::parse)
+        .unwrap_or(TimestampDisplayMode::DEFAULT);
+    let connect = store.read_connect_timeout_secs()?;
+    let query = store.read_query_timeout_secs()?;
+    Ok(AppSettings {
+        startup_mode: startup,
+        default_timestamp_mode: timestamp,
+        connect_timeout_seconds: connect,
+        query_timeout_seconds: query,
+    })
+}
+
+/// Persist one validated setting through the store.
+pub fn save_startup_mode<S: SettingsStore>(store: &S, mode: StartupMode) -> Result<(), S::Error> {
+    store.write_app_setting(keys::STARTUP_MODE, mode.as_str())
+}
+
+pub fn save_timestamp_mode<S: SettingsStore>(
+    store: &S,
+    mode: TimestampDisplayMode,
+) -> Result<(), S::Error> {
+    store.write_app_setting(keys::DEFAULT_TIMESTAMP_MODE, mode.as_str())
+}
+
+#[derive(Debug)]
+pub enum SaveTimeoutError<E> {
+    Validation(SettingsError),
+    Store(E),
+}
+
+pub fn save_connect_timeout<S: SettingsStore>(
+    store: &S,
+    seconds: u32,
+) -> Result<(), SaveTimeoutError<S::Error>> {
+    validate_timeout(seconds).map_err(SaveTimeoutError::Validation)?;
+    store
+        .write_connect_timeout_secs(seconds)
+        .map_err(SaveTimeoutError::Store)
+}
+
+pub fn save_query_timeout<S: SettingsStore>(
+    store: &S,
+    seconds: u32,
+) -> Result<(), SaveTimeoutError<S::Error>> {
+    validate_timeout(seconds).map_err(SaveTimeoutError::Validation)?;
+    store
+        .write_query_timeout_secs(seconds)
+        .map_err(SaveTimeoutError::Store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    struct FakeStore {
+        data: RefCell<HashMap<String, String>>,
+    }
+
+    impl FakeStore {
+        fn new() -> Self {
+            Self {
+                data: RefCell::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl SettingsStore for FakeStore {
+        type Error = std::io::Error;
+        fn read_app_setting(&self, key: &str) -> Result<Option<String>, Self::Error> {
+            Ok(self.data.borrow().get(key).cloned())
+        }
+        fn write_app_setting(&self, key: &str, value: &str) -> Result<(), Self::Error> {
+            self.data
+                .borrow_mut()
+                .insert(key.to_owned(), value.to_owned());
+            Ok(())
+        }
+        fn read_connect_timeout_secs(&self) -> Result<Option<u32>, Self::Error> {
+            Ok(decode_timeout(
+                self.data.borrow().get("typed-connect").map(String::as_str),
+            ))
+        }
+        fn read_query_timeout_secs(&self) -> Result<Option<u32>, Self::Error> {
+            Ok(decode_timeout(
+                self.data.borrow().get("typed-query").map(String::as_str),
+            ))
+        }
+        fn write_connect_timeout_secs(&self, seconds: u32) -> Result<(), Self::Error> {
+            self.write_app_setting("typed-connect", &seconds.to_string())
+        }
+        fn write_query_timeout_secs(&self, seconds: u32) -> Result<(), Self::Error> {
+            self.write_app_setting("typed-query", &seconds.to_string())
+        }
+    }
+
+    #[test]
+    fn defaults_when_empty() {
+        let store = FakeStore::new();
+        let settings = load_settings(&store).unwrap();
+        assert_eq!(settings, AppSettings::default());
+    }
+
+    #[test]
+    fn round_trips_typed_settings() {
+        let store = FakeStore::new();
+        save_startup_mode(&store, StartupMode::Fresh).unwrap();
+        save_timestamp_mode(&store, TimestampDisplayMode::Utc).unwrap();
+        save_connect_timeout(&store, 45).unwrap();
+        save_query_timeout(&store, 90).unwrap();
+        let settings = load_settings(&store).unwrap();
+        assert_eq!(settings.startup_mode, StartupMode::Fresh);
+        assert_eq!(settings.default_timestamp_mode, TimestampDisplayMode::Utc);
+        assert_eq!(settings.connect_timeout_seconds, Some(45));
+        assert_eq!(settings.query_timeout_seconds, Some(90));
+    }
+
+    #[test]
+    fn invalid_values_fall_back_to_defaults() {
+        let store = FakeStore::new();
+        store.write_app_setting(keys::STARTUP_MODE, "nope").unwrap();
+        store
+            .write_app_setting(keys::DEFAULT_TIMESTAMP_MODE, "nope")
+            .unwrap();
+        store.write_app_setting("typed-connect", "0").unwrap();
+        store.write_app_setting("typed-query", "9999").unwrap();
+        let settings = load_settings(&store).unwrap();
+        assert_eq!(settings.startup_mode, StartupMode::STANDARD);
+        assert_eq!(
+            settings.default_timestamp_mode,
+            TimestampDisplayMode::DEFAULT
+        );
+        assert_eq!(settings.connect_timeout_seconds, None);
+        assert_eq!(settings.query_timeout_seconds, None);
+    }
+
+    #[test]
+    fn timeout_validation_bounds() {
+        assert!(validate_timeout(1).is_ok());
+        assert!(validate_timeout(600).is_ok());
+        assert!(validate_timeout(0).is_err());
+        assert!(validate_timeout(601).is_err());
+    }
+
+    #[test]
+    fn invalid_timeout_never_reaches_store_and_valid_boundaries_persist() {
+        let store = FakeStore::new();
+        for invalid in [0, 601, u32::MAX] {
+            assert!(matches!(
+                save_connect_timeout(&store, invalid),
+                Err(SaveTimeoutError::Validation(_))
+            ));
+            assert!(matches!(
+                save_query_timeout(&store, invalid),
+                Err(SaveTimeoutError::Validation(_))
+            ));
+        }
+        assert!(store.data.borrow().is_empty());
+        save_connect_timeout(&store, 1).unwrap();
+        save_query_timeout(&store, 600).unwrap();
+        assert_eq!(
+            load_settings(&store).unwrap().connect_timeout_seconds,
+            Some(1)
+        );
+        assert_eq!(
+            load_settings(&store).unwrap().query_timeout_seconds,
+            Some(600)
+        );
+    }
+}

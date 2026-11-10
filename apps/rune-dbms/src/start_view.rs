@@ -1,0 +1,1308 @@
+//! Faithful port of Swift's Connections / Quick Connect startup composition.
+use crate::*;
+use rune::color::hex;
+
+pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let k = &app_kit(s, cx.system_dark());
+    let background = if k.dark {
+        hex("#292929").expect("valid palette color")
+    } else {
+        hex("#f5f5f5").expect("valid palette color")
+    };
+    let side_background = if k.dark {
+        hex("#191919").expect("valid palette color")
+    } else {
+        hex("#ececec").expect("valid palette color")
+    };
+    let mut overlays = Vec::new();
+    let columns = cx
+        .layout_with("start-main-pane", |rect| {
+            connections::columns_for_pane_width(rect[2])
+        })
+        .unwrap_or(3);
+    let mut tabs = row()
+        .key("saved-tab-strip")
+        .h(36.0)
+        .w_full()
+        .gap(4.0)
+        .px(12.0)
+        .center_y()
+        .window_drag();
+    if let Some(session) = &s.saved_session {
+        for (index, tab) in session.tabs.iter().enumerate() {
+            let saved = tab.clone();
+            let label = tab
+                .table_name
+                .clone()
+                .or_else(|| tab.database_name.clone())
+                .or_else(|| {
+                    s.profiles
+                        .iter()
+                        .find(|p| p.id == tab.profile_id)
+                        .map(|p| p.name.clone())
+                })
+                .unwrap_or_else(|| "New tab".into());
+            let button = row()
+                .key(format!("saved-tab-{index}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .max_w(190.0)
+                .h(28.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .radius(5.0)
+                .fill(if index == s.active_saved_tab_index {
+                    k.c.layer_01
+                } else {
+                    side_background
+                })
+                .focusable(true)
+                .role("button")
+                .label(label.clone())
+                .cursor(Cursor::Pointer)
+                .child(icon(&rune_theme_opencode::icons::SERVER, 13.0).color(k.c.icon_muted))
+                .child(
+                    text(label)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .min_w(0.0),
+                )
+                .on_press(move |s: &mut State| {
+                    s.active_saved_tab_index = index;
+                    if saved.is_blank() {
+                        return_to_connections(s);
+                        return;
+                    }
+                    match (&saved.database_name, &saved.table_name) {
+                        (Some(database), Some(table)) => open_quick_connect(
+                            s,
+                            RecentQuickConnectRecord {
+                                profile_id: saved.profile_id.clone(),
+                                database_name: database.clone(),
+                                table_name: table.clone(),
+                            },
+                        ),
+                        _ => choose_profile(s, saved.profile_id.clone()),
+                    }
+                });
+            tabs = tabs.child(button);
+        }
+    } else {
+        tabs = tabs.child(text("New tab").font(k.ty.small).color(k.c.text_muted));
+    }
+    let mut context = row()
+        .key("start-context-toolbar")
+        .flex_wrap()
+        .w_full()
+        .min_h(44.0)
+        .px(16.0)
+        .gap(10.0)
+        .center_y()
+        .border(1.0, k.c.border_muted)
+        .child(icon(&rune_theme_opencode::icons::SERVER, 15.0).color(k.c.icon_muted));
+    if let Some(profile) = s
+        .profiles
+        .iter()
+        .find(|p| Some(&p.id) == s.profile.as_ref())
+    {
+        context = context.child(
+            text(profile.name.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate()
+                .max_w(150.0),
+        );
+        context = context
+            .child(
+                IconButton::new(&rune_theme_opencode::icons::EDIT)
+                    .label("Edit connection")
+                    .variant(IconButtonVariant::Ghost)
+                    .on_press(open_edit_profile)
+                    .build(k)
+                    .key("connection-edit"),
+            )
+            .child(
+                Button::new(s.database.as_deref().unwrap_or(if s.loading {
+                    "Loading databases…"
+                } else {
+                    "Choose database"
+                }))
+                .variant(ButtonVariant::Neutral)
+                .disabled(s.loading || s.databases.is_empty() || s.profile_editor.is_some())
+                .on_press(|s: &mut State| {
+                    s.database_select_open = true;
+                    s.database_search.focused = true;
+                    s.database_chooser_highlight = s.database.clone();
+                })
+                .build(k)
+                .key("database-select-trigger"),
+            );
+        if !s.database_select_open {
+            context = context.child(
+                TextInput::new(&s.database_search)
+                    .placeholder("Filter databases")
+                    .label("Filter databases")
+                    .width(Some(150.0))
+                    .on_edit(|s: &mut State| &mut s.database_search)
+                    .build(k)
+                    .key("database-search"),
+            );
+            let database_options = browse::filter_catalog(&s.databases, &s.database_search.text);
+            let current_database = s.database.as_deref();
+            let database_select = Select::new("database", &database_options)
+                .label("Database")
+                .placeholder("Database")
+                .appearance(SelectAppearance::Field)
+                .width(170.0)
+                .current(current_database)
+                .open(s.database_dropdown_open)
+                .disabled(s.profile_editor.is_some() || database_options.is_empty())
+                .on_toggle(|s: &mut State| s.database_dropdown_open = !s.database_dropdown_open)
+                .on_close(|s: &mut State| s.database_dropdown_open = false)
+                .on_choose(|s: &mut State, name: &str, _| {
+                    s.database_dropdown_open = false;
+                    choose_database(s, name.to_owned());
+                })
+                .build(k, &mut overlays);
+            context = context.child(database_select);
+        }
+    } else {
+        context = context.child(
+            text("No connection   No table selected")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    }
+    context = context.child(spacer()).child(
+        row()
+            .gap(1.0)
+            .radius(7.0)
+            .fill(k.c.layer_02)
+            .child(
+                row()
+                    .key("route-browse")
+                    .h(25.0)
+                    .px(14.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(if s.route != Route::Browse {
+                        k.c.layer_02
+                    } else if k.dark {
+                        hex("#467d83").expect("valid palette color")
+                    } else {
+                        hex("#c1e7eb").expect("valid palette color")
+                    })
+                    .focusable(true)
+                    .role("button")
+                    .label("Browse")
+                    .child(text("Browse").font(k.ty.small).color(k.c.text_base))
+                    .on_press(show_browse),
+            )
+            .child(
+                Button::new("Overview")
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(s.table.is_none())
+                    .on_press(overview::request)
+                    .build(k)
+                    .key("route-overview"),
+            )
+            .child(
+                row()
+                    .key("route-sql")
+                    .h(25.0)
+                    .px(10.0)
+                    .center_y()
+                    .focusable(true)
+                    .role("button")
+                    .label("Query")
+                    .cursor(Cursor::Pointer)
+                    .child(text("Query").font(k.ty.small).color(k.c.text_muted))
+                    .on_press(show_sql),
+            ),
+    );
+    let body = if s.profile_editor.is_some() {
+        profile_editor::view(s, k, &mut overlays)
+    } else if s.route == Route::Settings {
+        settings_view::view(s, cx, k, &mut overlays)
+    } else if s.database.is_some() || s.route == Route::Sql {
+        workspace_content(s, cx, &mut overlays)
+    } else {
+        connections::landing(s, k, columns)
+    };
+    let sidebar = if s.database.is_some() {
+        table_sidebar(s, k)
+    } else {
+        connections::sidebar(s, k)
+    };
+    if s.database_select_open && s.profile_editor.is_none() {
+        database_chooser(s, k, &mut overlays);
+    }
+    let base = row()
+        .w_full()
+        .h_full()
+        .fill(background)
+        .child(
+            col()
+                .w(260.0)
+                .h_full()
+                .fill(side_background)
+                .child(row().h(36.0).w_full().window_drag())
+                .child(sidebar.grow(1.0).min_h(0.0)),
+        )
+        .child(
+            col()
+                .key("start-main-pane")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .child(tabs)
+                .child(context)
+                .child(
+                    row()
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .justify_center()
+                        .child(body.grow(1.0).min_w(0.0).min_h(0.0)),
+                ),
+        );
+    rune_kit::root(base, overlays)
+}
+
+fn database_recent_names(s: &State) -> Vec<String> {
+    s.recent_databases.iter().take(5).cloned().collect()
+}
+
+fn database_chooser_names(s: &State) -> Vec<String> {
+    let recent = database_recent_names(s);
+    let mut seen: std::collections::HashSet<String> = recent.iter().cloned().collect();
+    let mut names = recent;
+    names.extend(
+        browse::filter_catalog(&s.databases, &s.database_search.text)
+            .into_iter()
+            .filter(|name| seen.insert((*name).to_owned()))
+            .map(str::to_owned),
+    );
+    names
+}
+
+pub(super) fn retain_database_chooser_highlight(s: &mut State) {
+    if s.database_chooser_highlight
+        .as_ref()
+        .is_some_and(|highlight| !database_chooser_names(s).contains(highlight))
+    {
+        s.database_chooser_highlight = None;
+    }
+}
+
+fn move_database_chooser_highlight(s: &mut State, down: bool, tx: &mut Tx) {
+    let names = database_chooser_names(s);
+    if names.is_empty() {
+        return;
+    }
+    let current = s
+        .database_chooser_highlight
+        .as_ref()
+        .and_then(|highlight| names.iter().position(|name| name == highlight));
+    let index = if down {
+        current.map_or(0, |index| (index + 1).min(names.len() - 1))
+    } else {
+        current.map_or(names.len() - 1, |index| index.saturating_sub(1))
+    };
+    s.database_chooser_highlight = Some(names[index].clone());
+    tx.scroll_into_view_in("database-chooser-list", format!("database-row-{index}"));
+}
+
+fn commit_database_chooser(s: &mut State) {
+    let Some(name) = s.database_chooser_highlight.clone() else {
+        s.database_select_open = false;
+        return;
+    };
+    if database_chooser_names(s)
+        .iter()
+        .any(|visible| visible == &name)
+    {
+        choose_database(s, name);
+    } else {
+        s.database_select_open = false;
+        s.database_chooser_highlight = None;
+    }
+}
+
+fn database_chooser_key(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if event.mods.cmd || event.mods.ctrl || event.mods.shift {
+        return false;
+    }
+    match event.key {
+        rune::Key::Up => {
+            move_database_chooser_highlight(s, false, tx);
+            true
+        }
+        rune::Key::Down => {
+            move_database_chooser_highlight(s, true, tx);
+            true
+        }
+        rune::Key::Enter => {
+            commit_database_chooser(s);
+            true
+        }
+        rune::Key::Escape => {
+            s.database_select_open = false;
+            s.database_chooser_highlight = None;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
+    let recent = database_recent_names(s);
+    let recent_set: std::collections::HashSet<&str> = recent.iter().map(String::as_str).collect();
+    let all = browse::filter_catalog(&s.databases, &s.database_search.text)
+        .into_iter()
+        .filter(|name| !recent_set.contains(name))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let names = database_chooser_names(s);
+    let active = s
+        .database_chooser_highlight
+        .as_ref()
+        .and_then(|highlight| names.iter().position(|name| name == highlight))
+        .map(|index| format!("database-row-{index}"));
+
+    let mut rows = col()
+        .key("database-chooser-list")
+        .role("listbox")
+        .label("Databases")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(2.0)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        });
+    let mut row_index = 0usize;
+    let mut add_section = |rows: &mut El, title: &str, items: &[String]| {
+        if items.is_empty() {
+            return;
+        }
+        *rows = std::mem::replace(rows, col()).child(
+            text(title)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .h(28.0)
+                .center_y()
+                .pl(12.0),
+        );
+        for name in items {
+            let index = row_index;
+            row_index += 1;
+            let selected = s.database_chooser_highlight.as_deref() == Some(name.as_str());
+            let target = name.clone();
+            let mut row = row()
+                .key(format!("database-row-{index}"))
+                .role("option")
+                .label(name.clone())
+                .w_full()
+                .h(34.0)
+                .px(12.0)
+                .gap(8.0)
+                .center_y()
+                .radius(5.0)
+                .fill(if selected { k.c.layer_02 } else { k.c.layer_01 })
+                .focusable(false)
+                .preserve_focus_on_press(true)
+                .cursor(Cursor::Pointer)
+                .child(icon(&rune_theme_opencode::icons::SERVER, 14.0).color(k.c.icon_muted))
+                .child(
+                    text(name.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0),
+                );
+            if s.database.as_deref() == Some(name.as_str()) {
+                row = row.child(text("✓").font(k.ty.small).color(k.c.text_accent));
+            }
+            *rows = std::mem::replace(rows, col())
+                .child(row.on_press(move |s: &mut State| choose_database(s, target.clone())));
+        }
+    };
+    if !recent.is_empty() {
+        add_section(&mut rows, "Recently Used", &recent);
+    }
+    if !all.is_empty() {
+        add_section(&mut rows, "All Databases", &all);
+    }
+    if s.database_catalog_loading || s.database_catalog_error.is_some() {
+        rows = col()
+            .key("database-chooser-list")
+            .role("listbox")
+            .label("Databases")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0);
+    }
+    if s.database_catalog_loading && names.is_empty() {
+        rows = rows.child(
+            text("Loading databases…")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .h(56.0)
+                .center_y()
+                .pl(12.0),
+        );
+    } else if let Some(message) = s.database_catalog_error.as_deref() {
+        rows = rows.child(
+            col()
+                .gap(8.0)
+                .padding(12.0)
+                .child(text(message).font(k.ty.small).color(k.c.text_muted))
+                .child(
+                    Button::new("Try again")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(reload_database_catalog)
+                        .build(k)
+                        .key("database-chooser-retry"),
+                ),
+        );
+    } else if names.is_empty() {
+        rows = rows.child(
+            text("No databases found")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .h(56.0)
+                .center_y()
+                .pl(12.0),
+        );
+    } else if s.database_catalog_loading {
+        rows = rows.child(
+            text("Refreshing databases…")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .h(32.0)
+                .center_y()
+                .pl(12.0),
+        );
+    }
+    let mut search_edit = s.database_search.clone();
+    search_edit.focused = true;
+    let search = TextInput::new(&search_edit)
+        .placeholder("Search databases")
+        .label("Search databases")
+        .width(None)
+        .active_descendant(active)
+        .on_edit(|s: &mut State| &mut s.database_search)
+        .on_change(|s: &mut State, _| retain_database_chooser_highlight(s))
+        .on_key(database_chooser_key)
+        .build(k)
+        .key("database-search");
+    let header = row()
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(
+            col()
+                .gap(3.0)
+                .child(
+                    text("Choose Database")
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(
+                        s.profiles
+                            .iter()
+                            .find(|p| Some(&p.id) == s.profile.as_ref())
+                            .map(|p| p.name.as_str())
+                            .unwrap_or(""),
+                    )
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+                ),
+        )
+        .child(spacer())
+        .child(
+            Button::new("Done")
+                .variant(ButtonVariant::Submit)
+                .on_press(commit_database_chooser)
+                .build(k)
+                .key("database-chooser-done"),
+        );
+    let search_row = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(search.grow(1.0).min_w(0.0))
+        .child(
+            Button::new("Reload")
+                .variant(ButtonVariant::Neutral)
+                .on_press(reload_database_catalog)
+                .build(k)
+                .key("database-chooser-reload"),
+        );
+    let panel = col()
+        .key("database-chooser-dialog")
+        .role("dialog")
+        .label("Choose Database")
+        .description("Search cached databases and choose one for this connection.")
+        .w(620.0)
+        .max_w(680.0)
+        .h(500.0)
+        .max_h(560.0)
+        .min_h(0.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .shadow(18.0, 36.0, k.c.scrim.alpha(0.45))
+        .child(header)
+        .child(search_row)
+        .child(rows)
+        .modal(true, |s: &mut State| {
+            s.database_select_open = false;
+            s.database_chooser_highlight = None;
+        })
+        .focus_return("database-select-trigger");
+    overlays.push(
+        rune::el()
+            .key("database-chooser-scrim")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(k.c.scrim.alpha(0.42))
+            .a11y_hidden(),
+    );
+    overlays.push(
+        rune::el()
+            .key("database-chooser-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .padding(24.0)
+            .center()
+            .child(panel),
+    );
+}
+
+fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
+    let refresh = IconButton::new(&rune_theme_opencode::icons::REFRESH)
+        .label("Refresh tables")
+        .variant(IconButtonVariant::Ghost)
+        .disabled(s.loading)
+        .on_press(refresh_table_catalog)
+        .build(k);
+    let mut list = Sidebar::new().label("Tables").header(
+        SidebarHeader::new("Tables")
+            .count(s.tables.len())
+            .action(refresh)
+            .build(k),
+    );
+    let recent = table_sidebar_navigation::recent_names(s);
+    let all: Vec<String> = browse::filter_catalog(&s.tables, &s.table_search.text)
+        .into_iter()
+        .filter(|name| !recent.iter().any(|recent_name| recent_name == name))
+        .map(str::to_owned)
+        .collect();
+    if !recent.is_empty() {
+        list = list.child(text("Recent").font(k.ty.ui_medium).color(k.c.text_muted));
+    }
+    for (index, name) in recent.iter().chain(all.iter()).enumerate() {
+        if !recent.is_empty() && index == recent.len() {
+            list = list.child(
+                text("All Tables")
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_muted),
+            );
+        }
+        let target = name.to_owned();
+        let activate_target = target.clone();
+        let double_click_target = target.clone();
+        let context_target = target.clone();
+        let label = if s.table_sidebar_highlight.as_deref() == Some(name.as_str()) {
+            format!("› {name}")
+        } else {
+            name.to_owned()
+        };
+        let row = SidebarRow::new(label)
+            .selected(s.table.as_deref() == Some(name))
+            .select_only()
+            .on_select(move |s: &mut State, tx| {
+                if tx.mods().cmd {
+                    tabs_host::open_table_in_new_tab(s, activate_target.clone());
+                } else {
+                    choose_table(s, activate_target.clone(), false);
+                }
+            })
+            .on_double_click(move |_: &mut State, tx| {
+                tx.copy(double_click_target.clone());
+            })
+            .build(k)
+            .key(name.to_owned())
+            .on_secondary_press(move |state: &mut State, press, tx| {
+                let Some(target) = table_sidebar_host::target(state, &context_target) else {
+                    return;
+                };
+                tx.popup_menu(
+                    table_sidebar_host::menu(),
+                    press,
+                    move |state: &mut State, picked, tx| {
+                        table_sidebar_host::dispatch(state, target.clone(), picked, tx);
+                    },
+                );
+            });
+        list = list.child(row);
+    }
+    if !recent.is_empty() && all.is_empty() {
+        list = list.child(
+            text("All Tables")
+                .font(k.ty.ui_medium)
+                .color(k.c.text_muted),
+        );
+    }
+    col()
+        .h_full()
+        .gap(8.0)
+        .padding(10.0)
+        .child(
+            Button::new("Connections")
+                .variant(ButtonVariant::Ghost)
+                .on_press(return_to_connections)
+                .build(k)
+                .key("back-to-connections"),
+        )
+        .child(
+            text(s.database.as_deref().unwrap_or("Database"))
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .truncate(),
+        )
+        .child(
+            TextInput::new(&s.table_search)
+                .placeholder("Filter tables")
+                .label("Filter tables")
+                .width(Some(240.0))
+                .active_descendant(s.table_sidebar_highlight.clone())
+                .on_edit(|s: &mut State| &mut s.table_search)
+                .on_change(|s: &mut State, _| s.table_sidebar_highlight = None)
+                .on_key(table_sidebar_navigation::on_search_key)
+                .build(k)
+                .key("table-search"),
+        )
+        .child(list.build(k).key("table-sidebar-list").grow(1.0).min_h(0.0))
+        .child(
+            Button::new("Settings")
+                .variant(ButtonVariant::Ghost)
+                .on_press(show_settings)
+                .build(k)
+                .key("route-settings"),
+        )
+}
+
+#[cfg(test)]
+mod table_sidebar_tests {
+    use super::*;
+    use rune::{Env, Key, KeyEvent, PopupItem, Runtime};
+
+    const RAW_TABLE_NAME: &str = "audit log \"日本語\"";
+
+    fn sidebar_state() -> State {
+        let mut state = State::default();
+        state.profile = Some("synthetic-profile".into());
+        state.database = Some("synthetic-tenant".into());
+        state.tables = vec!["customers".into(), "orders".into(), RAW_TABLE_NAME.into()];
+        state.table = Some("customers".into());
+        table_sidebar_navigation::record_visit(
+            &mut state,
+            "synthetic-profile",
+            "synthetic-tenant",
+            "customers",
+        );
+        table_sidebar_navigation::record_visit(
+            &mut state,
+            "synthetic-profile",
+            "synthetic-tenant",
+            "customers",
+        );
+        tabs_host::initialize(&mut state, None);
+        state
+    }
+
+    fn sidebar_view(state: &State, cx: &mut Cx<State>) -> El {
+        let kit = rune_theme_opencode::kit(cx.system_dark());
+        let c = &kit.c;
+        row()
+            .key("synthetic-shell")
+            .w_full()
+            .h_full()
+            .fill(c.page)
+            .child(
+                col()
+                    .key("synthetic-table-sidebar")
+                    .w(260.0)
+                    .h_full()
+                    .fill(c.layer_01)
+                    .child(table_sidebar(state, kit)),
+            )
+            .child(
+                col()
+                    .key("synthetic-shell-divider")
+                    .w(1.0)
+                    .h_full()
+                    .fill(c.border_muted),
+            )
+            .child(
+                col()
+                    .key("synthetic-shell-detail")
+                    .grow(1.0)
+                    .h_full()
+                    .child(
+                        row()
+                            .key("synthetic-shell-tabs")
+                            .h(38.0)
+                            .w_full()
+                            .px(14.0)
+                            .center_y()
+                            .child(text("customers").font(kit.ty.ui_medium).color(c.text_base)),
+                    )
+                    .child(
+                        col()
+                            .key("synthetic-shell-table")
+                            .grow(1.0)
+                            .padding(18.0)
+                            .gap(8.0)
+                            .child(text("customers").font(kit.ty.ui_medium).color(c.text_base))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .h(30.0)
+                                    .gap(1.0)
+                                    .child(
+                                        text("id")
+                                            .grow(1.0)
+                                            .padding(7.0)
+                                            .fill(c.layer_01)
+                                            .color(c.text_muted),
+                                    )
+                                    .child(
+                                        text("email")
+                                            .grow(2.0)
+                                            .padding(7.0)
+                                            .fill(c.layer_01)
+                                            .color(c.text_muted),
+                                    )
+                                    .child(
+                                        text("created_at")
+                                            .grow(2.0)
+                                            .padding(7.0)
+                                            .fill(c.layer_01)
+                                            .color(c.text_muted),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .h(30.0)
+                                    .gap(1.0)
+                                    .child(
+                                        text("1042")
+                                            .grow(1.0)
+                                            .padding(7.0)
+                                            .fill(c.layer_01)
+                                            .color(c.text_base),
+                                    )
+                                    .child(
+                                        text("ava@example.test")
+                                            .grow(2.0)
+                                            .padding(7.0)
+                                            .fill(c.layer_01)
+                                            .color(c.text_base),
+                                    )
+                                    .child(
+                                        text("2026-11-09")
+                                            .grow(2.0)
+                                            .padding(7.0)
+                                            .fill(c.layer_01)
+                                            .color(c.text_base),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .h(30.0)
+                                    .gap(1.0)
+                                    .child(
+                                        text("1043")
+                                            .grow(1.0)
+                                            .padding(7.0)
+                                            .fill(c.layer_01)
+                                            .color(c.text_base),
+                                    )
+                                    .child(
+                                        text("ben@example.test")
+                                            .grow(2.0)
+                                            .padding(7.0)
+                                            .fill(c.layer_01)
+                                            .color(c.text_base),
+                                    )
+                                    .child(
+                                        text("2026-11-08")
+                                            .grow(2.0)
+                                            .padding(7.0)
+                                            .fill(c.layer_01)
+                                            .color(c.text_base),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    fn runtime() -> Runtime<State> {
+        let mut runtime = Runtime::new(
+            sidebar_state(),
+            sidebar_view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.on_key = Some(crate::copy_shortcut);
+        runtime.frame(0.0);
+        runtime
+    }
+
+    fn click(runtime: &mut Runtime<State>, key: &str) {
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing sidebar element {key}"))
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+    }
+
+    fn key(runtime: &mut Runtime<State>, key: Key) {
+        runtime.key(KeyEvent {
+            key,
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+    }
+
+    fn type_text(runtime: &mut Runtime<State>, value: &str) {
+        for character in value.chars() {
+            key(runtime, Key::Text(character.to_string()));
+        }
+    }
+
+    #[test]
+    fn mounted_sidebar_recent_search_keyboard_preview_and_return_are_canonical() {
+        let clipboard = rune::clipboard::memory();
+        clipboard.set_text("clipboard survives search commands");
+        let mut runtime = runtime();
+        runtime.use_clipboard(&clipboard);
+        click(&mut runtime, "table-search");
+        type_text(&mut runtime, "orders");
+        assert_eq!(runtime.state.table_search.text, "orders");
+
+        let visible = table_sidebar_navigation::visible_names(&runtime.state);
+        assert_eq!(visible, ["customers", "orders"]);
+        let generation = runtime.state.page_generation;
+        key(&mut runtime, Key::Down);
+        assert_eq!(
+            runtime.state.table_sidebar_highlight.as_deref(),
+            Some("customers")
+        );
+        key(&mut runtime, Key::Up);
+        assert_eq!(
+            runtime.state.table_sidebar_highlight.as_deref(),
+            Some("customers")
+        );
+        runtime.state.table_sidebar_highlight = None;
+        key(&mut runtime, Key::Up);
+        assert_eq!(
+            runtime.state.table_sidebar_highlight.as_deref(),
+            Some("orders")
+        );
+        key(&mut runtime, Key::Down);
+        assert_eq!(
+            runtime.state.table_sidebar_highlight.as_deref(),
+            Some("orders")
+        );
+        key(&mut runtime, Key::Up);
+        assert_eq!(
+            runtime.state.table_sidebar_highlight.as_deref(),
+            Some("customers")
+        );
+        key(&mut runtime, Key::Down);
+        assert_eq!(
+            runtime.state.table_sidebar_highlight.as_deref(),
+            Some("orders")
+        );
+        key(&mut runtime, Key::Down);
+        assert_eq!(
+            runtime.state.table_sidebar_highlight.as_deref(),
+            Some("orders")
+        );
+        assert_eq!(
+            runtime.state.page_generation, generation,
+            "highlight must not request a page"
+        );
+        assert_eq!(
+            runtime.state.table_search.text, "orders",
+            "arrows retain search text and focus"
+        );
+        key(&mut runtime, Key::Command('a'));
+        key(&mut runtime, Key::Command('c'));
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("orders")
+        );
+        assert_eq!(runtime.state.table_search.text, "orders");
+
+        key(&mut runtime, Key::Enter);
+        assert_eq!(runtime.state.table.as_deref(), Some("orders"));
+        assert_eq!(runtime.state.table_search.text, "orders");
+    }
+
+    #[test]
+    fn command_click_opens_exactly_one_new_tab_and_keeps_source_browse_state() {
+        let mut state = sidebar_state();
+        state.browse.offset = 42;
+        state.browse.page_size = BrowsePageSize::Fifty;
+        tabs_host::navigation_changed(&mut state);
+        let source_id = state.tabs.as_ref().unwrap().active().id.clone();
+        let mut runtime = Runtime::new(state, sidebar_view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.physical_input(rune::PhysicalInput::Modifiers(rune::Mods {
+            cmd: true,
+            logo: true,
+            ..Default::default()
+        }));
+        click(&mut runtime, "orders");
+
+        let tabs = runtime.state.tabs.as_ref().unwrap();
+        assert_eq!(
+            tabs.tabs().len(),
+            2,
+            "Cmd-click creates exactly one target tab"
+        );
+        assert_eq!(tabs.tabs()[0].id, source_id);
+        assert_eq!(tabs.tabs()[0].identity.table.as_deref(), Some("customers"));
+        assert_eq!(tabs.active().identity.table.as_deref(), Some("orders"));
+        let source_session = runtime.state.ui_sessions.get(&format!(
+            "{source_id}:{}",
+            grid_table_key("synthetic-profile", "synthetic-tenant", "customers")
+        ));
+        assert_eq!(source_session.offset, 42);
+        assert_eq!(source_session.page_size, BrowsePageSize::Fifty);
+    }
+
+    #[test]
+    fn single_click_activates_immediately_without_writing_clipboard() {
+        let clipboard = rune::clipboard::memory();
+        clipboard.set_text("keep this clipboard text");
+        let mut runtime = runtime();
+        runtime.use_clipboard(&clipboard);
+
+        click(&mut runtime, RAW_TABLE_NAME);
+
+        assert_eq!(runtime.state.table.as_deref(), Some(RAW_TABLE_NAME));
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("keep this clipboard text")
+        );
+    }
+
+    #[test]
+    fn double_click_copies_exact_name_and_each_click_activates_without_waiting() {
+        let clipboard = rune::clipboard::memory();
+        clipboard.set_text("keep this clipboard text");
+        let mut runtime = runtime();
+        runtime.use_clipboard(&clipboard);
+
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(RAW_TABLE_NAME))
+            .expect("mounted raw table row")
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.table.as_deref(), Some(RAW_TABLE_NAME));
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("keep this clipboard text")
+        );
+
+        runtime.frame(0.1);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+
+        assert_eq!(runtime.state.table.as_deref(), Some(RAW_TABLE_NAME));
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some(RAW_TABLE_NAME)
+        );
+    }
+
+    #[test]
+    fn context_menu_copies_the_clicked_row_even_when_another_table_is_selected() {
+        let clipboard = rune::clipboard::memory();
+        clipboard.set_text("keep this clipboard text");
+        let mut runtime = runtime();
+        runtime.use_clipboard(&clipboard);
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(RAW_TABLE_NAME))
+            .expect("mounted raw table row")
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+
+        runtime.secondary_down(point.0, point.1);
+        runtime.secondary_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+
+        assert_eq!(runtime.state.table.as_deref(), Some("customers"));
+        assert_eq!(
+            runtime
+                .popup_menu()
+                .and_then(|menu| menu.find("copy-table-name"))
+                .map(PopupItem::title),
+            Some("Copy Table Name")
+        );
+        runtime
+            .resolve_popup(Some("copy-table-name"))
+            .expect("Copy Table Name menu item");
+        runtime.frame(1.0 / 60.0);
+
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some(RAW_TABLE_NAME)
+        );
+        assert_eq!(runtime.state.table.as_deref(), Some("customers"));
+    }
+
+    #[test]
+    fn search_field_keeps_normal_text_copy_behavior() {
+        let clipboard = rune::clipboard::memory();
+        clipboard.set_text("previous clipboard text");
+        let mut runtime = runtime();
+        runtime.use_clipboard(&clipboard);
+        click(&mut runtime, "table-search");
+        for character in "search me".chars() {
+            key(&mut runtime, Key::Text(character.to_string()));
+        }
+        key(&mut runtime, Key::Command('a'));
+        key(&mut runtime, Key::Command('c'));
+
+        assert_eq!(runtime.state.table_search.text, "search me");
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("search me")
+        );
+    }
+
+    #[test]
+    fn context_menu_mounts_all_swift_actions_for_clicked_row_without_selecting_it() {
+        let mut runtime = runtime();
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(RAW_TABLE_NAME))
+            .expect("clicked row")
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.secondary_down(point.0, point.1);
+        runtime.secondary_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        let menu = runtime.popup_menu().expect("context menu");
+        for id in [
+            "copy-table-name",
+            "copy-create-table-sql",
+            "open-without-saved-filters",
+            "forget-saved-filters",
+            "export-csv",
+            "export-json",
+            "export-jsonl",
+            "export-sql",
+        ] {
+            assert!(menu.find(id).is_some(), "missing menu action {id}");
+        }
+        assert_eq!(runtime.state.table.as_deref(), Some("customers"));
+        assert_eq!(
+            menu.find("copy-create-table-sql").map(PopupItem::title),
+            Some("Copy CREATE TABLE SQL")
+        );
+    }
+
+    #[test]
+    fn open_without_filters_uses_clicked_target_and_clears_live_filter_state() {
+        let mut runtime = runtime();
+        runtime
+            .state
+            .browse
+            .filters
+            .push(my_dbms_ffi::TableFilterInput {
+                column: "id".into(),
+                operator: my_dbms_ffi::TableFilterOperator::Equal,
+                value: Some("9".into()),
+                second_value: None,
+            });
+        runtime.state.browse.sort = Some(my_dbms_ffi::TableSortInput {
+            column: "id".into(),
+            direction: my_dbms_ffi::TableSortDirection::Descending,
+        });
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(RAW_TABLE_NAME))
+            .expect("clicked row")
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.secondary_down(point.0, point.1);
+        runtime.secondary_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        runtime
+            .resolve_popup(Some("open-without-saved-filters"))
+            .expect("open action");
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.table.as_deref(), Some(RAW_TABLE_NAME));
+        assert!(runtime.state.browse.filters.is_empty());
+        assert!(runtime.state.browse.sort.is_none());
+        assert!(runtime.state.sidebar_bypass_target.is_none());
+    }
+
+    #[test]
+    fn worker_sql_completion_uses_clicked_target_and_rejects_stale_context() {
+        let mut runtime = runtime();
+        let target =
+            table_sidebar_host::target(&runtime.state, RAW_TABLE_NAME).expect("clicked target");
+        let generation = runtime.state.table_sidebar.generation;
+        runtime.state.table = Some("orders".into());
+        assert!(table_sidebar_host::apply_create_sql_result(
+            &mut runtime.state,
+            &target,
+            generation,
+            Ok::<_, ()>("CREATE TABLE `audit log` (...)".to_owned()),
+            &mut Tx::default(),
+        ));
+        assert_eq!(runtime.state.status, "CREATE TABLE SQL copied");
+
+        runtime.state.status = "newer action status".into();
+        runtime.state.database = Some("other-tenant".into());
+        assert!(!table_sidebar_host::apply_create_sql_result(
+            &mut runtime.state,
+            &target,
+            generation,
+            Ok::<_, ()>("stale SQL".to_owned()),
+            &mut Tx::default(),
+        ));
+        assert_eq!(runtime.state.status, "newer action status");
+        assert_eq!(runtime.state.table.as_deref(), Some("orders"));
+    }
+
+    #[test]
+    fn full_export_dispatch_keeps_clicked_target_and_requested_format() {
+        let mut state = sidebar_state();
+        let target = table_sidebar_host::target(&state, RAW_TABLE_NAME).expect("clicked target");
+        assert_eq!(target.table, RAW_TABLE_NAME);
+        assert_eq!(
+            table_sidebar_host::export_format("export-jsonl"),
+            Some(complete_table_export_host::Format::JsonLines)
+        );
+        table_sidebar_host::dispatch(&mut state, target, Some("export-jsonl"), &mut Tx::default());
+        assert_eq!(state.table.as_deref(), Some("customers"));
+        assert!(state.status.contains("engine"));
+    }
+
+    #[test]
+    fn forget_saved_filters_replaces_preference_with_empty_without_changing_browse_session() {
+        let preference = table_sidebar_host::empty_saved_preference();
+        assert!(preference.filters.is_empty());
+        assert!(preference.sort.is_none());
+        let mut state = sidebar_state();
+        let filter = my_dbms_ffi::TableFilterInput {
+            column: "id".into(),
+            operator: my_dbms_ffi::TableFilterOperator::Equal,
+            value: Some("4".into()),
+            second_value: None,
+        };
+        state.browse.filters = vec![filter.clone()];
+        let target = table_sidebar_host::target(&state, RAW_TABLE_NAME).unwrap();
+        table_sidebar_host::dispatch(
+            &mut state,
+            target,
+            Some("forget-saved-filters"),
+            &mut Tx::default(),
+        );
+        assert_eq!(state.browse.filters, vec![filter.clone()]);
+        assert_eq!(state.table.as_deref(), Some("customers"));
+        assert!(state.status.contains("engine"));
+        let generation = state.table_sidebar.generation;
+        let forget_target = table_sidebar_host::target(&state, RAW_TABLE_NAME).unwrap();
+        assert!(table_sidebar_host::apply_forget_result(
+            &mut state,
+            &forget_target,
+            generation,
+            Ok::<_, ()>(()),
+        ));
+        assert_eq!(state.browse.filters, vec![filter]);
+        assert_eq!(state.status, "Saved filters forgotten");
+    }
+
+    #[test]
+    fn synthetic_sidebar_png_and_element_tree_render_at_both_shell_sizes() {
+        use rune::tooling::{headless, Args};
+
+        let artifact_dir =
+            std::env::temp_dir().join(format!("mydbms-rune-sidebar-{}", std::process::id()));
+        std::fs::create_dir_all(&artifact_dir).expect("create sidebar visual QA directory");
+        for (width, height) in [(900u32, 620u32), (1280, 800)] {
+            let png_path = artifact_dir.join(format!("sidebar-{width}x{height}.png"));
+            let tree_path = artifact_dir.join(format!("sidebar-{width}x{height}.tree.json"));
+            let args = Args::parse_from(
+                [
+                    "--snap".into(),
+                    png_path.to_string_lossy().into_owned(),
+                    "--tree".into(),
+                    tree_path.to_string_lossy().into_owned(),
+                    "--size".into(),
+                    format!("{width}x{height}"),
+                    "--scale".into(),
+                    "1".into(),
+                    "--theme".into(),
+                    "dark".into(),
+                ]
+                .into(),
+            );
+            let spec = AppSpec::new(
+                "MyDBMS Rune table sidebar",
+                (width as f32, height as f32),
+                sidebar_state,
+                sidebar_view,
+            );
+            headless(App::new(spec).windowless(), args);
+
+            let png = std::fs::read(png_path).expect("synthetic sidebar PNG");
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), width);
+            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), height);
+            let tree = std::fs::read_to_string(tree_path).expect("synthetic sidebar element tree");
+            for key in ["table-search", "customers", "orders", "audit log", "日本語"] {
+                assert!(
+                    tree.contains(key),
+                    "missing {key:?} at {width}x{height}: {tree}"
+                );
+            }
+        }
+    }
+}

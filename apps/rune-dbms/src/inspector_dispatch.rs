@@ -1,0 +1,274 @@
+//! Selected-row full values are private to the inspector, never installed into
+//! the immutable browse page. The poll hook reconciles every ownership change.
+use crate::*;
+use grid::inspector::value_host::{
+    self, InspectorValueCancellation, InspectorValueCompletion, InspectorValueContext,
+};
+
+#[derive(Default)]
+pub struct HostState {
+    context: Option<InspectorValueContext>,
+    cancellation: InspectorValueCancellation,
+    generation: u64,
+    values: Vec<(usize, Option<String>)>,
+}
+
+fn context(s: &State) -> Option<InspectorValueContext> {
+    if s.route != Route::Browse || !s.has_page || s.loading {
+        return None;
+    }
+    let inspector = s.inspector.as_ref()?;
+    if s.grid.row_identity_at(inspector.row_index)? != inspector.row_identity {
+        return None;
+    }
+    Some(InspectorValueContext {
+        tab_id: tabs_host::active_tab_id(s),
+        session_id: tabs_host::active_session_id(s),
+        profile_id: s.profile.clone()?,
+        database: s.database.clone()?,
+        table: s.table.clone()?,
+        schema_generation: s.grid.schema_generation()?,
+        page_generation: s.page_generation,
+        row_identity: inspector.row_identity.clone(),
+    })
+}
+
+fn apply_values(s: &mut State) {
+    let Some(inspector) = s.inspector.as_mut() else {
+        return;
+    };
+    for (column, value) in &s.inspector_values.values {
+        if let Some(cell) = inspector
+            .cells
+            .get_mut(*column)
+            .filter(|cell| cell.truncated)
+        {
+            cell.value = value.clone();
+            cell.rendered_value = value.clone();
+            cell.truncated = false;
+        }
+    }
+}
+
+pub fn values_current(s: &State) -> bool {
+    context(s).is_some() && context(s) == s.inspector_values.context
+}
+
+pub fn complete(s: &mut State, completion: InspectorValueCompletion) -> bool {
+    if context(s).as_ref() != Some(&completion.context)
+        || s.inspector_values.context.as_ref() != Some(&completion.context)
+        || s.inspector_values.generation != completion.generation
+        || !s
+            .inspector_values
+            .cancellation
+            .current(completion.generation)
+    {
+        return false;
+    }
+    s.inspector_values.values = completion.values;
+    apply_values(s);
+    true
+}
+
+pub fn poll(s: &mut State) -> bool {
+    let next = context(s);
+    if next == s.inspector_values.context {
+        apply_values(s);
+        return false;
+    }
+    s.inspector_values.cancellation.cancel();
+    s.inspector_values.values.clear();
+    s.inspector_values.context = next.clone();
+    let Some(next) = next else {
+        return false;
+    };
+    let row = s.inspector.as_ref().unwrap().row_index;
+    let generation = s.inspector_values.cancellation.issue();
+    s.inspector_values.generation = generation;
+    let access = s
+        .profiles
+        .iter()
+        .find(|p| p.id == next.profile_id)
+        .map(|p| p.access_mode)
+        .unwrap_or(ProfileAccessMode::ReadOnly);
+    let Some(request) = value_host::prepare(&s.grid, row, next, generation, access) else {
+        return false;
+    };
+    if request.targets.is_empty() {
+        return false;
+    }
+    let Some(engine) = s.engine.clone() else {
+        return false;
+    };
+    let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+        return false;
+    };
+    let cancellation = s.inspector_values.cancellation.clone();
+    std::thread::spawn(move || {
+        let api = cell_editor::FfiCellEditorApi::new(engine);
+        if let Some(result) = value_host::run(&api, &cancellation, request) {
+            handle.update(move |s, _| {
+                complete(s, result);
+            });
+        }
+    });
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cell_editor::{CellEditorApi, CellEditorError, CellTarget};
+    struct Api {
+        value: Result<Option<String>, CellEditorError>,
+        cancel: Option<InspectorValueCancellation>,
+    }
+    impl CellEditorApi for Api {
+        fn read_cell(&self, target: &CellTarget) -> Result<Option<String>, CellEditorError> {
+            assert_eq!(target.target_column, "payload");
+            assert_eq!(target.primary_key_values[0].value, "1003");
+            if let Some(cancel) = &self.cancel {
+                cancel.cancel();
+            }
+            self.value.clone()
+        }
+        fn preview_cell_update(
+            &self,
+            _: &CellTarget,
+            _: my_dbms_ffi::CellUpdateInput,
+        ) -> Result<String, CellEditorError> {
+            panic!("read only")
+        }
+        fn update_cell(
+            &self,
+            _: &CellTarget,
+            _: my_dbms_ffi::CellUpdateInput,
+        ) -> Result<(), CellEditorError> {
+            panic!("read only")
+        }
+    }
+    fn setup() -> (State, value_host::Request) {
+        let mut s = State::default();
+        fixture_inspector_scene(&mut s);
+        poll(&mut s);
+        let request = value_host::prepare(
+            &s.grid,
+            2,
+            context(&s).unwrap(),
+            s.inspector_values.generation,
+            ProfileAccessMode::ReadOnly,
+        )
+        .unwrap();
+        assert_eq!(request.targets.len(), 1);
+        (s, request)
+    }
+    fn api(value: Result<Option<String>, CellEditorError>) -> Api {
+        Api {
+            value,
+            cancel: None,
+        }
+    }
+    #[test]
+    fn inspector_full_read_preserves_page_and_distinguishes_null() {
+        for value in [
+            Some("{\"complete\":true}".into()),
+            Some("NULL".into()),
+            None,
+        ] {
+            let (mut s, request) = setup();
+            let raw = s.grid.raw_cell_value(2, 4).map(str::to_owned);
+            let result = value_host::run(
+                &api(Ok(value.clone())),
+                &s.inspector_values.cancellation,
+                request,
+            )
+            .unwrap();
+            assert!(complete(&mut s, result));
+            let field = &s.inspector.as_ref().unwrap().cells[4];
+            assert_eq!(field.value, value);
+            assert!(!field.truncated);
+            assert_eq!(s.grid.raw_cell_value(2, 4), raw.as_deref());
+            assert!(s.grid.cell_is_truncated(2, 4));
+        }
+    }
+    #[test]
+    fn inspector_failed_and_cancelled_reads_keep_preview() {
+        let (mut s, request) = setup();
+        let result = value_host::run(
+            &api(Err(CellEditorError::ApiFailure)),
+            &s.inspector_values.cancellation,
+            request.clone(),
+        )
+        .unwrap();
+        assert!(complete(&mut s, result));
+        assert!(s.inspector.as_ref().unwrap().cells[4].truncated);
+        let mut fake = api(Ok(Some("complete".into())));
+        fake.cancel = Some(s.inspector_values.cancellation.clone());
+        assert!(value_host::run(&fake, &s.inspector_values.cancellation, request).is_none());
+        assert!(s.inspector.as_ref().unwrap().cells[4].truncated);
+    }
+    #[test]
+    fn inspector_completion_rejects_row_page_tab_schema_and_close_changes() {
+        for change in 0..5 {
+            let (mut s, request) = setup();
+            let mut result = value_host::run(
+                &api(Ok(Some("complete".into()))),
+                &s.inspector_values.cancellation,
+                request,
+            )
+            .unwrap();
+            match change {
+                0 => s.inspector = grid::inspector::inspect_row(&s.grid, 1),
+                1 => s.page_generation += 1,
+                2 => {
+                    tabs_host::initialize(&mut s, None);
+                    tabs_host::add(&mut s);
+                }
+                3 => result.context.schema_generation += 1,
+                _ => s.inspector = None,
+            }
+            assert!(!complete(&mut s, result));
+        }
+    }
+    fn inspector_test_view(s: &State, cx: &mut Cx<State>) -> El {
+        let kit = app_kit(s, cx.system_dark());
+        row_inspector(s, s.inspector.as_ref().unwrap(), &kit)
+    }
+    #[test]
+    fn mounted_inspector_resolved_copy_uses_complete_raw_value_at_both_sizes() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let (mut s, request) = setup();
+            let raw = " {\"complete\":true} ";
+            let result = value_host::run(
+                &api(Ok(Some(raw.into()))),
+                &s.inspector_values.cancellation,
+                request,
+            )
+            .unwrap();
+            assert!(complete(&mut s, result));
+            let mut runtime =
+                rune::Runtime::new(s, inspector_test_view, size, rune::Env::new(false, 1.0));
+            let clipboard = rune::clipboard::memory();
+            runtime.use_clipboard(&clipboard);
+            runtime.frame(0.0);
+            let rect = runtime
+                .elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("row-inspector-copy-2-4"))
+                .unwrap()
+                .rect;
+            runtime.pointer_down(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+            runtime.pointer_up(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+            runtime.frame(0.0);
+            assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(raw));
+            assert!(runtime.state.grid.cell_is_truncated(2, 4));
+            let json = inspector_row_json_resolved(
+                &runtime.state.grid,
+                2,
+                runtime.state.inspector.as_ref(),
+            )
+            .unwrap();
+            assert!(json.contains("\"complete\":true"));
+        }
+    }
+}

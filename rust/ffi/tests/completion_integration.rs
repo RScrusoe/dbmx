@@ -14,8 +14,8 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use my_dbms_ffi::{
-    ConnectionProfileInput, ExplorerEngine, ProfileAccessMode, ProfileTlsMode, SqlCompletionKind,
-    SqlCompletionRecord,
+    ConnectionProfileInput, ExplorerEngine, ProfileAccessMode, ProfileEngine, ProfileTlsMode,
+    SqlCompletionKind, SqlCompletionRecord,
 };
 
 /// Fixture table with known columns in `mydbms_it` (see `tests/support/mysql_seed.sql`).
@@ -69,6 +69,8 @@ fn engine_with_profile(env: &MysqlEnv) -> (tempfile::TempDir, Arc<ExplorerEngine
             tls_mode: ProfileTlsMode::Disabled,
             default_database: Some(env.database.clone()),
             folder: None,
+            engine: ProfileEngine::MySql,
+            d1_account_id: None,
         })
         .expect("profile saves");
     (state_dir, engine, profile.id)

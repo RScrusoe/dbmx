@@ -1,0 +1,1117 @@
+//! Host-agnostic Rune settings panel. Workers and persistence remain owned by
+//! the host; callbacks only emit bounded typed actions and completions are
+//! accepted by generation so a late load cannot overwrite a newer draft.
+
+use crate::settings::{AppSettings, StartupMode, TimestampDisplayMode};
+use rune::{col, row, text, Cx, El, TextEdit, TextStyle};
+use rune_kit::{Button, ButtonVariant, Kit, Select, SelectAppearance, TextInput};
+
+#[path = "appearance.rs"]
+pub mod appearance;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsAction {
+    Load {
+        generation: u64,
+    },
+    Save {
+        generation: u64,
+        settings: AppSettings,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccentChangeIntent {
+    Set(String),
+    Reset,
+}
+
+pub struct SettingsViewState {
+    pub settings: AppSettings,
+    pub connect_timeout: TextEdit,
+    pub query_timeout: TextEdit,
+    pub timestamp_select_open: bool,
+    pub loading: bool,
+    pub saving: bool,
+    pub message: String,
+    pub error: Option<String>,
+    pub accent_input: TextEdit,
+    pub accent_error: Option<String>,
+    /// Last validated, selected accent. The host uses this value for the shared theme;
+    /// unsubmitted text in `accent_input` must not recolor the application.
+    pub accent_applied: Option<String>,
+    pub accent_customized: bool,
+    shutdown_save: Option<Box<dyn FnOnce(AppSettings) + Send>>,
+    generation: u64,
+    pending_save: Option<AppSettings>,
+    pending_save_generation: Option<u64>,
+    observed_draft: Option<String>,
+    autosave_deadline: Option<f64>,
+}
+
+impl Default for SettingsViewState {
+    fn default() -> Self {
+        let settings = AppSettings::default();
+        Self {
+            connect_timeout: TextEdit::new(
+                settings.effective_connect_timeout_seconds().to_string(),
+            ),
+            query_timeout: TextEdit::new(settings.effective_query_timeout_seconds().to_string()),
+            settings,
+            timestamp_select_open: false,
+            loading: false,
+            saving: false,
+            message: "Settings are stored on this Mac.".into(),
+            error: None,
+            accent_input: TextEdit::new(""),
+            accent_error: None,
+            accent_applied: None,
+            accent_customized: false,
+            shutdown_save: None,
+            generation: 0,
+            pending_save: None,
+            pending_save_generation: None,
+            observed_draft: None,
+            autosave_deadline: None,
+        }
+    }
+}
+
+impl Drop for SettingsViewState {
+    fn drop(&mut self) {
+        if let Some(save) = self.shutdown_save.take() {
+            // The runtime drops its state before app.run returns. Capture the
+            // current controls even when the debounce has not run a final poll.
+            // Invalid numeric text retains the last valid value, like Swift's
+            // numeric binding; valid boundary values are clamped as on Apply.
+            let mut snapshot = self.settings.clone();
+            if let Ok(value) = parse_timeout(&self.connect_timeout.text) {
+                snapshot.connect_timeout_seconds = Some(value.clamp(1, 600) as u32);
+            }
+            if let Ok(value) = parse_timeout(&self.query_timeout.text) {
+                snapshot.query_timeout_seconds = Some(value.clamp(1, 600) as u32);
+            }
+            save(snapshot);
+        }
+    }
+}
+
+impl SettingsViewState {
+    /// Install only after a successful load or an explicit valid save. Default
+    /// and synthetic states never write preferences just because they drop.
+    pub fn install_shutdown_save(&mut self, save: impl FnOnce(AppSettings) + Send + 'static) {
+        self.shutdown_save = Some(Box::new(save));
+    }
+
+    /// Apply a value read by the native host. Kept separate from `Default` so synthetic
+    /// view tests never touch a developer's real preferences.
+    pub fn initialize_accent(&mut self, stored_hex: Option<&str>) {
+        match stored_hex.and_then(appearance::canonical6digit_rgb) {
+            Some(hex) => {
+                self.accent_input = TextEdit::new(hex.clone());
+                self.accent_applied = Some(hex);
+                self.accent_customized = true;
+            }
+            None => {
+                self.accent_input = TextEdit::new("");
+                self.accent_applied = None;
+                self.accent_customized = false;
+            }
+        }
+        self.accent_error = None;
+    }
+
+    fn next_generation(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+    pub fn begin_load(&mut self) -> SettingsAction {
+        let generation = self.next_generation();
+        self.loading = true;
+        self.saving = false;
+        self.pending_save = None;
+        self.autosave_deadline = None;
+        self.error = None;
+        SettingsAction::Load { generation }
+    }
+    pub fn begin_save(&mut self) -> Result<SettingsAction, String> {
+        let connect = parse_timeout(&self.connect_timeout.text)
+            .map_err(|e| format!("Connection timeout {e}"))?
+            .clamp(1, 600) as u32;
+        let query = parse_timeout(&self.query_timeout.text)
+            .map_err(|e| format!("Query timeout {e}"))?
+            .clamp(1, 600) as u32;
+        if self.connect_timeout.text.trim() != connect.to_string() {
+            self.connect_timeout = TextEdit::new(connect.to_string());
+        }
+        if self.query_timeout.text.trim() != query.to_string() {
+            self.query_timeout = TextEdit::new(query.to_string());
+        }
+        let mut settings = self.settings.clone();
+        settings.connect_timeout_seconds = Some(connect);
+        settings.query_timeout_seconds = Some(query);
+        settings
+            .validate()
+            .map_err(|_| "Review the timeout values and try again.".to_owned())?;
+        let generation = self.next_generation();
+        self.saving = true;
+        self.loading = false;
+        self.error = None;
+        self.pending_save = Some(settings.clone());
+        self.pending_save_generation = Some(generation);
+        Ok(SettingsAction::Save {
+            generation,
+            settings,
+        })
+    }
+    pub fn accept_load(
+        &mut self,
+        generation: u64,
+        result: Result<AppSettings, impl std::fmt::Display>,
+    ) -> bool {
+        if generation != self.generation || !self.loading {
+            return false;
+        }
+        self.loading = false;
+        match result {
+            Ok(settings) => {
+                self.connect_timeout =
+                    TextEdit::new(settings.effective_connect_timeout_seconds().to_string());
+                self.query_timeout =
+                    TextEdit::new(settings.effective_query_timeout_seconds().to_string());
+                self.settings = settings;
+                self.observed_draft = Some(self.draft_signature());
+                self.autosave_deadline = None;
+                self.message = "Settings loaded.".into();
+                self.error = None;
+            }
+            Err(_) => {
+                self.message = "Settings could not be loaded.".into();
+                self.error = Some(self.message.clone());
+            }
+        }
+        true
+    }
+
+    /// Observe the mounted controls on Rune's monotonic poll clock. Returning
+    /// an action only after the quiet period means idle windows still wake to
+    /// flush edits, while text entry remains owned by TextEdit throughout.
+    pub fn poll_autosave(&mut self, now: f64) -> Option<SettingsAction> {
+        if self.loading {
+            return None;
+        }
+        let signature = self.draft_signature();
+        if self.observed_draft.as_deref() != Some(signature.as_str()) {
+            self.observed_draft = Some(signature);
+            self.autosave_deadline = Some(now + 0.2);
+            self.generation = self.generation.wrapping_add(1);
+            self.error = None;
+            return None;
+        }
+        if !self.saving
+            && self
+                .autosave_deadline
+                .is_some_and(|deadline| now >= deadline)
+        {
+            self.autosave_deadline = None;
+            let connect = parse_timeout(&self.connect_timeout.text)
+                .ok()?
+                .clamp(1, 600);
+            let query = parse_timeout(&self.query_timeout.text).ok()?.clamp(1, 600);
+            if self.connect_timeout.text.trim() != connect.to_string() {
+                self.connect_timeout = TextEdit::new(connect.to_string());
+            }
+            if self.query_timeout.text.trim() != query.to_string() {
+                self.query_timeout = TextEdit::new(query.to_string());
+            }
+            self.settings.connect_timeout_seconds = Some(connect as u32);
+            self.settings.query_timeout_seconds = Some(query as u32);
+            self.observed_draft = Some(self.draft_signature());
+            return self.begin_save().ok();
+        }
+        None
+    }
+
+    pub fn autosave_wake_after(&self, now: f64) -> Option<std::time::Duration> {
+        (!self.loading && !self.saving)
+            .then_some(self.autosave_deadline)
+            .flatten()
+            .map(|deadline| std::time::Duration::from_secs_f64((deadline - now).max(0.0)))
+    }
+
+    fn draft_signature(&self) -> String {
+        format!(
+            "{}|{}|{}|{}",
+            self.settings.startup_mode.as_str(),
+            self.settings.default_timestamp_mode.as_str(),
+            self.connect_timeout.text,
+            self.query_timeout.text
+        )
+    }
+    pub fn accept_save(
+        &mut self,
+        generation: u64,
+        result: Result<(), impl std::fmt::Display>,
+    ) -> bool {
+        if self.pending_save_generation != Some(generation) || !self.saving {
+            return false;
+        }
+        self.pending_save_generation = None;
+        self.saving = false;
+        if generation != self.generation {
+            self.pending_save = None;
+            return false;
+        }
+        match result {
+            Ok(()) => {
+                if let Some(mut settings) = self.pending_save.take() {
+                    // Controls can change before the next observation poll.
+                    settings.startup_mode = self.settings.startup_mode;
+                    settings.default_timestamp_mode = self.settings.default_timestamp_mode;
+                    self.settings = settings;
+                }
+                self.message = "Settings saved.".into();
+                self.error = None;
+            }
+            Err(error) => {
+                self.pending_save = None;
+                let safe = match error.to_string().as_str() {
+                    "Connection timeout could not be saved." => {
+                        "Connection timeout could not be saved."
+                    }
+                    "Connection timeout was saved, but query timeout could not be saved." => {
+                        "Connection timeout was saved, but query timeout could not be saved."
+                    }
+                    _ => "Settings could not be saved.",
+                };
+                self.message = safe.into();
+                self.error = Some(safe.into());
+            }
+        }
+        true
+    }
+
+    pub fn accent_intent(&mut self) -> Result<AccentChangeIntent, &'static str> {
+        let Some(hex) = appearance::canonical6digit_rgb(&self.accent_input.text) else {
+            self.accent_error = Some("Enter a six-digit RGB color, such as #0A7082.".into());
+            return Err("invalid accent hex");
+        };
+        self.accent_input = TextEdit::new(hex.clone());
+        self.accent_applied = Some(hex.clone());
+        self.accent_customized = true;
+        self.accent_error = None;
+        Ok(AccentChangeIntent::Set(hex))
+    }
+
+    pub fn reset_accent(&mut self) -> AccentChangeIntent {
+        self.accent_input = TextEdit::new("");
+        self.accent_applied = None;
+        self.accent_customized = false;
+        self.accent_error = None;
+        AccentChangeIntent::Reset
+    }
+}
+
+fn parse_timeout(raw: &str) -> Result<i64, &'static str> {
+    raw.trim()
+        .parse::<i64>()
+        .map_err(|_| "must be a whole number")
+}
+
+/// The host stores the model and queues actions for off-thread execution.
+pub trait SettingsHost: 'static {
+    fn settings_state(&self) -> &SettingsViewState;
+    fn settings_state_mut(&mut self) -> &mut SettingsViewState;
+    fn dispatch_settings(&mut self, action: SettingsAction);
+    /// Persist one app-local accent change separately from engine settings.
+    fn accent_changed(&mut self, intent: AccentChangeIntent) {
+        #[cfg(target_os = "macos")]
+        {
+            let mut preferences = appearance::AccentPreferences::new(
+                appearance::NativeAccentPreferenceStore::default(),
+            );
+            match intent {
+                AccentChangeIntent::Set(hex) => {
+                    preferences.set_hex(&hex);
+                }
+                AccentChangeIntent::Reset => preferences.reset(),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = intent;
+    }
+}
+
+pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let state = host.settings_state();
+    let t = &kit.c;
+    let connect = TextInput::new(&state.connect_timeout)
+        .label("Connection timeout")
+        .placeholder("10")
+        .width(Some(100.0))
+        .disabled(state.loading)
+        .on_edit(|host: &mut H| &mut host.settings_state_mut().connect_timeout)
+        .build(kit);
+    let query = TextInput::new(&state.query_timeout)
+        .label("Query timeout")
+        .placeholder("60")
+        .width(Some(100.0))
+        .disabled(state.loading)
+        .on_edit(|host: &mut H| &mut host.settings_state_mut().query_timeout)
+        .build(kit);
+    let accent_input = TextInput::new(&state.accent_input)
+        .label("Accent color hex")
+        .placeholder("#0A7082")
+        .width(Some(150.0))
+        .disabled(state.loading || state.saving)
+        .on_edit(|host: &mut H| &mut host.settings_state_mut().accent_input)
+        .build(kit)
+        .key("accent-color-input");
+    let accent_swatches = [
+        ("Teal", "#0A7082"),
+        ("Blue", "#1A73E8"),
+        ("Violet", "#805AD5"),
+        ("Red", "#D93025"),
+        ("Green", "#16834A"),
+        ("Amber", "#B86A00"),
+    ]
+    .into_iter()
+    .fold(
+        row().key("accent-presets").gap(6.0),
+        |presets, (name, hex)| {
+            let active_accent = state
+                .accent_applied
+                .as_deref()
+                .unwrap_or(appearance::DEFAULT_ACCENT_HEX);
+            presets.child(
+                Button::new(name)
+                    .variant(if active_accent.eq_ignore_ascii_case(hex) {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Neutral
+                    })
+                    .disabled(state.loading || state.saving)
+                    .on_press(move |host: &mut H| {
+                        let model = host.settings_state_mut();
+                        model.accent_input = TextEdit::new(hex);
+                        model.accent_applied = Some(hex.into());
+                        model.accent_customized = true;
+                        model.accent_error = None;
+                        host.accent_changed(AccentChangeIntent::Set(hex.into()));
+                    })
+                    .build(kit)
+                    .key(format!("accent-preset-{}", name.to_lowercase())),
+            )
+        },
+    );
+    let apply_accent = Button::new("Apply color")
+        .variant(ButtonVariant::Neutral)
+        .disabled(state.loading || state.saving)
+        .on_press(|host: &mut H| {
+            let intent = match host.settings_state_mut().accent_intent() {
+                Ok(intent) => intent,
+                Err(_) => return,
+            };
+            host.accent_changed(intent);
+        })
+        .build(kit)
+        .key("accent-color-apply");
+    let reset_accent = Button::new("Reset to default")
+        .variant(ButtonVariant::Neutral)
+        .disabled(state.loading || state.saving || !state.accent_customized)
+        .on_press(|host: &mut H| {
+            let intent = host.settings_state_mut().reset_accent();
+            host.accent_changed(intent);
+        })
+        .build(kit)
+        .key("accent-color-reset");
+    let accent_status =
+        text(state.accent_error.as_deref().unwrap_or(
+            "Applies to focus, selection, and prominent controls. Reset restores teal.",
+        ))
+        .font(TextStyle::new(12.0, 430.0))
+        .color(if state.accent_error.is_some() {
+            t.danger.fg
+        } else {
+            t.text_muted
+        });
+    let resume = Button::new("Resume last session")
+        .variant(if state.settings.startup_mode == StartupMode::Resume {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Neutral
+        })
+        .disabled(state.loading || state.saving)
+        .on_press(|host: &mut H| {
+            host.settings_state_mut().settings.startup_mode = StartupMode::Resume
+        })
+        .build(kit);
+    let resume = row().key("startup-resume").child(resume);
+    let fresh = Button::new("Start fresh")
+        .variant(if state.settings.startup_mode == StartupMode::Fresh {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Neutral
+        })
+        .disabled(state.loading || state.saving)
+        .on_press(|host: &mut H| {
+            host.settings_state_mut().settings.startup_mode = StartupMode::Fresh
+        })
+        .build(kit);
+    let fresh = row().key("startup-fresh").child(fresh);
+    let startup_explanation = match state.settings.startup_mode {
+        StartupMode::Resume => {
+            "Reopen your tabs and reconnect. Table data is always queried fresh from the server."
+        }
+        StartupMode::Fresh => "Open with a single blank tab.",
+    };
+    let timestamp_options = ["Raw", "Local", "UTC", "Relative"];
+    let timestamp_mode = match state.settings.default_timestamp_mode {
+        TimestampDisplayMode::Raw => "Raw",
+        TimestampDisplayMode::Local => "Local",
+        TimestampDisplayMode::Utc => "UTC",
+        TimestampDisplayMode::Relative => "Relative",
+    };
+    let timestamp = Select::new("default-timestamp-mode", &timestamp_options)
+        .label("Default timestamp display")
+        .current(Some(timestamp_mode))
+        .appearance(SelectAppearance::Field)
+        .width(180.0)
+        .open(state.timestamp_select_open)
+        .disabled(state.loading || state.saving)
+        .on_toggle(|host: &mut H| {
+            let model = host.settings_state_mut();
+            model.timestamp_select_open = !model.timestamp_select_open;
+        })
+        .on_close(|host: &mut H| host.settings_state_mut().timestamp_select_open = false)
+        .on_choose(|host: &mut H, choice: &str, _| {
+            let mode = match choice {
+                "Raw" => Some(TimestampDisplayMode::Raw),
+                "Local" => Some(TimestampDisplayMode::Local),
+                "UTC" => Some(TimestampDisplayMode::Utc),
+                "Relative" => Some(TimestampDisplayMode::Relative),
+                _ => None,
+            };
+            if let Some(mode) = mode {
+                host.settings_state_mut().settings.default_timestamp_mode = mode;
+            }
+        })
+        .build(kit, layer);
+    let save = Button::new(if state.saving {
+        "Saving…"
+    } else {
+        "Save changes"
+    })
+    .variant(ButtonVariant::Submit)
+    .disabled(state.saving || state.loading)
+    .on_press(
+        |host: &mut H| match host.settings_state_mut().begin_save() {
+            Ok(action) => host.dispatch_settings(action),
+            Err(message) => {
+                let model = host.settings_state_mut();
+                model.error = Some(message.clone());
+                model.message = message;
+            }
+        },
+    )
+    .build(kit);
+    let save = row().key("save-settings").child(save);
+    let status = text(state.error.as_deref().unwrap_or(&state.message))
+        .font(TextStyle::new(12.0, 430.0))
+        .color(if state.error.is_some() {
+            t.danger.fg
+        } else {
+            t.text_muted
+        });
+    col()
+        .key("settings-panel")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .gap(12.0)
+        .padding(20.0)
+        .fill(t.bg_base)
+        .child(
+            text("Settings")
+                .role("heading")
+                .level(1)
+                .font(TextStyle::new(22.0, 650.0))
+                .color(t.text_base),
+        )
+        .child(
+            text("Connection and query limits used by the database engine.")
+                .font(TextStyle::new(13.0, 430.0))
+                .color(t.text_muted),
+        )
+        .child(
+            text("On startup")
+                .role("heading")
+                .level(2)
+                .font(TextStyle::new(15.0, 620.0))
+                .color(t.text_base),
+        )
+        .child(row().gap(8.0).child(resume).child(fresh))
+        .child(
+            text(startup_explanation)
+                .font(TextStyle::new(12.0, 430.0))
+                .color(t.text_muted),
+        )
+        .child(
+            text("Timeouts")
+                .role("heading")
+                .level(2)
+                .font(TextStyle::new(15.0, 620.0))
+                .color(t.text_base),
+        )
+        .child(
+            row()
+                .gap(14.0)
+                .child(
+                    col()
+                        .gap(6.0)
+                        .child(
+                            text("Connection (seconds)")
+                                .font(kit.ty.small)
+                                .color(t.text_muted),
+                        )
+                        .child(connect),
+                )
+                .child(
+                    col()
+                        .gap(6.0)
+                        .child(
+                            text("Query (seconds)")
+                                .font(kit.ty.small)
+                                .color(t.text_muted),
+                        )
+                        .child(query),
+                ),
+        )
+        .child(
+            text("Seconds · 1–600. Defaults: 10 for connections and 60 for queries.")
+                .font(TextStyle::new(12.0, 430.0))
+                .color(t.text_muted),
+        )
+        .child(
+            text("Accent color")
+                .role("heading")
+                .level(2)
+                .font(TextStyle::new(15.0, 620.0))
+                .color(t.text_base),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(accent_input)
+                .child(apply_accent)
+                .child(reset_accent),
+        )
+        .child(accent_swatches)
+        .child(accent_status)
+        .child(
+            text("Datetime display")
+                .role("heading")
+                .level(2)
+                .font(TextStyle::new(15.0, 620.0))
+                .color(t.text_base),
+        )
+        .child(
+            row().gap(10.0).center_y().child(timestamp).child(
+                text("Changes how date and time columns are shown.")
+                    .font(TextStyle::new(12.0, 430.0))
+                    .color(t.text_muted),
+            ),
+        )
+        .child(row().gap(12.0).center_y().child(save).child(status))
+}
+
+pub fn request_load<H: SettingsHost>(host: &mut H) {
+    let action = host.settings_state_mut().begin_load();
+    host.dispatch_settings(action);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+    use std::collections::HashMap;
+
+    struct Host {
+        state: SettingsViewState,
+        actions: Vec<SettingsAction>,
+        accent_actions: Vec<AccentChangeIntent>,
+        accent_preferences: appearance::AccentPreferences<MemoryAccentStore>,
+    }
+
+    #[derive(Default)]
+    struct MemoryAccentStore(HashMap<String, String>);
+    impl appearance::AccentPreferenceStore for MemoryAccentStore {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+
+        fn set_string(&mut self, key: &str, value: &str) {
+            self.0.insert(key.into(), value.into());
+        }
+    }
+
+    impl Default for Host {
+        fn default() -> Self {
+            Self {
+                state: SettingsViewState::default(),
+                actions: Vec::new(),
+                accent_actions: Vec::new(),
+                accent_preferences: appearance::AccentPreferences::new(MemoryAccentStore::default()),
+            }
+        }
+    }
+    impl SettingsHost for Host {
+        fn settings_state(&self) -> &SettingsViewState {
+            &self.state
+        }
+        fn settings_state_mut(&mut self) -> &mut SettingsViewState {
+            &mut self.state
+        }
+        fn dispatch_settings(&mut self, action: SettingsAction) {
+            self.actions.push(action);
+        }
+        fn accent_changed(&mut self, intent: AccentChangeIntent) {
+            self.accent_actions.push(intent.clone());
+            match intent {
+                AccentChangeIntent::Set(hex) => {
+                    self.accent_preferences.set_hex(&hex);
+                }
+                AccentChangeIntent::Reset => self.accent_preferences.reset(),
+            }
+        }
+    }
+    fn runtime_view(host: &Host, cx: &mut Cx<Host>) -> El {
+        let base = rune_theme_opencode::kit(cx.system_dark());
+        let kit = appearance::kit_with_accent(&base, host.state.accent_applied.as_deref());
+        let mut layer = Vec::new();
+        view(host, cx, &kit, &mut layer)
+    }
+    fn click(runtime: &mut Runtime<Host>, key: &str) {
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap()
+            .rect;
+        let p = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_down(p.0, p.1);
+        runtime.pointer_up(p.0, p.1);
+        runtime.frame(1.0 / 60.0);
+    }
+    #[test]
+    fn timeout_defaults_resolve_to_engine_values() {
+        let s = AppSettings::default();
+        assert_eq!(s.effective_connect_timeout_seconds(), 10);
+        assert_eq!(s.effective_query_timeout_seconds(), 60);
+    }
+
+    #[test]
+    fn accent_initialization_is_canonical_and_invalid_or_missing_resets_to_default() {
+        let mut state = SettingsViewState::default();
+        state.initialize_accent(Some("  0aB1c2  "));
+        assert_eq!(state.accent_input.text, "#0AB1C2");
+        assert_eq!(state.accent_applied.as_deref(), Some("#0AB1C2"));
+        assert!(state.accent_customized);
+        state.initialize_accent(Some("#FFF"));
+        assert!(state.accent_input.text.is_empty());
+        assert_eq!(state.accent_applied, None);
+        assert!(!state.accent_customized);
+        state.initialize_accent(None);
+        assert!(state.accent_input.text.is_empty());
+        assert_eq!(state.accent_applied, None);
+        assert!(!state.accent_customized);
+    }
+
+    #[test]
+    fn accent_draft_does_not_change_applied_value_until_validated() {
+        let mut state = SettingsViewState::default();
+        state.initialize_accent(Some("#0A7082"));
+        state.accent_input.text = "#123456".into();
+        assert_eq!(state.accent_applied.as_deref(), Some("#0A7082"));
+        assert!(matches!(
+            state.accent_intent(),
+            Ok(AccentChangeIntent::Set(ref hex)) if hex == "#123456"
+        ));
+        assert_eq!(state.accent_applied.as_deref(), Some("#123456"));
+        assert_eq!(state.reset_accent(), AccentChangeIntent::Reset);
+        assert_eq!(state.accent_applied, None);
+    }
+    #[test]
+    fn invalid_timeout_does_not_emit_save_action() {
+        let mut s = SettingsViewState::default();
+        s.connect_timeout.text = "0".into();
+        let SettingsAction::Save { settings, .. } = s.begin_save().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(settings.connect_timeout_seconds, Some(1));
+        s.connect_timeout.text = "10".into();
+        s.query_timeout.text = "bad".into();
+        assert!(s.begin_save().is_err());
+        s.query_timeout.text = "60".into();
+        assert!(matches!(s.begin_save(), Ok(SettingsAction::Save { .. })));
+    }
+
+    #[test]
+    fn mounted_settings_autosave_coalesces_and_wakes_at_quiet_deadline() {
+        let mut state = SettingsViewState::default();
+        state.observed_draft = Some(state.draft_signature());
+        // Establish the first observed draft without creating an edit.
+        state.poll_autosave(1.0);
+        state.settings.startup_mode = StartupMode::Fresh;
+        assert!(state.poll_autosave(2.0).is_none());
+        state.settings.default_timestamp_mode = TimestampDisplayMode::Utc;
+        state.connect_timeout.text = "700".into();
+        state.query_timeout.text = "-2".into();
+        assert!(state.poll_autosave(2.1).is_none());
+        assert_eq!(
+            state.autosave_wake_after(2.1),
+            Some(std::time::Duration::from_millis(200))
+        );
+        assert!(state.poll_autosave(2.29).is_none());
+        let SettingsAction::Save {
+            settings,
+            generation,
+        } = state.poll_autosave(2.31).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(settings.startup_mode, StartupMode::Fresh);
+        assert_eq!(settings.default_timestamp_mode, TimestampDisplayMode::Utc);
+        assert_eq!(settings.connect_timeout_seconds, Some(600));
+        assert_eq!(settings.query_timeout_seconds, Some(1));
+        assert!(state.accept_save(generation, Ok::<_, String>(())));
+    }
+
+    #[test]
+    fn stale_save_completion_cannot_replace_newer_edit_and_text_stays_editable() {
+        let mut state = SettingsViewState::default();
+        state.observed_draft = Some(state.draft_signature());
+        state.poll_autosave(1.0);
+        state.settings.default_timestamp_mode = TimestampDisplayMode::Utc;
+        state.settings.startup_mode = StartupMode::Fresh;
+        assert!(state.poll_autosave(1.1).is_none());
+        let SettingsAction::Save { generation, .. } = state.poll_autosave(1.3).unwrap() else {
+            unreachable!()
+        };
+        state.connect_timeout.text = "45".into();
+        state.settings.default_timestamp_mode = TimestampDisplayMode::Raw;
+        assert!(state.poll_autosave(1.31).is_none());
+        assert!(!state.accept_save(generation, Ok::<_, String>(())));
+        assert_eq!(state.connect_timeout.text, "45");
+        assert_eq!(state.settings.startup_mode, StartupMode::Fresh);
+        assert_eq!(
+            state.settings.default_timestamp_mode,
+            TimestampDisplayMode::Raw
+        );
+        assert!(!state.saving);
+    }
+    #[test]
+    fn old_save_completion_cannot_clear_newer_save_ownership() {
+        let mut state = SettingsViewState::default();
+        let SettingsAction::Save {
+            generation: old, ..
+        } = state.begin_save().unwrap()
+        else {
+            unreachable!()
+        };
+        state.connect_timeout = TextEdit::new("38");
+        let SettingsAction::Save {
+            generation: current,
+            ..
+        } = state.begin_save().unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(!state.accept_save(old, Ok::<_, String>(())));
+        assert!(state.saving);
+        assert_eq!(state.pending_save_generation, Some(current));
+        assert!(state.accept_save(current, Ok::<_, String>(())));
+        assert_eq!(state.settings.connect_timeout_seconds, Some(38));
+    }
+
+    #[test]
+    fn autosave_waits_for_slow_load_without_invalidating_or_saving_defaults() {
+        let mut state = SettingsViewState::default();
+        let SettingsAction::Load { generation } = state.begin_load() else {
+            unreachable!()
+        };
+        assert!(state.poll_autosave(1.0).is_none());
+        assert!(state.poll_autosave(2.0).is_none());
+        assert!(state.autosave_wake_after(2.0).is_none());
+        let mut loaded = AppSettings::default();
+        loaded.connect_timeout_seconds = Some(47);
+        assert!(state.accept_load(generation, Ok::<_, String>(loaded)));
+        assert_eq!(state.connect_timeout.text, "47");
+        assert!(state.poll_autosave(3.0).is_none());
+        assert!(state.autosave_wake_after(3.0).is_none());
+    }
+
+    #[test]
+    fn stale_completion_is_ignored_and_errors_are_redacted() {
+        let mut s = SettingsViewState::default();
+        let SettingsAction::Load { generation } = s.begin_load() else {
+            unreachable!()
+        };
+        let _save = s.begin_save().unwrap();
+        assert!(!s.accept_load(generation, Ok::<_, String>(AppSettings::default())));
+        let SettingsAction::Save { generation, .. } = _save else {
+            unreachable!()
+        };
+        assert!(s.accept_save(generation, Err("secret path /private/token")));
+        assert_eq!(s.error.as_deref(), Some("Settings could not be saved."));
+    }
+
+    #[test]
+    fn selected_timestamp_mode_is_included_in_the_save_action() {
+        let mut state = SettingsViewState::default();
+        state.settings.default_timestamp_mode = TimestampDisplayMode::Utc;
+        let SettingsAction::Save { settings, .. } = state.begin_save().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(settings.default_timestamp_mode, TimestampDisplayMode::Utc);
+    }
+
+    #[test]
+    fn mounted_startup_choices_dispatch_selected_mode_and_render_at_both_sizes() {
+        use rune::tooling::{headless, Args};
+        for (width, height) in [(900u32, 620u32), (1280, 800)] {
+            let factory = Host::default;
+            let mut runtime = Runtime::new(
+                factory(),
+                runtime_view,
+                (width as f32, height as f32),
+                Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            let tree = runtime
+                .elements()
+                .iter()
+                .filter(|e| {
+                    e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("settings-panel"))
+                        || e.text.is_some()
+                })
+                .map(|e| format!("{:?} {:?} {:?}", e.key, e.text, e.rect))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                tree.contains("Resume last session")
+                    && tree.contains("Start fresh")
+                    && tree.contains("Reopen your tabs")
+                    && tree.contains("Accent color")
+                    && tree.contains("Apply color")
+                    && tree.contains("Reset to default")
+                    && tree.contains("Blue")
+                    && tree.contains("Amber"),
+                "{tree}"
+            );
+            let dir = std::env::temp_dir().join("mydbms-rune-startup-settings");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("tree-{width}x{height}.txt")), &tree).unwrap();
+            let path = dir.join(format!("settings-{width}x{height}.png"));
+            let tree_path = dir.join(format!("settings-{width}x{height}.tree.json"));
+            let spec = rune::AppSpec::new(
+                "MyDBMS Rune settings",
+                (width as f32, height as f32),
+                factory,
+                runtime_view,
+            );
+            let args = Args::parse_from(vec![
+                "rune".into(),
+                "--scale".into(),
+                "1".into(),
+                "--snap".into(),
+                path.to_string_lossy().into_owned(),
+                "--tree".into(),
+                tree_path.to_string_lossy().into_owned(),
+                "--at".into(),
+                "0".into(),
+            ]);
+            headless(rune::App::new(spec).windowless(), args);
+            let png = std::fs::read(path).unwrap();
+            assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), width);
+            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), height);
+            let accessibility_tree = std::fs::read_to_string(tree_path).unwrap();
+            assert!(
+                accessibility_tree.contains("Accent color"),
+                "{accessibility_tree}"
+            );
+            assert!(accessibility_tree.contains("Blue"), "{accessibility_tree}");
+        }
+
+        let mut runtime = Runtime::new(
+            Host::default(),
+            runtime_view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        click(&mut runtime, "startup-fresh");
+        assert_eq!(
+            runtime.state.state.settings.startup_mode,
+            StartupMode::Fresh
+        );
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| { element.text.as_deref() == Some("Open with a single blank tab.") }));
+        click(&mut runtime, "startup-resume");
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            runtime.state.state.settings.startup_mode,
+            StartupMode::Resume
+        );
+        click(&mut runtime, "save-settings");
+        let save = runtime
+            .state
+            .actions
+            .iter()
+            .find(|a| matches!(a, SettingsAction::Save { .. }))
+            .unwrap();
+        let SettingsAction::Save { settings, .. } = save else {
+            unreachable!()
+        };
+        assert_eq!(settings.startup_mode, StartupMode::Resume);
+    }
+
+    #[test]
+    fn native_accent_controls_emit_valid_set_and_reset_intents() {
+        let mut runtime = Runtime::new(
+            Host::default(),
+            runtime_view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        assert_eq!(runtime.state.accent_preferences.stored_hex(), None);
+        click(&mut runtime, "accent-preset-blue");
+        assert_eq!(
+            runtime.state.accent_actions,
+            [AccentChangeIntent::Set("#1A73E8".into())]
+        );
+        assert_eq!(
+            runtime.state.accent_preferences.stored_hex().as_deref(),
+            Some("#1A73E8")
+        );
+        click(&mut runtime, "accent-color-reset");
+        assert_eq!(
+            runtime.state.accent_actions.last(),
+            Some(&AccentChangeIntent::Reset)
+        );
+        assert_eq!(
+            runtime.state.accent_preferences.stored_hex().as_deref(),
+            Some("")
+        );
+
+        let input = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("accent-color-input"))
+            .unwrap()
+            .rect;
+        let (x, y) = (input[0] + input[2] / 2.0, input[1] + input[3] / 2.0);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        for character in "#12ab34".chars() {
+            runtime.key(rune::KeyEvent {
+                key: rune::Key::Text(character.to_string()),
+                mods: Default::default(),
+            });
+        }
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, "accent-color-apply");
+        assert_eq!(
+            runtime.state.accent_actions.last(),
+            Some(&AccentChangeIntent::Set("#12AB34".into()))
+        );
+        assert_eq!(runtime.state.state.accent_input.text, "#12AB34");
+        assert_eq!(
+            runtime.state.state.accent_applied.as_deref(),
+            Some("#12AB34")
+        );
+
+        runtime.state.state.accent_input.text = "#FFF".into();
+        click(&mut runtime, "accent-color-apply");
+        assert_eq!(runtime.state.accent_actions.len(), 3);
+        assert!(runtime.state.state.accent_error.is_some());
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn shutdown_captures_current_controls_before_debounce_or_final_poll() {
+        let received = Arc::new(Mutex::new(None));
+        let capture = received.clone();
+        let mut state = SettingsViewState::default();
+        state.install_shutdown_save(move |settings| *capture.lock().unwrap() = Some(settings));
+        state.connect_timeout = TextEdit::new("23");
+        state.query_timeout = TextEdit::new("999");
+        state.settings.startup_mode = StartupMode::Fresh;
+        state.settings.default_timestamp_mode = TimestampDisplayMode::Utc;
+        drop(state);
+        let settings = received.lock().unwrap().clone().unwrap();
+        assert_eq!(settings.connect_timeout_seconds, Some(23));
+        assert_eq!(settings.query_timeout_seconds, Some(600));
+        assert_eq!(settings.startup_mode, StartupMode::Fresh);
+        assert_eq!(settings.default_timestamp_mode, TimestampDisplayMode::Utc);
+    }
+
+    #[test]
+    fn shutdown_preserves_edits_after_save_before_observation_poll() {
+        let received = Arc::new(Mutex::new(None));
+        let capture = received.clone();
+        let mut state = SettingsViewState::default();
+        state.install_shutdown_save(move |settings| *capture.lock().unwrap() = Some(settings));
+        let SettingsAction::Save { generation, .. } = state.begin_save().unwrap() else {
+            unreachable!()
+        };
+        state.connect_timeout = TextEdit::new("37");
+        state.settings.startup_mode = StartupMode::Fresh;
+        state.settings.default_timestamp_mode = TimestampDisplayMode::Utc;
+        assert!(state.accept_save(generation, Ok::<_, String>(())));
+        drop(state);
+        let value = received.lock().unwrap().clone().unwrap();
+        assert_eq!(value.connect_timeout_seconds, Some(37));
+        assert_eq!(value.startup_mode, StartupMode::Fresh);
+        assert_eq!(value.default_timestamp_mode, TimestampDisplayMode::Utc);
+    }
+
+    #[test]
+    fn shutdown_keeps_valid_values_for_invalid_draft_and_default_has_no_writer() {
+        let state = SettingsViewState::default();
+        assert!(state.shutdown_save.is_none());
+        drop(state);
+        let received = Arc::new(Mutex::new(None));
+        let capture = received.clone();
+        let mut state = SettingsViewState::default();
+        state.settings.connect_timeout_seconds = Some(42);
+        state.install_shutdown_save(move |settings| *capture.lock().unwrap() = Some(settings));
+        state.connect_timeout = TextEdit::new("invalid");
+        drop(state);
+        assert_eq!(
+            received
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .connect_timeout_seconds,
+            Some(42)
+        );
+    }
+}

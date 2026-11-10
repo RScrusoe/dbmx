@@ -48,7 +48,9 @@ final class LiveEngineInteractionTests: XCTestCase {
             accessMode: .readOnly,
             tlsMode: .disabled,
             defaultDatabase: database,
-            folder: nil
+            folder: nil,
+            engine: .mySql,
+            d1AccountId: nil
         ))
         return Fixture(engine: engine, profileID: profileID, database: database)
     }

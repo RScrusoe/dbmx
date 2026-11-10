@@ -23,6 +23,7 @@ use sqlx::{
 use thiserror::Error;
 
 pub mod completion;
+pub mod d1;
 pub mod diagnostics;
 
 use diagnostics::{DiagnosticDetails, DiagnosticOutcome, DiagnosticsRecorder};
@@ -256,6 +257,8 @@ pub enum ConnectorError {
     CellDecode,
     #[error("query statement is not allowed on this connection")]
     InvalidQuery,
+    #[error("{operation} is not supported on this connection")]
+    UnsupportedOperation { operation: &'static str },
     #[error("write statement affected {actual} rows; expected {expected}")]
     RowCountMismatch { expected: u64, actual: u64 },
 }
@@ -2077,7 +2080,8 @@ const fn diagnostic_error_kind(error: &ConnectorError) -> &'static str {
         ConnectorError::InvalidBrowseRequest => "invalid_browse_request",
         ConnectorError::DatabaseOperation { operation }
         | ConnectorError::ConnectionFailed { operation }
-        | ConnectorError::OperationTimedOut { operation } => operation,
+        | ConnectorError::OperationTimedOut { operation }
+        | ConnectorError::UnsupportedOperation { operation } => operation,
         ConnectorError::TableHasNoColumns => "table_has_no_columns",
         ConnectorError::ReadOnly => "read_only",
         ConnectorError::InvalidCellUpdate => "invalid_cell_update",

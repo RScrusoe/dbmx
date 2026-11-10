@@ -288,6 +288,16 @@ enum Theme {
         light: NSColor(calibratedWhite: 0.955, alpha: 1),
         dark: NSColor(calibratedWhite: 0.09, alpha: 1)
     )
+
+    /// Text on the recessed plane (`sunkenNS`), i.e. input wells and code
+    /// fields. Provided as a Theme pair rather than `labelColor` so the
+    /// editor can resolve the surface and its glyphs from one appearance and
+    /// never deliver a mixed light/dark pairing inside a modal.
+    static let onSunkenNS = nsAdaptive(
+        light: NSColor(calibratedWhite: 0.10, alpha: 1),
+        dark: NSColor(calibratedWhite: 0.92, alpha: 1)
+    )
+
     static let hairlineNS = nsAdaptive(
         light: NSColor.black.withAlphaComponent(0.13),
         dark: NSColor.white.withAlphaComponent(0.10)

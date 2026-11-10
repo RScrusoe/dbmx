@@ -1,4 +1,5 @@
 import Combine
+import AppKit
 import DBMSDomain
 import DBMSFFI
 import Foundation
@@ -1175,7 +1176,7 @@ public final class ExplorerViewModel: ObservableObject {
     }
 
     public func saveProfile() async {
-        guard let validationMessage = validationMessage(for: profileDraft) else {
+        guard let validationMessage = profileDraft.validationMessage else {
             profileActionState = .working
             let editedProfileID = profileDraft.id
             do {
@@ -1198,7 +1199,7 @@ public final class ExplorerViewModel: ObservableObject {
     }
 
     public func testProfile() async {
-        guard let validationMessage = validationMessage(for: profileDraft) else {
+        guard let validationMessage = profileDraft.validationMessage else {
             profileActionState = .working
             do { try await client.test(profile: profileDraft); profileActionState = .succeeded("Connection succeeded.") }
             catch { profileActionState = .failed(message(for: error)) }
@@ -1969,8 +1970,32 @@ public final class ExplorerViewModel: ObservableObject {
         case let .cellUpdate(row, column, newValue):
             return await updateCell(row: row, column: column, newValue: newValue)
         case let .rowDelete(rows):
+            guard copyDeletedRowsInsertBackup(rows) else {
+                cellEditState = .failed(
+                    "The affected rows could not be copied to the clipboard as INSERT SQL before deleting, "
+                        + "so nothing was written. Refresh the table and try the delete again."
+                )
+                return false
+            }
             return await deleteRows(rows)
         }
+    }
+
+    /// A confirmed delete first puts the affected rows' full INSERT SQL on the
+    /// clipboard, so deletion is reversible by hand even without an undo
+    /// stack. The copy reads the same snapshot and row indexes the delete
+    /// immediately targets, and a failed copy blocks the write: deleting
+    /// without the backup would be a silent safety-net loss.
+    private func copyDeletedRowsInsertBackup(_ rows: IndexSet) -> Bool {
+        guard let snapshot = loadedSnapshot else { return false }
+        guard let insertSQL = try? TableRowExporter.render(
+            snapshot: snapshot,
+            selectedRows: rows,
+            format: .insertSQL
+        ) else { return false }
+        NSPasteboard.general.clearContents()
+        guard NSPasteboard.general.setString(insertSQL, forType: .string) else { return false }
+        return true
     }
 
     public func cancelPendingWrite() {
@@ -4601,16 +4626,24 @@ public final class ExplorerViewModel: ObservableObject {
         syncAutoRefreshFilterHold()
     }
 
-    private func validationMessage(for draft: ExplorerProfileDraft) -> String? {
-        if draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Enter a profile name." }
-        if draft.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Enter a MySQL host." }
-        guard let port = Int(draft.port), (1...65_535).contains(port) else { return "Enter a valid port." }
-        return nil
-    }
-
     private func message(for error: Error) -> String {
         guard let error = error as? ExplorerClientError else { return "The operation could not be completed." }
         return error.errorDescription ?? "The operation could not be completed."
+    }
+}
+
+extension ExplorerProfileDraft {
+    /// First blocking problem with the draft, or nil when it can be saved or tested.
+    var validationMessage: String? {
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Enter a profile name." }
+        if engine == .d1 {
+            return defaultDatabase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "Enter the D1 database name."
+                : nil
+        }
+        if host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Enter a MySQL host." }
+        guard let portNumber = Int(port), (1...65_535).contains(portNumber) else { return "Enter a valid port." }
+        return nil
     }
 }
 

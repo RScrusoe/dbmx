@@ -8,7 +8,9 @@ use std::{
 #[cfg(unix)]
 use std::{fs, os::unix::fs::PermissionsExt};
 
-use my_dbms_domain::{AccessMode, FilterOperator, SortDirection, TableFilter, TableSort, TlsMode};
+use my_dbms_domain::{
+    AccessMode, ConnectionEngine, FilterOperator, SortDirection, TableFilter, TableSort, TlsMode,
+};
 use rusqlite::{Connection, Transaction};
 use thiserror::Error;
 
@@ -16,7 +18,7 @@ use thiserror::Error;
 pub const COMPONENT_NAME: &str = "persistence";
 
 /// Latest schema owned by this crate.
-pub const CURRENT_SCHEMA_VERSION: u32 = 13;
+pub const CURRENT_SCHEMA_VERSION: u32 = 14;
 pub const MAX_RECENT_DATABASES_PER_PROFILE: usize = 5;
 const MAX_RECENT_DATABASES_PER_PROFILE_SQL: i64 = 5;
 pub const MAX_RECENT_QUICK_CONNECTS: usize = 10;
@@ -307,6 +309,13 @@ pub const APP_MIGRATIONS: &[Migration] = &[
                   ON usage_events(recorded_at);
               CREATE INDEX usage_events_kind_recorded_at
                   ON usage_events(event_kind, recorded_at);",
+    },
+    Migration {
+        version: 14,
+        name: "add engine and d1 account to connection profiles",
+        sql: "ALTER TABLE connection_profiles ADD COLUMN engine TEXT NOT NULL DEFAULT 'mysql'
+                  CHECK(engine IN ('mysql', 'd1'));
+              ALTER TABLE connection_profiles ADD COLUMN d1_account_id TEXT;",
     },
 ];
 
@@ -794,6 +803,7 @@ impl ConnectionProfileId {
 pub struct ConnectionProfile {
     id: ConnectionProfileId,
     name: String,
+    engine: ConnectionEngine,
     host: String,
     port: u16,
     username: String,
@@ -801,7 +811,14 @@ pub struct ConnectionProfile {
     tls_mode: TlsMode,
     default_database: Option<String>,
     folder: Option<String>,
+    d1_account_id: Option<String>,
 }
+
+/// Host and port recorded for D1 profiles. D1 is reached through the Cloudflare
+/// API over HTTPS, so these describe the real transport. The columns are NOT NULL
+/// and the port has a CHECK constraint, so a placeholder would be rejected.
+const D1_TRANSPORT_HOST: &str = "api.cloudflare.com";
+const D1_TRANSPORT_PORT: u16 = 443;
 
 impl ConnectionProfile {
     #[must_use]
@@ -845,6 +862,7 @@ impl ConnectionProfile {
         Self {
             id,
             name: name.into(),
+            engine: ConnectionEngine::MySql,
             host: host.into(),
             port,
             username: username.into(),
@@ -852,12 +870,49 @@ impl ConnectionProfile {
             tls_mode,
             default_database,
             folder,
+            d1_account_id: None,
+        }
+    }
+
+    /// A D1 profile. D1 has no username or password, and its database
+    /// is stored as the default database so the browse flow stays shared. D1
+    /// writes run through the same wrangler CLI as its reads, so the access
+    /// mode is the user's explicit choice, honored like any profile.
+    #[must_use]
+    pub fn new_d1(
+        id: ConnectionProfileId,
+        name: impl Into<String>,
+        database: impl Into<String>,
+        account_id: Option<String>,
+        access_mode: AccessMode,
+        folder: Option<String>,
+    ) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            engine: ConnectionEngine::D1,
+            host: D1_TRANSPORT_HOST.to_owned(),
+            port: D1_TRANSPORT_PORT,
+            username: String::new(),
+            access_mode,
+            tls_mode: TlsMode::Required,
+            default_database: Some(database.into()),
+            folder,
+            d1_account_id: account_id,
         }
     }
 
     #[must_use]
     pub fn id(&self) -> &ConnectionProfileId {
         &self.id
+    }
+    #[must_use]
+    pub const fn engine(&self) -> ConnectionEngine {
+        self.engine
+    }
+    #[must_use]
+    pub fn d1_account_id(&self) -> Option<&str> {
+        self.d1_account_id.as_deref()
     }
     #[must_use]
     pub fn name(&self) -> &str {
@@ -900,6 +955,7 @@ impl std::fmt::Debug for ConnectionProfile {
             .debug_struct("ConnectionProfile")
             .field("id", &self.id)
             .field("name", &self.name)
+            .field("engine", &self.engine)
             .field("host", &self.host)
             .field("port", &self.port)
             .field("username", &self.username)
@@ -907,6 +963,7 @@ impl std::fmt::Debug for ConnectionProfile {
             .field("tls_mode", &self.tls_mode)
             .field("default_database", &self.default_database)
             .field("folder", &self.folder)
+            .field("d1_account_id", &self.d1_account_id)
             .finish()
     }
 }
@@ -923,7 +980,7 @@ impl ConnectionProfileRepository<'_> {
     /// Returns a redacted operation error when the query cannot be completed.
     pub fn list(&self) -> Result<Vec<ConnectionProfile>, PersistenceError> {
         let mut statement = self.store.connection.prepare_cached(
-            "SELECT profile_id, name, host, port, username, access_mode, tls_mode, default_database, folder
+            "SELECT profile_id, name, host, port, username, access_mode, tls_mode, default_database, folder, engine, d1_account_id
              FROM connection_profiles ORDER BY name COLLATE NOCASE, profile_id",
         ).map_err(PersistenceError::OperationFailed)?;
         let profiles = statement
@@ -943,7 +1000,7 @@ impl ConnectionProfileRepository<'_> {
         id: &ConnectionProfileId,
     ) -> Result<Option<ConnectionProfile>, PersistenceError> {
         let mut statement = self.store.connection.prepare_cached(
-            "SELECT profile_id, name, host, port, username, access_mode, tls_mode, default_database, folder
+            "SELECT profile_id, name, host, port, username, access_mode, tls_mode, default_database, folder, engine, d1_account_id
              FROM connection_profiles WHERE profile_id = ?1",
         ).map_err(PersistenceError::OperationFailed)?;
         let mut rows = statement
@@ -977,14 +1034,16 @@ impl ConnectionProfileRepository<'_> {
         transaction
             .execute(
                 "INSERT INTO connection_profiles(
-                profile_id, name, host, port, username, access_mode, tls_mode, default_database, folder
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                profile_id, name, host, port, username, access_mode, tls_mode, default_database, folder,
+                engine, d1_account_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(profile_id) DO UPDATE SET
                 name = excluded.name, host = excluded.host, port = excluded.port,
                 username = excluded.username, access_mode = excluded.access_mode,
                 tls_mode = excluded.tls_mode,
                 default_database = excluded.default_database,
-                folder = excluded.folder",
+                folder = excluded.folder,
+                engine = excluded.engine, d1_account_id = excluded.d1_account_id",
                 (
                     profile.id.as_str(),
                     profile.name(),
@@ -995,6 +1054,8 @@ impl ConnectionProfileRepository<'_> {
                     tls_mode_to_storage(profile.tls_mode()),
                     profile.default_database(),
                     profile.folder(),
+                    engine_to_storage(profile.engine()),
+                    profile.d1_account_id(),
                 ),
             )
             .map_err(PersistenceError::OperationFailed)?;
@@ -1367,17 +1428,49 @@ fn connection_profile_from_row(
     let port: u16 = row.get(3)?;
     let access_mode: String = row.get(5)?;
     let tls_mode: String = row.get(6)?;
-    Ok(ConnectionProfile::new_with_folder(
-        ConnectionProfileId::new(row.get::<_, String>(0)?),
-        row.get::<_, String>(1)?,
-        row.get::<_, String>(2)?,
-        port,
-        row.get::<_, String>(4)?,
-        access_mode_from_storage(&access_mode)?,
-        tls_mode_from_storage(&tls_mode)?,
-        row.get(7)?,
-        row.get(8)?,
-    ))
+    let engine: String = row.get(9)?;
+    let id = ConnectionProfileId::new(row.get::<_, String>(0)?);
+    let name = row.get::<_, String>(1)?;
+    let folder: Option<String> = row.get(8)?;
+    match engine_from_storage(&engine)? {
+        ConnectionEngine::MySql => Ok(ConnectionProfile::new_with_folder(
+            id,
+            name,
+            row.get::<_, String>(2)?,
+            port,
+            row.get::<_, String>(4)?,
+            access_mode_from_storage(&access_mode)?,
+            tls_mode_from_storage(&tls_mode)?,
+            row.get(7)?,
+            folder,
+        )),
+        ConnectionEngine::D1 => {
+            let database: Option<String> = row.get(7)?;
+            Ok(ConnectionProfile::new_d1(
+                id,
+                name,
+                database.unwrap_or_default(),
+                row.get(10)?,
+                access_mode_from_storage(&access_mode)?,
+                folder,
+            ))
+        }
+    }
+}
+
+fn engine_to_storage(value: ConnectionEngine) -> &'static str {
+    match value {
+        ConnectionEngine::MySql => "mysql",
+        ConnectionEngine::D1 => "d1",
+    }
+}
+
+fn engine_from_storage(value: &str) -> Result<ConnectionEngine, rusqlite::Error> {
+    match value {
+        "mysql" => Ok(ConnectionEngine::MySql),
+        "d1" => Ok(ConnectionEngine::D1),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
 }
 
 fn access_mode_to_storage(value: AccessMode) -> &'static str {
@@ -5746,6 +5839,87 @@ mod tests {
             reloaded.map(|p| p.access_mode()),
             Some(AccessMode::ReadWrite)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn d1_profile_round_trips_engine_database_and_account_without_mysql_fields(
+    ) -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = ConnectionProfile::new_d1(
+            ConnectionProfileId::new("profile-d1"),
+            "shop1 prod",
+            "shop1-prod",
+            Some("0123456789abcdef0123456789abcdef".to_owned()),
+            AccessMode::ReadWrite,
+            Some("Clients".to_owned()),
+        );
+
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+        let reloaded = store
+            .connection_profiles()
+            .read(&ConnectionProfileId::new("profile-d1"))?
+            .expect("saved d1 profile");
+
+        assert_eq!(reloaded.engine(), ConnectionEngine::D1);
+        assert_eq!(reloaded.default_database(), Some("shop1-prod"));
+        assert_eq!(
+            reloaded.d1_account_id(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(reloaded.access_mode(), AccessMode::ReadWrite);
+        assert_eq!(reloaded.folder(), Some("Clients"));
+        assert_eq!(reloaded, profile);
+
+        // A read-only D1 profile keeps round-tripping the other way, so the
+        // persisted mode is authoritative rather than the D1 default.
+        let read_only = ConnectionProfile::new_d1(
+            ConnectionProfileId::new("profile-d1"),
+            "shop1 prod",
+            "shop1-prod",
+            None,
+            AccessMode::ReadOnly,
+            None,
+        );
+        store
+            .connection_profiles()
+            .save(&read_only, &CleartextCredential::new(""))?;
+        let reloaded = store
+            .connection_profiles()
+            .read(&ConnectionProfileId::new("profile-d1"))?
+            .expect("saved d1 profile");
+        assert_eq!(reloaded.access_mode(), AccessMode::ReadOnly);
+        Ok(())
+    }
+
+    #[test]
+    fn existing_mysql_profiles_default_to_the_mysql_engine_after_migration_14(
+    ) -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = ConnectionProfile::new(
+            ConnectionProfileId::new("profile-mysql"),
+            "Legacy",
+            "db.example.test",
+            3306,
+            "reader",
+            AccessMode::ReadOnly,
+            TlsMode::Required,
+            None,
+        );
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new("secret"))?;
+
+        let reloaded = store
+            .connection_profiles()
+            .read(&ConnectionProfileId::new("profile-mysql"))?
+            .expect("saved mysql profile");
+
+        assert_eq!(reloaded.engine(), ConnectionEngine::MySql);
+        assert_eq!(reloaded.d1_account_id(), None);
+        assert_eq!(reloaded, profile);
         Ok(())
     }
 

@@ -1589,6 +1589,8 @@ public struct NativeShellView: View {
             .shadow(color: .black.opacity(0.25), radius: 24, x: 0, y: 8)
             .padding(32)
         }
+        .onAppear { installEscapeMonitor() }
+        .onDisappear { installEscapeMonitor() }
         .accessibilityIdentifier("cell-inspector-overlay")
     }
 
@@ -3593,64 +3595,29 @@ private enum ConnectionSidebarFocus: Hashable {
 private struct ProfileEditorView: View {
     @ObservedObject var viewModel: ExplorerViewModel
 
+    /// The whole editor is one explicit two-column grid: a fixed label
+    /// column and flexible controls. A fixed width keeps every row aligned
+    /// regardless of which engine's fields are showing — the variable
+    /// auto-sized label column of a `Form` let the longest label ("Cloudflare
+    /// account ID") push its neighbors out through the sheet's left edge.
+    private static let labelWidth: CGFloat = 144
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: Theme.Space.l) {
             Text(viewModel.profileDraft.id == nil ? "New Connection" : "Edit Connection")
                 .font(.title2.bold())
-            Form {
-                TextField("Name", text: $viewModel.profileDraft.name)
-                TextField("Host", text: $viewModel.profileDraft.host)
-                TextField("Port", text: $viewModel.profileDraft.port)
-                TextField("Username (optional)", text: $viewModel.profileDraft.username)
-                HStack {
-                    SecureField(
-                        viewModel.profileDraft.id == nil ? "Password (optional)" : "New password (optional)",
-                        text: Binding(
-                            get: { viewModel.profileDraft.password },
-                            set: {
-                                viewModel.profileDraft.password = $0
-                                viewModel.profileDraft.replaceSavedPassword = true
-                            }
-                        )
-                    )
-                    if viewModel.profileDraft.id != nil {
-                        Button("Clear saved password") {
-                            viewModel.profileDraft.password = ""
-                            viewModel.profileDraft.replaceSavedPassword = true
-                        }
-                        .buttonStyle(.link)
-                    }
+            VStack(alignment: .leading, spacing: Theme.Space.m) {
+                engineCards
+                nameRow
+                if viewModel.profileDraft.engine == .mySQL {
+                    mySQLFields
+                } else {
+                    d1Fields
                 }
-                if viewModel.profileDraft.id != nil && !viewModel.profileDraft.replaceSavedPassword {
-                    Text("Leave blank to keep the saved password.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Picker("TLS", selection: $viewModel.profileDraft.tlsMode) {
-                    ForEach(ExplorerTLSMode.allCases) { mode in Text(mode.displayName).tag(mode) }
-                }
-                Picker("Access", selection: $viewModel.profileDraft.accessMode) {
-                    ForEach(ExplorerAccessMode.allCases) { mode in Text(mode.displayName).tag(mode) }
-                }
-                HStack {
-                    TextField("Folder (optional)", text: $viewModel.profileDraft.folder)
-                    if !viewModel.existingFolderNames.isEmpty {
-                        Menu {
-                            ForEach(viewModel.existingFolderNames, id: \.self) { folder in
-                                Button(folder) { viewModel.profileDraft.folder = folder }
-                            }
-                            Divider()
-                            Button("No folder") { viewModel.profileDraft.folder = "" }
-                        } label: {
-                            Image(systemName: "folder")
-                        }
-                        .menuStyle(.borderlessButton)
-                        .help("Choose an existing folder")
-                    }
-                }
-                TextField("Default database (optional)", text: $viewModel.profileDraft.defaultDatabase)
+                folderRow
             }
             actionMessage
+            Spacer(minLength: Theme.Space.m)
             HStack {
                 Button("Cancel") { viewModel.isProfileEditorPresented = false }
                 Spacer()
@@ -3659,8 +3626,188 @@ private struct ProfileEditorView: View {
                     .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(24)
-        .frame(width: 460)
+        .padding(Theme.Space.xl)
+        .frame(width: 480)
+    }
+
+    /// Two card buttons so both engines are visible choices, matching the
+    /// engine pickers of conventional SQL clients.
+    private var engineCards: some View {
+        HStack(spacing: Theme.Space.m) {
+            engineCard(.mySQL, icon: "cylinder.split.1x2", caption: "Self-hosted server")
+            engineCard(.d1, icon: "cloud", caption: "Cloudflare serverless")
+        }
+    }
+
+    private func engineCard(
+        _ engine: ExplorerDatabaseEngine,
+        icon: String,
+        caption: String
+    ) -> some View {
+        let isSelected = viewModel.profileDraft.engine == engine
+        return Button {
+            withAnimation(Theme.Motion.quick) { viewModel.profileDraft.engine = engine }
+        } label: {
+            HStack(spacing: Theme.Space.m) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(isSelected ? Theme.accent : Color.secondary)
+                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                    Text(engine.displayName)
+                        .font(Theme.Typography.bodyStrong)
+                        .foregroundStyle(.primary)
+                    Text(caption)
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(Theme.Space.m)
+            .background(
+                isSelected ? Theme.accentWash : Theme.sunkenBackground,
+                in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                    .strokeBorder(isSelected ? Theme.accent : Theme.hairline, lineWidth: isSelected ? 1.5 : 1)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(engine.displayName) engine")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .help("Connect over \(engine.displayName)")
+    }
+
+    private var nameRow: some View {
+        labeledRow("Name") {
+            TextField("", text: $viewModel.profileDraft.name)
+                .textFieldStyle(.roundedBorder)
+        }
+    }
+
+    private var folderRow: some View {
+        labeledRow("Folder (optional)") {
+            HStack(spacing: Theme.Space.xs) {
+                TextField("", text: $viewModel.profileDraft.folder)
+                    .textFieldStyle(.roundedBorder)
+                if !viewModel.existingFolderNames.isEmpty {
+                    Menu {
+                        ForEach(viewModel.existingFolderNames, id: \.self) { folder in
+                            Button(folder) { viewModel.profileDraft.folder = folder }
+                        }
+                        Divider()
+                        Button("No folder") { viewModel.profileDraft.folder = "" }
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .help("Choose an existing folder")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var mySQLFields: some View {
+        labeledRow("Host") {
+            TextField("", text: $viewModel.profileDraft.host)
+                .textFieldStyle(.roundedBorder)
+        }
+        labeledRow("Port") {
+            TextField("", text: $viewModel.profileDraft.port)
+                .textFieldStyle(.roundedBorder)
+                .frame(maxWidth: 100)
+        }
+        labeledRow("TLS") {
+            Picker("", selection: $viewModel.profileDraft.tlsMode) {
+                ForEach(ExplorerTLSMode.allCases) { mode in Text(mode.displayName).tag(mode) }
+            }
+            .labelsHidden()
+        }
+        labeledRow("Username (optional)") {
+            TextField("", text: $viewModel.profileDraft.username)
+                .textFieldStyle(.roundedBorder)
+        }
+        labeledRow("Password") {
+            SecureField(
+                viewModel.profileDraft.id == nil ? "Password (optional)" : "New password (optional)",
+                text: Binding(
+                    get: { viewModel.profileDraft.password },
+                    set: {
+                        viewModel.profileDraft.password = $0
+                        viewModel.profileDraft.replaceSavedPassword = true
+                    }
+                )
+            )
+            .textFieldStyle(.roundedBorder)
+        }
+        if viewModel.profileDraft.id != nil {
+            HStack(spacing: Theme.Space.s) {
+                Color.clear
+                    .frame(width: Self.labelWidth)
+                Button("Clear saved password") {
+                    viewModel.profileDraft.password = ""
+                    viewModel.profileDraft.replaceSavedPassword = true
+                }
+                .buttonStyle(.link)
+                Spacer(minLength: 0)
+                if !viewModel.profileDraft.replaceSavedPassword {
+                    Text("Leave blank to keep the saved password.")
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        labeledRow("Access") {
+            Picker("", selection: $viewModel.profileDraft.accessMode) {
+                ForEach(ExplorerAccessMode.allCases) { mode in Text(mode.displayName).tag(mode) }
+            }
+            .labelsHidden()
+        }
+        labeledRow("Database (optional)") {
+            TextField("", text: $viewModel.profileDraft.defaultDatabase)
+                .textFieldStyle(.roundedBorder)
+        }
+    }
+
+    /// D1 authenticates through the local `wrangler` login, so the form asks
+    /// only for the database name, an optional account ID, and the access
+    /// mode. Writes still confirm before running: read-write D1 rows are
+    /// edited through `wrangler d1 execute` with the SQL shown first.
+    @ViewBuilder
+    private var d1Fields: some View {
+        labeledRow("D1 database") {
+            TextField("", text: $viewModel.profileDraft.defaultDatabase)
+                .textFieldStyle(.roundedBorder)
+        }
+        labeledRow("Account ID (optional)") {
+            TextField("", text: $viewModel.profileDraft.d1AccountID)
+                .textFieldStyle(.roundedBorder)
+        }
+        labeledRow("Access") {
+            Picker("", selection: $viewModel.profileDraft.accessMode) {
+                ForEach(ExplorerAccessMode.allCases) { mode in Text(mode.displayName).tag(mode) }
+            }
+            .labelsHidden()
+        }
+        HStack(alignment: .top, spacing: Theme.Space.m) {
+            Color.clear
+                .frame(width: Self.labelWidth)
+            Text("Uses your local wrangler login; no password is stored. Read-write mode edits cells and rows with SQL shown for confirmation first.")
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func labeledRow(_ label: String, @ViewBuilder control: () -> some View) -> some View {
+        HStack(alignment: .center, spacing: Theme.Space.m) {
+            Text(label)
+                .font(Theme.Typography.body)
+                .foregroundStyle(.secondary)
+                .frame(width: Self.labelWidth, alignment: .trailing)
+            control()
+        }
     }
 
     @ViewBuilder

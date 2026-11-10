@@ -1,0 +1,488 @@
+//! Mount and dispatch the bounded whole-table export flow in the Rune shell.
+use super::*;
+use complete_table_export_host::{Actions, ExportContext, Format, Host, Token};
+use rune::{col, text, Cx, El, Tx};
+use rune_kit::{Button, ButtonVariant, Kit};
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Default)]
+pub(super) struct UiState {
+    pub open: bool,
+    preflight: bool,
+    generation: u64,
+    tab_id: Option<String>,
+    owner_table: Option<String>,
+    profile_id: Option<String>,
+    database: Option<String>,
+    pub(super) table: Option<String>,
+    #[cfg(test)]
+    pub test_preflight_estimate: Option<Option<u64>>,
+}
+
+pub(super) fn active_tab_id(state: &State) -> Option<String> {
+    state.tabs.as_ref().map(|tabs| tabs.active().id.clone())
+}
+
+fn current_context(state: &State) -> Option<ExportContext> {
+    Some(ExportContext {
+        profile_id: state.profile.clone()?,
+        database: state.database.clone()?,
+        table: state.table.clone()?,
+        estimated_rows: None,
+    })
+}
+
+fn context_matches(state: &State) -> bool {
+    let ui = &state.complete_table_export_ui;
+    ui.open
+        && active_tab_id(state) == ui.tab_id
+        && state.profile == ui.profile_id
+        && state.database == ui.database
+        && state.table == ui.owner_table
+}
+
+pub(super) fn open(state: &mut State) {
+    close(state);
+    let Some(context) = current_context(state) else {
+        state.status = "Unavailable: select a table before exporting it.".into();
+        return;
+    };
+    let Some(tab_id) = active_tab_id(state) else {
+        state.status = "Unavailable: select a table tab before exporting it.".into();
+        return;
+    };
+    state
+        .complete_table_export
+        .set_context(Some(context.clone()));
+    let ui = &mut state.complete_table_export_ui;
+    ui.open = true;
+    ui.preflight = false;
+    ui.tab_id = Some(tab_id);
+    ui.owner_table = Some(context.table.clone());
+    ui.profile_id = Some(context.profile_id);
+    ui.database = Some(context.database);
+    ui.table = Some(context.table);
+}
+
+/// Starts the mounted full-table flow for an explicit clicked target while
+/// keeping the visible browse table and its selection untouched.
+pub(super) fn open_for_target(
+    state: &mut State,
+    context: ExportContext,
+    format: Format,
+    tx: &mut Tx,
+) {
+    close(state);
+    let (Some(profile), Some(database), Some(tab_id)) = (
+        state.profile.clone(),
+        state.database.clone(),
+        active_tab_id(state),
+    ) else {
+        state.status = "Unavailable: select a database before exporting a table.".into();
+        return;
+    };
+    if profile != context.profile_id || database != context.database {
+        state.status = "Unavailable: the export target is outside the active database.".into();
+        return;
+    }
+    state
+        .complete_table_export
+        .set_context(Some(context.clone()));
+    state.complete_table_export_ui.open = true;
+    state.complete_table_export_ui.preflight = false;
+    state.complete_table_export_ui.tab_id = Some(tab_id);
+    state.complete_table_export_ui.owner_table = state.table.clone();
+    state.complete_table_export_ui.profile_id = Some(profile);
+    state.complete_table_export_ui.database = Some(database);
+    state.complete_table_export_ui.table = Some(context.table.clone());
+    begin_preflight_for_context(state, tx, context, format);
+}
+
+fn close(state: &mut State) {
+    state.complete_table_export.close();
+    state.complete_table_export_ui.open = false;
+    state.complete_table_export_ui.preflight = false;
+    state.complete_table_export_ui.generation =
+        state.complete_table_export_ui.generation.wrapping_add(1);
+}
+
+fn begin_preflight(state: &mut State, _tx: &mut Tx, format: Format) {
+    if !context_matches(state) {
+        close(state);
+        return;
+    }
+    let ui = &state.complete_table_export_ui;
+    let context = ExportContext {
+        profile_id: ui.profile_id.clone().expect("export profile was checked"),
+        database: ui.database.clone().expect("export database was checked"),
+        table: ui.table.clone().expect("export target was captured"),
+        estimated_rows: None,
+    };
+    begin_preflight_for_context(state, _tx, context, format);
+}
+
+fn begin_preflight_for_context(
+    state: &mut State,
+    tx: &mut Tx,
+    context: ExportContext,
+    format: Format,
+) {
+    let _ = tx;
+    state.complete_table_export.set_format(format);
+    let ui = &mut state.complete_table_export_ui;
+    ui.generation = ui.generation.wrapping_add(1);
+    ui.preflight = true;
+    let generation = ui.generation;
+    let tab_id = ui.tab_id.clone().expect("open export has a tab id");
+    #[cfg(test)]
+    if let Some(estimate) = ui.test_preflight_estimate.take() {
+        apply_preflight_result(state, generation, tab_id, context, format, estimate, tx);
+        return;
+    }
+    let Some(engine) = state.engine.clone() else {
+        state.status = "Unavailable: the database engine is not ready to export.".into();
+        close(state);
+        return;
+    };
+    let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+        ui.preflight = false;
+        state.status = "Unavailable: the app is not ready to export.".into();
+        return;
+    };
+    std::thread::spawn(move || {
+        let estimate = engine
+            .table_overview(
+                context.profile_id.clone(),
+                context.database.clone(),
+                context.table.clone(),
+            )
+            .ok()
+            .and_then(|overview| overview.stats.estimated_rows);
+        handle.update(move |state, tx| {
+            apply_preflight_result(state, generation, tab_id, context, format, estimate, tx);
+        });
+    });
+}
+
+fn apply_preflight_result(
+    state: &mut State,
+    generation: u64,
+    tab_id: String,
+    mut context: ExportContext,
+    format: Format,
+    estimate: Option<u64>,
+    tx: &mut Tx,
+) {
+    if !accept_preflight_callback(state, generation, &tab_id) {
+        return;
+    }
+    context.estimated_rows = estimate;
+    state.complete_table_export.set_context(Some(context));
+    state.complete_table_export.set_format(format);
+    state.complete_table_export_ui.preflight = false;
+    complete_table_export_host::request_save(state, tx);
+}
+
+// Stale work belongs to an older flow and must never mutate a newer one.
+// Only a callback still owning the visible flow may close it on navigation.
+fn accept_preflight_callback(state: &mut State, generation: u64, tab_id: &str) -> bool {
+    if state.complete_table_export_ui.generation != generation
+        || state.complete_table_export_ui.tab_id.as_deref() != Some(tab_id)
+    {
+        return false;
+    }
+    if !context_matches(state) {
+        close(state);
+        return false;
+    }
+    true
+}
+
+fn accept_export_callback(state: &mut State, tab_id: &str, token: Token) -> bool {
+    if !state.complete_table_export.current(token)
+        || state.complete_table_export_ui.tab_id.as_deref() != Some(tab_id)
+    {
+        return false;
+    }
+    if !context_matches(state) {
+        close(state);
+        return false;
+    }
+    true
+}
+
+pub(super) fn apply_progress(state: &mut State, tab_id: &str, token: Token, rows: usize) {
+    if !accept_export_callback(state, tab_id, token) {
+        return;
+    }
+    state.complete_table_export.progress(token, rows);
+}
+
+pub(super) fn apply_finish(
+    state: &mut State,
+    tab_id: &str,
+    token: Token,
+    result: Result<usize, complete_table_export::CompleteTableExportError>,
+) {
+    if !accept_export_callback(state, tab_id, token) {
+        return;
+    }
+    state.complete_table_export.finish(token, result);
+}
+
+pub(super) fn cancel(state: &mut State) {
+    close(state);
+}
+
+fn confirm(state: &mut State, tx: &mut Tx) {
+    complete_table_export_host::confirm_large_table(state, tx);
+}
+
+fn dismiss(state: &mut State) {
+    close(state);
+}
+
+pub(super) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
+    let content = if state.complete_table_export_ui.preflight {
+        col()
+            .key("complete-table-export-preflight")
+            .w(420.0)
+            .gap(12.0)
+            .padding(18.0)
+            .radius(10.0)
+            .border(1.0, kit.c.border_muted)
+            .fill(kit.c.layer_01)
+            .shadow(18.0, 36.0, kit.c.scrim.alpha(0.45))
+            .child(
+                text("Full table export")
+                    .font(kit.ty.ui_medium)
+                    .color(kit.c.text_base),
+            )
+            .child(text("Checking the table’s estimated row count…").color(kit.c.text_muted))
+    } else {
+        complete_table_export_host::section(
+            state,
+            cx,
+            kit,
+            Actions {
+                export: Some(begin_preflight),
+                cancel: Some(cancel),
+                confirm: Some(confirm),
+                dismiss: Some(dismiss),
+                close: Some(close),
+            },
+        )
+        .key("complete-table-export-modal")
+        .w(430.0)
+        .max_w(430.0)
+        .modal(true, |state: &mut State| close(state))
+    };
+    let panel = if state.complete_table_export_ui.preflight {
+        content.child(
+            Button::new("Close")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|state: &mut State| close(state))
+                .build(kit)
+                .key("complete-table-export-close"),
+        )
+    } else {
+        content
+    };
+    rune::el()
+        .key("complete-table-export-modal-layer")
+        .w_full()
+        .h_full()
+        .fill(kit.c.scrim.alpha(0.42))
+        .center()
+        .child(panel)
+}
+
+impl Host for State {
+    fn complete_table_export(&self) -> &complete_table_export_host::HostState {
+        &self.complete_table_export
+    }
+
+    fn complete_table_export_mut(&mut self) -> &mut complete_table_export_host::HostState {
+        &mut self.complete_table_export
+    }
+
+    fn choose_export_file(&mut self, token: Token, tx: &mut Tx) {
+        if !context_matches(self) {
+            close(self);
+            return;
+        }
+        let Some((dialog_token, options)) =
+            complete_table_export_host::save_dialog_options(&self.complete_table_export)
+        else {
+            return;
+        };
+        if token != dialog_token {
+            return;
+        }
+        let Some(tab_id) = self.complete_table_export_ui.tab_id.clone() else {
+            close(self);
+            return;
+        };
+        tx.save_file(options, move |state: &mut State, answer, _tx| {
+            if !accept_export_callback(state, &tab_id, token) {
+                return;
+            }
+            complete_table_export_host::destination_answer(state, token, answer);
+        });
+    }
+
+    fn start_export_worker(&mut self, token: Token, path: PathBuf) {
+        if !context_matches(self) {
+            close(self);
+            return;
+        }
+        let Some(request) = self.complete_table_export.prepare_worker(token) else {
+            return;
+        };
+        let Some(engine) = self.engine.clone() else {
+            self.complete_table_export.finish(
+                token,
+                Err(complete_table_export::CompleteTableExportError::ReadFailed),
+            );
+            return;
+        };
+        let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+            self.complete_table_export.cancel();
+            return;
+        };
+        let Some(tab_id) = self.complete_table_export_ui.tab_id.clone() else {
+            self.complete_table_export.cancel();
+            return;
+        };
+        std::thread::spawn(move || {
+            let result = complete_table_export_host::run_export_worker(
+                engine,
+                request.context,
+                request.format,
+                &path,
+                &request.cancelled,
+                &mut |rows| {
+                    let tab_id = tab_id.clone();
+                    handle.update(move |state, _| {
+                        apply_progress(state, &tab_id, token, rows);
+                    });
+                },
+            );
+            handle.update(move |state, _| {
+                apply_finish(state, &tab_id, token, result);
+            });
+        });
+    }
+}
+
+/// Keep checking the owner identity while the native save dialog or worker is
+/// active. This catches same-table tab changes as well as table changes.
+pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
+    if !ensure_context(state) {
+        return false;
+    }
+    tx.wake_after(Duration::from_millis(40));
+    true
+}
+
+fn ensure_context(state: &mut State) -> bool {
+    if !state.complete_table_export_ui.open {
+        return false;
+    }
+    if !context_matches(state) {
+        close(state);
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clicked_export_before_first_selection_preserves_target_on_format_retry() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.table = None;
+        state.complete_table_export_ui.test_preflight_estimate = Some(Some(0));
+        let target = ExportContext {
+            profile_id: state.profile.clone().unwrap(),
+            database: state.database.clone().unwrap(),
+            table: "clicked_table".into(),
+            estimated_rows: None,
+        };
+        open_for_target(&mut state, target, Format::Csv, &mut Tx::default());
+        assert!(state.complete_table_export_ui.open);
+        assert!(state.table.is_none());
+        assert!(context_matches(&state));
+        state.complete_table_export.cancel();
+        state.complete_table_export_ui.test_preflight_estimate = Some(Some(0));
+        begin_preflight(&mut state, &mut Tx::default(), Format::JsonLines);
+        let (token, _) =
+            complete_table_export_host::save_dialog_options(&state.complete_table_export).unwrap();
+        let request = state.complete_table_export.prepare_worker(token).unwrap();
+        assert_eq!(request.context.table, "clicked_table");
+        assert_eq!(request.format, Format::JsonLines);
+        assert!(state.table.is_none());
+    }
+
+    #[test]
+    fn old_worker_and_dialog_callbacks_do_not_close_a_new_tab_export() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state);
+        let old_tab = active_tab_id(&state).unwrap();
+        let old_token = state.complete_table_export.request().unwrap();
+        state.complete_table_export.begin_worker(old_token).unwrap();
+        tabs_host::duplicate(&mut state);
+        open(&mut state);
+        let new_token = state.complete_table_export.request().unwrap();
+        let new_cancel = state.complete_table_export.begin_worker(new_token).unwrap();
+        assert!(!accept_export_callback(&mut state, &old_tab, old_token));
+        apply_progress(&mut state, &old_tab, old_token, 200);
+        apply_finish(&mut state, &old_tab, old_token, Ok(200));
+        assert!(state.complete_table_export_ui.open);
+        assert!(state.complete_table_export.current(new_token));
+        assert_eq!(
+            state.complete_table_export.phase(),
+            &complete_table_export_host::Phase::Running { rows: 0 }
+        );
+        assert!(!new_cancel.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn old_preflight_does_not_close_a_reopened_flow_in_the_same_tab() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state);
+        let tab = active_tab_id(&state).unwrap();
+        let old_generation = state.complete_table_export_ui.generation;
+        open(&mut state);
+        assert!(!accept_preflight_callback(&mut state, old_generation, &tab));
+        assert!(state.complete_table_export_ui.open);
+        let generation = state.complete_table_export_ui.generation;
+        assert!(accept_preflight_callback(&mut state, generation, &tab));
+    }
+
+    #[test]
+    fn switching_to_a_same_context_tab_cancels_the_owned_export() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state);
+        let token = state.complete_table_export.request().unwrap();
+        let cancel = state.complete_table_export.begin_worker(token).unwrap();
+        let page_generation = state.page_generation;
+        let source_tab = active_tab_id(&state).unwrap();
+        tabs_host::duplicate(&mut state);
+        assert_ne!(active_tab_id(&state).as_deref(), Some(source_tab.as_str()));
+        assert_eq!(state.profile.as_deref(), Some("fixture-profile"));
+        assert_eq!(state.database.as_deref(), Some("fixture_database"));
+        assert_eq!(state.table.as_deref(), Some("fixture_events"));
+        assert!(!ensure_context(&mut state));
+        assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!state.complete_table_export_ui.open);
+        assert_eq!(state.page_generation, page_generation);
+    }
+}

@@ -1,0 +1,675 @@
+//! Mounted context-tab host: the pure workspace owns identities and limits;
+//! this module connects its effects to Rune state and the retained engine.
+use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use tabs::{BrowseRequest, Effect, TabIdentity, TabWorkspace};
+use tabs_view::{TabPresentation, TabsViewAccent, TabsViewHost, TabsViewState};
+
+static SESSION_SAVE_GENERATION: AtomicU64 = AtomicU64::new(0);
+type SaveJob = Box<dyn FnOnce() + Send + 'static>;
+
+#[derive(Default)]
+struct SaveState {
+    pending: Option<SaveJob>,
+    running: bool,
+}
+
+#[derive(Default)]
+struct SessionWriter {
+    state: Mutex<SaveState>,
+    idle: Condvar,
+}
+
+impl SessionWriter {
+    fn schedule(self: &Arc<Self>, job: SaveJob) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending = Some(job);
+        if !state.running {
+            state.running = true;
+            let writer = Arc::clone(self);
+            std::thread::spawn(move || writer.run());
+        }
+    }
+
+    fn run(&self) {
+        loop {
+            let job = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match state.pending.take() {
+                    Some(job) => job,
+                    None => {
+                        state.running = false;
+                        self.idle.notify_all();
+                        return;
+                    }
+                }
+            };
+            // A failed write or callback must not strand shutdown or later saves.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        }
+    }
+
+    fn flush(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.running {
+            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn session_writer() -> &'static Arc<SessionWriter> {
+    static WRITER: OnceLock<Arc<SessionWriter>> = OnceLock::new();
+    WRITER.get_or_init(|| Arc::new(SessionWriter::default()))
+}
+
+pub(super) fn flush_session_save() {
+    session_writer().flush();
+}
+
+fn allocate(state: &mut State) -> (String, String) {
+    state.tab_sequence = state.tab_sequence.wrapping_add(1);
+    let serial = state.tab_sequence;
+    (
+        format!("rune-tab-{serial}"),
+        format!("rune-tab-session-{serial}"),
+    )
+}
+
+pub(super) fn initialize(state: &mut State, saved: Option<startup_session::SavedSession>) {
+    let mut workspace = TabWorkspace::new(|| ("rune-tab-1".into(), "rune-tab-session-1".into()));
+    state.tab_sequence = 1;
+    if let Some(saved) = saved {
+        for (index, saved_tab) in saved.tabs.iter().enumerate() {
+            let tab = if index == 0 {
+                workspace.active_mut()
+            } else {
+                let _ = workspace.add_blank(|| allocate(state));
+                workspace.active_mut()
+            };
+            tab.identity = TabIdentity {
+                profile_id: (!saved_tab.profile_id.is_empty())
+                    .then(|| saved_tab.profile_id.clone()),
+                database: saved_tab.database_name.clone(),
+                table: saved_tab.table_name.clone(),
+            };
+        }
+        let _ = workspace.select(saved.active_tab_index);
+    }
+    state.tabs = Some(workspace);
+    refresh_presentations(state);
+}
+
+pub(super) fn refresh_presentations(state: &mut State) {
+    let Some(workspace) = state.tabs.as_ref() else {
+        return;
+    };
+    state.tab_items = workspace
+        .tabs()
+        .iter()
+        .map(|tab| {
+            let profile = tab
+                .identity
+                .profile_id
+                .as_deref()
+                .and_then(|id| state.profiles.iter().find(|p| p.id == id));
+            let title = match (&tab.identity.database, &tab.identity.table) {
+                (Some(database), Some(table)) => format!(
+                    "{} · {database} › {table}",
+                    profile.map_or("Connection", |p| p.name.as_str())
+                ),
+                (Some(database), None) => format!(
+                    "{} · {database}",
+                    profile.map_or("Connection", |p| p.name.as_str())
+                ),
+                _ => profile.map_or_else(|| "New tab".to_owned(), |p| p.name.clone()),
+            };
+            TabPresentation::new(
+                tab.id.clone(),
+                title,
+                tab.identity.profile_id.is_some() && tab.identity.database.is_some(),
+            )
+        })
+        .collect();
+}
+
+pub(super) fn active_tab_id(state: &State) -> String {
+    state
+        .tabs
+        .as_ref()
+        .map(|tabs| tabs.active().id.clone())
+        .unwrap_or_default()
+}
+
+pub(super) fn active_session_id(state: &State) -> String {
+    state
+        .tabs
+        .as_ref()
+        .map(|tabs| tabs.active().session_id.clone())
+        .unwrap_or_else(|| "rune-main".into())
+}
+
+pub(super) fn contextual_ui_key(
+    state: &State,
+    profile: &str,
+    database: &str,
+    table: &str,
+) -> String {
+    format!(
+        "{}:{}",
+        active_tab_id(state),
+        super::grid_table_key(profile, database, table)
+    )
+}
+
+pub(super) fn navigation_changed(state: &mut State) {
+    state.pending_scratchpad_return = None;
+    super::next_generation(&mut state.quick_connect_generation);
+    state.quick_connect_pending = None;
+    navigation_host::cancel_pending_history(state, true);
+    if let Some(tabs) = state.tabs.as_mut() {
+        tabs.active_mut().identity = TabIdentity {
+            profile_id: state.profile.clone(),
+            database: state.database.clone(),
+            table: state.table.clone(),
+        };
+    }
+    refresh_presentations(state);
+    persist_navigation(state);
+}
+
+pub(super) fn persist_navigation(state: &State) {
+    let (Some(engine), Some(tabs), Some(handle)) = (
+        state.engine.clone(),
+        state.tabs.as_ref(),
+        super::ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())),
+    ) else {
+        return;
+    };
+    let saved = tabs::SavedSession::new(
+        tabs.tabs()
+            .iter()
+            .map(|tab| tabs::SavedTab {
+                profile_id: tab.identity.profile_id.clone().unwrap_or_default(),
+                database_name: tab.identity.database.clone(),
+                table_name: tab.identity.table.clone(),
+            })
+            .collect(),
+        tabs.active_index(),
+    );
+    let Some(json) = saved.encode() else { return };
+    let generation = SESSION_SAVE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    session_writer().schedule(Box::new(move || {
+        let result = engine.write_app_setting(settings::keys::SAVED_SESSION.into(), json);
+        handle.update(move |state, _| {
+            if generation == SESSION_SAVE_GENERATION.load(Ordering::SeqCst) {
+                if result.is_err() {
+                    state.status = "Tab session could not be saved".into();
+                    state.error = Some("The saved tab list could not be updated.".into());
+                }
+            }
+        });
+    }));
+}
+
+pub(super) fn snapshot_active(state: &mut State) {
+    let active_id = state.tabs.as_ref().map(|tabs| tabs.active().id.clone());
+    if let Some(tab) = state.tabs.as_mut().map(|tabs| tabs.active_mut()) {
+        tab.route = match state.route {
+            Route::Sql => "sql",
+            _ => "browse",
+        }
+        .to_owned();
+        tab.sql = state.query_model.editor.text.clone();
+        tab.grid_find_text = state.grid_find_text.text.clone();
+    }
+    if let Some(active_id) = active_id {
+        let grid = std::mem::take(&mut state.query_grid);
+        let runtime = tabs_runtime::QueryTabRuntime::take(grid, &mut state.query_model);
+        state.query_tab_runtime.insert(active_id, runtime);
+    }
+}
+
+pub(super) fn restore_active(state: &mut State, request_page: bool) {
+    let Some(tab) = state.tabs.as_ref().map(|tabs| tabs.active().clone()) else {
+        return;
+    };
+    super::invalidate_query_context(state);
+    if let Some(runtime) = state.query_tab_runtime.remove(&tab.id) {
+        state.query_grid = runtime.restore(&mut state.query_model);
+    } else {
+        state.query_grid = grid::GridState::default();
+        state.query_model.editor = rune::TextEdit::new(tab.sql.clone());
+        state.query_model.row_limit = 100;
+        state.query_model.message = "Write a query, then run the statement at the caret.".into();
+        state.query_model.error = None;
+        state.query_model.result_rows = 0;
+        state.query_model.has_more = false;
+    }
+    state.profile = tab.identity.profile_id.clone();
+    state.database = tab.identity.database.clone();
+    state.table = tab.identity.table.clone();
+    // Catalog arrays are presentation state shared by the current context.
+    // Swap them from the matching process caches (or clear them) immediately
+    // so a cross-profile tab never briefly displays the previous tab's names.
+    state.databases = state
+        .profile
+        .as_ref()
+        .and_then(|profile| state.palette_database_catalogs.get(profile))
+        .cloned()
+        .unwrap_or_default();
+    state.tables = match (&state.profile, &state.database) {
+        (Some(profile), Some(database)) => state
+            .palette_table_catalogs
+            .get(&(profile.clone(), database.clone()))
+            .cloned()
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    state.recent_databases.clear();
+    state.database_search.replace_text("");
+    state.table_search.replace_text("");
+    state.route = if tab.route == "sql" {
+        Route::Sql
+    } else {
+        Route::Browse
+    };
+    state.grid_find_text.replace_text(tab.grid_find_text);
+    state.filter_editor_key = None;
+    state.filter_editor = filter_editor::FilterEditorModel::default();
+    state.has_page = false;
+    state.grid_has_more = false;
+    state.grid_key = None;
+    state.grid = grid::GridState::default();
+    state.inspector = None;
+    state.loading = false;
+    state.error = None;
+    if let (Some(profile), Some(database), Some(table)) =
+        (&state.profile, &state.database, &state.table)
+    {
+        let key = contextual_ui_key(state, profile, database, table);
+        state.browse = state.ui_sessions.get(&key);
+        if let Some(initial) = state
+            .tabs
+            .as_mut()
+            .and_then(TabWorkspace::take_active_initial_request)
+        {
+            state.browse.offset = initial.offset;
+            state.browse.page_size = initial.page_size;
+            state.browse.filters = initial.filters;
+            state.browse.sort = initial.sort;
+        }
+        state.filter_value.replace_text(
+            state
+                .browse
+                .filters
+                .first()
+                .and_then(|f| f.value.clone())
+                .unwrap_or_default(),
+        );
+        state.filter_column = state.browse.filters.first().map(|f| f.column.clone());
+        state.filter_editor_key = None;
+        if request_page {
+            super::request_table_page(state, false, None);
+        }
+    } else {
+        state.browse = browse::BrowseState::default();
+        state.table_search.replace_text("");
+    }
+    refresh_presentations(state);
+    if request_page {
+        super::startup_host::restore_selected_saved_catalogs(state);
+    }
+}
+
+pub(super) fn select(state: &mut State, id: &str) {
+    if active_tab_id(state) == id {
+        return;
+    }
+    state.pending_scratchpad_return = None;
+    super::next_generation(&mut state.quick_connect_generation);
+    state.quick_connect_pending = None;
+    let cancelled_history = navigation_host::cancel_pending_history(state, false);
+    if !cancelled_history {
+        super::stash_active_browse_state(state);
+        snapshot_active(state);
+    }
+    let _ = state
+        .tabs
+        .as_mut()
+        .and_then(|tabs| tabs.select_id(id).ok().flatten());
+    restore_active(state, true);
+    persist_navigation(state);
+}
+
+pub(super) fn add(state: &mut State) {
+    state.pending_scratchpad_return = None;
+    super::next_generation(&mut state.quick_connect_generation);
+    state.quick_connect_pending = None;
+    let cancelled_history = navigation_host::cancel_pending_history(state, false);
+    if !cancelled_history {
+        super::stash_active_browse_state(state);
+        snapshot_active(state);
+    }
+    let pair = allocate(state);
+    if let Some(tabs) = state.tabs.as_mut() {
+        let _ = tabs.add_blank(|| pair.clone());
+    }
+    restore_active(state, false);
+    persist_navigation(state);
+}
+
+/// Opens the clicked table in one new tab. `add` snapshots the active tab's
+/// browse and query state before switching the workspace to the new tab.
+pub(super) fn open_table_in_new_tab(state: &mut State, table: String) {
+    add(state);
+    super::choose_table(state, table, false);
+}
+
+pub(super) fn duplicate(state: &mut State) {
+    if navigation_host::cancel_pending_history(state, false) {
+        restore_active(state, false);
+    }
+    super::stash_active_browse_state(state);
+    snapshot_active(state);
+    let request = BrowseRequest {
+        offset: 0,
+        page_size: state.browse.page_size,
+        filters: state.browse.filters.clone(),
+        sort: state.browse.sort.clone(),
+    };
+    let pair = allocate(state);
+    let result = state
+        .tabs
+        .as_mut()
+        .map(|tabs| tabs.duplicate(request, || pair.clone()));
+    if matches!(result, Some(Ok(_))) {
+        super::next_generation(&mut state.quick_connect_generation);
+        state.quick_connect_pending = None;
+        restore_active(state, true);
+        persist_navigation(state);
+    }
+}
+
+pub(super) fn close(state: &mut State, id: &str) {
+    let Some(index) = state
+        .tabs
+        .as_ref()
+        .and_then(|tabs| tabs.tabs().iter().position(|tab| tab.id == id))
+    else {
+        return;
+    };
+    let cancelled_history = navigation_host::cancel_pending_history(state, false);
+    let was_active = state
+        .tabs
+        .as_ref()
+        .is_some_and(|tabs| tabs.active_index() == index);
+    let closed_tab_id = state
+        .tabs
+        .as_ref()
+        .and_then(|tabs| tabs.tabs().get(index))
+        .map(|tab| tab.id.clone());
+    if was_active && !cancelled_history {
+        super::stash_active_browse_state(state);
+        snapshot_active(state);
+    }
+    if was_active {
+        super::next_generation(&mut state.quick_connect_generation);
+        state.quick_connect_pending = None;
+    }
+    let pair = allocate(state);
+    let effect = state
+        .tabs
+        .as_mut()
+        .and_then(|tabs| tabs.close(id, || pair.clone()).ok());
+    if let Some(Effect::ClearSession { session_id }) = effect {
+        clear_session(state, session_id);
+    }
+    if let Some(closed_tab_id) = closed_tab_id {
+        state.query_tab_runtime.remove(&closed_tab_id);
+        state.browse_presentation.reset_tab(&closed_tab_id);
+        state.browse_refresh.dispose_tab(&closed_tab_id);
+    }
+    if was_active {
+        restore_active(state, true);
+    } else {
+        refresh_presentations(state);
+    }
+    persist_navigation(state);
+}
+
+fn clear_session(state: &State, session_id: String) {
+    let (Some(engine), Some(handle)) = (
+        state.engine.clone(),
+        super::ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())),
+    ) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let result =
+            engine::clear_table_session_with(&engine::FfiBrowsePageApi::new(engine), session_id);
+        if let Err(error) = result {
+            handle.update(move |state, _| {
+                state.status = "Tab session cleanup failed".into();
+                state.error = Some(error);
+            });
+        }
+    });
+}
+
+pub(super) fn reorder(state: &mut State, id: &str, destination: usize) {
+    if let Some(workspace) = state.tabs.as_mut() {
+        let source = workspace.tabs().iter().position(|tab| tab.id == id);
+        if let Some(source) = source {
+            if source != destination && destination < workspace.tabs().len() {
+                let target = workspace.tabs()[destination].id.clone();
+                let _ = workspace.move_relative(id, &target);
+            }
+        }
+    }
+    refresh_presentations(state);
+    persist_navigation(state);
+}
+
+pub(super) fn switch_by_cycle(state: &mut State, forward: bool) {
+    super::next_generation(&mut state.quick_connect_generation);
+    state.quick_connect_pending = None;
+    super::stash_active_browse_state(state);
+    snapshot_active(state);
+    if state
+        .tabs
+        .as_mut()
+        .and_then(|tabs| tabs.cycle(forward))
+        .is_some()
+    {
+        restore_active(state, true);
+    }
+}
+
+impl TabsViewHost for State {
+    fn tabs_view_items(&self) -> &[TabPresentation] {
+        &self.tab_items
+    }
+    fn tabs_view_active_id(&self) -> &str {
+        self.tabs
+            .as_ref()
+            .map(|t| t.active().id.as_str())
+            .unwrap_or("")
+    }
+    fn tabs_view_can_add(&self) -> bool {
+        self.tabs.as_ref().is_some_and(TabWorkspace::can_add)
+    }
+    fn tabs_view_accent(&self) -> TabsViewAccent {
+        TabsViewAccent {
+            color: rune::color::hex("#78A9FF").unwrap(),
+            wash: rune::color::hex("#26364D").unwrap(),
+        }
+    }
+    fn tabs_view_state(&self) -> &TabsViewState {
+        &self.tabs_view
+    }
+    fn tabs_view_state_mut(&mut self) -> &mut TabsViewState {
+        &mut self.tabs_view
+    }
+    fn tabs_view_select(&mut self, id: &str) {
+        select(self, id);
+    }
+    fn tabs_view_add(&mut self) {
+        add(self);
+    }
+    fn tabs_view_close(&mut self, id: &str) {
+        close(self, id);
+    }
+    fn tabs_view_duplicate(&mut self, _id: &str) {
+        duplicate(self);
+    }
+    fn tabs_view_reorder(&mut self, id: &str, destination_index: usize) {
+        reorder(self, id, destination_index);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workspace(second: startup_session::SavedSessionTab) -> State {
+        let mut state = State::default();
+        initialize(
+            &mut state,
+            Some(startup_session::SavedSession {
+                tabs: vec![
+                    startup_session::SavedSessionTab {
+                        profile_id: "first-profile".into(),
+                        database_name: Some("first-db".into()),
+                        table_name: Some("first-table".into()),
+                    },
+                    second,
+                ],
+                active_tab_index: 0,
+            }),
+        );
+        state.profile = Some("first-profile".into());
+        state.database = Some("first-db".into());
+        state.table = Some("first-table".into());
+        state.databases = vec!["first-db".into()];
+        state.tables = vec!["first-table".into()];
+        state
+    }
+
+    #[test]
+    fn selecting_saved_profile_only_tab_installs_its_database_catalog() {
+        let mut state = workspace(startup_session::SavedSessionTab {
+            profile_id: "second-profile".into(),
+            database_name: None,
+            table_name: None,
+        });
+        state
+            .palette_database_catalogs
+            .insert("second-profile".into(), vec!["second-db".into()]);
+        select(&mut state, "rune-tab-2");
+        assert_eq!(state.profile.as_deref(), Some("second-profile"));
+        assert_eq!(state.databases, ["second-db"]);
+        assert!(state.tables.is_empty());
+    }
+
+    #[test]
+    fn selecting_saved_database_only_tab_installs_matching_table_catalog() {
+        let mut state = workspace(startup_session::SavedSessionTab {
+            profile_id: "second-profile".into(),
+            database_name: Some("second-db".into()),
+            table_name: None,
+        });
+        state
+            .palette_database_catalogs
+            .insert("second-profile".into(), vec!["second-db".into()]);
+        state.palette_table_catalogs.insert(
+            ("second-profile".into(), "second-db".into()),
+            vec!["second-table".into()],
+        );
+        select(&mut state, "rune-tab-2");
+        assert_eq!(state.database.as_deref(), Some("second-db"));
+        assert_eq!(state.databases, ["second-db"]);
+        assert_eq!(state.tables, ["second-table"]);
+    }
+
+    #[test]
+    fn selecting_saved_table_tab_never_exposes_previous_profile_catalogs() {
+        let mut state = workspace(startup_session::SavedSessionTab {
+            profile_id: "second-profile".into(),
+            database_name: Some("second-db".into()),
+            table_name: Some("second-table".into()),
+        });
+        state
+            .palette_database_catalogs
+            .insert("second-profile".into(), vec!["second-db".into()]);
+        state.palette_table_catalogs.insert(
+            ("second-profile".into(), "second-db".into()),
+            vec!["second-table".into()],
+        );
+        select(&mut state, "rune-tab-2");
+        assert_eq!(state.profile.as_deref(), Some("second-profile"));
+        assert_eq!(state.database.as_deref(), Some("second-db"));
+        assert_eq!(state.table.as_deref(), Some("second-table"));
+        assert_eq!(state.databases, ["second-db"]);
+        assert_eq!(state.tables, ["second-table"]);
+    }
+}
+
+#[cfg(test)]
+mod session_writer_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn coalesces_pending_writes_and_flush_waits_for_latest() {
+        let writer = Arc::new(SessionWriter::default());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (writes_tx, writes_rx) = mpsc::channel();
+        let first = writes_tx.clone();
+        writer.schedule(Box::new(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            first.send(1).unwrap();
+        }));
+        started_rx.recv().unwrap();
+        for value in 2..=100 {
+            let writes = writes_tx.clone();
+            writer.schedule(Box::new(move || {
+                writes.send(value).unwrap();
+            }));
+        }
+        let (done_tx, done_rx) = mpsc::channel();
+        let flushing = Arc::clone(&writer);
+        let thread = std::thread::spawn(move || {
+            flushing.flush();
+            done_tx.send(()).unwrap();
+        });
+        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        release_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        thread.join().unwrap();
+        assert_eq!(writes_rx.try_iter().collect::<Vec<_>>(), vec![1, 100]);
+    }
+
+    #[test]
+    fn panic_does_not_strand_flush_or_following_write() {
+        let writer = Arc::new(SessionWriter::default());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        writer.schedule(Box::new(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            panic!("simulated failure");
+        }));
+        started_rx.recv().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        writer.schedule(Box::new(move || {
+            done_tx.send(()).unwrap();
+        }));
+        release_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        writer.flush();
+    }
+}

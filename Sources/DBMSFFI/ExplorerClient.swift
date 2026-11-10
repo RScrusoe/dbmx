@@ -1,6 +1,15 @@
 import Foundation
 
-/// A saved MySQL connection profile. Credentials are deliberately excluded.
+/// The database engine behind a saved connection profile.
+public enum ExplorerDatabaseEngine: String, CaseIterable, Sendable, Equatable, Identifiable {
+    case mySQL
+    case d1
+
+    public var id: String { rawValue }
+    public var displayName: String { self == .mySQL ? "MySQL" : "Cloudflare D1" }
+}
+
+/// A saved connection profile. Credentials are deliberately excluded.
 public struct ExplorerProfile: Identifiable, Sendable, Equatable {
     public let id: String
     public let name: String
@@ -12,6 +21,9 @@ public struct ExplorerProfile: Identifiable, Sendable, Equatable {
     public let defaultDatabase: String?
     /// Optional one-level grouping label shown in the connection sidebar.
     public let folder: String?
+    /// For D1 profiles, `defaultDatabase` is the D1 database name.
+    public let engine: ExplorerDatabaseEngine
+    public let d1AccountID: String?
 
     public init(
         id: String,
@@ -22,7 +34,9 @@ public struct ExplorerProfile: Identifiable, Sendable, Equatable {
         accessMode: ExplorerAccessMode,
         tlsMode: ExplorerTLSMode,
         defaultDatabase: String? = nil,
-        folder: String? = nil
+        folder: String? = nil,
+        engine: ExplorerDatabaseEngine = .mySQL,
+        d1AccountID: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -33,6 +47,8 @@ public struct ExplorerProfile: Identifiable, Sendable, Equatable {
         self.tlsMode = tlsMode
         self.defaultDatabase = defaultDatabase
         self.folder = folder
+        self.engine = engine
+        self.d1AccountID = d1AccountID
     }
 }
 
@@ -51,6 +67,8 @@ public struct ExplorerProfileDraft: Sendable, Equatable, CustomStringConvertible
     public var tlsMode: ExplorerTLSMode
     public var defaultDatabase: String
     public var folder: String
+    public var engine: ExplorerDatabaseEngine
+    public var d1AccountID: String
 
     public init(
         id: String? = nil,
@@ -63,7 +81,9 @@ public struct ExplorerProfileDraft: Sendable, Equatable, CustomStringConvertible
         accessMode: ExplorerAccessMode = .readOnly,
         tlsMode: ExplorerTLSMode = .preferred,
         defaultDatabase: String = "",
-        folder: String = ""
+        folder: String = "",
+        engine: ExplorerDatabaseEngine = .mySQL,
+        d1AccountID: String = ""
     ) {
         self.id = id
         self.name = name
@@ -76,6 +96,8 @@ public struct ExplorerProfileDraft: Sendable, Equatable, CustomStringConvertible
         self.tlsMode = tlsMode
         self.defaultDatabase = defaultDatabase
         self.folder = folder
+        self.engine = engine
+        self.d1AccountID = d1AccountID
     }
 
     public init(profile: ExplorerProfile) {
@@ -89,7 +111,9 @@ public struct ExplorerProfileDraft: Sendable, Equatable, CustomStringConvertible
             accessMode: profile.accessMode,
             tlsMode: profile.tlsMode,
             defaultDatabase: profile.defaultDatabase ?? "",
-            folder: profile.folder ?? ""
+            folder: profile.folder ?? "",
+            engine: profile.engine,
+            d1AccountID: profile.d1AccountID ?? ""
         )
     }
 

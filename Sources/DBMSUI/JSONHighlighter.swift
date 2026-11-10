@@ -3,7 +3,7 @@ import AppKit
 /// One highlighted span in JSON source, expressed in UTF-16 offsets so it
 /// maps directly onto NSAttributedString ranges.
 public struct JSONToken: Equatable, Sendable {
-    public enum Kind: Equatable, Sendable {
+    public enum Kind: Hashable, Sendable {
         case objectKey
         case stringValue
         case number
@@ -20,11 +20,59 @@ public struct JSONToken: Equatable, Sendable {
     }
 }
 
+/// The four token colors JSON text is painted with. Sampling a palette
+/// against one concrete appearance keeps every token on the same side of a
+/// light/dark switch as the well behind it; dynamic Theme colors can resolve
+/// per draw site and mix modes inside a sheet.
+public struct JSONPalette: Equatable, Sendable {
+    public let objectKey: NSColor
+    public let stringValue: NSColor
+    public let number: NSColor
+    public let literal: NSColor
+
+    public init(objectKey: NSColor, stringValue: NSColor, number: NSColor, literal: NSColor) {
+        self.objectKey = objectKey
+        self.stringValue = stringValue
+        self.number = number
+        self.literal = literal
+    }
+
+    /// Computed, not stored: the accent (and therefore the key color) can be
+    /// changed in settings while the app runs.
+    public static var theme: JSONPalette {
+        JSONPalette(
+            objectKey: Theme.Syntax.key,
+            stringValue: Theme.Syntax.string,
+            number: Theme.Syntax.number,
+            literal: Theme.Syntax.literal
+        )
+    }
+
+    public func resolved(for appearance: NSAppearance) -> JSONPalette {
+        JSONPalette(
+            objectKey: Self.concrete(objectKey, in: appearance),
+            stringValue: Self.concrete(stringValue, in: appearance),
+            number: Self.concrete(number, in: appearance),
+            literal: Self.concrete(literal, in: appearance)
+        )
+    }
+
+    private static func concrete(_ color: NSColor, in appearance: NSAppearance) -> NSColor {
+        var sampled: NSColor = color
+        appearance.performAsCurrentDrawingAppearance {
+            sampled = color.usingColorSpace(.sRGB) ?? color
+        }
+        return sampled
+    }
+}
+
 /// Pure JSON tokenizer for the cell value editor's JSON segment. Parsing is
 /// strict RFC 8259 grammar (fragments included); any error returns nil so
 /// callers fall back to plain text rather than partially colored output.
 public enum JSONHighlighter {
-    public static let maximumHighlightLength = 262_144
+    /// 16 MiB matches the editor's complete-cell read bound. Larger values
+    /// remain fully viewable/copyable; only their syntax coloring is skipped.
+    public static let maximumHighlightLength = 16 * 1024 * 1024
 
     /// Recursion depth follows container nesting; the cap turns pathological
     /// inputs into "invalid" instead of risking stack exhaustion.
@@ -42,23 +90,30 @@ public enum JSONHighlighter {
         return parser.tokens
     }
 
-    public static func baseAttributes(font: NSFont) -> [NSAttributedString.Key: Any] {
-        [.font: font, .foregroundColor: NSColor.labelColor]
+    public static func baseAttributes(
+        font: NSFont,
+        foreground: NSColor = NSColor.labelColor
+    ) -> [NSAttributedString.Key: Any] {
+        [.font: font, .foregroundColor: foreground]
     }
 
-    public static func attributes(for kind: JSONToken.Kind, font: NSFont) -> [NSAttributedString.Key: Any] {
+    public static func attributes(
+        for kind: JSONToken.Kind,
+        font: NSFont,
+        palette: JSONPalette = .theme
+    ) -> [NSAttributedString.Key: Any] {
         switch kind {
         case .objectKey:
             [
-                .foregroundColor: Theme.Syntax.key,
+                .foregroundColor: palette.objectKey,
                 .font: NSFont.monospacedSystemFont(ofSize: font.pointSize, weight: .semibold),
             ]
         case .stringValue:
-            [.foregroundColor: Theme.Syntax.string]
+            [.foregroundColor: palette.stringValue]
         case .number:
-            [.foregroundColor: Theme.Syntax.number]
+            [.foregroundColor: palette.number]
         case .literal:
-            [.foregroundColor: Theme.Syntax.literal]
+            [.foregroundColor: palette.literal]
         case .punctuation:
             [:]
         }

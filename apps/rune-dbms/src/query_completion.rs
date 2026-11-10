@@ -1,0 +1,553 @@
+//! Debounced SQL completion state for the mounted Rune console.
+//!
+//! The host supplies immutable editor/context snapshots and dispatches the
+//! synchronous FFI call on a worker. This module owns trigger, debounce,
+//! stale-response, keyboard, and UTF-8 replacement behavior.
+
+use crate::query::query_view::QueryConsoleHost;
+use crate::query::{
+    complete_request, QueryApi, QueryCompletionRequest, QueryContext, MAX_COMPLETIONS,
+    MAX_COMPLETION_SQL_BYTES,
+};
+use my_dbms_ffi::{ExplorerError, SqlCompletionRecord};
+use rune::{Key, KeyEvent, TextEdit, Tx};
+
+pub const DEBOUNCE_SECONDS: f64 = 0.120;
+const POPUP_ROWS: usize = 6;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletionSnapshot {
+    pub context: QueryContext,
+    pub tab_id: String,
+    pub sql: String,
+    pub caret_utf8: usize,
+    pub anchor_utf8: usize,
+    pub active_table: Option<String>,
+}
+
+impl CompletionSnapshot {
+    fn same_context(&self, other: &Self) -> bool {
+        self.context.profile_id == other.context.profile_id
+            && self.context.database == other.context.database
+            && self.tab_id == other.tab_id
+            && self.active_table == other.active_table
+    }
+
+    fn matches(&self, request: &QueryCompletionRequest) -> bool {
+        self.context.profile_id == request.profile_id
+            && self.context.database == request.database
+            && self.tab_id == request.tab_id
+            && self.sql == request.sql
+            && self.caret_utf8 == request.caret_utf8
+            && self.anchor_utf8 == request.anchor_utf8
+            && self.active_table == request.active_table
+    }
+}
+
+#[derive(Default)]
+pub struct CompletionState {
+    generation: u64,
+    observed: Option<CompletionSnapshot>,
+    due_at: Option<f64>,
+    manual_pending: bool,
+    manual_due: bool,
+    pub items: Vec<SqlCompletionRecord>,
+    pub selected_index: usize,
+    pub explicit_selection: bool,
+    pub visible: bool,
+}
+
+impl CompletionState {
+    fn dismiss(&mut self) -> bool {
+        self.generation = self.generation.wrapping_add(1);
+        self.due_at = None;
+        self.manual_pending = false;
+        self.manual_due = false;
+        self.items.clear();
+        self.selected_index = 0;
+        self.explicit_selection = false;
+        let was_visible = self.visible;
+        self.visible = false;
+        was_visible
+    }
+
+    fn schedule(&mut self, now: f64, manual: bool, snapshot: &CompletionSnapshot) {
+        if snapshot.sql.len() > MAX_COMPLETION_SQL_BYTES {
+            self.dismiss();
+            return;
+        }
+        if !manual && !should_auto_trigger(&snapshot.sql, snapshot.caret_utf8) {
+            self.dismiss();
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.due_at = Some(now + DEBOUNCE_SECONDS);
+        self.manual_due = manual;
+        self.manual_pending = false;
+        self.observed = Some(snapshot.clone());
+    }
+
+    pub fn select_row(&mut self, index: usize) {
+        if index < self.items.len() {
+            self.selected_index = index;
+            self.explicit_selection = true;
+        }
+    }
+}
+
+pub trait CompletionHost: QueryConsoleHost + 'static {
+    fn completion_state(&self) -> &CompletionState;
+    fn completion_state_mut(&mut self) -> &mut CompletionState;
+    fn completion_snapshot(&self) -> Option<CompletionSnapshot>;
+    fn dispatch_completion(&mut self, request: QueryCompletionRequest);
+}
+
+pub fn should_auto_trigger(sql: &str, caret: usize) -> bool {
+    let caret = clamp_char_boundary(sql, caret.min(sql.len()));
+    let Some(previous) = sql[..caret].chars().next_back() else {
+        return false;
+    };
+    previous.is_ascii_alphanumeric() || previous == '_' || previous == '.'
+}
+
+fn clamp_char_boundary(text: &str, offset: usize) -> usize {
+    (0..=offset)
+        .rev()
+        .find(|index| text.is_char_boundary(*index))
+        .unwrap_or(0)
+}
+
+/// Called from the Rune poll hook. A changed SQL/caret/context starts the
+/// Swift-compatible debounce; due work is handed to the host for worker I/O.
+pub fn poll<H: CompletionHost>(host: &mut H, now: f64, tx: &mut Tx) -> bool {
+    let snapshot = host.completion_snapshot();
+    let mut dispatch = None;
+    {
+        let state = host.completion_state_mut();
+        if state.manual_pending {
+            if let Some(snapshot) = snapshot.as_ref() {
+                state.schedule(now, true, snapshot);
+            } else {
+                state.dismiss();
+            }
+        } else if snapshot != state.observed {
+            match (state.observed.as_ref(), snapshot.as_ref()) {
+                (None, Some(snapshot)) => state.observed = Some(snapshot.clone()),
+                (Some(previous), Some(snapshot)) if previous.same_context(snapshot) => {
+                    if previous.sql != snapshot.sql {
+                        state.schedule(now, false, snapshot);
+                    } else {
+                        state.dismiss();
+                        state.observed = Some(snapshot.clone());
+                    }
+                }
+                (Some(_), Some(snapshot)) => {
+                    state.dismiss();
+                    state.observed = Some(snapshot.clone());
+                }
+                (_, None) => {
+                    state.dismiss();
+                    state.observed = None;
+                }
+            }
+        }
+        if let Some(due_at) = state.due_at {
+            if now >= due_at {
+                state.due_at = None;
+                if let Some(snapshot) = snapshot.as_ref() {
+                    if state.observed.as_ref() == Some(snapshot)
+                        && snapshot.sql.len() <= MAX_COMPLETION_SQL_BYTES
+                        && (state.manual_due
+                            || should_auto_trigger(&snapshot.sql, snapshot.caret_utf8))
+                    {
+                        dispatch = Some(QueryCompletionRequest {
+                            generation: state.generation,
+                            profile_id: snapshot.context.profile_id.clone(),
+                            database: snapshot.context.database.clone(),
+                            tab_id: snapshot.tab_id.clone(),
+                            sql: snapshot.sql.clone(),
+                            caret_utf8: snapshot.caret_utf8,
+                            anchor_utf8: snapshot.anchor_utf8,
+                            active_table: snapshot.active_table.clone(),
+                            manual: state.manual_due,
+                        });
+                    }
+                }
+            } else {
+                tx.wake_after(std::time::Duration::from_secs_f64(
+                    (due_at - now).max(0.001),
+                ));
+            }
+        }
+    }
+    let did_dispatch = dispatch.is_some();
+    if let Some(request) = dispatch {
+        host.dispatch_completion(request);
+    }
+    did_dispatch
+}
+
+pub fn completion_completed<H: CompletionHost>(
+    host: &mut H,
+    request: QueryCompletionRequest,
+    result: Result<Vec<SqlCompletionRecord>, ExplorerError>,
+) {
+    let current = host.completion_snapshot();
+    let state = host.completion_state_mut();
+    if state.generation != request.generation
+        || current
+            .as_ref()
+            .is_none_or(|snapshot| !snapshot.matches(&request))
+    {
+        return;
+    }
+    let Ok(mut items) = result else {
+        state.dismiss();
+        return;
+    };
+    items.truncate(MAX_COMPLETIONS);
+    if items.is_empty()
+        || (!request.manual && !should_auto_trigger(&request.sql, request.caret_utf8))
+    {
+        state.dismiss();
+        return;
+    }
+    state.items = items;
+    state.selected_index = 0;
+    state.explicit_selection = false;
+    state.visible = true;
+}
+
+/// Escape routing can call this when the completion layer owns Escape.
+pub fn completion_visible<H: CompletionHost>(host: &H) -> bool {
+    host.completion_state().visible
+}
+
+/// Escape routing can call this when the completion layer owns Escape.
+pub fn dismiss_completion<H: CompletionHost>(host: &mut H) {
+    host.completion_state_mut().dismiss();
+}
+
+/// Handles completion keys before Rune's native text editing. Returns true
+/// only when the popup consumes the event, preserving ordinary arrows/Return.
+pub fn handle_key<H: CompletionHost>(host: &mut H, event: &KeyEvent) -> bool {
+    let manual = event.mods.ctrl && matches!(&event.key, Key::Text(s) if s == " ");
+    if manual {
+        let state = host.completion_state_mut();
+        state.manual_pending = true;
+        return true;
+    }
+    let mut accepted: Option<String> = None;
+    let consumed = {
+        let state = host.completion_state_mut();
+        if !state.visible {
+            return false;
+        }
+        match &event.key {
+            Key::Up | Key::Down => {
+                let next = if matches!(&event.key, Key::Up) {
+                    state.selected_index.checked_sub(1)
+                } else {
+                    (state.selected_index + 1 < state.items.len())
+                        .then_some(state.selected_index + 1)
+                };
+                if let Some(index) = next {
+                    state.selected_index = index;
+                    state.explicit_selection = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            Key::Left | Key::Right => {
+                state.dismiss();
+                false
+            }
+            Key::Escape => state.dismiss(),
+            Key::Tab => {
+                accepted = state
+                    .items
+                    .get(state.selected_index)
+                    .map(|item| item.label.clone());
+                accepted.is_some()
+            }
+            Key::Enter if state.explicit_selection => {
+                accepted = state
+                    .items
+                    .get(state.selected_index)
+                    .map(|item| item.label.clone());
+                accepted.is_some()
+            }
+            _ => false,
+        }
+    };
+    if let Some(label) = accepted {
+        let model = host.query_model_mut();
+        insert_completion(&mut model.editor, &label);
+        dismiss_completion(host);
+    }
+    consumed
+}
+
+pub fn insert_completion(editor: &mut TextEdit, label: &str) {
+    let text = editor.text.clone();
+    let focus = clamp_char_boundary(&text, editor.focus.min(text.len()));
+    let (selection_start, selection_end) = editor.range();
+    let mut start = selection_start.min(focus);
+    while start > 0 {
+        let previous = text[..start].chars().next_back().unwrap();
+        if previous.is_ascii_alphanumeric() || previous == '_' {
+            start -= previous.len_utf8();
+        } else {
+            break;
+        }
+    }
+    editor.set_selection(start, selection_end.max(focus));
+    editor.insert(label);
+}
+
+pub fn visible_rows(state: &CompletionState) -> usize {
+    state.items.len().min(POPUP_ROWS)
+}
+
+pub fn run_worker(
+    api: &dyn QueryApi,
+    request: &QueryCompletionRequest,
+) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
+    complete_request(api, request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::query_view::{QueryConsoleHost, QueryConsoleModel};
+    use crate::query::QueryExecutionRequest;
+    use my_dbms_ffi::{ProfileAccessMode, QueryInput, SqlCompletionKind, TablePageRecord};
+    use std::sync::Mutex;
+
+    struct FakeApi {
+        seen: Mutex<Option<(String, String, u64, Option<String>)>>,
+    }
+    impl QueryApi for FakeApi {
+        fn execute_query(
+            &self,
+            _: String,
+            _: String,
+            _: QueryInput,
+        ) -> Result<TablePageRecord, ExplorerError> {
+            Err(ExplorerError::Explorer)
+        }
+        fn complete_sql(
+            &self,
+            profile: String,
+            database: String,
+            sql: String,
+            caret: u64,
+            table: Option<String>,
+        ) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
+            *self.seen.lock().unwrap() = Some((profile, database, caret, table));
+            Ok((0..40)
+                .map(|i| SqlCompletionRecord {
+                    kind: SqlCompletionKind::Keyword,
+                    label: format!("item{i}"),
+                    detail: sql.clone(),
+                })
+                .collect())
+        }
+    }
+
+    struct FakeHost {
+        model: QueryConsoleModel,
+        snapshot: Option<CompletionSnapshot>,
+        dispatched: Vec<QueryCompletionRequest>,
+    }
+    impl Default for FakeHost {
+        fn default() -> Self {
+            Self {
+                model: QueryConsoleModel::default(),
+                snapshot: Some(CompletionSnapshot {
+                    context: QueryContext {
+                        profile_id: "profile".into(),
+                        database: "tenant".into(),
+                        access_mode: ProfileAccessMode::ReadOnly,
+                    },
+                    tab_id: "tab-1".into(),
+                    sql: "SELECT us".into(),
+                    caret_utf8: 9,
+                    anchor_utf8: 9,
+                    active_table: Some("users".into()),
+                }),
+                dispatched: vec![],
+            }
+        }
+    }
+    impl QueryConsoleHost for FakeHost {
+        fn query_model(&self) -> &QueryConsoleModel {
+            &self.model
+        }
+        fn query_model_mut(&mut self) -> &mut QueryConsoleModel {
+            &mut self.model
+        }
+        fn query_context(&self) -> Option<QueryContext> {
+            self.snapshot.as_ref().map(|s| s.context.clone())
+        }
+        fn dispatch_query(&mut self, _: QueryExecutionRequest) {}
+        fn stop_query_worker(&mut self, _: u64) {}
+        fn install_query_page(&mut self, _: TablePageRecord) {}
+    }
+    impl CompletionHost for FakeHost {
+        fn completion_state(&self) -> &CompletionState {
+            &self.model.completion
+        }
+        fn completion_state_mut(&mut self) -> &mut CompletionState {
+            &mut self.model.completion
+        }
+        fn completion_snapshot(&self) -> Option<CompletionSnapshot> {
+            self.snapshot.clone()
+        }
+        fn dispatch_completion(&mut self, request: QueryCompletionRequest) {
+            self.dispatched.push(request);
+        }
+    }
+
+    fn suggestion(label: &str) -> SqlCompletionRecord {
+        SqlCompletionRecord {
+            kind: SqlCompletionKind::Table,
+            label: label.into(),
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn word_and_dot_trigger_only_at_ascii_identifier_boundary() {
+        assert!(should_auto_trigger("SELECT use", 10));
+        assert!(should_auto_trigger("t.", 2));
+        assert!(!should_auto_trigger("SELECT ", 7));
+        assert!(!should_auto_trigger("😀", 4));
+    }
+
+    #[test]
+    fn replacement_preserves_utf8_and_selected_range() {
+        let mut edit = TextEdit::new("SELECT '😀'; usX");
+        edit.set_selection("SELECT '😀'; ".len(), "SELECT '😀'; usX".len());
+        insert_completion(&mut edit, "users");
+        assert_eq!(edit.text, "SELECT '😀'; users");
+        assert_eq!(edit.focus, edit.text.len());
+
+        let mut caret = TextEdit::new("SELECT '😀'; us");
+        caret.set_caret(caret.text.len());
+        insert_completion(&mut caret, "users");
+        assert_eq!(caret.text, "SELECT '😀'; users");
+    }
+
+    #[test]
+    fn fake_api_receives_swift_compatible_utf8_caret_and_worker_bounds_the_result() {
+        let api = FakeApi {
+            seen: Mutex::new(None),
+        };
+        let request = QueryCompletionRequest {
+            generation: 1,
+            profile_id: "profile".into(),
+            database: "tenant".into(),
+            tab_id: "tab-1".into(),
+            sql: "😀 SELECT".into(),
+            caret_utf8: "😀 SELECT".len(),
+            anchor_utf8: "😀 SELECT".len(),
+            active_table: Some("users".into()),
+            manual: true,
+        };
+        let items = run_worker(&api, &request).unwrap();
+        assert_eq!(items.len(), MAX_COMPLETIONS);
+        assert_eq!(
+            *api.seen.lock().unwrap(),
+            Some(("profile".into(), "tenant".into(), 11, Some("users".into())))
+        );
+    }
+
+    #[test]
+    fn completion_offset_is_clamped_to_a_utf8_boundary_before_real_api_call() {
+        let api = FakeApi {
+            seen: Mutex::new(None),
+        };
+        let sql = "😀 SELECT".to_string();
+        let request = QueryCompletionRequest {
+            generation: 1,
+            profile_id: "profile".into(),
+            database: "tenant".into(),
+            tab_id: "tab-1".into(),
+            caret_utf8: 2,
+            anchor_utf8: 2,
+            sql,
+            active_table: None,
+            manual: true,
+        };
+        let _ = run_worker(&api, &request).unwrap();
+        assert_eq!(api.seen.lock().unwrap().as_ref().unwrap().2, 0);
+    }
+
+    #[test]
+    fn keyboard_matrix_requires_explicit_arrow_selection_for_enter() {
+        let mut host = FakeHost::default();
+        host.model.editor = TextEdit::new("SELECT us");
+        host.model.completion.items = vec![suggestion("users"), suggestion("usage")];
+        host.model.completion.visible = true;
+        assert!(!handle_key(&mut host, &KeyEvent::from(Key::Enter)));
+        assert!(handle_key(&mut host, &KeyEvent::from(Key::Down)));
+        assert!(host.model.completion.explicit_selection);
+        assert!(handle_key(&mut host, &KeyEvent::from(Key::Enter)));
+        assert_eq!(host.model.editor.text, "SELECT usage");
+        assert!(!host.model.completion.visible);
+
+        host.model.editor = TextEdit::new("SELECT us");
+        host.model.completion.items = vec![suggestion("users")];
+        host.model.completion.visible = true;
+        assert!(handle_key(&mut host, &KeyEvent::from(Key::Tab)));
+        assert_eq!(host.model.editor.text, "SELECT users");
+
+        host.model.editor = TextEdit::new("SELECT us");
+        host.model.completion.items = vec![suggestion("users")];
+        host.model.completion.visible = true;
+        assert!(!handle_key(&mut host, &KeyEvent::from(Key::Up)));
+        assert!(!handle_key(&mut host, &KeyEvent::from(Key::Right)));
+        assert!(!host.model.completion.visible);
+
+        host.model.completion.items = vec![suggestion("users")];
+        host.model.completion.visible = true;
+        assert!(handle_key(&mut host, &KeyEvent::from(Key::Escape)));
+        assert!(!host.model.completion.visible);
+    }
+
+    #[test]
+    fn manual_ctrl_space_bypasses_autotrigger_and_stale_text_or_tab_results_drop() {
+        let mut host = FakeHost::default();
+        host.snapshot.as_mut().unwrap().sql = "SELECT ".into();
+        host.snapshot.as_mut().unwrap().caret_utf8 = 7;
+        assert!(handle_key(
+            &mut host,
+            &KeyEvent {
+                key: Key::Text(" ".into()),
+                mods: rune::Mods {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            }
+        ));
+        let now = 10.0;
+        poll(&mut host, now, &mut Tx::default());
+        poll(&mut host, now + DEBOUNCE_SECONDS, &mut Tx::default());
+        assert_eq!(host.dispatched.len(), 1);
+        assert!(host.dispatched[0].manual);
+        host.model.completion.generation = host.dispatched[0].generation;
+        let request = host.dispatched[0].clone();
+        host.snapshot.as_mut().unwrap().tab_id = "tab-2".into();
+        completion_completed(&mut host, request, Ok(vec![suggestion("users")]));
+        assert!(!host.model.completion.visible);
+
+        host.snapshot.as_mut().unwrap().tab_id = "tab-1".into();
+        let mut stale = host.dispatched[0].clone();
+        stale.generation = host.model.completion.generation;
+        host.snapshot.as_mut().unwrap().sql = "SELECT x".into();
+        completion_completed(&mut host, stale, Ok(vec![suggestion("xray")]));
+        assert!(!host.model.completion.visible);
+    }
+}

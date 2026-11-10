@@ -1,0 +1,521 @@
+//! Rune rendering for the Swift Diagnostics workspace. The host passes a
+//! narrow set of typed callbacks; this module has no dependency on app State.
+use crate::diagnostics::{CaptureState, Event, Model};
+use rune::{El, TextEdit, TextStyle, Tx, col, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, TextInput};
+
+/// Reusable application-log workflow adapter. The diagnostics owner mounts
+/// `application_logs_host::view` and drains its effects alongside recorder work.
+#[path = "application_logs.rs"]
+pub mod application_logs;
+#[path = "application_logs_host.rs"]
+pub mod application_logs_host;
+
+pub const CAPTURE_WARNING_TITLE: &str = "Capture can include sensitive SQL";
+pub const CAPTURE_WARNING: &str = "Statements and bound parameter values remain in bounded memory only and are cleared with the session trace. Endpoints, credentials, and result rows are never captured.";
+pub const REVEAL_WARNING_TITLE: &str = "Reveal parameter values?";
+pub const REVEAL_WARNING: &str = "Parameter values may contain personal data, tokens, or credentials. They are not exported automatically and will be hidden again when capture is turned off or the trace is cleared.";
+pub const RAW_SQL_WARNING_TITLE: &str = "Copy raw SQL?";
+pub const RAW_SQL_WARNING: &str = "This copies the exact captured statement text. SQL may contain sensitive literals or identifiers. Continue only if it is safe to place this text on the clipboard.";
+pub const CLEAR_WARNING_TITLE: &str = "Clear Diagnostics Trace?";
+pub const CLEAR_WARNING: &str =
+    "The in-memory timeline and its counters will be removed. Capture state is unchanged.";
+#[derive(Clone, Copy, Default)]
+pub struct Actions<H: 'static> {
+    /// Confirmation-sensitive callbacks are intent requests. The host must
+    /// show the corresponding Swift confirmation before performing any action.
+    pub start_after_warning: Option<fn(&mut H)>,
+    pub stop: Option<fn(&mut H)>,
+    pub pause: Option<fn(&mut H)>,
+    pub resume: Option<fn(&mut H)>,
+    pub clear_after_confirmation: Option<fn(&mut H)>,
+    pub reveal_after_confirmation: Option<fn(&mut H)>,
+    pub hide: Option<fn(&mut H)>,
+    pub copy_sql_after_confirmation: Option<fn(&mut H)>,
+    pub select: Option<fn(&mut H, u64)>,
+    /// Must return the same TextEdit passed as `search_editor` to `view`.
+    pub search_edit: Option<fn(&mut H) -> &mut TextEdit>,
+    /// Sync the edited text into the host's diagnostics filter.
+    pub search_changed: Option<fn(&mut H, &mut Tx)>,
+    pub toggle_failures: Option<fn(&mut H)>,
+    pub toggle_slow: Option<fn(&mut H)>,
+    pub reset_filters: Option<fn(&mut H)>,
+    pub set_operation: Option<fn(&mut H, String)>,
+    pub copy_parameters: Option<fn(&mut H, u64)>,
+}
+
+/// Render the host's diagnostics snapshot and editor. Pass the same
+/// `search_editor` that `Actions::search_edit` returns so Rune preserves input
+/// identity and pointer focus and keyboard edits reach the host.
+pub fn view<H: 'static>(
+    model: &Model,
+    search_editor: &TextEdit,
+    k: &rune_kit::Kit,
+    actions: Actions<H>,
+    application_logs: El,
+) -> El {
+    let mut root = col().w_full().h_full().gap(0.0);
+    let mut head = row()
+        .w_full()
+        .center_y()
+        .flex_wrap()
+        .gap(10.0)
+        .padding(14.0);
+    head = head.child(
+        col()
+            .grow(1.0)
+            .min_w(260.0)
+            .gap(3.0)
+            .child(
+                text("Diagnostics")
+                    .font(TextStyle::new(21.0, 650.0))
+                    .color(k.c.text_base),
+            )
+            .child(
+                text(
+                    "Session-only query and performance trace · app logs use macOS Unified Logging",
+                )
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+            ),
+    );
+    let (label, button) = match model.state {
+        CaptureState::Off => ("Capture Off", actions.start_after_warning),
+        CaptureState::Capturing => ("Capture On", actions.stop),
+        CaptureState::Paused => ("Capture Paused", actions.stop),
+    };
+    let capture = Button::new(label).variant(ButtonVariant::Neutral);
+    head = head.child(if let Some(f) = button {
+        capture.on_press(f).build(k)
+    } else {
+        capture.disabled(true).build(k)
+    });
+    if model.state != CaptureState::Off {
+        let (label, action) = if model.state == CaptureState::Paused {
+            ("Resume", actions.resume)
+        } else {
+            ("Pause", actions.pause)
+        };
+        let b = Button::new(label).variant(ButtonVariant::Neutral);
+        head = head.child(if let Some(f) = action {
+            b.on_press(f).build(k)
+        } else {
+            b.disabled(true).build(k)
+        });
+    }
+    let clear = Button::new("Clear Trace").variant(ButtonVariant::Neutral);
+    head = head.child(if let Some(f) = actions.clear_after_confirmation {
+        clear.on_press(f).build(k)
+    } else {
+        clear.disabled(true).build(k)
+    });
+    let (label, action) = if model.reveal_parameters {
+        ("Hide Parameter Values", actions.hide)
+    } else {
+        ("Reveal Parameter Values", actions.reveal_after_confirmation)
+    };
+    let b = Button::new(label).variant(ButtonVariant::Neutral);
+    head = head.child(if let Some(f) = action {
+        b.on_press(f).build(k)
+    } else {
+        b.disabled(true).build(k)
+    });
+    head = head.child(application_logs);
+    root = root.child(head).child(metric_strip(model, k));
+    if let Some(error) = &model.error {
+        root = root.child(text(error).color(k.c.danger.fg).padding(10.0));
+    }
+    let selected = model
+        .selected
+        .and_then(|id| model.events.iter().find(|e| e.id == id));
+    let mut split = row().w_full().grow(1.0).min_h(0.0).gap(0.0);
+    let mut timeline = col()
+        .w(440.0)
+        .max_w(600.0)
+        .min_w(300.0)
+        .h_full()
+        .gap(4.0)
+        .padding(12.0)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        });
+    let mut filter_bar = row().w_full().flex_wrap().gap(6.0).center_y();
+    let mut search = TextInput::new(search_editor)
+        .placeholder("Search SQL or context")
+        .label("Search diagnostics")
+        .width(Some(240.0));
+    if let Some(edit) = actions.search_edit {
+        search = search.on_edit(edit);
+    }
+    if let Some(changed) = actions.search_changed {
+        search = search.on_change(changed);
+    }
+    filter_bar = filter_bar.child(search.build(k).key("diagnostics-search"));
+    for (label, callback, active) in [
+        (
+            "Failures",
+            actions.toggle_failures,
+            model.filter.failures_only,
+        ),
+        ("Slow ≥ 500 ms", actions.toggle_slow, model.filter.slow_only),
+    ] {
+        let b = Button::new(if active {
+            format!("✓ {label}")
+        } else {
+            label.into()
+        })
+        .variant(ButtonVariant::Ghost);
+        filter_bar = filter_bar.child(if let Some(f) = callback {
+            b.on_press(f).build(k)
+        } else {
+            b.disabled(true).build(k)
+        });
+    }
+    let reset = Button::new("Reset filters").variant(ButtonVariant::Ghost);
+    filter_bar = filter_bar.child(if let Some(f) = actions.reset_filters {
+        reset.on_press(f).build(k)
+    } else {
+        reset.disabled(true).build(k)
+    });
+    timeline = timeline.child(filter_bar);
+    let mut operation_filters = row().w_full().flex_wrap().gap(4.0);
+    let all = Button::new(if model.filter.operation.is_none() {
+        "✓ All operations"
+    } else {
+        "All operations"
+    })
+    .variant(ButtonVariant::Ghost);
+    operation_filters = operation_filters.child(if let Some(f) = actions.set_operation {
+        all.on_press(move |s: &mut H| f(s, String::new())).build(k)
+    } else {
+        all.disabled(true).build(k)
+    });
+    let mut operation_names: Vec<String> =
+        model.events.iter().map(|e| e.operation.clone()).collect();
+    operation_names.sort();
+    operation_names.dedup();
+    for name in operation_names.into_iter().take(12) {
+        let chosen = model.filter.operation.as_deref() == Some(name.as_str());
+        let label = if chosen {
+            format!("✓ {name}")
+        } else {
+            name.clone()
+        };
+        let b = Button::new(label).variant(ButtonVariant::Ghost);
+        operation_filters = operation_filters.child(if let Some(f) = actions.set_operation {
+            b.on_press(move |s: &mut H| f(s, name.clone())).build(k)
+        } else {
+            b.disabled(true).build(k)
+        });
+    }
+    timeline = timeline.child(operation_filters);
+    let rows = model.filtered();
+    if rows.is_empty() {
+        timeline = timeline.child(
+            text(if model.events.is_empty() {
+                "Start capture, then use the database workspace."
+            } else {
+                "No matching operations. Clear a filter or search phrase."
+            })
+            .color(k.c.text_muted),
+        );
+    }
+    for event in rows.into_iter().rev().take(500) {
+        let id = event.id;
+        let mut item = col().w_full().gap(3.0).padding(8.0);
+        item = item.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(text(&event.operation).font(k.ty.body).color(k.c.text_base))
+                .child(
+                    text(duration(event.duration_us))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                )
+                .child(spacer())
+                .child(text(&event.outcome).font(k.ty.small).color(
+                    if event.outcome == "Success" {
+                        k.c.text_muted
+                    } else {
+                        k.c.danger.fg
+                    },
+                )),
+        );
+        item = item.child(
+            text(context(event))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
+        );
+        item = item.child(
+            text(event.sql.replace('\n', " "))
+                .font(TextStyle::new(11.0, 400.0))
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
+        );
+        let b = Button::new(if model.selected == Some(id) {
+            "✓ Selected event"
+        } else {
+            "Select event"
+        })
+        .variant(ButtonVariant::Ghost);
+        timeline = timeline.child(item.child(if let Some(f) = actions.select {
+            b.on_press(move |s: &mut H| f(s, id)).build(k)
+        } else {
+            b.disabled(true).build(k)
+        }));
+    }
+    split = split.child(timeline);
+    split = split.child(text("│").color(k.c.border_muted));
+    let detail = if let Some(e) = selected {
+        detail_view(model, e, k, actions)
+    } else {
+        col().grow(1.0).h_full().gap(8.0).padding(22.0)
+        .child(text("Select an operation").font(TextStyle::new(18.0,600.0)).color(k.c.text_base))
+        .child(text("Choose a timeline entry to inspect SQL, parameters, total duration, cache, and errors.").color(k.c.text_muted))
+    };
+    split = split.child(detail);
+    root.child(split)
+}
+
+fn metric_strip(m: &Model, k: &rune_kit::Kit) -> El {
+    let x = &m.metrics;
+    let cards = [
+        (
+            "Retained events",
+            format!("{}", x.event_count),
+            format!("{} lifetime SQL statements", x.statements),
+        ),
+        (
+            "Total latency p50 / p95",
+            format!("{} / {}", opt_duration(x.p50_us), opt_duration(x.p95_us)),
+            format!("max {}", opt_duration(x.max_us)),
+        ),
+        (
+            "Rows / columns",
+            format!("{} / {}", x.rows, x.columns),
+            format!(
+                "{} total bytes",
+                x.bytes.map(bytes).unwrap_or_else(|| "—".into())
+            ),
+        ),
+        (
+            "Outcomes",
+            format!("{} successes", x.successes),
+            format!("{} failed · {} timed out", x.errors, x.timeouts),
+        ),
+        (
+            "Cache",
+            format!("{} hits · {} misses", x.cache_hits, x.cache_misses),
+            format!("{} evictions", x.cache_evictions),
+        ),
+        (
+            "Explorer memo",
+            if x.explorer_reused + x.explorer_new == 0 {
+                "—".into()
+            } else {
+                format!("{} reused", x.explorer_reused)
+            },
+            if x.explorer_reused + x.explorer_new == 0 {
+                "reuse telemetry unavailable".into()
+            } else {
+                format!("{} reuse signals", x.explorer_reused + x.explorer_new)
+            },
+        ),
+        (
+            "Health",
+            format!("{} failures", x.errors),
+            format!("{} dropped events", x.dropped),
+        ),
+        (
+            "Operation mix",
+            if x.operation_counts.is_empty() {
+                "—".into()
+            } else {
+                format!("{} kinds", x.operation_counts.len())
+            },
+            x.operation_counts
+                .iter()
+                .take(3)
+                .map(|(name, count)| format!("{name} {count}"))
+                .collect::<Vec<_>>()
+                .join(" · "),
+        ),
+    ];
+    let mut strip = row().w_full().gap(8.0).padding(12.0).scroll_x();
+    for (title, value, sub) in cards {
+        strip = strip.child(
+            col()
+                .min_w(150.0)
+                .gap(3.0)
+                .padding(9.0)
+                .border(1.0, k.c.border_muted)
+                .clip_rounded(6.0)
+                .child(text(title).font(k.ty.small).color(k.c.text_muted))
+                .child(text(value).font(k.ty.body).color(k.c.text_base))
+                .child(
+                    text(sub)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap_anywhere(),
+                ),
+        );
+    }
+    strip
+}
+
+fn detail_view<H: 'static>(m: &Model, e: &Event, k: &rune_kit::Kit, a: Actions<H>) -> El {
+    let mut d = col()
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .gap(16.0)
+        .padding(20.0)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        });
+    d = d.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .gap(3.0)
+                    .child(
+                        text(&e.operation)
+                            .font(TextStyle::new(18.0, 600.0))
+                            .color(k.c.text_base),
+                    )
+                    .child(text(context(e)).font(k.ty.body).color(k.c.text_muted)),
+            )
+            .child(
+                text(format!("{} ms since epoch", e.timestamp_ms))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            ),
+    );
+    d = d.child(
+        col()
+            .gap(6.0)
+            .child(
+                text(format!(
+                    "Outcome    {}      Total duration    {}",
+                    e.outcome,
+                    duration(e.duration_us)
+                ))
+                .font(k.ty.body)
+                .color(k.c.text_base),
+            )
+            .child(
+                text(format!(
+                    "Rows    {}      Columns    {}      Bytes    {}",
+                    opt_count(e.rows),
+                    opt_count(e.columns),
+                    e.bytes.map(bytes).unwrap_or_else(|| "—".into())
+                ))
+                .font(k.ty.body)
+                .color(k.c.text_muted),
+            ),
+    );
+    d = d.child(section("What this event means", &explanation(e), k));
+    d = d.child(section(
+        if e.sql.starts_with("(engine signal") {
+            "Engine signal"
+        } else {
+            "SQL statement · captured as-is"
+        },
+        &e.sql,
+        k,
+    ));
+    let copy = Button::new("Copy Raw SQL…").variant(ButtonVariant::Neutral);
+    d = d.child(if let Some(f) = a.copy_sql_after_confirmation {
+        copy.on_press(f).build(k)
+    } else {
+        copy.disabled(true).build(k)
+    });
+    d = d.child(section("Parameters", &m.parameter_text(e), k));
+    let copy_parameters = Button::new("Copy Parameters").variant(ButtonVariant::Ghost);
+    d = d.child(if let Some(f) = a.copy_parameters {
+        let id = e.id;
+        copy_parameters.on_press(move |s: &mut H| f(s, id)).build(k)
+    } else {
+        copy_parameters.disabled(true).build(k)
+    });
+    d = d.child(section(
+        "Cache and explorer memo",
+        &format!(
+            "Cache: {} · Evictions: {} · Explorer memo reused: {}",
+            e.cache.as_deref().unwrap_or("Not applicable"),
+            if e.cache.as_deref() == Some("Eviction") {
+                1
+            } else {
+                0
+            },
+            e.explorer_reused
+                .map(|v| if v { "yes" } else { "no" })
+                .unwrap_or("unavailable")
+        ),
+        k,
+    ));
+    if let Some(err) = &e.error {
+        d = d.child(section(
+            "Error",
+            &format!("Stable error category: {err}"),
+            k,
+        ));
+    }
+    d
+}
+fn section(title: &str, value: &str, k: &rune_kit::Kit) -> El {
+    col()
+        .w_full()
+        .gap(7.0)
+        .child(text(title).font(k.ty.body).color(k.c.text_base))
+        .child(
+            text(value)
+                .font(TextStyle::new(12.0, 400.0))
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
+        )
+}
+fn context(e: &Event) -> String {
+    match (&e.database, &e.table) {
+        (Some(d), Some(t)) => format!("{d} · {t}"),
+        (Some(d), None) => d.clone(),
+        _ => "Database context unavailable".into(),
+    }
+}
+fn explanation(e: &Event) -> String {
+    format!(
+        "{} operation completed with {} outcome in {}.",
+        e.operation,
+        e.outcome,
+        duration(e.duration_us)
+    )
+}
+fn duration(us: u64) -> String {
+    if us < 1000 {
+        format!("{us} μs")
+    } else if us < 1_000_000 {
+        format!("{:.1} ms", us as f64 / 1000.0)
+    } else {
+        format!("{:.2} s", us as f64 / 1_000_000.0)
+    }
+}
+fn opt_duration(v: Option<u64>) -> String {
+    v.map(duration).unwrap_or_else(|| "—".into())
+}
+fn opt_count(v: Option<u64>) -> String {
+    v.map(|n| n.to_string()).unwrap_or_else(|| "—".into())
+}
+fn bytes(v: u64) -> String {
+    if v < 1000 {
+        format!("{v} bytes")
+    } else if v < 1_000_000 {
+        format!("{:.1} kB", v as f64 / 1000.0)
+    } else {
+        format!("{:.1} MB", v as f64 / 1_000_000.0)
+    }
+}

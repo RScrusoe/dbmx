@@ -1,4 +1,4 @@
-.PHONY: run reopen open check test-integration logs metrics import-sequelace usage-report
+.PHONY: run reopen open open-rune reopen-rune check check-rune test-integration logs metrics import-sequelace usage-report
 
 run:
 	./scripts/run.sh
@@ -12,8 +12,19 @@ reopen: run
 open:
 	./scripts/open-existing.sh
 
+# Launch the existing native Rune app bundle without rebuilding it.
+open-rune:
+	./scripts/run-rune.sh open
+
+# Close only the previous Rune app instance, rebuild the native app, and launch it.
+reopen-rune:
+	./scripts/run-rune.sh reopen
+
 check:
 	./scripts/check.sh
+
+check-rune:
+	./scripts/check-rune.sh
 
 # Full-cycle integration tests: Docker MySQL, seed fixtures, cargo --ignored tests,
 # and the opt-in Swift -> generated FFI -> Rust -> MySQL boundary tests.

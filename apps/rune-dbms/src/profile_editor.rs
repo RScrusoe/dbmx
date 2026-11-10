@@ -1,0 +1,739 @@
+//! Rune presentation for creating and editing a MyDBMS connection profile.
+//!
+//! The host owns the state instance and executes emitted actions on its worker
+//! threads. This module validates and prepares typed FFI inputs only; it never
+//! opens a connection or persists a profile itself.
+
+use my_dbms_ffi::{
+    ConnectionProfileInput, ConnectionProfileRecord, ProfileAccessMode as FfiAccessMode,
+    ProfileEngine as FfiEngine, ProfileTlsMode as FfiTlsMode,
+};
+use rune::{col, row, spacer, text, El, ScrollSpec, TextEdit, Tx};
+use rune_kit::{
+    Button, ButtonVariant, Field, Kit, RadioGroup, RadioItem, Select, SelectAppearance, TextInput,
+};
+
+use crate::profile_form::{ProfileAccessMode, ProfileEngine, ProfileForm, ProfileTlsMode};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileEditorAction {
+    Cancel,
+    Test,
+    Save,
+}
+
+/// Redacted status suitable for rendering. Never put credentials in a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProfileEditorStatus {
+    Idle,
+    Working {
+        action: ProfileEditorAction,
+        generation: u64,
+    },
+    Succeeded(String),
+    Failed(String),
+}
+
+/// Rune text-edit buffers kept alongside the pure validated profile model.
+/// `sync_form` is called before actions and after each edit so validation and
+/// emitted FFI inputs always reflect the visible controls.
+pub struct ProfileEditorState {
+    pub form: ProfileForm,
+    pub status: ProfileEditorStatus,
+    pub validation_error: Option<String>,
+    pub generation: u64,
+    pub name: TextEdit,
+    pub host: TextEdit,
+    pub port: TextEdit,
+    pub username: TextEdit,
+    pub password: TextEdit,
+    pub default_database: TextEdit,
+    pub folder: TextEdit,
+    pub d1_account_id: TextEdit,
+    pub engine_select_open: bool,
+    pub tls_select_open: bool,
+}
+
+impl Default for ProfileEditorState {
+    fn default() -> Self {
+        Self::new(ProfileForm::default())
+    }
+}
+
+impl ProfileEditorState {
+    /// Start an edit from a saved record. Credentials are deliberately blank:
+    /// an empty password plus `replace_saved_password = false` retains the
+    /// credential already owned by the engine.
+    pub fn from_saved_profile(profile: &ConnectionProfileRecord) -> Self {
+        let form = ProfileForm {
+            id: Some(profile.id.clone()),
+            name: profile.name.clone(),
+            host: profile.host.clone(),
+            port: profile.port.to_string(),
+            username: profile.username.clone(),
+            password: String::new(),
+            replace_saved_password: false,
+            access_mode: match profile.access_mode {
+                FfiAccessMode::ReadOnly => ProfileAccessMode::ReadOnly,
+                FfiAccessMode::ReadWrite => ProfileAccessMode::ReadWrite,
+            },
+            tls_mode: match profile.tls_mode {
+                FfiTlsMode::Disabled => ProfileTlsMode::Disabled,
+                FfiTlsMode::Preferred => ProfileTlsMode::Preferred,
+                FfiTlsMode::Required => ProfileTlsMode::Required,
+            },
+            default_database: profile.default_database.clone().unwrap_or_default(),
+            folder: profile.folder.clone().unwrap_or_default(),
+            engine: match profile.engine {
+                FfiEngine::MySql => ProfileEngine::MySql,
+                FfiEngine::D1 => ProfileEngine::D1,
+            },
+            d1_account_id: profile.d1_account_id.clone().unwrap_or_default(),
+        };
+        Self::new(form)
+    }
+
+    pub fn new(form: ProfileForm) -> Self {
+        Self {
+            name: TextEdit::new(form.name.clone()),
+            host: TextEdit::new(form.host.clone()),
+            port: TextEdit::new(form.port.clone()),
+            username: TextEdit::new(form.username.clone()),
+            password: TextEdit::new(form.password.clone()),
+            default_database: TextEdit::new(form.default_database.clone()),
+            folder: TextEdit::new(form.folder.clone()),
+            d1_account_id: TextEdit::new(form.d1_account_id.clone()),
+            form,
+            status: ProfileEditorStatus::Idle,
+            validation_error: None,
+            generation: 0,
+            engine_select_open: false,
+            tls_select_open: false,
+        }
+    }
+
+    pub fn sync_form(&mut self) {
+        self.form.name.clone_from(&self.name.text);
+        self.form.host.clone_from(&self.host.text);
+        self.form.port.clone_from(&self.port.text);
+        self.form.username.clone_from(&self.username.text);
+        self.form.password.clone_from(&self.password.text);
+        self.form
+            .default_database
+            .clone_from(&self.default_database.text);
+        self.form.folder.clone_from(&self.folder.text);
+        self.form.d1_account_id.clone_from(&self.d1_account_id.text);
+        // An empty password preserves an existing saved credential. Typing a
+        // replacement opts into replacing it; clearing is an explicit action.
+        if !self.form.password.is_empty() {
+            self.form.replace_saved_password = true;
+        }
+    }
+
+    /// Invalidate in-flight tests when the visible draft changes. Save mode
+    /// disables the controls, but this also protects programmatic edits.
+    pub fn draft_changed(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.validation_error = None;
+        if matches!(self.status, ProfileEditorStatus::Working { .. }) {
+            self.status = ProfileEditorStatus::Idle;
+        }
+    }
+
+    pub fn sync_form_after_edit(&mut self) {
+        self.sync_form();
+        self.draft_changed();
+    }
+
+    /// Prepare an FFI input after validation. New IDs are supplied by the host
+    /// so identity policy remains with the app shell.
+    pub fn input(
+        &mut self,
+        new_profile_id: impl FnOnce() -> String,
+    ) -> Result<ConnectionProfileInput, String> {
+        self.sync_form();
+        self.form.validate()?;
+        let form = &self.form;
+        Ok(ConnectionProfileInput {
+            id: form.id.clone().unwrap_or_else(new_profile_id),
+            name: form.name.clone(),
+            host: form.host.clone(),
+            port: form.port.parse::<u16>().unwrap_or(0),
+            username: form.username.clone(),
+            password: form.password.clone(),
+            replace_saved_password: form.replace_saved_password,
+            access_mode: match form.access_mode {
+                ProfileAccessMode::ReadOnly => FfiAccessMode::ReadOnly,
+                ProfileAccessMode::ReadWrite => FfiAccessMode::ReadWrite,
+            },
+            tls_mode: match form.tls_mode {
+                ProfileTlsMode::Disabled => FfiTlsMode::Disabled,
+                ProfileTlsMode::Preferred => FfiTlsMode::Preferred,
+                ProfileTlsMode::Required => FfiTlsMode::Required,
+            },
+            default_database: optional_value(&form.default_database),
+            folder: optional_value(&form.folder),
+            engine: match form.engine {
+                ProfileEngine::MySql => FfiEngine::MySql,
+                ProfileEngine::D1 => FfiEngine::D1,
+            },
+            d1_account_id: optional_value(&form.d1_account_id),
+        })
+    }
+
+    pub fn begin(&mut self, action: ProfileEditorAction) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.validation_error = None;
+        self.status = ProfileEditorStatus::Working {
+            action,
+            generation: self.generation,
+        };
+        self.generation
+    }
+
+    /// Async completions are accepted only for the currently active request.
+    pub fn finish(&mut self, generation: u64, result: Result<String, String>) -> bool {
+        if !matches!(self.status, ProfileEditorStatus::Working { generation: active, .. } if active == generation)
+            || self.generation != generation
+        {
+            return false;
+        }
+        self.status = match result {
+            Ok(message) => ProfileEditorStatus::Succeeded(message),
+            Err(message) => ProfileEditorStatus::Failed(message),
+        };
+        true
+    }
+
+    pub fn clear_saved_password(&mut self) {
+        self.password.replace_text("");
+        self.form.password.clear();
+        self.form.replace_saved_password = true;
+        self.draft_changed();
+    }
+}
+
+/// Host integration contract. The app owns threading and invokes `finish`
+/// through its state update when a worker completes. For Test, route inputs
+/// with replace_saved_password = true to test_draft_connection; route false
+/// to ExplorerEngine::test_connection so Rust loads the retained credential.
+/// Save uses ExplorerEngine::save_profile. No action here calls FFI.
+pub trait ProfileEditorHost: 'static {
+    fn profile_editor(&self) -> &ProfileEditorState;
+    fn profile_editor_mut(&mut self) -> &mut ProfileEditorState;
+    fn new_profile_id(&mut self) -> String;
+    fn dispatch_profile_editor_action(
+        &mut self,
+        action: ProfileEditorAction,
+        input: Option<ConnectionProfileInput>,
+        generation: u64,
+        tx: &mut Tx,
+    );
+}
+
+/// Build the complete interactive editor. The parent supplies its Rune state;
+/// action callbacks only emit commands, never perform blocking engine work.
+pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let editor = state.profile_editor();
+    let form = &editor.form;
+    let error = editor.validation_error.as_deref();
+    let name_invalid = error == Some("Enter a profile name.");
+    let host_invalid = error == Some("Enter a MySQL host.");
+    let port_invalid = error == Some("Enter a valid port.");
+    let database_invalid = error == Some("Enter the D1 database name.");
+    let saving = matches!(
+        editor.status,
+        ProfileEditorStatus::Working {
+            action: ProfileEditorAction::Save,
+            ..
+        }
+    );
+    let mut body = col().gap(16.0).items_start().w_full();
+    body = body.child(
+        text("Connection profile")
+            .font(kit.ty.ui_medium)
+            .color(kit.c.text_base),
+    );
+    body = body.child(field(
+        "Name",
+        input(
+            &editor.name,
+            "Profile name",
+            name_invalid,
+            saving,
+            kit,
+            |s: &mut S| &mut s.profile_editor_mut().name,
+        ),
+        None,
+        kit,
+    ));
+    body = body.child(field(
+        "Engine",
+        Select::new("profile-engine", &["MySQL", "Cloudflare D1"])
+            .current(Some(match form.engine {
+                ProfileEngine::MySql => "MySQL",
+                ProfileEngine::D1 => "Cloudflare D1",
+            }))
+            .appearance(SelectAppearance::Field)
+            .width(320.0)
+            .disabled(saving)
+            .label("Database engine")
+            .open(editor.engine_select_open)
+            .on_toggle(|s: &mut S| {
+                let editor = s.profile_editor_mut();
+                editor.engine_select_open = !editor.engine_select_open;
+            })
+            .on_close(|s: &mut S| s.profile_editor_mut().engine_select_open = false)
+            .on_choose(|s: &mut S, value, _| {
+                let editor = s.profile_editor_mut();
+                editor.form.engine = if value == "Cloudflare D1" {
+                    ProfileEngine::D1
+                } else {
+                    ProfileEngine::MySql
+                };
+                editor.engine_select_open = false;
+                editor.draft_changed();
+            })
+            .build(kit, layer),
+        None,
+        kit,
+    ));
+
+    if form.engine == ProfileEngine::MySql {
+        body = body.child(field(
+            "Host",
+            input(
+                &editor.host,
+                "db.example.com",
+                host_invalid,
+                saving,
+                kit,
+                |s: &mut S| &mut s.profile_editor_mut().host,
+            ),
+            None,
+            kit,
+        ));
+        body = body.child(field(
+            "Port",
+            input(
+                &editor.port,
+                "3306",
+                port_invalid,
+                saving,
+                kit,
+                |s: &mut S| &mut s.profile_editor_mut().port,
+            ),
+            None,
+            kit,
+        ));
+        body = body.child(field(
+            "TLS",
+            Select::new("profile-tls", &["Preferred", "Required", "Disabled"])
+                .current(Some(match form.tls_mode {
+                    ProfileTlsMode::Preferred => "Preferred",
+                    ProfileTlsMode::Required => "Required",
+                    ProfileTlsMode::Disabled => "Disabled",
+                }))
+                .appearance(SelectAppearance::Field)
+                .width(320.0)
+                .disabled(saving)
+                .label("TLS mode")
+                .open(editor.tls_select_open)
+                .on_toggle(|s: &mut S| {
+                    let editor = s.profile_editor_mut();
+                    editor.tls_select_open = !editor.tls_select_open;
+                })
+                .on_close(|s: &mut S| s.profile_editor_mut().tls_select_open = false)
+                .on_choose(|s: &mut S, value, _| {
+                    let editor = s.profile_editor_mut();
+                    editor.form.tls_mode = match value {
+                        "Required" => ProfileTlsMode::Required,
+                        "Disabled" => ProfileTlsMode::Disabled,
+                        _ => ProfileTlsMode::Preferred,
+                    };
+                    editor.tls_select_open = false;
+                    editor.draft_changed();
+                })
+                .build(kit, layer),
+            None,
+            kit,
+        ));
+        body = body.child(field(
+            "Username",
+            input(
+                &editor.username,
+                "Optional",
+                false,
+                saving,
+                kit,
+                |s: &mut S| &mut s.profile_editor_mut().username,
+            ),
+            None,
+            kit,
+        ));
+        let password_placeholder = if form.id.is_some() {
+            "New password (optional)"
+        } else {
+            "Password (optional)"
+        };
+        let password_input = TextInput::new(&editor.password)
+            .label("Password")
+            .placeholder(password_placeholder)
+            .secure()
+            .width(None)
+            .disabled(saving)
+            .on_edit(|s: &mut S| &mut s.profile_editor_mut().password)
+            .on_change(|s: &mut S, _| s.profile_editor_mut().sync_form_after_edit())
+            .invalid(false)
+            .build(kit);
+        body = body.child(field(
+            "Password",
+            password_input,
+            Some(if form.id.is_some() && !form.replace_saved_password {
+                "Leave blank to keep the saved password."
+            } else {
+                ""
+            }),
+            kit,
+        ));
+        if form.id.is_some() {
+            body = body.child(
+                row().gap(8.0).child(spacer().w(88.0).h(1.0)).child(
+                    Button::new("Clear saved password")
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(saving)
+                        .on_press(|s: &mut S| s.profile_editor_mut().clear_saved_password())
+                        .build(kit),
+                ),
+            );
+        }
+        body = body.child(field(
+            "Default database",
+            input(
+                &editor.default_database,
+                "Optional",
+                false,
+                saving,
+                kit,
+                |s: &mut S| &mut s.profile_editor_mut().default_database,
+            ),
+            None,
+            kit,
+        ));
+    } else {
+        body = body.child(field(
+            "D1 database",
+            input(
+                &editor.default_database,
+                "Database name",
+                database_invalid,
+                saving,
+                kit,
+                |s: &mut S| &mut s.profile_editor_mut().default_database,
+            ),
+            None,
+            kit,
+        ));
+        body = body.child(field(
+            "Account ID",
+            input(
+                &editor.d1_account_id,
+                "Optional",
+                false,
+                saving,
+                kit,
+                |s: &mut S| &mut s.profile_editor_mut().d1_account_id,
+            ),
+            None,
+            kit,
+        ));
+        body = body.child(
+            text("Uses your local Wrangler login. MyDBMS does not store a D1 token.")
+                .font(kit.ty.small)
+                .color(kit.c.text_muted),
+        );
+    }
+    body = body.child(field(
+        "Folder",
+        input(
+            &editor.folder,
+            "Optional",
+            false,
+            saving,
+            kit,
+            |s: &mut S| &mut s.profile_editor_mut().folder,
+        ),
+        None,
+        kit,
+    ));
+    let readonly = form.access_mode == ProfileAccessMode::ReadOnly;
+    let access = RadioGroup::new()
+        .label("Access")
+        .description(
+            "Read-only blocks writes in the client. Server privileges remain authoritative.",
+        )
+        .item(
+            RadioItem::new("Read only", readonly)
+                .description("Browse data without editing.")
+                .disabled(saving)
+                .on_select(|s: &mut S| {
+                    let editor = s.profile_editor_mut();
+                    editor.form.access_mode = ProfileAccessMode::ReadOnly;
+                    editor.draft_changed();
+                }),
+        )
+        .item(
+            RadioItem::new("Read and write", !readonly)
+                .description("Writes allowed by this profile, subject to server privileges.")
+                .disabled(saving)
+                .on_select(|s: &mut S| {
+                    let editor = s.profile_editor_mut();
+                    editor.form.access_mode = ProfileAccessMode::ReadWrite;
+                    editor.draft_changed();
+                }),
+        )
+        .build(kit);
+    body = body.child(access);
+    if let Some(message) = &editor.validation_error {
+        body = body.child(
+            text(message.clone())
+                .font(kit.ty.small)
+                .color(kit.c.danger.fg),
+        );
+    }
+    let enabled = !matches!(editor.status, ProfileEditorStatus::Working { .. });
+    let actions = row()
+        .gap(8.0)
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .disabled(saving)
+                .on_press_tx(cancel::<S>)
+                .build(kit),
+        )
+        .child(
+            Button::new("Test connection")
+                .icon(&rune_theme_opencode::icons::FLASK)
+                .variant(ButtonVariant::Neutral)
+                .disabled(!enabled)
+                .on_press_tx(|s: &mut S, tx| dispatch(s, ProfileEditorAction::Test, tx))
+                .build(kit),
+        )
+        .child(
+            Button::new(if form.id.is_some() {
+                "Save changes"
+            } else {
+                "Save profile"
+            })
+            .icon(&rune_theme_opencode::icons::CHECK)
+            .variant(ButtonVariant::Contrast)
+            .disabled(!enabled)
+            .on_press_tx(|s: &mut S, tx| dispatch(s, ProfileEditorAction::Save, tx))
+            .build(kit),
+        );
+    let mut footer = col().gap(8.0).w_full().pt(12.0);
+    footer = footer.child(actions);
+    if let Some(message) = status_message(&editor.status) {
+        footer = footer.child(text(message).font(kit.ty.small).color(match editor.status {
+            ProfileEditorStatus::Failed(_) => kit.c.danger.fg,
+            _ => kit.c.text_muted,
+        }));
+    }
+    let scroll = body
+        .key("profile-editor-fields")
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    let panel = col()
+        .key("profile-editor-panel")
+        .w(620.0)
+        .max_w(720.0)
+        .h_full()
+        .max_h(700.0)
+        .min_h(0.0)
+        .gap(12.0)
+        .padding(18.0)
+        .fill(kit.c.bg_base)
+        .child(scroll)
+        .child(footer);
+    row().w_full().h_full().center().child(panel)
+}
+
+fn cancel<S: ProfileEditorHost>(state: &mut S, tx: &mut Tx) {
+    let generation = state
+        .profile_editor_mut()
+        .begin(ProfileEditorAction::Cancel);
+    state.dispatch_profile_editor_action(ProfileEditorAction::Cancel, None, generation, tx);
+}
+
+fn dispatch<S: ProfileEditorHost>(state: &mut S, action: ProfileEditorAction, tx: &mut Tx) {
+    let id = state.new_profile_id();
+    let editor = state.profile_editor_mut();
+    let input = match editor.input(|| id) {
+        Ok(input) => Some(input),
+        Err(message) => {
+            editor.validation_error = Some(message);
+            return;
+        }
+    };
+    let generation = editor.begin(action);
+    state.dispatch_profile_editor_action(action, input, generation, tx);
+}
+
+fn status_message(status: &ProfileEditorStatus) -> Option<String> {
+    match status {
+        ProfileEditorStatus::Idle => None,
+        ProfileEditorStatus::Working { action, .. } => Some(
+            match action {
+                ProfileEditorAction::Cancel => "Closing editor…",
+                ProfileEditorAction::Test => "Testing connection…",
+                ProfileEditorAction::Save => "Saving profile…",
+            }
+            .into(),
+        ),
+        ProfileEditorStatus::Succeeded(message) | ProfileEditorStatus::Failed(message) => {
+            Some(message.clone())
+        }
+    }
+}
+
+fn optional_value(value: &str) -> Option<String> {
+    (!value.trim().is_empty()).then(|| value.to_owned())
+}
+
+fn input<S: ProfileEditorHost>(
+    edit: &TextEdit,
+    placeholder: &str,
+    invalid: bool,
+    disabled: bool,
+    kit: &Kit,
+    bind: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
+) -> El {
+    TextInput::new(edit)
+        .placeholder(placeholder)
+        .width(None)
+        .invalid(invalid)
+        .disabled(disabled)
+        .on_edit(bind)
+        .on_change(|s: &mut S, _| s.profile_editor_mut().sync_form_after_edit())
+        .build(kit)
+}
+
+fn field(label: &str, control: El, suffix: Option<&str>, kit: &Kit) -> El {
+    let mut field = Field::new().label(label).control(control);
+    if let Some(suffix) = suffix.filter(|s| !s.is_empty()) {
+        field = field.suffix(suffix);
+    }
+    field.build(kit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_valid_mysql_profile_to_ffi_input_and_keeps_saved_credential() {
+        let form = ProfileForm {
+            id: Some("profile-1".into()),
+            name: "Local".into(),
+            host: "127.0.0.1".into(),
+            username: "reader".into(),
+            replace_saved_password: false,
+            access_mode: ProfileAccessMode::ReadOnly,
+            default_database: " tenant ".into(),
+            folder: " local ".into(),
+            ..ProfileForm::default()
+        };
+        let mut editor = ProfileEditorState::new(form);
+        let input = editor.input(|| "new-id".into()).unwrap();
+        assert_eq!(input.id, "profile-1");
+        assert_eq!(input.port, 3306);
+        assert_eq!(input.default_database.as_deref(), Some(" tenant "));
+        assert_eq!(input.folder.as_deref(), Some(" local "));
+        assert!(!input.replace_saved_password);
+        assert!(input.password.is_empty());
+    }
+
+    #[test]
+    fn saved_profile_starts_with_blank_password_and_retains_saved_credential() {
+        let profile = ConnectionProfileRecord {
+            id: "saved-id".into(),
+            name: "Saved".into(),
+            host: "db.example.test".into(),
+            port: 3307,
+            username: "reader".into(),
+            access_mode: FfiAccessMode::ReadOnly,
+            tls_mode: FfiTlsMode::Required,
+            default_database: Some("tenant".into()),
+            folder: Some("Ops".into()),
+            engine: FfiEngine::MySql,
+            d1_account_id: None,
+        };
+        let mut editor = ProfileEditorState::from_saved_profile(&profile);
+        let input = editor
+            .input(|| unreachable!("saved records have an ID"))
+            .unwrap();
+        assert_eq!(input.id, "saved-id");
+        assert_eq!(input.password, "");
+        assert!(!input.replace_saved_password);
+        assert_eq!(input.port, 3307);
+        assert_eq!(input.tls_mode, FfiTlsMode::Required);
+        assert_eq!(input.folder.as_deref(), Some("Ops"));
+    }
+
+    #[test]
+    fn maps_d1_without_mysql_transport_fields() {
+        let form = ProfileForm {
+            name: "Prod".into(),
+            engine: ProfileEngine::D1,
+            default_database: "prod".into(),
+            port: "not-a-port".into(),
+            d1_account_id: "acct".into(),
+            ..ProfileForm::default()
+        };
+        let mut editor = ProfileEditorState::new(form);
+        let input = editor.input(|| "generated".into()).unwrap();
+        assert_eq!(input.id, "generated");
+        assert_eq!(input.engine, FfiEngine::D1);
+        assert_eq!(input.port, 0);
+        assert_eq!(input.d1_account_id.as_deref(), Some("acct"));
+    }
+
+    #[test]
+    fn access_mode_switch_is_reflected_in_typed_input() {
+        let mut editor = ProfileEditorState::new(ProfileForm {
+            name: "x".into(),
+            host: "db".into(),
+            access_mode: ProfileAccessMode::ReadOnly,
+            ..ProfileForm::default()
+        });
+        editor.form.access_mode = ProfileAccessMode::ReadWrite;
+        assert_eq!(
+            editor.input(|| "id".into()).unwrap().access_mode,
+            FfiAccessMode::ReadWrite
+        );
+    }
+
+    #[test]
+    fn stale_worker_completion_is_ignored() {
+        let mut editor = ProfileEditorState::default();
+        let stale = editor.begin(ProfileEditorAction::Test);
+        let current = editor.begin(ProfileEditorAction::Cancel);
+        assert!(!editor.finish(stale, Ok("old result".into())));
+        assert!(editor.finish(current, Ok("Saved".into())));
+    }
+
+    #[test]
+    fn editing_draft_invalidates_test_result_and_reenables_actions() {
+        let mut editor = ProfileEditorState::default();
+        let stale = editor.begin(ProfileEditorAction::Test);
+        editor.name.replace_text("Changed after test started");
+        editor.sync_form_after_edit();
+
+        assert_eq!(editor.form.name, "Changed after test started");
+        assert_eq!(editor.status, ProfileEditorStatus::Idle);
+        assert!(!editor.finish(stale, Ok("old result".into())));
+    }
+}

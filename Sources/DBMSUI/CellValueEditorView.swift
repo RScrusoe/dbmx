@@ -34,6 +34,8 @@ struct CellValueEditorSheet: View {
     @State private var fullValueLoadFailed = false
     @State private var hasAutoCopied = false
     @State private var matchCount = 0
+    @State private var showsJSONTree = false
+    @State private var collapsedJSONPaths: Set<String> = []
     @FocusState private var findFieldFocused: Bool
 
     init(
@@ -90,6 +92,14 @@ struct CellValueEditorSheet: View {
                 .pickerStyle(.segmented)
                 .frame(width: 150)
                 .accessibilityIdentifier("cell-editor-mode")
+                if mode == .json, let root = RowDetailJSONDetector.makeTree(from: editorText) {
+                    Button(showsJSONTree ? "Editor" : "Tree") { showsJSONTree.toggle() }
+                        .accessibilityIdentifier("cell-editor-json-tree-toggle")
+                    if showsJSONTree {
+                        Button("Expand All") { collapsedJSONPaths.removeAll() }
+                        Button("Collapse All") { collapsedJSONPaths = Self.containerPaths(in: root) }
+                    }
+                }
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 14)
@@ -125,6 +135,10 @@ struct CellValueEditorSheet: View {
             .padding(.vertical, 10)
             .background(.bar)
 
+            if showsJSONTree, mode == .json, let root = RowDetailJSONDetector.makeTree(from: editorText) {
+                ScrollView { RowDetailJSONNodeView(key: nil, value: root, path: "$", collapsedPaths: $collapsedJSONPaths).padding(18) }
+                    .accessibilityIdentifier("cell-editor-json-tree")
+            } else {
             FindableCellTextView(
                 text: $editorText,
                 query: findQuery,
@@ -137,6 +151,7 @@ struct CellValueEditorSheet: View {
             )
             .padding(18)
             .accessibilityIdentifier("cell-editor-text")
+            }
 
             if let preview = timestampPreview?(editorText), !preview.isEmpty {
                 Text(preview)
@@ -232,6 +247,20 @@ struct CellValueEditorSheet: View {
         navigationRequest = CellFindNavigationRequest(direction: direction)
     }
 
+    private static func containerPaths(in value: RowDetailJSONValue, path: String = "$") -> Set<String> {
+        switch value {
+        case .array(let items):
+            return Set([path]).union(items.enumerated().reduce(into: Set<String>()) { result, item in
+                result.formUnion(containerPaths(in: item.element, path: "\(path)[\(item.offset)]"))
+            })
+        case .object(let members):
+            return Set([path]).union(members.reduce(into: Set<String>()) { result, member in
+                result.formUnion(containerPaths(in: member.value, path: "\(path).\(member.key)"))
+            })
+        default: return []
+        }
+    }
+
     /// Loads the complete value when the grid supplied a bounded preview, then
     /// puts the settled value on the clipboard.
     ///
@@ -323,6 +352,135 @@ struct CellFindHighlightCache: Equatable {
     }
 }
 
+/// Everything the editor's attributes depend on. A pass that matches the last
+/// applied key would rewrite identical attributes.
+@MainActor
+private struct CellEditorStyleKey: Equatable {
+    let text: String
+    let isJSONMode: Bool
+    let scheme: CellEditorColorScheme
+    let query: String
+}
+
+/// The editor surface pair, resolved as one unit.
+///
+/// The editor used to paint `NSColor.textBackgroundColor` + `labelColor`.
+/// Those are adaptive, but each resolves at its own draw site, and inside the
+/// cell-inspector overlay that pairing broke: the modal's near-black card
+/// carried an editor well whose background and glyphs came out mismatched
+/// (system colors resolved against whatever appearance the AppKit text view
+/// saw when SwiftUI assembled the modal). A scheme peels both Theme colors
+/// against the *same* concrete appearance at the moment colors are assigned,
+/// so background, glyphs, and caret can never mix modes.
+/// CellEditorColorSchemeTests pins the pairing with `Theme.contrastRatio`.
+@MainActor
+struct CellEditorColorScheme: Equatable {
+    let background: NSColor
+    let foreground: NSColor
+    let insertionPoint: NSColor
+    let palette: JSONPalette
+
+    /// Concrete colors for one appearance. Token colors are sampled through
+    /// the same resolver as the well, so JSON text can never be painted in the
+    /// other mode's palette.
+    static func resolved(for appearance: NSAppearance) -> CellEditorColorScheme {
+        let background = concrete(Theme.sunkenNS, in: appearance)
+        let foreground = concrete(Theme.onSunkenNS, in: appearance)
+        return CellEditorColorScheme(
+            background: background,
+            foreground: foreground,
+            insertionPoint: foreground,
+            palette: JSONPalette.theme.resolved(for: appearance)
+        )
+    }
+
+    /// Resolves against a view's effective appearance, keeping one resolver
+    /// behind make, update, and appearance-change reapplication.
+    static func resolved(for view: NSView) -> CellEditorColorScheme {
+        resolved(for: view.effectiveAppearance)
+    }
+
+    /// Applies the pair wherever the text view exposes it.
+    func install(in textView: NSTextView) {
+        textView.backgroundColor = background
+        textView.textColor = foreground
+        textView.insertionPointColor = insertionPoint
+    }
+
+    /// AppKit has no direct "resolve against that appearance" call, so the
+    /// color is sampled while the appearance is the current drawing one.
+    private static func concrete(_ color: NSColor, in appearance: NSAppearance) -> NSColor {
+        var sampled: NSColor = color
+        appearance.performAsCurrentDrawingAppearance {
+            sampled = color.usingColorSpace(.sRGB) ?? color
+        }
+        return sampled
+    }
+}
+
+/// One attribute pass over the editor's storage: base typography and glyph
+/// color, JSON token colors in JSON mode, then find-match washes on top.
+///
+/// This has to stay a single pass. When the find pass cleared match washes by
+/// removing `.foregroundColor` across the whole storage, every glyph it did
+/// not paint lost its color and AppKit fell back to default black on the dark
+/// well — legible only after something else happened to reapply the scheme.
+@MainActor
+enum CellEditorStyling {
+    /// Dark match text on a bright wash, matching the grid's find treatment.
+    static let matchBackground = NSColor.systemYellow.withAlphaComponent(0.75)
+    static let matchForeground = NSColor.black
+
+    static func apply(
+        to storage: NSTextStorage,
+        text: String,
+        isJSONMode: Bool,
+        matchRanges: [NSRange],
+        scheme: CellEditorColorScheme,
+        font: NSFont
+    ) {
+        apply(
+            to: storage,
+            text: text,
+            tokens: isJSONMode ? JSONHighlighter.tokens(in: text) : nil,
+            isJSONMode: isJSONMode,
+            matchRanges: matchRanges,
+            scheme: scheme,
+            font: font
+        )
+    }
+
+    static func apply(
+        to storage: NSTextStorage,
+        text: String,
+        tokens: [JSONToken]?,
+        isJSONMode: Bool,
+        matchRanges: [NSRange],
+        scheme: CellEditorColorScheme,
+        font: NSFont
+    ) {
+        let entire = NSRange(location: 0, length: storage.length)
+        // One dictionary per kind: the key style builds an NSFont, which is
+        // far too costly to repeat for every token in a large value.
+        var attributesByKind: [JSONToken.Kind: [NSAttributedString.Key: Any]] = [:]
+        storage.beginEditing()
+        storage.setAttributes(JSONHighlighter.baseAttributes(font: font, foreground: scheme.foreground), range: entire)
+        for token in tokens ?? [] where NSMaxRange(token.range) <= storage.length {
+            let attributes = attributesByKind[token.kind]
+                ?? JSONHighlighter.attributes(for: token.kind, font: font, palette: scheme.palette)
+            attributesByKind[token.kind] = attributes
+            storage.addAttributes(attributes, range: token.range)
+        }
+        for range in matchRanges where NSMaxRange(range) <= storage.length {
+            storage.addAttributes(
+                [.backgroundColor: matchBackground, .foregroundColor: matchForeground],
+                range: range
+            )
+        }
+        storage.endEditing()
+    }
+}
+
 /// AppKit text storage gives us native selection, editing, and the ability to
 /// paint all find matches at once. It also makes Command-F reliable while the
 /// cursor is inside a large JSON/text value.
@@ -350,12 +508,11 @@ private struct FindableCellTextView: NSViewRepresentable {
         textView.allowsUndo = true
         textView.usesFindPanel = true
         // NSTextView does not reliably inherit the SwiftUI color scheme when
-        // embedded in a sheet. Set adaptive colors explicitly so real cell
-        // content is visible on the dark inspector background.
+        // embedded in a sheet. Resolve the editor pair against this view's own
+        // appearance so the surface, glyphs, and caret always agree, and the
+        // recessed Theme well stays visible against the modal's near-black
+        // card.
         textView.drawsBackground = true
-        textView.backgroundColor = NSColor.textBackgroundColor
-        textView.textColor = NSColor.labelColor
-        textView.insertionPointColor = NSColor.labelColor
         textView.font = Self.editorFont
         textView.textContainerInset = NSSize(width: 8, height: 8)
         context.coordinator.installContent(text, in: textView)
@@ -390,6 +547,8 @@ private struct FindableCellTextView: NSViewRepresentable {
             )
         )
         context.coordinator.install(textView: textView)
+        context.coordinator.applyScheme(to: textView)
+        context.coordinator.restyle()
         return scrollView
     }
 
@@ -399,15 +558,12 @@ private struct FindableCellTextView: NSViewRepresentable {
         textView.onFind = onFind
         textView.onCopyAll = onCopyAll
         textView.isEditable = isEditable
-        textView.insertionPointColor = NSColor.labelColor
+        context.coordinator.applyScheme(to: textView)
         if textView.string != text {
             context.coordinator.installContent(text, in: textView)
         }
-        // JSON recoloring must precede the find pass: applying it resets all
-        // storage attributes, so match painting afterwards restores the yellow.
-        context.coordinator.applySyntaxHighlighting()
         (scrollView as? FindableCellScrollView)?.ensureDocumentFrame()
-        context.coordinator.highlight(query: query)
+        context.coordinator.restyleIfSettled()
         context.coordinator.reportMatchCount()
         if context.coordinator.lastNavigationID != navigationRequest.id, !query.isEmpty {
             context.coordinator.lastNavigationID = navigationRequest.id
@@ -421,8 +577,15 @@ private struct FindableCellTextView: NSViewRepresentable {
         private weak var textView: FindableNSTextView?
         var lastNavigationID = 0
         var highlightCache = CellFindHighlightCache()
-        private var highlightedText: String?
         private var reportedMatchCount: Int?
+        private var installedScheme: CellEditorColorScheme?
+        private var schemeCache: (appearance: NSAppearance, scheme: CellEditorColorScheme)?
+        private var appliedStyle: CellEditorStyleKey?
+        private var tokenCacheText: String?
+        private var tokenCacheIsJSONMode: Bool?
+        private var cachedTokens: [JSONToken]?
+        private var pendingRestyleTask: Task<Void, Never>?
+        private var isDeferringRestyle = false
 
         init(_ parent: FindableCellTextView) { self.parent = parent }
 
@@ -438,13 +601,27 @@ private struct FindableCellTextView: NSViewRepresentable {
         /// its contents selected — the select-all performed when the view was
         /// built was undone the moment the complete value arrived.
         func installContent(_ text: String, in textView: FindableNSTextView) {
+            cancelDeferredRestyle()
             textView.string = text
             textView.selectAll(nil)
+            appliedStyle = nil
         }
 
         func install(textView: FindableNSTextView) {
             self.textView = textView
-            highlightedText = nil
+            textView.onEffectiveAppearanceChange = { [weak self] in
+                // A dark/light switch must not leave the modal with the old
+                // pair: re-resolution moves surface, glyphs, and token colors
+                // together, the same way make and update do.
+                guard let self, let textView = self.textView else { return }
+                self.applyScheme(to: textView)
+                // Force the pass even when the resolved values are unchanged:
+                // whatever moved the appearance may also have rewritten
+                // glyph attributes, and one extra pass is cheaper than glyphs
+                // left without their color.
+                self.appliedStyle = nil
+                self.restyle()
+            }
             DispatchQueue.main.async { [weak textView] in
                 // The sheet's window may not be key yet, so focus is claimed on
                 // the next pass rather than during `makeNSView`.
@@ -452,40 +629,102 @@ private struct FindableCellTextView: NSViewRepresentable {
             }
         }
 
+        /// Installs the surface, glyph, and caret colors for the view's current
+        /// appearance. `NSText.textColor` rewrites every glyph's attribute, so
+        /// re-installing an unchanged scheme would erase the JSON token colors
+        /// on every update pass for nothing.
+        func applyScheme(to textView: FindableNSTextView) {
+            let scheme = scheme(for: textView)
+            guard installedScheme != scheme else { return }
+            installedScheme = scheme
+            scheme.install(in: textView)
+            appliedStyle = nil
+        }
+
+        private func scheme(for textView: NSTextView) -> CellEditorColorScheme {
+            let appearance = textView.effectiveAppearance
+            if let schemeCache, schemeCache.appearance === appearance { return schemeCache.scheme }
+            let scheme = CellEditorColorScheme.resolved(for: textView)
+            schemeCache = (appearance, scheme)
+            return scheme
+        }
+
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView, textView.string != parent.text else { return }
             parent.text = textView.string
-            applySyntaxHighlighting()
-            highlight(query: parent.query)
-            reportMatchCount()
+            scheduleDeferredRestyle()
         }
 
-        /// The JSON editor is deliberately a plain text box: no syntax
-        /// coloring, so the view never reflows or repaints while typing.
-        func applySyntaxHighlighting() {
-            highlightedText = nil
+        func restyleIfSettled() {
+            guard !isDeferringRestyle else { return }
+            restyle()
         }
 
-        func highlight(query: String) {
-            guard let textView else { return }
+        /// Base typography, JSON token colors, and find matches in one storage
+        /// pass. Skipped when none of its inputs changed, so unrelated SwiftUI
+        /// updates stay free.
+        func restyle() {
+            guard let textView, let storage = textView.textStorage else { return }
+            // Marked text (IME composition) must keep its own attributes.
+            guard !textView.hasMarkedText() else { return }
             let text = textView.string
-            guard highlightCache.needsRecompute(query: query, text: text) else { return }
-            let ranges = CellEditorSupport.findMatchNSRanges(in: text, query: query)
-            highlightCache.store(query: query, text: text, ranges: ranges)
-            guard let storage = textView.textStorage else { return }
-            let fullRange = NSRange(location: 0, length: storage.length)
-            storage.beginEditing()
-            storage.removeAttribute(.backgroundColor, range: fullRange)
-            storage.removeAttribute(.foregroundColor, range: fullRange)
-            // Dark text keeps matches legible on the brighter yellow wash.
-            for range in ranges {
-                storage.addAttribute(.backgroundColor, value: Self.matchBackground, range: range)
-                storage.addAttribute(.foregroundColor, value: NSColor.black, range: range)
+            let scheme = scheme(for: textView)
+            if tokenCacheText != text || tokenCacheIsJSONMode != parent.isJSONMode {
+                tokenCacheText = text
+                tokenCacheIsJSONMode = parent.isJSONMode
+                cachedTokens = parent.isJSONMode ? JSONHighlighter.tokens(in: text) : nil
             }
-            storage.endEditing()
+            let style = CellEditorStyleKey(
+                text: text,
+                isJSONMode: parent.isJSONMode,
+                scheme: scheme,
+                query: parent.query
+            )
+            guard style != appliedStyle else { return }
+            CellEditorStyling.apply(
+                to: storage,
+                text: text,
+                tokens: cachedTokens,
+                isJSONMode: parent.isJSONMode,
+                matchRanges: matchRanges(in: text, query: parent.query),
+                scheme: scheme,
+                font: textView.font ?? FindableCellTextView.editorFont
+            )
+            appliedStyle = style
         }
 
-        private static let matchBackground = NSColor.systemYellow.withAlphaComponent(0.75)
+        private func matchRanges(in text: String, query: String) -> [NSRange] {
+            if highlightCache.needsRecompute(query: query, text: text) {
+                highlightCache.store(
+                    query: query,
+                    text: text,
+                    ranges: CellEditorSupport.findMatchNSRanges(in: text, query: query)
+                )
+            }
+            return highlightCache.matchRanges
+        }
+
+        /// Typing must not restyle the whole value on every keystroke: a large
+        /// JSON cell costs tens of milliseconds per pass. Colors settle shortly
+        /// after the last edit instead, while glyphs keep the attributes they
+        /// already carry.
+        private func scheduleDeferredRestyle() {
+            isDeferringRestyle = true
+            pendingRestyleTask?.cancel()
+            pendingRestyleTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled, let self else { return }
+                self.isDeferringRestyle = false
+                self.restyle()
+                self.reportMatchCount()
+            }
+        }
+
+        private func cancelDeferredRestyle() {
+            pendingRestyleTask?.cancel()
+            pendingRestyleTask = nil
+            isDeferringRestyle = false
+        }
 
         func reportMatchCount() {
             let count = highlightCache.matchRanges.count
@@ -541,6 +780,12 @@ private final class FindableCellScrollView: NSScrollView {
 private final class FindableNSTextView: NSTextView {
     var onFind: (() -> Void)?
     var onCopyAll: (() -> Void)?
+    var onEffectiveAppearanceChange: (() -> Void)?
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onEffectiveAppearanceChange?()
+    }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)

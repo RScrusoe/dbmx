@@ -1,0 +1,530 @@
+//! Swift TableOverviewView port. Metadata requests run on workers.
+use crate::*;
+const PROPERTY_MIN_WIDTH: f32 = 220.0;
+const PROPERTY_LABEL_WIDTH: f32 = 110.0;
+const COLUMN_NUMBER_WIDTH: f32 = 30.0;
+const COLUMN_TYPE_WIDTH: f32 = 150.0;
+const COLUMN_NULL_WIDTH: f32 = 55.0;
+const COLUMN_KEY_WIDTH: f32 = 65.0;
+const INDEX_TYPE_WIDTH: f32 = 90.0;
+const INDEX_CARDINALITY_WIDTH: f32 = 115.0;
+#[cfg(test)]
+const COLUMN_FIXED_WIDTH: f32 =
+    COLUMN_NUMBER_WIDTH + COLUMN_TYPE_WIDTH + COLUMN_NULL_WIDTH + COLUMN_KEY_WIDTH + 4.0 * 8.0;
+#[cfg(test)]
+const INDEX_FIXED_WIDTH: f32 = INDEX_TYPE_WIDTH + INDEX_CARDINALITY_WIDTH + 3.0 * 8.0;
+#[derive(Default)]
+pub(crate) struct OverviewState {
+    pub data: Option<my_dbms_ffi::TableOverviewRecord>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub generation: u64,
+}
+pub(crate) fn request(s: &mut State) {
+    s.route = Route::Overview;
+    let (Some(engine), Some(profile), Some(database), Some(table)) = (
+        s.engine.clone(),
+        s.profile.clone(),
+        s.database.clone(),
+        s.table.clone(),
+    ) else {
+        return;
+    };
+    let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+        return;
+    };
+    let generation = next_generation(&mut s.overview.generation);
+    s.overview.loading = true;
+    s.overview.error = None;
+    s.overview.data = None;
+    std::thread::spawn(move || {
+        let result = engine.table_overview(profile.clone(), database.clone(), table.clone());
+        handle.update(move |s, _| {
+            if s.overview.generation != generation
+                || s.profile.as_ref() != Some(&profile)
+                || s.database.as_ref() != Some(&database)
+                || s.table.as_ref() != Some(&table)
+            {
+                return;
+            }
+            s.overview.loading = false;
+            match result {
+                Ok(data) => s.overview.data = Some(data),
+                Err(_) => {
+                    s.overview.error =
+                        Some("Table metadata could not be loaded. Try Refresh metadata.".into())
+                }
+            }
+        });
+    });
+}
+fn count(n: Option<u64>) -> String {
+    n.map(grouped_count).unwrap_or_else(|| "—".into())
+}
+fn bytes(n: Option<u64>) -> String {
+    let Some(value) = n.map(|value| value.min(i64::MAX as u64)) else {
+        return "—".into();
+    };
+    if value == 0 {
+        return "Zero kB".into();
+    }
+    if value < 1000 {
+        return format!("{value} bytes");
+    }
+    const UNITS: [&str; 6] = ["kB", "MB", "GB", "TB", "PB", "EB"];
+    let mut scaled = value as f64;
+    let mut unit = 0;
+    while scaled >= 1000.0 && unit < UNITS.len() - 1 {
+        scaled /= 1000.0;
+        unit += 1;
+    }
+    unit = unit.saturating_sub(1);
+    // Foundation's file byte-count style uses three significant digits.
+    let digits = if unit >= 4 && scaled >= 1000.0 {
+        2
+    } else if unit < 2 {
+        0
+    } else if scaled >= 100.0 {
+        0
+    } else if scaled >= 10.0 {
+        1
+    } else {
+        2
+    };
+    let rounded = format!("{scaled:.digits$}");
+    let compact = if rounded.contains('.') {
+        rounded.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        &rounded
+    };
+    let (integer, fraction) = compact.split_once('.').unwrap_or((compact, ""));
+    let integer = integer
+        .parse::<u64>()
+        .map(grouped_count)
+        .unwrap_or_else(|_| integer.to_owned());
+    let number = if fraction.is_empty() {
+        integer
+    } else {
+        format!("{integer}.{fraction}")
+    };
+    format!("{number} {}", UNITS[unit])
+}
+fn grouped_count(value: u64) -> String {
+    let digits = value.to_string();
+    let mut result = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            result.push(',');
+        }
+        result.push(ch);
+    }
+    result
+}
+fn character_set(collation: Option<&str>, charset: Option<&str>) -> Option<String> {
+    match (charset, collation) {
+        (Some(charset), Some(collation)) => Some(format!("{charset} / {collation}")),
+        (Some(charset), None) => Some(charset.to_owned()),
+        (None, Some(collation)) => Some(collation.to_owned()),
+        (None, None) => None,
+    }
+}
+fn property_value(value: Option<String>) -> String {
+    value
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "—".into())
+}
+pub(crate) fn idle_description(table_name: &str) -> String {
+    format!("Load schema, index, and table statistics for {table_name}.")
+}
+fn cancel(s: &mut State) {
+    next_generation(&mut s.overview.generation);
+    s.overview.loading = false;
+}
+pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
+    let mut body = col()
+        .w_full()
+        .max_w(1000.0)
+        .gap(20.0)
+        .padding(24.0)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        });
+    body = body.child(
+        row()
+            .w_full()
+            .center_y()
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(10.0)
+                    .child(
+                        text("▦")
+                            .font(TextStyle::new(21.0, 600.0))
+                            .color(k.c.text_accent),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(3.0)
+                            .child(
+                                text(s.table.as_deref().unwrap_or("Table overview"))
+                                    .font(TextStyle::new(22.0, 650.0))
+                                    .color(k.c.text_base)
+                                    .w_full()
+                                    .wrap_anywhere(),
+                            )
+                            .child(
+                                text(s.database.as_deref().unwrap_or(""))
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .w_full()
+                                    .wrap_anywhere(),
+                            ),
+                    ),
+            )
+            .child(spacer())
+            .child(
+                Button::new("Refresh metadata")
+                    .disabled(s.overview.loading || s.table.is_none())
+                    .on_press(request)
+                    .build(k)
+                    .key("refresh-table-overview"),
+            ),
+    );
+    if s.overview.loading {
+        return body
+            .child(text("Loading table overview…").color(k.c.text_muted))
+            .child(Button::new("Cancel").on_press(cancel).build(k));
+    }
+    if let Some(error) = &s.overview.error {
+        return body
+            .child(text(error).color(k.c.danger.fg))
+            .child(Button::new("Retry").on_press(request).build(k));
+    }
+    let Some(data) = &s.overview.data else {
+        return body.child(
+            text(idle_description(s.table.as_deref().unwrap_or("this table")))
+                .color(k.c.text_muted),
+        );
+    };
+    let stats = &data.stats;
+    let mut cards = row().w_full().flex_wrap().gap(12.0);
+    let mut card_data = vec![(
+        "Estimated rows",
+        count(stats.estimated_rows),
+        if stats.estimated_rows.is_some() {
+            "Information schema estimate"
+        } else {
+            "Not reported"
+        },
+    )];
+    if let Some(next) = stats.auto_increment_next {
+        card_data.push((
+            "Auto-increment next",
+            count(Some(next)),
+            "Next AUTO_INCREMENT value",
+        ));
+    }
+    card_data.extend([
+        (
+            "Columns",
+            count(Some(data.columns.len() as u64)),
+            "In ordinal order",
+        ),
+        (
+            "Indexes",
+            count(Some(data.indexes.len() as u64)),
+            if data.indexes.is_empty() {
+                "None reported"
+            } else {
+                "Named definitions"
+            },
+        ),
+        (
+            "Nullable columns",
+            count(Some(
+                data.columns.iter().filter(|c| c.nullable).count() as u64
+            )),
+            "May contain NULL",
+        ),
+    ]);
+    for (label, value, detail) in card_data {
+        cards = cards.child(
+            col()
+                .w(160.0)
+                .gap(8.0)
+                .padding(16.0)
+                .radius(8.0)
+                .fill(k.c.layer_02)
+                .child(
+                    text(label)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .w_full()
+                        .wrap(),
+                )
+                .child(
+                    text(value)
+                        .font(TextStyle::new(22.0, 650.0))
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(detail)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .w_full()
+                        .wrap()
+                        .wrap_anywhere(),
+                ),
+        );
+    }
+    body = body.child(cards).child(
+        text("Table properties")
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base),
+    );
+    let mut properties = row().w_full().flex_wrap().gap(14.0);
+    for (label, value) in [
+        ("Storage engine", stats.engine.clone()),
+        (
+            "Charset / collation",
+            character_set(stats.collation.as_deref(), stats.charset.as_deref()),
+        ),
+        ("Row format", stats.row_format.clone()),
+        ("Data size", Some(bytes(stats.data_length))),
+        ("Index size", Some(bytes(stats.index_length))),
+        (
+            "Total size",
+            Some(bytes(
+                stats
+                    .data_length
+                    .zip(stats.index_length)
+                    .map(|(d, i)| d.saturating_add(i)),
+            )),
+        ),
+        ("Avg row length", Some(bytes(stats.avg_row_length))),
+        ("Data free (reclaimable)", Some(bytes(stats.data_free))),
+        ("Created", stats.created_at.clone()),
+        ("Updated", stats.updated_at.clone()),
+    ] {
+        properties = properties.child(
+            row()
+                .grow(1.0)
+                .min_w(PROPERTY_MIN_WIDTH)
+                .max_w(460.0)
+                .gap(8.0)
+                .padding(8.0)
+                .radius(6.0)
+                .fill(k.c.layer_02)
+                .child(
+                    text(label)
+                        .w(PROPERTY_LABEL_WIDTH)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                )
+                .child(
+                    text(property_value(value))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .color(k.c.text_base)
+                        .wrap_anywhere(),
+                ),
+        );
+    }
+    body = body.child(properties);
+    if let Some(comment) = stats.comment.as_deref().filter(|value| !value.is_empty()) {
+        body = body.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .child(text("Comment").w(150.0).color(k.c.text_muted))
+                .child(
+                    text(comment)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .color(k.c.text_base)
+                        .wrap_anywhere(),
+                ),
+        );
+    }
+    body = body.child(text("Columns").font(k.ty.ui_medium).color(k.c.text_base));
+    body = body.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .child(text("#").w(COLUMN_NUMBER_WIDTH))
+            .child(text("Name").grow(1.0).min_w(0.0))
+            .child(text("Data type").w(COLUMN_TYPE_WIDTH).min_w(0.0))
+            .child(text("Null").w(COLUMN_NULL_WIDTH))
+            .child(text("Key").w(COLUMN_KEY_WIDTH)),
+    );
+    for (index, column) in data.columns.iter().enumerate() {
+        body = body.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(
+                    text((index + 1).to_string())
+                        .w(COLUMN_NUMBER_WIDTH)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(7.0)
+                        .child(
+                            text(&column.name)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .color(k.c.text_base)
+                                .wrap_anywhere(),
+                        )
+                        .child(if column.is_auto_increment {
+                            text("AUTO").font(k.ty.small).color(k.c.warning.fg)
+                        } else {
+                            text("")
+                        }),
+                )
+                .child(
+                    text(&column.data_type)
+                        .w(COLUMN_TYPE_WIDTH)
+                        .min_w(0.0)
+                        .color(k.c.text_muted)
+                        .wrap_anywhere(),
+                )
+                .child(
+                    text(if column.nullable { "YES" } else { "NO" })
+                        .w(COLUMN_NULL_WIDTH)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    text(if column.column_key.is_empty() {
+                        "—"
+                    } else {
+                        &column.column_key
+                    })
+                    .w(COLUMN_KEY_WIDTH)
+                    .color(if column.column_key == "PRI" {
+                        k.c.warning.fg
+                    } else {
+                        k.c.text_muted
+                    }),
+                ),
+        );
+    }
+    body = body.child(text("Indexes").font(k.ty.ui_medium).color(k.c.text_base));
+    if data.indexes.is_empty() {
+        body = body.child(text("No indexes were reported for this table.").color(k.c.text_muted));
+    }
+    if !data.indexes.is_empty() {
+        body = body.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(text("Name").grow(1.0).min_w(0.0))
+                .child(text("Columns").grow(1.0).min_w(0.0))
+                .child(text("Type").w(INDEX_TYPE_WIDTH))
+                .child(text("Cardinality (est.)").w(INDEX_CARDINALITY_WIDTH)),
+        );
+    }
+    for index in &data.indexes {
+        body = body.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(
+                    text(format!(
+                        "{}{}",
+                        index.name,
+                        if index.is_unique { "  UNIQUE" } else { "" },
+                    ))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .color(k.c.text_base)
+                    .wrap_anywhere(),
+                )
+                .child(
+                    text(index.columns.join(", "))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .color(k.c.text_muted)
+                        .wrap_anywhere(),
+                )
+                .child(
+                    text(format!(
+                        "{} · {}",
+                        if index.is_primary { "PRIMARY" } else { "INDEX" },
+                        index.index_type
+                    ))
+                    .w(INDEX_TYPE_WIDTH)
+                    .min_w(0.0)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap_anywhere(),
+                )
+                .child(
+                    text(count(index.cardinality))
+                        .w(INDEX_CARDINALITY_WIDTH)
+                        .min_w(0.0)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap_anywhere(),
+                ),
+        );
+    }
+    body
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn missing_estimates_are_not_zero() {
+        assert_eq!(count(None), "—");
+        assert_eq!(count(Some(0)), "0");
+        assert_eq!(count(Some(1_234_567)), "1,234,567");
+    }
+    #[test]
+    fn byte_units() {
+        assert_eq!(bytes(None), "—");
+        assert_eq!(bytes(Some(0)), "Zero kB");
+        assert_eq!(bytes(Some(512)), "512 bytes");
+        assert_eq!(bytes(Some(1024)), "1 kB");
+        assert_eq!(bytes(Some(4_096)), "4 kB");
+        assert_eq!(bytes(Some(1_048_576)), "1 MB");
+        assert_eq!(bytes(Some(1_073_741_824)), "1.07 GB");
+        assert_eq!(bytes(Some(1_099_511_627_776)), "1.1 TB");
+        assert_eq!(bytes(Some(u64::MAX)), "9,223.37 PB");
+    }
+    #[test]
+    fn charset_and_idle_copy_match_swift() {
+        assert_eq!(
+            character_set(Some("utf8mb4_0900_ai_ci"), Some("utf8mb4")),
+            Some("utf8mb4 / utf8mb4_0900_ai_ci".into())
+        );
+        assert_eq!(character_set(None, Some("latin1")), Some("latin1".into()));
+        assert_eq!(character_set(None, None), None);
+        assert_eq!(property_value(None), "—");
+        assert_eq!(property_value(Some(String::new())), "—");
+        assert_eq!(
+            idle_description("`odd table`"),
+            "Load schema, index, and table statistics for `odd table`."
+        );
+    }
+
+    #[test]
+    fn overview_tables_and_property_cards_fit_narrow_content() {
+        // A 900-point app window leaves more than this after its sidebar and
+        // content padding; fixed table fields therefore cannot force scrolling.
+        assert!(PROPERTY_MIN_WIDTH <= 240.0);
+        assert!(COLUMN_FIXED_WIDTH <= 360.0);
+        assert!(INDEX_FIXED_WIDTH <= 240.0);
+    }
+}

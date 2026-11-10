@@ -121,6 +121,25 @@ final class CellEditorAutoCopyTests: XCTestCase {
         )
     }
 
+    func testOpeningDoesNotAutoCopyValuesLongerThanFiftyCharacters() {
+        XCTAssertEqual(
+            CellEditorSupport.autoCopyDecision(
+                displayedText: String(repeating: "x", count: 51),
+                completeValueLoadFailed: false,
+                hasAlreadyCopied: false
+            ),
+            .skip
+        )
+        XCTAssertEqual(
+            CellEditorSupport.autoCopyDecision(
+                displayedText: String(repeating: "x", count: 50),
+                completeValueLoadFailed: false,
+                hasAlreadyCopied: false
+            ),
+            .copy(String(repeating: "x", count: 50))
+        )
+    }
+
     func testCopyHappensOnlyOnceSoLaterEditsCannotFightTheClipboard() {
         XCTAssertEqual(
             CellEditorSupport.autoCopyDecision(

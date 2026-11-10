@@ -1,0 +1,324 @@
+//! Rune presentation for the process-only captured-cell scratchpad.
+//!
+//! The host owns the scratchpad and all navigation state. This view only
+//! presents its bounded entries and emits close, copy, remove, clear, and
+//! navigation actions; it has no persistence or database behavior.
+
+use super::scratchpad::{InvestigationScratchpad, ScratchpadEntry, ScratchpadEntryId};
+use rune::{col, row, text, Cx, El, ScrollSpec, TextStyle, Tx};
+use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, Kit};
+
+/// Small piece of UI state retained by the mounting host alongside its app state.
+#[derive(Default)]
+pub struct ScratchpadPanelState {
+    pub selected_entry_id: Option<ScratchpadEntryId>,
+    pub clear_confirmation_open: bool,
+}
+
+/// Narrow contract between the reusable panel and the workspace host.
+///
+/// `scratchpad_navigate` should restore/select the entry's table and then use
+/// `scratchpad::locate_row` against the retained page; it must not refetch just
+/// because the panel was opened. Implementations can queue any heavier work.
+pub trait ScratchpadHost: 'static {
+    fn scratchpad(&self) -> &InvestigationScratchpad;
+    fn scratchpad_panel_state(&self) -> &ScratchpadPanelState;
+    fn scratchpad_panel_state_mut(&mut self) -> &mut ScratchpadPanelState;
+    fn scratchpad_remove_entry(&mut self, id: ScratchpadEntryId);
+    fn scratchpad_clear_all(&mut self);
+    fn scratchpad_navigate(&mut self, entry: ScratchpadEntry);
+    fn scratchpad_close(&mut self);
+}
+
+/// Render the Swift-equivalent floating panel, constrained to 340 points and
+/// the available width. The caller owns placement and visibility.
+pub fn view<H: ScratchpadHost>(host: &H, _: &mut Cx<H>, kit: &Kit, _: &mut Vec<El>) -> El {
+    let pad = host.scratchpad();
+    let ui = host.scratchpad_panel_state();
+    let colors = &kit.c;
+
+    let close = IconButton::new(&rune_theme_opencode::icons::CLOSE)
+        .variant(IconButtonVariant::GhostMuted)
+        .label("Close scratchpad")
+        .help("Close scratchpad")
+        .on_press(|host: &mut H| host.scratchpad_close())
+        .build(kit)
+        .key("scratchpad-close");
+
+    let header = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text("Scratchpad")
+                .font(TextStyle::new(15.0, 620.0))
+                .color(colors.text_base),
+        )
+        .child(
+            text(pad.len().to_string())
+                .font(TextStyle::new(12.0, 450.0))
+                .color(colors.text_muted)
+                .key("scratchpad-count"),
+        )
+        .child(el_spacer())
+        .child(close);
+
+    let content = if pad.is_empty() {
+        col()
+            .key("scratchpad-empty")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .center()
+            .gap(8.0)
+            .child(
+                text("No captured cells")
+                    .font(TextStyle::new(15.0, 620.0))
+                    .color(colors.text_base),
+            )
+            .child(
+                text("Select a row, then add a field from the row inspector.")
+                    .font(kit.ty.small)
+                    .color(colors.text_muted),
+            )
+    } else {
+        let mut list = col()
+            .key("scratchpad-list")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(4.0)
+            .padding(6.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+        for entry in pad.entries() {
+            list = list.child(entry_row::<H>(
+                entry,
+                ui.selected_entry_id == Some(entry.id),
+                kit,
+            ));
+        }
+        list
+    };
+
+    let selected = pad
+        .entries()
+        .iter()
+        .find(|entry| Some(entry.id) == ui.selected_entry_id);
+    let left_action = if ui.clear_confirmation_open {
+        Button::new("Cancel")
+            .variant(ButtonVariant::Ghost)
+            .on_press(|host: &mut H| {
+                host.scratchpad_panel_state_mut().clear_confirmation_open = false;
+            })
+            .build(kit)
+            .key("scratchpad-cancel-clear")
+    } else {
+        Button::new("Copy Selected Value")
+            .variant(ButtonVariant::Ghost)
+            .label_with(|font, ink| text("Copy Selected Value").font(font).color(ink).truncate())
+            .disabled(selected.is_none())
+            .on_press_tx(|host: &mut H, tx: &mut Tx| {
+                let id = host.scratchpad_panel_state().selected_entry_id;
+                if let Some(entry) = host
+                    .scratchpad()
+                    .entries()
+                    .iter()
+                    .find(|entry| Some(entry.id) == id)
+                {
+                    tx.copy(entry.copy_value().to_owned());
+                }
+            })
+            .build(kit)
+            .w(154.0)
+            .key("scratchpad-copy-selected")
+    };
+    let clear = Button::new("Clear All")
+        .variant(ButtonVariant::Danger)
+        .disabled(pad.is_empty())
+        .on_press(|host: &mut H| {
+            if host.scratchpad_panel_state().clear_confirmation_open {
+                host.scratchpad_panel_state_mut().clear_confirmation_open = false;
+                host.scratchpad_panel_state_mut().selected_entry_id = None;
+                host.scratchpad_clear_all();
+            } else {
+                host.scratchpad_panel_state_mut().clear_confirmation_open = true;
+            }
+        })
+        .build(kit)
+        .key("scratchpad-clear");
+    let footer = if ui.clear_confirmation_open {
+        row()
+            .key("scratchpad-footer")
+            .instant_changes()
+            .w_full()
+            .center_y()
+            .gap(6.0)
+            .child(left_action)
+            .child(
+                text(format!("Remove all {} entries?", pad.len()))
+                    .font(kit.ty.small)
+                    .color(colors.text_base)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(clear)
+    } else {
+        row()
+            .key("scratchpad-footer")
+            .instant_changes()
+            .w_full()
+            .center_y()
+            .gap(4.0)
+            .child(left_action)
+            .child(el_spacer())
+            .child(clear)
+    };
+
+    let body = col()
+        .key("scratchpad-panel")
+        .w_full()
+        .max_w(340.0)
+        .h_full()
+        .min_h(0.0)
+        .padding(12.0)
+        .fill(colors.bg_base)
+        .radius(12.0)
+        .border(1.0, colors.border_base)
+        .gap(8.0)
+        .child(header)
+        .child(separator(colors.border_muted))
+        .child(content)
+        .child(separator(colors.border_muted));
+
+    body.child(footer)
+}
+
+fn entry_row<H: ScratchpadHost>(entry: &ScratchpadEntry, selected: bool, kit: &Kit) -> El {
+    let id = entry.id;
+    let copy_value = entry.copy_value().to_owned();
+    let mut keys = String::new();
+    for key in &entry.provenance.primary_key_values {
+        if !keys.is_empty() {
+            keys.push_str(" · ");
+        }
+        keys.push_str(&key.column);
+        keys.push('=');
+        keys.push_str(&key.value);
+    }
+    let context = format!(
+        "{} · {}{}",
+        entry.provenance.profile_id,
+        entry.provenance.database_name,
+        if keys.is_empty() {
+            "".to_owned()
+        } else {
+            format!(" · {keys}")
+        }
+    );
+    let value = if entry.is_null_value {
+        "—"
+    } else {
+        &entry.value
+    };
+    let copy = IconButton::new(&rune_theme_opencode::icons::COPY)
+        .variant(IconButtonVariant::GhostMuted)
+        .label("Copy raw value")
+        .help("Copy raw value")
+        .on_press_tx(move |_: &mut H, tx: &mut Tx| tx.copy(copy_value.clone()))
+        .build(kit)
+        .key(format!("scratchpad-copy-{}", id_key(id)));
+    let remove = IconButton::new(&rune_theme_opencode::icons::TRASH)
+        .variant(IconButtonVariant::GhostMuted)
+        .label("Remove entry")
+        .help("Remove entry")
+        .on_press(move |host: &mut H| {
+            host.scratchpad_remove_entry(id);
+            if host.scratchpad_panel_state().selected_entry_id == Some(id) {
+                host.scratchpad_panel_state_mut().selected_entry_id = None;
+            }
+        })
+        .build(kit)
+        .key(format!("scratchpad-remove-{}", id_key(id)));
+    let selected_fill = if selected {
+        kit.selection()
+    } else {
+        kit.c.bg_base
+    };
+    let content = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(3.0)
+        .child(
+            text(format!("{}.{}", entry.table_name, entry.column_name))
+                .font(TextStyle::new(12.0, 620.0))
+                .color(kit.c.text_base)
+                .truncate_middle()
+                .w_full(),
+        )
+        .child(
+            text(value)
+                .font(TextStyle::new(12.0, 430.0))
+                .color(if entry.is_null_value {
+                    kit.c.text_muted
+                } else {
+                    kit.c.text_base
+                })
+                .wrap()
+                .max_lines(2)
+                .w_full(),
+        )
+        .child(
+            text(context)
+                .font(TextStyle::new(10.0, 430.0))
+                .color(kit.c.text_muted)
+                .truncate()
+                .w_full(),
+        )
+        .child(
+            text(format_capture_time(entry.captured_at_millis))
+                .font(TextStyle::new(10.0, 430.0))
+                .color(kit.c.text_muted),
+        );
+    row()
+        .key(format!("scratchpad-entry-{}", id_key(id)))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .padding(6.0)
+        .radius(7.0)
+        .fill(selected_fill)
+        .on_press(move |host: &mut H| {
+            host.scratchpad_panel_state_mut().selected_entry_id = Some(id);
+            if let Some(entry) = host
+                .scratchpad()
+                .entries()
+                .iter()
+                .find(|entry| entry.id == id)
+                .cloned()
+            {
+                host.scratchpad_navigate(entry);
+            }
+        })
+        .child(content)
+        .child(col().gap(3.0).child(copy).child(remove))
+}
+
+fn id_key(id: ScratchpadEntryId) -> String {
+    format!("{id:?}")
+}
+
+fn format_capture_time(millis: u128) -> String {
+    let seconds = (millis / 1_000) % 86_400;
+    format!("{:02}:{:02} UTC", seconds / 3_600, (seconds % 3_600) / 60)
+}
+
+fn separator(color: rune::Color) -> El {
+    rune::el().w_full().h(1.0).fill(color)
+}
+
+fn el_spacer() -> El {
+    rune::el().grow(1.0)
+}

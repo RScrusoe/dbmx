@@ -1,0 +1,692 @@
+//! Pure command-palette query, item, and ranking model.
+//!
+//! The host supplies catalog/history/tab snapshots as inputs. This module does
+//! no I/O and owns no catalog cache; in particular, database catalogs remain
+//! bounded host inputs and table catalogs are not prewarmed here.
+
+use std::cmp::Ordering;
+use unicode_segmentation::UnicodeSegmentation;
+
+pub const MAXIMUM_RESULTS: usize = 50;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub access_mode: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Database {
+    pub profile_id: String,
+    pub name: String,
+}
+
+impl Database {
+    pub fn identity(&self) -> String {
+        format!("{}:{}", self.profile_id, self.name)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Table {
+    pub database: Database,
+    pub name: String,
+}
+
+impl Table {
+    pub fn identity(&self) -> String {
+        format!("{}:{}", self.database.identity(), self.name)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Action {
+    BrowseTable,
+    RecentTables,
+    ChangeDatabase,
+    ChangeTable,
+    RefreshPage,
+    ReloadTables,
+    RefreshDatabaseCatalog,
+    DuplicateTab,
+    NewTab,
+    ClearFilters,
+    ExportTable,
+    OpenSettings,
+    OpenDiagnostics,
+}
+
+impl Action {
+    pub const ALL: [Self; 13] = [
+        Self::BrowseTable,
+        Self::RecentTables,
+        Self::ChangeDatabase,
+        Self::ChangeTable,
+        Self::RefreshPage,
+        Self::ReloadTables,
+        Self::RefreshDatabaseCatalog,
+        Self::DuplicateTab,
+        Self::NewTab,
+        Self::ClearFilters,
+        Self::ExportTable,
+        Self::OpenSettings,
+        Self::OpenDiagnostics,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::BrowseTable => "Quick Jump…",
+            Self::RecentTables => "Recent Tables…",
+            Self::ChangeDatabase => "Change database…",
+            Self::ChangeTable => "Change table…",
+            Self::RefreshPage => "Refresh page",
+            Self::ReloadTables => "Reload tables",
+            Self::RefreshDatabaseCatalog => "Refresh database catalog",
+            Self::DuplicateTab => "Duplicate tab",
+            Self::NewTab => "New tab",
+            Self::ClearFilters => "Clear filters",
+            Self::ExportTable => "Export full table…",
+            Self::OpenSettings => "Open Settings",
+            Self::OpenDiagnostics => "Open Diagnostics",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::BrowseTable => "Open a connection, database, and table in a new tab",
+            Self::RecentTables => "Reopen a recently visited table in a new tab",
+            Self::ChangeDatabase => "Switch this tab to another database on the current connection",
+            Self::ChangeTable => "Choose another table in the current database",
+            Self::RefreshPage => "Refetch the current page with diff highlighting",
+            Self::ReloadTables => "Refetch this database's table catalog",
+            Self::RefreshDatabaseCatalog => "Refetch the profile's database catalog",
+            Self::DuplicateTab => "Open this connection and database in a new tab",
+            Self::NewTab => "Open an empty tab",
+            Self::ClearFilters => "Remove all filter rows from this table",
+            Self::ExportTable => "Save every row of this table to a file",
+            Self::OpenSettings => "Show application settings",
+            Self::OpenDiagnostics => "Inspect SQL, latency, cache, and connection activity",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::BrowseTable => "browseTable",
+            Self::RecentTables => "recentTables",
+            Self::ChangeDatabase => "changeDatabase",
+            Self::ChangeTable => "changeTable",
+            Self::RefreshPage => "refreshPage",
+            Self::ReloadTables => "reloadTables",
+            Self::RefreshDatabaseCatalog => "refreshDatabaseCatalog",
+            Self::DuplicateTab => "duplicateTab",
+            Self::NewTab => "newTab",
+            Self::ClearFilters => "clearFilters",
+            Self::ExportTable => "exportTable",
+            Self::OpenSettings => "openSettings",
+            Self::OpenDiagnostics => "openDiagnostics",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Destination {
+    Table(Table),
+    Database(Database),
+    Connection(Profile),
+    LoadDatabaseCatalog { profile_id: String },
+    LoadTableCatalog(Database),
+    Tab { context_id: String, title: String },
+    RecentDestination { table: Table, context_id: String },
+    Action(Action),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    /// Host-facing stable row identity (for example `table:<table identity>`).
+    pub id: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub destination: Destination,
+    /// 0 is most recent; `None` means never used.
+    pub recency_rank: Option<i64>,
+    pub frequency: Option<i64>,
+    /// When present, matching uses this complete string instead of title.
+    pub search_text: Option<String>,
+}
+
+impl Item {
+    pub fn action(action: Action) -> Self {
+        Self {
+            id: format!("action:{}", action.id()),
+            title: action.title().into(),
+            subtitle: Some(action.subtitle().into()),
+            destination: Destination::Action(action),
+            recency_rank: None,
+            frequency: None,
+            search_text: None,
+        }
+    }
+    pub fn database(database: Database, id_prefix: &str) -> Self {
+        Self {
+            id: format!("{id_prefix}{}", database.identity()),
+            title: database.name.clone(),
+            subtitle: Some("Database".into()),
+            destination: Destination::Database(database),
+            recency_rank: None,
+            frequency: None,
+            search_text: None,
+        }
+    }
+    pub fn table(table: Table, id_prefix: &str, subtitle: Option<String>) -> Self {
+        Self {
+            id: format!("{id_prefix}{}", table.identity()),
+            title: table.name.clone(),
+            subtitle,
+            destination: Destination::Table(table),
+            recency_rank: None,
+            frequency: None,
+            search_text: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Layer {
+    Default,
+    Connections,
+    BrowseDatabases { profile_id: String },
+    BrowseTables { database: Database },
+    RecentTables,
+    Databases,
+    Tables { database: Database },
+    Actions,
+}
+
+impl Layer {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Default => "Search".into(),
+            Self::Connections => "Browse · Connection".into(),
+            Self::BrowseDatabases { .. } => "Browse · Database".into(),
+            Self::BrowseTables { .. } => "Browse · Table".into(),
+            Self::RecentTables => "Recent Tables".into(),
+            Self::Databases => "Databases".into(),
+            Self::Tables { .. } => "Tables".into(),
+            Self::Actions => "Actions".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Query {
+    pub layer: Layer,
+    pub text: String,
+}
+
+impl Query {
+    pub fn parse(raw: &str, current: &Layer) -> Self {
+        match current {
+            Layer::Connections
+            | Layer::BrowseDatabases { .. }
+            | Layer::BrowseTables { .. }
+            | Layer::Tables { .. }
+            | Layer::RecentTables
+            | Layer::Actions => Self {
+                layer: current.clone(),
+                text: raw.into(),
+            },
+            Layer::Default | Layer::Databases => {
+                if let Some(rest) = raw.strip_prefix('>') {
+                    return Self {
+                        layer: Layer::Actions,
+                        text: rest.into(),
+                    };
+                }
+                let lower = raw.to_lowercase();
+                let prefix = if lower.starts_with("connection:") {
+                    Some("connection:")
+                } else if lower.starts_with("conn:") {
+                    Some("conn:")
+                } else {
+                    None
+                };
+                if let Some(prefix) = prefix {
+                    return Self {
+                        layer: Layer::Connections,
+                        text: raw[prefix.len()..].into(),
+                    };
+                }
+                if lower.starts_with("db:") {
+                    let rest = &raw[3..];
+                    if matches!(current, Layer::Databases) || !rest.is_empty() {
+                        return Self {
+                            layer: Layer::Databases,
+                            text: rest.into(),
+                        };
+                    }
+                    return Self {
+                        layer: Layer::Default,
+                        text: String::new(),
+                    };
+                }
+                Self {
+                    layer: Layer::Default,
+                    text: raw.into(),
+                }
+            }
+        }
+    }
+
+    pub fn exit(layer: &Layer) -> Option<Layer> {
+        match layer {
+            Layer::Default => None,
+            Layer::Connections
+            | Layer::Databases
+            | Layer::Actions
+            | Layer::Tables { .. }
+            | Layer::RecentTables => Some(Layer::Default),
+            Layer::BrowseDatabases { .. } => Some(Layer::Connections),
+            Layer::BrowseTables { database } => Some(Layer::BrowseDatabases {
+                profile_id: database.profile_id.clone(),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Match {
+    pub score: i64,
+    pub matched_indexes: Vec<usize>,
+}
+
+pub fn fuzzy_match(query: &str, target: &str) -> Option<Match> {
+    fuzzy_match_graphemes(
+        &graphemes(&query.to_lowercase()),
+        &graphemes(&target.to_lowercase()),
+    )
+}
+
+fn graphemes(s: &str) -> Vec<String> {
+    UnicodeSegmentation::graphemes(s, true)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn fuzzy_match_graphemes(query: &[String], target: &[String]) -> Option<Match> {
+    if query.is_empty() {
+        return Some(Match {
+            score: 0,
+            matched_indexes: vec![],
+        });
+    }
+    let mut score = 0i64;
+    let mut indexes = Vec::with_capacity(query.len());
+    let mut previous: Option<usize> = None;
+    for q in query {
+        let start = previous.map_or(0, |i| i + 1);
+        let index = target.get(start..)?.iter().position(|c| c == q)? + start;
+        if previous.is_some_and(|p| index == p + 1) {
+            score += 12;
+        } else if index == 0 {
+            score += 25;
+        } else if let Some(_) = previous {
+            score -= 3;
+        } else {
+            score -= index.min(8) as i64;
+        }
+        indexes.push(index);
+        previous = Some(index);
+    }
+    score -= target.len().saturating_sub(indexes.len()) as i64;
+    Some(Match {
+        score,
+        matched_indexes: indexes,
+    })
+}
+
+/// Convert grapheme indexes from `fuzzy_match` into UTF-8 byte ranges for UI text APIs.
+pub fn matched_byte_ranges(target: &str, indexes: &[usize]) -> Vec<std::ops::Range<usize>> {
+    let boundaries: Vec<usize> = target
+        .grapheme_indices(true)
+        .map(|(i, _)| i)
+        .chain(std::iter::once(target.len()))
+        .collect();
+    let mut sorted = indexes.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for idx in sorted {
+        if idx + 1 >= boundaries.len() {
+            continue;
+        }
+        let range = boundaries[idx]..boundaries[idx + 1];
+        if let Some(last) = ranges.last_mut() {
+            if last.end == range.start {
+                last.end = range.end;
+                continue;
+            }
+        }
+        ranges.push(range);
+    }
+    ranges
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RankedResults {
+    pub items: Vec<Item>,
+    pub is_truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Model;
+
+impl Model {
+    pub fn rank(&self, items: &[Item], query: &str) -> RankedResults {
+        if query.trim().is_empty() {
+            return self.rank_recency(items);
+        }
+        let query_chars = graphemes(&query.to_lowercase());
+        let mut scored: Vec<(usize, i64)> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                let target = item
+                    .search_text
+                    .as_deref()
+                    .unwrap_or(&item.title)
+                    .to_lowercase();
+                fuzzy_match_graphemes(&query_chars, &graphemes(&target)).map(|m| (i, m.score))
+            })
+            .collect();
+        scored.sort_by(|(li, ls), (ri, rs)| {
+            rs.cmp(ls)
+                .then_with(|| {
+                    items[*li]
+                        .recency_rank
+                        .unwrap_or(i64::MAX)
+                        .cmp(&items[*ri].recency_rank.unwrap_or(i64::MAX))
+                })
+                .then_with(|| {
+                    items[*ri]
+                        .frequency
+                        .unwrap_or(0)
+                        .cmp(&items[*li].frequency.unwrap_or(0))
+                })
+                .then_with(|| localized_standard_cmp(&items[*li].title, &items[*ri].title))
+        });
+        let truncated = scored.len() > MAXIMUM_RESULTS;
+        let ranked = scored
+            .into_iter()
+            .take(MAXIMUM_RESULTS)
+            .map(|(i, _)| items[i].clone())
+            .collect();
+        RankedResults {
+            items: ranked,
+            is_truncated: truncated,
+        }
+    }
+
+    fn rank_recency(&self, items: &[Item]) -> RankedResults {
+        let mut indexes: Vec<usize> = (0..items.len()).collect();
+        // Stable ordering intentionally preserves input order when rank/frequency tie.
+        indexes.sort_by(|&left, &right| {
+            items[left]
+                .recency_rank
+                .unwrap_or(i64::MAX)
+                .cmp(&items[right].recency_rank.unwrap_or(i64::MAX))
+                .then_with(|| {
+                    items[right]
+                        .frequency
+                        .unwrap_or(0)
+                        .cmp(&items[left].frequency.unwrap_or(0))
+                })
+        });
+        let truncated = indexes.len() > MAXIMUM_RESULTS;
+        RankedResults {
+            items: indexes
+                .into_iter()
+                .take(MAXIMUM_RESULTS)
+                .map(|i| items[i].clone())
+                .collect(),
+            is_truncated: truncated,
+        }
+    }
+}
+
+// Swift localizedStandardCompare is locale-aware and numeric-aware. This
+// deterministic natural, case-insensitive comparator reproduces its relevant
+// ordering for ordinary labels, while preserving original order for equal keys.
+fn localized_standard_cmp(a: &str, b: &str) -> Ordering {
+    let aa: Vec<String> = graphemes(&a.to_lowercase());
+    let bb: Vec<String> = graphemes(&b.to_lowercase());
+    let (mut i, mut j) = (0, 0);
+    while i < aa.len() && j < bb.len() {
+        if aa[i].chars().all(|c| c.is_ascii_digit()) && bb[j].chars().all(|c| c.is_ascii_digit()) {
+            let ie = (i..aa.len())
+                .find(|&k| !aa[k].chars().all(|c| c.is_ascii_digit()))
+                .unwrap_or(aa.len());
+            let je = (j..bb.len())
+                .find(|&k| !bb[k].chars().all(|c| c.is_ascii_digit()))
+                .unwrap_or(bb.len());
+            let an = aa[i..ie].concat();
+            let bn = bb[j..je].concat();
+            let an = an.trim_start_matches('0');
+            let bn = bn.trim_start_matches('0');
+            let ord = an.len().cmp(&bn.len()).then_with(|| an.cmp(bn));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            i = ie;
+            j = je;
+            continue;
+        }
+        let ord = aa[i].cmp(&bb[j]);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        i += 1;
+        j += 1;
+    }
+    aa.len().cmp(&bb.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn item(title: &str, rank: Option<i64>, freq: Option<i64>) -> Item {
+        Item {
+            id: title.into(),
+            title: title.into(),
+            subtitle: None,
+            destination: Destination::Action(Action::NewTab),
+            recency_rank: rank,
+            frequency: freq,
+            search_text: None,
+        }
+    }
+    #[test]
+    fn prefixes_and_back_navigation_match_swift() {
+        assert_eq!(
+            Query::parse("db:tenant", &Layer::Default),
+            Query {
+                layer: Layer::Databases,
+                text: "tenant".into()
+            }
+        );
+        assert_eq!(
+            Query::parse("DB:", &Layer::Default),
+            Query {
+                layer: Layer::Default,
+                text: String::new()
+            }
+        );
+        assert_eq!(
+            Query::parse("Connection:prod", &Layer::Default).layer,
+            Layer::Connections
+        );
+        assert_eq!(Query::parse("conn:p", &Layer::Default).text, "p");
+        assert_eq!(
+            Query::parse(">refre", &Layer::Default).layer,
+            Layer::Actions
+        );
+        assert_eq!(
+            Query::parse("", &Layer::Actions),
+            Query {
+                layer: Layer::Actions,
+                text: String::new()
+            }
+        );
+        assert_eq!(
+            Query::parse(
+                ">anything",
+                &Layer::Tables {
+                    database: Database {
+                        profile_id: "p".into(),
+                        name: "d".into()
+                    }
+                }
+            )
+            .layer,
+            Layer::Tables {
+                database: Database {
+                    profile_id: "p".into(),
+                    name: "d".into()
+                }
+            }
+        );
+        let db = Database {
+            profile_id: "p".into(),
+            name: "d".into(),
+        };
+        assert_eq!(
+            Query::exit(&Layer::BrowseTables { database: db }),
+            Some(Layer::BrowseDatabases {
+                profile_id: "p".into()
+            })
+        );
+    }
+    #[test]
+    fn ranks_by_score_then_recency_then_frequency_and_caps() {
+        let model = Model;
+        let items = vec![
+            item("payments_history", Some(5), None),
+            item("events", Some(3), Some(1)),
+            item("event_log", Some(0), Some(9)),
+        ];
+        assert_eq!(model.rank(&items, "ev").items[0].title, "events");
+        let tied = vec![
+            item("tenant_c", Some(7), Some(99)),
+            item("tenant_a", Some(4), Some(2)),
+            item("tenant_b", Some(4), Some(8)),
+        ];
+        assert_eq!(
+            model
+                .rank(&tied, "tenant_")
+                .items
+                .iter()
+                .map(|x| x.title.as_str())
+                .collect::<Vec<_>>(),
+            ["tenant_b", "tenant_a", "tenant_c"]
+        );
+        let bulk: Vec<_> = (0..70)
+            .map(|i| item(&format!("table_{i}"), None, None))
+            .collect();
+        let result = model.rank(&bulk, "table_");
+        assert_eq!(result.items.len(), 50);
+        assert!(result.is_truncated);
+    }
+    #[test]
+    fn empty_query_preserves_recency_frequency_stability() {
+        let values = vec![
+            item("old", Some(9), None),
+            item("new", Some(0), None),
+            item("unknown", None, None),
+            item("unknown2", None, None),
+        ];
+        assert_eq!(
+            Model
+                .rank(&values, "")
+                .items
+                .iter()
+                .map(|x| x.title.as_str())
+                .collect::<Vec<_>>(),
+            ["new", "old", "unknown", "unknown2"]
+        );
+        let extreme = vec![
+            item("low", Some(0), Some(i64::MIN)),
+            item("high", Some(0), Some(i64::MAX)),
+        ];
+        assert_eq!(
+            Model
+                .rank(&extreme, " ")
+                .items
+                .iter()
+                .map(|x| x.title.as_str())
+                .collect::<Vec<_>>(),
+            ["high", "low"]
+        );
+    }
+    #[test]
+    fn fuzzy_matching_and_highlight_ranges_are_unicode_safe() {
+        let target = "é🌍é";
+        let found = fuzzy_match("🌍é", target).unwrap();
+        assert_eq!(found.matched_indexes, [1, 2]);
+        let ranges = matched_byte_ranges(target, &found.matched_indexes);
+        assert_eq!(&target[ranges[0].clone()], "🌍é");
+        assert!(fuzzy_match("zz", target).is_none());
+        assert_eq!(
+            matched_byte_ranges("a👩‍💻b", &[1, 0, 1, 99]),
+            vec![0.."a👩‍💻".len()]
+        );
+    }
+    #[test]
+    fn extras_are_matched_and_duplicate_ids_are_not_silently_removed() {
+        let mut a = item("table", Some(0), None);
+        a.search_text = Some("prod tenant table".into());
+        let mut b = a.clone();
+        b.id = "same-id".into();
+        a.id = "same-id".into();
+        let r = Model.rank(&[a, b], "prod");
+        assert_eq!(r.items.len(), 2);
+        assert_eq!(Action::ALL.len(), 13);
+        assert_eq!(Item::action(Action::RefreshPage).id, "action:refreshPage");
+        let db = Database {
+            profile_id: "p".into(),
+            name: "tenant".into(),
+        };
+        let table = Table {
+            database: db.clone(),
+            name: "events".into(),
+        };
+        assert_eq!(db.identity(), "p:tenant");
+        assert_eq!(table.identity(), "p:tenant:events");
+        assert_eq!(
+            Item::database(db.clone(), "browse-db:").id,
+            "browse-db:p:tenant"
+        );
+        assert_eq!(
+            Item::table(table, "browse-table:", None).id,
+            "browse-table:p:tenant:events"
+        );
+    }
+
+    #[test]
+    fn duplicate_ids_are_preserved_and_empty_query_ties_keep_input_order() {
+        let mut first = item("first", None, None);
+        let mut second = item("second", None, None);
+        first.id = "duplicate".into();
+        second.id = "duplicate".into();
+        let result = Model.rank(&[first, second], "");
+        assert_eq!(
+            result
+                .items
+                .iter()
+                .map(|item| item.title.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+    }
+}

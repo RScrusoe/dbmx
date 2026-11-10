@@ -23,3 +23,5 @@ cargo build --locked --workspace
 
 swift test --disable-sandbox -Xswiftc -warnings-as-errors
 swift build --disable-sandbox -Xswiftc -warnings-as-errors
+
+"$project_root/scripts/check-rune.sh"
