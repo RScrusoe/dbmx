@@ -80,7 +80,7 @@ use rune::{
 };
 use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Select, SelectAppearance, Sidebar,
-    SidebarHeader, SidebarRow, SortDir, TableState, TextInput,
+    SidebarRow, SortDir, TableState, TextInput,
 };
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -3047,18 +3047,6 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .build(&k)
             .key("browse-clear-sort");
         content = content.child(heading.key("browse-table-heading"));
-        content = content.child(
-            row()
-                .key("browse-toolbar")
-                .w_full()
-                .h(36.0)
-                .center_y()
-                .gap(8.0)
-                .child(page_refresh)
-                .child(local_sort)
-                .child(clear_sort)
-                .child(page_stop),
-        );
         let page_sizes = ["25", "50", "100", "200"];
         let current_size = s.browse.page_size_value().to_string();
         let size_select = Select::new("page-size", &page_sizes)
@@ -3092,8 +3080,12 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 s.browse.offset + s.grid.row_count() as u64
             )
         };
-        let filter_height =
-            (72.0 + s.filter_editor.rows.len().min(3) as f32 * 34.0).clamp(94.0, 174.0);
+        let narrow = cx
+            .layout_with("start-main-pane", |rect| rect[2] < 800.0)
+            .unwrap_or(true);
+        let filter_height = ((if narrow { 90.0 } else { 56.0 })
+            + s.filter_editor.rows.len().min(3) as f32 * 34.0)
+            .clamp(90.0, 192.0);
         let filter_editor = filter_editor_view::view(s, cx, &k, overlays)
             .key("browse-filter-editor")
             .w_full()
@@ -3143,7 +3135,8 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             row()
                 .key("browse-find-toolbar")
                 .w_full()
-                .h(36.0)
+                .flex_wrap()
+                .min_h(36.0)
                 .gap(6.0)
                 .center_y()
                 .child(find_input)
@@ -3154,7 +3147,12 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 )
                 .child(find_previous)
                 .child(find_next)
-                .child(clear_find),
+                .child(clear_find)
+                .child(spacer())
+                .child(page_refresh)
+                .child(page_stop)
+                .child(local_sort)
+                .child(clear_sort),
         );
         let copy = Button::new("Copy rows")
             .variant(ButtonVariant::Neutral)
@@ -3227,19 +3225,28 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         let mut footer_actions = row()
             .key("browse-footer-actions")
             .w_full()
-            .h(28.0)
+            .flex_wrap()
+            .min_h(28.0)
             .center_y()
             .gap(6.0)
             .child(copy)
             .child(export)
             .child(export_full_table)
+            .child(
+                Button::new("Copy SQL")
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(s.displayed_browse_request.is_none())
+                    .on_press_tx(|state: &mut State, tx: &mut Tx| copy_current_view_sql(state, tx))
+                    .build(&k)
+                    .key("browse-copy-sql"),
+            )
             .child(scratchpad_toggle);
         footer_actions = footer_actions.child(spacer()).child(auto_refresh);
         content = content.child(
             col()
                 .key("browse-status-footer")
                 .w_full()
-                .h(60.0)
+                .min_h(60.0)
                 .gap(2.0)
                 .child(footer_actions)
                 .child(
@@ -3836,11 +3843,17 @@ fn inspector_json_node(
         .pl(indent)
         .child(
             text(label.to_owned())
+                .max_w(90.0)
+                .min_w(0.0)
+                .wrap()
+                .wrap_anywhere()
                 .font(kit.ty.small)
                 .color(kit.c.info.fg),
         )
         .child(
             text(value.leaf_value())
+                .grow(1.0)
+                .min_w(0.0)
                 .font(kit.ty.small.mono())
                 .color(match value {
                     grid::inspector::json::JsonValue::String(_) => kit.c.success.fg,
@@ -3941,6 +3954,8 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                     .gap(1.0)
                     .child(
                         text("Row details")
+                            .w_full()
+                            .truncate()
                             .font(kit.ty.ui_medium)
                             .color(kit.c.text_base),
                     )
@@ -3949,6 +3964,8 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                             "{} · Row {row_number}",
                             s.table.as_deref().unwrap_or("")
                         ))
+                        .w_full()
+                        .truncate()
                         .font(kit.ty.small)
                         .color(kit.c.text_muted),
                     ),
@@ -4056,16 +4073,26 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                     .center_y()
                     .gap(4.0)
                     .child(
-                        text(cell.column_name.clone())
-                            .font(kit.ty.small)
-                            .color(kit.c.text_base),
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(
+                                text(cell.column_name.clone())
+                                    .w_full()
+                                    .wrap()
+                                    .wrap_anywhere()
+                                    .font(kit.ty.small)
+                                    .color(kit.c.text_base),
+                            )
+                            .child(
+                                text(cell.data_type.clone())
+                                    .w_full()
+                                    .wrap()
+                                    .wrap_anywhere()
+                                    .font(kit.ty.small)
+                                    .color(kit.c.text_muted),
+                            ),
                     )
-                    .child(
-                        text(cell.data_type.clone())
-                            .font(kit.ty.small)
-                            .color(kit.c.text_muted),
-                    )
-                    .child(spacer())
                     .child(capture)
                     .child(copy),
             )
@@ -4758,6 +4785,101 @@ mod tests {
     }
 
     #[test]
+    fn shell_layout_controls_render_at_both_sizes() {
+        use rune::tooling::{headless, Args};
+        let dir = std::env::temp_dir().join(format!("mydbms-rune-shell-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (width, height) in [(900u32, 620u32), (1280, 800)] {
+            let mut runtime = Runtime::new(
+                browse_controls_one_filter(),
+                view,
+                (width as f32, height as f32),
+                Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            runtime.frame(0.25);
+            runtime.frame(0.5);
+            let elements = runtime.elements();
+            for key in [
+                "browse-grid",
+                "browse-sort-scope",
+                "browse-clear-sort",
+                "browse-grid-find",
+                "browse-export-open",
+                "browse-export-full-table",
+                "browse-copy-sql",
+                "table-context-count",
+                "table-search",
+            ] {
+                let e = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key}"));
+                assert!(
+                    e.rect[0] >= 0.0
+                        && e.rect[1] >= 0.0
+                        && e.rect[0] + e.rect[2] <= width as f32 + 1.0
+                        && e.rect[1] + e.rect[3] <= height as f32 + 1.0,
+                    "{key}: {:?}",
+                    e.rect
+                );
+            }
+            assert!(
+                elements
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some("invoice.created")
+                        && e.visible[2] > 0.0
+                        && e.visible[3] > 0.0),
+                "fixture row must be visible in the integrated shell"
+            );
+            let count = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("table-context-count"))
+                .unwrap();
+            let search = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("table-search"))
+                .unwrap();
+            assert!(count.rect[1] < search.rect[1]);
+            assert!(!elements
+                .iter()
+                .any(|e| e.text.as_deref() == Some("New tab")));
+            assert!(
+                !elements
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("saved-tab-strip")),
+                "only the mounted context tab strip should reserve a row"
+            );
+            std::fs::write(
+                dir.join(format!("shell-{width}x{height}.tree.txt")),
+                format!("{elements:#?}"),
+            )
+            .unwrap();
+            let png = dir.join(format!("shell-{width}x{height}.png"));
+            let args = Args::parse_from(vec![
+                "rune".into(),
+                "--scale".into(),
+                "1".into(),
+                "--snap".into(),
+                png.to_string_lossy().into_owned(),
+                "--at".into(),
+                "0.5".into(),
+            ]);
+            headless(
+                App::new(AppSpec::new(
+                    "Shell",
+                    (width as f32, height as f32),
+                    browse_controls_one_filter,
+                    view,
+                ))
+                .windowless(),
+                args,
+            );
+            assert!(png.exists());
+        }
+    }
+
+    #[test]
     fn header_timestamp_callbacks_apply_and_clear_captured_column_override() {
         let mut state = browse_controls_one_filter();
         state.tabs = Some(tabs::TabWorkspace::new(|| {
@@ -5144,6 +5266,121 @@ mod tests {
         rt.pointer_down(point.0, point.1);
         rt.pointer_up(point.0, point.1);
         rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn narrow_inspector_long_fields_and_json_stay_within_panel() {
+        fn inspector_only(state: &State, _: &mut Cx<State>) -> El {
+            row_inspector(
+                state,
+                state.inspector.as_ref().unwrap(),
+                &rune_theme_opencode::kit(true),
+            )
+        }
+        for width in [280.0, 380.0, 520.0] {
+            let mut state = State::default();
+            fixture_grid_scene(&mut state);
+            state.table = Some("long_table_name_".repeat(20));
+            state.inspector_width = width;
+            let mut inspected = grid::inspector::inspect_row(&state.grid, 0).unwrap();
+            inspected.cells[0].column_name = "long_column_name_".repeat(12);
+            inspected.cells[0].data_type = "varchar(65535)".into();
+            inspected.cells[0].value = Some("long_unbroken_value".repeat(80));
+            inspected.cells[0].rendered_value = None;
+            inspected.cells[4].value = Some(serde_json::json!({"long_json_property_name": "synthetic_value".repeat(100), "nested": {"payload": "word".repeat(80)}}).to_string());
+            inspected.cells[4].rendered_value = None;
+            state.inspector = Some(inspected);
+            let mut rt = Runtime::new(state, inspector_only, (width, 620.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            for e in rt.elements() {
+                if e.visible[2] <= 0.0 || e.visible[3] <= 0.0 {
+                    continue;
+                }
+                assert!(
+                    e.rect[0] >= -1.0 && e.rect[0] + e.rect[2] <= width + 1.0,
+                    "inspector element overflows at {width}: {:?} {:?} {:?}",
+                    e.key,
+                    e.label,
+                    e.rect
+                );
+            }
+            for label in ["Copy JSON", "Close", "Previous", "Next"] {
+                let e = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.role == "button" && e.label.as_deref() == Some(label))
+                    .expect(label);
+                assert!(
+                    e.visible[2] > 0.0 && e.visible[3] > 0.0,
+                    "{label} must remain visible at {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn usability_long_content_pngs_use_synthetic_data() {
+        use rune::tooling::{headless, Args};
+        fn inspector_scene() -> State {
+            let mut state = State::default();
+            fixture_grid_scene(&mut state);
+            let mut inspected = grid::inspector::inspect_row(&state.grid, 0).unwrap();
+            inspected.cells[4].value = Some(
+                serde_json::json!({
+                    "long_property_name_for_layout_review": "synthetic value ".repeat(30),
+                    "nested": {"unbroken": "synthetic".repeat(25), "items": [1, 2, 3]}
+                })
+                .to_string(),
+            );
+            inspected.cells[4].rendered_value = None;
+            state.inspector = Some(inspected);
+            state.inspector_filter = TextEdit::new("payload");
+            state.inspector_width = 320.0;
+            state
+        }
+        fn sql_scene() -> State {
+            let mut state = State::default();
+            fixture_grid_scene(&mut state);
+            cell_host::open(&mut state, 0, 1);
+            state.cell_editor.as_mut().unwrap().confirmation = Some(cell_editor::PendingCellUpdate {
+                token: 1,
+                sql: format!("UPDATE `fixture_events`\nSET `event` = '{}'\nWHERE `id` = 1001; -- SQL_END", "synthetic preview value ".repeat(100)),
+            });
+            state
+        }
+        let dir = std::env::temp_dir().join("mydbms-usability-long-content");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (scene, init) in [
+            ("inspector", inspector_scene as fn() -> State),
+            ("sql-preview", sql_scene),
+        ] {
+            for (width, height) in [(900.0, 620.0), (1280.0, 800.0)] {
+                let stem = format!("{scene}-{width}x{height}");
+                let png = dir.join(format!("{stem}.png"));
+                let tree = dir.join(format!("{stem}.tree.json"));
+                let args = Args::parse_from(vec![
+                    "--snap".into(),
+                    png.to_string_lossy().into_owned(),
+                    "--tree".into(),
+                    tree.to_string_lossy().into_owned(),
+                    "--at".into(),
+                    "0.5".into(),
+                    "--scale".into(),
+                    "1".into(),
+                ]);
+                headless(
+                    App::new(AppSpec::new(
+                        "Synthetic usability review",
+                        (width, height),
+                        init,
+                        view,
+                    ))
+                    .windowless(),
+                    args,
+                );
+                assert!(png.exists() && tree.exists());
+            }
+        }
     }
 
     #[test]
@@ -5539,7 +5776,7 @@ mod tests {
         rt.frame(0.0);
         let elements = rt.elements();
         for key in [
-            "saved-tab-strip",
+            "context-tab-strip",
             "start-context-toolbar",
             "table-search",
             "route-browse",
@@ -5553,6 +5790,12 @@ mod tests {
         assert!(!elements
             .iter()
             .any(|e| e.key.as_deref() == Some("app-toolbar")));
+        assert!(
+            !elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("saved-tab-strip")),
+            "the old duplicate tab row must not reserve space"
+        );
     }
 
     #[test]

@@ -20,78 +20,6 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
             connections::columns_for_pane_width(rect[2])
         })
         .unwrap_or(3);
-    let mut tabs = row()
-        .key("saved-tab-strip")
-        .h(36.0)
-        .w_full()
-        .gap(4.0)
-        .px(12.0)
-        .center_y()
-        .window_drag();
-    if let Some(session) = &s.saved_session {
-        for (index, tab) in session.tabs.iter().enumerate() {
-            let saved = tab.clone();
-            let label = tab
-                .table_name
-                .clone()
-                .or_else(|| tab.database_name.clone())
-                .or_else(|| {
-                    s.profiles
-                        .iter()
-                        .find(|p| p.id == tab.profile_id)
-                        .map(|p| p.name.clone())
-                })
-                .unwrap_or_else(|| "New tab".into());
-            let button = row()
-                .key(format!("saved-tab-{index}"))
-                .grow(1.0)
-                .min_w(0.0)
-                .max_w(190.0)
-                .h(28.0)
-                .px(10.0)
-                .gap(6.0)
-                .center_y()
-                .radius(5.0)
-                .fill(if index == s.active_saved_tab_index {
-                    k.c.layer_01
-                } else {
-                    side_background
-                })
-                .focusable(true)
-                .role("button")
-                .label(label.clone())
-                .cursor(Cursor::Pointer)
-                .child(icon(&rune_theme_opencode::icons::SERVER, 13.0).color(k.c.icon_muted))
-                .child(
-                    text(label)
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .min_w(0.0),
-                )
-                .on_press(move |s: &mut State| {
-                    s.active_saved_tab_index = index;
-                    if saved.is_blank() {
-                        return_to_connections(s);
-                        return;
-                    }
-                    match (&saved.database_name, &saved.table_name) {
-                        (Some(database), Some(table)) => open_quick_connect(
-                            s,
-                            RecentQuickConnectRecord {
-                                profile_id: saved.profile_id.clone(),
-                                database_name: database.clone(),
-                                table_name: table.clone(),
-                            },
-                        ),
-                        _ => choose_profile(s, saved.profile_id.clone()),
-                    }
-                });
-            tabs = tabs.child(button);
-        }
-    } else {
-        tabs = tabs.child(text("New tab").font(k.ty.small).color(k.c.text_muted));
-    }
     let mut context = row()
         .key("start-context-toolbar")
         .flex_wrap()
@@ -257,7 +185,6 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .h_full()
-                .child(tabs)
                 .child(context)
                 .child(
                     row()
@@ -595,12 +522,7 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
         .disabled(s.loading)
         .on_press(refresh_table_catalog)
         .build(k);
-    let mut list = Sidebar::new().label("Tables").header(
-        SidebarHeader::new("Tables")
-            .count(s.tables.len())
-            .action(refresh)
-            .build(k),
-    );
+    let mut list = Sidebar::new().label("Tables");
     let recent = table_sidebar_navigation::recent_names(s);
     let all: Vec<String> = browse::filter_catalog(&s.tables, &s.table_search.text)
         .into_iter()
@@ -718,10 +640,35 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
                     .truncate(),
                 )
                 .child(
-                    text(s.database.as_deref().unwrap_or("Database"))
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .truncate(),
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text(s.database.as_deref().unwrap_or("Database"))
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(
+                            text(format!("{} tables", s.tables.len()))
+                                .key("table-context-count")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                        )
+                        .child(refresh),
+                )
+                .child(
+                    text(if s.has_page {
+                        ""
+                    } else {
+                        "Connection not verified"
+                    })
+                    .key("table-context-status")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
                 ),
         )
         .child(
@@ -1308,6 +1255,30 @@ mod table_sidebar_tests {
         ));
         assert_eq!(state.browse.filters, vec![filter]);
         assert_eq!(state.status, "Saved filters forgotten");
+    }
+
+    #[test]
+    fn selected_cached_context_does_not_claim_connection() {
+        let mut runtime = Runtime::new(
+            sidebar_state(),
+            sidebar_view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        assert!(elements
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Connection not verified")));
+        let count = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("table-context-count"))
+            .unwrap();
+        let search = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("table-search"))
+            .unwrap();
+        assert!(count.rect[1] < search.rect[1]);
     }
 
     #[test]

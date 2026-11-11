@@ -865,7 +865,7 @@ pub fn view<H: CellEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
                 .key("cell-editor-input-frame")
                 .w_full()
                 .grow(1.0)
-                .min_h(100.0)
+                .min_h(if has_confirmation { 60.0 } else { 100.0 })
                 .padding(2.0)
                 .radius(8.0)
                 .fill(t.layer_01)
@@ -943,23 +943,51 @@ pub fn view<H: CellEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
                 .key("cell-editor-confirmation")
                 .w_full()
                 .h(140.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
+                .min_h(140.0)
                 .padding(10.0)
                 .radius(6.0)
                 .fill(t.layer_01)
                 .border(1.0, t.border_muted)
                 .child(
-                    text("SQL preview")
-                        .font(TextStyle::new(12.0, 600.0))
-                        .color(t.text_base),
+                    row()
+                        .w_full()
+                        .center_y()
+                        .child(
+                            text("SQL preview")
+                                .grow(1.0)
+                                .font(TextStyle::new(12.0, 600.0))
+                                .color(t.text_base),
+                        )
+                        .child(
+                            Button::new("Copy SQL")
+                                .variant(ButtonVariant::Ghost)
+                                .on_press_tx(|host: &mut H, tx: &mut rune::Tx| {
+                                    if let Some(confirmation) = &host.cell_editor().confirmation {
+                                        tx.copy(&confirmation.sql);
+                                    }
+                                })
+                                .build(kit)
+                                .key("cell-editor-copy-sql"),
+                        ),
                 )
                 .child(
-                    text(confirmation.sql.as_str())
-                        .font(TextStyle::new(11.0, 430.0).mono())
-                        .color(t.text_muted)
-                        .w_full(),
+                    col()
+                        .key("cell-editor-sql-scroll")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(
+                            text(confirmation.sql.as_str())
+                                .key("cell-editor-sql-text")
+                                .font(TextStyle::new(11.0, 430.0).mono())
+                                .color(t.text_muted)
+                                .w_full()
+                                .wrap()
+                                .wrap_anywhere(),
+                        ),
                 ),
         );
     }
@@ -971,6 +999,81 @@ mod tests {
     use super::*;
     use crate::cell_editor::CellEditorApi;
     use my_dbms_ffi::CellUpdateInput;
+
+    #[test]
+    fn long_sql_preview_scrolls_to_end_and_copies_complete_sql() {
+        for size in [(700.0, 500.0), (900.0, 620.0), (1280.0, 800.0)] {
+            let sql = format!(
+                "UPDATE `records` SET `body` = '{}'\n{}\nWHERE `id` = 17; -- SQL_END",
+                "x".repeat(1800),
+                (0..150)
+                    .map(|n| format!("-- synthetic line {n}\n"))
+                    .collect::<String>()
+            );
+            let mut model =
+                CellEditorModel::new(None, CellValue::Text("draft".into()), false, true);
+            model.confirmation = Some(PendingCellUpdate {
+                token: 1,
+                sql: sql.clone(),
+            });
+            let mut rt = rune::Runtime::new(
+                Host { model },
+                tree_test_view,
+                size,
+                rune::Env::new(true, 1.0),
+            );
+            let clipboard = rune::clipboard::memory();
+            rt.use_clipboard(&clipboard);
+            rt.frame(0.0);
+            let find = |rt: &rune::Runtime<Host>, key: &str| {
+                rt.elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .expect(key)
+            };
+            let scroll = find(&rt, "cell-editor-sql-scroll").rect;
+            let before = find(&rt, "cell-editor-sql-text").rect;
+            assert!(before[3] > scroll[3] * 2.0);
+            rt.wheel(
+                scroll[0] + scroll[2] / 2.0,
+                scroll[1] + scroll[3] / 2.0,
+                -100000.0,
+            );
+            for frame in 1..12 {
+                rt.frame(frame as f64 / 60.0);
+            }
+            let after = find(&rt, "cell-editor-sql-text").rect;
+            assert!(after[1] < before[1], "SQL preview must scroll");
+            assert!(
+                after[1] + after[3] <= scroll[1] + scroll[3] + 2.0,
+                "final SQL line must be reachable: {after:?} in {scroll:?}"
+            );
+            let copy = find(&rt, "cell-editor-copy-sql");
+            assert!(copy.visible[2] > 0.0 && copy.visible[3] > 0.0);
+            rt.pointer_down(
+                copy.rect[0] + copy.rect[2] / 2.0,
+                copy.rect[1] + copy.rect[3] / 2.0,
+            );
+            rt.pointer_up(
+                copy.rect[0] + copy.rect[2] / 2.0,
+                copy.rect[1] + copy.rect[3] / 2.0,
+            );
+            rt.frame(1.0);
+            assert_eq!(
+                clipboard.text().as_deref().map(String::as_str),
+                Some(sql.as_str())
+            );
+            for label in ["Confirm update", "Cancel"] {
+                let button = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.role == "button" && e.label.as_deref() == Some(label))
+                    .expect(label);
+                assert!(button.visible[2] > 0.0 && button.visible[3] > 0.0);
+                assert!(button.rect[1] + button.rect[3] <= size.1);
+            }
+        }
+    }
 
     #[test]
     fn rich_value_helpers_pretty_compact_preserve_text_and_build_tree() {

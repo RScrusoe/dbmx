@@ -1,5 +1,5 @@
 diff --git a/crates/rune-kit/src/table.rs b/crates/rune-kit/src/table.rs
-index 13c02f1..18b5bd9 100644
+index 13c02f1..9cca8db 100644
 --- a/crates/rune-kit/src/table.rs
 +++ b/crates/rune-kit/src/table.rs
 @@ -192,6 +192,7 @@ pub struct TableState {
@@ -18,28 +18,49 @@ index 13c02f1..18b5bd9 100644
              resize_start: None,
              selected: HashSet::new(),
              cursor: None,
-@@ -473,6 +475,8 @@ pub struct Table<S> {
+@@ -296,6 +298,14 @@ impl TableState {
+     pub fn clear_selection(&mut self) {
+         self.selected.clear();
+     }
++    /// The column under a window-point press, using its current scrolled layout.
++    pub fn header_at(&self, x: f32, y: f32) -> Option<&str> {
++        self.header_rects.iter().find_map(|(id, r)| {
++            (x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3])
++                .then_some(id.as_str())
++        })
++    }
++
+     /// Selects `id` and scrolls its row into view.
+     pub fn reveal(&mut self, id: impl Into<String>, tx: &mut Tx) {
+         let id = id.into();
+@@ -473,6 +483,9 @@ pub struct Table<S> {
      row_id: RowIdFn<S>,
      columns: Vec<TableColumn>,
      cell: Option<CellFn<S>>,
 +    selected_columns: HashSet<String>,
++    horizontal_scroll: bool,
 +    on_header_press: Option<Rc<dyn Fn(&mut S, &str, Option<[f32; 4]>, &mut Tx) -> bool>>,
      on_sort: Option<Rc<dyn Fn(&mut S, &str, SortDir, &mut Tx)>>,
      on_select: Option<Rc<dyn Fn(&mut S, &str, &mut Tx)>>,
      on_open: Option<Rc<dyn Fn(&mut S, &str, &mut Tx)>>,
-@@ -485,7 +489,7 @@ impl<S: 'static> Table<S> {
+@@ -485,7 +498,7 @@ impl<S: 'static> Table<S> {
      /// `get` and `get_mut` find the [`TableState`]; `len` counts the rows and `row_id` names
      /// row `i` (in the app's current order) with an id unique among them.
      pub fn new(get: fn(&S) -> &TableState, get_mut: fn(&mut S) -> &mut TableState, len: fn(&S) -> usize, row_id: RowIdFn<S>) -> Self {
 -        Table { get, get_mut, len, row_id, columns: Vec::new(), cell: None, on_sort: None, on_select: None, on_open: None, zebra: false, style: None, name: None }
-+        Table { get, get_mut, len, row_id, columns: Vec::new(), cell: None, selected_columns: HashSet::new(), on_header_press: None, on_sort: None, on_select: None, on_open: None, zebra: false, style: None, name: None }
++        Table { get, get_mut, len, row_id, columns: Vec::new(), cell: None, selected_columns: HashSet::new(), horizontal_scroll: false, on_header_press: None, on_sort: None, on_select: None, on_open: None, zebra: false, style: None, name: None }
      }
      pub fn column(mut self, c: TableColumn) -> Self {
          self.columns.push(c);
-@@ -496,6 +500,17 @@ impl<S: 'static> Table<S> {
+@@ -496,6 +509,22 @@ impl<S: 'static> Table<S> {
          self.cell = Some(Rc::new(f));
          self
      }
++    /// Scroll the header and vertical body together on the horizontal axis.
++    pub fn horizontal_scroll(mut self, enabled: bool) -> Self {
++        self.horizontal_scroll = enabled;
++        self
++    }
 +    /// Tint these column headers and cells, independently of row selection.
 +    pub fn selected_columns(mut self, ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
 +        self.selected_columns = ids.into_iter().map(Into::into).collect();
@@ -54,27 +75,27 @@ index 13c02f1..18b5bd9 100644
      /// A sortable column's header was clicked: the table already shows the new sort; reorder
      /// the rows to match.
      pub fn on_sort(mut self, f: impl Fn(&mut S, &str, SortDir, &mut Tx) + 'static) -> Self {
-@@ -529,16 +544,17 @@ impl<S: 'static> Table<S> {
- 
+@@ -529,16 +558,17 @@ impl<S: 'static> Table<S> {
+
      /// The table, filling the height its parent gives it.
      pub fn build(self, s: &S, k: &Kit) -> El {
 -        let Table { get, get_mut, len, row_id, columns, cell, on_sort, on_select, on_open, zebra, style, name } = self;
-+        let Table { get, get_mut, len, row_id, columns, cell, selected_columns, on_header_press, on_sort, on_select, on_open, zebra, style, name } = self;
++        let Table { get, get_mut, len, row_id, columns, cell, selected_columns, horizontal_scroll, on_header_press, on_sort, on_select, on_open, zebra, style, name } = self;
          let style = style.unwrap_or_else(|| TableStyle::from_kit(k));
          let state = get(s);
          let count = len(s);
          let columns = Rc::new(columns);
          let sizes: Rc<Vec<Width>> = Rc::new(columns.iter().map(|c| state.column_width(&c.id).map_or(c.width, |w| Width::Fixed(c.clamp(w)))).collect());
- 
+
 -        let header = header_row(k, state, &columns, &sizes, &style, on_sort.clone(), get, get_mut);
 +        let header = header_row(k, state, &columns, &sizes, &style, &selected_columns, on_header_press, on_sort.clone(), get, get_mut);
- 
+
          let cols = columns.clone();
 +        let selected_columns = Rc::new(selected_columns);
          let sz = sizes.clone();
          let sel = on_select.clone();
          let open = on_open.clone();
-@@ -566,7 +582,9 @@ impl<S: 'static> Table<S> {
+@@ -566,7 +596,9 @@ impl<S: 'static> Table<S> {
              }
              for (j, c) in cols.iter().enumerate() {
                  let content = cell.as_ref().map_or_else(|| Cell::text(""), |f| f(s, i, &c.id));
@@ -85,7 +106,46 @@ index 13c02f1..18b5bd9 100644
              }
              let sel = sel.clone();
              r = r.on_press_tx(move |s: &mut S, tx: &mut Tx| {
-@@ -700,11 +718,12 @@ fn header_row<S: 'static>(
+@@ -618,8 +650,8 @@ impl<S: 'static> Table<S> {
+             .key(state.key.clone())
+             .role("grid")
+             .focusable(true)
+-            .w_full()
+-            .clip_soft(0.0);
++            .w_full();
++        if !horizontal_scroll { root = root.clip_soft(0.0); }
+         if let Some(n) = name {
+             root = root.label(n);
+         }
+@@ -627,7 +659,7 @@ impl<S: 'static> Table<S> {
+         if let Some(id) = &state.cursor {
+             root = root.active_descendant(id.clone());
+         }
+-        root
++        let root = root
+             .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+                 let n = len(s);
+                 let mut st = std::mem::take(get_mut(s));
+@@ -651,9 +683,15 @@ impl<S: 'static> Table<S> {
+                         true
+                     }
+                 }
+-            })
+-            .child(header)
+-            .child(viewport)
++            });
++        if horizontal_scroll {
++            // A horizontal viewport lays its direct children in a row. Keep the
++            // stacked header/body in one content column with the same x offset.
++            root.child(col().key("horizontal").w_full().h_full().scroll_x()
++                .child(col().key("content").w_full().h_full().child(header).child(viewport)))
++        } else {
++            root.child(header).child(viewport)
++        }
+     }
+ }
+
+@@ -700,11 +738,12 @@ fn header_row<S: 'static>(
      columns: &Rc<Vec<TableColumn>>,
      sizes: &Rc<Vec<Width>>,
      style: &TableStyle,
@@ -99,7 +159,7 @@ index 13c02f1..18b5bd9 100644
      let mut h = row()
          .key("header")
          .role("row")
-@@ -730,14 +749,22 @@ fn header_row<S: 'static>(
+@@ -730,14 +769,22 @@ fn header_row<S: 'static>(
          let mut cell = justify(sized(row().role("columnheader").label(c.title.clone()).sorted(sorted.map(|d| d == SortDir::Ascending)).h_full().px(style.cell_pad).center_y(), c, sizes[j]), c.align)
              .key(c.id.clone())
              .child(inner);
@@ -124,10 +184,10 @@ index 13c02f1..18b5bd9 100644
                  let st = get_mut(s);
                  let dir = st.next_sort(&id);
                  st.set_sort(id.clone(), dir);
-@@ -797,6 +824,85 @@ fn resize_handle<S: 'static>(c: TableColumn, get_mut: fn(&mut S) -> &mut TableSt
+@@ -797,6 +844,85 @@ fn resize_handle<S: 'static>(c: TableColumn, get_mut: fn(&mut S) -> &mut TableSt
  mod tests {
      use super::*;
- 
+
 +    #[test]
 +    fn selected_columns_tint_header_and_cells_without_losing_row_selection() {
 +        use rune::{Cx, Env, Runtime};
@@ -216,7 +276,7 @@ index 6dd085c..9ef89ee 100644
 +++ b/crates/rune/src/el/tx.rs
 @@ -119,6 +119,9 @@ pub enum Shell {
  }
- 
+
  impl Tx {
 +    /// Modifier keys held when this handler was invoked.
 +    pub fn modifiers(&self) -> crate::Mods { self.mods }

@@ -40,7 +40,7 @@ use my_dbms_ffi::{
     ColumnChunk, ColumnKind, TableColumnRecord, TablePageRecord, TableSortDirection,
 };
 use rune::{el, text, Align, El, Tx};
-use rune_kit::{root, Cell, Menu, MenuEntry, MenuItem, SortDir, Table, TableColumn, TableState};
+use rune_kit::{Cell, Menu, MenuEntry, MenuItem, SortDir, Table, TableColumn, TableState};
 
 #[path = "grid_cell_menu.rs"]
 pub mod cell_menu;
@@ -95,6 +95,7 @@ pub struct GridState {
     database_sort: Option<(String, SortDir)>,
     diff: Option<Arc<SnapshotDiff>>,
     header_menu: Option<(usize, (f32, f32))>,
+    menu_origin: (f32, f32),
     selected_columns: std::collections::BTreeSet<usize>,
     column_anchor: Option<usize>,
     cell_menu: Option<(cell_menu::CellTarget, (f32, f32))>,
@@ -1250,7 +1251,8 @@ pub fn build_with_header_menu_actions_and_timestamps<S: GridStateAccess + 'stati
                 state.grid_state_mut().extend_column(column);
             } else {
                 let [x, y, _, height] = anchor.unwrap_or([0.0; 4]);
-                state.grid_state_mut().header_menu = Some((column, (x, y + height)));
+                let (ox, oy) = state.grid_state().menu_origin;
+                state.grid_state_mut().header_menu = Some((column, (x - ox, y + height - oy)));
             }
             true
         });
@@ -1296,58 +1298,45 @@ pub fn build_with_header_menu_actions_and_timestamps<S: GridStateAccess + 'stati
     for column in columns {
         table = table.column(column);
     }
-    let header_columns = state
-        .grid_state()
-        .columns
-        .iter()
-        .map(|column| {
-            let width = state
-                .grid_state()
-                .table_state()
-                .column_width(&column.id)
-                .unwrap_or_else(|| default_column_width(column))
-                .max(72.0);
-            (column.name.clone(), width)
+    let table = table
+        .horizontal_scroll(true)
+        .build(state, kit)
+        // The table owns x, so its header and vertical body move together.
+        // Keep the focusable table as the root (callers assign browse-grid).
+        .on_layout_tx(|state: &mut S, [x, y, _, _], tx| {
+            state.grid_state_mut().menu_origin = (x, y);
+            tx.live_only();
         })
-        .collect::<Vec<_>>();
-    let table =
-        table
-            .build(state, kit)
-            .on_secondary_press_local(move |state: &mut S, event, _tx| {
-                // Rune Table's header is 30 points tall and sits above the body.
-                if event.x < 0.0 {
-                    return;
+        .on_secondary_press_local(move |state: &mut S, event, _tx| {
+            if event.x < 0.0 {
+                return;
+            }
+            state.grid_state_mut().header_menu = None;
+            state.grid_state_mut().cell_menu = None;
+            if (0.0..30.0).contains(&event.y) {
+                // Hit the actual drawn header, including horizontal scrolling and resizing.
+                let point = event.window();
+                let column = state
+                    .grid_state()
+                    .table
+                    .header_at(point.x, point.y)
+                    .and_then(|id| state.grid_state().column_indices.get(id).copied());
+                if let Some(column) = column {
+                    state.grid_state_mut().header_menu = Some((column, (event.x, event.y)));
                 }
-                state.grid_state_mut().header_menu = None;
-                state.grid_state_mut().cell_menu = None;
-                if !(0.0..30.0).contains(&event.y) {
-                    if let (Some(_callback), Some((row, column))) =
-                        (on_cell_intent, state.grid_state().hovered_cell)
-                    {
-                        if let Some(target) = cell_menu::target_at(state.grid_state(), row, column)
-                        {
-                            if let Some(id) = state.grid_state().row_id(row).map(str::to_owned) {
-                                if !state.grid_state().table_state().is_selected(&id) {
-                                    state.grid_state_mut().table_state_mut().select(id);
-                                }
-                            }
-                            state.grid_state_mut().cell_menu = Some((target, (event.x, event.y)));
+            } else if let (Some(_), Some((row, column))) =
+                (on_cell_intent, state.grid_state().hovered_cell)
+            {
+                if let Some(target) = cell_menu::target_at(state.grid_state(), row, column) {
+                    if let Some(id) = state.grid_state().row_id(row).map(str::to_owned) {
+                        if !state.grid_state().table_state().is_selected(&id) {
+                            state.grid_state_mut().table_state_mut().select(id);
                         }
                     }
-                    return;
+                    state.grid_state_mut().cell_menu = Some((target, (event.x, event.y)));
                 }
-                let mut edge = 0.0;
-                if let Some((index, _)) =
-                    header_columns.iter().enumerate().find(|(_, (_, width))| {
-                        let inside = event.x >= edge && event.x < edge + *width;
-                        edge += *width;
-                        inside
-                    })
-                {
-                    let point = event.window();
-                    state.grid_state_mut().header_menu = Some((index, (point.x, point.y)));
-                }
-            });
+            }
+        });
     let mut overlays = Vec::new();
     if let Some((index, point)) = state.grid_state().header_menu {
         if let Some(column_name) = state
@@ -1596,14 +1585,9 @@ pub fn build_with_header_menu_actions_and_timestamps<S: GridStateAccess + 'stati
                 .build(kit, &mut overlays);
         }
     }
-    // Keep the mounted Table itself as the normal root: callers assign its
-    // semantic focus key (for example browse-grid). A permanent overlay wrapper
-    // would take that key away from the focusable grid and break focused copy.
-    if overlays.is_empty() {
-        table
-    } else {
-        root(table, overlays)
-    }
+    // Keep both scroll owners and the focusable grid at stable paths when menus
+    // mount. Absolute menu layers are siblings of the clipped scrolling content.
+    table.children(overlays)
 }
 
 fn cell_column_for_row(grid: &GridState, row: usize) -> Option<usize> {
@@ -3109,6 +3093,292 @@ mod tests {
             assert!(tree.contains("Timestamp display (UTC)"), "{tree}");
             assert!(tree.contains("Use global default"), "{tree}");
         }
+    }
+
+    // Synthetic shell with both a sidebar and an open inspector. No private state.
+    fn scrolling_shell(state: &CellActivationState, cx: &mut rune::Cx<CellActivationState>) -> El {
+        rune::col()
+            .w_full()
+            .h_full()
+            .child(el().h(76.0).w_full().child(text("Synthetic database")))
+            .child(
+                rune::row()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(el().w(180.0).h_full().child(text("Tables")))
+                    .child(
+                        activation_view(state, cx)
+                            .key("browse-grid")
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .h_full(),
+                    )
+                    .child(el().w(240.0).h_full().child(text("Inspector"))),
+            )
+    }
+
+    fn wide_scrolling_state() -> CellActivationState {
+        let mut state = CellActivationState {
+            grid: GridState::default(),
+            opened: Vec::new(),
+            header_sorts: Vec::new(),
+        };
+        let mut page = activation_page();
+        for i in 2..12 {
+            let mut column = page.columns.as_ref().unwrap()[1].clone();
+            column.name = format!("column_{i}");
+            page.columns.as_mut().unwrap().push(column);
+            page.column_chunks.push(page.column_chunks[1].clone());
+        }
+        page.column_count = 12;
+        state
+            .grid
+            .install_page(prepare_page("synthetic/db/table", &page, None).unwrap());
+        for i in 2..100 {
+            let mut row = state.grid.rows[1].clone();
+            row.id = format!("synthetic-row-{i}");
+            state.grid.rows.push(row);
+        }
+        state
+    }
+
+    #[test]
+    fn native_two_axis_wheel_reaches_last_column_and_header_menu_tracks_press() {
+        for (width, height) in [(900.0, 620.0), (1280.0, 800.0)] {
+            for scale in [1.0, 2.0] {
+                let mut rt = rune::Runtime::new(
+                    wide_scrolling_state(),
+                    scrolling_shell,
+                    (width, height),
+                    rune::Env::new(true, scale),
+                );
+                rt.frame(0.0);
+                let last = rt.state.grid.column_identity_at(11).unwrap().to_owned();
+                let header = |rt: &rune::Runtime<CellActivationState>| {
+                    rt.elements()
+                        .into_iter()
+                        .find(|e| e.role == "columnheader" && e.key.as_deref() == Some(&last))
+                        .unwrap()
+                };
+                assert!(header(&rt).rect[0] > width, "last starts offscreen");
+                // Same precise, phased two-axis entry point used by native MouseWheel dispatch.
+                rt.wheel_event(
+                    rune::WheelEvent::new(-10000.0, -2.0)
+                        .at(260.0, 190.0)
+                        .precise(true)
+                        .phase(rune::GesturePhase::Began),
+                );
+                rt.frame(1.0 / 120.0);
+                rt.wheel_ended();
+                for _ in 0..4 {
+                    rt.frame(1.0 / 120.0);
+                }
+                let h = header(&rt);
+                assert!(
+                    h.rect[0] >= 180.0 && h.rect[0] + h.rect[2] <= width - 240.0 + 1.0,
+                    "last column must be reachable: {:?}, width={width}, grids={:?}",
+                    h.rect,
+                    rt.elements()
+                        .iter()
+                        .filter(|e| e.role == "grid")
+                        .map(|e| &e.rect)
+                        .collect::<Vec<_>>()
+                );
+                let point = (h.rect[0] + 24.0, h.rect[1] + 15.0);
+                rt.secondary_down(point.0, point.1);
+                rt.secondary_up(point.0, point.1);
+                for _ in 0..4 {
+                    rt.frame(1.0 / 120.0);
+                }
+                assert_eq!(rt.state.grid.header_menu.as_ref().map(|m| m.0), Some(11));
+                let menu = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.role == "menu")
+                    .unwrap();
+                assert!(
+                    (menu.rect[0] - point.0).abs() < 2.0 && (menu.rect[1] - point.1).abs() < 2.0,
+                    "menu {:?} must start at press {:?} (scale={scale})",
+                    menu.rect,
+                    point
+                );
+                assert_eq!(
+                    header(&rt).rect,
+                    h.rect,
+                    "opening the menu retains horizontal position"
+                );
+                rt.update(|s, _| s.grid.header_menu = None);
+                rt.frame(1.0 / 120.0);
+                assert_eq!(
+                    header(&rt).rect,
+                    h.rect,
+                    "closing the menu retains horizontal position"
+                );
+                // Primary header menus use the header's window rect, converted
+                // back to grid-local points rather than adding the sidebar twice.
+                rt.pointer_down(point.0, point.1);
+                rt.pointer_up(point.0, point.1);
+                // A reopened keyed menu springs from its previous placement.
+                rt.settle_all();
+                for _ in 0..4 {
+                    rt.frame(1.0 / 120.0);
+                }
+                let menu = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.role == "menu")
+                    .unwrap();
+                assert!(
+                    (menu.rect[0] - h.rect[0]).abs() < 2.0
+                        && (menu.rect[1] - h.rect[1] - h.rect[3]).abs() < 2.0,
+                    "primary menu {:?} header {:?} origin {:?} stored {:?}",
+                    menu.rect,
+                    h.rect,
+                    rt.state.grid.menu_origin,
+                    rt.state.grid.header_menu
+                );
+                rt.update(|s, _| s.grid.header_menu = None);
+                rt.frame(1.0 / 120.0);
+                rt.wheel_event(
+                    rune::WheelEvent::new(0.0, -1000.0)
+                        .at(260.0, 190.0)
+                        .precise(true)
+                        .phase(rune::GesturePhase::Began),
+                );
+                for _ in 0..4 {
+                    rt.frame(1.0 / 120.0);
+                }
+                assert!(
+                    rt.elements()
+                        .iter()
+                        .any(|e| e.key.as_deref() == Some("synthetic-row-40")),
+                    "vertical body still scrolls and virtualizes rows"
+                );
+                assert_eq!(rt.state.grid.visible_source_row(40), Some(40));
+                assert_eq!(rt.state.grid.table.sort(), None);
+                assert!(rt.state.grid.table.column_width(&last).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn secondary_cell_menu_preserves_scrolled_source_target_and_position_at_retina_scale() {
+        let mut state = CellMenuState {
+            grid: wide_scrolling_state().grid,
+            intents: Vec::new(),
+        };
+        state.grid.rows[40].nulls[11] = true;
+        let view = |s: &CellMenuState, cx: &mut rune::Cx<CellMenuState>| {
+            rune::col()
+                .w_full()
+                .h_full()
+                .pt(76.0)
+                .pl(180.0)
+                .pr(240.0)
+                .child(cell_menu_view(s, cx).key("browse-grid").w_full().h_full())
+        };
+        let mut rt = rune::Runtime::new(state, view, (900.0, 620.0), rune::Env::new(true, 2.0));
+        rt.frame(0.0);
+        let last = rt.state.grid.column_identity_at(11).unwrap().to_owned();
+        rt.wheel_xy(260.0, 190.0, -10000.0, 0.0);
+        for _ in 0..4 {
+            rt.frame(1.0 / 120.0);
+        }
+        rt.wheel_xy(260.0, 190.0, 0.0, -1000.0);
+        for _ in 0..4 {
+            rt.frame(1.0 / 120.0);
+        }
+        let cell = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(&last) && e.path.contains("synthetic-row-40/"))
+            .expect("source row 40, final column visible after both-axis scroll");
+        let press = (cell.rect[0] + 24.0, cell.rect[1] + 10.0);
+        rt.pointer_move(press.0, press.1);
+        rt.frame(1.0 / 120.0);
+        rt.secondary_down(press.0, press.1);
+        rt.secondary_up(press.0, press.1);
+        for _ in 0..4 {
+            rt.frame(1.0 / 120.0);
+        }
+        let target = &rt.state.grid.cell_menu.as_ref().expect("exact cell menu").0;
+        assert_eq!((target.source_row, target.schema_column), (40, 11));
+        assert_eq!(target.value, cell_menu::CellValue::Null);
+        let menu = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "menu")
+            .unwrap();
+        assert!(
+            (menu.rect[0] - press.0).abs() < 2.0 && (menu.rect[1] - press.1).abs() < 2.0,
+            "menu {:?} follows scrolled cell press {:?}",
+            menu.rect,
+            press
+        );
+    }
+
+    #[test]
+    fn mounted_scrolled_grid_menu_captures_synthetic_shell_sizes() {
+        use rune::tooling::{headless, Args};
+        let output = std::env::temp_dir().join("mydbms-grid-scroll-regression");
+        std::fs::create_dir_all(&output).unwrap();
+        for (width, height) in [(900, 620), (1280, 800)] {
+            let script = output.join(format!("{width}x{height}.script.json"));
+            let png = output.join(format!("{width}x{height}.png"));
+            let tree = output.join(format!("{width}x{height}.tree.json"));
+            std::fs::write(
+                &script,
+                serde_json::to_vec(&serde_json::json!([
+                    {"t":0.1,"type":"wheel","x":260,"y":190,"dx":-10000,"dy":-2,"phase":"began"},
+                    {"t":0.2,"type":"wheel","x":260,"y":190,"phase":"ended"},
+                    {"t":0.3,"type":"wheel","x":260,"y":190,"dx":0,"dy":-1000,"phase":"began"},
+                    {"t":0.4,"type":"wheel","x":260,"y":190,"phase":"ended"},
+                    {"t":0.6,"type":"secondary-click","x":width-436,"y":91}
+                ]))
+                .unwrap(),
+            )
+            .unwrap();
+            let args = Args::parse_from(vec![
+                "--snap".into(),
+                png.to_string_lossy().into_owned(),
+                "--tree".into(),
+                tree.to_string_lossy().into_owned(),
+                "--script".into(),
+                script.to_string_lossy().into_owned(),
+                "--at".into(),
+                "1".into(),
+                "--size".into(),
+                format!("{width}x{height}"),
+                "--scale".into(),
+                "1".into(),
+                "--theme".into(),
+                "dark".into(),
+            ]);
+            headless(
+                rune::App::new(rune::AppSpec::new(
+                    "Synthetic scrolling grid",
+                    (width as f32, height as f32),
+                    wide_scrolling_state,
+                    scrolling_shell,
+                ))
+                .windowless(),
+                args,
+            );
+            let tree_text = std::fs::read_to_string(&tree).unwrap();
+            assert!(
+                tree_text.contains("Copy Column Name"),
+                "native secondary event opened menu"
+            );
+            assert!(tree_text.contains("column_11"));
+            assert!(
+                tree_text.contains("synthetic-row-40"),
+                "vertical wheel moved body"
+            );
+            let bytes = std::fs::read(png).unwrap();
+            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        }
+        eprintln!("Synthetic scroll/menu artifacts: {}", output.display());
     }
 
     #[test]
