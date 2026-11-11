@@ -1,25 +1,77 @@
 //! Bounded keyboard navigation for the mounted table sidebar.
 use crate::{choose_table, State};
 use rune::{Key, KeyEvent, Tx};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// Recent table ownership follows the Swift `recentTablesByContext` model:
 /// three table names per profile/database, with a hard cap on retained contexts.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub(super) struct RecentContextHistory {
     contexts: Vec<RecentContext>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct RecentContext {
+    #[serde(rename = "profileID")]
     profile_id: String,
     database_name: String,
     table_names: Vec<String>,
 }
 
+#[derive(Deserialize, Serialize)]
+struct Snapshot {
+    entries: Vec<RecentContext>,
+}
+
+const MAX_JSON_BYTES: usize = 64 * 1024;
+const MAX_PERSISTED_CONTEXTS: usize = 64;
+
 impl RecentContextHistory {
     const MAX_CONTEXTS: usize = 128;
     const MAX_TABLES_PER_CONTEXT: usize = 3;
+
+    pub(super) fn decode(json: Option<&str>) -> Option<Self> {
+        let json = json?;
+        if json.len() > MAX_JSON_BYTES {
+            return None;
+        }
+        let snapshot: Snapshot = serde_json::from_str(json).ok()?;
+        let mut contexts = Vec::new();
+        let mut seen = HashSet::new();
+        for mut context in snapshot.entries.into_iter().take(MAX_PERSISTED_CONTEXTS) {
+            if !seen.insert((context.profile_id.clone(), context.database_name.clone())) {
+                continue;
+            }
+            let mut names = HashSet::new();
+            context
+                .table_names
+                .retain(|name| names.insert(name.clone()));
+            context.table_names.truncate(Self::MAX_TABLES_PER_CONTEXT);
+            contexts.push(context);
+        }
+        Some(Self { contexts })
+    }
+
+    fn encode(&self) -> Option<String> {
+        let mut snapshot = Snapshot {
+            entries: self
+                .contexts
+                .iter()
+                .take(MAX_PERSISTED_CONTEXTS)
+                .cloned()
+                .collect(),
+        };
+        loop {
+            let json = serde_json::to_string(&snapshot).ok()?;
+            if json.len() <= MAX_JSON_BYTES {
+                return Some(json);
+            }
+            snapshot.entries.pop()?;
+        }
+    }
 
     fn names(&self, profile_id: &str, database_name: &str) -> &[String] {
         self.contexts
@@ -30,7 +82,13 @@ impl RecentContextHistory {
             .map_or(&[], |context| context.table_names.as_slice())
     }
 
-    fn record(&mut self, profile_id: &str, database_name: &str, table_name: &str) {
+    fn record(
+        &mut self,
+        profile_id: &str,
+        database_name: &str,
+        table_name: &str,
+        catalog: Option<&[String]>,
+    ) {
         let index = self.contexts.iter().position(|context| {
             context.profile_id == profile_id && context.database_name == database_name
         });
@@ -41,7 +99,9 @@ impl RecentContextHistory {
                 database_name: database_name.to_owned(),
                 table_names: Vec::new(),
             });
-        context.table_names.retain(|name| name != table_name);
+        context.table_names.retain(|name| {
+            name != table_name && catalog.is_none_or(|tables| tables.contains(name))
+        });
         context.table_names.insert(0, table_name.to_owned());
         context.table_names.truncate(Self::MAX_TABLES_PER_CONTEXT);
         self.contexts.insert(0, context);
@@ -54,8 +114,78 @@ impl RecentContextHistory {
     }
 }
 
+type SaveJob = Box<dyn FnOnce() + Send>;
+#[derive(Default)]
+struct SaveState {
+    pending: Option<SaveJob>,
+    running: bool,
+}
+#[derive(Default)]
+struct Writer {
+    state: Mutex<SaveState>,
+    idle: Condvar,
+}
+impl Writer {
+    fn schedule(self: &Arc<Self>, job: SaveJob) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending = Some(job);
+        if !state.running {
+            state.running = true;
+            let writer = Arc::clone(self);
+            std::thread::spawn(move || writer.run());
+        }
+    }
+    fn run(&self) {
+        loop {
+            let job = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match state.pending.take() {
+                    Some(job) => job,
+                    None => {
+                        state.running = false;
+                        self.idle.notify_all();
+                        return;
+                    }
+                }
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        }
+    }
+    fn flush(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.running {
+            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+fn writer() -> &'static Arc<Writer> {
+    static WRITER: OnceLock<Arc<Writer>> = OnceLock::new();
+    WRITER.get_or_init(|| Arc::new(Writer::default()))
+}
+pub(super) fn flush() {
+    writer().flush();
+}
+
 pub(super) fn record_visit(state: &mut State, profile: &str, database: &str, table: &str) {
-    state.recent_table_history.record(profile, database, table);
+    let previous = state.recent_table_history.clone();
+    let catalog = (state.profile.as_deref() == Some(profile)
+        && state.database.as_deref() == Some(database))
+    .then_some(state.tables.as_slice());
+    state
+        .recent_table_history
+        .record(profile, database, table, catalog);
+    if state.recent_table_history != previous {
+        state.recent_table_history_revision = state.recent_table_history_revision.wrapping_add(1);
+        if let Some(engine) = state.engine.clone() {
+            let snapshot = state.recent_table_history.clone();
+            writer().schedule(Box::new(move || {
+                if let Some(json) = snapshot.encode() {
+                    let _ =
+                        engine.write_app_setting(crate::settings::keys::RECENT_TABLES.into(), json);
+                }
+            }));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -66,12 +196,12 @@ mod tests {
     fn context_recents_survive_other_database_churn_and_stay_bounded() {
         let mut history = RecentContextHistory::default();
         for table in ["a_new", "a_middle", "a_old"] {
-            history.record("profile-a", "database-a", table);
+            history.record("profile-a", "database-a", table, None);
         }
         for context in 0..100 {
             let database = format!("database-{context}");
             for index in 0..8 {
-                history.record("profile-b", &database, &format!("table-{index}"));
+                history.record("profile-b", &database, &format!("table-{index}"), None);
             }
         }
         assert_eq!(
@@ -90,10 +220,75 @@ mod tests {
     }
 
     #[test]
+    fn swift_snapshot_decoding_is_bounded_and_rejects_malformed_input() {
+        assert!(RecentContextHistory::decode(Some("not json")).is_none());
+        assert!(RecentContextHistory::decode(Some(&" ".repeat(MAX_JSON_BYTES + 1))).is_none());
+        assert!(RecentContextHistory::decode(Some(r#"{"entries":[{}]}"#)).is_none());
+        let entry = r#"{"profileID":"p","databaseName":"d","tableNames":["a","a","b","c","d"]}"#;
+        let json = format!("{{\"entries\":[{entry},{entry}]}}");
+        let history = RecentContextHistory::decode(Some(&json)).unwrap();
+        assert_eq!(history.names("p", "d"), ["a", "b", "c"]);
+        assert_eq!(history.contexts.len(), 1);
+        let entries = (0..100)
+            .map(|i| format!(r#"{{"profileID":"p","databaseName":"d{i}","tableNames":[]}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!("{{\"entries\":[{entries}]}}");
+        assert_eq!(
+            RecentContextHistory::decode(Some(&json))
+                .unwrap()
+                .contexts
+                .len(),
+            64
+        );
+    }
+
+    #[test]
+    fn swift_snapshot_survives_real_sqlite_reopen() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "mydbms-recent-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("state.sqlite").to_string_lossy().into_owned();
+        let engine = crate::ExplorerEngine::open(path.clone()).unwrap();
+        let mut history = RecentContextHistory::default();
+        history.record("profile", "tenant", "old", None);
+        history.record("profile", "tenant", "new", None);
+        engine
+            .write_app_setting(
+                crate::settings::keys::RECENT_TABLES.into(),
+                history.encode().unwrap(),
+            )
+            .unwrap();
+        drop(engine);
+        let engine = crate::ExplorerEngine::open(path).unwrap();
+        let json = engine
+            .read_app_setting(crate::settings::keys::RECENT_TABLES.into())
+            .unwrap();
+        let loaded = RecentContextHistory::decode(json.as_deref()).unwrap();
+        assert_eq!(loaded.names("profile", "tenant"), ["new", "old"]);
+        drop(engine);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn record_prunes_missing_catalog_names_and_promotes_existing_names() {
+        let mut history = RecentContextHistory::default();
+        history.record("p", "d", "gone", None);
+        history.record("p", "d", "kept", None);
+        history.record("p", "d", "new", Some(&["kept".into(), "new".into()]));
+        assert_eq!(history.names("p", "d"), ["new", "kept"]);
+    }
+
+    #[test]
     fn profile_cleanup_removes_all_owned_contexts() {
         let mut history = RecentContextHistory::default();
-        history.record("deleted", "one", "first");
-        history.record("kept", "two", "second");
+        history.record("deleted", "one", "first", None);
+        history.record("kept", "two", "second", None);
         history.retain_profiles(&HashSet::from(["kept".to_owned()]));
         assert!(history.names("deleted", "one").is_empty());
         assert_eq!(history.names("kept", "two"), ["second"]);

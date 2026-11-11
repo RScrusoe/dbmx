@@ -115,3 +115,24 @@ Verified on 2026-08-13:
 - Apple Silicon (`arm64`), macOS 26.6
 - Xcode 26.6 (build 17F113), Apple Swift 6.3.3
 - Rust 1.97.1 and Cargo 1.97.1
+
+## Running Swift main alongside Rune migration
+
+The working Swift app and experimental Rune app have separate bundles. While
+working on `rune-migration`, reopen the already-built Swift app without rebuilding:
+
+```sh
+open "/Users/developer/workspace/my/my_dbms/.build/MyDBMS.app"
+```
+
+Use `make reopen-rune` to rebuild and launch Rune, or `make open-rune` to open its
+existing build. These commands target only `MyDBMS Rune.app` and never close the
+Swift app. Do not run `make reopen` on the migration branch: it rebuilds the Swift
+bundle from that branch. To rebuild Swift main, first switch to `main`, then run
+`make reopen`.
+
+Rune uses `~/Library/Application Support/MyDBMS Rune/state.sqlite`, its own
+`dev.mydbms.rune` accent preferences, and `~/Library/Logs/MyDBMS Rune` snapshots.
+It does not import or modify the main app's profiles, settings, or saved sessions.
+Synthetic fixtures and disposable integration databases remain the migration
+verification sources.

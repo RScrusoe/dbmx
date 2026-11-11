@@ -82,7 +82,7 @@ pub trait TabsViewHost: 'static {
 
 /// Build a compact, horizontally scrolling tab strip. Append `overlays` to the
 /// host's root after this element, following the pattern used by Rune menu views.
-pub fn view<H: TabsViewHost>(host: &H, _: &mut Cx<H>, kit: &Kit, overlays: &mut Vec<El>) -> El {
+pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut Vec<El>) -> El {
     let items = host.tabs_view_items();
     let active_id = host.tabs_view_active_id().to_owned();
     let accent = host.tabs_view_accent();
@@ -246,6 +246,8 @@ pub fn view<H: TabsViewHost>(host: &H, _: &mut Cx<H>, kit: &Kit, overlays: &mut 
 
     let mut strip = row()
         .key("context-tab-strip")
+        // Keep this outside the scroller so tabs never slide under native controls.
+        .pl(cx.titlebar_inset())
         .w_full()
         .h(TAB_HEIGHT + 8.0)
         .min_w(0.0)
@@ -442,6 +444,49 @@ mod tests {
         }
         root
     }
+    #[test]
+    fn runtime_tabs_clear_native_controls_and_follow_fullscreen_inset() {
+        use rune::{Env, Runtime};
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let host = Host {
+                items: vec![TabPresentation::new("one", "New tab", true)],
+                active: "one".into(),
+                add_ok: true,
+                ..Host::default()
+            };
+            let mut runtime = Runtime::new(host, runtime_view, size, Env::new(true, 1.0));
+            runtime.set_titlebar_inset(88.0);
+            runtime.frame(0.0);
+            for key in [
+                "context-tab-one",
+                "add-context-tab",
+                "context-tab-strip-scroll",
+            ] {
+                let elements = runtime.elements();
+                let item = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap();
+                assert!(
+                    item.rect[0] >= 88.0,
+                    "{key} overlaps native controls: {:?}",
+                    item.rect
+                );
+            }
+            runtime.set_titlebar_inset(0.0);
+            runtime.frame(0.1);
+            let elements = runtime.elements();
+            let tab = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("context-tab-one"))
+                .unwrap();
+            assert!(
+                tab.rect[0] < 88.0,
+                "fullscreen should release reserved space"
+            );
+        }
+    }
+
     #[test]
     fn runtime_strip_renders_bounded_labels_add_and_context_menu() {
         use rune::{Env, Runtime};

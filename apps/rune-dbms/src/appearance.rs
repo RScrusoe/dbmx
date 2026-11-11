@@ -12,14 +12,13 @@ use rune_kit::Kit;
 /// Existing SwiftUI preference key. Empty and missing values mean reset to the built-in teal.
 pub const ACCENT_DEFAULTS_KEY: &str = "mydbms.accentColorHex";
 pub const DEFAULT_ACCENT_HEX: &str = "#0A7082";
-/// The Swift app bundle identifier owns the existing `@AppStorage` value.
-/// Rune has a different bundle identifier, so it deliberately opens this domain.
-pub const SWIFT_PREFERENCE_DOMAIN: &str = "dev.mydbms.prototype";
+/// Rune's preferences are separate from the production Swift application's domain.
+pub const RUNE_PREFERENCE_DOMAIN: &str = "dev.mydbms.rune";
 
 /// Storage boundary for the app-local accent preference.
 ///
-/// The macOS adapter uses Core Foundation's app-domain preferences API for the Swift app's
-/// existing UserDefaults domain. Tests and non-native callers inject an in-memory implementation.
+/// The macOS adapter uses Core Foundation's app-domain preferences API for Rune's
+/// UserDefaults domain. Tests and non-native callers inject an in-memory implementation.
 /// Values are plain hex strings, never profile data.
 pub trait AccentPreferenceStore {
     fn get_string(&self, key: &str) -> Option<String>;
@@ -54,32 +53,51 @@ impl<D: UserDefaultsAccess> AccentPreferenceStore for UserDefaultsAccentStore<D>
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub trait AppDomainPreferences {
+    fn string_for_key(&self, domain: &str, key: &str) -> Option<String>;
+    fn set_string_for_key(&self, domain: &str, key: &str, value: &str);
+}
+
+/// Bind every native read and write to Rune's own preferences domain.
+#[cfg(any(target_os = "macos", test))]
+pub struct RuneDomainDefaults<D>(D);
+
+#[cfg(any(target_os = "macos", test))]
+impl<D: AppDomainPreferences> UserDefaultsAccess for RuneDomainDefaults<D> {
+    fn string_for_key(&self, key: &str) -> Option<String> {
+        self.0.string_for_key(RUNE_PREFERENCE_DOMAIN, key)
+    }
+
+    fn set_string_for_key(&self, key: &str, value: &str) {
+        self.0
+            .set_string_for_key(RUNE_PREFERENCE_DOMAIN, key, value);
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod native_defaults {
-    use super::{UserDefaultsAccess, SWIFT_PREFERENCE_DOMAIN};
+    use super::AppDomainPreferences;
     use objc2_core_foundation::{
         CFPreferencesAppSynchronize, CFPreferencesCopyAppValue, CFPreferencesSetAppValue, CFString,
     };
 
-    /// Native app-domain preferences view of the original Swift app's bundle domain.
+    /// Core Foundation backend for app-domain preferences.
     #[derive(Default)]
     pub struct FoundationUserDefaults;
 
-    impl UserDefaultsAccess for FoundationUserDefaults {
-        fn string_for_key(&self, key: &str) -> Option<String> {
-            CFPreferencesCopyAppValue(
-                &CFString::from_str(key),
-                &CFString::from_str(SWIFT_PREFERENCE_DOMAIN),
-            )?
-            .downcast::<CFString>()
-            .ok()
-            .map(|value| value.to_string())
+    impl AppDomainPreferences for FoundationUserDefaults {
+        fn string_for_key(&self, domain: &str, key: &str) -> Option<String> {
+            CFPreferencesCopyAppValue(&CFString::from_str(key), &CFString::from_str(domain))?
+                .downcast::<CFString>()
+                .ok()
+                .map(|value| value.to_string())
         }
 
-        fn set_string_for_key(&self, key: &str, value: &str) {
+        fn set_string_for_key(&self, domain: &str, key: &str, value: &str) {
             let key = CFString::from_str(key);
             let value = CFString::from_str(value);
-            let domain = CFString::from_str(SWIFT_PREFERENCE_DOMAIN);
+            let domain = CFString::from_str(domain);
             unsafe { CFPreferencesSetAppValue(&key, Some(&value), &domain) };
             CFPreferencesAppSynchronize(&domain);
         }
@@ -88,12 +106,12 @@ mod native_defaults {
 
 #[cfg(target_os = "macos")]
 pub type NativeAccentPreferenceStore =
-    UserDefaultsAccentStore<native_defaults::FoundationUserDefaults>;
+    UserDefaultsAccentStore<RuneDomainDefaults<native_defaults::FoundationUserDefaults>>;
 
 #[cfg(target_os = "macos")]
 impl Default for NativeAccentPreferenceStore {
     fn default() -> Self {
-        Self::new(native_defaults::FoundationUserDefaults::default())
+        Self::new(RuneDomainDefaults(native_defaults::FoundationUserDefaults))
     }
 }
 
@@ -259,6 +277,49 @@ mod tests {
         fn set_string_for_key(&self, key: &str, value: &str) {
             self.0.borrow_mut().insert(key.into(), value.into());
         }
+    }
+
+    #[derive(Default, Clone)]
+    struct FakeDomainDefaults(std::rc::Rc<std::cell::RefCell<HashMap<(String, String), String>>>);
+
+    impl AppDomainPreferences for FakeDomainDefaults {
+        fn string_for_key(&self, domain: &str, key: &str) -> Option<String> {
+            self.0.borrow().get(&(domain.into(), key.into())).cloned()
+        }
+
+        fn set_string_for_key(&self, domain: &str, key: &str, value: &str) {
+            self.0
+                .borrow_mut()
+                .insert((domain.into(), key.into()), value.into());
+        }
+    }
+
+    #[test]
+    fn native_domain_adapter_never_reads_or_writes_swift_preferences() {
+        let backend = FakeDomainDefaults::default();
+        let swift_domain = "dev.mydbms.prototype";
+        backend.set_string_for_key(swift_domain, ACCENT_DEFAULTS_KEY, "#112233");
+        let mut preferences = AccentPreferences::new(UserDefaultsAccentStore::new(
+            RuneDomainDefaults(backend.clone()),
+        ));
+        assert_eq!(RUNE_PREFERENCE_DOMAIN, "dev.mydbms.rune");
+        assert_eq!(preferences.stored_hex(), None);
+        assert!(preferences.set_hex("#abcdef"));
+        assert_eq!(preferences.stored_hex().as_deref(), Some("#ABCDEF"));
+        preferences.reset();
+        assert_eq!(preferences.stored_hex().as_deref(), Some(""));
+        assert_eq!(
+            backend
+                .string_for_key(swift_domain, ACCENT_DEFAULTS_KEY)
+                .as_deref(),
+            Some("#112233")
+        );
+        assert_eq!(
+            backend
+                .string_for_key(RUNE_PREFERENCE_DOMAIN, ACCENT_DEFAULTS_KEY)
+                .as_deref(),
+            Some("")
+        );
     }
 
     #[test]

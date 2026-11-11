@@ -1,8 +1,10 @@
 # MyDBMS Rune application
 
 This is the production UI migration target, separate from the existing Swift app.
-It opens the same private application state with `my-dbms-ffi::ExplorerEngine`;
-it does not seed or substitute fixture data. The Swift application remains the
+It opens its own private application state at
+`~/Library/Application Support/MyDBMS Rune/state.sqlite` through
+`my-dbms-ffi::ExplorerEngine`. Main profiles are not imported automatically;
+synthetic data is used only by explicit test fixtures. The Swift application remains the
 behavior and regression baseline until every feature slice has parity.
 
 ## Current runnable slice

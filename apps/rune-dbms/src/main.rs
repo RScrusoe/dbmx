@@ -1,6 +1,8 @@
 mod browse;
 mod browse_presentation_host;
 mod browse_refresh_host;
+#[cfg(test)]
+mod cache_acceptance_tests;
 mod cell_editor;
 mod cell_editor_view;
 mod cell_filter_actions;
@@ -25,6 +27,8 @@ mod export_host;
 mod filter_editor;
 mod filter_editor_view;
 mod filter_host;
+#[cfg(test)]
+mod inspector_acceptance_tests;
 mod inspector_dispatch;
 mod local_page_sort;
 mod navigation_host;
@@ -122,6 +126,7 @@ struct State {
     profiles: Vec<my_dbms_ffi::ConnectionProfileRecord>,
     quick_connects: Vec<RecentQuickConnectRecord>,
     recent_table_history: table_sidebar_navigation::RecentContextHistory,
+    recent_table_history_revision: u64,
     quick_connects_loaded: bool,
     quick_connect_error: Option<String>,
     quick_connect_pending: Option<RecentQuickConnectRecord>,
@@ -1035,7 +1040,7 @@ fn initial_state() -> State {
     state
 }
 
-fn start(handle: rune::AppHandle<State>, startup_generation: u64) {
+fn start(handle: rune::AppHandle<State>, startup_generation: u64, recent_revision: u64) {
     std::thread::spawn(move || {
         // Filter Apply only reads cached rules; filesystem access belongs here.
         timestamp_host::preload_local_zone();
@@ -1054,6 +1059,13 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64) {
                 .read_app_setting(settings::keys::STARTUP_MODE.to_owned())
                 .ok()
                 .flatten();
+            let recent_tables = table_sidebar_navigation::RecentContextHistory::decode(
+                engine
+                    .read_app_setting(settings::keys::RECENT_TABLES.to_owned())
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+            );
             let saved_json = engine
                 .read_app_setting(settings::keys::SAVED_SESSION.to_owned())
                 .ok()
@@ -1081,6 +1093,7 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64) {
                 quick_connects,
                 saved_session,
                 timestamp_mode,
+                recent_tables,
             )
         });
         handle.update(move |state, _| {
@@ -1088,7 +1101,21 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64) {
                 return;
             }
             match result {
-                Ok((engine, profiles, quick_connects, saved_session, timestamp_mode)) => {
+                Ok((
+                    engine,
+                    profiles,
+                    quick_connects,
+                    saved_session,
+                    timestamp_mode,
+                    recent_tables,
+                )) => {
+                    if recent_revision == 0
+                        && state.recent_table_history_revision == recent_revision
+                    {
+                        if let Some(history) = recent_tables {
+                            state.recent_table_history = history;
+                        }
+                    }
                     state.status = format!(
                         "{} profile{}",
                         profiles.len(),
@@ -1150,7 +1177,7 @@ fn retry_startup(state: &mut State) {
         state.quick_connect_error = None;
         state.quick_connects_loaded = false;
         let generation = state.startup_generation;
-        start(handle, generation);
+        start(handle, generation, state.recent_table_history_revision);
     }
 }
 
@@ -1634,142 +1661,182 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
             });
             let timestamp_handle = handle.clone();
             handle.update(move |s, _| {
-                if page_completion_is_current(
+                complete_table_page(
                     s,
-                    &profile,
-                    &database,
-                    &table,
-                    &tab_id,
-                    &session_id,
-                    generation,
-                ) {
-                    match result {
-                        Ok((
-                            prepared,
-                            has_primary_key,
-                            has_more,
-                            row_count,
-                            page_offset,
-                            prepared_diff,
-                        )) => {
-                            navigation_host::page_installed(
-                                s, &tab_id, &profile, &database, &table,
-                            );
-                            let same_table = s.grid_key.as_deref() == Some(key.as_str());
-                            install_grid_page(
-                                &mut s.grid,
-                                &key,
-                                same_table,
-                                prepared,
-                                has_primary_key,
-                            );
-                            s.grid.set_local_sort_enabled(s.browse.local_sort_enabled);
-                            if let Some(local_sort) = &s.browse.local_sort {
-                                let direction = match local_sort.direction {
-                                    TableSortDirection::Ascending => SortDir::Ascending,
-                                    TableSortDirection::Descending => SortDir::Descending,
-                                };
-                                schedule_local_sort(s, &local_sort.column.clone(), direction);
-                            }
-                            if let Some((page, compared_to, visible)) = prepared_diff {
-                                install_browse_diff_prepared(
-                                    s,
-                                    presentation_key.clone(),
-                                    page,
-                                    compared_to,
-                                    visible,
-                                );
-                            }
-                            if !same_table {
-                                for (index, column) in s.grid.column_metadata().iter().enumerate() {
-                                    if let Some(width) = s
-                                        .browse
-                                        .widths
-                                        .iter()
-                                        .find(|(name, _)| name == &column.name)
-                                        .map(|(_, width)| *width)
-                                    {
-                                        if let Some(id) =
-                                            s.grid.column_identity_at(index).map(str::to_owned)
-                                        {
-                                            s.grid.table_state_mut().set_column_width(id, width);
-                                        }
-                                    }
-                                }
-                                if let Some(selected) = &s.browse.selected_row {
-                                    if (0..s.grid.row_count()).any(|index| {
-                                        s.grid.row_identity_at(index) == Some(selected.as_str())
-                                    }) {
-                                        s.grid.table_state_mut().select(selected.clone());
-                                    }
-                                }
-                            }
-                            s.grid.set_find_query(s.grid_find_text.text.clone());
-                            s.grid_key = Some(key.clone());
-                            if s.filter_editor_key.as_deref() != Some(key.as_str()) {
-                                let columns = s.grid.column_metadata();
-                                s.filter_editor.restore(
-                                    &columns,
-                                    &s.browse.filters,
-                                    &s.browse.filter_draft,
-                                );
-                                s.filter_editor_key = Some(key.clone());
-                            }
-                            s.has_page = true;
-                            s.grid_has_more = has_more;
-                            s.browse.offset = page_offset;
-                            s.current_view_sql_generation =
-                                s.current_view_sql_generation.wrapping_add(1);
-                            s.displayed_browse_request = Some(DisplayedBrowseRequest {
-                                context: SelectedExportContext::capture(s),
-                                input: TableBrowseInput {
-                                    offset: page_offset,
-                                    ..displayed_request
-                                },
-                            });
-                            s.status = if row_count == 0 {
-                                "No rows on this page".into()
-                            } else {
-                                format!(
-                                    "Rows {}–{} loaded",
-                                    page_offset + 1,
-                                    page_offset + u64::from(row_count)
-                                )
-                            };
-                            s.loading = false;
-                            navigation_host::apply_pending_scratchpad_return(
-                                s,
-                                &tab_id,
-                                &session_id,
-                                &profile,
-                                &database,
-                                &table,
-                                generation,
-                            );
-                            if take_pending_recent_visit(s, &profile, &database, &table) {
-                                startup_host::record_recent_visited_table(
-                                    s, &profile, &database, &table,
-                                );
-                            }
-                            browse_refresh_host::install_estimate(s);
-                            queue_timestamp_reformat(s, timestamp_handle.clone());
-                        }
-                        Err(e) => {
-                            navigation_host::page_failed(s, &tab_id, &profile, &database, &table);
-                            take_pending_recent_visit(s, &profile, &database, &table);
-                            s.status = "Browse failed".into();
-                            s.error = Some(e);
-                            s.loading = false;
-                        }
-                    }
-                    s.browse_refresh.complete_current();
-                }
+                    PageCompletion {
+                        profile,
+                        database,
+                        table,
+                        tab_id,
+                        session_id,
+                        generation,
+                        key,
+                        presentation_key,
+                        displayed_request,
+                        result,
+                        timestamp_handle,
+                    },
+                );
             });
         });
     } else {
         s.loading = false;
         s.status = "Engine unavailable".into();
         navigation_host::page_failed(s, &tab_id, &profile, &database, &table);
+        s.browse_refresh.complete_current();
+    }
+}
+
+type PreparedBrowseDiff = (
+    Arc<snapshot_diff::DiffPage>,
+    Option<Arc<snapshot_diff::DiffPage>>,
+    Option<Arc<snapshot_diff::SnapshotDiff>>,
+);
+type PageResult = Result<
+    (
+        grid::PreparedGridPage,
+        bool,
+        bool,
+        u32,
+        u64,
+        Option<PreparedBrowseDiff>,
+    ),
+    String,
+>;
+
+struct PageCompletion {
+    profile: String,
+    database: String,
+    table: String,
+    tab_id: String,
+    session_id: String,
+    generation: u64,
+    key: String,
+    presentation_key: String,
+    displayed_request: TableBrowseInput,
+    result: PageResult,
+    timestamp_handle: rune::AppHandle<State>,
+}
+
+fn complete_table_page(s: &mut State, completion: PageCompletion) {
+    let PageCompletion {
+        profile,
+        database,
+        table,
+        tab_id,
+        session_id,
+        generation,
+        key,
+        presentation_key,
+        displayed_request,
+        result,
+        timestamp_handle,
+    } = completion;
+    if page_completion_is_current(
+        s,
+        &profile,
+        &database,
+        &table,
+        &tab_id,
+        &session_id,
+        generation,
+    ) {
+        match result {
+            Ok((prepared, has_primary_key, has_more, row_count, page_offset, prepared_diff)) => {
+                navigation_host::page_installed(s, &tab_id, &profile, &database, &table);
+                let same_table = s.grid_key.as_deref() == Some(key.as_str());
+                install_grid_page(&mut s.grid, &key, same_table, prepared, has_primary_key);
+                s.grid.set_local_sort_enabled(s.browse.local_sort_enabled);
+                if let Some(local_sort) = &s.browse.local_sort {
+                    let direction = match local_sort.direction {
+                        TableSortDirection::Ascending => SortDir::Ascending,
+                        TableSortDirection::Descending => SortDir::Descending,
+                    };
+                    schedule_local_sort(s, &local_sort.column.clone(), direction);
+                }
+                if let Some((page, compared_to, visible)) = prepared_diff {
+                    install_browse_diff_prepared(
+                        s,
+                        presentation_key.clone(),
+                        page,
+                        compared_to,
+                        visible,
+                    );
+                }
+                if !same_table {
+                    for (index, column) in s.grid.column_metadata().iter().enumerate() {
+                        if let Some(width) = s
+                            .browse
+                            .widths
+                            .iter()
+                            .find(|(name, _)| name == &column.name)
+                            .map(|(_, width)| *width)
+                        {
+                            if let Some(id) = s.grid.column_identity_at(index).map(str::to_owned) {
+                                s.grid.table_state_mut().set_column_width(id, width);
+                            }
+                        }
+                    }
+                    if let Some(selected) = &s.browse.selected_row {
+                        if (0..s.grid.row_count())
+                            .any(|index| s.grid.row_identity_at(index) == Some(selected.as_str()))
+                        {
+                            s.grid.table_state_mut().select(selected.clone());
+                        }
+                    }
+                }
+                s.grid.set_find_query(s.grid_find_text.text.clone());
+                s.grid_key = Some(key.clone());
+                if s.filter_editor_key.as_deref() != Some(key.as_str()) {
+                    let columns = s.grid.column_metadata();
+                    s.filter_editor
+                        .restore(&columns, &s.browse.filters, &s.browse.filter_draft);
+                    s.filter_editor_key = Some(key.clone());
+                }
+                s.has_page = true;
+                s.grid_has_more = has_more;
+                s.browse.offset = page_offset;
+                s.current_view_sql_generation = s.current_view_sql_generation.wrapping_add(1);
+                s.displayed_browse_request = Some(DisplayedBrowseRequest {
+                    context: SelectedExportContext::capture(s),
+                    input: TableBrowseInput {
+                        offset: page_offset,
+                        ..displayed_request
+                    },
+                });
+                s.status = if row_count == 0 {
+                    "No rows on this page".into()
+                } else {
+                    format!(
+                        "Rows {}–{} loaded",
+                        page_offset + 1,
+                        page_offset + u64::from(row_count)
+                    )
+                };
+                s.loading = false;
+                navigation_host::apply_pending_scratchpad_return(
+                    s,
+                    &tab_id,
+                    &session_id,
+                    &profile,
+                    &database,
+                    &table,
+                    generation,
+                );
+                if take_pending_recent_visit(s, &profile, &database, &table) {
+                    startup_host::record_recent_visited_table(s, &profile, &database, &table);
+                }
+                browse_refresh_host::install_estimate(s);
+                queue_timestamp_reformat(s, timestamp_handle.clone());
+            }
+            Err(e) => {
+                navigation_host::page_failed(s, &tab_id, &profile, &database, &table);
+                take_pending_recent_visit(s, &profile, &database, &table);
+                s.status = "Browse failed".into();
+                s.error = Some(e);
+                s.loading = false;
+            }
+        }
         s.browse_refresh.complete_current();
     }
 }
@@ -4185,11 +4252,12 @@ fn main() {
         }
     });
     if !rune::tooling::is_headless() {
-        start(app.handle(), 1);
+        start(app.handle(), 1, 0);
     }
     app.run();
     settings_save_host::flush_settings_save();
     tabs_host::flush_session_save();
+    table_sidebar_navigation::flush();
 }
 
 fn shell_poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
@@ -7447,6 +7515,72 @@ mod tests {
         assert!(!content.contains("invoice.created"));
         assert_eq!(runtime.state.status, "Destination tab status");
         assert!(runtime.state.error.is_none());
+    }
+
+    #[test]
+    fn mounted_selected_export_cancelled_save_does_not_write_or_change_browse_state() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let selected = state.grid.row_identity_at(1).unwrap().to_owned();
+        state.grid.table_state_mut().select(selected);
+        let page_generation = state.page_generation;
+        let row_count = state.grid.row_count();
+        let selection = state.grid.selected_row_indices();
+
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
+        click_element(&mut runtime, "browse-export-open");
+        click_element(&mut runtime, "export-save-csv");
+        assert!(runtime.file_dialog().is_some());
+
+        runtime.resolve_file_dialog(None).unwrap();
+        runtime.frame(1.0 / 60.0);
+
+        assert!(runtime.file_dialog().is_none());
+        assert!(runtime.state.error.is_none());
+        assert_ne!(runtime.state.status, "Selected rows exported");
+        assert_eq!(runtime.state.page_generation, page_generation);
+        assert_eq!(runtime.state.grid.row_count(), row_count);
+        assert_eq!(runtime.state.grid.selected_row_indices(), selection);
+    }
+
+    #[test]
+    fn mounted_selected_export_write_failure_is_reported_without_changing_browse_state() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let selected = state.grid.row_identity_at(1).unwrap().to_owned();
+        state.grid.table_state_mut().select(selected);
+        let page_generation = state.page_generation;
+        let row_count = state.grid.row_count();
+        let selection = state.grid.selected_row_indices();
+        let missing_parent = std::env::temp_dir().join(format!(
+            "mydbms-selected-export-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = missing_parent.join("fixture_events.csv");
+        assert!(!missing_parent.exists());
+
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
+        click_element(&mut runtime, "browse-export-open");
+        click_element(&mut runtime, "export-save-csv");
+        assert!(runtime.file_dialog().is_some());
+
+        runtime.resolve_file_dialog(Some(path.clone())).unwrap();
+        runtime.frame(1.0 / 60.0);
+
+        assert!(runtime
+            .state
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Could not write export file")));
+        assert!(!missing_parent.exists());
+        assert!(!path.exists());
+        assert_eq!(runtime.state.page_generation, page_generation);
+        assert_eq!(runtime.state.grid.row_count(), row_count);
+        assert_eq!(runtime.state.grid.selected_row_indices(), selection);
     }
 
     #[test]

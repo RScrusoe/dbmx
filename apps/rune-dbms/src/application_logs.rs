@@ -7,13 +7,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SUBSYSTEM: &str = "dev.mydbms.prototype";
+pub const SUBSYSTEM: &str = "dev.mydbms.rune";
 pub const LOG_EXECUTABLE: &str = "/usr/bin/log";
 pub const MAXIMUM_SNAPSHOT_COUNT: usize = 10;
 pub const MAXIMUM_SNAPSHOT_BYTES: u64 = 25 * 1024 * 1024;
 
 pub fn command_arguments() -> Vec<OsString> {
-    [
+    let mut arguments: Vec<OsString> = [
         "show",
         "--style",
         "compact",
@@ -22,11 +22,12 @@ pub fn command_arguments() -> Vec<OsString> {
         "--last",
         "1h",
         "--predicate",
-        "subsystem == \"dev.mydbms.prototype\"",
     ]
     .into_iter()
     .map(OsString::from)
-    .collect()
+    .collect();
+    arguments.push(format!("subsystem == \"{SUBSYSTEM}\"").into());
+    arguments
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,7 +141,7 @@ impl ApplicationLogSnapshot<SystemLogFileSystem, SystemLogProcessRunner> {
     pub fn for_current_user() -> Result<Self, ApplicationLogError> {
         let home = std::env::var_os("HOME").ok_or(ApplicationLogError::Io)?;
         Ok(Self::new(
-            PathBuf::from(home).join("Library/Logs/MyDBMS"),
+            PathBuf::from(home).join("Library/Logs/MyDBMS Rune"),
             SystemLogFileSystem,
             SystemLogProcessRunner,
         ))
@@ -274,6 +275,16 @@ impl<F: LogFileSystem, P: LogProcessRunner> ApplicationLogSnapshot<F, P> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn rune_log_retention_has_a_separate_directory() {
+        let service = ApplicationLogSnapshot::for_current_user().unwrap();
+        assert!(service
+            .log_directory()
+            .ends_with("Library/Logs/MyDBMS Rune"));
+        assert!(!service.log_directory().ends_with("Library/Logs/MyDBMS"));
+    }
+
     #[derive(Clone, Default)]
     struct Fs(Arc<Mutex<Vec<PathBuf>>>);
     impl LogFileSystem for Fs {
@@ -364,7 +375,7 @@ mod tests {
         assert_eq!(LOG_EXECUTABLE, "/usr/bin/log");
         assert_eq!(s[0], "show");
         assert!(s.windows(2).any(|x| x == ["--last", "1h"]));
-        assert!(s.contains(&"subsystem == \"dev.mydbms.prototype\"".into()));
+        assert!(s.contains(&"subsystem == \"dev.mydbms.rune\"".into()));
         assert!(!s.contains(&"--process".into()));
     }
     #[test]

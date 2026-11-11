@@ -1,5 +1,5 @@
 diff --git a/crates/rune-kit/src/table.rs b/crates/rune-kit/src/table.rs
-index 13c02f1..b827358 100644
+index 13c02f1..18b5bd9 100644
 --- a/crates/rune-kit/src/table.rs
 +++ b/crates/rune-kit/src/table.rs
 @@ -192,6 +192,7 @@ pub struct TableState {
@@ -103,7 +103,7 @@ index 13c02f1..b827358 100644
          let mut cell = justify(sized(row().role("columnheader").label(c.title.clone()).sorted(sorted.map(|d| d == SortDir::Ascending)).h_full().px(style.cell_pad).center_y(), c, sizes[j]), c.align)
              .key(c.id.clone())
              .child(inner);
-+        if selected_columns.contains(&c.id) { cell = cell.fill(style.selected); }
++        if selected_columns.contains(&c.id) { cell = cell.fill(style.selected).description("Selected column for row copy and export"); }
          let id = c.id.clone();
          cell = cell.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| {
 -            if get_mut(s).laid_out.insert(id.clone(), r[2]) == Some(r[2]) { tx.live_only(); }
@@ -124,7 +124,7 @@ index 13c02f1..b827358 100644
                  let st = get_mut(s);
                  let dir = st.next_sort(&id);
                  st.set_sort(id.clone(), dir);
-@@ -797,6 +824,76 @@ fn resize_handle<S: 'static>(c: TableColumn, get_mut: fn(&mut S) -> &mut TableSt
+@@ -797,6 +824,85 @@ fn resize_handle<S: 'static>(c: TableColumn, get_mut: fn(&mut S) -> &mut TableSt
  mod tests {
      use super::*;
  
@@ -151,6 +151,13 @@ index 13c02f1..b827358 100644
 +            let find = |role, key| elements.iter().find(|e| e.role == role && e.key.as_deref() == Some(key) && !e.exiting).unwrap().fill;
 +            (find("columnheader", "name"), find("columnheader", "other"), find("gridcell", "name"), find("gridcell", "other"))
 +        };
++        fn header_description(v: &serde_json::Value, key: &str) -> Option<Option<String>> {
++            if v["role"] == "column-header" && v["key"] == key {
++                return Some(v["description"].as_str().map(str::to_owned));
++            }
++            v["children"].as_array()?.iter().find_map(|child| header_description(child, key))
++        }
++        assert_eq!(header_description(&rt.accessibility_json(), "name"), Some(None));
 +        let before = fills(&rt);
 +        assert_eq!(before.0, before.1);
 +        assert_eq!(before.2, before.3);
@@ -161,6 +168,8 @@ index 13c02f1..b827358 100644
 +        assert_ne!(after.2, after.3);
 +        assert_eq!(before.1, after.1);
 +        assert_eq!(before.3, after.3);
++        assert_eq!(header_description(&rt.accessibility_json(), "name"), Some(Some("Selected column for row copy and export".into())));
++        assert_eq!(header_description(&rt.accessibility_json(), "other"), Some(None));
 +        assert!(rt.state.table.is_selected("row-1"));
 +    }
 +

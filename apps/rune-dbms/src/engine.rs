@@ -5,7 +5,7 @@ use my_dbms_ffi::{
     BrowsePageSize, ConnectionProfileInput, ConnectionProfileRecord, ExplorerEngine,
     TableBrowseInput, TableFilterInput, TablePageRecord, TableSortInput,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub struct FfiSettingsStore {
@@ -355,6 +355,10 @@ pub fn profile_editor_action(
     }
 }
 
+fn default_state_path(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/MyDBMS Rune/state.sqlite")
+}
+
 pub fn open_default_state() -> Result<
     (
         Arc<ExplorerEngine>,
@@ -365,7 +369,7 @@ pub fn open_default_state() -> Result<
     let base = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let path = base.join("Library/Application Support/MyDBMS/state.sqlite");
+    let path = default_state_path(&base);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|_| "app state directory unavailable".to_owned())?;
@@ -785,6 +789,24 @@ esac
         assert!(
             String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "isolated child must run the test"
+        );
+    }
+}
+
+#[cfg(test)]
+mod default_state_path_tests {
+    use super::*;
+
+    #[test]
+    fn rune_state_is_separate_from_swift_state() {
+        let home = Path::new("/synthetic home");
+        assert_eq!(
+            default_state_path(home),
+            home.join("Library/Application Support/MyDBMS Rune/state.sqlite")
+        );
+        assert_ne!(
+            default_state_path(home),
+            home.join("Library/Application Support/MyDBMS/state.sqlite")
         );
     }
 }
