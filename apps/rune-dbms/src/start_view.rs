@@ -608,14 +608,32 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
         .map(str::to_owned)
         .collect();
     if !recent.is_empty() {
-        list = list.child(text("Recent").font(k.ty.ui_medium).color(k.c.text_muted));
+        list = list.child(
+            row()
+                .key("table-section-recent")
+                .h(28.0)
+                .px(8.0)
+                .center_y()
+                .child(
+                    text(format!("RECENT  {}", recent.len()))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                ),
+        );
     }
     for (index, name) in recent.iter().chain(all.iter()).enumerate() {
-        if !recent.is_empty() && index == recent.len() {
+        if index == recent.len() {
             list = list.child(
-                text("All Tables")
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_muted),
+                row()
+                    .key("table-section-all")
+                    .h(28.0)
+                    .px(8.0)
+                    .center_y()
+                    .child(
+                        text(format!("ALL TABLES  {}", all.len()))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    ),
             );
         }
         let target = name.to_owned();
@@ -628,6 +646,7 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
             name.to_owned()
         };
         let row = SidebarRow::new(label)
+            .icon(&rune_theme_opencode::icons::FILETREE)
             .selected(s.table.as_deref() == Some(name))
             .select_only()
             .on_select(move |s: &mut State, tx| {
@@ -658,9 +677,12 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
     }
     if !recent.is_empty() && all.is_empty() {
         list = list.child(
-            text("All Tables")
-                .font(k.ty.ui_medium)
-                .color(k.c.text_muted),
+            row()
+                .key("table-section-all")
+                .h(28.0)
+                .px(8.0)
+                .center_y()
+                .child(text("ALL TABLES  0").font(k.ty.small).color(k.c.text_muted)),
         );
     }
     col()
@@ -668,17 +690,46 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
         .gap(8.0)
         .padding(10.0)
         .child(
-            Button::new("Connections")
+            Button::new("‹  Connections")
                 .variant(ButtonVariant::Ghost)
                 .on_press(return_to_connections)
                 .build(k)
                 .key("back-to-connections"),
         )
         .child(
-            text(s.database.as_deref().unwrap_or("Database"))
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base)
-                .truncate(),
+            col()
+                .key("table-context")
+                .w_full()
+                .padding(10.0)
+                .gap(4.0)
+                .radius(6.0)
+                .fill(k.c.layer_01)
+                .child(text("CONNECTION").font(k.ty.small).color(k.c.text_muted))
+                .child(
+                    text(
+                        s.profile
+                            .as_ref()
+                            .and_then(|id| s.profiles.iter().find(|p| &p.id == id))
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("Connection"),
+                    )
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .truncate(),
+                )
+                .child(
+                    text(s.database.as_deref().unwrap_or("Database"))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .truncate(),
+                ),
+        )
+        .child(
+            col()
+                .key("table-context-divider")
+                .w_full()
+                .h(1.0)
+                .fill(k.c.border_muted),
         )
         .child(
             TextInput::new(&s.table_search)
@@ -1297,7 +1348,17 @@ mod table_sidebar_tests {
             assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), width);
             assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), height);
             let tree = std::fs::read_to_string(tree_path).expect("synthetic sidebar element tree");
-            for key in ["table-search", "customers", "orders", "audit log", "日本語"] {
+            for key in [
+                "table-context",
+                "table-context-divider",
+                "table-section-recent",
+                "table-section-all",
+                "table-search",
+                "customers",
+                "orders",
+                "audit log",
+                "日本語",
+            ] {
                 assert!(
                     tree.contains(key),
                     "missing {key:?} at {width}x{height}: {tree}"
