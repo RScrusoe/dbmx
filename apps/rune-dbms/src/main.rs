@@ -2948,6 +2948,17 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .child(split_handle)
             .child(results);
     } else if s.has_page {
+        // The browse column owns the heading, filters, and grid, while
+        // the status footer stays full-width below it. Both wrappers stay
+        // mounted whether or not the inspector is open so the grid's element
+        // path never changes; Rune uses that path to pair the two presses of a
+        // double-click.
+        let mut browse = col()
+            .key("browse-main-column")
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .gap(0.0);
         let active_profile = s
             .profile
             .as_deref()
@@ -3046,7 +3057,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .on_press(clear_table_sort)
             .build(&k)
             .key("browse-clear-sort");
-        content = content.child(heading.key("browse-table-heading"));
+        browse = browse.child(heading.key("browse-table-heading"));
         let page_sizes = ["25", "50", "100", "200"];
         let current_size = s.browse.page_size_value().to_string();
         let size_select = Select::new("page-size", &page_sizes)
@@ -3091,7 +3102,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .w_full()
             .h(filter_height)
             .min_h(90.0);
-        content = content.child(filter_editor);
+        browse = browse.child(filter_editor);
         let find_input = TextInput::new(&s.grid_find_text)
             .placeholder("Find on page")
             .label("Find on page")
@@ -3131,29 +3142,27 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             })
             .build(&k)
             .key("browse-find-clear");
-        content = content.child(
-            row()
-                .key("browse-find-toolbar")
-                .w_full()
-                .flex_wrap()
-                .min_h(36.0)
-                .gap(6.0)
-                .center_y()
-                .child(find_input)
-                .child(
-                    text(s.grid.find_count_text())
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                )
-                .child(find_previous)
-                .child(find_next)
-                .child(clear_find)
-                .child(spacer())
-                .child(page_refresh)
-                .child(page_stop)
-                .child(local_sort)
-                .child(clear_sort),
-        );
+        let find_toolbar = row()
+            .key("browse-find-toolbar")
+            .w_full()
+            .flex_wrap()
+            .min_h(36.0)
+            .gap(6.0)
+            .center_y()
+            .child(find_input)
+            .child(
+                text(s.grid.find_count_text())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            )
+            .child(find_previous)
+            .child(find_next)
+            .child(clear_find)
+            .child(spacer())
+            .child(page_refresh)
+            .child(page_stop)
+            .child(local_sort)
+            .child(clear_sort);
         let copy = Button::new("Copy rows")
             .variant(ButtonVariant::Neutral)
             .on_press_tx(copy_grid_selection)
@@ -3194,24 +3203,22 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0);
-        // Keep the grid's element path stable while the inspector opens. Rune
-        // uses that path to pair the two presses of a double-click; moving the
-        // grid into a newly-created wrapper after the first press loses the
-        // exact second-cell activation.
-        let mut grid_and_inspector = row()
+        browse = browse.child(browse_grid);
+        content = content.child(find_toolbar);
+        let mut workspace = row()
             .key("browse-grid-inspector")
             .w_full()
             .grow(1.0)
             .min_w(0.0)
             .min_h(0.0)
             .gap(0.0)
-            .child(browse_grid);
+            .child(browse);
         if let Some(inspector) = &s.inspector {
-            grid_and_inspector = grid_and_inspector
+            workspace = workspace
                 .child(inspector_divider(s.inspector_width, &k))
                 .child(row_inspector(s, inspector, &k));
         }
-        content = content.child(grid_and_inspector);
+        content = content.child(workspace);
         let auto_refresh = Button::new(s.browse_refresh.label())
             .variant(ButtonVariant::Ghost)
             .control_size(rune_kit::ControlSize::Mini)
@@ -3242,28 +3249,27 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             )
             .child(scratchpad_toggle);
         footer_actions = footer_actions.child(spacer()).child(auto_refresh);
-        content = content.child(
-            col()
-                .key("browse-status-footer")
-                .w_full()
-                .min_h(60.0)
-                .gap(2.0)
-                .child(footer_actions)
-                .child(
-                    row()
-                        .key("browse-footer-page-controls")
-                        .w_full()
-                        .h(28.0)
-                        .center_y()
-                        .gap(6.0)
-                        .child(size_select)
-                        .child(previous)
-                        .child(text(page_range).font(k.ty.small).color(k.c.text_muted))
-                        .child(next)
-                        .child(spacer())
-                        .child(count_control),
-                ),
-        );
+        let footer = col()
+            .key("browse-status-footer")
+            .w_full()
+            .min_h(60.0)
+            .gap(2.0)
+            .child(footer_actions)
+            .child(
+                row()
+                    .key("browse-footer-page-controls")
+                    .w_full()
+                    .h(28.0)
+                    .center_y()
+                    .gap(6.0)
+                    .child(size_select)
+                    .child(previous)
+                    .child(text(page_range).font(k.ty.small).color(k.c.text_muted))
+                    .child(next)
+                    .child(spacer())
+                    .child(count_control),
+            );
+        content = content.child(footer);
     } else {
         content = content.child(
             text(if s.loading {
@@ -5315,6 +5321,147 @@ mod tests {
                     "{label} must remain visible at {width}"
                 );
             }
+        }
+    }
+
+    fn long_json_inspector_fixture() -> State {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut inspected = grid::inspector::inspect_row(&state.grid, 0).unwrap();
+        inspected.cells[4].value = Some(
+            serde_json::json!({
+                "long_property_name_for_layout_review": "synthetic value ".repeat(30),
+                "nested": {"unbroken": "synthetic".repeat(25), "items": [1, 2, 3]}
+            })
+            .to_string(),
+        );
+        inspected.cells[4].rendered_value = None;
+        state.inspector = Some(inspected);
+        state.inspector_filter = TextEdit::new("payload");
+        state.inspector_width = 320.0;
+        state
+    }
+
+    // Raw copy always reads the grid's stored cell, never the preview the
+    // inspector renders, so the long synthetic preview above must not change it.
+    const FIXTURE_RAW_PAYLOAD_JSON: &str =
+        r#"{"source":"fixture","event":"invoice.created","sequence":1001}"#;
+
+    #[test]
+    fn full_view_long_json_inspector_viewport_and_bounds_at_target_sizes() {
+        for (width, height) in [(900.0f32, 620.0f32), (1280.0f32, 800.0f32)] {
+            let mut runtime = Runtime::new(
+                long_json_inspector_fixture(),
+                view,
+                (width, height),
+                Env::new(true, 1.0),
+            );
+            let clipboard = rune::clipboard::memory();
+            runtime.use_clipboard(&clipboard);
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+            let rect = |key: &str| {
+                elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key} at {width}x{height}"))
+                    .rect
+            };
+            let grid = rect("browse-grid");
+            let panel = rect("row-inspector");
+            let fields = rect("row-inspector-fields");
+            let footer = rect("browse-status-footer");
+            assert!(
+                grid[2] > 150.0,
+                "grid lost its browse width at {width}x{height}: {grid:?}"
+            );
+            assert!(
+                grid[3] > 150.0,
+                "grid lost its browse height at {width}x{height}: {grid:?}"
+            );
+            assert!(
+                fields[3] >= 160.0,
+                "useful fields viewport below 160px at {width}x{height}: {fields:?}"
+            );
+            assert!(
+                panel[3] >= grid[3],
+                "inspector should use the full workspace height at {width}x{height}: \
+                 panel {panel:?} / grid {grid:?}"
+            );
+            assert!(
+                grid[0] + grid[2] <= panel[0] + 1.0,
+                "inspector overlaps the grid at {width}x{height}: {panel:?} / {grid:?}"
+            );
+            assert!(
+                panel[0] >= 0.0 && panel[0] + panel[2] <= width + 1.0,
+                "inspector overflows the window horizontally at {width}x{height}: {panel:?}"
+            );
+            assert!(
+                panel[1] >= 0.0 && panel[1] + panel[3] <= footer[1] + 1.0,
+                "inspector overflows its workspace at {width}x{height}: {panel:?} / {footer:?}"
+            );
+            assert!(
+                fields[1] >= panel[1] && fields[1] + fields[3] <= panel[1] + panel[3] + 1.0,
+                "fields viewport escapes the inspector at {width}x{height}: {fields:?} / {panel:?}"
+            );
+            assert!(
+                footer[1] + footer[3] <= height + 1.0,
+                "footer clipped at {width}x{height}: {footer:?}"
+            );
+            for key in [
+                "row-inspector-header",
+                "row-inspector-filter",
+                "row-inspector-footer",
+                "row-inspector-json-tree-4",
+                "row-inspector-json-node-$/long_property_name_for_layout_review",
+                "row-inspector-copy-0-4",
+                "row-inspector-capture-0-4",
+            ] {
+                let visible = elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key} at {width}x{height}"))
+                    .visible;
+                assert!(
+                    visible[2] > 0.0 && visible[3] > 0.0,
+                    "{key} must stay visible at {width}x{height}: {visible:?}"
+                );
+            }
+            for label in ["Copy JSON", "Close"] {
+                let button = elements
+                    .iter()
+                    .find(|element| {
+                        element.role == "button"
+                            && element.label.as_deref() == Some(label)
+                            && element.path.contains("row-inspector")
+                    })
+                    .unwrap_or_else(|| panic!("missing {label} at {width}x{height}"));
+                assert!(button.visible[2] > 0.0 && button.visible[3] > 0.0);
+            }
+
+            runtime.frame(0.0);
+            let copy_rect = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("row-inspector-copy-0-4"))
+                .expect("mounted raw JSON copy button")
+                .rect;
+            let point = (
+                copy_rect[0] + copy_rect[2] / 2.0,
+                copy_rect[1] + copy_rect[3] / 2.0,
+            );
+            runtime.pointer_move(point.0, point.1);
+            runtime.frame(1.0 / 60.0);
+            runtime.pointer_down(point.0, point.1);
+            runtime.frame(1.0 / 60.0);
+            runtime.pointer_up(point.0, point.1);
+            runtime.frame(1.0 / 60.0);
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(
+                clipboard.text().as_deref().map(String::as_str),
+                Some(FIXTURE_RAW_PAYLOAD_JSON),
+                "raw JSON copy must survive the layout change at {width}x{height}"
+            );
         }
     }
 

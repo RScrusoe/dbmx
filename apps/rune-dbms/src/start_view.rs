@@ -515,6 +515,74 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
     );
 }
 
+/// Counts read as "1 table" / "0 tables" / "2 tables" everywhere the sidebar
+/// states a total.
+fn table_count_label(count: usize) -> String {
+    if count == 1 {
+        "1 table".to_owned()
+    } else {
+        format!("{count} tables")
+    }
+}
+
+fn table_sidebar_section(key: &str, label: &str, count: usize, k: &rune_kit::Kit) -> El {
+    row().key(key.to_owned()).h(28.0).px(8.0).center_y().child(
+        text(format!("{label}  {count}"))
+            .font(k.ty.small)
+            .color(k.c.text_muted),
+    )
+}
+
+fn table_sidebar_row(s: &State, name: &str, k: &rune_kit::Kit) -> El {
+    let activate_target = name.to_owned();
+    let double_click_target = name.to_owned();
+    let context_target = name.to_owned();
+    let label = if s.table_sidebar_highlight.as_deref() == Some(name) {
+        format!("› {name}")
+    } else {
+        name.to_owned()
+    };
+    SidebarRow::new(label)
+        .icon(&rune_theme_opencode::icons::FILETREE)
+        .selected(s.table.as_deref() == Some(name))
+        .select_only()
+        .on_select(move |s: &mut State, tx| {
+            if tx.mods().cmd {
+                tabs_host::open_table_in_new_tab(s, activate_target.clone());
+            } else {
+                choose_table(s, activate_target.clone(), false);
+            }
+        })
+        .on_double_click(move |_: &mut State, tx| {
+            tx.copy(double_click_target.clone());
+        })
+        .build(k)
+        .key(name.to_owned())
+        .on_secondary_press(move |state: &mut State, press, tx| {
+            let Some(target) = table_sidebar_host::target(state, &context_target) else {
+                return;
+            };
+            tx.popup_menu(
+                table_sidebar_host::menu(),
+                press,
+                move |state: &mut State, picked, tx| {
+                    table_sidebar_host::dispatch(state, target.clone(), picked, tx);
+                },
+            );
+        })
+}
+
+fn table_sidebar_empty_label(s: &State) -> String {
+    if s.tables.is_empty() {
+        return if s.loading {
+            "Loading tables…".to_owned()
+        } else {
+            "No tables in this database".to_owned()
+        };
+    }
+    format!("No tables match \"{}\"", s.table_search.text.trim())
+}
+
 fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
     let refresh = IconButton::new(&rune_theme_opencode::icons::REFRESH)
         .label("Refresh tables")
@@ -524,87 +592,52 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
         .build(k);
     let mut list = Sidebar::new().label("Tables");
     let recent = table_sidebar_navigation::recent_names(s);
-    let all: Vec<String> = browse::filter_catalog(&s.tables, &s.table_search.text)
+    let other: Vec<String> = browse::filter_catalog(&s.tables, &s.table_search.text)
         .into_iter()
         .filter(|name| !recent.iter().any(|recent_name| recent_name == name))
         .map(str::to_owned)
         .collect();
     if !recent.is_empty() {
+        list = list.child(table_sidebar_section(
+            "table-section-recent",
+            "RECENT",
+            recent.len(),
+            k,
+        ));
+        for name in &recent {
+            list = list.child(table_sidebar_row(s, name, k));
+        }
+    }
+    if !recent.is_empty() || !other.is_empty() {
+        let section = if recent.is_empty() {
+            "ALL TABLES"
+        } else {
+            "OTHER TABLES"
+        };
+        list = list.child(table_sidebar_section(
+            "table-section-all",
+            section,
+            other.len(),
+            k,
+        ));
+        for name in &other {
+            list = list.child(table_sidebar_row(s, name, k));
+        }
+    }
+    if recent.is_empty() && other.is_empty() {
         list = list.child(
             row()
-                .key("table-section-recent")
+                .key("table-empty-state")
+                .w_full()
                 .h(28.0)
                 .px(8.0)
                 .center_y()
                 .child(
-                    text(format!("RECENT  {}", recent.len()))
+                    text(table_sidebar_empty_label(s))
                         .font(k.ty.small)
-                        .color(k.c.text_muted),
+                        .color(k.c.text_muted)
+                        .truncate(),
                 ),
-        );
-    }
-    for (index, name) in recent.iter().chain(all.iter()).enumerate() {
-        if index == recent.len() {
-            list = list.child(
-                row()
-                    .key("table-section-all")
-                    .h(28.0)
-                    .px(8.0)
-                    .center_y()
-                    .child(
-                        text(format!("ALL TABLES  {}", all.len()))
-                            .font(k.ty.small)
-                            .color(k.c.text_muted),
-                    ),
-            );
-        }
-        let target = name.to_owned();
-        let activate_target = target.clone();
-        let double_click_target = target.clone();
-        let context_target = target.clone();
-        let label = if s.table_sidebar_highlight.as_deref() == Some(name.as_str()) {
-            format!("› {name}")
-        } else {
-            name.to_owned()
-        };
-        let row = SidebarRow::new(label)
-            .icon(&rune_theme_opencode::icons::FILETREE)
-            .selected(s.table.as_deref() == Some(name))
-            .select_only()
-            .on_select(move |s: &mut State, tx| {
-                if tx.mods().cmd {
-                    tabs_host::open_table_in_new_tab(s, activate_target.clone());
-                } else {
-                    choose_table(s, activate_target.clone(), false);
-                }
-            })
-            .on_double_click(move |_: &mut State, tx| {
-                tx.copy(double_click_target.clone());
-            })
-            .build(k)
-            .key(name.to_owned())
-            .on_secondary_press(move |state: &mut State, press, tx| {
-                let Some(target) = table_sidebar_host::target(state, &context_target) else {
-                    return;
-                };
-                tx.popup_menu(
-                    table_sidebar_host::menu(),
-                    press,
-                    move |state: &mut State, picked, tx| {
-                        table_sidebar_host::dispatch(state, target.clone(), picked, tx);
-                    },
-                );
-            });
-        list = list.child(row);
-    }
-    if !recent.is_empty() && all.is_empty() {
-        list = list.child(
-            row()
-                .key("table-section-all")
-                .h(28.0)
-                .px(8.0)
-                .center_y()
-                .child(text("ALL TABLES  0").font(k.ty.small).color(k.c.text_muted)),
         );
     }
     col()
@@ -653,7 +686,7 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
                                 .min_w(0.0),
                         )
                         .child(
-                            text(format!("{} tables", s.tables.len()))
+                            text(table_count_label(s.tables.len()))
                                 .key("table-context-count")
                                 .font(k.ty.small)
                                 .color(k.c.text_muted),
@@ -727,6 +760,62 @@ mod table_sidebar_tests {
         );
         tabs_host::initialize(&mut state, None);
         state
+    }
+
+    /// Same catalog and chrome as `sidebar_state`, with no recent-table history.
+    fn catalog_state(tables: &[&str]) -> State {
+        let mut state = State::default();
+        state.profile = Some("synthetic-profile".into());
+        state.database = Some("synthetic-tenant".into());
+        state.tables = tables.iter().map(|name| (*name).to_owned()).collect();
+        state.table = tables.first().map(|name| (*name).to_owned());
+        tabs_host::initialize(&mut state, None);
+        state
+    }
+
+    fn mounted(state: State) -> Runtime<State> {
+        let mut runtime = Runtime::new(state, sidebar_view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(crate::copy_shortcut);
+        runtime.frame(0.0);
+        runtime
+    }
+
+    fn texts(runtime: &Runtime<State>) -> Vec<String> {
+        runtime
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect()
+    }
+
+    /// Table rows in vertical order, matching what the user sees.
+    fn rendered_row_order(runtime: &Runtime<State>) -> Vec<String> {
+        let catalog = runtime.state.tables.clone();
+        let mut rows: Vec<(f32, String)> = runtime
+            .elements()
+            .into_iter()
+            .filter_map(|element| {
+                let key = element.key?;
+                catalog.contains(&key).then_some((element.rect[1], key))
+            })
+            .collect();
+        rows.sort_by(|left, right| left.0.total_cmp(&right.0));
+        let mut names: Vec<String> = Vec::new();
+        for (_, key) in rows {
+            if !names.contains(&key) {
+                names.push(key);
+            }
+        }
+        names
+    }
+
+    fn context_count(runtime: &Runtime<State>) -> String {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("table-context-count"))
+            .and_then(|element| element.text)
+            .expect("table context count")
     }
 
     fn sidebar_view(state: &State, cx: &mut Cx<State>) -> El {
@@ -859,15 +948,7 @@ mod table_sidebar_tests {
     }
 
     fn runtime() -> Runtime<State> {
-        let mut runtime = Runtime::new(
-            sidebar_state(),
-            sidebar_view,
-            (900.0, 620.0),
-            Env::new(true, 1.0),
-        );
-        runtime.on_key = Some(crate::copy_shortcut);
-        runtime.frame(0.0);
-        runtime
+        mounted(sidebar_state())
     }
 
     fn click(runtime: &mut Runtime<State>, key: &str) {
@@ -1336,5 +1417,151 @@ mod table_sidebar_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn recent_rows_are_not_relabelled_all_tables_and_each_row_appears_once() {
+        let runtime = runtime();
+        let labels = texts(&runtime);
+
+        assert!(labels.iter().any(|label| label == "RECENT  1"));
+        assert!(labels.iter().any(|label| label == "OTHER TABLES  2"));
+        assert!(
+            !labels.iter().any(|label| label.starts_with("ALL TABLES")),
+            "recent rows are a separate section, so no section may claim all tables: {labels:?}"
+        );
+        assert_eq!(
+            rendered_row_order(&runtime),
+            table_sidebar_navigation::visible_names(&runtime.state),
+            "rendered rows must match the keyboard row model"
+        );
+    }
+
+    #[test]
+    fn catalog_without_history_labels_the_whole_section_all_tables() {
+        let runtime = mounted(catalog_state(&["customers", "orders", RAW_TABLE_NAME]));
+        let labels = texts(&runtime);
+
+        assert!(labels.iter().any(|label| label == "ALL TABLES  3"));
+        assert!(!labels.iter().any(|label| label.starts_with("RECENT")));
+        assert!(!labels.iter().any(|label| label.starts_with("OTHER TABLES")));
+        assert_eq!(
+            rendered_row_order(&runtime),
+            ["customers", "orders", RAW_TABLE_NAME]
+        );
+    }
+
+    #[test]
+    fn table_context_count_uses_singular_and_plural_nouns() {
+        for (tables, expected) in [
+            (vec![], "0 tables"),
+            (vec!["customers"], "1 table"),
+            (vec!["customers", "orders"], "2 tables"),
+        ] {
+            let runtime = mounted(catalog_state(&tables));
+            assert_eq!(
+                context_count(&runtime),
+                expected,
+                "context count for {tables:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_without_history_explains_that_no_tables_match() {
+        let mut state = catalog_state(&["customers", "orders"]);
+        state.table_search.text = "zzz".into();
+        let mut runtime = mounted(state);
+
+        let labels = texts(&runtime);
+        assert!(
+            labels
+                .iter()
+                .any(|label| label == "No tables match \"zzz\""),
+            "missing no-match empty state: {labels:?}"
+        );
+        assert!(runtime
+            .elements()
+            .into_iter()
+            .any(|element| element.key.as_deref() == Some("table-empty-state")));
+        assert!(rendered_row_order(&runtime).is_empty());
+        assert!(!labels.iter().any(|label| label.starts_with("ALL TABLES")));
+
+        key(&mut runtime, Key::Down);
+        assert_eq!(runtime.state.table_sidebar_highlight, None);
+        assert_eq!(runtime.state.table.as_deref(), Some("customers"));
+    }
+
+    #[test]
+    fn empty_catalog_is_distinguished_from_an_empty_search_result() {
+        let mut state = catalog_state(&[]);
+        state.table_search.text = "zzz".into();
+        let runtime = mounted(state);
+        let labels = texts(&runtime);
+
+        assert!(labels
+            .iter()
+            .any(|label| label == "No tables in this database"));
+        assert!(!labels
+            .iter()
+            .any(|label| label.starts_with("No tables match")));
+        assert!(rendered_row_order(&runtime).is_empty());
+    }
+
+    #[test]
+    fn loading_an_empty_catalog_does_not_claim_the_database_has_no_tables() {
+        let mut state = catalog_state(&[]);
+        state.loading = true;
+        let runtime = mounted(state);
+
+        assert!(texts(&runtime)
+            .iter()
+            .any(|label| label == "Loading tables…"));
+    }
+
+    #[test]
+    fn search_matching_only_the_recent_row_keeps_one_row_and_zero_other_tables() {
+        let mut runtime = runtime();
+        click(&mut runtime, "table-search");
+        type_text(&mut runtime, "customers");
+
+        let labels = texts(&runtime);
+        assert!(labels.iter().any(|label| label == "RECENT  1"));
+        assert!(labels.iter().any(|label| label == "OTHER TABLES  0"));
+        assert_eq!(rendered_row_order(&runtime), ["customers"]);
+        assert!(!labels
+            .iter()
+            .any(|label| label.starts_with("No tables match")));
+        assert_eq!(
+            rendered_row_order(&runtime),
+            table_sidebar_navigation::visible_names(&runtime.state)
+        );
+    }
+
+    #[test]
+    fn rendered_row_order_tracks_the_keyboard_model_while_searching() {
+        let mut runtime = runtime();
+        click(&mut runtime, "table-search");
+        type_text(&mut runtime, "or");
+
+        assert_eq!(
+            rendered_row_order(&runtime),
+            table_sidebar_navigation::visible_names(&runtime.state)
+        );
+        assert_eq!(rendered_row_order(&runtime), ["customers", "orders"]);
+
+        key(&mut runtime, Key::Down);
+        assert_eq!(
+            runtime.state.table_sidebar_highlight.as_deref(),
+            Some("customers"),
+            "the first arrow lands on the first rendered row"
+        );
+        key(&mut runtime, Key::Down);
+        assert_eq!(
+            runtime.state.table_sidebar_highlight.as_deref(),
+            Some("orders")
+        );
+        key(&mut runtime, Key::Enter);
+        assert_eq!(runtime.state.table.as_deref(), Some("orders"));
     }
 }

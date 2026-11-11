@@ -3262,6 +3262,135 @@ mod tests {
         }
     }
 
+    // A trackpad sends a long run of small, precise, two-axis deltas whose horizontal part
+    // dominates. Each one must move the grid's own horizontal viewport by its own dx, leave
+    // the vertical position alone, and keep the header over its body cells.
+    #[test]
+    fn small_horizontal_dominant_wheel_deltas_scroll_progressively_and_keep_header_alignment() {
+        // `WheelEvent` carries logical points: the window layer divides winit's physical
+        // delta by the scale before dispatch, so this covers grid scrolling and hit targets
+        // at both scales, not that conversion.
+        const STEP: (f32, f32) = (-12.0, -3.0);
+        const STEPS: usize = 8;
+        for scale in [1.0, 2.0] {
+            let (width, height) = (900.0, 620.0);
+            let mut rt = rune::Runtime::new(
+                wide_scrolling_state(),
+                scrolling_shell,
+                (width, height),
+                rune::Env::new(true, scale),
+            );
+            rt.frame(0.0);
+            let anchor = rt.state.grid.column_identity_at(2).unwrap().to_owned();
+            let row = "synthetic-row-2";
+            let header = |rt: &rune::Runtime<CellActivationState>, id: &str| {
+                rt.elements()
+                    .into_iter()
+                    .find(|e| e.role == "columnheader" && e.key.as_deref() == Some(id))
+                    .map(|e| e.rect)
+                    .unwrap_or_else(|| panic!("header {id} mounted at scale {scale}"))
+            };
+            let cell = |rt: &rune::Runtime<CellActivationState>, id: &str| {
+                rt.elements()
+                    .into_iter()
+                    .find(|e| {
+                        e.role == "gridcell"
+                            && e.key.as_deref() == Some(id)
+                            && e.path.contains(&format!("{row}/"))
+                    })
+                    .map(|e| e.rect)
+                    .unwrap_or_else(|| panic!("{id} cell of {row} mounted at scale {scale}"))
+            };
+            let origin = header(&rt, &anchor);
+            let origin_cell = cell(&rt, &anchor);
+            assert_eq!(
+                origin_cell[0], origin[0],
+                "header {origin:?} sits over cell {origin_cell:?} before scrolling (scale={scale})"
+            );
+            rt.wheel_event(
+                rune::WheelEvent::new(STEP.0, STEP.1)
+                    .at(260.0, 190.0)
+                    .precise(true)
+                    .phase(rune::GesturePhase::Began),
+            );
+            rt.frame(1.0 / 120.0);
+            let mut previous = header(&rt, &anchor)[0];
+            assert_eq!(
+                previous - origin[0],
+                STEP.0,
+                "gesture start scrolls one small horizontal step (scale={scale}): {origin:?}"
+            );
+            for moved in 1..STEPS {
+                rt.wheel_event(
+                    rune::WheelEvent::new(STEP.0, STEP.1)
+                        .at(260.0, 190.0)
+                        .precise(true)
+                        .phase(rune::GesturePhase::Moved),
+                );
+                rt.frame(1.0 / 120.0);
+                let current = header(&rt, &anchor)[0];
+                assert_eq!(
+                    current - previous,
+                    STEP.0,
+                    "delta {moved} scrolls one small step, not a jump (scale={scale})"
+                );
+                previous = current;
+            }
+            rt.wheel_event(
+                rune::WheelEvent::new(0.0, 0.0)
+                    .at(260.0, 190.0)
+                    .precise(true)
+                    .phase(rune::GesturePhase::Ended),
+            );
+            rt.frame(1.0 / 120.0);
+            let end = header(&rt, &anchor);
+            let end_cell = cell(&rt, &anchor);
+            let expected = STEP.0 * STEPS as f32;
+            assert_eq!(
+                end[0] - origin[0],
+                expected,
+                "{STEPS} steps of {} add up to {expected} points (scale={scale}): {origin:?} -> {end:?}",
+                STEP.0
+            );
+            assert_eq!(
+                end_cell[0], end[0],
+                "header {end:?} stays over cell {end_cell:?} after scrolling (scale={scale})"
+            );
+            assert_eq!(
+                (end[1], end_cell[1]),
+                (origin[1], origin_cell[1]),
+                "a horizontal-dominant gesture leaves the vertical position alone (scale={scale})"
+            );
+            assert_eq!(
+                rt.state.grid.visible_source_row(0),
+                Some(0),
+                "no row virtualization from a horizontal gesture (scale={scale})"
+            );
+            // The drawn header and the source-column hit target agree at the final offset.
+            let inside = (end[0] + end[2] / 2.0, end[1] + end[3] / 2.0);
+            assert_eq!(
+                rt.state.grid.table.header_at(inside.0, inside.1),
+                Some(anchor.as_str()),
+                "hit target inside the scrolled header (scale={scale})"
+            );
+            assert_eq!(
+                rt.state.grid.column_indices.get(anchor.as_str()).copied(),
+                Some(2)
+            );
+            let left_edge = (end[0] - 1.0, inside.1);
+            assert_eq!(
+                rt.state.grid.table.header_at(left_edge.0, left_edge.1),
+                rt.state.grid.column_identity_at(1),
+                "the hit target boundary follows the scrolled offset exactly (scale={scale})"
+            );
+            assert!(
+                end[0] >= 180.0 && end[0] + end[2] <= width - 240.0 + 1.0,
+                "the scrolled header stays inside the grid viewport (scale={scale}): {:?}",
+                end
+            );
+        }
+    }
+
     #[test]
     fn secondary_cell_menu_preserves_scrolled_source_target_and_position_at_retina_scale() {
         let mut state = CellMenuState {
