@@ -622,7 +622,11 @@ fn insert_newline(model: &mut CellEditorModel) {
     model.draft_changed();
 }
 
-pub fn view<H: CellEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
+pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
+    let value_viewport_height = cx
+        .layout_size("cell-editor-value-scroll")
+        .map_or(100.0, |size| size[1])
+        .max(100.0);
     let model = host.cell_editor();
     let t = &kit.c;
     let can_read = model.truncated && model.target.is_some() && !model.loading;
@@ -893,25 +897,38 @@ pub fn view<H: CellEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
                             .h_full(),
                     }
                 } else {
-                    rune::text_input(&model.editor, TextStyle::new(13.0, 450.0).mono().lh(20.0))
-                        .key("cell-editor-text")
+                    col()
+                        .key("cell-editor-value-scroll")
                         .w_full()
                         .h_full()
-                        .color(t.text_base)
-                        .caret(t.text_base, kit.selection())
-                        .placeholder("Cell value", t.text_faint)
-                        .disabled(
-                            !model.editable()
-                                || model.is_null
-                                || model.mode == CellEditorMode::Tree,
+                        .min_h(0.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(
+                            rune::text_input(
+                                &model.editor,
+                                TextStyle::new(13.0, 450.0).mono().lh(20.0),
+                            )
+                            .key("cell-editor-text")
+                            .w_full()
+                            .min_h(value_viewport_height)
+                            .color(t.text_base)
+                            .caret(t.text_base, kit.selection())
+                            .placeholder("Cell value", t.text_faint)
+                            .disabled(
+                                !model.editable()
+                                    || model.is_null
+                                    || model.mode == CellEditorMode::Tree,
+                            )
+                            .on_edit(|host: &mut H| &mut host.cell_editor_mut().editor)
+                            .on_input_change(|host: &mut H, _| {
+                                host.cell_editor_mut().draft_changed();
+                            })
+                            .on_submit(|host: &mut H, _| {
+                                insert_newline(host.cell_editor_mut());
+                            }),
                         )
-                        .on_edit(|host: &mut H| &mut host.cell_editor_mut().editor)
-                        .on_input_change(|host: &mut H, _| {
-                            host.cell_editor_mut().draft_changed();
-                        })
-                        .on_submit(|host: &mut H, _| {
-                            insert_newline(host.cell_editor_mut());
-                        })
                 }),
         )
         .child(
@@ -999,6 +1016,74 @@ mod tests {
     use super::*;
     use crate::cell_editor::CellEditorApi;
     use my_dbms_ffi::CellUpdateInput;
+
+    #[test]
+    fn short_cell_value_keeps_blank_editor_area_focusable() {
+        let model = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Text("short".into()),
+            false,
+            false,
+        );
+        let mut rt = rune::Runtime::new(
+            Host { model },
+            tree_test_view,
+            (700.0, 500.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let viewport = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("cell-editor-value-scroll"))
+            .unwrap()
+            .rect;
+        let input = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("cell-editor-text"))
+            .unwrap()
+            .rect;
+        assert!(
+            input[1] + input[3] >= viewport[1] + viewport[3] - 1.0,
+            "short input must fill the clickable viewport: {input:?} vs {viewport:?}"
+        );
+        rt.pointer_down(viewport[0] + 20.0, viewport[1] + viewport[3] - 10.0);
+        rt.pointer_up(viewport[0] + 20.0, viewport[1] + viewport[3] - 10.0);
+        rt.paste(" appended");
+        rt.frame(0.1);
+        assert!(rt.state.model.editor.text.contains(" appended"));
+    }
+
+    #[test]
+    fn large_cell_value_scrolls_without_painting_over_confirmation_controls() {
+        let value = format!("{}\nVALUE_END", "synthetic JSON line\n".repeat(180));
+        let model = CellEditorModel::new(None, CellValue::Text(value.clone()), false, true);
+        let mut rt = rune::Runtime::new(
+            Host { model },
+            tree_test_view,
+            (700.0, 500.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let find = |rt: &rune::Runtime<Host>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+        };
+        let viewport = find(&rt, "cell-editor-value-scroll").rect;
+        let before = find(&rt, "cell-editor-text");
+        assert!(before.rect[3] > viewport[3] * 2.0);
+        assert!(before.visible[1] + before.visible[3] <= viewport[1] + viewport[3] + 1.0);
+        rt.wheel(viewport[0] + 20.0, viewport[1] + 20.0, -100000.0);
+        for n in 1..12 {
+            rt.frame(n as f64 / 60.0);
+        }
+        let after = find(&rt, "cell-editor-text");
+        assert!(after.rect[1] < before.rect[1]);
+        assert!(after.rect[1] + after.rect[3] <= viewport[1] + viewport[3] + 2.0);
+        assert_eq!(rt.state.model.editor.text, value);
+    }
 
     #[test]
     fn long_sql_preview_scrolls_to_end_and_copies_complete_sql() {

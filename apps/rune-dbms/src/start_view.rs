@@ -103,6 +103,11 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .color(k.c.text_muted),
         );
     }
+    let selected_route_fill = if k.dark {
+        hex("#467d83").expect("valid palette color")
+    } else {
+        hex("#c1e7eb").expect("valid palette color")
+    };
     context = context.child(spacer()).child(
         row()
             .gap(1.0)
@@ -117,10 +122,8 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .radius(6.0)
                     .fill(if s.route != Route::Browse {
                         k.c.layer_02
-                    } else if k.dark {
-                        hex("#467d83").expect("valid palette color")
                     } else {
-                        hex("#c1e7eb").expect("valid palette color")
+                        selected_route_fill
                     })
                     .focusable(true)
                     .role("button")
@@ -134,6 +137,11 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .disabled(s.table.is_none())
                     .on_press(overview::request)
                     .build(k)
+                    .fill(if s.route == Route::Overview {
+                        selected_route_fill
+                    } else {
+                        k.c.layer_02
+                    })
                     .key("route-overview"),
             )
             .child(
@@ -142,11 +150,25 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .h(25.0)
                     .px(10.0)
                     .center_y()
+                    .radius(6.0)
+                    .fill(if s.route == Route::Sql {
+                        selected_route_fill
+                    } else {
+                        k.c.layer_02
+                    })
                     .focusable(true)
                     .role("button")
                     .label("Query")
                     .cursor(Cursor::Pointer)
-                    .child(text("Query").font(k.ty.small).color(k.c.text_muted))
+                    .child(
+                        text("Query")
+                            .font(k.ty.small)
+                            .color(if s.route == Route::Sql {
+                                k.c.text_base
+                            } else {
+                                k.c.text_muted
+                            }),
+                    )
                     .on_press(show_sql),
             ),
     );
@@ -739,6 +761,58 @@ mod table_sidebar_tests {
     use rune::{Env, Key, KeyEvent, PopupItem, Runtime};
 
     const RAW_TABLE_NAME: &str = "audit log \"日本語\"";
+
+    #[test]
+    fn route_controls_show_active_route_and_keep_navigation() {
+        for dark in [true, false] {
+            let mut state = State::default();
+            fixture_grid_scene(&mut state);
+            let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(dark, 1.0));
+            rt.frame(0.0);
+            let selected = hex(if dark { "#467d83" } else { "#c1e7eb" }).unwrap();
+            let assert_active = |rt: &Runtime<State>, key: &str| {
+                for route in ["route-browse", "route-overview", "route-sql"] {
+                    let fill = rt
+                        .elements()
+                        .into_iter()
+                        .find(|e| e.key.as_deref() == Some(route))
+                        .unwrap()
+                        .fill;
+                    assert_eq!(fill == selected, route == key, "{route} active for {key}");
+                }
+            };
+            let mut time = 0.0;
+            let mut click = |rt: &mut Runtime<State>, key: &str| {
+                let rect = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap()
+                    .rect;
+                let (x, y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                for _ in 0..60 {
+                    time += 1.0 / 60.0;
+                    rt.frame(time);
+                }
+            };
+            assert_active(&rt, "route-browse");
+            click(&mut rt, "route-sql");
+            assert_eq!(rt.state.route, Route::Sql);
+            assert_active(&rt, "route-sql");
+            click(&mut rt, "route-overview");
+            assert_eq!(rt.state.route, Route::Overview);
+            assert_active(&rt, "route-overview");
+            click(&mut rt, "route-browse");
+            assert_eq!(rt.state.route, Route::Browse);
+            assert_active(&rt, "route-browse");
+            rt.update(|s, _| s.table = None);
+            rt.frame(4.0);
+            click(&mut rt, "route-overview");
+            assert_eq!(rt.state.route, Route::Browse);
+        }
+    }
 
     fn sidebar_state() -> State {
         let mut state = State::default();

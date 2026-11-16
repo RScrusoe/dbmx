@@ -1,0 +1,402 @@
+use super::*;
+use std::path::Path;
+
+fn state_query_idle() -> State {
+    let mut state = State::default();
+    crate::fixture_grid_scene(&mut state);
+    state.route = Route::Sql;
+    state.query_model = query::query_view::QueryConsoleModel::default();
+    state.query_model.message = "Write a query, then run the statement at the caret.".into();
+    state
+}
+
+fn state_query_results() -> State {
+    let mut state = State::default();
+    crate::fixture_sql_scene(&mut state);
+    state
+}
+
+fn state_query_completion() -> State {
+    let mut state = state_query_results();
+    state.query_model.editor = TextEdit::new("SELECT id, email FROM customers WHERE id = 42;");
+    state.query_model.completion.visible = true;
+    state.query_model.completion.items = vec![
+        my_dbms_ffi::SqlCompletionRecord {
+            kind: my_dbms_ffi::SqlCompletionKind::Keyword,
+            label: "SELECT".into(),
+            detail: "keyword".into(),
+        },
+        my_dbms_ffi::SqlCompletionRecord {
+            kind: my_dbms_ffi::SqlCompletionKind::Table,
+            label: "customers".into(),
+            detail: "table".into(),
+        },
+        my_dbms_ffi::SqlCompletionRecord {
+            kind: my_dbms_ffi::SqlCompletionKind::Column,
+            label: "email".into(),
+            detail: "column".into(),
+        },
+    ];
+    state.query_model.completion.selected_index = 0;
+    state
+}
+
+fn state_query_error() -> State {
+    let mut state = state_query_idle();
+    state.query_model.error = Some("Query failed: syntax error near SELECT".into());
+    state.query_model.message = "Run failed.".into();
+    state
+}
+
+fn state_query_running() -> State {
+    let mut state = state_query_idle();
+    state.query_model.editor = TextEdit::new("SELECT id, email FROM customers WHERE id = 42;");
+    let context = query::QueryContext {
+        profile_id: "fixture-profile-01".into(),
+        database: "tenant_01".into(),
+        access_mode: my_dbms_ffi::ProfileAccessMode::ReadOnly,
+    };
+    if let query::PrepareQuery::Dispatch(request) = state.query_model.controller.prepare(
+        &context,
+        &state.query_model.editor.text,
+        0,
+        query::StatementSelection::Current,
+        state.query_model.row_limit,
+    ) {
+        state.query_model.active_token = Some(request.token);
+        state.query_model.message = "Running statement…".into();
+    }
+    state
+}
+
+fn state_settings_populated() -> State {
+    let mut state = State::default();
+    state.route = Route::Settings;
+    let settings = crate::settings::AppSettings {
+        startup_mode: crate::settings::StartupMode::Resume,
+        default_timestamp_mode: crate::settings::TimestampDisplayMode::Local,
+        connect_timeout_seconds: Some(15),
+        query_timeout_seconds: Some(120),
+    };
+    state.settings.settings = settings;
+    state.settings.connect_timeout = TextEdit::new("15");
+    state.settings.query_timeout = TextEdit::new("120");
+    state.settings.accent_input = TextEdit::new("#3b82f6");
+    state.settings.accent_applied = Some("#3b82f6".into());
+    state.settings.accent_customized = true;
+    state.settings.loading = false;
+    state.settings.saving = false;
+    state.settings.message = "Settings are stored on this Mac.".into();
+    state.settings.error = None;
+    state.settings_loaded = true;
+    state
+}
+
+fn state_settings_loading() -> State {
+    let mut state = State::default();
+    state.route = Route::Settings;
+    state.settings.begin_load();
+    state
+}
+
+fn state_settings_save_failure() -> State {
+    let mut state = state_settings_populated();
+    if let Ok(crate::settings_view::SettingsAction::Save { generation, .. }) =
+        state.settings.begin_save()
+    {
+        state.settings.accept_save(
+            generation,
+            Err::<(), _>("synthetic settings storage failure"),
+        );
+    }
+    state
+}
+
+fn state_overview() -> State {
+    let mut state = State::default();
+    crate::fixture_grid_scene(&mut state);
+    state.route = Route::Overview;
+    state.overview.loading = false;
+    state.overview.error = None;
+    state.overview.data = Some(my_dbms_ffi::TableOverviewRecord {
+        columns: state.grid.column_metadata().to_vec(),
+        indexes: vec![],
+        stats: my_dbms_ffi::TableStatsRecord {
+            engine: Some("InnoDB".into()),
+            collation: Some("utf8mb4_0900_ai_ci".into()),
+            comment: Some("Synthetic metadata only".into()),
+            estimated_rows: Some(1200),
+            data_length: Some(16384),
+            index_length: Some(8192),
+            created_at: None,
+            updated_at: None,
+            data_free: Some(0),
+            avg_row_length: Some(42),
+            row_format: Some("Dynamic".into()),
+            charset: Some("utf8mb4".into()),
+            auto_increment_next: Some(1201),
+        },
+    });
+    state
+}
+
+fn state_scratchpad() -> State {
+    let mut state = State::default();
+    crate::fixture_scratchpad_scene(&mut state);
+    state
+}
+
+fn state_command_palette() -> State {
+    let mut state = State::default();
+    crate::fixture_grid_scene(&mut state);
+    crate::navigation_host::show_palette(&mut state);
+    state
+}
+
+fn state_database_chooser_loading() -> State {
+    let mut state = connections::fixture_state();
+    state.database_select_open = true;
+    state.database_catalog_loading = true;
+    state.database_catalog_error = None;
+    state.databases = Vec::new();
+    state.database = None;
+    state.database_chooser_highlight = None;
+    state
+}
+
+fn state_database_chooser_error() -> State {
+    let mut state = connections::fixture_state();
+    state.database_select_open = true;
+    state.database_catalog_loading = false;
+    state.database_catalog_error = Some("Could not load databases.".into());
+    state.databases = Vec::new();
+    state.database = None;
+    state.database_chooser_highlight = None;
+    state
+}
+
+fn state_database_chooser_ready() -> State {
+    let mut state = connections::fixture_state();
+    state.profile = Some("fixture-profile-01".into());
+    state.database_select_open = true;
+    state.database_catalog_loading = false;
+    state.database_catalog_error = None;
+    state.databases = (1..=12).map(|i| format!("tenant_{i:02}")).collect();
+    state.database = Some("tenant_01".into());
+    state.database_chooser_highlight = Some("tenant_03".into());
+    state
+}
+
+fn state_database_chooser_search_results() -> State {
+    let mut state = state_database_chooser_ready();
+    state.database_search = TextEdit::new("tenant_0");
+    state.database_chooser_highlight = Some("tenant_03".into());
+    state
+}
+
+#[test]
+fn palette_last_result_is_reachable_by_wheel_in_full_window() {
+    for size in [(900.0, 620.0), (1280.0, 800.0)] {
+        let mut rt = rune::Runtime::new(
+            state_command_palette(),
+            crate::view,
+            size,
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let viewport = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("command-palette-results"))
+            .unwrap()
+            .rect;
+        let key = elements
+            .iter()
+            .filter_map(|e| e.key.as_deref())
+            .filter(|k| k.starts_with("command-palette-result:"))
+            .last()
+            .unwrap()
+            .to_owned();
+        let before = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&key))
+            .unwrap()
+            .rect;
+        rt.wheel(viewport[0] + 20.0, viewport[1] + 20.0, -100000.0);
+        for n in 1..12 {
+            rt.frame(n as f64 / 60.0);
+        }
+        let elements = rt.elements();
+        let last = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&key))
+            .unwrap();
+        assert!(
+            last.rect[1] < before[1],
+            "last result did not scroll at {size:?}"
+        );
+        assert!(
+            last.visible[2] + 1.0 >= last.rect[2] && last.visible[3] + 1.0 >= last.rect[3],
+            "last result is clipped at {size:?}: {last:?}"
+        );
+        assert!(
+            last.rect[1] >= viewport[1] - 1.0
+                && last.rect[1] + last.rect[3] <= viewport[1] + viewport[3] + 1.0
+        );
+    }
+}
+
+#[test]
+fn visual_qa_workspace_capture() {
+    use rune::tooling::{headless, Args};
+
+    let artifact_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("visual-qa/flow-review");
+    std::fs::create_dir_all(&artifact_dir).unwrap();
+
+    let scenarios: &[(&str, fn() -> State)] = &[
+        ("query-idle", state_query_idle),
+        ("query-results", state_query_results),
+        ("query-completion", state_query_completion),
+        ("query-error", state_query_error),
+        ("query-running", state_query_running),
+        ("settings-populated", state_settings_populated),
+        ("settings-loading", state_settings_loading),
+        ("settings-save-failure", state_settings_save_failure),
+        ("overview", state_overview),
+        ("scratchpad", state_scratchpad),
+        ("command-palette", state_command_palette),
+        ("database-chooser-loading", state_database_chooser_loading),
+        ("database-chooser-error", state_database_chooser_error),
+        ("database-chooser-ready", state_database_chooser_ready),
+        (
+            "database-chooser-search-results",
+            state_database_chooser_search_results,
+        ),
+    ];
+
+    for (width, height) in [(900u32, 620u32), (1280u32, 800u32)] {
+        for (slug, factory) in scenarios {
+            let state = factory();
+            let mut runtime = rune::Runtime::new(
+                state,
+                crate::view,
+                (width as f32, height as f32),
+                rune::Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+
+            match *slug {
+                "query-idle" | "query-results" | "query-completion" | "query-error"
+                | "query-running" => {
+                    let node = elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some("query-console"))
+                        .expect("query console");
+                    assert!(node.rect[2] > 0.0 && node.rect[3] > 0.0);
+                    assert!(node.rect[0] + node.rect[2] <= width as f32 + 1.0);
+                    assert!(node.rect[1] + node.rect[3] <= height as f32 + 1.0);
+                }
+                "settings-populated" | "settings-loading" | "settings-save-failure" => {
+                    let node = elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some("settings-panel"))
+                        .expect("settings panel");
+                    assert!(node.rect[2] > 0.0 && node.rect[3] > 0.0);
+                }
+                "overview" => {
+                    let node = elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some("refresh-table-overview"))
+                        .expect("overview refresh control");
+                    assert!(node.rect[2] > 0.0);
+                }
+                "scratchpad" => {
+                    let node = elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some("scratchpad-panel"))
+                        .expect("scratchpad panel");
+                    assert!(node.rect[2] > 0.0 && node.rect[3] > 0.0);
+                }
+                "command-palette" => {
+                    let node = elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some("command-palette-card"))
+                        .expect("command palette card");
+                    assert!(node.rect[2] > 0.0 && node.rect[3] > 0.0);
+                }
+                "database-chooser-loading" => {
+                    let node = elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some("database-chooser-list"))
+                        .expect("database chooser list");
+                    assert!(node.rect[2] > 0.0);
+                }
+                "database-chooser-error" => {
+                    let node = elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some("database-chooser-retry"))
+                        .expect("database chooser retry");
+                    assert!(node.rect[2] > 0.0);
+                }
+                "database-chooser-ready" | "database-chooser-search-results" => {
+                    let node = elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some("database-chooser-list"))
+                        .expect("database chooser list");
+                    assert!(node.rect[2] > 0.0);
+                    let rows = elements
+                        .iter()
+                        .filter(|e| {
+                            e.key
+                                .as_deref()
+                                .is_some_and(|key| key.starts_with("database-row-"))
+                        })
+                        .count();
+                    assert!(rows > 0, "database chooser should show synthetic results");
+                }
+                _ => {}
+            }
+
+            let tree = elements
+                .iter()
+                .map(|element| format!("{:?} {:?} {:?}", element.key, element.text, element.rect))
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(
+                artifact_dir.join(format!("{slug}-{width}x{height}.tree.txt")),
+                &tree,
+            )
+            .unwrap();
+
+            let png_path = artifact_dir.join(format!("{slug}-{width}x{height}.png"));
+            let spec = rune::AppSpec::new(
+                "MyDBMS Rune visual QA",
+                (width as f32, height as f32),
+                *factory,
+                crate::view,
+            );
+            let args = Args::parse_from(vec![
+                "rune".into(),
+                "--snap".into(),
+                png_path.to_string_lossy().into_owned(),
+                "--tree".into(),
+                artifact_dir
+                    .join(format!("{slug}-{width}x{height}.tree.txt"))
+                    .to_string_lossy()
+                    .into_owned(),
+                "--size".into(),
+                format!("{width}x{height}"),
+                "--scale".into(),
+                "1".into(),
+                "--theme".into(),
+                "dark".into(),
+            ]);
+            headless(rune::App::new(spec).windowless(), args);
+            let png = std::fs::read(&png_path).expect("visual qa PNG");
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), width);
+            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), height);
+        }
+    }
+}

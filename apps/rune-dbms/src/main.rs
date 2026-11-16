@@ -15,6 +15,14 @@ mod connections;
 mod diagnostics;
 mod diagnostics_dispatch;
 mod diagnostics_host;
+#[cfg(test)]
+mod visual_qa_browse;
+#[cfg(test)]
+mod visual_qa_connections;
+#[cfg(test)]
+mod visual_qa_modals;
+#[cfg(test)]
+mod visual_qa_workspace;
 #[rustfmt::skip]
 mod diagnostics_view;
 mod auto_refresh;
@@ -215,6 +223,7 @@ struct State {
     scratchpad_ui: scratchpad_view::ScratchpadPanelState,
     scratchpad_open: bool,
     export_open: bool,
+    selected_export_error: Option<String>,
     export_include_headers: bool,
     export_generation: u64,
     current_view_sql_generation: u64,
@@ -2776,7 +2785,31 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let kit = app_kit(s, cx.system_dark());
     let mut tab_overlays = Vec::new();
     let base = if s.route == Route::Diagnostics {
-        diagnostics_host::view(s, cx, &kit).key("diagnostics-workspace")
+        col()
+            .w_full()
+            .h_full()
+            .fill(kit.c.bg_base)
+            .child(
+                row()
+                    .key("diagnostics-navigation")
+                    .w_full()
+                    .h(36.0)
+                    .px(8.0)
+                    .center_y()
+                    .justify_end()
+                    .child(
+                        Button::new("Close Diagnostics")
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(open_diagnostics)
+                            .build(&kit),
+                    ),
+            )
+            .child(
+                diagnostics_host::view(s, cx, &kit)
+                    .key("diagnostics-workspace")
+                    .grow(1.0)
+                    .min_h(0.0),
+            )
     } else {
         col()
             .key("context-tab-shell")
@@ -2792,36 +2825,27 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .on_window_focus(|state: &mut State, focused, _| {
             browse_refresh_host::set_window_visible(state, focused);
         })
-        .child(base)
-        .child(
+        .child(base);
+    if s.route != Route::Diagnostics {
+        root = root.child(
             row()
-                .absolute(
-                    0.0,
-                    if s.route == Route::Diagnostics {
-                        78.0
-                    } else {
-                        0.0
-                    },
-                )
+                .absolute(0.0, 0.0)
                 .w_full()
                 .h(40.0)
                 .padding(4.0)
                 .justify_end()
                 .child(
-                    Button::new(if s.route == Route::Diagnostics {
-                        "Close Diagnostics"
-                    } else {
-                        match s.diagnostics.model.state {
-                            diagnostics::CaptureState::Off => "Diagnostics",
-                            diagnostics::CaptureState::Capturing => "Capturing",
-                            diagnostics::CaptureState::Paused => "Capture paused",
-                        }
+                    Button::new(match s.diagnostics.model.state {
+                        diagnostics::CaptureState::Off => "Diagnostics",
+                        diagnostics::CaptureState::Capturing => "Capturing",
+                        diagnostics::CaptureState::Paused => "Capture paused",
                     })
                     .variant(ButtonVariant::Ghost)
                     .on_press(open_diagnostics)
                     .build(&kit),
                 ),
         );
+    }
     for overlay in tab_overlays {
         root = root.child(overlay);
     }
@@ -2912,7 +2936,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     .color(k.c.text_muted),
             )
             .child(
-                grid::build_with_cell_menu_actions(
+                grid::build_with_header_menu_layer(
                     s,
                     &k,
                     |_s, _column, _direction, _tx| {},
@@ -2920,6 +2944,10 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     None,
                     None,
                     Some(cell_menu_host::dispatch),
+                    None,
+                    None,
+                    None,
+                    Some(overlays),
                 )
                 .key("query-grid")
                 .grow(1.0)
@@ -2932,6 +2960,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .on_press(|state: &mut State| {
                     state.export_open = true;
                     state.export_include_headers = true;
+                    state.selected_export_error = None;
                 })
                 .build(&k)
                 .key("query-export-open"),
@@ -3174,6 +3203,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .on_press(|state: &mut State| {
                 state.export_open = true;
                 state.export_include_headers = true;
+                state.selected_export_error = None;
             })
             .build(&k)
             .key("browse-export-open");
@@ -3187,7 +3217,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .on_press(complete_table_export_dispatch::open)
             .build(&k)
             .key("browse-export-full-table");
-        let browse_grid = grid::build_with_header_menu_actions_and_timestamps(
+        let browse_grid = grid::build_with_header_menu_layer(
             s,
             &k,
             request_table_sort,
@@ -3198,6 +3228,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             Some(header_menu_sort),
             Some(header_timestamp_options),
             Some(header_timestamp_action),
+            Some(overlays),
         )
         .key("browse-grid")
         .grow(1.0)
@@ -3482,11 +3513,30 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                                 .build(&k)
                                 .key("export-full-table-open"),
                         )
+                        .children(s.selected_export_error.as_ref().map(|error| {
+                            text(error)
+                                .key("export-panel-error")
+                                .font(k.ty.small)
+                                .color(k.c.danger.fg)
+                                .w_full()
+                                .min_w(0.0)
+                                .wrap_anywhere()
+                        }))
                         .child(close),
                 ),
         );
     }
     content
+}
+
+fn set_selected_export_error(state: &mut State, message: String) {
+    if !state.export_open {
+        state.error = Some(match state.error.take() {
+            Some(existing) if existing != message => format!("{existing}\n{message}"),
+            _ => message.clone(),
+        });
+    }
+    state.selected_export_error = Some(message);
 }
 
 fn copy_selected_export(
@@ -3495,11 +3545,14 @@ fn copy_selected_export(
     format: grid::TypedExportFormat,
     include_primary_key: bool,
 ) {
+    state.selected_export_error = None;
     state.export_generation = state.export_generation.wrapping_add(1);
     let generation = state.export_generation;
     if format == grid::TypedExportFormat::InsertSql && state.route == Route::Sql {
-        state.error =
-            Some("INSERT export is unavailable because query results have no source table".into());
+        set_selected_export_error(
+            state,
+            "INSERT export is unavailable because query results have no source table".into(),
+        );
         return;
     }
     let table = state.table.clone().unwrap_or_default();
@@ -3511,7 +3564,7 @@ fn copy_selected_export(
     let (page, selected) = match active.selected_export_snapshot(&table) {
         Ok(snapshot) => snapshot,
         Err(error) => {
-            state.error = Some(format!("Could not export selected rows: {error:?}"));
+            set_selected_export_error(state, format!("Could not export selected rows: {error:?}"));
             return;
         }
     };
@@ -3530,7 +3583,10 @@ fn copy_selected_export(
                 state.status = "Selected rows copied".into();
                 state.export_open = false;
             }
-            Err(error) => state.error = Some(format!("Could not export selected rows: {error:?}")),
+            Err(error) => set_selected_export_error(
+                state,
+                format!("Could not export selected rows: {error:?}"),
+            ),
         }
         return;
     };
@@ -3546,9 +3602,10 @@ fn copy_selected_export(
                     state.status = "Selected rows copied".into();
                     state.export_open = false;
                 }
-                Err(error) => {
-                    state.error = Some(format!("Could not export selected rows: {error:?}"))
-                }
+                Err(error) => set_selected_export_error(
+                    state,
+                    format!("Could not export selected rows: {error:?}"),
+                ),
             }
         });
     });
@@ -3574,6 +3631,10 @@ fn export_completion_is_current(
 }
 
 fn copy_current_view_sql(state: &mut State, tx: &mut Tx) {
+    let from_export = state.export_open;
+    if from_export {
+        state.selected_export_error = None;
+    }
     if state.route != Route::Browse || !state.has_page {
         return;
     }
@@ -3583,16 +3644,28 @@ fn copy_current_view_sql(state: &mut State, tx: &mut Tx) {
         state.displayed_browse_request.clone(),
         state.engine.clone(),
     ) else {
-        state.error = Some("Current-view SQL is unavailable for this page.".into());
+        set_current_view_sql_error(
+            state,
+            from_export,
+            "Current-view SQL is unavailable for this page.".into(),
+        );
         return;
     };
     if request.context != SelectedExportContext::capture(state) {
-        state.error = Some("Current-view SQL is unavailable for this page.".into());
+        set_current_view_sql_error(
+            state,
+            from_export,
+            "Current-view SQL is unavailable for this page.".into(),
+        );
         return;
     }
     let columns = state.grid.column_metadata();
     if columns.is_empty() {
-        state.error = Some("Current-view SQL is unavailable for this page.".into());
+        set_current_view_sql_error(
+            state,
+            from_export,
+            "Current-view SQL is unavailable for this page.".into(),
+        );
         return;
     }
 
@@ -3617,22 +3690,35 @@ fn copy_current_view_sql(state: &mut State, tx: &mut Tx) {
                 {
                     return;
                 }
-                finish_current_view_sql_copy(state, tx, result);
+                finish_current_view_sql_copy(state, tx, result, from_export);
             });
         });
     } else {
-        finish_current_view_sql_copy(state, tx, render());
+        finish_current_view_sql_copy(state, tx, render(), from_export);
     }
 }
 
-fn finish_current_view_sql_copy(state: &mut State, tx: &mut Tx, result: Result<String, String>) {
+fn set_current_view_sql_error(state: &mut State, from_export: bool, message: String) {
+    if from_export {
+        set_selected_export_error(state, message);
+    } else {
+        state.error = Some(message);
+    }
+}
+
+fn finish_current_view_sql_copy(
+    state: &mut State,
+    tx: &mut Tx,
+    result: Result<String, String>,
+    from_export: bool,
+) {
     match result {
         Ok(sql) => {
             tx.copy(sql);
             state.status = "Current-view SQL copied".into();
             state.export_open = false;
         }
-        Err(message) => state.error = Some(message),
+        Err(message) => set_current_view_sql_error(state, from_export, message),
     }
 }
 
@@ -3650,11 +3736,14 @@ fn save_selected_export(
     format: grid::TypedExportFormat,
     include_primary_key: bool,
 ) {
+    state.selected_export_error = None;
     state.export_generation = state.export_generation.wrapping_add(1);
     let generation = state.export_generation;
     if format == grid::TypedExportFormat::InsertSql && state.route == Route::Sql {
-        state.error =
-            Some("INSERT export is unavailable because query results have no source table".into());
+        set_selected_export_error(
+            state,
+            "INSERT export is unavailable because query results have no source table".into(),
+        );
         return;
     }
     let table = if state.route == Route::Sql {
@@ -3673,7 +3762,7 @@ fn save_selected_export(
     let (page, selected) = match active.selected_export_snapshot(&table) {
         Ok(snapshot) => snapshot,
         Err(error) => {
-            state.error = Some(format!("Could not export selected rows: {error:?}"));
+            set_selected_export_error(state, format!("Could not export selected rows: {error:?}"));
             return;
         }
     };
@@ -3689,7 +3778,10 @@ fn save_selected_export(
             match grid::GridState::render_export_snapshot(&page, &selected, format, &options) {
                 Ok(content) => content,
                 Err(error) => {
-                    state.error = Some(format!("Could not export selected rows: {error:?}"));
+                    set_selected_export_error(
+                        state,
+                        format!("Could not export selected rows: {error:?}"),
+                    );
                     return;
                 }
             };
@@ -3717,15 +3809,17 @@ fn save_selected_export(
                         state.status = "Selected rows exported".into();
                         state.export_open = false;
                     }
-                    Err(error) if current => {
-                        state.error = Some(format!("Could not write export file: {error}"))
-                    }
+                    Err(error) if current => set_selected_export_error(
+                        state,
+                        format!("Could not write export file: {error}"),
+                    ),
                     _ => {}
                 },
                 Ok(None) => {}
-                Err(error) if current => {
-                    state.error = Some(format!("Could not open export dialog: {error}"))
-                }
+                Err(error) if current => set_selected_export_error(
+                    state,
+                    format!("Could not open export dialog: {error}"),
+                ),
                 Err(_) => {}
             }
         });
@@ -3740,7 +3834,10 @@ fn save_selected_export(
             let content = match result {
                 Ok(content) => content,
                 Err(error) => {
-                    state.error = Some(format!("Could not export selected rows: {error:?}"));
+                    set_selected_export_error(
+                        state,
+                        format!("Could not export selected rows: {error:?}"),
+                    );
                     return;
                 }
             };
@@ -3777,11 +3874,10 @@ fn save_selected_export(
                                             state.status = "Selected rows exported".into();
                                             state.export_open = false;
                                         }
-                                        Err(error) => {
-                                            state.error = Some(format!(
-                                                "Could not write export file: {error}"
-                                            ))
-                                        }
+                                        Err(error) => set_selected_export_error(
+                                            state,
+                                            format!("Could not write export file: {error}"),
+                                        ),
                                     }
                                 }
                             });
@@ -3790,7 +3886,10 @@ fn save_selected_export(
                     Ok(None) => {}
                     Err(error) => {
                         if export_completion_is_current(state, generation, route, &context) {
-                            state.error = Some(format!("Could not open export dialog: {error}"));
+                            set_selected_export_error(
+                                state,
+                                format!("Could not open export dialog: {error}"),
+                            );
                         }
                     }
                 },
@@ -7937,6 +8036,7 @@ mod tests {
     fn mounted_selected_export_write_failure_is_reported_without_changing_browse_state() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
+        state.error = Some("Earlier workspace failure".into());
         let selected = state.grid.row_identity_at(1).unwrap().to_owned();
         state.grid.table_state_mut().select(selected);
         let page_generation = state.page_generation;
@@ -7963,9 +8063,20 @@ mod tests {
 
         assert!(runtime
             .state
-            .error
+            .selected_export_error
             .as_deref()
             .is_some_and(|error| error.contains("Could not write export file")));
+        assert_eq!(
+            runtime.state.error.as_deref(),
+            Some("Earlier workspace failure")
+        );
+        assert!(runtime.elements().iter().any(|node| {
+            node.key.as_deref() == Some("export-panel-error")
+                && node
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.contains("Could not write export file"))
+        }));
         assert!(!missing_parent.exists());
         assert!(!path.exists());
         assert_eq!(runtime.state.page_generation, page_generation);
@@ -7987,10 +8098,47 @@ mod tests {
         settle_worker(&mut runtime);
         assert!(runtime
             .state
-            .error
+            .selected_export_error
             .as_deref()
             .is_some_and(|e| e.contains("TruncatedPreview")));
         assert!(clipboard.text().is_none());
+    }
+
+    #[test]
+    fn mounted_selected_export_failure_after_panel_dismissal_remains_visible() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.error = Some("Earlier workspace failure".into());
+        let selected = state.grid.row_identity_at(1).unwrap().to_owned();
+        state.grid.table_state_mut().select(selected);
+        let missing_parent = std::env::temp_dir().join(format!(
+            "mydbms-export-dismissed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
+        click_element(&mut runtime, "browse-export-open");
+        click_element(&mut runtime, "export-save-csv");
+        runtime.update(|state, _| state.export_open = false);
+        runtime
+            .resolve_file_dialog(Some(missing_parent.join("rows.csv")))
+            .unwrap();
+        runtime.frame(1.0 / 60.0);
+        let error = runtime.state.error.as_deref().expect("workspace error");
+        assert!(error.contains("Could not write export file"));
+        assert!(error.contains("Earlier workspace failure"));
+        assert!(runtime
+            .state
+            .selected_export_error
+            .as_deref()
+            .is_some_and(|message| error.ends_with(message)));
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|node| node.text.as_deref() == Some(error)));
     }
 
     #[test]

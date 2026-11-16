@@ -102,6 +102,17 @@ pub struct GridState {
     local_sort_error: Option<String>,
 }
 
+#[cfg(test)]
+impl GridState {
+    pub(crate) fn visual_review_menu(&mut self, header: bool) {
+        if header {
+            self.header_menu = Some((1, (120.0, 32.0)));
+        } else {
+            self.cell_menu = Some((cell_menu::target_at(self, 0, 1).unwrap(), (120.0, 52.0)));
+        }
+    }
+}
+
 /// Decoded, bounded page projection. Construct this away from the UI thread;
 /// installing it only swaps vectors and resets small interaction state.
 pub struct PreparedGridPage {
@@ -1088,6 +1099,38 @@ pub fn build_with_header_menu_actions_and_timestamps<S: GridStateAccess + 'stati
         fn(&mut S, &str, &HeaderTimestampContext, HeaderTimestampAction, &mut Tx),
     >,
 ) -> El {
+    build_with_header_menu_layer(
+        state,
+        kit,
+        on_sort,
+        on_select,
+        on_inspect,
+        on_cell_open,
+        on_cell_intent,
+        on_header_sort,
+        on_timestamp_options,
+        on_timestamp_action,
+        None,
+    )
+}
+
+/// Mount menu surfaces above surrounding toolbars while keeping their point anchors
+/// in the grid's local coordinate system. Existing builders keep local surfaces.
+pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
+    state: &S,
+    kit: &rune_kit::Kit,
+    on_sort: impl Fn(&mut S, &str, SortDir, &mut Tx) + 'static,
+    on_select: Option<fn(&mut S, usize, &mut Tx)>,
+    on_inspect: Option<fn(&mut S, usize, &mut Tx)>,
+    on_cell_open: Option<fn(&mut S, usize, usize, &mut Tx)>,
+    on_cell_intent: Option<fn(&mut S, cell_menu::CellTarget, cell_menu::CellMenuIntent, &mut Tx)>,
+    on_header_sort: Option<fn(&mut S, &str, HeaderSortScope, SortDir, &mut Tx)>,
+    on_timestamp_options: Option<fn(&S, &str) -> Option<HeaderTimestampOptions>>,
+    on_timestamp_action: Option<
+        fn(&mut S, &str, &HeaderTimestampContext, HeaderTimestampAction, &mut Tx),
+    >,
+    menu_layer: Option<&mut Vec<El>>,
+) -> El {
     let cell_font = kit.ty.mono.features("'tnum' 1");
     let cell_text = kit.c.text_base;
     let muted_text = kit.c.text_muted;
@@ -1338,6 +1381,7 @@ pub fn build_with_header_menu_actions_and_timestamps<S: GridStateAccess + 'stati
             }
         });
     let mut overlays = Vec::new();
+    let mut anchors = Vec::new();
     if let Some((index, point)) = state.grid_state().header_menu {
         if let Some(column_name) = state
             .grid_state()
@@ -1445,7 +1489,7 @@ pub fn build_with_header_menu_actions_and_timestamps<S: GridStateAccess + 'stati
                 .trigger(el())
                 .open(true)
                 .min_width(248.0)
-                .at(point.0, point.1)
+                .gutter(0.0)
                 .item(
                     MenuItem::new("Sort Database Ascending")
                         .checked(database_ascending)
@@ -1555,7 +1599,7 @@ pub fn build_with_header_menu_actions_and_timestamps<S: GridStateAccess + 'stati
                     .item(timestamp_menu_item)
                     .separator();
             }
-            header_menu
+            let anchor = header_menu
                 .item(
                     MenuItem::new("Copy Column Name").on_select_tx(move |state: &mut S, tx| {
                         tx.copy(copied_name.clone());
@@ -1564,6 +1608,7 @@ pub fn build_with_header_menu_actions_and_timestamps<S: GridStateAccess + 'stati
                 )
                 .on_close(|state: &mut S| state.grid_state_mut().header_menu = None)
                 .build(kit, &mut overlays);
+            anchors.push(anchor.absolute(point.0, point.1).size(0.0, 0.0));
         }
     }
     if let Some((target, point)) = state.grid_state().cell_menu.clone() {
@@ -1571,7 +1616,7 @@ pub fn build_with_header_menu_actions_and_timestamps<S: GridStateAccess + 'stati
             let mut menu = Menu::new("grid-cell-menu")
                 .trigger(el())
                 .open(true)
-                .at(point.0, point.1);
+                .gutter(0.0);
             for action in cell_menu::actions_for_target(&target) {
                 let item_target = target.clone();
                 menu = menu.item(MenuItem::new(action.label()).on_select_tx(
@@ -1581,13 +1626,21 @@ pub fn build_with_header_menu_actions_and_timestamps<S: GridStateAccess + 'stati
                     },
                 ));
             }
-            menu.on_close(|state: &mut S| state.grid_state_mut().cell_menu = None)
+            let anchor = menu
+                .on_close(|state: &mut S| state.grid_state_mut().cell_menu = None)
                 .build(kit, &mut overlays);
+            anchors.push(anchor.absolute(point.0, point.1).size(0.0, 0.0));
         }
     }
     // Keep both scroll owners and the focusable grid at stable paths when menus
     // mount. Absolute menu layers are siblings of the clipped scrolling content.
-    table.children(overlays)
+    let table = table.children(anchors);
+    if let Some(layer) = menu_layer {
+        layer.extend(overlays);
+        table
+    } else {
+        table.children(overlays)
+    }
 }
 
 fn cell_column_for_row(grid: &GridState, row: usize) -> Option<usize> {

@@ -397,6 +397,10 @@ pub fn section<H: Host>(host: &H, _: &mut Cx<H>, kit: &Kit, actions: Actions<H>)
                     "This table has about {} rows. Exporting it may take a while.",
                     grouped_count(*estimate)
                 ))
+                .key("complete-export-warning")
+                .w_full()
+                .min_w(0.0)
+                .wrap_anywhere()
                 .color(kit.c.text_muted),
             );
             let confirm = Button::new("Continue export").variant(ButtonVariant::Submit);
@@ -455,6 +459,10 @@ pub fn section<H: Host>(host: &H, _: &mut Cx<H>, kit: &Kit, actions: Actions<H>)
         Phase::Failed => {
             body = body.child(
                 text(state.error.unwrap_or("The table could not be exported."))
+                    .key("complete-export-error")
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap_anywhere()
                     .color(kit.c.danger.fg),
             );
             let retry = Button::new("Try again").variant(ButtonVariant::Neutral);

@@ -1,7 +1,7 @@
 //! Rune rendering for the Swift Diagnostics workspace. The host passes a
 //! narrow set of typed callbacks; this module has no dependency on app State.
 use crate::diagnostics::{CaptureState, Event, Model};
-use rune::{El, TextEdit, TextStyle, Tx, col, row, spacer, text};
+use rune::{col, row, spacer, text, El, TextEdit, TextStyle, Tx};
 use rune_kit::{Button, ButtonVariant, TextInput};
 
 /// Reusable application-log workflow adapter. The diagnostics owner mounts
@@ -65,6 +65,7 @@ pub fn view<H: 'static>(
         col()
             .grow(1.0)
             .min_w(260.0)
+            .min_h(48.0)
             .gap(3.0)
             .child(
                 text("Diagnostics")
@@ -76,7 +77,8 @@ pub fn view<H: 'static>(
                     "Session-only query and performance trace · app logs use macOS Unified Logging",
                 )
                 .font(k.ty.small)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
             ),
     );
     let (label, button) = match model.state {
@@ -122,8 +124,22 @@ pub fn view<H: 'static>(
     });
     head = head.child(application_logs);
     root = root.child(head).child(metric_strip(model, k));
+    if model.loading {
+        root = root.child(
+            text("Loading diagnostics…")
+                .key("diagnostics-loading-status")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .padding(10.0),
+        );
+    }
     if let Some(error) = &model.error {
-        root = root.child(text(error).color(k.c.danger.fg).padding(10.0));
+        root = root.child(
+            text(error)
+                .color(k.c.danger.fg)
+                .wrap_anywhere()
+                .padding(10.0),
+        );
     }
     let selected = model
         .selected
@@ -212,7 +228,9 @@ pub fn view<H: 'static>(
     let rows = model.filtered();
     if rows.is_empty() {
         timeline = timeline.child(
-            text(if model.events.is_empty() {
+            text(if model.loading {
+                "Loading operations…"
+            } else if model.events.is_empty() {
                 "Start capture, then use the database workspace."
             } else {
                 "No matching operations. Clear a filter or search phrase."
@@ -271,9 +289,9 @@ pub fn view<H: 'static>(
     let detail = if let Some(e) = selected {
         detail_view(model, e, k, actions)
     } else {
-        col().grow(1.0).h_full().gap(8.0).padding(22.0)
+        col().grow(1.0).min_w(0.0).h_full().gap(8.0).padding(22.0)
         .child(text("Select an operation").font(TextStyle::new(18.0,600.0)).color(k.c.text_base))
-        .child(text("Choose a timeline entry to inspect SQL, parameters, total duration, cache, and errors.").color(k.c.text_muted))
+        .child(text("Choose a timeline entry to inspect SQL, parameters, total duration, cache, and errors.").color(k.c.text_muted).wrap_anywhere())
     };
     split = split.child(detail);
     root.child(split)
