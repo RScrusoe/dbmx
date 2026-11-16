@@ -20,6 +20,9 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
             connections::columns_for_pane_width(rect[2])
         })
         .unwrap_or(3);
+    let sidebar_max = cx
+        .layout_with("start-shell", |rect| sidebar_max_width(rect[2]))
+        .unwrap_or(420.0);
     let mut context = row()
         .key("start-context-toolbar")
         .flex_wrap()
@@ -190,17 +193,20 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
         database_chooser(s, k, &mut overlays);
     }
     let base = row()
+        .key("start-shell")
         .w_full()
         .h_full()
         .fill(background)
         .child(
             col()
-                .w(260.0)
+                .key("start-sidebar")
+                .w(sidebar_width(s.sidebar_width, sidebar_max))
                 .h_full()
                 .fill(side_background)
                 .child(row().h(36.0).w_full().window_drag())
                 .child(sidebar.grow(1.0).min_h(0.0)),
         )
+        .child(sidebar_divider(sidebar_max, k))
         .child(
             col()
                 .key("start-main-pane")
@@ -537,6 +543,37 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
     );
 }
 
+fn sidebar_max_width(window_width: f32) -> f32 {
+    (window_width - 367.0).clamp(180.0, 420.0)
+}
+
+fn sidebar_width(width: f32, max_width: f32) -> f32 {
+    if width.is_finite() && width > 0.0 {
+        width.clamp(180.0, max_width)
+    } else {
+        260.0_f32.min(max_width)
+    }
+}
+
+fn sidebar_divider(max_width: f32, kit: &rune_kit::Kit) -> El {
+    row()
+        .key("sidebar-divider")
+        .w(7.0)
+        .h_full()
+        .justify_center()
+        .child(col().w(1.0).h_full().fill(kit.c.border_muted))
+        .cursor(Cursor::ResizeColumn)
+        .help("Drag to resize sidebar")
+        .on_drag(move |state: &mut State, drag: &mut Drag, tx: &mut Tx| {
+            tx.instant();
+            match drag.phase {
+                Phase::Down => drag.data = sidebar_width(state.sidebar_width, max_width),
+                Phase::Move => state.sidebar_width = sidebar_width(drag.data + drag.dx, max_width),
+                _ => {}
+            }
+        })
+}
+
 /// Counts read as "1 table" / "0 tables" / "2 tables" everywhere the sidebar
 /// states a total.
 fn table_count_label(count: usize) -> String {
@@ -631,6 +668,16 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
         }
     }
     if !recent.is_empty() || !other.is_empty() {
+        if !recent.is_empty() {
+            list = list.child(
+                col()
+                    .key("table-section-separator")
+                    .w_full()
+                    .h(13.0)
+                    .py(6.0)
+                    .child(col().w_full().h(1.0).fill(k.c.border_muted)),
+            );
+        }
         let section = if recent.is_empty() {
             "ALL TABLES"
         } else {
@@ -667,21 +714,27 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
         .gap(8.0)
         .padding(10.0)
         .child(
-            Button::new("‹  Connections")
-                .variant(ButtonVariant::Ghost)
-                .on_press(return_to_connections)
-                .build(k)
-                .key("back-to-connections"),
+            row()
+                .key("back-to-connections")
+                .w_full()
+                .h(28.0)
+                .center_y()
+                .focusable(true)
+                .role("button")
+                .label("Connections")
+                .cursor(Cursor::Pointer)
+                .child(
+                    text("‹  Connections")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                )
+                .on_press(return_to_connections),
         )
         .child(
             col()
                 .key("table-context")
                 .w_full()
-                .padding(10.0)
                 .gap(4.0)
-                .radius(6.0)
-                .fill(k.c.layer_01)
-                .child(text("CONNECTION").font(k.ty.small).color(k.c.text_muted))
                 .child(
                     text(
                         s.profile
@@ -690,8 +743,10 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
                             .map(|p| p.name.as_str())
                             .unwrap_or("Connection"),
                     )
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_base)
+                    .key("table-context-profile")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .w_full()
                     .truncate(),
                 )
                 .child(
@@ -701,6 +756,7 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
                         .center_y()
                         .child(
                             text(s.database.as_deref().unwrap_or("Database"))
+                                .key("table-context-database")
                                 .font(k.ty.ui_medium)
                                 .color(k.c.text_base)
                                 .truncate()
@@ -737,7 +793,7 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
             TextInput::new(&s.table_search)
                 .placeholder("Filter tables")
                 .label("Filter tables")
-                .width(Some(240.0))
+                .width(None)
                 .active_descendant(s.table_sidebar_highlight.clone())
                 .on_edit(|s: &mut State| &mut s.table_search)
                 .on_change(|s: &mut State, _| s.table_sidebar_highlight = None)
@@ -895,6 +951,9 @@ mod table_sidebar_tests {
     fn sidebar_view(state: &State, cx: &mut Cx<State>) -> El {
         let kit = rune_theme_opencode::kit(cx.system_dark());
         let c = &kit.c;
+        let max_width = cx
+            .layout_with("synthetic-shell", |rect| sidebar_max_width(rect[2]))
+            .unwrap_or(420.0);
         row()
             .key("synthetic-shell")
             .w_full()
@@ -903,18 +962,12 @@ mod table_sidebar_tests {
             .child(
                 col()
                     .key("synthetic-table-sidebar")
-                    .w(260.0)
+                    .w(sidebar_width(state.sidebar_width, max_width))
                     .h_full()
                     .fill(c.layer_01)
                     .child(table_sidebar(state, kit)),
             )
-            .child(
-                col()
-                    .key("synthetic-shell-divider")
-                    .w(1.0)
-                    .h_full()
-                    .fill(c.border_muted),
-            )
+            .child(sidebar_divider(max_width, kit))
             .child(
                 col()
                     .key("synthetic-shell-detail")
@@ -1410,6 +1463,66 @@ mod table_sidebar_tests {
         ));
         assert_eq!(state.browse.filters, vec![filter]);
         assert_eq!(state.status, "Saved filters forgotten");
+    }
+
+    fn rect_for(runtime: &Runtime<State>, key: &str) -> [f32; 4] {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .rect
+    }
+
+    #[test]
+    fn sidebar_drag_clamps_width_and_search_tracks_panel() {
+        let mut runtime = mounted(sidebar_state());
+        let divider = rect_for(&runtime, "sidebar-divider");
+        let x = divider[0] + divider[2] / 2.0;
+        let y = divider[1] + 100.0;
+        runtime.pointer_move(x, y);
+        runtime.pointer_down(x, y);
+        runtime.pointer_move(x + 100.0, y);
+        runtime.frame(0.0);
+        runtime.pointer_up(x + 100.0, y);
+        runtime.frame(0.0);
+        assert_eq!(runtime.state.sidebar_width, 360.0);
+        let panel = rect_for(&runtime, "synthetic-table-sidebar");
+        let search = rect_for(&runtime, "table-search");
+        assert!(search[2] > 300.0 && search[0] + search[2] <= panel[0] + panel[2]);
+        assert_eq!(sidebar_width(1.0, 420.0), 180.0);
+        assert_eq!(sidebar_width(900.0, 420.0), 420.0);
+        assert_eq!(sidebar_width(f32::NAN, 420.0), 260.0);
+        assert_eq!(sidebar_max_width(600.0), 233.0);
+        assert_eq!(sidebar_width(420.0, sidebar_max_width(600.0)), 233.0);
+    }
+
+    #[test]
+    fn long_context_names_stay_inside_panel_and_sections_are_separated() {
+        let mut state = sidebar_state();
+        state.database =
+            Some("tenant_with_an_extremely_long_database_name_that_must_truncate_safely".into());
+        let mut runtime = mounted(state);
+        runtime.state.sidebar_width = 180.0;
+        runtime.frame(0.0);
+        let panel = rect_for(&runtime, "synthetic-table-sidebar");
+        for key in [
+            "table-context-profile",
+            "table-context-database",
+            "table-context-count",
+            "table-search",
+        ] {
+            let rect = rect_for(&runtime, key);
+            assert!(
+                rect[0] >= panel[0] && rect[0] + rect[2] <= panel[0] + panel[2] + 0.1,
+                "{key}: {rect:?} / {panel:?}"
+            );
+        }
+        let runtime = mounted(sidebar_state());
+        let recent = rect_for(&runtime, "table-section-recent");
+        let separator = rect_for(&runtime, "table-section-separator");
+        let other = rect_for(&runtime, "table-section-all");
+        assert!(recent[1] < separator[1] && separator[1] + separator[3] <= other[1]);
     }
 
     #[test]

@@ -27,6 +27,8 @@ class PrepareRuneTests(unittest.TestCase):
         (self.root / "scripts").mkdir(parents=True)
         (self.root / "apps/rune-dbms/patches").mkdir(parents=True)
         shutil.copy(ROOT / "scripts/prepare-rune.sh", self.root / "scripts/prepare-rune.sh")
+        shutil.copy(ROOT / "apps/rune-dbms/patches/flat-buttons.patch",
+                    self.root / "apps/rune-dbms/patches/flat-buttons.patch")
         self.rune = self.root / "rune"
 
     def tearDown(self):
@@ -47,6 +49,31 @@ class PrepareRuneTests(unittest.TestCase):
             "crates/rune/src/window/events.rs": "base events\n",
             "crates/rune/src/text.rs": "base text\n",
             "crates/rune/src/text/visible_fragments.rs": "base fragments\n",
+            "crates/rune-kit/src/actions.rs": (
+                "        ButtonVariant::Outline => Skin { border: Some((1.0, c.border_muted)), ..ghost(c.text_base, c.text_base) },\n"
+                "        ButtonVariant::Contrast => Skin {\n"
+                "            fill: c.bg_contrast,\n"
+                "            sheen: Some([k.light_on(0.2, c.bg_contrast), k.light(0.0)]),\n"
+                "            shadows: e.button_contrast.clone(),\n"
+                "            border: None,\n"
+                "            hover: k.on(c.contrast_hover, c.bg_contrast),\n"
+                "            pressed: k.on(c.contrast_pressed, c.bg_contrast),\n"
+                "            ink: c.text_contrast,\n"
+                "            icon: c.text_contrast,\n"
+                "            disabled_opacity: 0.4,\n"
+                "        },\n"
+                "        ButtonVariant::Submit => Skin {\n"
+                "            fill: c.bg_icon_button_contrast,\n"
+                "            sheen: Some([k.on(c.submit_highlight, c.bg_icon_button_contrast), k.light(0.0)]),\n"
+                "            shadows: e.button_contrast.clone(),\n"
+                "            border: None,\n"
+                "            hover: k.on(c.submit_hover, c.bg_icon_button_contrast),\n"
+                "            pressed: k.on(c.contrast_pressed, c.bg_icon_button_contrast),\n"
+                "            ink: c.submit_fg,\n"
+                "            icon: c.submit_fg,\n"
+                "            disabled_opacity: 0.4,\n"
+                "        },\n"
+            ),
             "unrelated.txt": "keep me\n",
         }
         for name, content in paths.items():
@@ -105,9 +132,12 @@ class PrepareRuneTests(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertEqual((self.rune / "crates/rune/src/platform/reopen.rs").read_text(), "patched reopen\n")
         self.assertEqual((self.rune / "crates/rune/src/text.rs").read_text(), "patched text\n")
+        actions = (self.rune / "crates/rune-kit/src/actions.rs").read_text()
+        self.assertEqual(actions.count("sheen: None,"), 2)
+        self.assertNotIn("sheen: Some(", actions)
         second = self.run_prepare(True)
         self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertEqual(self.git("status", "--porcelain", cwd=self.rune).stdout.count(" M "), 3)
+        self.assertEqual(self.git("status", "--porcelain", cwd=self.rune).stdout.count(" M "), 4)
 
     def test_conflict_fails_without_reset_or_unrelated_damage(self):
         self.init_rune()

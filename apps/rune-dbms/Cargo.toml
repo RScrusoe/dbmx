@@ -30,3 +30,6 @@ jiff = "=0.2.40"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFPreferences", "CFPropertyList", "CFString"] }
+
+[dev-dependencies]
+png = "0.18"

@@ -355,7 +355,10 @@ mod runtime_tests {
         }
     }
     fn runtime_view(h: &Host, cx: &mut Cx<Host>) -> El {
-        let kit = rune_theme_opencode::kit(cx.system_dark());
+        let kit = crate::settings_view::appearance::kit_with_accent(
+            &rune_theme_opencode::kit(cx.system_dark()),
+            None,
+        );
         let mut overlays = Vec::new();
         let mut root = col().child(view(h, cx, &kit, &mut overlays));
         for overlay in overlays {
@@ -603,6 +606,57 @@ mod runtime_tests {
             assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
             assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), width);
             assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), height);
+
+            let mut runtime = Runtime::new(
+                synthetic_host(),
+                runtime_view,
+                (width as f32, height as f32),
+                Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            let apply = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("filter-editor-apply"))
+                .expect("rendered Apply filters button");
+            let expected_fill = crate::settings_view::appearance::kit_with_accent(
+                &rune_theme_opencode::kit(true),
+                None,
+            )
+            .c
+            .bg_icon_button_contrast;
+            assert_eq!(apply.fill, expected_fill, "Apply keeps the accent fill");
+
+            let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
+            decoder.set_transformations(
+                png::Transformations::EXPAND
+                    | png::Transformations::STRIP_16
+                    | png::Transformations::ALPHA,
+            );
+            let mut reader = decoder.read_info().expect("decode rendered filter PNG");
+            let mut pixels = vec![0; reader.output_buffer_size().expect("PNG buffer size")];
+            let info = reader
+                .next_frame(&mut pixels)
+                .expect("read rendered filter frame");
+            assert_eq!(info.color_type, png::ColorType::Rgba);
+            let pixel = |x: f32, y: f32| {
+                let x = x.floor() as u32;
+                let y = y.floor() as u32;
+                let offset = ((y * info.width + x) * 4) as usize;
+                [
+                    pixels[offset],
+                    pixels[offset + 1],
+                    pixels[offset + 2],
+                    pixels[offset + 3],
+                ]
+            };
+            let x = apply.rect[0] + 9.0;
+            let top = pixel(x, apply.rect[1] + 5.0);
+            let bottom = pixel(x, apply.rect[1] + apply.rect[3] - 5.0);
+            assert_eq!(
+                top, bottom,
+                "Apply filters has a flat rendered fill at {width}x{height}"
+            );
         }
     }
 }

@@ -3654,6 +3654,7 @@ dependencies = [
  "my-dbms-ffi",
  "objc2-core-foundation",
  "plist",
+ "png 0.18.1",
  "rune",
  "rune-kit",
  "rune-theme-opencode",

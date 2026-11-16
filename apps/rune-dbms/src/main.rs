@@ -238,6 +238,7 @@ struct State {
     table_sidebar: table_sidebar_host::HostState,
     sidebar_bypass_target: Option<(String, String, String)>,
     table_sidebar_highlight: Option<String>,
+    sidebar_width: f32,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -3101,12 +3102,14 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .build(&k, overlays);
         let previous = Button::new("Previous")
             .variant(ButtonVariant::Neutral)
+            .control_size(rune_kit::ControlSize::Small)
             .disabled(s.browse.offset == 0 || s.loading)
             .on_press(previous_page)
             .build(&k)
             .key("browse-page-previous");
         let next = Button::new("Next")
             .variant(ButtonVariant::Neutral)
+            .control_size(rune_kit::ControlSize::Small)
             .disabled(!s.has_page || s.loading || !s.grid_has_more)
             .on_press(next_page)
             .build(&k)
@@ -3194,11 +3197,13 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .child(clear_sort);
         let copy = Button::new("Copy rows")
             .variant(ButtonVariant::Neutral)
+            .control_size(rune_kit::ControlSize::Small)
             .on_press_tx(copy_grid_selection)
             .build(&k)
             .key("browse-copy-selected");
         let export = Button::new("Export selected…")
             .variant(ButtonVariant::Neutral)
+            .control_size(rune_kit::ControlSize::Small)
             .disabled(s.grid.selected_row_indices().is_empty())
             .on_press(|state: &mut State| {
                 state.export_open = true;
@@ -3209,11 +3214,13 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .key("browse-export-open");
         let scratchpad_toggle = Button::new("Scratchpad")
             .variant(ButtonVariant::Ghost)
+            .control_size(rune_kit::ControlSize::Small)
             .on_press(|state: &mut State| state.scratchpad_open = !state.scratchpad_open)
             .build(&k)
             .key("toggle-scratchpad");
         let export_full_table = Button::new("Export full table…")
             .variant(ButtonVariant::Neutral)
+            .control_size(rune_kit::ControlSize::Small)
             .on_press(complete_table_export_dispatch::open)
             .build(&k)
             .key("browse-export-full-table");
@@ -3252,7 +3259,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         content = content.child(workspace);
         let auto_refresh = Button::new(s.browse_refresh.label())
             .variant(ButtonVariant::Ghost)
-            .control_size(rune_kit::ControlSize::Mini)
+            .control_size(rune_kit::ControlSize::Small)
             .help(s.browse_refresh.pause_help().unwrap_or_else(|| {
                 "Refresh this table automatically every 5, 10, or 30 seconds".into()
             }))
@@ -3260,46 +3267,32 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .build(&k)
             .key("browse-auto-refresh");
         let count_control = row_count_host::control(s, &k);
-        let mut footer_actions = row()
-            .key("browse-footer-actions")
+        let footer = row()
+            .key("browse-status-footer")
             .w_full()
-            .flex_wrap()
             .min_h(28.0)
+            .scroll_x()
             .center_y()
-            .gap(6.0)
+            .gap(4.0)
             .child(copy)
             .child(export)
             .child(export_full_table)
             .child(
                 Button::new("Copy SQL")
                     .variant(ButtonVariant::Neutral)
+                    .control_size(rune_kit::ControlSize::Small)
                     .disabled(s.displayed_browse_request.is_none())
                     .on_press_tx(|state: &mut State, tx: &mut Tx| copy_current_view_sql(state, tx))
                     .build(&k)
                     .key("browse-copy-sql"),
             )
-            .child(scratchpad_toggle);
-        footer_actions = footer_actions.child(spacer()).child(auto_refresh);
-        let footer = col()
-            .key("browse-status-footer")
-            .w_full()
-            .min_h(60.0)
-            .gap(2.0)
-            .child(footer_actions)
-            .child(
-                row()
-                    .key("browse-footer-page-controls")
-                    .w_full()
-                    .h(28.0)
-                    .center_y()
-                    .gap(6.0)
-                    .child(size_select)
-                    .child(previous)
-                    .child(text(page_range).font(k.ty.small).color(k.c.text_muted))
-                    .child(next)
-                    .child(spacer())
-                    .child(count_control),
-            );
+            .child(scratchpad_toggle)
+            .child(size_select)
+            .child(previous)
+            .child(text(page_range).font(k.ty.small).color(k.c.text_muted))
+            .child(next)
+            .child(auto_refresh)
+            .child(count_control);
         content = content.child(footer);
     } else {
         content = content.child(
@@ -8685,6 +8678,7 @@ mod tests {
                     "browse-copy-selected",
                     "browse-export-open",
                     "browse-export-full-table",
+                    "browse-copy-sql",
                     "toggle-scratchpad",
                     "browse-auto-refresh",
                     "page-size-trigger",
@@ -8693,19 +8687,50 @@ mod tests {
                     "status-footer-row-count",
                     "status-footer-exact-count",
                 ];
+                assert!(footer[0] >= 260.0, "footer overlaps sidebar: {footer:?}");
+                assert!(footer[3] <= 36.0, "footer must remain one row: {footer:?}");
+                if width == 1280 {
+                    for key in keys {
+                        let item = elements
+                            .iter()
+                            .find(|element| element.key.as_deref() == Some(key))
+                            .unwrap();
+                        assert!(
+                            item.rect[0] >= footer[0] - 1.0
+                                && item.rect[0] + item.rect[2] <= footer[0] + footer[2] + 1.0,
+                            "{key} should fit at 1280: {:?} / {footer:?}",
+                            item.rect
+                        );
+                    }
+                }
                 for key in keys {
-                    let item = elements
-                        .iter()
+                    // Scroll in both directions as needed; each control must be reachable
+                    // within the viewport even when the window is narrow.
+                    let item = runtime
+                        .elements()
+                        .into_iter()
                         .find(|element| element.key.as_deref() == Some(key))
                         .unwrap_or_else(|| panic!("missing {key} at {width}x{height}"));
+                    let delta = if item.rect[0] < footer[0] {
+                        footer[0] - item.rect[0] + 2.0
+                    } else if item.rect[0] + item.rect[2] > footer[0] + footer[2] {
+                        footer[0] + footer[2] - item.rect[0] - item.rect[2] - 2.0
+                    } else {
+                        0.0
+                    };
+                    if delta != 0.0 {
+                        runtime.wheel_xy(footer[0] + 10.0, footer[1] + footer[3] / 2.0, delta, 0.0);
+                        runtime.frame(0.0);
+                    }
+                    let item = runtime
+                        .elements()
+                        .into_iter()
+                        .find(|element| element.key.as_deref() == Some(key))
+                        .unwrap();
                     assert!(
-                        item.rect[0] >= 260.0,
-                        "{key} overlaps sidebar: {:?}",
-                        item.rect
-                    );
-                    assert!(
-                        item.rect[0] + item.rect[2] <= width as f32 + 1.0,
-                        "{key} clipped horizontally: {:?}",
+                        item.rect[0] >= footer[0] - 1.0
+                            && item.rect[0] + item.rect[2] <= footer[0] + footer[2] + 1.0,
+                        "{key} unreachable horizontally: {:?} / {footer:?}",
                         item.rect
                     );
                     assert!(
@@ -8715,6 +8740,7 @@ mod tests {
                         item.rect
                     );
                 }
+                let elements = runtime.elements();
                 assert!(footer[1] + footer[3] <= height as f32 + 1.0);
                 assert!(elements
                     .iter()
