@@ -395,20 +395,19 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
         );
     }
 
-    if let Some(profile) = state
+    let status_footer = state
         .profile
         .as_deref()
         .and_then(|id| state.profiles.iter().find(|profile| profile.id == id))
-    {
-        let access = access_mode_label(profile.access_mode);
-        let status = if state.loading {
-            "Connecting…"
-        } else if state.error.is_some() {
-            "Unavailable"
-        } else {
-            "Ready"
-        };
-        content = content.child(
+        .map(|profile| {
+            let access = access_mode_label(profile.access_mode);
+            let status = if state.loading {
+                "Connecting…"
+            } else if state.error.is_some() {
+                "Unavailable"
+            } else {
+                "Ready"
+            };
             row()
                 .key("connection-status-footer")
                 .w_full()
@@ -427,19 +426,17 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
                 )
                 .child(spacer())
                 .child(text(access).font(kit.ty.small).color(kit.c.text_faint))
-                .child(text(status).font(kit.ty.small).color(kit.c.text_faint)),
-        );
-    }
+                .child(text(status).font(kit.ty.small).color(kit.c.text_faint))
+        });
 
-    if let Some(notice) = &state.import_notice {
-        content = content.child(
-            text(notice.clone())
-                .key("connection-import-notice")
-                .font(kit.ty.small)
-                .color(kit.c.text_muted)
-                .wrap(),
-        );
-    }
+    let import_notice = state.import_notice.as_ref().map(|notice| {
+        text(notice.clone())
+            .key("connection-import-notice")
+            .font(kit.ty.small)
+            .color(kit.c.text_muted)
+            .wrap()
+    });
+
     let action_status = profile_actions_host::status_view(state, kit);
     let settings = row()
         .key("route-settings")
@@ -467,6 +464,12 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
         })
         .child(header.padding(12.0).pt(18.0).pb(12.0))
         .child(content.padding(8.0).min_w(0.0));
+    if let Some(status_footer) = status_footer {
+        sidebar = sidebar.child(status_footer.padding(8.0).min_w(0.0));
+    }
+    if let Some(import_notice) = import_notice {
+        sidebar = sidebar.child(import_notice.padding(8.0).min_w(0.0));
+    }
     if let Some(status) = action_status {
         sidebar = sidebar.child(status.px(8.0).py(4.0).wrap());
     }
@@ -948,5 +951,55 @@ mod tests {
         let available = available_destinations(&profiles, &destinations);
         assert_eq!(available.len(), 1);
         assert_eq!(available[0].profile_id, "kept");
+    }
+
+    #[test]
+    fn import_notice_and_profile_footer_reserve_space_below_catalog_at_both_sizes() {
+        use rune::{Env, Runtime};
+
+        for (width, height) in [(900.0, 620.0), (1280.0, 800.0)] {
+            for (busy, notice) in [
+                (true, "Importing connections…"),
+                (false, "Could not open the import file."),
+            ] {
+                let mut state = fixture_state();
+                state.profile = Some("fixture-profile-07".into());
+                state.import_busy = busy;
+                state.import_notice = Some(notice.into());
+                let mut runtime =
+                    Runtime::new(state, crate::view, (width, height), Env::new(true, 1.0));
+                runtime.frame(0.0);
+                let elements = runtime.elements();
+                let element = |key: &str| {
+                    elements
+                        .iter()
+                        .find(|element| element.key.as_deref() == Some(key))
+                        .unwrap_or_else(|| panic!("missing element {key}"))
+                };
+                let scroll = element("connection-sidebar-scroll");
+                let footer = element("connection-status-footer");
+                let import_notice = element("connection-import-notice");
+                let settings = element("route-settings");
+                assert!(
+                    scroll.rect[1] + scroll.rect[3] <= footer.rect[1] + 1.0,
+                    "catalog overlaps profile footer at {width}x{height}: {scroll:?} {footer:?}"
+                );
+                assert!(
+                    footer.rect[1] + footer.rect[3] <= import_notice.rect[1] + 1.0,
+                    "profile footer overlaps import notice at {width}x{height}: {footer:?} {import_notice:?}"
+                );
+                assert!(
+                    import_notice.rect[1] + import_notice.rect[3] <= settings.rect[1] + 1.0,
+                    "import notice overlaps Settings at {width}x{height}: {import_notice:?} {settings:?}"
+                );
+                let last_row = element("connection-profile-fixture-profile-07");
+                assert!(
+                    last_row.visible[3] <= 1.0
+                        || last_row.visible[1] + last_row.visible[3]
+                            <= scroll.rect[1] + scroll.rect[3] + 1.0,
+                    "catalog row paints below viewport at {width}x{height}: {last_row:?} {scroll:?}"
+                );
+            }
+        }
     }
 }

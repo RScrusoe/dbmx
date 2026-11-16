@@ -43,7 +43,8 @@ fn state_query_completion() -> State {
 
 fn state_query_error() -> State {
     let mut state = state_query_idle();
-    state.query_model.error = Some("Query failed: syntax error near SELECT".into());
+    state.query_model.editor = TextEdit::new("SELEC id FROM customers;");
+    state.query_model.error = Some("Query failed: syntax error near SELEC".into());
     state.query_model.message = "Run failed.".into();
     state
 }
@@ -246,6 +247,113 @@ fn palette_last_result_is_reachable_by_wheel_in_full_window() {
     }
 }
 
+// The initial unfocused completion popup overlays the editor's left edge. Use
+// its measured right edge so the click reaches the actual Rune text input.
+fn completion_focus_point(runtime: &rune::Runtime<State>) -> (f32, f32) {
+    let editor = runtime
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sql-editor"))
+        .expect("query editor")
+        .rect;
+    (editor[0] + editor[2] - 4.0, editor[1] + editor[3] / 2.0)
+}
+
+#[test]
+fn query_fixtures_are_consistent_and_completion_focus_uses_real_caret() {
+    let error = state_query_error();
+    assert_eq!(error.query_model.editor.text, "SELEC id FROM customers;");
+    assert!(error.query_model.error.is_some());
+    let running = state_query_running();
+    assert!(!running.query_model.editor.text.trim().is_empty());
+    assert!(running.query_model.active_token.is_some());
+    for size in [(900.0, 620.0), (1280.0, 800.0)] {
+        let mut runtime = rune::Runtime::new(
+            state_query_completion(),
+            crate::view,
+            size,
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let (x, y) = completion_focus_point(&runtime);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        runtime.frame(1.0 / 60.0);
+        let elements = runtime.elements();
+        let editor = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("sql-editor"))
+            .unwrap();
+        let caret = editor.caret.expect("focused editor has a shaped caret");
+        let popup = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("query-completion-popup"))
+            .expect("completion popup");
+        assert!(editor.focused, "editor focused at {size:?}");
+        assert!(
+            popup.rect[1] >= caret[1] + caret[3] - 1.0,
+            "popup {:?} must follow caret {caret:?}",
+            popup.rect
+        );
+    }
+}
+
+#[test]
+fn query_completion_headless_capture_focuses_the_editor() {
+    use rune::tooling::{headless, Args};
+    let dir = std::env::temp_dir().join(format!("mydbms-query-completion-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (width, height) in [(900u32, 620u32), (1280, 800)] {
+        let mut runtime = rune::Runtime::new(
+            state_query_completion(),
+            crate::view,
+            (width as f32, height as f32),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let (x, y) = completion_focus_point(&runtime);
+        let script = dir.join(format!("{width}.json"));
+        let tree = dir.join(format!("{width}-tree.json"));
+        std::fs::write(
+            &script,
+            serde_json::json!([{"t":0.15,"type":"click","x":x,"y":y}]).to_string(),
+        )
+        .unwrap();
+        let spec = rune::AppSpec::new(
+            "Query completion",
+            (width as f32, height as f32),
+            state_query_completion,
+            crate::view,
+        );
+        headless(
+            rune::App::new(spec).windowless(),
+            Args::parse_from(vec![
+                "rune".into(),
+                "--script".into(),
+                script.to_string_lossy().into_owned(),
+                "--tree".into(),
+                tree.to_string_lossy().into_owned(),
+                "--at".into(),
+                "0.5".into(),
+                "--scale".into(),
+                "1".into(),
+                "--theme".into(),
+                "dark".into(),
+            ]),
+        );
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(tree).unwrap()).unwrap();
+        let elements = snapshot["elements"].as_array().unwrap();
+        let editor = elements.iter().find(|e| e["key"] == "sql-editor").unwrap();
+        assert_eq!(editor["focused"], true);
+        assert!(elements
+            .iter()
+            .any(|e| e["key"] == "query-completion-popup"));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn visual_qa_workspace_capture() {
     use rune::tooling::{headless, Args};
@@ -376,7 +484,7 @@ fn visual_qa_workspace_capture() {
                 *factory,
                 crate::view,
             );
-            let args = Args::parse_from(vec![
+            let mut argv = vec![
                 "rune".into(),
                 "--snap".into(),
                 png_path.to_string_lossy().into_owned(),
@@ -391,8 +499,29 @@ fn visual_qa_workspace_capture() {
                 "1".into(),
                 "--theme".into(),
                 "dark".into(),
-            ]);
-            headless(rune::App::new(spec).windowless(), args);
+            ];
+            let script = if *slug == "query-completion" {
+                let (x, y) = completion_focus_point(&runtime);
+                let path = artifact_dir.join(format!(".query-completion-{width}x{height}.json"));
+                std::fs::write(
+                    &path,
+                    serde_json::json!([{"t":0.15,"type":"click","x":x,"y":y}]).to_string(),
+                )
+                .unwrap();
+                argv.extend([
+                    "--script".into(),
+                    path.to_string_lossy().into_owned(),
+                    "--at".into(),
+                    "0.5".into(),
+                ]);
+                Some(path)
+            } else {
+                None
+            };
+            headless(rune::App::new(spec).windowless(), Args::parse_from(argv));
+            if let Some(path) = script {
+                std::fs::remove_file(path).unwrap();
+            }
             let png = std::fs::read(&png_path).expect("visual qa PNG");
             assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
             assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), width);

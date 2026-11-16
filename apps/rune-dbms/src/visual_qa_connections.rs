@@ -57,9 +57,18 @@ fn state_connection_validation_error() -> State {
     state
 }
 
+fn populate_valid_synthetic_mysql_profile(state: &mut State) {
+    let editor = state.profile_editor.as_mut().expect("new profile editor");
+    editor.name = TextEdit::new("Synthetic visual QA profile");
+    editor.host = TextEdit::new("db.example.invalid");
+    editor.port = TextEdit::new("3306");
+    editor.sync_form();
+}
+
 fn state_connection_test_error() -> State {
     let mut state = State::default();
     crate::open_new_profile(&mut state);
+    populate_valid_synthetic_mysql_profile(&mut state);
     state
         .profile_editor
         .as_mut()
@@ -73,6 +82,7 @@ fn state_connection_test_error() -> State {
 fn state_connection_test_success() -> State {
     let mut state = State::default();
     crate::open_new_profile(&mut state);
+    populate_valid_synthetic_mysql_profile(&mut state);
     state
         .profile_editor
         .as_mut()
@@ -289,6 +299,17 @@ fn visual_qa_connections_capture() {
                                 .is_some_and(|text| text.contains(expected))),
                             "expected editor status text: {expected}"
                         );
+                    }
+                    if matches!(*slug, "connection-test-error" | "connection-test-success") {
+                        let editor = runtime
+                            .state
+                            .profile_editor
+                            .as_ref()
+                            .expect("test outcome profile editor");
+                        assert_eq!(editor.name.text, "Synthetic visual QA profile");
+                        assert_eq!(editor.host.text, "db.example.invalid");
+                        assert_eq!(editor.port.text, "3306");
+                        assert_eq!(editor.form.validation_message(), None);
                     }
                 }
                 "connection-import-busy" | "connection-import-error" => {

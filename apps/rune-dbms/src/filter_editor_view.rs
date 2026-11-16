@@ -37,11 +37,8 @@ pub fn view<H: FilterEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit, overlays: &
     let columns = host.filter_columns();
     let c = &kit.c;
     let all_enabled = !m.rows.is_empty() && m.rows.iter().all(|r| r.enabled);
-    // Keep the controls available at the same compact widths as the Swift
-    // filter bar. The helper text may wrap before the action buttons do.
     let mut header = row()
         .w_full()
-        .flex_wrap()
         .center_y()
         .gap(8.0)
         .child(text("Filters"))
@@ -108,6 +105,12 @@ pub fn view<H: FilterEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit, overlays: &
             .key("filter-editor-apply"),
     );
 
+    let header = col()
+        .w_full()
+        .scroll_x()
+        .scroll_edge_fade(12.0)
+        .key("filter-header-scroll")
+        .child(header);
     let mut content = col().w_full().gap(7.0).padding(8.0).child(header);
     for row_state in &m.rows {
         let id = row_state.id;
@@ -186,7 +189,6 @@ pub fn view<H: FilterEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit, overlays: &
         };
         let mut line = row()
             .w_full()
-            .flex_wrap()
             .center_y()
             .gap(5.0)
             .child(
@@ -211,8 +213,6 @@ pub fn view<H: FilterEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit, overlays: &
             )
             .child(column_select)
             .child(operator_select);
-        // Keep the same controls in one compact row as the Swift editor. At
-        // narrow widths Rune wraps the value fields without a fixed indent.
         if row_state.operator.requires_value() {
             let edit = TextInput::new(&row_state.value_edit)
                 .label(
@@ -310,7 +310,13 @@ pub fn view<H: FilterEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit, overlays: &
                 .build(kit)
                 .key(format!("filter-remove-{id}")),
         );
-        let mut row_content = col().w_full().child(line.key(format!("filter-row-{id}")));
+        let line = col()
+            .w_full()
+            .scroll_x()
+            .scroll_edge_fade(12.0)
+            .key(format!("filter-row-scroll-{id}"))
+            .child(line.key(format!("filter-row-{id}")));
+        let mut row_content = col().w_full().child(line);
         if row_state.operator.requires_value() && !row_state.displayed_value().is_empty() {
             if let Some(hint) = host.filter_value_hint(&row_state.column) {
                 row_content =
@@ -527,26 +533,34 @@ mod runtime_tests {
             assert!(elements
                 .iter()
                 .any(|e| e.key.as_deref() == Some(format!("filter-second-value-{id}").as_str())));
-            for e in elements.iter().filter(|e| {
-                e.key.as_deref().is_some_and(|k| {
-                    k.starts_with("filter-editor-")
-                        || k.starts_with("filter-row-")
-                        || k.starts_with("filter-column-")
-                        || k.starts_with("filter-operator-")
-                        || k.starts_with("filter-value-")
-                        || k.starts_with("filter-second-value-")
-                        || k.starts_with("filter-enabled-")
-                        || k.starts_with("filter-remove-")
-                })
-            }) {
+            for key in ["filter-header-scroll", &format!("filter-row-scroll-{id}")] {
+                let e = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .expect(key);
                 assert!(
-                    e.rect[0] >= 0.0
-                        && e.rect[1] >= 0.0
-                        && e.rect[0] + e.rect[2] <= size.0 + 1.0
-                        && e.rect[1] + e.rect[3] <= size.1 + 1.0,
-                    "element {:?} outside {size:?}: {:?}",
-                    e.key,
+                    e.rect[0] >= 0.0 && e.rect[0] + e.rect[2] <= size.0 + 1.0,
+                    "viewport {key} outside {size:?}: {:?}",
                     e.rect
+                );
+            }
+            let header_y = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("filter-editor-add"))
+                .unwrap()
+                .rect[1];
+            for key in [
+                "filter-editor-toggle-all",
+                "filter-editor-clear",
+                "filter-editor-apply",
+            ] {
+                let button = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .expect(key);
+                assert!(
+                    (button.rect[1] - header_y).abs() < 1.0,
+                    "header wrapped at {size:?}"
                 );
             }
             let artifact_dir = std::env::var_os("RUNE_FILTER_ARTIFACT_DIR")
@@ -576,6 +590,74 @@ mod runtime_tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn narrow_editor_scrolls_to_values_remove_and_apply() {
+        let host = synthetic_host();
+        let id = host.model.rows[0].id;
+        let initial_first = host.model.rows[0].value_edit.text.clone();
+        let initial_second = host.model.rows[0].second_value_edit.text.clone();
+        let mut rt = Runtime::new(host, runtime_view, (293.0, 205.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let rect = |rt: &Runtime<Host>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .expect(key)
+                .rect
+        };
+        let row = rect(&rt, &format!("filter-row-scroll-{id}"));
+        let header = rect(&rt, "filter-header-scroll");
+        let row_y = row[1] + row[3] / 2.0;
+        let header_y = header[1] + header[3] / 2.0;
+        let first_key = format!("filter-value-{id}");
+        let first_x = rect(&rt, &first_key)[0];
+        rt.wheel_xy(145.0, row_y, -(first_x - row[0] - 10.0), 0.0);
+        rt.frame(0.1);
+        let first = rect(&rt, &first_key);
+        assert!(first[0] >= row[0] && first[0] + first[2] <= row[0] + row[2] + 1.0);
+        click(&mut rt, &first_key);
+        rt.key(KeyEvent {
+            key: Key::Text("1".into()),
+            mods: Default::default(),
+        });
+        rt.frame(0.2);
+        rt.wheel_xy(145.0, row_y, -10_000.0, 0.0);
+        rt.frame(0.1);
+        for key in [
+            format!("filter-second-value-{id}"),
+            format!("filter-remove-{id}"),
+        ] {
+            let r = rect(&rt, &key);
+            assert!(
+                r[0] >= row[0] && r[0] + r[2] <= row[0] + row[2] + 1.0,
+                "{key}: {r:?}"
+            );
+        }
+        click(&mut rt, &format!("filter-second-value-{id}"));
+        rt.key(KeyEvent {
+            key: Key::Text("2".into()),
+            mods: Default::default(),
+        });
+        rt.frame(0.2);
+        assert_ne!(rt.state.model.rows[0].value_edit.text, initial_first);
+        assert_ne!(
+            rt.state.model.rows[0].second_value_edit.text,
+            initial_second
+        );
+        rt.wheel_xy(145.0, header_y, -10_000.0, 0.0);
+        rt.frame(0.1);
+        let apply = rect(&rt, "filter-editor-apply");
+        assert!(apply[0] >= header[0] && apply[0] + apply[2] <= header[0] + header[2] + 1.0);
+        click(&mut rt, "filter-editor-apply");
+        assert!(
+            matches!(rt.state.effects.last(), Some(FilterEditorEffect::Apply(v)) if v.len() == 1)
+        );
+        click(&mut rt, &format!("filter-remove-{id}"));
+        assert!(
+            matches!(rt.state.effects.last(), Some(FilterEditorEffect::Apply(v)) if v.is_empty())
+        );
     }
 
     #[test]

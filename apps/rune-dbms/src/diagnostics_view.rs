@@ -227,16 +227,7 @@ pub fn view<H: 'static>(
     timeline = timeline.child(operation_filters);
     let rows = model.filtered();
     if rows.is_empty() {
-        timeline = timeline.child(
-            text(if model.loading {
-                "Loading operations…"
-            } else if model.events.is_empty() {
-                "Start capture, then use the database workspace."
-            } else {
-                "No matching operations. Clear a filter or search phrase."
-            })
-            .color(k.c.text_muted),
-        );
+        timeline = timeline.child(text(empty_timeline_message(model)).color(k.c.text_muted));
     }
     for event in rows.into_iter().rev().take(500) {
         let id = event.id;
@@ -361,7 +352,12 @@ fn metric_strip(m: &Model, k: &rune_kit::Kit) -> El {
                 .join(" · "),
         ),
     ];
-    let mut strip = row().w_full().gap(8.0).padding(12.0).scroll_x();
+    let mut strip = row()
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .scroll_x()
+        .scroll_edge_fade(12.0);
     for (title, value, sub) in cards {
         strip = strip.child(
             col()
@@ -409,7 +405,7 @@ fn detail_view<H: 'static>(m: &Model, e: &Event, k: &rune_kit::Kit, a: Actions<H
                     .child(text(context(e)).font(k.ty.body).color(k.c.text_muted)),
             )
             .child(
-                text(format!("{} ms since epoch", e.timestamp_ms))
+                text(format_event_time(e.timestamp_ms))
                     .font(k.ty.small)
                     .color(k.c.text_muted),
             ),
@@ -535,5 +531,120 @@ fn bytes(v: u64) -> String {
         format!("{:.1} kB", v as f64 / 1000.0)
     } else {
         format!("{:.1} MB", v as f64 / 1_000_000.0)
+    }
+}
+
+fn empty_timeline_message(model: &Model) -> &'static str {
+    if model.loading {
+        "Loading operations…"
+    } else if model.error.is_some() {
+        "No operations available. See the error above."
+    } else if !model.events.is_empty() {
+        "No matching operations. Clear a filter or search phrase."
+    } else {
+        match model.state {
+            CaptureState::Off => "Start capture, then use the database workspace.",
+            CaptureState::Capturing => {
+                "Capture is on. Use the database workspace to record operations."
+            }
+            CaptureState::Paused => {
+                "Capture is paused. Resume capture, then use the database workspace."
+            }
+        }
+    }
+}
+
+// Timestamp's UTC representation is deterministic and does not load a local time zone.
+fn format_event_time(timestamp_ms: u64) -> String {
+    i64::try_from(timestamp_ms)
+        .ok()
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+        .map(|time| time.to_string().replace('T', " ").replace('Z', " UTC"))
+        .unwrap_or_else(|| format!("{timestamp_ms} ms since epoch"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_metric_strip_wheel_reveals_final_metric() {
+        use rune::{Cx, Env, Runtime};
+        fn render(model: &Model, cx: &mut Cx<Model>) -> El {
+            metric_strip(model, &rune_theme_opencode::kit(cx.system_dark()))
+        }
+        let mut rt = Runtime::new(
+            Model::default(),
+            render,
+            (900.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let rect = |rt: &Runtime<Model>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.text.as_deref() == Some("Operation mix"))
+                .expect("final metric")
+                .rect
+        };
+        let before = rect(&rt);
+        rt.wheel_xy(800.0, 50.0, -1000.0, 0.0);
+        for frame in 1..12 {
+            rt.frame(frame as f64 / 60.0);
+        }
+        let after = rect(&rt);
+        assert!(
+            after[0] < before[0],
+            "metric strip did not move: {before:?} / {after:?}"
+        );
+        assert!(
+            after[0] >= 0.0 && after[0] + after[2] <= 900.0,
+            "final metric not fully visible: {after:?}"
+        );
+    }
+
+    #[test]
+    fn empty_timeline_instructions_follow_capture_and_loading_state() {
+        let mut model = Model::default();
+        assert!(empty_timeline_message(&model).starts_with("Start capture"));
+        model.state = CaptureState::Capturing;
+        assert!(empty_timeline_message(&model).starts_with("Capture is on"));
+        model.state = CaptureState::Paused;
+        assert!(empty_timeline_message(&model).starts_with("Capture is paused"));
+        model.events.push(Event {
+            id: 1,
+            timestamp_ms: 0,
+            operation: "query".into(),
+            database: None,
+            table: None,
+            sql: String::new(),
+            parameters: vec![],
+            outcome: "ok".into(),
+            duration_us: 0,
+            rows: None,
+            columns: None,
+            bytes: None,
+            error: None,
+            cache: None,
+            explorer_reused: None,
+        });
+        assert!(empty_timeline_message(&model).starts_with("No matching operations"));
+        model.error = Some("failed".into());
+        assert!(empty_timeline_message(&model).contains("error above"));
+        model.loading = true;
+        assert_eq!(empty_timeline_message(&model), "Loading operations…");
+    }
+
+    #[test]
+    fn event_times_use_readable_utc_without_overflow() {
+        assert_eq!(format_event_time(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(
+            format_event_time(1_794_147_600_123),
+            "2026-11-08 14:20:00.123 UTC"
+        );
+        assert_eq!(
+            format_event_time(u64::MAX),
+            format!("{} ms since epoch", u64::MAX)
+        );
     }
 }

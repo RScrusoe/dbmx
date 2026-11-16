@@ -47,7 +47,7 @@ fn disconnected() -> State {
 }
 fn filters() -> State {
     let mut s = table();
-    for _ in 0..3 {
+    for _ in 0..7 {
         s.filter_editor.add_row(&s.grid.column_metadata());
     }
     s
@@ -79,7 +79,7 @@ fn loading_page() -> State {
 fn fourth_filter_and_remove_are_reachable_by_wheel_in_full_window() {
     for size in [(900.0, 620.0), (1280.0, 800.0)] {
         let state = filters();
-        let id = state.filter_editor.rows[3].id;
+        let id = state.filter_editor.rows[7].id;
         let mut rt = rune::Runtime::new(state, crate::view, size, rune::Env::new(true, 1.0));
         rt.frame(0.0);
         let elements = rt.elements();
@@ -122,6 +122,24 @@ fn fourth_filter_and_remove_are_reachable_by_wheel_in_full_window() {
         assert!(
             after[1] < before[1],
             "filter row did not scroll at {size:?}"
+        );
+
+        assert_eq!(rt.state.filter_editor.rows.len(), 8);
+        let remove = elements
+            .iter()
+            .find(|node| node.key.as_deref() == Some(&remove_key))
+            .expect("scrolled fourth filter Remove button")
+            .rect;
+        let x = remove[0] + remove[2] / 2.0;
+        let y = remove[1] + remove[3] / 2.0;
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+
+        assert_eq!(rt.state.filter_editor.rows.len(), 7);
+        assert!(
+            rt.state.filter_editor.rows.iter().all(|row| row.id != id),
+            "removed filter row {id} remains in the model at {size:?}"
         );
     }
 }
@@ -219,5 +237,70 @@ fn full_window_header_menu_remains_clickable_above_browse_footer() {
         assert!(!rt.elements().iter().any(|node| node.label.as_deref()
             == Some("Copy Column Name")
             && node.role == "menuitem"));
+    }
+}
+
+#[test]
+fn full_window_cell_menu_copy_value_is_reachable_by_wheel() {
+    for size in [(900.0, 620.0), (1280.0, 800.0)] {
+        let mut rt = rune::Runtime::new(cell(), crate::view, size, rune::Env::new(true, 1.0));
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.frame(0.0);
+
+        let selection_before = rt.state.grid.selected_row_indices();
+        assert_eq!(rt.state.grid.raw_cell_value(0, 1), Some("invoice.created"));
+
+        let menu = rt
+            .elements()
+            .into_iter()
+            .find(|node| node.key.as_deref() == Some("grid-cell-menu-scroll-area"))
+            .expect("cell context menu scroll area");
+        let wheel_point = (
+            menu.rect[0] + menu.rect[2] / 2.0,
+            menu.rect[1] + menu.rect[3] - 12.0,
+        );
+
+        let copy_value = |rt: &rune::Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|node| node.role == "menuitem" && node.label.as_deref() == Some("Copy value"))
+                .expect("Copy value menu item")
+        };
+        for _ in 0..40 {
+            let item = copy_value(&rt);
+            if item.visible[2] + 1.0 >= item.rect[2] && item.visible[3] + 1.0 >= item.rect[3] {
+                break;
+            }
+            rt.wheel(wheel_point.0, wheel_point.1, -80.0);
+            rt.frame(0.1);
+        }
+
+        let item = copy_value(&rt);
+        assert!(
+            item.visible[2] + 1.0 >= item.rect[2] && item.visible[3] + 1.0 >= item.rect[3],
+            "Copy value remains clipped at {size:?}: {item:?}"
+        );
+        assert!(
+            item.rect[0] >= menu.rect[0] - 1.0
+                && item.rect[0] + item.rect[2] <= menu.rect[0] + menu.rect[2] + 1.0,
+            "Copy value lies outside the menu at {size:?}: {item:?}"
+        );
+
+        let x = item.rect[0] + item.rect[2] / 2.0;
+        let y = item.rect[1] + item.rect[3] / 2.0;
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("invoice.created")
+        );
+        assert_eq!(rt.state.grid.selected_row_indices(), selection_before);
+        assert!(!rt
+            .elements()
+            .iter()
+            .any(|node| node.key.as_deref() == Some("grid-cell-menu-scroll-area")));
     }
 }

@@ -218,11 +218,7 @@ fn entry_row<H: ScratchpadHost>(entry: &ScratchpadEntry, selected: bool, kit: &K
             format!(" · {keys}")
         }
     );
-    let value = if entry.is_null_value {
-        "—"
-    } else {
-        &entry.value
-    };
+    let value = display_cell_value(entry);
     let copy = IconButton::new(&rune_theme_opencode::icons::COPY)
         .variant(IconButtonVariant::GhostMuted)
         .label("Copy raw value")
@@ -310,6 +306,14 @@ fn id_key(id: ScratchpadEntryId) -> String {
     format!("{id:?}")
 }
 
+fn display_cell_value(entry: &ScratchpadEntry) -> &str {
+    if entry.is_null_value {
+        "SQL NULL"
+    } else {
+        &entry.value
+    }
+}
+
 fn format_capture_time(millis: u128) -> String {
     let seconds = (millis / 1_000) % 86_400;
     format!("{:02}:{:02} UTC", seconds / 3_600, (seconds % 3_600) / 60)
@@ -321,4 +325,20 @@ fn separator(color: rune::Color) -> El {
 
 fn el_spacer() -> El {
     rune::el().grow(1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(value: Option<&str>) -> ScratchpadEntry {
+        ScratchpadEntry::capture("events", "note", value, "profile", "tenant", &[], &[])
+    }
+
+    #[test]
+    fn null_label_stays_distinct_from_literal_null_text() {
+        assert_eq!(display_cell_value(&entry(None)), "SQL NULL");
+        assert_eq!(display_cell_value(&entry(Some("NULL"))), "NULL");
+        assert_eq!(display_cell_value(&entry(Some(""))), "");
+    }
 }

@@ -2932,9 +2932,17 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .min_h(100.0)
             .gap(6.0)
             .child(
-                text(format!("Results · {} rows", s.query_grid.row_count()))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted),
+                text(format!(
+                    "Results · {} {}",
+                    s.query_grid.row_count(),
+                    if s.query_grid.row_count() == 1 {
+                        "row"
+                    } else {
+                        "rows"
+                    }
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
             )
             .child(
                 grid::build_with_header_menu_layer(
@@ -2955,16 +2963,18 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .min_h(0.0),
             );
         results = results.child(
-            Button::new("Export selected…")
-                .variant(ButtonVariant::Neutral)
-                .disabled(s.query_grid.selected_row_indices().is_empty())
-                .on_press(|state: &mut State| {
-                    state.export_open = true;
-                    state.export_include_headers = true;
-                    state.selected_export_error = None;
-                })
-                .build(&k)
-                .key("query-export-open"),
+            row().w_full().child(
+                Button::new("Export selected…")
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(s.query_grid.selected_row_indices().is_empty())
+                    .on_press(|state: &mut State| {
+                        state.export_open = true;
+                        state.export_include_headers = true;
+                        state.selected_export_error = None;
+                    })
+                    .build(&k)
+                    .key("query-export-open"),
+            ),
         );
         content = col()
             .key("sql-workspace")
@@ -3123,12 +3133,8 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 s.browse.offset + s.grid.row_count() as u64
             )
         };
-        let narrow = cx
-            .layout_with("start-main-pane", |rect| rect[2] < 800.0)
-            .unwrap_or(true);
-        let filter_height = ((if narrow { 90.0 } else { 56.0 })
-            + s.filter_editor.rows.len().min(3) as f32 * 34.0)
-            .clamp(90.0, 192.0);
+        let filter_height =
+            (56.0 + s.filter_editor.rows.len().min(3) as f32 * 34.0).clamp(90.0, 192.0);
         let filter_editor = filter_editor_view::view(s, cx, &k, overlays)
             .key("browse-filter-editor")
             .w_full()
@@ -3294,6 +3300,45 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .child(auto_refresh)
             .child(count_control);
         content = content.child(footer);
+    } else if let Some(table) = s.table.as_deref() {
+        let mut empty = col()
+            .key("browse-page-unavailable")
+            .w_full()
+            .gap(8.0)
+            .padding(16.0)
+            .child(text(format!("{table} · No page loaded")).font(k.ty.ui_medium));
+        empty = empty.child(
+            text(if s.loading {
+                "Loading table…"
+            } else {
+                &s.status
+            })
+            .font(k.ty.body)
+            .color(k.c.text_muted)
+            .wrap_anywhere(),
+        );
+        if let Some(error) = s.error.as_deref() {
+            empty = empty.child(
+                text(error)
+                    .key("browse-page-error")
+                    .font(k.ty.body)
+                    .color(k.c.danger.fg)
+                    .wrap_anywhere(),
+            );
+        }
+        empty = empty.child(
+            row().w_full().child(
+                Button::new("Retry loading table")
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(s.loading)
+                    .on_press(|state: &mut State| {
+                        request_table_page(state, false, state.browse.sort.clone())
+                    })
+                    .build(&k)
+                    .key("browse-page-retry"),
+            ),
+        );
+        content = content.child(empty);
     } else {
         content = content.child(
             text(if s.loading {
@@ -9442,6 +9487,123 @@ mod sql_completion_runtime_tests {
             assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
             assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), width);
             assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), height);
+        }
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod unavailable_page_layout_tests {
+    use super::*;
+    #[test]
+    fn selected_table_without_page_shows_status_and_retry_without_losing_context() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut state = State::default();
+            fixture_grid_scene(&mut state);
+            state.has_page = false;
+            state.status = "Not connected · retry to load the selected table".into();
+            state.error = Some("Synthetic connection unavailable".into());
+            let context = (
+                state.profile.clone(),
+                state.database.clone(),
+                state.table.clone(),
+            );
+            let mut rt = rune::Runtime::new(state, crate::view, size, rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            let elements = rt.elements();
+            assert!(elements.iter().any(|e| e
+                .text
+                .as_deref()
+                .is_some_and(|t| t.contains("Not connected"))));
+            assert!(!elements
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Select a table from the sidebar")));
+            assert!(elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("browse-page-error")
+                    && e.text.as_deref() == Some("Synthetic connection unavailable")));
+            let retry = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("browse-page-retry"))
+                .unwrap()
+                .rect;
+            assert!(retry[2] < 250.0, "Retry should remain a compact action");
+            assert!(retry[0] >= 0.0 && retry[0] + retry[2] <= size.0);
+            assert!(retry[1] >= 0.0 && retry[1] + retry[3] <= size.1);
+            rt.pointer_down(retry[0] + retry[2] / 2.0, retry[1] + retry[3] / 2.0);
+            rt.pointer_up(retry[0] + retry[2] / 2.0, retry[1] + retry[3] / 2.0);
+            rt.frame(0.1);
+            assert_eq!(
+                (
+                    rt.state.profile.clone(),
+                    rt.state.database.clone(),
+                    rt.state.table.clone()
+                ),
+                context
+            );
+            assert_eq!(rt.state.status, "Engine unavailable");
+        }
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod query_results_footer_tests {
+    use super::*;
+
+    #[test]
+    fn singular_count_and_compact_export_preserve_selection_behavior() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut empty = State::default();
+            empty.route = Route::Sql;
+            let mut empty_rt = rune::Runtime::new(empty, view, size, rune::Env::new(true, 1.0));
+            empty_rt.frame(0.0);
+            assert!(empty_rt
+                .elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Results · 0 rows")));
+            let mut state = State::default();
+            fixture_sql_scene(&mut state);
+            let mut rt = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            let elements = rt.elements();
+            assert!(elements
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Results · 1 row")));
+            let pane = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("sql-results"))
+                .unwrap()
+                .rect;
+            let button = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("query-export-open"))
+                .unwrap()
+                .rect;
+            assert!((button[0] - pane[0]).abs() < 1.0);
+            assert!(
+                button[2] < pane[2] / 2.0,
+                "button should be compact: {button:?} / {pane:?}"
+            );
+            let click = |rt: &mut rune::Runtime<State>| {
+                let r = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some("query-export-open"))
+                    .unwrap()
+                    .rect;
+                rt.pointer_down(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+                rt.pointer_up(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+                rt.frame(0.1);
+            };
+            click(&mut rt);
+            assert!(
+                !rt.state.export_open,
+                "empty selection keeps export disabled"
+            );
+            let row = rt.state.query_grid.row_identity_at(0).unwrap().to_owned();
+            rt.update(|state, _| state.query_grid.table_state_mut().select(row));
+            rt.frame(0.2);
+            click(&mut rt);
+            assert!(rt.state.export_open, "selected row can open export");
         }
     }
 }

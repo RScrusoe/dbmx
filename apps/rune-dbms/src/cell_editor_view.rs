@@ -837,13 +837,24 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                         .color(t.text_muted),
                 )
                 .child(
-                    rune::text_input(&model.find, TextStyle::new(12.0, 430.0))
-                        .key("cell-editor-find")
+                    row()
+                        .key("cell-editor-find-field")
                         .grow(1.0)
                         .min_w(100.0)
-                        .h(30.0)
-                        .placeholder("Find in this value", t.text_faint)
-                        .on_edit(|host: &mut H| &mut host.cell_editor_mut().find),
+                        .h(32.0)
+                        .center_y()
+                        .padding(5.0)
+                        .radius(6.0)
+                        .fill(t.layer_01)
+                        .border(1.0, t.border_muted)
+                        .child(
+                            rune::text_input(&model.find, TextStyle::new(12.0, 430.0))
+                                .key("cell-editor-find")
+                                .w_full()
+                                .h(22.0)
+                                .placeholder("Find in this value", t.text_faint)
+                                .on_edit(|host: &mut H| &mut host.cell_editor_mut().find),
+                        ),
                 )
                 .child(
                     Button::new("Previous")
@@ -915,7 +926,14 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                             .min_h(value_viewport_height)
                             .color(t.text_base)
                             .caret(t.text_base, kit.selection())
-                            .placeholder("Cell value", t.text_faint)
+                            .placeholder(
+                                if model.is_null {
+                                    "SQL NULL"
+                                } else {
+                                    "Cell value"
+                                },
+                                t.text_faint,
+                            )
                             .disabled(
                                 !model.editable()
                                     || model.is_null
@@ -1161,6 +1179,64 @@ mod tests {
     }
 
     #[test]
+    fn long_sql_confirmation_buttons_dispatch_or_cancel_through_runtime() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut cancel_runtime = rune::Runtime::new(
+                confirmed_click_host(),
+                click_test_view,
+                size,
+                rune::Env::new(true, 1.0),
+            );
+            cancel_runtime.frame(0.0);
+            for label in ["Confirm update", "Cancel"] {
+                let button = cancel_runtime
+                    .elements()
+                    .into_iter()
+                    .find(|element| {
+                        element.role == "button" && element.label.as_deref() == Some(label)
+                    })
+                    .expect(label);
+                assert!(button.visible[2] + 1.0 >= button.rect[2]);
+                assert!(button.visible[3] + 1.0 >= button.rect[3]);
+                assert!(button.rect[1] + button.rect[3] <= size.1 + 1.0);
+            }
+            click_button(&mut cancel_runtime, "Cancel");
+            assert!(cancel_runtime.state.model.closed);
+            assert!(cancel_runtime.state.close_requested);
+            assert!(cancel_runtime.state.model.confirmation.is_none());
+            assert!(cancel_runtime.state.updates.is_empty());
+
+            let mut confirm_runtime = rune::Runtime::new(
+                confirmed_click_host(),
+                click_test_view,
+                size,
+                rune::Env::new(true, 1.0),
+            );
+            confirm_runtime.frame(0.0);
+            let pending_token = confirm_runtime
+                .state
+                .model
+                .confirmation
+                .as_ref()
+                .expect("preview confirmation")
+                .token;
+            assert!(pending_token > 0);
+            click_button(&mut confirm_runtime, "Confirm update");
+            assert!(confirm_runtime.state.model.saving);
+            assert!(confirm_runtime.state.model.confirmation.is_none());
+            assert!(!confirm_runtime.state.model.closed);
+            assert!(!confirm_runtime.state.close_requested);
+            assert_eq!(confirm_runtime.state.updates.len(), 1);
+
+            let result = confirm_runtime.state.updates.pop().unwrap();
+            update_completed(&mut confirm_runtime.state, result);
+            assert!(confirm_runtime.state.model.closed);
+            assert!(!confirm_runtime.state.model.saving);
+            assert!(!confirm_runtime.state.close_requested);
+        }
+    }
+
+    #[test]
     fn rich_value_helpers_pretty_compact_preserve_text_and_build_tree() {
         let pretty = pretty_json(r#"{"a":[1,true]}"#).unwrap();
         assert!(pretty.contains('\n'));
@@ -1229,6 +1305,68 @@ mod tests {
     }
 
     #[test]
+    fn find_field_focus_types_query_and_runtime_buttons_navigate_matches() {
+        use rune::{Key, KeyEvent};
+
+        let model = CellEditorModel::new(
+            None,
+            CellValue::Text("alpha needle beta needle".into()),
+            false,
+            true,
+        );
+        let mut runtime = rune::Runtime::new(
+            Host { model },
+            tree_test_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+
+        let find = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("cell-editor-find"))
+            .expect("Find input");
+        let wrapper = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("cell-editor-find-field"))
+            .expect("Find input wrapper");
+        assert!(find.rect[0] >= wrapper.rect[0] - 1.0);
+        assert!(find.rect[1] >= wrapper.rect[1] - 1.0);
+        assert!(find.rect[0] + find.rect[2] <= wrapper.rect[0] + wrapper.rect[2] + 1.0);
+        assert!(find.rect[1] + find.rect[3] <= wrapper.rect[1] + wrapper.rect[3] + 1.0);
+        let point = (
+            find.rect[0] + find.rect[2] / 2.0,
+            find.rect[1] + find.rect[3] / 2.0,
+        );
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime.state.model.find.focused,
+            "Find receives pointer focus"
+        );
+
+        for character in "needle".chars() {
+            runtime.key(KeyEvent {
+                key: Key::Text(character.to_string()),
+                mods: Default::default(),
+            });
+        }
+        runtime.frame(2.0 / 60.0);
+        assert_eq!(runtime.state.model.find.text, "needle");
+
+        click_host_button(&mut runtime, "Next");
+        assert_eq!(runtime.state.model.editor.selected(), "needle");
+        assert_eq!(runtime.state.model.editor.anchor, 6);
+        click_host_button(&mut runtime, "Next");
+        assert_eq!(runtime.state.model.editor.anchor, 18);
+        click_host_button(&mut runtime, "Previous");
+        assert_eq!(runtime.state.model.editor.anchor, 6);
+    }
+
+    #[test]
     fn save_compacts_valid_json_in_text_mode_and_preserves_invalid_json() {
         for (draft, expected) in [("{ \"x\": 1 }", "{\"x\":1}"), ("{invalid", "{invalid")] {
             let mut model = CellEditorModel::new(
@@ -1283,6 +1421,38 @@ mod tests {
         fn close_cell_editor(&mut self) {}
     }
 
+    struct ClickHost {
+        model: CellEditorModel,
+        updates: Vec<CellUpdateResult>,
+        close_requested: bool,
+    }
+
+    impl CellEditorHost for ClickHost {
+        fn cell_editor(&self) -> &CellEditorModel {
+            &self.model
+        }
+
+        fn cell_editor_mut(&mut self) -> &mut CellEditorModel {
+            &mut self.model
+        }
+
+        fn dispatch_cell_read(&mut self, _request: CellReadRequest) {}
+
+        fn dispatch_cell_preview(&mut self, _request: CellPreviewRequest) {}
+
+        fn dispatch_cell_update(&mut self, request: CellUpdateRequest) {
+            self.updates
+                .push(CellEditorController::run_confirmed_update(
+                    &LongSqlApi,
+                    request,
+                ));
+        }
+
+        fn close_cell_editor(&mut self) {
+            self.close_requested = true;
+        }
+    }
+
     struct SuccessApi;
 
     impl CellEditorApi for SuccessApi {
@@ -1309,6 +1479,91 @@ mod tests {
 
     fn tree_test_view(host: &Host, cx: &mut Cx<Host>) -> El {
         view(host, cx, &Kit::neutral(true))
+    }
+
+    fn click_test_view(host: &ClickHost, cx: &mut Cx<ClickHost>) -> El {
+        view(host, cx, &Kit::neutral(true))
+    }
+
+    struct LongSqlApi;
+
+    impl CellEditorApi for LongSqlApi {
+        fn read_cell(&self, _target: &CellTarget) -> Result<Option<String>, CellEditorError> {
+            Ok(Some("complete value".into()))
+        }
+
+        fn preview_cell_update(
+            &self,
+            _target: &CellTarget,
+            _input: CellUpdateInput,
+        ) -> Result<String, CellEditorError> {
+            Ok(format!(
+                "UPDATE `records` SET `body` = '{}';\n{}\nWHERE `id` = 17; -- SQL_END",
+                "synthetic value ".repeat(80),
+                (0..100)
+                    .map(|index| format!("-- synthetic confirmation line {index}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ))
+        }
+
+        fn update_cell(
+            &self,
+            _target: &CellTarget,
+            _input: CellUpdateInput,
+        ) -> Result<(), CellEditorError> {
+            Ok(())
+        }
+    }
+
+    fn confirmed_click_host() -> ClickHost {
+        let mut model = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Text("old value".into()),
+            false,
+            false,
+        );
+        model.editor.replace_text("new value");
+        let request = model.begin_preview().unwrap();
+        let preview = CellEditorController::run_preview(&LongSqlApi, request);
+        let mut host = ClickHost {
+            model,
+            updates: Vec::new(),
+            close_requested: false,
+        };
+        preview_completed(&mut host, preview);
+        assert!(host.model.confirmation.is_some());
+        host
+    }
+
+    fn click_button(runtime: &mut rune::Runtime<ClickHost>, label: &str) {
+        let button = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.role == "button" && element.label.as_deref() == Some(label))
+            .expect(label);
+        let point = (
+            button.rect[0] + button.rect[2] / 2.0,
+            button.rect[1] + button.rect[3] / 2.0,
+        );
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+    }
+
+    fn click_host_button(runtime: &mut rune::Runtime<Host>, label: &str) {
+        let button = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.role == "button" && element.label.as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("button {label:?} is present"));
+        let point = (
+            button.rect[0] + button.rect[2] / 2.0,
+            button.rect[1] + button.rect[3] / 2.0,
+        );
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
     }
 
     #[test]
@@ -1453,6 +1708,69 @@ mod tests {
         assert!(null.is_null);
         assert!(!text.is_null);
         assert_eq!(null.editor.text, text.editor.text);
+    }
+
+    #[test]
+    fn runtime_null_toggle_preserves_empty_text_as_a_distinct_value() {
+        let null_model = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Null,
+            false,
+            false,
+        );
+        let text_model = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Text(String::new()),
+            false,
+            false,
+        );
+        assert!(null_model.is_null);
+        assert!(!text_model.is_null);
+        assert_eq!(null_model.editor.text, text_model.editor.text);
+
+        let mut null_runtime = rune::Runtime::new(
+            Host { model: null_model },
+            tree_test_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        null_runtime.frame(0.0);
+        click_host_button(&mut null_runtime, "Use text value");
+        assert!(!null_runtime.state.model.is_null);
+        assert_eq!(null_runtime.state.model.editor.text, "");
+        let _preview = null_runtime.state.model.begin_preview().unwrap();
+        assert_eq!(
+            null_runtime
+                .state
+                .model
+                .controller
+                .as_ref()
+                .unwrap()
+                .value(),
+            &CellValue::Text(String::new())
+        );
+
+        let mut text_runtime = rune::Runtime::new(
+            Host { model: text_model },
+            tree_test_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        text_runtime.frame(0.0);
+        click_host_button(&mut text_runtime, "Set SQL NULL");
+        assert!(text_runtime.state.model.is_null);
+        assert_eq!(text_runtime.state.model.editor.text, "");
+        let _preview = text_runtime.state.model.begin_preview().unwrap();
+        assert_eq!(
+            text_runtime
+                .state
+                .model
+                .controller
+                .as_ref()
+                .unwrap()
+                .value(),
+            &CellValue::Null
+        );
     }
 
     #[test]

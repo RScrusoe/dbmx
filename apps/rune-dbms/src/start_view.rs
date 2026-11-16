@@ -23,29 +23,25 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let sidebar_max = cx
         .layout_with("start-shell", |rect| sidebar_max_width(rect[2]))
         .unwrap_or(420.0);
-    let mut context = row()
-        .key("start-context-toolbar")
-        .flex_wrap()
-        .w_full()
-        .min_h(44.0)
-        .px(16.0)
-        .gap(10.0)
+    let mut context_controls = row()
+        .key("start-context-controls")
+        .h_full()
         .center_y()
-        .border(1.0, k.c.border_muted)
+        .gap(10.0)
         .child(icon(&rune_theme_opencode::icons::SERVER, 15.0).color(k.c.icon_muted));
     if let Some(profile) = s
         .profiles
         .iter()
         .find(|p| Some(&p.id) == s.profile.as_ref())
     {
-        context = context.child(
+        context_controls = context_controls.child(
             text(profile.name.clone())
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .truncate()
                 .max_w(150.0),
         );
-        context = context
+        context_controls = context_controls
             .child(
                 IconButton::new(&rune_theme_opencode::icons::EDIT)
                     .label("Edit connection")
@@ -71,7 +67,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .key("database-select-trigger"),
             );
         if !s.database_select_open {
-            context = context.child(
+            context_controls = context_controls.child(
                 TextInput::new(&s.database_search)
                     .placeholder("Filter databases")
                     .label("Filter databases")
@@ -97,10 +93,10 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                     choose_database(s, name.to_owned());
                 })
                 .build(k, &mut overlays);
-            context = context.child(database_select);
+            context_controls = context_controls.child(database_select);
         }
     } else {
-        context = context.child(
+        context_controls = context_controls.child(
             text("No connection   No table selected")
                 .font(k.ty.small)
                 .color(k.c.text_muted),
@@ -111,70 +107,88 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         hex("#c1e7eb").expect("valid palette color")
     };
-    context = context.child(spacer()).child(
-        row()
-            .gap(1.0)
-            .radius(7.0)
-            .fill(k.c.layer_02)
-            .child(
-                row()
-                    .key("route-browse")
-                    .h(25.0)
-                    .px(14.0)
-                    .center_y()
-                    .radius(6.0)
-                    .fill(if s.route != Route::Browse {
-                        k.c.layer_02
-                    } else {
-                        selected_route_fill
-                    })
-                    .focusable(true)
-                    .role("button")
-                    .label("Browse")
-                    .child(text("Browse").font(k.ty.small).color(k.c.text_base))
-                    .on_press(show_browse),
-            )
-            .child(
-                Button::new("Overview")
-                    .variant(ButtonVariant::Ghost)
-                    .disabled(s.table.is_none())
-                    .on_press(overview::request)
-                    .build(k)
-                    .fill(if s.route == Route::Overview {
-                        selected_route_fill
-                    } else {
-                        k.c.layer_02
-                    })
-                    .key("route-overview"),
-            )
-            .child(
-                row()
-                    .key("route-sql")
-                    .h(25.0)
-                    .px(10.0)
-                    .center_y()
-                    .radius(6.0)
-                    .fill(if s.route == Route::Sql {
-                        selected_route_fill
-                    } else {
-                        k.c.layer_02
-                    })
-                    .focusable(true)
-                    .role("button")
-                    .label("Query")
-                    .cursor(Cursor::Pointer)
-                    .child(
-                        text("Query")
-                            .font(k.ty.small)
-                            .color(if s.route == Route::Sql {
-                                k.c.text_base
-                            } else {
-                                k.c.text_muted
-                            }),
-                    )
-                    .on_press(show_sql),
-            ),
-    );
+    let routes = row()
+        .gap(1.0)
+        .radius(7.0)
+        .fill(k.c.layer_02)
+        .child(
+            row()
+                .key("route-browse")
+                .h(25.0)
+                .px(14.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if s.route != Route::Browse {
+                    k.c.layer_02
+                } else {
+                    selected_route_fill
+                })
+                .focusable(true)
+                .role("button")
+                .label("Browse")
+                .child(text("Browse").font(k.ty.small).color(k.c.text_base))
+                .on_press(show_browse),
+        )
+        .child(
+            Button::new("Overview")
+                .variant(ButtonVariant::Ghost)
+                .disabled(s.table.is_none())
+                .on_press(overview::request)
+                .build(k)
+                .fill(if s.route == Route::Overview {
+                    selected_route_fill
+                } else {
+                    k.c.layer_02
+                })
+                .key("route-overview"),
+        )
+        .child(
+            row()
+                .key("route-sql")
+                .h(25.0)
+                .px(10.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if s.route == Route::Sql {
+                    selected_route_fill
+                } else {
+                    k.c.layer_02
+                })
+                .focusable(true)
+                .role("button")
+                .label("Query")
+                .cursor(Cursor::Pointer)
+                .child(
+                    text("Query")
+                        .font(k.ty.small)
+                        .color(if s.route == Route::Sql {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        }),
+                )
+                .on_press(show_sql),
+        );
+    let context = row()
+        .key("start-context-toolbar")
+        .w_full()
+        .h(44.0)
+        .min_w(0.0)
+        .px(16.0)
+        .gap(10.0)
+        .center_y()
+        .border(1.0, k.c.border_muted)
+        .child(
+            row()
+                .key("start-context-controls-scroll")
+                .h_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .scroll_x()
+                .scroll_edge_fade(12.0)
+                .child(context_controls),
+        )
+        .child(routes);
     let body = if s.profile_editor.is_some() {
         profile_editor::view(s, k, &mut overlays)
     } else if s.route == Route::Settings {
@@ -494,6 +508,7 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
         .child(
             Button::new("Reload")
                 .variant(ButtonVariant::Neutral)
+                .disabled(s.database_catalog_loading)
                 .on_press(reload_database_catalog)
                 .build(k)
                 .key("database-chooser-reload"),
@@ -868,6 +883,121 @@ mod table_sidebar_tests {
             click(&mut rt, "route-overview");
             assert_eq!(rt.state.route, Route::Browse);
         }
+    }
+
+    #[test]
+    fn context_toolbar_stays_one_row_and_keeps_inline_database_controls() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut state = State::default();
+            fixture_grid_scene(&mut state);
+            let mut rt = Runtime::new(state, crate::view, size, Env::new(true, 1.0));
+            rt.frame(0.0);
+            let toolbar = rect_for(&rt, "start-context-toolbar");
+            let scroll = rect_for(&rt, "start-context-controls-scroll");
+            for key in [
+                "database-select-trigger",
+                "database-search",
+                "route-browse",
+                "route-overview",
+                "route-sql",
+            ] {
+                let rect = rect_for(&rt, key);
+                assert!(rect[3] > 0.0, "{key} is mounted at {size:?}");
+                assert!(
+                    (rect[1] + rect[3] / 2.0 - (toolbar[1] + toolbar[3] / 2.0)).abs() < 1.0,
+                    "{key} wrapped outside the single toolbar row at {size:?}: {rect:?} / {toolbar:?}"
+                );
+            }
+            assert!(scroll[0] >= toolbar[0]);
+            assert!(scroll[0] + scroll[2] <= toolbar[0] + toolbar[2] + 1.0);
+            assert!(rt
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some("fixture_database")));
+
+            if size.0 == 1280.0 {
+                let search = rect_for(&rt, "database-search");
+                let (x, y) = (search[0] + search[2] / 2.0, search[1] + search[3] / 2.0);
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(1.0 / 60.0);
+                for character in "fixture".chars() {
+                    rt.key(KeyEvent {
+                        key: Key::Text(character.to_string()),
+                        mods: Default::default(),
+                    });
+                    rt.frame(2.0 / 60.0);
+                }
+                assert_eq!(rt.state.database_search.text, "fixture");
+            }
+
+            if size.0 == 900.0 {
+                let trigger_before = rect_for(&rt, "database-select-trigger");
+                let routes_before: Vec<_> = ["route-browse", "route-overview", "route-sql"]
+                    .iter()
+                    .map(|key| rect_for(&rt, key))
+                    .collect();
+                rt.wheel_xy(
+                    scroll[0] + scroll[2] - 10.0,
+                    scroll[1] + scroll[3] / 2.0,
+                    -100.0,
+                    0.0,
+                );
+                for frame in 1..12 {
+                    rt.frame(frame as f64 / 60.0);
+                }
+                let trigger_after = rect_for(&rt, "database-select-trigger");
+                assert!(
+                    trigger_after[0] < trigger_before[0],
+                    "horizontal wheel should reveal the remaining context controls"
+                );
+                assert!(
+                    trigger_after[0] >= scroll[0]
+                        && trigger_after[0] + trigger_after[2] <= scroll[0] + scroll[2],
+                    "database chooser must be fully reachable: {trigger_after:?} / {scroll:?}"
+                );
+                for (index, key) in ["route-browse", "route-overview", "route-sql"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let element = rt
+                        .elements()
+                        .into_iter()
+                        .find(|element| element.key.as_deref() == Some(key))
+                        .unwrap();
+                    let rect = element.rect;
+                    assert_eq!(rect, routes_before[index], "{key} must stay fixed");
+                    assert!(rect[0] + rect[2] <= toolbar[0] + toolbar[2] + 1.0);
+                    assert!(element.visible[2] + 1.0 >= rect[2], "{key} is clipped");
+                }
+                let x = trigger_after[0] + trigger_after[2] / 2.0;
+                let y = trigger_after[1] + trigger_after[3] / 2.0;
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.25);
+                assert!(
+                    rt.state.database_select_open,
+                    "revealed chooser must respond to click"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chooser_reload_does_not_restart_catalog_while_loading() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.database_select_open = true;
+        state.database_catalog_loading = true;
+        let mut rt = Runtime::new(state, crate::view, (900.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let reload = rect_for(&rt, "database-chooser-reload");
+        let (x, y) = (reload[0] + reload[2] / 2.0, reload[1] + reload[3] / 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.database_catalog_loading);
+        assert_eq!(rt.state.database_catalog_error, None);
     }
 
     fn sidebar_state() -> State {

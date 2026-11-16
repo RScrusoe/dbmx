@@ -516,7 +516,13 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
     )
     .build(kit);
     let save = row().key("save-settings").child(save);
-    let status = text(state.error.as_deref().unwrap_or(&state.message))
+    let status_message = if state.loading {
+        "Loading settings…"
+    } else {
+        state.error.as_deref().unwrap_or(&state.message)
+    };
+    let status = text(status_message)
+        .key("settings-status")
         .font(TextStyle::new(12.0, 430.0))
         .color(if state.error.is_some() {
             t.danger.fg
@@ -528,6 +534,9 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
         .w_full()
         .h_full()
         .min_h(0.0)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        })
         .gap(12.0)
         .padding(20.0)
         .fill(t.bg_base)
@@ -538,6 +547,7 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
                 .font(TextStyle::new(22.0, 650.0))
                 .color(t.text_base),
         )
+        .child(status)
         .child(
             text("Connection and query limits used by the database engine.")
                 .font(TextStyle::new(13.0, 430.0))
@@ -623,7 +633,7 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
                     .color(t.text_muted),
             ),
         )
-        .child(row().gap(12.0).center_y().child(save).child(status))
+        .child(row().gap(12.0).center_y().child(save))
 }
 
 pub fn request_load<H: SettingsHost>(host: &mut H) {
@@ -709,6 +719,45 @@ mod tests {
         let s = AppSettings::default();
         assert_eq!(s.effective_connect_timeout_seconds(), 10);
         assert_eq!(s.effective_query_timeout_seconds(), 60);
+    }
+
+    #[test]
+    fn loading_and_save_failure_statuses_stay_visible_near_heading_at_both_sizes() {
+        for (width, height) in [(900.0, 620.0), (1280.0, 800.0)] {
+            for (loading, message, error) in [
+                (true, "Loading settings…", None),
+                (
+                    false,
+                    "Settings could not be saved.",
+                    Some("Settings could not be saved."),
+                ),
+            ] {
+                let mut host = Host::default();
+                host.state.loading = loading;
+                host.state.message = message.into();
+                host.state.error = error.map(str::to_owned);
+                let mut runtime =
+                    Runtime::new(host, runtime_view, (width, height), Env::new(true, 1.0));
+                runtime.frame(0.0);
+                let elements = runtime.elements();
+                let status = elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some("settings-status"))
+                    .expect("mounted settings status");
+                let heading = elements
+                    .iter()
+                    .find(|element| element.text.as_deref() == Some("Settings"))
+                    .expect("mounted settings heading");
+                assert_eq!(status.text.as_deref(), Some(message));
+                assert!(status.visible[3] > 0.0, "status is clipped: {status:?}");
+                assert!(
+                    status.rect[1] >= heading.rect[1]
+                        && status.rect[1] + status.rect[3] <= height + 1.0
+                        && status.rect[1] < 110.0,
+                    "status must remain near the visible heading at {width}x{height}: {status:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -983,6 +1032,44 @@ mod tests {
             unreachable!()
         };
         assert_eq!(settings.startup_mode, StartupMode::Resume);
+    }
+
+    #[test]
+    fn save_action_is_reachable_after_wheel_at_compact_and_large_sizes() {
+        for (width, height) in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut state = crate::State::default();
+            state.route = crate::Route::Settings;
+            let mut runtime =
+                Runtime::new(state, crate::view, (width, height), Env::new(true, 1.0));
+            runtime.frame(0.0);
+            let before = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("save-settings"))
+                .expect("Save action is mounted")
+                .rect;
+            runtime.wheel(width * 0.65, height * 0.7, -1600.0);
+            runtime.frame(1.0 / 60.0);
+            let save = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("save-settings"))
+                .expect("Save action remains mounted");
+            let after = save.rect;
+            assert!(
+                save.visible[3] >= after[3] - 1.0,
+                "Save action should be fully visible after wheel at {width}x{height}: before={before:?}, after={after:?}, visible={:?}",
+                save.visible
+            );
+            let point = (after[0] + after[2] / 2.0, after[1] + after[3] / 2.0);
+            runtime.pointer_down(point.0, point.1);
+            runtime.pointer_up(point.0, point.1);
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.state.settings.saving,
+                "Save click should begin a save at {width}x{height}"
+            );
+        }
     }
 
     #[test]

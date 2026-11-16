@@ -130,14 +130,12 @@ impl ProfileEditorState {
         }
     }
 
-    /// Invalidate in-flight tests when the visible draft changes. Save mode
+    /// Clear test feedback and invalidate in-flight work when the draft changes. Save mode
     /// disables the controls, but this also protects programmatic edits.
     pub fn draft_changed(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.validation_error = None;
-        if matches!(self.status, ProfileEditorStatus::Working { .. }) {
-            self.status = ProfileEditorStatus::Idle;
-        }
+        self.status = ProfileEditorStatus::Idle;
     }
 
     pub fn sync_form_after_edit(&mut self) {
@@ -494,13 +492,6 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
         )
         .build(kit);
     body = body.child(access);
-    if let Some(message) = &editor.validation_error {
-        body = body.child(
-            text(message.clone())
-                .font(kit.ty.small)
-                .color(kit.c.danger.fg),
-        );
-    }
     let enabled = !matches!(editor.status, ProfileEditorStatus::Working { .. });
     let actions = row()
         .gap(8.0)
@@ -532,6 +523,14 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
             .build(kit),
         );
     let mut footer = col().gap(8.0).w_full().pt(12.0);
+    if let Some(message) = &editor.validation_error {
+        footer = footer.child(
+            text(message.clone())
+                .key("profile-validation-error")
+                .font(kit.ty.small)
+                .color(kit.c.danger.fg),
+        );
+    }
     footer = footer.child(actions);
     if let Some(message) = status_message(&editor.status) {
         footer = footer.child(text(message).font(kit.ty.small).color(match editor.status {
@@ -634,6 +633,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn validation_feedback_stays_visible_with_actions_and_test_status() {
+        use rune::{Cx, Env, Runtime};
+
+        struct Host(ProfileEditorState);
+        impl ProfileEditorHost for Host {
+            fn profile_editor(&self) -> &ProfileEditorState {
+                &self.0
+            }
+            fn profile_editor_mut(&mut self) -> &mut ProfileEditorState {
+                &mut self.0
+            }
+            fn new_profile_id(&mut self) -> String {
+                "test".into()
+            }
+            fn dispatch_profile_editor_action(
+                &mut self,
+                _: ProfileEditorAction,
+                _: Option<ConnectionProfileInput>,
+                _: u64,
+                _: &mut Tx,
+            ) {
+            }
+        }
+        fn render(host: &Host, cx: &mut Cx<Host>) -> El {
+            let kit = rune_theme_opencode::kit(cx.system_dark());
+            let mut overlays = Vec::new();
+            let mut root = col()
+                .w_full()
+                .h_full()
+                .child(view(host, &kit, &mut overlays));
+            for overlay in overlays {
+                root = root.child(overlay);
+            }
+            root
+        }
+        for size in [(620.0, 538.0), (980.0, 718.0)] {
+            let mut editor = ProfileEditorState::default();
+            editor.validation_error = Some("Enter a profile name.".into());
+            editor.status = ProfileEditorStatus::Failed("Connection failed".into());
+            let mut rt = Runtime::new(Host(editor), render, size, Env::new(true, 1.0));
+            rt.frame(0.0);
+            let elements = rt.elements();
+            for (key, label) in [
+                (Some("profile-validation-error"), "Enter a profile name."),
+                (None, "Test connection"),
+                (None, "Connection failed"),
+            ] {
+                let element = elements
+                    .iter()
+                    .find(|e| {
+                        if let Some(key) = key {
+                            e.key.as_deref() == Some(key)
+                        } else {
+                            e.text.as_deref() == Some(label)
+                        }
+                    })
+                    .expect(label);
+                let r = element.rect;
+                assert!(
+                    r[1] >= 0.0 && r[1] + r[3] <= size.1,
+                    "{label} outside {size:?}: {r:?}"
+                );
+            }
+            let fields = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("profile-editor-fields"))
+                .unwrap()
+                .rect;
+            let message = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("profile-validation-error"))
+                .unwrap()
+                .rect;
+            assert!(message[1] >= fields[1] + fields[3]);
+        }
+    }
+
+    #[test]
     fn maps_valid_mysql_profile_to_ffi_input_and_keeps_saved_credential() {
         let form = ProfileForm {
             id: Some("profile-1".into()),
@@ -723,6 +800,45 @@ mod tests {
         let current = editor.begin(ProfileEditorAction::Cancel);
         assert!(!editor.finish(stale, Ok("old result".into())));
         assert!(editor.finish(current, Ok("Saved".into())));
+    }
+
+    #[test]
+    fn editing_draft_clears_completed_test_feedback() {
+        for result in [Ok("Connected".into()), Err("Failed".into())] {
+            let mut editor = ProfileEditorState::default();
+            let generation = editor.begin(ProfileEditorAction::Test);
+            assert!(editor.finish(generation, result));
+            editor.validation_error = Some("validation error".into());
+            editor.name.replace_text("Changed");
+            editor.sync_form_after_edit();
+            assert_eq!(editor.form.name, "Changed");
+            assert_eq!(editor.status, ProfileEditorStatus::Idle);
+            assert_eq!(editor.validation_error, None);
+        }
+    }
+
+    #[test]
+    fn edited_draft_rejects_old_test_completions_even_after_new_test_starts() {
+        for result in [Ok("old success".into()), Err("old failure".into())] {
+            let mut editor = ProfileEditorState::default();
+            let stale = editor.begin(ProfileEditorAction::Test);
+            editor.name.replace_text("Changed");
+            editor.sync_form_after_edit();
+            let current = editor.begin(ProfileEditorAction::Test);
+            assert!(!editor.finish(stale, result));
+            assert_eq!(
+                editor.status,
+                ProfileEditorStatus::Working {
+                    action: ProfileEditorAction::Test,
+                    generation: current,
+                }
+            );
+            assert!(editor.finish(current, Ok("current".into())));
+            assert_eq!(
+                editor.status,
+                ProfileEditorStatus::Succeeded("current".into())
+            );
+        }
     }
 
     #[test]
