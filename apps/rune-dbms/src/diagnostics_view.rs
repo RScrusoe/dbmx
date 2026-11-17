@@ -1,8 +1,9 @@
 //! Rune rendering for the Swift Diagnostics workspace. The host passes a
 //! narrow set of typed callbacks; this module has no dependency on app State.
 use crate::diagnostics::{CaptureState, Event, Model};
-use rune::{col, row, spacer, text, El, TextEdit, TextStyle, Tx};
+use rune::{col, icon, row, spacer, text, El, TextEdit, TextStyle, Tx};
 use rune_kit::{Button, ButtonVariant, TextInput};
+use rune_theme_opencode::icons;
 
 /// Reusable application-log workflow adapter. The diagnostics owner mounts
 /// `application_logs_host::view` and drains its effects alongside recorder work.
@@ -81,12 +82,35 @@ pub fn view<H: 'static>(
                 .wrap_anywhere(),
             ),
     );
-    let (label, button) = match model.state {
-        CaptureState::Off => ("Capture Off", actions.start_after_warning),
-        CaptureState::Capturing => ("Capture On", actions.stop),
-        CaptureState::Paused => ("Capture Paused", actions.stop),
+    let (label, button, tint, capture_icon) = match model.state {
+        CaptureState::Off => (
+            "Capture Off",
+            actions.start_after_warning,
+            k.c.text_muted,
+            &icons::WAVEFORM,
+        ),
+        CaptureState::Capturing => (
+            "Capture On",
+            actions.stop,
+            k.c.warning.icon,
+            &icons::STATUS_ACTIVE,
+        ),
+        CaptureState::Paused => (
+            "Capture Paused",
+            actions.stop,
+            k.c.warning.fg,
+            &icons::STATUS_ACTIVE,
+        ),
     };
-    let capture = Button::new(label).variant(ButtonVariant::Neutral);
+    let capture = Button::new(format!("Diagnostics ({label})"))
+        .variant(ButtonVariant::Neutral)
+        .help("Toggle session capture of SQL and bound parameters")
+        .label_with(move |font, _ink| {
+            row()
+                .gap(6.0)
+                .child(icon(capture_icon, 14.0).color(tint))
+                .child(text(label).font(font).color(tint))
+        });
     head = head.child(if let Some(f) = button {
         capture.on_press(f).build(k)
     } else {
@@ -231,6 +255,9 @@ pub fn view<H: 'static>(
     }
     for event in rows.into_iter().rev().take(500) {
         let id = event.id;
+        let duration_text = model.cached_duration(event);
+        let context_text = model.cached_context(event);
+        let sql_one_line = model.cached_sql_one_line(event);
         let mut item = col().w_full().gap(3.0).padding(8.0);
         item = item.child(
             row()
@@ -238,7 +265,7 @@ pub fn view<H: 'static>(
                 .gap(8.0)
                 .child(text(&event.operation).font(k.ty.body).color(k.c.text_base))
                 .child(
-                    text(duration(event.duration_us))
+                    text(duration_text.as_ref())
                         .font(k.ty.small)
                         .color(k.c.text_muted),
                 )
@@ -252,13 +279,13 @@ pub fn view<H: 'static>(
                 )),
         );
         item = item.child(
-            text(context(event))
+            text(context_text.as_ref())
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap_anywhere(),
         );
         item = item.child(
-            text(event.sql.replace('\n', " "))
+            text(sql_one_line.as_ref())
                 .font(TextStyle::new(11.0, 400.0))
                 .color(k.c.text_muted)
                 .wrap_anywhere(),
@@ -315,12 +342,35 @@ fn metric_strip(m: &Model, k: &rune_kit::Kit) -> El {
             format!("{} failed · {} timed out", x.errors, x.timeouts),
         ),
         (
+            "Operation mix",
+            if x.operation_counts.is_empty() {
+                "—".into()
+            } else {
+                format!("{} kinds", x.operation_counts.len())
+            },
+            {
+                let visible = x
+                    .operation_counts
+                    .iter()
+                    .take(3)
+                    .map(|(name, count)| format!("{name} {count}"))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let remaining = x.operation_counts.len().saturating_sub(3);
+                if remaining > 0 {
+                    format!("{visible} · +{remaining} more")
+                } else {
+                    visible
+                }
+            },
+        ),
+        (
             "Cache",
             format!("{} hits · {} misses", x.cache_hits, x.cache_misses),
             format!("{} evictions", x.cache_evictions),
         ),
         (
-            "Explorer memo",
+            "Explorer pool",
             if x.explorer_reused + x.explorer_new == 0 {
                 "—".into()
             } else {
@@ -329,27 +379,13 @@ fn metric_strip(m: &Model, k: &rune_kit::Kit) -> El {
             if x.explorer_reused + x.explorer_new == 0 {
                 "reuse telemetry unavailable".into()
             } else {
-                format!("{} reuse signals", x.explorer_reused + x.explorer_new)
+                format!("{} acquisition signals", x.explorer_reused + x.explorer_new)
             },
         ),
         (
             "Health",
             format!("{} failures", x.errors),
             format!("{} dropped events", x.dropped),
-        ),
-        (
-            "Operation mix",
-            if x.operation_counts.is_empty() {
-                "—".into()
-            } else {
-                format!("{} kinds", x.operation_counts.len())
-            },
-            x.operation_counts
-                .iter()
-                .take(3)
-                .map(|(name, count)| format!("{name} {count}"))
-                .collect::<Vec<_>>()
-                .join(" · "),
         ),
     ];
     let mut strip = row()
@@ -435,7 +471,7 @@ fn detail_view<H: 'static>(m: &Model, e: &Event, k: &rune_kit::Kit, a: Actions<H
     );
     d = d.child(section("What this event means", &explanation(e), k));
     d = d.child(section(
-        if e.sql.starts_with("(engine signal") {
+        if is_engine_signal(e) {
             "Engine signal"
         } else {
             "SQL statement · captured as-is"
@@ -443,14 +479,38 @@ fn detail_view<H: 'static>(m: &Model, e: &Event, k: &rune_kit::Kit, a: Actions<H
         &e.sql,
         k,
     ));
-    let copy = Button::new("Copy Raw SQL…").variant(ButtonVariant::Neutral);
-    d = d.child(if let Some(f) = a.copy_sql_after_confirmation {
-        copy.on_press(f).build(k)
-    } else {
-        copy.disabled(true).build(k)
-    });
-    d = d.child(section("Parameters", &m.parameter_text(e), k));
-    let copy_parameters = Button::new("Copy Parameters").variant(ButtonVariant::Ghost);
+    if !is_engine_signal(e) {
+        let copy = Button::new("Copy Raw SQL…").variant(ButtonVariant::Neutral);
+        d = d.child(if let Some(f) = a.copy_sql_after_confirmation {
+            copy.on_press(f).build(k)
+        } else {
+            copy.disabled(true).build(k)
+        });
+    }
+    let mut parameter_value = row().w_full().gap(10.0).center_y().child(
+        text(m.parameter_text(e))
+            .font(TextStyle::new(12.0, 400.0))
+            .color(k.c.text_muted)
+            .wrap_anywhere()
+            .grow(1.0)
+            .min_w(0.0),
+    );
+    if !e.parameters.is_empty() && !m.reveal_parameters {
+        let reveal = Button::new("Reveal…").variant(ButtonVariant::Neutral);
+        parameter_value = parameter_value.child(if let Some(f) = a.reveal_after_confirmation {
+            reveal.on_press(f).build(k)
+        } else {
+            reveal.disabled(true).build(k)
+        });
+    }
+    d = d.child(
+        col()
+            .w_full()
+            .gap(7.0)
+            .child(text("Parameters").font(k.ty.body).color(k.c.text_base))
+            .child(parameter_value),
+    );
+    let copy_parameters = Button::new("Copy Parameters").variant(ButtonVariant::Neutral);
     d = d.child(if let Some(f) = a.copy_parameters {
         let id = e.id;
         copy_parameters.on_press(move |s: &mut H| f(s, id)).build(k)
@@ -495,28 +555,38 @@ fn section(title: &str, value: &str, k: &rune_kit::Kit) -> El {
         )
 }
 fn context(e: &Event) -> String {
-    match (&e.database, &e.table) {
-        (Some(d), Some(t)) => format!("{d} · {t}"),
-        (Some(d), None) => d.clone(),
-        _ => "Database context unavailable".into(),
-    }
+    crate::diagnostics::context_text(e)
 }
+fn is_engine_signal(e: &Event) -> bool {
+    e.sql.starts_with("(engine signal")
+}
+
 fn explanation(e: &Event) -> String {
-    format!(
-        "{} operation completed with {} outcome in {}.",
-        e.operation,
-        e.outcome,
-        duration(e.duration_us)
-    )
+    let text = match e.operation.as_str() {
+        "table_page_cache" => "Rust served this table page from its retained browse-session cache. The UI asked for the page, but no SQL statement was sent to MySQL. A hit means faster navigation back to recently viewed data.",
+        "schema_cache" | "table_catalog_cache" | "database_catalog_cache" => "Rust resolved schema or catalog data from a bounded cache instead of fetching it again. The UI requested metadata; MySQL is involved only on a cache miss or explicit refresh.",
+        "explorer_pool_acquire" => "The Swift UI requested database work and Rust acquired or reused its per-profile explorer object. This describes engine-level reuse; it does not prove whether the MySQL driver reused a physical network connection.",
+        "fetch table page" => "Rust built and executed the paginated SELECT shown below, then decoded a bounded result page for the UI. UI → Rust → MySQL are all involved; filters, limit, and offset appear as ordered bound values.",
+        "prepare query" => "Rust asked MySQL to prepare and validate the statement before execution. This can expose invalid SQL early and lets the driver reuse its prepared-statement machinery.",
+        "run query" => "Rust sent this user-entered statement to MySQL and decoded its bounded result for the UI. The duration shown is end-to-end connector time, not server execution time alone.",
+        "list databases" | "resolve database" | "list tables" => "Rust queried MySQL's information_schema to resolve navigation data for the UI. The SQL template and its ordered bound values are shown below.",
+        "describe table" | "describe table indexes" | "describe table statistics" | "describe primary key" | "show create table" => "Rust queried MySQL metadata needed to describe this table, its keys, or storage details. The UI uses this information for columns, browsing, and safe row actions.",
+        "read table cell" => "Rust executed a primary-key-bounded SELECT to load one complete cell value for the detail panel. The ordered values identify the selected row without interpolating them into SQL.",
+        "update table cell" => "Rust executed a primary-key-bounded UPDATE after client policy checks. The first bound value is the new cell value; the remaining values identify the target row.",
+        "select database" => "Rust selected the active MySQL database on a connection before preparing or running the requested statement. This is connector setup work, not a result-producing query.",
+        "test connection" => "Rust sent a minimal SELECT 1 through the MySQL driver to verify that the profile can connect and execute a statement.",
+        _ => {
+            if is_engine_signal(e) {
+                "This is an internal Rust engine signal recorded while serving a UI request. It describes cache, lifecycle, or coordination work and does not necessarily represent a SQL statement sent to MySQL."
+            } else {
+                "The UI requested database work, Rust executed this bounded SQL operation through the MySQL driver, and returned typed data or an error. SQL and ordered bound values below show exactly what the client supplied."
+            }
+        }
+    };
+    text.to_string()
 }
 fn duration(us: u64) -> String {
-    if us < 1000 {
-        format!("{us} μs")
-    } else if us < 1_000_000 {
-        format!("{:.1} ms", us as f64 / 1000.0)
-    } else {
-        format!("{:.2} s", us as f64 / 1_000_000.0)
-    }
+    crate::diagnostics::duration_text(us)
 }
 fn opt_duration(v: Option<u64>) -> String {
     v.map(duration).unwrap_or_else(|| "—".into())
@@ -646,5 +716,119 @@ mod tests {
             format_event_time(u64::MAX),
             format!("{} ms since epoch", u64::MAX)
         );
+    }
+
+    fn test_event(operation: &str, sql: &str) -> Event {
+        Event {
+            id: 1,
+            timestamp_ms: 0,
+            operation: operation.into(),
+            database: None,
+            table: None,
+            sql: sql.into(),
+            parameters: vec!["1".into()],
+            outcome: "Success".into(),
+            duration_us: 0,
+            rows: None,
+            columns: None,
+            bytes: None,
+            error: None,
+            cache: None,
+            explorer_reused: None,
+        }
+    }
+
+    #[test]
+    fn explanation_is_keyed_on_the_operation_name() {
+        let cases = [
+            ("table_page_cache", "Rust served this table page from its retained browse-session cache."),
+            ("schema_cache", "Rust resolved schema or catalog data from a bounded cache instead of fetching it again."),
+            ("table_catalog_cache", "Rust resolved schema or catalog data from a bounded cache instead of fetching it again."),
+            ("database_catalog_cache", "Rust resolved schema or catalog data from a bounded cache instead of fetching it again."),
+            ("explorer_pool_acquire", "The Swift UI requested database work and Rust acquired or reused its per-profile explorer object."),
+            ("fetch table page", "Rust built and executed the paginated SELECT shown below"),
+            ("prepare query", "Rust asked MySQL to prepare and validate the statement before execution."),
+            ("run query", "Rust sent this user-entered statement to MySQL and decoded its bounded result for the UI."),
+            ("list databases", "Rust queried MySQL's information_schema to resolve navigation data for the UI."),
+            ("resolve database", "Rust queried MySQL's information_schema to resolve navigation data for the UI."),
+            ("list tables", "Rust queried MySQL's information_schema to resolve navigation data for the UI."),
+            ("describe table", "Rust queried MySQL metadata needed to describe this table"),
+            ("describe table indexes", "Rust queried MySQL metadata needed to describe this table"),
+            ("describe table statistics", "Rust queried MySQL metadata needed to describe this table"),
+            ("describe primary key", "Rust queried MySQL metadata needed to describe this table"),
+            ("show create table", "Rust queried MySQL metadata needed to describe this table"),
+            ("read table cell", "Rust executed a primary-key-bounded SELECT to load one complete cell value"),
+            ("update table cell", "Rust executed a primary-key-bounded UPDATE after client policy checks."),
+            ("select database", "Rust selected the active MySQL database on a connection"),
+            ("test connection", "Rust sent a minimal SELECT 1 through the MySQL driver"),
+        ];
+        for (operation, expected) in cases {
+            let got = explanation(&test_event(operation, "SELECT 1"));
+            assert!(
+                got.starts_with(expected),
+                "unexpected explanation for {operation}: {got}"
+            );
+        }
+    }
+
+    #[test]
+    fn explanation_default_distinguishes_sql_from_engine_signals() {
+        let sql = explanation(&test_event("custom_operation", "SELECT 1"));
+        assert!(
+            sql.starts_with(
+                "The UI requested database work, Rust executed this bounded SQL operation"
+            ),
+            "{sql}"
+        );
+        let signal = explanation(&test_event(
+            "custom_operation",
+            "(engine signal: custom_operation)",
+        ));
+        assert!(
+            signal.starts_with("This is an internal Rust engine signal"),
+            "{signal}"
+        );
+    }
+
+    fn render_detail_with_text(model: &Model, needle: &str) -> bool {
+        use rune::{Cx, Env, Runtime};
+        fn render(model: &Model, cx: &mut Cx<Model>) -> El {
+            let k = rune_theme_opencode::kit(cx.system_dark());
+            let e = model
+                .selected
+                .and_then(|id| model.events.iter().find(|x| x.id == id))
+                .expect("selected event");
+            detail_view(model, e, &k, Actions::<Model>::default())
+        }
+        let mut model = model.clone();
+        model.selected = Some(1);
+        let mut rt = Runtime::new(model, render, (900.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.elements()
+            .into_iter()
+            .any(|e| e.text.as_deref() == Some(needle))
+    }
+
+    #[test]
+    fn copy_raw_sql_is_hidden_for_engine_signals() {
+        let mut sql_model = Model::default();
+        sql_model.events.push(test_event("run query", "SELECT 1"));
+        assert!(render_detail_with_text(&sql_model, "Copy Raw SQL…"));
+
+        let mut signal_model = Model::default();
+        signal_model.events.push(test_event(
+            "table_page_cache",
+            "(engine signal: table_page_cache)",
+        ));
+        assert!(!render_detail_with_text(&signal_model, "Copy Raw SQL…"));
+    }
+
+    #[test]
+    fn inline_reveal_appears_only_while_parameters_are_hidden() {
+        let mut model = Model::default();
+        model.events.push(test_event("run query", "SELECT ?"));
+        assert!(render_detail_with_text(&model, "Reveal…"));
+        model.reveal_parameters = true;
+        assert!(!render_detail_with_text(&model, "Reveal…"));
     }
 }

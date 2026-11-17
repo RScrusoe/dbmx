@@ -327,6 +327,8 @@ mod tests {
         let null_action = filter_row(Some(&c), FilterOperator::IsNull, &CanonicalCellValue::Null)
             .unwrap()
             .unwrap();
+        assert_eq!(null_action.column(), "status");
+        assert_eq!(null_action.operator(), FilterOperator::IsNull);
         assert_eq!(null_action.value(), "");
         assert_eq!(null_action.clone().into_filter_input().value, None);
         let literal = filter_row(

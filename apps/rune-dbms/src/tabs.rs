@@ -130,6 +130,9 @@ pub enum Effect {
     /// Clear only this engine session. Completion/failure belongs to host.
     ClearSession { session_id: String },
     /// Restore a saved identity by resolving profile/database/table catalogs.
+    // why: tracked contract for partial saved-tab restoration; emitted by the
+    // test-only `restore_session` until production persistence lands.
+    #[allow(dead_code)]
     ResolveSavedIdentity {
         tab_id: String,
         session_id: String,
@@ -299,6 +302,7 @@ impl TabWorkspace {
     }
 
     /// Move to the target position in the direction of travel.
+    #[cfg(test)]
     pub fn move_relative(&mut self, source_id: &str, target_id: &str) -> Result<bool, TabError> {
         let source = self
             .tabs

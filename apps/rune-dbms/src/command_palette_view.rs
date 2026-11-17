@@ -571,6 +571,8 @@ mod tests {
         results: RankedResults,
         selected: Vec<(String, bool)>,
         dismissed: bool,
+        back_handled: bool,
+        query_changed_calls: usize,
     }
 
     impl CommandPaletteHost for TestHost {
@@ -594,12 +596,13 @@ mod tests {
         }
         fn palette_query_changed(&mut self) {
             self.ui.highlight.reset();
+            self.query_changed_calls += 1;
         }
         fn palette_select(&mut self, item: Item, keep_open: bool) {
             self.selected.push((item.id, keep_open));
         }
         fn palette_back(&mut self) -> bool {
-            false
+            self.back_handled
         }
         fn palette_dismiss(&mut self) {
             self.dismissed = true;
@@ -625,6 +628,8 @@ mod tests {
             },
             selected: vec![],
             dismissed: false,
+            back_handled: false,
+            query_changed_calls: 0,
         };
         let mut runtime = rune::Runtime::new(
             host,
@@ -648,5 +653,42 @@ mod tests {
             vec![(expected.clone(), true), (expected, false)]
         );
         assert!(runtime.state.dismissed);
+    }
+
+    #[test]
+    fn backspace_on_empty_exits_layer_and_resets_highlight_when_host_handles_it() {
+        let mut ui = CommandPaletteViewState::default();
+        ui.query.focused = true;
+        ui.highlight = PaletteHighlight::new(1);
+        let host = TestHost {
+            ui,
+            layer: Layer::Actions,
+            results: RankedResults {
+                items: vec![
+                    Item::action(Action::NewTab),
+                    Item::action(Action::OpenSettings),
+                ],
+                is_truncated: false,
+            },
+            selected: vec![],
+            dismissed: false,
+            back_handled: true,
+            query_changed_calls: 0,
+        };
+        let mut runtime = rune::Runtime::new(
+            host,
+            |host, cx| view(host, cx, &Kit::neutral(true)),
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        assert_eq!(runtime.state.ui.highlight, PaletteHighlight::new(1));
+        runtime.key(rune::KeyEvent {
+            key: Key::Backspace,
+            mods: Default::default(),
+        });
+        runtime.frame(0.1);
+        assert_eq!(runtime.state.ui.highlight, PaletteHighlight::default());
+        assert_eq!(runtime.state.query_changed_calls, 1);
     }
 }

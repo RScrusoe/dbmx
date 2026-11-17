@@ -3,6 +3,7 @@
 //! explicit page refresh. No FFI or file work happens on the UI thread.
 use crate::*;
 use my_dbms_ffi::{PrimaryKeyValueInput, RowDeleteInput, RowDeleteRowInput};
+use rune::ScrollSpec;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
@@ -327,10 +328,10 @@ fn apply_delete_result(
     match result {
         Ok(deleted) => {
             state.error = None;
-            state.status = format!(
+            state.pending_refresh_status = Some(format!(
                 "Deleted {deleted} row{}.",
                 if deleted == 1 { "" } else { "s" }
-            );
+            ));
             Some(pending.context)
         }
         Err(error) => {
@@ -408,18 +409,45 @@ pub fn view(state: &State, kit: &rune_kit::Kit) -> El {
                 .fill(t.layer_01)
                 .border(1.0, t.border_muted)
                 .child(
-                    text("SQL that will run")
-                        .font(rune::TextStyle::new(12.0, 600.0))
-                        .color(t.text_base),
+                    row()
+                        .w_full()
+                        .center_y()
+                        .child(
+                            text("SQL that will run")
+                                .grow(1.0)
+                                .font(rune::TextStyle::new(12.0, 600.0))
+                                .color(t.text_base),
+                        )
+                        .child(
+                            Button::new("Copy SQL")
+                                .variant(ButtonVariant::Ghost)
+                                .on_press_tx(|state: &mut State, tx: &mut rune::Tx| {
+                                    if let Some(confirmation) = &state.row_delete_confirmation {
+                                        tx.copy(confirmation.sql.join("\n"));
+                                    }
+                                })
+                                .build(kit)
+                                .key("row-delete-copy-sql"),
+                        ),
                 )
                 .child(
-                    text(confirmation.sql.join("\n"))
-                        .key("row-delete-sql")
-                        .font(rune::TextStyle::new(11.0, 430.0).mono())
-                        .color(t.text_muted)
+                    col()
+                        .key("row-delete-sql-scroll")
                         .w_full()
-                        .wrap()
-                        .wrap_anywhere(),
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(
+                            text(confirmation.sql.join("\n"))
+                                .key("row-delete-sql")
+                                .font(rune::TextStyle::new(11.0, 430.0).mono())
+                                .color(t.text_muted)
+                                .w_full()
+                                .wrap()
+                                .wrap_anywhere(),
+                        ),
                 ),
         );
     body = body.child(
@@ -506,6 +534,81 @@ mod tests {
         }
     }
 
+    fn delete_test_view(state: &State, _cx: &mut Cx<State>) -> El {
+        view(state, &rune_kit::Kit::neutral(true))
+    }
+
+    fn isolated_engine(name: &str) -> Arc<ExplorerEngine> {
+        let path = std::env::temp_dir().join(format!("mydbms-row-delete-{name}.sqlite"));
+        let _ = std::fs::remove_file(&path);
+        ExplorerEngine::open(path.to_string_lossy().into_owned()).expect("isolated test engine")
+    }
+
+    /// Selects every row currently rendered in the mounted browse grid by
+    /// clicking the first row and Shift-clicking the last, the same gesture a
+    /// user performs to build a multi-row delete selection.
+    fn select_all_visible_rows(runtime: &mut rune::Runtime<State>, edges: &[String]) -> Vec<usize> {
+        runtime.frame(0.0);
+        let row_rect = |runtime: &rune::Runtime<State>, identity: &str| {
+            runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.role == "row" && element.key.as_deref() == Some(identity))
+                .unwrap_or_else(|| panic!("grid row {identity} is not mounted"))
+                .rect
+        };
+        let first_rect = row_rect(runtime, edges.first().expect("at least one row"));
+        let last_identity = edges.last().expect("at least one row");
+        let click = |runtime: &mut rune::Runtime<State>, rect: [f32; 4], shift: bool| {
+            let mods = rune::Mods {
+                shift,
+                ..Default::default()
+            };
+            let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+            runtime.physical_input(rune::PhysicalInput::Modifiers(mods));
+            runtime.pointer_move(point.0, point.1);
+            runtime.frame(1.0 / 120.0);
+            runtime.physical_input(rune::PhysicalInput::Modifiers(mods));
+            runtime.pointer_down(point.0, point.1);
+            runtime.frame(1.0 / 120.0);
+            runtime.pointer_up(point.0, point.1);
+            runtime.frame(1.0 / 120.0);
+        };
+        click(runtime, first_rect, false);
+        let last_rect = row_rect(runtime, last_identity);
+        click(runtime, last_rect, true);
+        runtime.state.grid.selected_row_indices()
+    }
+
+    /// Drives the real `request` path and returns the input it captured for the
+    /// worker. The installed handle is never drained, so completion cannot
+    /// replace the pending preview before it is read.
+    fn captured_delete_input(state: &mut State, target: &CellTarget) -> RowDeleteInput {
+        let app = App::new(AppSpec::new(
+            "row delete test",
+            (1.0, 1.0),
+            State::default,
+            delete_test_view,
+        ));
+        ACTIVE_HANDLE.with(|handle| {
+            if let Ok(mut handle) = handle.lock() {
+                *handle = Some(app.handle());
+            }
+        });
+        request(state, target);
+        ACTIVE_HANDLE.with(|handle| {
+            if let Ok(mut handle) = handle.lock() {
+                *handle = None;
+            }
+        });
+        state
+            .row_delete_preview
+            .as_ref()
+            .expect("request must capture a delete input")
+            .input
+            .clone()
+    }
+
     #[test]
     fn menu_label_is_read_write_only_and_singular_or_plural() {
         assert_eq!(
@@ -540,6 +643,141 @@ mod tests {
             state.error.as_deref(),
             Some(engine::RowDeleteError::ReadOnly.message())
         );
+    }
+
+    #[test]
+    fn request_targets_every_selected_source_row_and_uses_each_primary_key() {
+        let mut state = fixture();
+        read_write(&mut state);
+        state.engine = Some(isolated_engine("target-all-rows"));
+
+        let edges: Vec<String> = [0usize, 11]
+            .iter()
+            .map(|&row| state.grid.row_identity_at(row).unwrap().to_owned())
+            .collect();
+        let mut runtime = rune::Runtime::new(
+            state,
+            crate::view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        let selected_rows = select_all_visible_rows(&mut runtime, &edges);
+        assert_eq!(selected_rows, (0..12).collect::<Vec<usize>>());
+        let identities: Vec<String> = selected_rows
+            .iter()
+            .map(|&row| runtime.state.grid.row_identity_at(row).unwrap().to_owned())
+            .collect();
+
+        // The user right-clicks one of the selected rows, so the menu target
+        // carries that row's source index rather than the first selection.
+        let mut target = menu_target(&runtime.state);
+        target.source_row = selected_rows[4];
+        let input = captured_delete_input(&mut runtime.state, &target);
+
+        assert_eq!(input.rows.len(), selected_rows.len());
+        let captured_keys: Vec<&str> = input
+            .rows
+            .iter()
+            .map(|row| row.primary_key_values[0].value.as_str())
+            .collect();
+        assert_eq!(
+            captured_keys,
+            (1001..=1012).map(|id| id.to_string()).collect::<Vec<_>>()
+        );
+        for (row, source_row) in input.rows.iter().zip(selected_rows.iter().copied()) {
+            assert_eq!(
+                row.primary_key_values,
+                primary_keys_for_row(&runtime.state.grid, source_row).unwrap()
+            );
+        }
+        let context = runtime
+            .state
+            .row_delete_preview
+            .as_ref()
+            .unwrap()
+            .context
+            .clone();
+        assert_eq!(context.row_identities, identities);
+    }
+
+    #[test]
+    fn request_under_local_sort_and_find_targets_source_rows_not_visible_rows() {
+        let mut state = fixture();
+        read_write(&mut state);
+        state.engine = Some(isolated_engine("sort-and-find"));
+
+        // Presentation no longer matches source order: the grid is sorted by
+        // event descending and narrowed by a current-page find query.
+        assert!(state.grid.apply_local_sort("event", SortDir::Descending));
+        state.grid_find_text.text = "invoice".into();
+        state.grid.set_find_query("invoice".into());
+        assert!(state.grid.find_count() > 1);
+
+        let edges: Vec<String> = [0usize, state.grid.visible_row_count() - 1]
+            .iter()
+            .map(|&visible| {
+                state
+                    .grid
+                    .visible_row_identity_at(visible)
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        let mut runtime = rune::Runtime::new(
+            state,
+            crate::view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        let selected_rows = select_all_visible_rows(&mut runtime, &edges);
+        assert_eq!(selected_rows, [0usize, 3, 6, 9]);
+        let identities: Vec<String> = selected_rows
+            .iter()
+            .map(|&row| runtime.state.grid.row_identity_at(row).unwrap().to_owned())
+            .collect();
+
+        // Reach one selected row through the visible (sorted/filtered) order.
+        // Its display index differs from its source index, which is exactly the
+        // confusion this regression guards against.
+        let clicked_source = selected_rows[1];
+        let clicked_identity = runtime
+            .state
+            .grid
+            .row_identity_at(clicked_source)
+            .unwrap()
+            .to_owned();
+        let clicked_visible = (0..runtime.state.grid.visible_row_count())
+            .find(|&visible| {
+                runtime.state.grid.visible_row_identity_at(visible)
+                    == Some(clicked_identity.as_str())
+            })
+            .expect("selected source row must remain visible under sort + find");
+        assert_ne!(clicked_visible, clicked_source);
+
+        let mut target = menu_target(&runtime.state);
+        target.source_row = clicked_source;
+        let input = captured_delete_input(&mut runtime.state, &target);
+
+        let captured_keys: Vec<&str> = input
+            .rows
+            .iter()
+            .map(|row| row.primary_key_values[0].value.as_str())
+            .collect();
+        assert_eq!(captured_keys, ["1001", "1004", "1007", "1010"]);
+        for (row, source_row) in input.rows.iter().zip(selected_rows.iter().copied()) {
+            assert_eq!(
+                row.primary_key_values,
+                primary_keys_for_row(&runtime.state.grid, source_row).unwrap()
+            );
+        }
+        let context = runtime
+            .state
+            .row_delete_preview
+            .as_ref()
+            .unwrap()
+            .context
+            .clone();
+        assert_eq!(context.row_identities, identities);
     }
 
     #[test]
@@ -620,6 +858,89 @@ mod tests {
     }
 
     #[test]
+    fn long_sql_preview_scrolls_to_end_and_copies_complete_sql() {
+        for size in [(700.0, 500.0), (900.0, 620.0), (1280.0, 800.0)] {
+            let mut state = fixture();
+            let context = confirmation(&mut state, 31).context;
+            let sql: Vec<String> = (0..120)
+                .map(|n| {
+                    format!(
+                        "DELETE FROM `fixture_database`.`fixture_events` WHERE `id` = {} AND `event` = 'invoice.batch-{n}'; -- {}",
+                        1001 + n,
+                        "y".repeat(40)
+                    )
+                })
+                .collect();
+            let joined = sql.join("\n");
+            state.row_delete_confirmation = Some(Confirmation {
+                operation_id: 31,
+                sql,
+                input: RowDeleteInput { rows: Vec::new() },
+                context,
+                row_count: 120,
+            });
+
+            let mut rt =
+                rune::Runtime::new(state, delete_test_view, size, rune::Env::new(true, 1.0));
+            let clipboard = rune::clipboard::memory();
+            rt.use_clipboard(&clipboard);
+            rt.frame(0.0);
+            let find = |rt: &rune::Runtime<State>, key: &str| {
+                rt.elements()
+                    .into_iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing element {key}"))
+            };
+
+            let scroll = find(&rt, "row-delete-sql-scroll").rect;
+            let before = find(&rt, "row-delete-sql").rect;
+            assert!(
+                before[3] > scroll[3] * 2.0,
+                "a multi-row delete must overflow the bounded SQL viewport"
+            );
+            rt.wheel(
+                scroll[0] + scroll[2] / 2.0,
+                scroll[1] + scroll[3] / 2.0,
+                -100000.0,
+            );
+            for frame in 1..12 {
+                rt.frame(frame as f64 / 60.0);
+            }
+            let after = find(&rt, "row-delete-sql").rect;
+            assert!(after[1] < before[1], "SQL preview must scroll");
+            assert!(
+                after[1] + after[3] <= scroll[1] + scroll[3] + 2.0,
+                "final SQL line must be reachable: {after:?} in {scroll:?}"
+            );
+
+            let copy = find(&rt, "row-delete-copy-sql");
+            assert!(copy.visible[2] > 0.0 && copy.visible[3] > 0.0);
+            let point = (
+                copy.rect[0] + copy.rect[2] / 2.0,
+                copy.rect[1] + copy.rect[3] / 2.0,
+            );
+            rt.pointer_down(point.0, point.1);
+            rt.pointer_up(point.0, point.1);
+            rt.frame(1.0);
+            assert_eq!(
+                clipboard.text().as_deref().map(String::as_str),
+                Some(joined.as_str())
+            );
+            for label in ["Cancel", "Confirm delete rows"] {
+                let button = rt
+                    .elements()
+                    .into_iter()
+                    .find(|element| {
+                        element.role == "button" && element.label.as_deref() == Some(label)
+                    })
+                    .unwrap_or_else(|| panic!("missing button {label}"));
+                assert!(button.visible[2] > 0.0 && button.visible[3] > 0.0);
+                assert!(button.rect[1] + button.rect[3] <= size.1);
+            }
+        }
+    }
+
+    #[test]
     fn successful_delete_completion_requests_a_page_refresh() {
         let mut state = fixture();
         read_write(&mut state);
@@ -634,7 +955,12 @@ mod tests {
             let _ = state;
         });
         assert_eq!(refresh_calls, 1);
-        assert_eq!(state.status, "Deleted 2 rows.");
+        assert_eq!(
+            state.pending_refresh_status.as_deref(),
+            Some("Deleted 2 rows."),
+            "the delete status must survive the following page refresh"
+        );
+        assert_eq!(state.status, "Fixture · synthetic rows only");
         assert!(state.error.is_none());
         assert!(state.row_delete_pending_delete.is_none());
     }

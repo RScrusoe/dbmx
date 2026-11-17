@@ -148,17 +148,18 @@ pub fn view<H: FilterEditorHost>(
         .key("filter-header-scroll")
         .child(header);
     let mut content = col().w_full().gap(7.0).padding(8.0).child(header);
+    let columns_names = columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>();
+    let column_width = column_select_width(&columns, kit.ty.ui_compact);
     for row_state in &m.rows {
         let id = row_state.id;
         let first_row = m.rows.first().is_some_and(|r| r.id == id);
-        let columns_names = columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>();
         let current_column = (!row_state.column.is_empty()).then_some(row_state.column.as_str());
         let column_select = Select::new(format!("filter-column-{id}"), &columns_names)
             .label("Column")
             .placeholder("Column")
             .appearance(SelectAppearance::Field)
-            .width(column_select_width(&columns, kit.ty.ui_compact))
-            .popup_width(column_select_width(&columns, kit.ty.ui_compact))
+            .width(column_width)
+            .popup_width(column_width)
             .popup_max_width(popup_max_width)
             .current(current_column)
             .open(row_state.column_open)
@@ -358,7 +359,7 @@ pub fn view<H: FilterEditorHost>(
     if let Some(error) = m.validation {
         content = content.child(text(error.message()).color(c.danger.fg));
     }
-    content.scroll(ScrollSpec {
+    content.scroll_edge_fade(12.0).scroll(ScrollSpec {
         stick_bottom: false,
     })
 }
@@ -557,6 +558,42 @@ mod runtime_tests {
         assert!(
             trigger[2] >= widest + COLUMN_SELECT_CHROME,
             "column select {trigger:?} cuts off a {widest} point name"
+        );
+    }
+
+    #[test]
+    fn filter_rows_share_one_column_select_width() {
+        let host = synthetic_host();
+        let ids = host.model.rows.iter().map(|r| r.id).collect::<Vec<_>>();
+        assert!(ids.len() >= 2, "fixture needs multiple rows");
+        let mut rt = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let kit = crate::settings_view::appearance::kit_with_accent(
+            &rune_theme_opencode::kit(true),
+            None,
+        );
+        let expected = column_select_width(&rt.state.columns, kit.ty.ui_compact);
+        let widths = ids
+            .iter()
+            .map(|id| {
+                rt.elements()
+                    .into_iter()
+                    .find(|e| {
+                        e.key.as_deref() == Some(format!("filter-column-{id}-trigger").as_str())
+                    })
+                    .expect("column select trigger")
+                    .rect[2]
+            })
+            .collect::<Vec<_>>();
+        for width in &widths {
+            assert!(
+                *width >= expected - 0.5,
+                "column select {width} narrower than computed {expected}"
+            );
+        }
+        assert!(
+            widths.iter().all(|w| (w - widths[0]).abs() < 0.5),
+            "all filter rows share the hoisted column width: {widths:?}"
         );
     }
 

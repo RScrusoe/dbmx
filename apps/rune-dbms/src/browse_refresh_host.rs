@@ -53,6 +53,15 @@ impl HostState {
         self.ticket = None;
     }
 
+    pub(super) fn set_interval_off(&mut self) {
+        self.controller.set_interval(None, monotonic_now());
+        self.ticket = None;
+    }
+
+    pub(super) fn is_on(&self) -> bool {
+        self.controller.state().interval.is_some()
+    }
+
     pub(super) fn label(&self) -> &'static str {
         match self.controller.state().interval {
             None => "Auto: Off",

@@ -85,7 +85,7 @@ use my_dbms_ffi::{
 #[cfg(debug_assertions)]
 use my_dbms_ffi::{ColumnChunk, ColumnKind, ProfileEngine, ProfileTlsMode, TableColumnRecord};
 use rune::{
-    col, icon, row, spacer, text, App, AppSpec, Cursor, Cx, Drag, El, FileDialogOptions, Phase,
+    col, el, icon, row, spacer, text, App, AppSpec, Cursor, Cx, Drag, El, FileDialogOptions, Phase,
     TextEdit, TextStyle, Titlebar, Transition, Tx,
 };
 use rune_kit::{
@@ -123,6 +123,14 @@ impl SelectedExportContext {
 struct DisplayedBrowseRequest {
     context: SelectedExportContext,
     input: TableBrowseInput,
+}
+
+/// Row-scoped presentation state for the inspector. Storing the owning row
+/// identity lets a new selection start clean without a sweep of call sites.
+#[derive(Default)]
+struct InspectorPresentation {
+    row_identity: Option<String>,
+    raw_columns: std::collections::HashSet<String>,
 }
 
 #[derive(Default)]
@@ -179,6 +187,8 @@ struct State {
     grid_has_more: bool,
     grid: grid::GridState,
     query_grid: grid::GridState,
+    query_inspector: Option<query::query_view::QueryInspectorModel>,
+    query_inspector_filter: TextEdit,
     query_tab_runtime: std::collections::HashMap<String, tabs_runtime::QueryTabRuntime>,
     query_model: query::query_view::QueryConsoleModel,
     query_prepared: Option<grid::PreparedGridPage>,
@@ -191,10 +201,15 @@ struct State {
     timestamp_overrides: timestamp_controls_host::Overrides,
     inspector: Option<grid::inspector::InspectorRow>,
     inspector_values: inspector_dispatch::HostState,
+    inspector_presentation: InspectorPresentation,
     inspector_width: f32,
     inspector_filter: TextEdit,
     grid_key: Option<String>,
     status: String,
+    /// One-shot status shown when the next page load finishes. Used by
+    /// destructive writes so "Deleted N rows" is not overwritten by the
+    /// refresh they trigger.
+    pending_refresh_status: Option<String>,
     error: Option<String>,
     loading: bool,
     profile_select_open: bool,
@@ -479,6 +494,25 @@ impl query::query_view::QueryConsoleHost for State {
             self.query_grid.install_page(prepared);
             self.query_model.result_rows = self.query_grid.row_count();
         }
+        self.query_inspector = None;
+    }
+}
+
+impl query::query_view::QueryInspectorHost for State {
+    fn query_inspector(&self) -> Option<&query::query_view::QueryInspectorModel> {
+        self.query_inspector.as_ref()
+    }
+    fn query_inspector_mut(&mut self) -> &mut Option<query::query_view::QueryInspectorModel> {
+        &mut self.query_inspector
+    }
+    fn query_inspector_filter(&self) -> &TextEdit {
+        &self.query_inspector_filter
+    }
+    fn query_inspector_filter_mut(&mut self) -> &mut TextEdit {
+        &mut self.query_inspector_filter
+    }
+    fn query_inspector_grid(&self) -> &grid::GridState {
+        &self.query_grid
     }
 }
 
@@ -637,6 +671,13 @@ fn queue_timestamp_reformat(state: &mut State, handle: rune::AppHandle<State>) {
     let browse_columns = state.grid.column_metadata();
     let browse_tab_id = state.tabs.as_ref().map(|tabs| tabs.active().id.clone());
     let browse_page_generation = state.page_generation;
+    let query_identity = query_timestamp_identity(state);
+    let query_modes = timestamp_controls_host::column_modes(
+        &state.query_grid.column_metadata(),
+        query_identity.as_ref(),
+        &state.timestamp_overrides,
+        mode,
+    );
     let mut snapshots = vec![
         (
             TimestampGridTarget::Browse,
@@ -647,15 +688,21 @@ fn queue_timestamp_reformat(state: &mut State, handle: rune::AppHandle<State>) {
         (
             TimestampGridTarget::Query,
             state.query_grid.timestamp_source_snapshot(),
-            vec![mode; state.query_grid.column_count()],
+            query_modes,
             state.query_grid.column_metadata(),
         ),
     ];
     snapshots.extend(state.query_tab_runtime.iter().map(|(id, runtime)| {
+        let modes = timestamp_controls_host::column_modes(
+            &runtime.grid.column_metadata(),
+            query_identity.as_ref(),
+            &state.timestamp_overrides,
+            mode,
+        );
         (
             TimestampGridTarget::RetainedQueryTab(id.clone()),
             runtime.grid.timestamp_source_snapshot(),
-            vec![mode; runtime.grid.column_count()],
+            modes,
             runtime.grid.column_metadata(),
         )
     }));
@@ -796,6 +843,94 @@ fn header_timestamp_action(
         column,
         mode,
     );
+    if let Some(handle) = ACTIVE_HANDLE.with(|handle| handle.lock().ok().and_then(|h| h.clone())) {
+        queue_timestamp_reformat(state, handle);
+    }
+}
+
+fn query_timestamp_identity(state: &State) -> Option<timestamp_controls_host::TableIdentity> {
+    let context = query::query_view::QueryConsoleHost::query_context(state)?;
+    Some(timestamp_controls_host::TableIdentity {
+        profile_id: context.profile_id,
+        database: context.database,
+        table: String::new(),
+    })
+}
+
+fn query_header_timestamp_options(
+    state: &State,
+    column: &str,
+) -> Option<grid::HeaderTimestampOptions> {
+    if state.route != Route::Sql {
+        return None;
+    }
+    let identity = query_timestamp_identity(state)?;
+    let schema_generation = state.query_grid.schema_generation()?;
+    let metadata = state
+        .query_grid
+        .column_metadata()
+        .into_iter()
+        .find(|metadata| metadata.name == column)?;
+    if !timestamp_host::is_timestamp_type(&metadata.data_type) {
+        return None;
+    }
+    let override_mode = state
+        .timestamp_overrides
+        .get(&timestamp_controls_host::key(&identity, column))
+        .copied();
+    Some(grid::HeaderTimestampOptions {
+        mode: override_mode.unwrap_or(state.settings.settings.default_timestamp_mode),
+        use_global_default: override_mode.is_none(),
+        context: grid::HeaderTimestampContext {
+            profile_id: identity.profile_id,
+            database: identity.database,
+            table: identity.table,
+            tab_id: String::new(),
+            page_generation: state.query_generation,
+            schema_generation,
+        },
+    })
+}
+
+fn query_header_timestamp_action(
+    state: &mut State,
+    column: &str,
+    context: &grid::HeaderTimestampContext,
+    action: grid::HeaderTimestampAction,
+    _tx: &mut Tx,
+) {
+    if state.route != Route::Sql {
+        return;
+    }
+    let Some(identity) = query_timestamp_identity(state) else {
+        return;
+    };
+    let context_identity = timestamp_controls_host::TableIdentity {
+        profile_id: context.profile_id.clone(),
+        database: context.database.clone(),
+        table: context.table.clone(),
+    };
+    let current_column = state
+        .query_grid
+        .column_metadata()
+        .into_iter()
+        .find(|metadata| metadata.name == column);
+    if identity != context_identity
+        || state.query_generation != context.page_generation
+        || state.query_grid.schema_generation() != Some(context.schema_generation)
+        || !current_column
+            .is_some_and(|metadata| timestamp_host::is_timestamp_type(&metadata.data_type))
+    {
+        return;
+    }
+    let mode = match action {
+        grid::HeaderTimestampAction::Raw => Some(settings::TimestampDisplayMode::Raw),
+        grid::HeaderTimestampAction::Local => Some(settings::TimestampDisplayMode::Local),
+        grid::HeaderTimestampAction::Utc => Some(settings::TimestampDisplayMode::Utc),
+        grid::HeaderTimestampAction::Relative => Some(settings::TimestampDisplayMode::Relative),
+        grid::HeaderTimestampAction::UseGlobalDefault => None,
+    };
+    timestamp_controls_host::set(&mut state.timestamp_overrides, &identity, column, mode);
     if let Some(handle) = ACTIVE_HANDLE.with(|handle| handle.lock().ok().and_then(|h| h.clone())) {
         queue_timestamp_reformat(state, handle);
     }
@@ -1712,6 +1847,7 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
     } else {
         s.loading = false;
         s.status = "Engine unavailable".into();
+        s.pending_refresh_status = None;
         navigation_host::page_failed(s, &tab_id, &profile, &database, &table);
         s.browse_refresh.complete_current();
     }
@@ -1834,15 +1970,17 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                         ..displayed_request
                     },
                 });
-                s.status = if row_count == 0 {
-                    "No rows on this page".into()
-                } else {
-                    format!(
-                        "Rows {}–{} loaded",
-                        page_offset + 1,
-                        page_offset + u64::from(row_count)
-                    )
-                };
+                s.status = s.pending_refresh_status.take().unwrap_or_else(|| {
+                    if row_count == 0 {
+                        "No rows on this page".into()
+                    } else {
+                        format!(
+                            "Rows {}–{} loaded",
+                            page_offset + 1,
+                            page_offset + u64::from(row_count)
+                        )
+                    }
+                });
                 s.loading = false;
                 navigation_host::apply_pending_scratchpad_return(
                     s,
@@ -1863,6 +2001,7 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                 navigation_host::page_failed(s, &tab_id, &profile, &database, &table);
                 take_pending_recent_visit(s, &profile, &database, &table);
                 s.status = "Browse failed".into();
+                s.pending_refresh_status = None;
                 s.error = Some(e);
                 s.loading = false;
             }
@@ -2147,6 +2286,28 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
             .unwrap_or_default();
         tabs_host::close(s, &id);
         return true;
+    }
+    if event.is_command('r') && s.table.is_some() {
+        let table = s.table.clone().unwrap_or_default();
+        choose_table(s, table, true);
+        return true;
+    }
+    if event.is_command('f') && s.route == Route::Browse {
+        s.grid_find_text.focused = true;
+        return true;
+    }
+    for index in 1..=8usize {
+        if event.is_command(char::from(b'0' + index as u8)) {
+            if let Some(id) = s
+                .tabs
+                .as_ref()
+                .and_then(|tabs| tabs.tabs().get(index - 1))
+                .map(|tab| tab.id.clone())
+            {
+                tabs_host::select(s, &id);
+            }
+            return true;
+        }
     }
     if event.mods.ctrl && matches!(event.key, rune::Key::Tab) {
         tabs_host::switch_by_cycle(s, !event.mods.shift);
@@ -2949,12 +3110,12 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     &k,
                     |_s, _column, _direction, _tx| {},
                     None,
-                    None,
+                    Some(query::query_view::inspect_query_row::<State>),
                     None,
                     Some(cell_menu_host::dispatch),
                     None,
-                    None,
-                    None,
+                    Some(query_header_timestamp_options),
+                    Some(query_header_timestamp_action),
                     Some(overlays),
                 )
                 .key("query-grid")
@@ -2975,6 +3136,19 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     .key("query-export-open"),
             ),
         );
+        let results = if s.query_inspector.is_some() {
+            row()
+                .key("sql-grid-inspector")
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .gap(0.0)
+                .child(results)
+                .child(query::query_view::query_inspector_view(s, &k))
+        } else {
+            results
+        };
         content = col()
             .key("sql-workspace")
             .w_full()
@@ -3275,15 +3449,37 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .child(row_inspector(s, inspector, &k));
         }
         content = content.child(workspace);
-        let auto_refresh = Button::new(s.browse_refresh.label())
-            .variant(ButtonVariant::Ghost)
-            .control_size(rune_kit::ControlSize::Small)
-            .help(s.browse_refresh.pause_help().unwrap_or_else(|| {
-                "Refresh this table automatically every 5, 10, or 30 seconds".into()
-            }))
-            .on_press(|state: &mut State| state.browse_refresh.set_interval_next())
-            .build(&k)
-            .key("browse-auto-refresh");
+        let auto_paused = s.browse_refresh.pause_help();
+        let mut auto_controls = row().gap(4.0).center_y().child(
+            Button::new(s.browse_refresh.label())
+                .variant(ButtonVariant::Ghost)
+                .control_size(rune_kit::ControlSize::Small)
+                .help(auto_paused.clone().unwrap_or_else(|| {
+                    "Refresh this table automatically every 5, 10, or 30 seconds".into()
+                }))
+                .on_press(|state: &mut State| state.browse_refresh.set_interval_next())
+                .build(&k)
+                .key("browse-auto-refresh"),
+        );
+        if let Some(reason) = auto_paused {
+            auto_controls = auto_controls.child(
+                text(reason)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .key("browse-auto-refresh-reason"),
+            );
+        }
+        if s.browse_refresh.is_on() {
+            auto_controls = auto_controls.child(
+                IconButton::new(&rune_theme_opencode::icons::CLOSE)
+                    .variant(IconButtonVariant::Ghost)
+                    .label("Stop auto-refresh")
+                    .help("Stop auto-refresh")
+                    .on_press(|state: &mut State| state.browse_refresh.set_interval_off())
+                    .build(&k)
+                    .key("browse-auto-refresh-stop"),
+            );
+        }
         let count_control = row_count_host::control(s, &k);
         let footer = row()
             .key("browse-status-footer")
@@ -3310,7 +3506,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .child(previous)
             .child(text(page_range).font(k.ty.small).color(k.c.text_muted))
             .child(next)
-            .child(auto_refresh)
+            .child(auto_controls)
             .child(count_control);
         content = content.child(footer);
     } else if let Some(table) = s.table.as_deref() {
@@ -4108,6 +4304,36 @@ fn inspector_json_node(
     node
 }
 
+fn inspector_toggle_tree(state: &mut State, column_name: String) {
+    let Some(inspector) = state.inspector.as_ref() else {
+        return;
+    };
+    let row_identity = inspector.row_identity.clone();
+    let presentation = &mut state.inspector_presentation;
+    if presentation.row_identity.as_deref() != Some(row_identity.as_str()) {
+        presentation.row_identity = Some(row_identity);
+        presentation.raw_columns.clear();
+    }
+    if !presentation.raw_columns.remove(&column_name) {
+        presentation.raw_columns.insert(column_name);
+    }
+}
+
+fn inspector_shows_raw(state: &State, column_name: &str) -> bool {
+    let presentation = &state.inspector_presentation;
+    presentation
+        .row_identity
+        .as_deref()
+        .zip(
+            state
+                .inspector
+                .as_ref()
+                .map(|row| row.row_identity.as_str()),
+        )
+        .is_some_and(|(owner, current)| owner == current)
+        && presentation.raw_columns.contains(column_name)
+}
+
 fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &rune_kit::Kit) -> El {
     let width = inspector_width(s.inspector_width);
     let row_index = inspector.row_index;
@@ -4231,32 +4457,105 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             })
             .build(kit)
             .key(format!("row-inspector-capture-{row_index}-{column}"));
-        let json_tree = cell.json_tree();
-        let caption = cell.caption().map(|caption| {
+        use grid::inspector::InspectorValueStyle;
+        let json_tree = cell.cached_json_tree.clone();
+        let shows_raw = json_tree.is_some() && inspector_shows_raw(s, &cell.column_name);
+        let caption = cell.cached_caption.clone().map(|caption| {
             if cell.truncated {
                 format!("{caption} · Preview truncated")
             } else {
                 caption
             }
         });
+        let tint_dot = match cell.value_style {
+            InspectorValueStyle::BooleanTrue => Some(kit.c.success.fg),
+            InspectorValueStyle::BooleanFalse => Some(kit.c.danger.fg),
+            _ => None,
+        };
         let mut rendered_nodes = 0;
-        let presentation = if let Some(tree) = json_tree.as_ref() {
+        let presentation = if let (Some(tree), false) = (json_tree.as_ref(), shows_raw) {
             inspector_json_node(tree, "$", "$", 0, &mut rendered_nodes, kit)
                 .key(format!("row-inspector-json-tree-{column}"))
         } else {
+            let dot = tint_dot.map(|color| el().w(7.0).h(7.0).radius(4.0).fill(color));
+            let mut value_row = row().w_full().gap(6.0).center_y();
+            if let Some(dot) = dot {
+                value_row = value_row.child(dot);
+            }
+            value_row = value_row.child(
+                text(value)
+                    .font(kit.ty.small.mono())
+                    .color(value_color)
+                    .w_full()
+                    .wrap()
+                    .wrap_anywhere(),
+            );
             col()
                 .key(format!("row-inspector-value-{column}"))
                 .w_full()
                 .min_w(0.0)
+                .child(value_row)
+        };
+        let toggle = json_tree.as_ref().map(|_| {
+            Button::new(if shows_raw { "Tree" } else { "Raw" })
+                .variant(ButtonVariant::Ghost)
+                .help("Switch between the JSON tree and the raw value")
+                .on_press({
+                    let column_name = cell.column_name.clone();
+                    move |state: &mut State| inspector_toggle_tree(state, column_name.clone())
+                })
+                .build(kit)
+                .key(format!("row-inspector-tree-toggle-{row_index}-{column}"))
+        });
+        let pk_chip = cell.is_primary_key.then(|| {
+            el().padding(2.0)
+                .radius(3.0)
+                .fill(kit.c.warning.bg)
+                .child(text("PK").font(kit.ty.small).color(kit.c.warning.fg))
+                .key(format!("row-inspector-pk-{column}"))
+        });
+        let mode_chip = cell.mode_label.as_ref().map(|label| {
+            el().padding(2.0)
+                .radius(3.0)
+                .fill(kit.c.layer_02)
                 .child(
-                    text(value)
-                        .font(kit.ty.small.mono())
-                        .color(value_color)
+                    text(label.clone())
+                        .font(kit.ty.small)
+                        .color(kit.c.text_muted),
+                )
+                .key(format!("row-inspector-mode-{column}"))
+        });
+        let mut header_row = row().w_full().center_y().gap(4.0).child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(cell.column_name.clone())
                         .w_full()
                         .wrap()
-                        .wrap_anywhere(),
+                        .wrap_anywhere()
+                        .font(kit.ty.small)
+                        .color(kit.c.text_base),
                 )
-        };
+                .child(
+                    text(cell.data_type.clone())
+                        .w_full()
+                        .wrap()
+                        .wrap_anywhere()
+                        .font(kit.ty.small)
+                        .color(kit.c.text_muted),
+                ),
+        );
+        if let Some(chip) = pk_chip {
+            header_row = header_row.child(chip);
+        }
+        if let Some(chip) = mode_chip {
+            header_row = header_row.child(chip);
+        }
+        header_row = header_row.child(capture).child(copy);
+        if let Some(toggle) = toggle {
+            header_row = header_row.child(toggle);
+        }
         let mut field = col()
             .key(format!("row-inspector-field-{column}"))
             .w_full()
@@ -4265,35 +4564,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             .radius(6.0)
             .fill(kit.c.layer_01)
             .border(1.0, kit.c.border_muted)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(4.0)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .child(
-                                text(cell.column_name.clone())
-                                    .w_full()
-                                    .wrap()
-                                    .wrap_anywhere()
-                                    .font(kit.ty.small)
-                                    .color(kit.c.text_base),
-                            )
-                            .child(
-                                text(cell.data_type.clone())
-                                    .w_full()
-                                    .wrap()
-                                    .wrap_anywhere()
-                                    .font(kit.ty.small)
-                                    .color(kit.c.text_muted),
-                            ),
-                    )
-                    .child(capture)
-                    .child(copy),
-            )
+            .child(header_row)
             .child(presentation);
         if let Some(caption) = caption {
             field = field.child(
@@ -4301,6 +4572,29 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                     .key(format!("row-inspector-caption-{column}"))
                     .font(kit.ty.small)
                     .color(kit.c.text_muted),
+            );
+        }
+        if let Some(secondary) = cell.secondary_text.as_deref() {
+            field = field.child(
+                row()
+                    .key(format!("row-inspector-db-{column}"))
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        el().padding(2.0)
+                            .radius(3.0)
+                            .fill(kit.c.layer_02)
+                            .child(text("DB").font(kit.ty.small).color(kit.c.text_muted)),
+                    )
+                    .child(
+                        text(secondary.to_owned())
+                            .font(kit.ty.small.mono())
+                            .color(kit.c.text_muted)
+                            .w_full()
+                            .wrap()
+                            .wrap_anywhere(),
+                    ),
             );
         }
         fields = fields.child(field);
@@ -5147,6 +5441,192 @@ mod tests {
         }
     }
 
+    fn query_timestamp_state() -> State {
+        let mut state = browse_controls_one_filter();
+        state.route = Route::Sql;
+        let page = TablePageRecord {
+            columns: Some(vec![
+                TableColumnRecord {
+                    name: "created_at".into(),
+                    data_type: "DATETIME".into(),
+                    nullable: false,
+                    column_key: String::new(),
+                    is_auto_increment: false,
+                },
+                TableColumnRecord {
+                    name: "updated_at".into(),
+                    data_type: "DATETIME".into(),
+                    nullable: false,
+                    column_key: String::new(),
+                    is_auto_increment: false,
+                },
+                TableColumnRecord {
+                    name: "label".into(),
+                    data_type: "VARCHAR(64)".into(),
+                    nullable: false,
+                    column_key: String::new(),
+                    is_auto_increment: false,
+                },
+            ]),
+            column_chunks: vec![
+                ColumnChunk {
+                    kind: ColumnKind::DateTime,
+                    null_bitmap: Vec::new(),
+                    int64_values: Vec::new(),
+                    float64_values: Vec::new(),
+                    string_values: vec!["2026-01-18 09:00:00".into()],
+                    binary_values: Vec::new(),
+                    truncated_bitmap: Vec::new(),
+                },
+                ColumnChunk {
+                    kind: ColumnKind::DateTime,
+                    null_bitmap: Vec::new(),
+                    int64_values: Vec::new(),
+                    float64_values: Vec::new(),
+                    string_values: vec!["2026-01-19 10:30:00".into()],
+                    binary_values: Vec::new(),
+                    truncated_bitmap: Vec::new(),
+                },
+                ColumnChunk {
+                    kind: ColumnKind::Text,
+                    null_bitmap: Vec::new(),
+                    int64_values: Vec::new(),
+                    float64_values: Vec::new(),
+                    string_values: vec!["alpha".into()],
+                    binary_values: Vec::new(),
+                    truncated_bitmap: Vec::new(),
+                },
+            ],
+            offset: 0,
+            page_size: 100,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 1,
+            column_count: 3,
+            schema_generation: 1,
+            effective_sort: None,
+        };
+        let prepared =
+            grid::prepare_page("query:timestamp-fixture", &page, None).expect("valid query page");
+        state.query_grid.install_page(prepared);
+        state
+    }
+
+    #[test]
+    fn query_header_timestamp_override_scopes_to_one_column_and_query_identity() {
+        let mut state = query_timestamp_state();
+        let identity = query_timestamp_identity(&state).unwrap();
+        assert_eq!(identity.table, "");
+        assert!(query_header_timestamp_options(&state, "label").is_none());
+
+        let options = query_header_timestamp_options(&state, "created_at").unwrap();
+        assert_eq!(options.mode, state.settings.settings.default_timestamp_mode);
+        assert!(options.use_global_default);
+        query_header_timestamp_action(
+            &mut state,
+            "created_at",
+            &options.context,
+            grid::HeaderTimestampAction::Raw,
+            &mut Tx::default(),
+        );
+        assert_eq!(
+            state
+                .timestamp_overrides
+                .get(&timestamp_controls_host::key(&identity, "created_at")),
+            Some(&settings::TimestampDisplayMode::Raw)
+        );
+        assert_eq!(state.timestamp_overrides.len(), 1);
+        let overridden = query_header_timestamp_options(&state, "created_at").unwrap();
+        assert_eq!(overridden.mode, settings::TimestampDisplayMode::Raw);
+        assert!(!overridden.use_global_default);
+
+        let other = query_header_timestamp_options(&state, "updated_at").unwrap();
+        assert_eq!(other.mode, state.settings.settings.default_timestamp_mode);
+        assert!(other.use_global_default);
+        let browse = header_timestamp_options(&state, "created_at").unwrap();
+        assert!(browse.use_global_default);
+    }
+
+    #[test]
+    fn query_header_timestamp_action_rejects_stale_generation_and_context() {
+        let mut state = query_timestamp_state();
+        let stale_options = query_header_timestamp_options(&state, "created_at").unwrap();
+        next_generation(&mut state.query_generation);
+        query_header_timestamp_action(
+            &mut state,
+            "created_at",
+            &stale_options.context,
+            grid::HeaderTimestampAction::Utc,
+            &mut Tx::default(),
+        );
+        assert!(state.timestamp_overrides.is_empty());
+
+        let options = query_header_timestamp_options(&state, "created_at").unwrap();
+        let mut stale_schema = options.context.clone();
+        stale_schema.schema_generation += 1;
+        query_header_timestamp_action(
+            &mut state,
+            "created_at",
+            &stale_schema,
+            grid::HeaderTimestampAction::Utc,
+            &mut Tx::default(),
+        );
+        assert!(state.timestamp_overrides.is_empty());
+
+        let mut wrong_table = options.context.clone();
+        wrong_table.table = "fixture_events".into();
+        query_header_timestamp_action(
+            &mut state,
+            "created_at",
+            &wrong_table,
+            grid::HeaderTimestampAction::Utc,
+            &mut Tx::default(),
+        );
+        assert!(state.timestamp_overrides.is_empty());
+
+        state.route = Route::Browse;
+        query_header_timestamp_action(
+            &mut state,
+            "created_at",
+            &options.context,
+            grid::HeaderTimestampAction::Utc,
+            &mut Tx::default(),
+        );
+        assert!(state.timestamp_overrides.is_empty());
+    }
+
+    #[test]
+    fn query_header_timestamp_use_global_default_clears_override() {
+        let mut state = query_timestamp_state();
+        let options = query_header_timestamp_options(&state, "created_at").unwrap();
+        query_header_timestamp_action(
+            &mut state,
+            "created_at",
+            &options.context,
+            grid::HeaderTimestampAction::Local,
+            &mut Tx::default(),
+        );
+        assert_eq!(state.timestamp_overrides.len(), 1);
+        let overridden = query_header_timestamp_options(&state, "created_at").unwrap();
+        assert_eq!(overridden.mode, settings::TimestampDisplayMode::Local);
+        assert!(!overridden.use_global_default);
+
+        query_header_timestamp_action(
+            &mut state,
+            "created_at",
+            &overridden.context,
+            grid::HeaderTimestampAction::UseGlobalDefault,
+            &mut Tx::default(),
+        );
+        assert!(state.timestamp_overrides.is_empty());
+        let reset = query_header_timestamp_options(&state, "created_at").unwrap();
+        assert_eq!(reset.mode, state.settings.settings.default_timestamp_mode);
+        assert!(reset.use_global_default);
+    }
+
     #[test]
     fn header_timestamp_callbacks_apply_and_clear_captured_column_override() {
         let mut state = browse_controls_one_filter();
@@ -5219,7 +5699,6 @@ mod tests {
         );
     }
 
-    #[test]
     #[test]
     fn runtime_mounts_diagnostics_and_preserves_global_palette_shortcut() {
         let mut runtime = Runtime::new(
@@ -5568,6 +6047,9 @@ mod tests {
             inspected.cells[0].rendered_value = None;
             inspected.cells[4].value = Some(serde_json::json!({"long_json_property_name": "synthetic_value".repeat(100), "nested": {"payload": "word".repeat(80)}}).to_string());
             inspected.cells[4].rendered_value = None;
+            for cell in &mut inspected.cells {
+                cell.refresh_caches();
+            }
             state.inspector = Some(inspected);
             let mut rt = Runtime::new(state, inspector_only, (width, 620.0), Env::new(true, 1.0));
             rt.frame(0.0);
@@ -5609,6 +6091,9 @@ mod tests {
             .to_string(),
         );
         inspected.cells[4].rendered_value = None;
+        for cell in &mut inspected.cells {
+            cell.refresh_caches();
+        }
         state.inspector = Some(inspected);
         state.inspector_filter = TextEdit::new("payload");
         state.inspector_width = 320.0;
@@ -5753,6 +6238,9 @@ mod tests {
                 .to_string(),
             );
             inspected.cells[4].rendered_value = None;
+            for cell in &mut inspected.cells {
+                cell.refresh_caches();
+            }
             state.inspector = Some(inspected);
             state.inspector_filter = TextEdit::new("payload");
             state.inspector_width = 320.0;
@@ -5952,6 +6440,46 @@ mod tests {
         assert_eq!(
             clipboard.text().as_deref().map(String::as_str),
             Some("NULL")
+        );
+    }
+
+    #[test]
+    fn inspector_json_tree_raw_toggle_switches_presentation_and_is_row_scoped() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.inspector = grid::inspector::inspect_row(&state.grid, 0);
+        let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let toggle_label = |rt: &Runtime<State>, row: usize| {
+            rt.elements()
+                .iter()
+                .find(|e| {
+                    e.key.as_deref() == Some(format!("row-inspector-tree-toggle-{row}-4").as_str())
+                })
+                .and_then(|e| e.label.clone())
+        };
+        assert_eq!(toggle_label(&rt, 0).as_deref(), Some("Raw"));
+        assert!(rt
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("row-inspector-json-tree-4")));
+
+        click_labeled_in(&mut rt, "Raw", "row-inspector-field-4");
+        assert_eq!(toggle_label(&rt, 0).as_deref(), Some("Tree"));
+        assert!(rt
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("row-inspector-value-4")));
+
+        click_labeled_in(&mut rt, "Tree", "row-inspector-field-4");
+        assert_eq!(toggle_label(&rt, 0).as_deref(), Some("Raw"));
+
+        click_labeled_in(&mut rt, "Raw", "row-inspector-field-4");
+        click_labeled_in(&mut rt, "Next", "row-inspector-footer");
+        assert_eq!(
+            toggle_label(&rt, 1).as_deref(),
+            Some("Raw"),
+            "a different row must start with the tree view again"
         );
     }
 
@@ -6571,6 +7099,28 @@ mod tests {
     }
 
     #[test]
+    fn auto_refresh_stop_control_turns_refresh_off() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        browse_refresh_host::poll_at(&mut state, browse_refresh_host::monotonic_now());
+        state.browse_refresh.set_interval_next();
+        assert!(state.browse_refresh.is_on());
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("browse-auto-refresh-stop")));
+        runtime.state.browse_refresh.set_interval_off();
+        assert!(!runtime.state.browse_refresh.is_on());
+        runtime.frame(1.0 / 60.0);
+        assert!(!runtime
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("browse-auto-refresh-stop")));
+    }
+
+    #[test]
     fn shell_poll_schedules_an_idle_native_wake_for_armed_auto_refresh() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
@@ -6646,6 +7196,110 @@ mod tests {
             mods: Default::default(),
         });
         runtime.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn shortcut_command_r_requests_table_page_refresh() {
+        let artifact_dir =
+            std::env::temp_dir().join(format!("mydbms-rune-command-r-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&artifact_dir);
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+        let engine = ExplorerEngine::open(
+            artifact_dir
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("isolated test engine");
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(engine);
+        let before = state.page_generation;
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        command(&mut runtime, 'r');
+        assert!(runtime.state.page_generation > before);
+    }
+
+    #[test]
+    fn shortcut_command_f_focuses_find_on_browse_route() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        assert!(!state.grid_find_text.focused);
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        command(&mut runtime, 'f');
+        assert!(runtime.state.grid_find_text.focused);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|e| e.label.as_deref() == Some("Find on page") && e.focused));
+    }
+
+    #[test]
+    fn shortcut_command_digits_select_nth_tab_and_ignore_nine() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        for n in 0..3 {
+            let id = format!("extra-tab-{n}");
+            let session = format!("extra-session-{n}");
+            let _ = state
+                .tabs
+                .as_mut()
+                .unwrap()
+                .add_blank(|| (id.clone(), session.clone()));
+        }
+        let third_id = state.tabs.as_ref().unwrap().tabs()[2].id.clone();
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        command(&mut runtime, '3');
+        assert_eq!(tabs_host::active_tab_id(&runtime.state), third_id);
+        let active_before_nine = tabs_host::active_tab_id(&runtime.state);
+        command(&mut runtime, '9');
+        assert_eq!(tabs_host::active_tab_id(&runtime.state), active_before_nine);
+    }
+
+    #[test]
+    fn mounted_row_delete_confirmation_dismisses_on_escape_without_dispatching() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.row_delete_confirmation = Some(row_delete_host::Confirmation {
+            operation_id: 1,
+            sql: vec!["DELETE FROM `t` WHERE `id` = 1001".into()],
+            input: my_dbms_ffi::RowDeleteInput { rows: Vec::new() },
+            context: row_delete_host::DeleteContext {
+                route: Route::Browse,
+                tab_id: "tab".into(),
+                session_id: "session".into(),
+                profile_id: state.profile.clone().unwrap_or_default(),
+                database: state.database.clone().unwrap_or_default(),
+                table: state.table.clone().unwrap_or_default(),
+                table_key: state.grid_key.clone().unwrap_or_default(),
+                generation: state.page_generation,
+                row_identities: vec!["identity".into()],
+            },
+            row_count: 1,
+        });
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("row-delete-modal-content")));
+
+        runtime.key(KeyEvent {
+            key: Key::Escape,
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.row_delete_confirmation.is_none());
+        assert!(runtime.state.row_delete_preview.is_none());
+        assert!(runtime.state.row_delete_pending_delete.is_none());
     }
 
     #[test]
@@ -9742,5 +10396,126 @@ mod query_results_footer_tests {
             click(&mut rt);
             assert!(rt.state.export_open, "selected row can open export");
         }
+    }
+}
+
+#[cfg(test)]
+mod query_inspector_wiring_tests {
+    use super::*;
+
+    fn mounted(state: State) -> rune::Runtime<State> {
+        let mut rt = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    fn has_key(rt: &rune::Runtime<State>, key: &str) -> bool {
+        rt.elements().iter().any(|e| e.key.as_deref() == Some(key))
+    }
+
+    /// Drive the exact `on_inspect` hook wired to the query grid. A headless
+    /// pointer press hovers a cell and routes `on_open` to the cell editor, so
+    /// the hook is invoked directly here just as the grid would on row open.
+    fn open_query_inspector(rt: &mut rune::Runtime<State>) {
+        rt.update(|state, _| {
+            query::query_view::inspect_query_row::<State>(state, 0, &mut Tx::default());
+        });
+        rt.frame(0.1);
+    }
+
+    fn next_query_prepared() -> grid::PreparedGridPage {
+        let page = TablePageRecord {
+            columns: Some(vec![TableColumnRecord {
+                name: "email".into(),
+                data_type: "VARCHAR(64)".into(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            }]),
+            column_chunks: vec![ColumnChunk {
+                kind: ColumnKind::Text,
+                null_bitmap: Vec::new(),
+                int64_values: Vec::new(),
+                float64_values: Vec::new(),
+                string_values: vec!["next@example.test".into()],
+                binary_values: Vec::new(),
+                truncated_bitmap: Vec::new(),
+            }],
+            offset: 0,
+            page_size: 100,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 1,
+            column_count: 1,
+            schema_generation: 1,
+            effective_sort: None,
+        };
+        grid::prepare_page("synthetic-query-next", &page, None).expect("next page is well formed")
+    }
+
+    #[test]
+    fn wired_row_inspect_hook_opens_the_read_only_inspector() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let mut rt = mounted(state);
+
+        assert!(!has_key(&rt, "query-inspector"));
+        open_query_inspector(&mut rt);
+
+        let model = rt
+            .state
+            .query_inspector
+            .as_ref()
+            .expect("the wired inspect hook captures the bounded query row");
+        assert_eq!(model.row_index, 0);
+        assert_eq!(model.row_number(), 1);
+        assert_eq!(model.fields.len(), 1);
+        assert_eq!(model.fields[0].column_name, "email");
+        assert_eq!(
+            model.fields[0].value.as_deref(),
+            Some("synthetic@example.test")
+        );
+        assert!(has_key(&rt, "sql-grid-inspector"));
+        assert!(has_key(&rt, "query-inspector"));
+    }
+
+    #[test]
+    fn stale_query_generation_hides_the_inspector_panel() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let mut rt = mounted(state);
+        open_query_inspector(&mut rt);
+        assert!(has_key(&rt, "query-inspector"));
+
+        // A new query generation replaces the grid without going through the
+        // host's install path: the captured model is now stale and must hide.
+        rt.update(|state, _| state.query_grid.install_page(next_query_prepared()));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(!has_key(&rt, "query-inspector"));
+        assert!(has_key(&rt, "query-inspector-stale"));
+    }
+
+    #[test]
+    fn the_query_inspector_does_not_appear_in_browse() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let mut rt = mounted(state);
+        open_query_inspector(&mut rt);
+        assert!(has_key(&rt, "query-inspector"));
+
+        rt.update(|state, _| state.route = Route::Browse);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(!has_key(&rt, "query-inspector"));
+        assert!(!has_key(&rt, "sql-grid-inspector"));
+        assert!(has_key(&rt, "browse-grid-inspector"));
     }
 }

@@ -113,11 +113,6 @@ impl AutoRefreshState {
         }
         reasons
     }
-
-    #[cfg(test)]
-    pub fn is_suspended(&self, now: Duration) -> bool {
-        !self.pause_reasons(now).is_empty()
-    }
 }
 
 /// Identifies one automatic refresh. The host must retain it until the work

@@ -71,6 +71,26 @@ impl FilterEditorHost for State {
         convert_current_value(self, column, value, timestamp_host::cached_local_zone())
     }
 
+    fn filter_value_hint(&self, column: &str) -> Option<String> {
+        let identity = crate::timestamp_identity(self)?;
+        // Navigation may retain the preceding page while its replacement loads.
+        // Its column metadata must never describe the destination's filters.
+        if self.grid.table_key()
+            != crate::grid_table_key(&identity.profile_id, &identity.database, &identity.table)
+        {
+            return None;
+        }
+        let metadata = self
+            .grid
+            .column_metadata()
+            .into_iter()
+            .find(|item| item.name == column)?;
+        if !timestamp_host::is_timestamp_type(&metadata.data_type) {
+            return None;
+        }
+        Some("Entered in local time · applied as UTC".to_owned())
+    }
+
     fn filter_value_changed(&mut self, value: &str) {
         self.filter_value.replace_text(value.to_owned());
     }
@@ -218,6 +238,32 @@ mod tests {
         assert_eq!(
             convert_current_value(&state, &column, input, Some(&ny)),
             input
+        );
+    }
+
+    #[test]
+    fn filter_value_hint_only_for_datetime_columns() {
+        let mut state = crate::State::default();
+        crate::fixture_grid_scene(&mut state);
+        let hint = "Entered in local time · applied as UTC";
+
+        assert_eq!(
+            state.filter_value_hint("created_at").as_deref(),
+            Some(hint),
+            "datetime column shows the local-time/UTC note"
+        );
+        for column in ["id", "event", "state", "payload"] {
+            assert_eq!(
+                state.filter_value_hint(column).as_deref(),
+                None,
+                "non-datetime column {column} has no note"
+            );
+        }
+        state.database = Some("different_database".into());
+        assert_eq!(
+            state.filter_value_hint("created_at").as_deref(),
+            None,
+            "stale metadata does not describe the filter target"
         );
     }
 

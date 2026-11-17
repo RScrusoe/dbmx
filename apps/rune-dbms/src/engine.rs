@@ -195,6 +195,7 @@ mod settings_save_tests {
     }
 }
 
+#[cfg(test)]
 const SESSION_ID: &str = "rune-main";
 
 pub trait ProfileEditorApi: Send + Sync + 'static {
@@ -404,33 +405,6 @@ pub fn table_catalog(
         .table_catalog(profile_id, database, refresh)
         .map(|catalog| catalog.tables)
         .map_err(|error| error.to_string())
-}
-
-pub fn browse_page(
-    engine: Arc<ExplorerEngine>,
-    profile_id: String,
-    database: String,
-    table: String,
-    sort: Option<TableSortInput>,
-    offset: u64,
-    page_size: BrowsePageSize,
-    filters: Vec<TableFilterInput>,
-    refresh: bool,
-) -> Result<TablePageRecord, String> {
-    browse_page_for_session(
-        engine,
-        SESSION_ID.to_owned(),
-        BrowsePageRequest {
-            profile_id,
-            database,
-            table,
-            sort,
-            offset,
-            page_size,
-            filters,
-            refresh,
-        },
-    )
 }
 
 /// Executes a browse for an explicit retained table session. Call only from a

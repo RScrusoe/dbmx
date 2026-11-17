@@ -401,6 +401,14 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
                         ButtonVariant::Neutral
                     })
                     .disabled(state.loading || state.saving)
+                    .label_with(move |font, ink| {
+                        let dot = rune::theme::hex(hex).expect("built-in preset hex");
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(row().w(10.0).h(10.0).radius(5.0).fill(dot))
+                            .child(text(name).font(font).color(ink))
+                    })
                     .on_press(move |host: &mut H| {
                         let model = host.settings_state_mut();
                         model.accent_input = TextEdit::new(hex);
@@ -1105,6 +1113,35 @@ mod tests {
                 "Save click should begin a save at {width}x{height}"
             );
         }
+    }
+
+    #[test]
+    fn accent_preset_row_mounts_all_six_color_keys() {
+        let mut runtime = Runtime::new(
+            Host::default(),
+            runtime_view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let mut keys = runtime
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.key)
+            .filter(|key| key.starts_with("accent-preset-"))
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "accent-preset-amber",
+                "accent-preset-blue",
+                "accent-preset-green",
+                "accent-preset-red",
+                "accent-preset-teal",
+                "accent-preset-violet",
+            ]
+        );
     }
 
     #[test]

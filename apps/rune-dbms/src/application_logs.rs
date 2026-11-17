@@ -35,6 +35,9 @@ pub enum ApplicationLogError {
     CommandFailed(i32),
     UnableToOpen,
     Io,
+    // why: constructed by the non-macOS `open_command` branch; kept so the
+    // cross-platform error contract and its Display arm stay intact on macOS.
+    #[allow(dead_code)]
     UnsupportedPlatform,
 }
 impl std::fmt::Display for ApplicationLogError {
@@ -220,10 +223,12 @@ impl<F: LogFileSystem, P: LogProcessRunner> ApplicationLogSnapshot<F, P> {
             .collect();
         v.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
         let (mut count, mut bytes) = (0, 0_u64);
-        for p in v {
+        for (index, p) in v.into_iter().enumerate() {
             let size = self.files.size(&p).unwrap_or(0);
-            if count < MAXIMUM_SNAPSHOT_COUNT
-                && bytes.saturating_add(size) <= MAXIMUM_SNAPSHOT_BYTES
+            // create() returns the newest snapshot's path, so pruning it would leave a dangling result.
+            if index == 0
+                || (count < MAXIMUM_SNAPSHOT_COUNT
+                    && bytes.saturating_add(size) <= MAXIMUM_SNAPSHOT_BYTES)
             {
                 count += 1;
                 bytes = bytes.saturating_add(size)
@@ -418,6 +423,45 @@ mod tests {
         assert_eq!(v.len(), 11);
         assert!(!v.iter().any(|p| p.ends_with("mydbms-00.log")));
     }
+    #[derive(Clone, Default)]
+    struct OversizedFs(Arc<Mutex<Vec<PathBuf>>>);
+    impl LogFileSystem for OversizedFs {
+        fn create_dir(&self, _: &Path) -> io::Result<()> {
+            Ok(())
+        }
+        fn create_private_file(&self, p: &Path) -> io::Result<File> {
+            let f = OpenOptions::new().write(true).open("/dev/null")?;
+            self.0.lock().unwrap().push(p.into());
+            Ok(f)
+        }
+        fn rename(&self, a: &Path, b: &Path) -> io::Result<()> {
+            let mut v = self.0.lock().unwrap();
+            if let Some(x) = v.iter_mut().find(|x| **x == a) {
+                *x = b.into()
+            }
+            Ok(())
+        }
+        fn remove(&self, p: &Path) -> io::Result<()> {
+            self.0.lock().unwrap().retain(|x| x != p);
+            Ok(())
+        }
+        fn list(&self, _: &Path) -> io::Result<Vec<PathBuf>> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn size(&self, _: &Path) -> io::Result<u64> {
+            Ok(MAXIMUM_SNAPSHOT_BYTES + 1)
+        }
+    }
+    #[test]
+    fn oversized_newest_snapshot_is_kept_so_create_returns_an_existing_path() {
+        let fs = OversizedFs::default();
+        let calls = Arc::new(Mutex::new(vec![]));
+        let s = ApplicationLogSnapshot::new("/private/logs".into(), fs.clone(), Proc(0, calls));
+        let path = s.create().unwrap();
+        let tracked = fs.0.lock().unwrap();
+        assert_eq!(tracked.as_slice(), &[path]);
+    }
+
     #[test]
     fn open_arguments_keep_paths_as_single_arguments() {
         let (s, c, _) = fixture(0);

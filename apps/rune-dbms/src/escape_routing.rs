@@ -95,6 +95,9 @@ impl State {
     }
 }
 
+// why: Rune does not wire arrow keys to the Swift inspector row walk (focus
+// traversal consumes Up/Down first); this is the tracked parity gap in TEST_PLAN.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArrowKeyOwner {
     None,
@@ -102,6 +105,8 @@ pub enum ArrowKeyOwner {
     RowDetail,
 }
 
+// why: retained with `ArrowKeyOwner` for the tracked inspector arrow-key gap.
+#[allow(dead_code)]
 impl ArrowKeyOwner {
     pub fn is_panel_owner(self) -> bool {
         self == Self::RowDetail
@@ -112,6 +117,8 @@ impl ArrowKeyOwner {
     }
 }
 
+// why: retained with `ArrowKeyOwner` for the tracked inspector arrow-key gap.
+#[allow(dead_code)]
 pub fn arrow_key_owner(state: &State) -> ArrowKeyOwner {
     if state.alert_presented || state.table_search_focused {
         return ArrowKeyOwner::None;

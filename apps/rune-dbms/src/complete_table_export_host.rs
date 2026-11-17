@@ -127,12 +127,15 @@ impl Default for HostState {
 }
 
 impl HostState {
+    #[cfg(test)]
     pub fn phase(&self) -> &Phase {
         &self.phase
     }
+    #[cfg(test)]
     pub fn format(&self) -> Format {
         self.format
     }
+    #[cfg(test)]
     pub fn error(&self) -> Option<&'static str> {
         self.error
     }
@@ -220,6 +223,7 @@ impl HostState {
         self.phase = Phase::ChoosingDestination;
         Some((self.token(), path))
     }
+    #[cfg(test)]
     pub fn dismiss(&mut self) {
         if matches!(
             self.phase,

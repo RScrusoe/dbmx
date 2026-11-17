@@ -251,7 +251,9 @@ mod tests {
     #[test]
     fn swift_tokenizer_parity_for_quotes_comments_and_numbers() {
         assert_eq!(
-            kinds("SELECT 'it''s 😀' , \"quoted\" 'back\\\\slash' -- note\n/* mid */ # tail\n1, 2.5, 0xFF"),
+            kinds(
+                "SELECT 'it''s 😀' , \"quoted\" 'back\\\\slash' -- note\n/* mid */ # tail\n1, 2.5, 0xFF"
+            ),
             vec![
                 ("SELECT", Kind::Keyword),
                 ("'it''s 😀'", Kind::String),

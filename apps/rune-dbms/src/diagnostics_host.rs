@@ -17,7 +17,7 @@
 //! }
 //! // In the route: diagnostics_host::view(state, cx, &kit)
 //! // In the existing global key router: diagnostics_host::on_key(state, event)
-//! // AppSpec.poll: schedule_poll(&mut s.diagnostics, now_ms); drain one take_effect().
+//! // AppSpec.poll: s.diagnostics.request_poll(now_ms); drain one take_effect().
 //! // Only wake the 250 ms poll timer while this host is visible and Capturing.
 //! // CopySql: deliver_copy(&mut s.diagnostics, token, id, &sql, tx) on the Rune thread.
 //! // CopyParameters: deliver_parameters_copy with the exact queued displayed text.
@@ -370,7 +370,7 @@ pub fn view<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                     .absolute(0.0, 0.0)
                     .w_full()
                     .h_full()
-                    .fill(kit.c.scrim.alpha(0.48))
+                    .fill(crate::theme::scrim(kit.dark))
                     .a11y_hidden(),
             )
             .child(
@@ -638,10 +638,6 @@ fn approve<H: Host>(h: &mut H) {
     h.diagnostics_mut().confirm();
 }
 
-pub fn schedule_poll(state: &mut HostState, now_ms: u64) {
-    state.request_poll(now_ms);
-}
-
 /// Worker-only operation body. The host must call this for no more than one
 /// token at a time, and only launch the next effect after completion returns.
 pub fn run_effect(api: &dyn diagnostics::Api, effect: Effect) -> Option<WorkResult> {
@@ -667,18 +663,7 @@ pub fn run_effect(api: &dyn diagnostics::Api, effect: Effect) -> Option<WorkResu
                 HostAction::Clear => api.clear(),
                 _ => {}
             }
-            Some(WorkResult::Action(
-                action,
-                WorkerResult::Done(match action {
-                    HostAction::Start => Action::StartAfterWarning,
-                    HostAction::Stop => Action::Stop,
-                    HostAction::Pause => Action::Pause,
-                    HostAction::Resume => Action::Resume,
-                    HostAction::Clear => Action::ClearAfterConfirmation,
-                    HostAction::Reveal => Action::RevealAfterConfirmation,
-                    HostAction::Hide => Action::Hide,
-                }),
-            ))
+            Some(WorkResult::Action(action, WorkerResult::Done))
         }
     }
 }
@@ -887,7 +872,7 @@ mod tests {
         assert!(complete(
             &mut h,
             stop,
-            WorkResult::Action(HostAction::Stop, WorkerResult::Done(Action::Stop))
+            WorkResult::Action(HostAction::Stop, WorkerResult::Done)
         ));
         assert_eq!(h.model.state, CaptureState::Off);
         assert!(h.model.events.is_empty());
@@ -1119,10 +1104,7 @@ mod tests {
         assert!(!complete(
             &mut h,
             start,
-            WorkResult::Action(
-                HostAction::Start,
-                WorkerResult::Done(Action::StartAfterWarning)
-            )
+            WorkResult::Action(HostAction::Start, WorkerResult::Done)
         ));
         assert!(!complete(
             &mut h,

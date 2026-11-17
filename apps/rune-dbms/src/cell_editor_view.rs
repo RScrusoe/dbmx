@@ -22,6 +22,10 @@ use rune_kit::{
 };
 use std::collections::BTreeSet;
 
+/// Optional renderer for an interpreted-local preview line. Absent for
+/// non-datetime cells, or when the value cannot be converted to local time.
+pub type TimestampPreview = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CellEditorMode {
     #[default]
@@ -233,17 +237,17 @@ fn json_tree_node<H: CellEditorHost>(
     node
 }
 
-fn navigate_match(model: &mut CellEditorModel, forward: bool) {
-    let query = model.find.text.to_lowercase();
+/// Case-insensitive, UTF-8 safe match ranges shared by navigation and the
+/// live count. Lowercasing can change a character's byte length, so each
+/// lowered byte maps back to its source range.
+fn find_matches(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let query = query.to_lowercase();
     if query.is_empty() {
-        return;
-    }
-    if model.mode == CellEditorMode::Tree {
-        model.mode = CellEditorMode::Json;
+        return Vec::new();
     }
     let mut haystack = String::new();
     let mut source_offsets = vec![0; 1];
-    for (source_start, character) in model.editor.text.char_indices() {
+    for (source_start, character) in text.char_indices() {
         let source_end = source_start + character.len_utf8();
         let lowered = character.to_lowercase().to_string();
         if let Some(last) = source_offsets.last_mut() {
@@ -271,6 +275,18 @@ fn navigate_match(model: &mut CellEditorModel, forward: bool) {
             matches.push(source_start..source_end);
         }
         cursor = start + query.len().max(1);
+    }
+    matches
+}
+
+fn navigate_match(model: &mut CellEditorModel, forward: bool) {
+    let matches = find_matches(&model.editor.text, &model.find.text);
+    model.match_count = matches.len();
+    if model.find.text.is_empty() {
+        return;
+    }
+    if model.mode == CellEditorMode::Tree {
+        model.mode = CellEditorMode::Json;
     }
     if matches.is_empty() {
         return;
@@ -399,6 +415,8 @@ pub struct CellEditorModel {
     pub message: String,
     pub error: Option<String>,
     pub confirmation: Option<PendingCellUpdate>,
+    pub match_count: usize,
+    pub timestamp_preview: Option<TimestampPreview>,
     pub collapsed_json_paths: BTreeSet<String>,
     pending_auto_copy: Option<String>,
     has_automatically_copied: bool,
@@ -457,6 +475,8 @@ impl CellEditorModel {
             },
             error: None,
             confirmation: None,
+            match_count: 0,
+            timestamp_preview: None,
             collapsed_json_paths: BTreeSet::new(),
         }
     }
@@ -476,9 +496,15 @@ impl CellEditorModel {
         self.pending_auto_copy = None;
         self.confirmation = None;
         self.error = None;
+        self.update_match_count();
         if let Some(controller) = self.controller.as_mut() {
             controller.invalidate_draft();
         }
+    }
+
+    /// Recompute the live find count from the current query and editor text.
+    pub fn update_match_count(&mut self) {
+        self.match_count = find_matches(&self.editor.text, &self.find.text).len();
     }
 
     pub fn begin_full_value_read(&mut self) -> Result<CellReadRequest, CellEditorError> {
@@ -600,6 +626,7 @@ pub fn read_completed<H: CellEditorHost>(host: &mut H, result: CellReadResult) {
             model.truncated = false;
             model.loading = false;
             model.error = None;
+            model.update_match_count();
             model.message = "Complete value loaded".into();
         }
         Err(CellEditorError::StaleRequest | CellEditorError::Cancelled) => {}
@@ -667,6 +694,14 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
     let can_preview =
         model.editable() && model.confirmation.is_none() && model.mode != CellEditorMode::Tree;
     let has_confirmation = model.confirmation.is_some();
+    let find_disabled = model.find.text.is_empty() || model.match_count == 0;
+    let match_count_label = if model.find.text.is_empty() {
+        String::new()
+    } else if model.match_count == 1 {
+        "1 match".to_owned()
+    } else {
+        format!("{} matches", model.match_count)
+    };
     let switch_mode = Button::new(match model.mode {
         CellEditorMode::Text => "JSON",
         CellEditorMode::Json
@@ -686,6 +721,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                     model.editor.replace_text(pretty);
                     model.mode = CellEditorMode::Json;
                     model.error = None;
+                    model.update_match_count();
                 } else {
                     model.error =
                         Some("This value is not valid JSON; it remains editable as text.".into());
@@ -885,13 +921,24 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                                 .shrink()
                                 .color(t.text_base)
                                 .placeholder("Find in this value", t.text_faint)
-                                .on_edit(|host: &mut H| &mut host.cell_editor_mut().find),
+                                .on_edit(|host: &mut H| &mut host.cell_editor_mut().find)
+                                .on_input_change(|host: &mut H, _| {
+                                    host.cell_editor_mut().update_match_count();
+                                }),
                         ),
+                )
+                .child(
+                    text(match_count_label)
+                        .key("cell-editor-find-match-count")
+                        .font(TextStyle::new(12.0, 430.0).mono())
+                        .color(t.text_muted)
+                        .w(72.0),
                 )
                 .child(
                     Button::new("Previous")
                         .control_size(ControlSize::Large)
                         .variant(ButtonVariant::Neutral)
+                        .disabled(find_disabled)
                         .on_press(|host: &mut H| {
                             let model = host.cell_editor_mut();
                             navigate_match(model, false);
@@ -902,6 +949,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                     Button::new("Next")
                         .control_size(ControlSize::Large)
                         .variant(ButtonVariant::Neutral)
+                        .disabled(find_disabled)
                         .on_press(|host: &mut H| {
                             let model = host.cell_editor_mut();
                             navigate_match(model, true);
@@ -984,7 +1032,24 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                             }),
                         )
                 }),
-        )
+        );
+
+    if let Some(preview) = model
+        .timestamp_preview
+        .as_ref()
+        .and_then(|render| render(&model.editor.text))
+        .filter(|preview| !preview.is_empty())
+    {
+        body = body.child(
+            text(preview)
+                .key("cell-editor-timestamp-preview")
+                .font(TextStyle::new(12.0, 430.0))
+                .color(t.text_muted)
+                .w_full(),
+        );
+    }
+
+    body = body
         .child(
             row()
                 .w_full()
@@ -1397,6 +1462,168 @@ mod tests {
         assert_eq!(model.editor.anchor, 8);
         navigate_match(&mut model, true);
         assert_eq!(model.editor.anchor, 0);
+    }
+
+    #[test]
+    fn find_match_count_tracks_current_query_including_zero() {
+        let mut model =
+            CellEditorModel::new(None, CellValue::Text("one ONE one".into()), false, true);
+        model.update_match_count();
+        assert_eq!(model.match_count, 0);
+
+        model.find.replace_text("one");
+        model.update_match_count();
+        assert_eq!(model.match_count, 3);
+
+        model.find.replace_text("ONE");
+        model.update_match_count();
+        assert_eq!(model.match_count, 3, "find stays case-insensitive");
+
+        model.find.replace_text("missing");
+        model.update_match_count();
+        assert_eq!(model.match_count, 0);
+
+        model.find.replace_text("");
+        model.update_match_count();
+        assert_eq!(model.match_count, 0);
+
+        model.find.replace_text("one");
+        navigate_match(&mut model, true);
+        assert_eq!(model.match_count, 3, "navigation keeps the count fresh");
+    }
+
+    fn find_lookup_runtime(query: &str, text: &str) -> rune::Runtime<Host> {
+        let mut model = CellEditorModel::new(None, CellValue::Text(text.into()), false, true);
+        model.find.replace_text(query);
+        model.update_match_count();
+        let mut runtime = rune::Runtime::new(
+            Host { model },
+            tree_test_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        runtime
+    }
+
+    #[test]
+    fn find_match_count_label_and_navigation_buttons_follow_matches() {
+        let label = |rt: &rune::Runtime<Host>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("cell-editor-find-match-count"))
+                .expect("match count label")
+                .text
+                .clone()
+        };
+        let previous_focusable = |rt: &rune::Runtime<Host>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.role == "button" && e.label.as_deref() == Some("Previous"))
+                .expect("Previous button")
+                .focusable
+        };
+
+        let empty = find_lookup_runtime("", "needle needle");
+        assert_eq!(label(&empty).as_deref(), Some(""));
+        assert!(
+            !previous_focusable(&empty),
+            "empty query disables Prev/Next"
+        );
+
+        let two = find_lookup_runtime("needle", "needle needle");
+        assert_eq!(label(&two).as_deref(), Some("2 matches"));
+        assert!(previous_focusable(&two), "two matches enable Prev/Next");
+
+        let one = find_lookup_runtime("single", "single");
+        assert_eq!(label(&one).as_deref(), Some("1 match"));
+
+        let zero = find_lookup_runtime("absent", "needle needle");
+        assert_eq!(label(&zero).as_deref(), Some("0 matches"));
+        assert!(!previous_focusable(&zero), "zero matches disable Prev/Next");
+    }
+
+    #[test]
+    fn typing_in_find_field_updates_match_count_live() {
+        use rune::{Key, KeyEvent};
+
+        let model =
+            CellEditorModel::new(None, CellValue::Text("needle needle".into()), false, true);
+        let mut runtime = rune::Runtime::new(
+            Host { model },
+            tree_test_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let find = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("cell-editor-find"))
+            .expect("Find input");
+        let point = (
+            find.rect[0] + find.rect[2] / 2.0,
+            find.rect[1] + find.rect[3] / 2.0,
+        );
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        for character in "needle".chars() {
+            runtime.key(KeyEvent {
+                key: Key::Text(character.to_string()),
+                mods: Default::default(),
+            });
+        }
+        runtime.frame(2.0 / 60.0);
+        assert_eq!(runtime.state.model.find.text, "needle");
+        assert_eq!(runtime.state.model.match_count, 2);
+        let label = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("cell-editor-find-match-count"))
+            .expect("match count label");
+        assert_eq!(label.text.as_deref(), Some("2 matches"));
+    }
+
+    #[test]
+    fn timestamp_preview_row_only_renders_when_renderer_yields_text() {
+        let preview_text = |preview: Option<TimestampPreview>| {
+            let mut model = CellEditorModel::new(
+                None,
+                CellValue::Text("2024-01-02 03:04:05".into()),
+                false,
+                true,
+            );
+            model.timestamp_preview = preview;
+            let mut runtime = rune::Runtime::new(
+                Host { model },
+                tree_test_view,
+                (900.0, 620.0),
+                rune::Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            runtime
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("cell-editor-timestamp-preview"))
+                .and_then(|e| e.text)
+        };
+
+        assert_eq!(preview_text(None), None, "no callback means no preview row");
+        assert_eq!(
+            preview_text(Some(Box::new(|raw| Some(format!("local: {raw}"))))).as_deref(),
+            Some("local: 2024-01-02 03:04:05")
+        );
+        assert_eq!(
+            preview_text(Some(Box::new(|_| None))),
+            None,
+            "None hides the preview row"
+        );
+        assert_eq!(
+            preview_text(Some(Box::new(|_| Some(String::new())))),
+            None,
+            "empty preview stays hidden"
+        );
     }
 
     fn populated_find_root() -> crate::State {

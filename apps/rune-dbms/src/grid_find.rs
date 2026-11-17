@@ -22,29 +22,57 @@ pub struct GridFindMatch {
 /// Swift's case-insensitive substring behavior for ordinary and expanding
 /// lowercase mappings.
 pub fn matches(display_texts: &[Vec<String>], query: &str) -> Vec<GridFindMatch> {
+    matches_rows(display_texts.iter().map(Vec::as_slice), query)
+}
+
+/// Same row-major matching as [`matches`], over borrowed cell rows so callers
+/// with a page already in memory do not clone every display string per query.
+pub fn matches_rows<'a>(
+    rows: impl IntoIterator<Item = &'a [String]>,
+    query: &str,
+) -> Vec<GridFindMatch> {
     let needle = query.trim_matches(char::is_whitespace);
     if needle.is_empty() {
         return Vec::new();
     }
-    let needle = lowercase(needle);
-    display_texts
-        .iter()
-        .enumerate()
-        .flat_map(|(row, texts)| {
-            texts.iter().enumerate().filter_map({
-                let needle = needle.as_str();
-                move |(column, text)| {
-                    lowercase(text)
-                        .contains(needle)
-                        .then_some(GridFindMatch { row, column })
+    let mut hits = Vec::new();
+    if needle.is_ascii() {
+        let folded = needle.to_ascii_lowercase();
+        for (row, cells) in rows.into_iter().enumerate() {
+            for (column, text) in cells.iter().enumerate() {
+                if ascii_contains(text, &folded) {
+                    hits.push(GridFindMatch { row, column });
                 }
-            })
-        })
-        .collect()
+            }
+        }
+    } else {
+        let folded = lowercase(needle);
+        for (row, cells) in rows.into_iter().enumerate() {
+            for (column, text) in cells.iter().enumerate() {
+                if lowercase(text).contains(folded.as_str()) {
+                    hits.push(GridFindMatch { row, column });
+                }
+            }
+        }
+    }
+    hits
 }
 
 fn lowercase(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// ASCII text folds byte-for-byte; only non-ASCII text needs the allocating
+/// Unicode lowercase path (which can expand characters, e.g. `İ` -> `i̇`).
+fn ascii_contains(text: &str, folded_ascii_needle: &str) -> bool {
+    if text.is_ascii() {
+        let needle = folded_ascii_needle.as_bytes();
+        text.as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+    } else {
+        lowercase(text).contains(folded_ascii_needle)
+    }
 }
 
 /// Source rows with at least one hit, in first-match order (normally page
@@ -185,6 +213,40 @@ mod tests {
         assert_eq!(visible_selection(&[4], &sources), Vec::<usize>::new());
         assert_eq!(source_selection(&[0, 1, 9], &sources), vec![2, 7]);
         assert_eq!(source_selection(&[0, 0], &sources), vec![7]);
+    }
+
+    #[test]
+    fn borrowed_row_matching_agrees_with_deeply_copied_display_texts() {
+        let texts = texts();
+        let borrowed = texts.iter().map(Vec::as_slice);
+        for query in ["", " \n\t ", "cherry", "RED", "red delicious", "z"] {
+            assert_eq!(
+                matches(&texts, query),
+                matches_rows(borrowed.clone(), query)
+            );
+        }
+    }
+
+    #[test]
+    fn ascii_fast_path_preserves_unicode_case_insensitive_substrings() {
+        let rows: Vec<Vec<String>> = vec![
+            vec!["İSTANBUL".to_owned()], // U+0130 lowercases to "i̇"
+            vec!["Kelvin".to_owned()],   // U+212A lowercases to "k"
+            vec!["STRASSE".to_owned()],
+        ];
+        let borrowed = rows.iter().map(Vec::as_slice);
+        assert_eq!(
+            matches_rows(borrowed, "stan"),
+            vec![GridFindMatch { row: 0, column: 0 }]
+        );
+        assert_eq!(
+            matches(&rows, "kelvin"),
+            vec![GridFindMatch { row: 1, column: 0 }]
+        );
+        assert_eq!(
+            matches(&rows, "strasse"),
+            vec![GridFindMatch { row: 2, column: 0 }]
+        );
     }
 
     #[test]

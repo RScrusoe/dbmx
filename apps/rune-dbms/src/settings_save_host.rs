@@ -1,5 +1,6 @@
 //! Serial Settings writes, including the final draft captured when Rune drops its UI state.
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 type SaveJob = Box<dyn FnOnce() + Send + 'static>;
 
@@ -45,9 +46,21 @@ impl SettingsWriter {
     }
 
     fn flush(&self) {
+        // Shutdown can spare only ~2s for a save before terminating (see Swift's
+        // applicationShouldTerminate), so stop waiting instead of hanging forever.
+        const DEADLINE: Duration = Duration::from_secs(2);
+        let deadline = Instant::now() + DEADLINE;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while state.running {
-            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next, _timed_out) = self
+                .idle
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
         }
     }
 }
@@ -69,6 +82,7 @@ pub(super) fn schedule(job: impl FnOnce() + Send + 'static) {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn shutdown_waits_for_inflight_then_persists_latest_pending() {
@@ -109,6 +123,48 @@ mod tests {
         writer.schedule(Box::new(move || tx.send(()).unwrap()));
         writer.flush();
         rx.recv().unwrap();
+    }
+
+    #[test]
+    fn shutdown_flush_gives_up_when_worker_never_signals() {
+        let writer = Arc::new(SettingsWriter::default());
+        // The worker blocks forever on a channel nobody releases, so it never
+        // reaches notify_all(). flush() must still return near the 2s deadline.
+        let (_keep_alive, never_released) = mpsc::channel::<()>();
+        writer.schedule(Box::new(move || {
+            let _ = never_released.recv();
+        }));
+        let started = Instant::now();
+        writer.flush();
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_secs(2),
+            "flush should wait for the save window, waited {:?}",
+            waited
+        );
+        assert!(
+            waited < Duration::from_secs(5),
+            "flush must give up instead of hanging forever, waited {:?}",
+            waited
+        );
+    }
+
+    #[test]
+    fn shutdown_flush_returns_promptly_on_normal_completion() {
+        let writer = Arc::new(SettingsWriter::default());
+        let (done_tx, done_rx) = mpsc::channel();
+        writer.schedule(Box::new(move || {
+            done_tx.send(()).unwrap();
+        }));
+        let started = Instant::now();
+        writer.flush();
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_secs(1),
+            "flush should return promptly after a normal save, waited {:?}",
+            waited
+        );
+        done_rx.try_recv().expect("scheduled job ran");
     }
 }
 

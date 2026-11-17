@@ -1,7 +1,7 @@
 use super::*;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[test]
 fn shutdown_persists_latest_draft_after_inflight_save() {
@@ -94,4 +94,28 @@ fn shutdown_persists_latest_draft_after_inflight_save() {
         String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "isolated child must run the test"
     );
+}
+
+#[test]
+fn shutdown_flush_bounded_when_worker_never_signals() {
+    // A save that never completes must not stall termination: the shutdown
+    // flush gives up near the 2s deadline instead of waiting forever.
+    let (keep_alive_tx, never_released_rx) = mpsc::channel::<()>();
+    settings_save_host::schedule(move || {
+        let _ = never_released_rx.recv();
+    });
+    let started = Instant::now();
+    settings_save_host::flush_settings_save();
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(2),
+        "shutdown flush should wait for the save window, waited {:?}",
+        waited
+    );
+    assert!(
+        waited < Duration::from_secs(5),
+        "shutdown flush must give up instead of hanging forever, waited {:?}",
+        waited
+    );
+    drop(keep_alive_tx);
 }

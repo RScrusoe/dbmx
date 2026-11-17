@@ -329,7 +329,9 @@ pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
                         .grow(1.0)
                         .min_w(0.0)
                         .color(k.c.text_base)
-                        .wrap_anywhere(),
+                        // Wrap only at whitespace so identifiers such as
+                        // `utf8mb4_0900_ai_ci` stay whole across lines.
+                        .wrap(),
                 ),
         );
     }

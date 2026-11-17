@@ -430,11 +430,30 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
         });
 
     let import_notice = state.import_notice.as_ref().map(|notice| {
-        text(notice.clone())
-            .key("connection-import-notice")
+        let is_error = !state.import_busy && !notice.starts_with("Imported ");
+        let message = text(notice.clone())
             .font(kit.ty.small)
-            .color(kit.c.text_muted)
+            .color(if is_error {
+                kit.c.danger.fg
+            } else {
+                kit.c.text_muted
+            })
             .wrap()
+            .min_w(0.0);
+        if is_error {
+            row()
+                .key("connection-import-notice")
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    icon(&rune_theme_opencode::icons::CIRCLE_EXCLAMATION, 14.0)
+                        .color(kit.c.danger.icon),
+                )
+                .child(message)
+        } else {
+            message.key("connection-import-notice")
+        }
     });
 
     let action_status = profile_actions_host::status_view(state, kit);

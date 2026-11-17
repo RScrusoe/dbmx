@@ -77,7 +77,7 @@ pub fn view<H: ScratchpadHost>(host: &H, _: &mut Cx<H>, kit: &Kit, _: &mut Vec<E
                     .color(colors.text_base),
             )
             .child(
-                text("Select a row, then add a field from the row inspector.")
+                text("Right-click a cell and choose \"Add to scratchpad\".")
                     .font(kit.ty.small)
                     .color(colors.text_muted),
             )
@@ -267,10 +267,12 @@ fn entry_row<H: ScratchpadHost>(entry: &ScratchpadEntry, selected: bool, kit: &K
                 .w_full(),
         )
         .child(
-            text(context)
+            text(context.clone())
                 .font(TextStyle::new(10.0, 430.0))
                 .color(kit.c.text_muted)
-                .truncate()
+                .wrap()
+                .max_lines(2)
+                .help_when_truncated(context)
                 .w_full(),
         )
         .child(

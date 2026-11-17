@@ -538,20 +538,44 @@ pub fn export_typed_json(
     Ok(out)
 }
 
+/// Match Swift Foundation's `JSONSerialization` exponent bytes for typed
+/// floats: positive exponents keep an explicit `+` and the exponent is
+/// zero-padded to at least two digits (`1e-7` -> `1e-07`, `1e+7` -> `1e+07`).
+/// Numbers without an exponent pass through unchanged.
+fn swift_float_exponent(number: String) -> String {
+    let Some(index) = number.find(['e', 'E']) else {
+        return number;
+    };
+    let (mantissa, exponent) = number.split_at(index + 1);
+    let (sign, digits) = match exponent.as_bytes().first() {
+        Some(b'-') => ("-", &exponent[1..]),
+        Some(b'+') => ("+", &exponent[1..]),
+        _ => ("+", exponent),
+    };
+    let digits = if digits.len() < 2 {
+        format!("0{digits}")
+    } else {
+        digits.to_owned()
+    };
+    format!("{mantissa}{sign}{digits}")
+}
+
 fn typed_json_value(value: &str, data_type: &str, kind: ColumnKind) -> String {
     let normalized = data_type.to_ascii_lowercase();
     match kind {
         ColumnKind::Null => return "null".into(),
         ColumnKind::Boolean => {
-            return match value {
-                "1" | "true" | "TRUE" => "true".into(),
-                "0" | "false" | "FALSE" => "false".into(),
-                _ => json_string(value),
+            return if value == "1" || value.eq_ignore_ascii_case("true") {
+                "true".into()
+            } else if value == "0" || value.eq_ignore_ascii_case("false") {
+                "false".into()
+            } else {
+                json_string(value)
             };
         }
         ColumnKind::SignedInteger | ColumnKind::UnsignedInteger | ColumnKind::FloatingPoint => {
             return serde_json::Number::from_str(value)
-                .map(|number| number.to_string())
+                .map(|number| swift_float_exponent(number.to_string()))
                 .unwrap_or_else(|_| json_string(value));
         }
         ColumnKind::Decimal => {
@@ -884,6 +908,49 @@ mod tests {
         assert_eq!(
             export_typed_json(&headers, &types, &kinds, &deep, &[0], None).unwrap(),
             format!("[{{\"payload\":{deep_value}}}]")
+        );
+    }
+
+    #[test]
+    fn typed_float_json_matches_swift_exponent_bytes() {
+        for (value, expected) in [
+            ("1e21", "1e+21"),
+            ("1e-7", "1e-07"),
+            ("1e7", "1e+07"),
+            ("1e-12", "1e-12"),
+        ] {
+            assert_eq!(
+                export_typed_json(
+                    &["value".into()],
+                    &["double".into()],
+                    &[ColumnKind::FloatingPoint],
+                    &[vec![Some(value.into())]],
+                    &[0],
+                    None,
+                )
+                .unwrap(),
+                format!(r#"[{{"value":{expected}}}]"#),
+                "float {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_boolean_json_matches_swift_case_insensitive_values() {
+        let headers = vec!["flag".into()];
+        let types = vec!["boolean".into()];
+        let rows = vec![vec![Some("True".into())], vec![Some("FaLsE".into())]];
+        assert_eq!(
+            export_typed_json(
+                &headers,
+                &types,
+                &[ColumnKind::Boolean],
+                &rows,
+                &[0, 1],
+                None,
+            )
+            .unwrap(),
+            r#"[{"flag":true},{"flag":false}]"#
         );
     }
 

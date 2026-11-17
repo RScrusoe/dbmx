@@ -233,21 +233,6 @@ pub struct WorkerRequestInput {
     filters: Vec<TableFilterInput>,
 }
 
-impl WorkerRequestInput {
-    pub fn profile_id(&self) -> &str {
-        &self.profile_id
-    }
-    pub fn database(&self) -> &str {
-        &self.database
-    }
-    pub fn table(&self) -> &str {
-        &self.table
-    }
-    pub fn filters(&self) -> &[TableFilterInput] {
-        &self.filters
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct CountFailure;
 
@@ -561,6 +546,9 @@ pub fn spawn_count_worker(
 /// returned immutable request with `spawn_count_worker`.
 pub trait Host: 'static {
     fn row_count_host(&self) -> &HostState;
+    // why: part of the Host mount contract; hosts implement it even though this
+    // crate only ever reads the state through `row_count_host`.
+    #[allow(dead_code)]
     fn row_count_host_mut(&mut self) -> &mut HostState;
     /// Start the explicit exact request and post completion through the Rune
     /// app handle. The module leaves that app-specific plumbing to its owner.

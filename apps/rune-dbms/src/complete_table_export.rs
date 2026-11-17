@@ -692,6 +692,28 @@ fn write_json_string(file: &mut File, value: &str) -> Result<(), CompleteTableEx
     write_bytes(file, b"\"")
 }
 
+/// Match Swift Foundation's `JSONSerialization` exponent bytes for typed
+/// floats: positive exponents keep an explicit `+` and the exponent is
+/// zero-padded to at least two digits (`1e-7` -> `1e-07`, `1e+7` -> `1e+07`).
+/// Numbers without an exponent pass through unchanged.
+fn swift_float_exponent(number: String) -> String {
+    let Some(index) = number.find(['e', 'E']) else {
+        return number;
+    };
+    let (mantissa, exponent) = number.split_at(index + 1);
+    let (sign, digits) = match exponent.as_bytes().first() {
+        Some(b'-') => ("-", &exponent[1..]),
+        Some(b'+') => ("+", &exponent[1..]),
+        _ => ("+", exponent),
+    };
+    let digits = if digits.len() < 2 {
+        format!("0{digits}")
+    } else {
+        digits.to_owned()
+    };
+    format!("{mantissa}{sign}{digits}")
+}
+
 fn write_typed_json(
     file: &mut File,
     value: &str,
@@ -700,11 +722,15 @@ fn write_typed_json(
 ) -> Result<(), CompleteTableExportError> {
     match kind {
         ColumnKind::Null => write_bytes(file, b"null"),
-        ColumnKind::Boolean => match value.to_ascii_lowercase().as_str() {
-            "1" | "true" => write_bytes(file, b"true"),
-            "0" | "false" => write_bytes(file, b"false"),
-            _ => write_json_string(file, value),
-        },
+        ColumnKind::Boolean => {
+            if value == "1" || value.eq_ignore_ascii_case("true") {
+                write_bytes(file, b"true")
+            } else if value == "0" || value.eq_ignore_ascii_case("false") {
+                write_bytes(file, b"false")
+            } else {
+                write_json_string(file, value)
+            }
+        }
         ColumnKind::SignedInteger | ColumnKind::UnsignedInteger => {
             if let Some(number) = normalize_number(value) {
                 write_bytes(file, number.as_bytes())
@@ -714,6 +740,7 @@ fn write_typed_json(
         }
         ColumnKind::FloatingPoint => {
             if let Some(number) = normalize_number(value) {
+                let number = swift_float_exponent(number);
                 write_bytes(file, number.as_bytes())
             } else {
                 Err(CompleteTableExportError::Serialization)
@@ -1119,6 +1146,39 @@ mod tests {
             run(CompleteTableFormat::Sql),
             "INSERT INTO `events` (`id`, `name`) VALUES\n(1, 'Ada, \"A\"');\nINSERT INTO `events` (`id`, `name`) VALUES\n(2, NULL);\n"
         );
+    }
+
+    #[test]
+    fn typed_float_json_matches_swift_exponent_bytes() {
+        let path = destination("float-exponent");
+        for (value, expected) in [
+            ("1e21", "1e+21"),
+            ("1e-7", "1e-07"),
+            ("1e7", "1e+07"),
+            ("1e-12", "1e-12"),
+        ] {
+            let mut file = File::create(&path).unwrap();
+            write_typed_json(&mut file, value, "DOUBLE", ColumnKind::FloatingPoint).unwrap();
+            drop(file);
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                expected,
+                "float {value}"
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn typed_boolean_json_matches_swift_case_insensitive_values() {
+        let path = destination("boolean-case");
+        for (value, expected) in [("True", "true"), ("FaLsE", "false")] {
+            let mut file = File::create(&path).unwrap();
+            write_typed_json(&mut file, value, "BOOLEAN", ColumnKind::Boolean).unwrap();
+            drop(file);
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected, "bool {value}");
+        }
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -19,13 +19,14 @@
 //!    The request token is also cancelled by the controller and prevents later
 //!    statements from starting; an in-flight synchronous FFI call may finish.
 
-use super::query_completion::{handle_key, CompletionHost, CompletionState};
+use super::query_completion::{accept_selected, handle_key, CompletionHost, CompletionState};
 use super::{
     PrepareQuery, QueryConsoleController, QueryConsoleState, QueryContext, QueryExecutionRequest,
     QueryExecutionToken, StatementSelection, MAX_QUERY_ROWS,
 };
-use rune::{col, row, text, Cx, El, Icon, ScrollSpec, TextEdit, TextStyle};
-use rune_kit::{Button, ButtonVariant, Kit};
+use crate::grid::{inspector::InspectorValueStyle, GridState};
+use rune::{col, el, row, text, Cx, El, Icon, ScrollSpec, TextEdit, TextStyle, Tx};
+use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 
 #[path = "sql_gutter.rs"]
 mod sql_gutter;
@@ -140,7 +141,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
     let current_enabled =
         !running && !model.editor.text.trim().is_empty() && host.query_context().is_some();
     let all_enabled = current_enabled;
-    let run_current = Button::new("Run current")
+    let run_current = Button::new("Run Statement")
         .variant(ButtonVariant::Submit)
         .icon(&RUN_ICON)
         .shortcut("cmd+return")
@@ -148,7 +149,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
         .on_press(|host: &mut H| run(host, StatementSelection::Current))
         .build(kit)
         .key("query-run-current");
-    let run_all = Button::new("Run all")
+    let run_all = Button::new("Run Entire File")
         .variant(ButtonVariant::Neutral)
         .icon(&RUN_ICON)
         .disabled(!all_enabled)
@@ -322,7 +323,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                     if let Some(placement) =
                         completion_position.filter(|p| p.width > 0.0 && p.height > 0.0)
                     {
-                        completion_popup(host, kit)
+                        completion_popup(host, kit, cx.system_dark())
                             .w(placement.width)
                             .max_h(placement.height)
                             .absolute(placement.x, placement.y)
@@ -391,7 +392,25 @@ fn completion_placement(
     }
 }
 
-fn completion_popup<H: QueryConsoleHost + CompletionHost>(host: &H, kit: &Kit) -> El {
+/// Completion labels use the Swift editor's kind colors: pink for keywords,
+/// blue for tables, primary text for columns. Dark/light variants track the
+/// system colors so the popup stays legible in both themes.
+fn completion_label_color(
+    kind: my_dbms_ffi::SqlCompletionKind,
+    dark: bool,
+    primary: rune::Color,
+) -> rune::Color {
+    let hex = match (kind, dark) {
+        (my_dbms_ffi::SqlCompletionKind::Keyword, true) => "#FF375F",
+        (my_dbms_ffi::SqlCompletionKind::Keyword, false) => "#FF2D55",
+        (my_dbms_ffi::SqlCompletionKind::Table, true) => "#0A84FF",
+        (my_dbms_ffi::SqlCompletionKind::Table, false) => "#007AFF",
+        (my_dbms_ffi::SqlCompletionKind::Column, _) => return primary,
+    };
+    rune::color::hex(hex).unwrap_or(primary)
+}
+
+fn completion_popup<H: QueryConsoleHost + CompletionHost>(host: &H, kit: &Kit, dark: bool) -> El {
     let state = &host.query_model().completion;
     if !state.visible || state.items.is_empty() {
         return col().key("query-completion-hidden").h(0.0);
@@ -410,11 +429,7 @@ fn completion_popup<H: QueryConsoleHost + CompletionHost>(host: &H, kit: &Kit) -
         let selected = index == state.selected_index;
         let label = item.label.clone();
         let detail = item.detail.clone();
-        let color = match item.kind {
-            my_dbms_ffi::SqlCompletionKind::Keyword => t.text_accent,
-            my_dbms_ffi::SqlCompletionKind::Table => t.text_base,
-            my_dbms_ffi::SqlCompletionKind::Column => t.text_muted,
-        };
+        let color = completion_label_color(item.kind, dark, t.text_base);
         popup = popup.child(
             row()
                 .key(format!("query-completion-{index}"))
@@ -437,6 +452,10 @@ fn completion_popup<H: QueryConsoleHost + CompletionHost>(host: &H, kit: &Kit) -
                 )
                 .on_press(move |host: &mut H| {
                     host.query_model_mut().completion.select_row(index);
+                })
+                .on_double_press(move |host: &mut H| {
+                    host.query_model_mut().completion.select_row(index);
+                    accept_selected(host);
                 }),
         );
     }
@@ -494,10 +513,348 @@ pub fn caret_utf16(edit: &TextEdit) -> usize {
         .count()
 }
 
+// ---------------------------------------------------------------------------
+// Read-only query-results row inspector.
+//
+// A SQL result has no primary-key identity, so a full value cannot be resolved
+// for its rows. This seam projects the bounded preview already held by the
+// query grid and never issues a fetch. There are deliberately no edit, delete,
+// or full-value read actions: every value here is an owned, in-memory copy.
+// ---------------------------------------------------------------------------
+
+/// Shown for bounded previews and in the panel footer. Query rows carry no
+/// primary-key identity, so their full values cannot be loaded later.
+pub const QUERY_PREVIEW_NOTE: &str = "Preview only — full value can't be loaded for query results.";
+
+/// One typed field of an inspected query row. Owned bounded-preview values only;
+/// no mutator and no path to resolve a full value from the database.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryInspectorField {
+    pub column_name: String,
+    pub data_type: String,
+    /// SQL NULL is `None`; a literal `"NULL"` stays `Some("NULL")`.
+    pub value: Option<String>,
+    /// Presentation text (timestamp rewrite and truncation marker applied).
+    pub rendered_value: Option<String>,
+    pub truncated: bool,
+    pub is_primary_key: bool,
+    pub value_style: InspectorValueStyle,
+    pub mode_label: Option<String>,
+    pub secondary_text: Option<String>,
+    pub caption: Option<String>,
+}
+
+impl QueryInspectorField {
+    /// Text copied by the read-only field button. Always the raw bounded value
+    /// already held in memory; no full-value FFI read is possible here.
+    pub fn copy_value(&self) -> String {
+        self.value.as_deref().unwrap_or("NULL").to_owned()
+    }
+}
+
+/// Immutable projection of one row from the query grid's bounded page. The
+/// captured context identity lets a host reject the model after the result,
+/// schema, or row identity changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryInspectorModel {
+    pub row_index: usize,
+    pub row_identity: String,
+    /// Generation-scoped identity of the query result that produced this row.
+    pub table_key: String,
+    pub schema_generation: Option<u64>,
+    pub fields: Vec<QueryInspectorField>,
+}
+
+impl QueryInspectorModel {
+    pub fn row_number(&self) -> usize {
+        self.row_index.saturating_add(1)
+    }
+}
+
+/// Project a bounded query row into a read-only model. Returns `None` for an
+/// out-of-range index. Only in-memory projection happens here.
+pub fn capture_query_inspector(grid: &GridState, row_index: usize) -> Option<QueryInspectorModel> {
+    let row = crate::grid::inspector::inspect_row(grid, row_index)?;
+    let fields = row
+        .cells
+        .into_iter()
+        .map(|cell| QueryInspectorField {
+            column_name: cell.column_name,
+            data_type: cell.data_type,
+            value: cell.value,
+            rendered_value: cell.rendered_value,
+            truncated: cell.truncated,
+            is_primary_key: cell.is_primary_key,
+            value_style: cell.value_style,
+            mode_label: cell.mode_label,
+            secondary_text: cell.secondary_text,
+            caption: cell.cached_caption,
+        })
+        .collect();
+    Some(QueryInspectorModel {
+        row_index,
+        row_identity: row.row_identity,
+        table_key: grid.table_key().to_owned(),
+        schema_generation: grid.schema_generation(),
+        fields,
+    })
+}
+
+/// False once the inspected row no longer belongs to the current query result.
+pub fn query_inspector_is_current(model: &QueryInspectorModel, grid: &GridState) -> bool {
+    model.table_key == grid.table_key()
+        && model.schema_generation == grid.schema_generation()
+        && grid.row_identity_at(model.row_index) == Some(model.row_identity.as_str())
+}
+
+/// Host seam. The host keeps one optional model and filter text, and exposes
+/// the same bounded grid that holds SQL results.
+pub trait QueryInspectorHost: 'static {
+    fn query_inspector(&self) -> Option<&QueryInspectorModel>;
+    fn query_inspector_mut(&mut self) -> &mut Option<QueryInspectorModel>;
+    fn query_inspector_filter(&self) -> &TextEdit;
+    fn query_inspector_filter_mut(&mut self) -> &mut TextEdit;
+    fn query_inspector_grid(&self) -> &GridState;
+}
+
+/// Callback signature accepted by `grid::build_with_header_menu_layer`'s
+/// `on_inspect` slot. Pass `Some(inspect_query_row::<YourHost>)`.
+pub type QueryOnInspect<S> = fn(&mut S, usize, &mut Tx);
+
+/// Host hook bound as the query grid's `on_inspect`. Captures the bounded row
+/// only; it never mutates the grid or fetches inside the event callback.
+pub fn inspect_query_row<H: QueryInspectorHost>(host: &mut H, row: usize, _tx: &mut Tx) {
+    *host.query_inspector_mut() = capture_query_inspector(host.query_inspector_grid(), row);
+}
+
+/// Step within the same bounded result. Stale or other-context models are
+/// ignored instead of walking a different page.
+pub fn step_query_inspector<H: QueryInspectorHost>(host: &mut H, delta: isize) {
+    let Some(current) = host.query_inspector().cloned() else {
+        return;
+    };
+    let grid = host.query_inspector_grid();
+    if !query_inspector_is_current(&current, grid) {
+        return;
+    }
+    let target = current
+        .row_index
+        .saturating_add_signed(delta)
+        .min(grid.row_count().saturating_sub(1));
+    *host.query_inspector_mut() = capture_query_inspector(grid, target);
+}
+
+pub fn close_query_inspector<H: QueryInspectorHost>(host: &mut H) {
+    *host.query_inspector_mut() = None;
+}
+
+/// Render the read-only panel. Hidden when nothing is open or the owning query
+/// result is no longer current, so stale values are never displayed.
+pub fn query_inspector_view<H: QueryInspectorHost>(host: &H, kit: &Kit) -> El {
+    let Some(model) = host.query_inspector() else {
+        return el().key("query-inspector-hidden").h(0.0);
+    };
+    if !query_inspector_is_current(model, host.query_inspector_grid()) {
+        return el().key("query-inspector-stale").h(0.0);
+    }
+    let row_index = model.row_index;
+    let has_previous = row_index > 0;
+    let has_next = row_index.saturating_add(1) < host.query_inspector_grid().row_count();
+    let t = &kit.c;
+    let mut panel = col()
+        .key("query-inspector")
+        .w(300.0)
+        .min_w(220.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(t.bg_base)
+        .gap(4.0);
+    panel = panel.child(
+        row()
+            .key("query-inspector-header")
+            .w_full()
+            .center_y()
+            .gap(4.0)
+            .padding(8.0)
+            .child(
+                col().grow(1.0).min_w(0.0).child(
+                    text(format!("Row {}", model.row_number()))
+                        .font(TextStyle::new(13.0, 620.0))
+                        .color(t.text_base),
+                ),
+            )
+            .child(
+                Button::new("Previous")
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(!has_previous)
+                    .on_press(|host: &mut H| step_query_inspector(host, -1))
+                    .build(kit)
+                    .key("query-inspector-previous"),
+            )
+            .child(
+                Button::new("Next")
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(!has_next)
+                    .on_press(|host: &mut H| step_query_inspector(host, 1))
+                    .build(kit)
+                    .key("query-inspector-next"),
+            )
+            .child(
+                Button::new("Close")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(close_query_inspector::<H>)
+                    .build(kit)
+                    .key("query-inspector-close"),
+            ),
+    );
+
+    let filter = TextInput::new(host.query_inspector_filter())
+        .placeholder("Filter columns")
+        .label("Filter query result fields")
+        .width(None)
+        .on_edit(|host: &mut H| host.query_inspector_filter_mut())
+        .build(kit)
+        .key("query-inspector-filter");
+    panel = panel.child(row().w_full().padding(8.0).child(filter));
+
+    let needle = host.query_inspector_filter().text.trim().to_lowercase();
+    let mut fields = col()
+        .key("query-inspector-fields")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .padding(8.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    let mut visible = 0usize;
+    for (column, field) in model.fields.iter().enumerate() {
+        if !needle.is_empty() && !field.column_name.to_lowercase().contains(&needle) {
+            continue;
+        }
+        visible += 1;
+        let value = field.rendered_value.clone().unwrap_or_else(|| {
+            if field.value.is_none() {
+                "SQL NULL".to_owned()
+            } else {
+                field.copy_value()
+            }
+        });
+        let value_color = if field.value.is_none() {
+            t.text_muted
+        } else if field.value_style == InspectorValueStyle::BooleanTrue {
+            t.success.fg
+        } else if field.value_style == InspectorValueStyle::BooleanFalse {
+            t.danger.fg
+        } else {
+            t.text_base
+        };
+        let copy_value = field.copy_value();
+        let mut field_el = col()
+            .key(format!("query-inspector-field-{column}"))
+            .w_full()
+            .gap(4.0)
+            .padding(8.0)
+            .radius(6.0)
+            .fill(t.layer_01)
+            .border(1.0, t.border_muted)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(4.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(
+                                text(field.column_name.clone())
+                                    .font(TextStyle::new(12.0, 600.0).mono())
+                                    .color(t.text_base)
+                                    .wrap()
+                                    .wrap_anywhere(),
+                            )
+                            .child(
+                                text(field.data_type.clone())
+                                    .font(TextStyle::new(11.0, 430.0))
+                                    .color(t.text_muted),
+                            ),
+                    )
+                    .child(
+                        Button::new("Copy")
+                            .variant(ButtonVariant::Ghost)
+                            .help("Copy the bounded preview value")
+                            .on_press_tx(move |_: &mut H, tx: &mut Tx| tx.copy(copy_value.clone()))
+                            .build(kit)
+                            .key(format!("query-inspector-copy-{column}")),
+                    ),
+            )
+            .child(
+                text(value)
+                    .font(TextStyle::new(12.0, 430.0).mono())
+                    .color(value_color)
+                    .w_full()
+                    .wrap()
+                    .wrap_anywhere(),
+            );
+        if let Some(secondary) = field.secondary_text.as_deref() {
+            field_el = field_el.child(
+                text(format!("DB · {secondary}"))
+                    .font(TextStyle::new(11.0, 430.0).mono())
+                    .color(t.text_muted)
+                    .wrap()
+                    .wrap_anywhere(),
+            );
+        }
+        if let Some(caption) = field.caption.as_deref() {
+            field_el = field_el.child(
+                text(caption)
+                    .font(TextStyle::new(11.0, 430.0))
+                    .color(t.text_muted),
+            );
+        }
+        if field.truncated {
+            field_el = field_el.child(
+                text(QUERY_PREVIEW_NOTE)
+                    .key(format!("query-inspector-preview-note-{column}"))
+                    .font(TextStyle::new(11.0, 430.0))
+                    .color(t.warning.fg)
+                    .wrap(),
+            );
+        }
+        fields = fields.child(field_el);
+    }
+    if visible == 0 {
+        fields = fields.child(
+            text("No columns match")
+                .font(TextStyle::new(12.0, 430.0))
+                .color(t.text_muted),
+        );
+    }
+    panel = panel.child(fields);
+    panel.child(
+        row()
+            .key("query-inspector-footer")
+            .w_full()
+            .padding(8.0)
+            .child(
+                text(QUERY_PREVIEW_NOTE)
+                    .font(TextStyle::new(10.0, 430.0))
+                    .color(t.text_faint)
+                    .wrap(),
+            ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use my_dbms_ffi::ProfileAccessMode;
+    use crate::grid::prepare_page_with_timestamps;
+    use crate::settings::TimestampDisplayMode;
+    use my_dbms_ffi::{
+        ColumnChunk, ColumnKind, ProfileAccessMode, TableColumnRecord, TablePageRecord,
+    };
     use rune::{Env, Ime, Runtime};
 
     #[test]
@@ -773,5 +1130,210 @@ mod tests {
         assert!(ROW_LIMITS
             .iter()
             .all(|limit| (1..=MAX_QUERY_ROWS).contains(limit)));
+    }
+
+    fn query_column(name: &str, data_type: &str) -> TableColumnRecord {
+        TableColumnRecord {
+            name: name.into(),
+            data_type: data_type.into(),
+            nullable: true,
+            column_key: String::new(),
+            is_auto_increment: false,
+        }
+    }
+
+    fn query_chunk(
+        kind: ColumnKind,
+        strings: Vec<String>,
+        ints: Vec<i64>,
+        truncated_bitmap: Vec<u8>,
+    ) -> ColumnChunk {
+        ColumnChunk {
+            kind,
+            null_bitmap: vec![],
+            int64_values: ints,
+            float64_values: vec![],
+            string_values: strings,
+            binary_values: vec![],
+            truncated_bitmap,
+        }
+    }
+
+    fn two_row_page() -> (Vec<TableColumnRecord>, Vec<ColumnChunk>) {
+        (
+            vec![query_column("id", "bigint"), query_column("note", "text")],
+            vec![
+                query_chunk(ColumnKind::SignedInteger, vec![], vec![7, 8], vec![]),
+                query_chunk(
+                    ColumnKind::Text,
+                    vec!["first".into(), "second".into()],
+                    vec![],
+                    vec![],
+                ),
+            ],
+        )
+    }
+
+    fn query_grid_at(
+        table_key: &str,
+        schema_generation: u64,
+        offset: u64,
+        columns: Vec<TableColumnRecord>,
+        chunks: Vec<ColumnChunk>,
+    ) -> GridState {
+        let column_count = chunks.len() as u32;
+        let row_count = chunks
+            .first()
+            .map(|chunk| chunk.int64_values.len().max(chunk.string_values.len()) as u32)
+            .unwrap_or(0);
+        let page = TablePageRecord {
+            columns: Some(columns),
+            column_chunks: chunks,
+            offset,
+            page_size: 25,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count,
+            column_count,
+            schema_generation,
+            effective_sort: None,
+        };
+        let prepared =
+            prepare_page_with_timestamps(table_key, &page, None, TimestampDisplayMode::Raw, 0)
+                .expect("fixture page is well formed");
+        let mut grid = GridState::default();
+        grid.install_page(prepared);
+        grid
+    }
+
+    fn grid_values(grid: &GridState) -> Vec<Vec<Option<String>>> {
+        (0..grid.row_count())
+            .map(|row| {
+                (0..grid.column_count())
+                    .map(|column| grid.raw_cell_value(row, column).map(str::to_owned))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[derive(Default)]
+    struct InspectorHost {
+        model: Option<QueryInspectorModel>,
+        filter: TextEdit,
+        grid: GridState,
+    }
+
+    impl QueryInspectorHost for InspectorHost {
+        fn query_inspector(&self) -> Option<&QueryInspectorModel> {
+            self.model.as_ref()
+        }
+        fn query_inspector_mut(&mut self) -> &mut Option<QueryInspectorModel> {
+            &mut self.model
+        }
+        fn query_inspector_filter(&self) -> &TextEdit {
+            &self.filter
+        }
+        fn query_inspector_filter_mut(&mut self) -> &mut TextEdit {
+            &mut self.filter
+        }
+        fn query_inspector_grid(&self) -> &GridState {
+            &self.grid
+        }
+    }
+
+    #[test]
+    fn query_inspector_projects_only_bounded_preview_values() {
+        let (columns, mut chunks) = two_row_page();
+        chunks[1].truncated_bitmap = vec![0b0000_0001];
+        let grid = query_grid_at("query:p:d:7", 3, 0, columns, chunks);
+        let model = capture_query_inspector(&grid, 0).expect("row 0 is in the bounded page");
+
+        assert_eq!(model.table_key, "query:p:d:7");
+        assert_eq!(model.schema_generation, Some(3));
+        assert_eq!(model.row_number(), 1);
+        assert_eq!(model.fields.len(), 2);
+        assert_eq!(model.fields[0].value.as_deref(), Some("7"));
+        assert_eq!(model.fields[0].copy_value(), "7");
+        assert!(!model.fields[0].truncated);
+
+        // The full value is never resolved: a truncated field copies exactly
+        // the bounded preview held in memory.
+        assert!(model.fields[1].truncated);
+        assert_eq!(model.fields[1].value.as_deref(), Some("first"));
+        assert_eq!(model.fields[1].copy_value(), "first");
+        assert_eq!(model.fields[1].rendered_value.as_deref(), Some("first …"));
+        assert!(capture_query_inspector(&grid, 99).is_none());
+    }
+
+    #[test]
+    fn query_inspector_field_copies_null_as_text_without_a_fetch() {
+        let field = QueryInspectorField {
+            column_name: "note".into(),
+            data_type: "text".into(),
+            value: None,
+            rendered_value: None,
+            truncated: false,
+            is_primary_key: false,
+            value_style: InspectorValueStyle::Plain,
+            mode_label: None,
+            secondary_text: None,
+            caption: None,
+        };
+        assert_eq!(field.copy_value(), "NULL");
+    }
+
+    #[test]
+    fn query_inspector_hook_and_navigation_never_mutate_the_grid() {
+        let (columns, chunks) = two_row_page();
+        let grid = query_grid_at("query:p:d:1", 1, 0, columns, chunks);
+        let before = grid_values(&grid);
+        let mut host = InspectorHost {
+            model: None,
+            filter: TextEdit::new(""),
+            grid,
+        };
+
+        inspect_query_row(&mut host, 1, &mut Tx::default());
+        assert_eq!(host.model.as_ref().unwrap().row_index, 1);
+        step_query_inspector(&mut host, 1);
+        assert_eq!(
+            host.model.as_ref().unwrap().row_index,
+            1,
+            "clamped to last row"
+        );
+        step_query_inspector(&mut host, -1);
+        assert_eq!(host.model.as_ref().unwrap().row_index, 0);
+        assert_eq!(grid_values(&host.grid), before);
+        assert_eq!(host.grid.table_key(), "query:p:d:1");
+        close_query_inspector(&mut host);
+        assert!(host.model.is_none());
+    }
+
+    #[test]
+    fn query_inspector_rejects_stale_and_other_context_rows() {
+        let (columns, chunks) = two_row_page();
+        let grid = query_grid_at("query:p:d:1", 1, 0, columns.clone(), chunks.clone());
+        let model = capture_query_inspector(&grid, 0).unwrap();
+        assert!(query_inspector_is_current(&model, &grid));
+
+        // A different query generation reuses the same columns but has a
+        // generation-scoped table key: this row belongs to another result.
+        let other_result = query_grid_at("query:p:d:2", 1, 0, columns.clone(), chunks.clone());
+        assert!(!query_inspector_is_current(&model, &other_result));
+
+        // A new schema generation in the same context invalidates the snapshot.
+        let new_schema = query_grid_at("query:p:d:1", 2, 0, columns.clone(), chunks.clone());
+        assert!(!query_inspector_is_current(&model, &new_schema));
+
+        // Same table key and schema, but a later page: row identity changed.
+        let later_page = query_grid_at("query:p:d:1", 1, 25, columns.clone(), chunks.clone());
+        assert!(!query_inspector_is_current(&model, &later_page));
+
+        // A browse grid holding identical rows is still a different context.
+        let browse_grid = query_grid_at("p/db/table", 1, 0, columns, chunks);
+        assert!(!query_inspector_is_current(&model, &browse_grid));
     }
 }

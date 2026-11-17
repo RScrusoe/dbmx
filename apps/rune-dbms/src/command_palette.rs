@@ -136,10 +136,24 @@ pub enum Destination {
     Table(Table),
     Database(Database),
     Connection(Profile),
-    LoadDatabaseCatalog { profile_id: String },
+    // why: the palette model does not currently emit these destinations, but
+    // navigation_host.rs handlers and command_palette_view.rs branches still
+    // consume them; keep them until the Swift-parity decision is made.
+    #[allow(dead_code)]
+    LoadDatabaseCatalog {
+        profile_id: String,
+    },
+    #[allow(dead_code)]
     LoadTableCatalog(Database),
-    Tab { context_id: String, title: String },
-    RecentDestination { table: Table, context_id: String },
+    #[allow(dead_code)]
+    Tab {
+        context_id: String,
+        title: String,
+    },
+    RecentDestination {
+        table: Table,
+        context_id: String,
+    },
     Action(Action),
 }
 
@@ -689,6 +703,36 @@ mod tests {
                 .map(|item| item.title.as_str())
                 .collect::<Vec<_>>(),
             ["first", "second"]
+        );
+    }
+
+    #[test]
+    fn rank_ties_break_by_natural_title_and_stay_stable_for_identical_titles() {
+        let mut tied = vec![
+            item("table_10", Some(5), Some(1)),
+            item("table_2", Some(5), Some(1)),
+            item("table_1", Some(5), Some(1)),
+            item("table_2", Some(5), Some(1)),
+        ];
+        // Identical search text gives every item the same score; identical
+        // recency/frequency then leave the natural title as the final tiebreak.
+        for (index, entry) in tied.iter_mut().enumerate() {
+            entry.search_text = Some("needle".into());
+            entry.id = format!("dup-{index}");
+        }
+        let ranked = Model.rank(&tied, "needle");
+        assert_eq!(
+            ranked
+                .items
+                .iter()
+                .map(|entry| (entry.title.as_str(), entry.id.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("table_1", "dup-2"),
+                ("table_2", "dup-1"),
+                ("table_2", "dup-3"),
+                ("table_10", "dup-0"),
+            ]
         );
     }
 }

@@ -3,6 +3,8 @@
 //! The Rust recorder clears itself when disabled. Keep the last bounded local
 //! snapshot across pause; turning capture off and Clear are privacy boundaries.
 use my_dbms_ffi::{DiagnosticsEventRecord, DiagnosticsSnapshotRecord, ExplorerEngine};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub const EVENT_LIMIT: usize = 2_000;
@@ -16,13 +18,52 @@ pub enum CaptureState {
     Paused,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Filter {
     pub text: String,
     pub operation: Option<String>,
     pub failures_only: bool,
     pub slow_only: bool,
     pub slow_threshold_us: u64,
+}
+
+impl Default for Filter {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            operation: None,
+            failures_only: false,
+            slow_only: false,
+            slow_threshold_us: 500_000,
+        }
+    }
+}
+
+/// Derived display text and lowercase search keys for one event, computed once
+/// at import time so timeline rendering and filtering never allocate per frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Cached {
+    sql_one_line: String,
+    duration: String,
+    context: String,
+    search: [String; 5],
+}
+
+impl Cached {
+    fn from_event(e: &Event) -> Self {
+        Self {
+            sql_one_line: e.sql.replace('\n', " "),
+            duration: duration_text(e.duration_us),
+            context: context_text(e),
+            search: [
+                e.operation.to_lowercase(),
+                e.database.as_deref().unwrap_or("").to_lowercase(),
+                e.table.as_deref().unwrap_or("").to_lowercase(),
+                e.sql.to_lowercase(),
+                e.error.as_deref().unwrap_or("").to_lowercase(),
+            ],
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,7 +104,10 @@ impl Event {
             explorer_reused: r.explorer_reused,
         }
     }
-    pub fn matches(&self, f: &Filter) -> bool {
+    /// Prepared matching: `q` is the trimmed query and `q_lower` its single
+    /// lowercase form. `cache` supplies precomputed lowercase search keys when
+    /// the event came through the importer; otherwise keys are derived here.
+    fn matches_prepared(&self, f: &Filter, q: &str, q_lower: &str, cache: Option<&Cached>) -> bool {
         if f.operation.as_ref().is_some_and(|x| x != &self.operation) {
             return false;
         }
@@ -73,17 +117,26 @@ impl Event {
         if f.slow_only && self.duration_us < f.slow_threshold_us {
             return false;
         }
-        let q = f.text.trim();
-        q.is_empty()
-            || [
-                self.operation.as_str(),
-                self.database.as_deref().unwrap_or(""),
-                self.table.as_deref().unwrap_or(""),
-                self.sql.as_str(),
-                self.error.as_deref().unwrap_or(""),
-            ]
-            .iter()
-            .any(|s| s.to_lowercase().contains(&q.to_lowercase()))
+        if q.is_empty() {
+            return true;
+        }
+        let fields: [Cow<'_, str>; 5] = match cache {
+            Some(c) => [
+                Cow::Borrowed(c.search[0].as_str()),
+                Cow::Borrowed(c.search[1].as_str()),
+                Cow::Borrowed(c.search[2].as_str()),
+                Cow::Borrowed(c.search[3].as_str()),
+                Cow::Borrowed(c.search[4].as_str()),
+            ],
+            None => [
+                Cow::Owned(self.operation.to_lowercase()),
+                Cow::Owned(self.database.as_deref().unwrap_or("").to_lowercase()),
+                Cow::Owned(self.table.as_deref().unwrap_or("").to_lowercase()),
+                Cow::Owned(self.sql.to_lowercase()),
+                Cow::Owned(self.error.as_deref().unwrap_or("").to_lowercase()),
+            ],
+        };
+        fields.iter().any(|s| s.contains(q_lower))
     }
 }
 fn bounded(mut s: String) -> String {
@@ -95,6 +148,24 @@ fn bounded(mut s: String) -> String {
         s.truncate(n);
     }
     s
+}
+
+pub(crate) fn duration_text(us: u64) -> String {
+    if us < 1000 {
+        format!("{us} μs")
+    } else if us < 1_000_000 {
+        format!("{:.1} ms", us as f64 / 1000.0)
+    } else {
+        format!("{:.2} s", us as f64 / 1_000_000.0)
+    }
+}
+
+pub(crate) fn context_text(e: &Event) -> String {
+    match (&e.database, &e.table) {
+        (Some(d), Some(t)) => format!("{d} · {t}"),
+        (Some(d), None) => d.clone(),
+        _ => "Database context unavailable".into(),
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -132,16 +203,45 @@ pub struct Model {
     pub visible: bool,
     pub loading: bool,
     pub error: Option<String>,
+    cache: HashMap<u64, Cached>,
 }
 impl Model {
     fn bump(&mut self) {
         self.generation = self.generation.wrapping_add(1);
     }
     pub fn filtered(&self) -> Vec<&Event> {
+        let q = self.filter.text.trim();
+        let q_lower = q.to_lowercase();
         self.events
             .iter()
-            .filter(|e| e.matches(&self.filter))
+            .filter(|e| e.matches_prepared(&self.filter, q, &q_lower, self.cache.get(&e.id)))
             .collect()
+    }
+
+    pub(crate) fn cached_sql_one_line<'a>(&'a self, e: &'a Event) -> Cow<'a, str> {
+        match self.cache.get(&e.id) {
+            Some(c) => Cow::Borrowed(c.sql_one_line.as_str()),
+            None => Cow::Owned(e.sql.replace('\n', " ")),
+        }
+    }
+
+    pub(crate) fn cached_duration<'a>(&'a self, e: &'a Event) -> Cow<'a, str> {
+        match self.cache.get(&e.id) {
+            Some(c) => Cow::Borrowed(c.duration.as_str()),
+            None => Cow::Owned(duration_text(e.duration_us)),
+        }
+    }
+
+    pub(crate) fn cached_context<'a>(&'a self, e: &'a Event) -> Cow<'a, str> {
+        match self.cache.get(&e.id) {
+            Some(c) => Cow::Borrowed(c.context.as_str()),
+            None => Cow::Owned(context_text(e)),
+        }
+    }
+
+    fn prune_cache(&mut self) {
+        let retained: HashSet<u64> = self.events.iter().map(|e| e.id).collect();
+        self.cache.retain(|id, _| retained.contains(id));
     }
     pub fn select(&mut self, id: Option<u64>) {
         self.selected = id.filter(|x| self.events.iter().any(|e| e.id == *x));
@@ -169,6 +269,7 @@ impl Model {
         self.bump();
         self.state = CaptureState::Off;
         self.events.clear();
+        self.cache.clear();
         self.selected = None;
         self.metrics = Metrics::default();
         self.reveal_parameters = false;
@@ -177,6 +278,7 @@ impl Model {
     pub fn clear_local(&mut self) {
         self.bump();
         self.events.clear();
+        self.cache.clear();
         self.selected = None;
         self.metrics = Metrics::default();
         self.reveal_parameters = false;
@@ -206,6 +308,9 @@ impl Model {
         // Engine's disabled snapshot is empty after pause. Never replace the
         // retained local trace with that empty snapshot.
         let mut incoming: Vec<Event> = s.events.into_iter().map(Event::from_record).collect();
+        for e in &incoming {
+            self.cache.insert(e.id, Cached::from_event(e));
+        }
         if self.state == CaptureState::Capturing {
             let mut merged = std::mem::take(&mut self.events);
             merged.append(&mut incoming);
@@ -217,6 +322,7 @@ impl Model {
             self.events = incoming.into_iter().rev().take(EVENT_LIMIT).collect();
             self.events.reverse();
         }
+        self.prune_cache();
         let x = s.stats;
         self.metrics.event_count = self.events.len() as u64;
         self.metrics.statements = x.statement_count;
@@ -264,24 +370,6 @@ impl Model {
             format!("{} bound parameter(s)", e.parameters.len())
         }
     }
-    pub fn confirmed_sql(&self, id: u64, confirmed: bool) -> Option<String> {
-        if !confirmed {
-            return None;
-        }
-        self.events
-            .iter()
-            .find(|e| e.id == id)
-            .map(|e| e.sql.clone())
-    }
-    pub fn confirmed_parameters(&self, id: u64, confirmed: bool) -> Option<String> {
-        if !confirmed || !self.reveal_parameters {
-            return None;
-        }
-        self.events
-            .iter()
-            .find(|e| e.id == id)
-            .map(|e| self.parameter_text(e))
-    }
 }
 
 pub trait Api: Send + Sync + 'static {
@@ -302,13 +390,6 @@ impl Api for FfiApi {
     }
 }
 
-/// Worker payload is tagged so the UI host can reject stale completions.
-pub fn request(
-    api: Arc<dyn Api>,
-    generation: u64,
-) -> std::thread::JoinHandle<(u64, DiagnosticsSnapshotRecord)> {
-    std::thread::spawn(move || (generation, api.snapshot(EVENT_LIMIT as u32)))
-}
 pub enum Action {
     StartAfterWarning,
     Stop,
@@ -317,66 +398,11 @@ pub enum Action {
     ClearAfterConfirmation,
     RevealAfterConfirmation,
     Hide,
-    CopySqlAfterConfirmation,
-    OpenLogs,
-    ChooseLogApp,
-    RevealLogFolder,
 }
 
-/// Map the Swift window's Cmd-Shift shortcuts without bypassing its dialogs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShortcutIntent {
-    TogglePause,
-    RequestClearConfirmation,
-}
-pub fn shortcut_intent(key: &str, command: bool, shift: bool) -> Option<ShortcutIntent> {
-    if !command || !shift {
-        return None;
-    }
-    match key.to_ascii_lowercase().as_str() {
-        "p" => Some(ShortcutIntent::TogglePause),
-        "k" => Some(ShortcutIntent::RequestClearConfirmation),
-        _ => None,
-    }
-}
 pub enum WorkerResult {
-    Done(Action),
+    Done,
     PausedSnapshot(DiagnosticsSnapshotRecord),
-}
-
-/// Execute recorder calls off the app thread. Pause takes a final snapshot
-/// before disabling because the engine intentionally clears its recorder on
-/// disable; the host applies that snapshot, then keeps it locally while paused.
-pub fn run_action(
-    api: Arc<dyn Api>,
-    generation: u64,
-    action: Action,
-) -> std::thread::JoinHandle<(u64, WorkerResult)> {
-    std::thread::spawn(move || {
-        (
-            generation,
-            match action {
-                Action::StartAfterWarning | Action::Resume => {
-                    api.set_enabled(true);
-                    WorkerResult::Done(action)
-                }
-                Action::Stop => {
-                    api.set_enabled(false);
-                    WorkerResult::Done(action)
-                }
-                Action::Pause => {
-                    let snapshot = api.snapshot(EVENT_LIMIT as u32);
-                    api.set_enabled(false);
-                    WorkerResult::PausedSnapshot(snapshot)
-                }
-                Action::ClearAfterConfirmation => {
-                    api.clear();
-                    WorkerResult::Done(action)
-                }
-                _ => WorkerResult::Done(action),
-            },
-        )
-    })
 }
 
 /// Apply only local lifecycle changes on the UI thread after confirmation.
@@ -393,16 +419,51 @@ pub fn apply_local(m: &mut Model, a: Action) {
             }
         }
         Action::Hide => m.reveal_parameters = false,
-        Action::CopySqlAfterConfirmation
-        | Action::OpenLogs
-        | Action::ChooseLogApp
-        | Action::RevealLogFolder => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_filter_defaults_to_500ms_threshold() {
+        assert_eq!(Filter::default().slow_threshold_us, 500_000);
+
+        fn event(id: u64, duration_us: u64) -> Event {
+            Event {
+                id,
+                timestamp_ms: 0,
+                operation: "query".into(),
+                database: None,
+                table: None,
+                sql: "select 1".into(),
+                parameters: vec![],
+                outcome: "Success".into(),
+                duration_us,
+                rows: None,
+                columns: None,
+                bytes: None,
+                error: None,
+                cache: None,
+                explorer_reused: None,
+            }
+        }
+
+        let mut m = Model::default();
+        m.events = vec![
+            event(1, 200_000),
+            event(2, 499_999),
+            event(3, 500_000),
+            event(4, 600_000),
+            event(5, 750_000),
+        ];
+        m.filter.slow_only = true;
+
+        let ids: Vec<u64> = m.filtered().iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![3, 4, 5]);
+    }
+
     #[test]
     fn lifecycle_bounds_filters_and_guards() {
         let mut m = Model::default();
@@ -456,146 +517,220 @@ mod tests {
         assert!(!m.should_poll());
     }
     #[test]
-    fn sql_and_parameters_need_confirmation() {
-        let mut m = Model::default();
-        m.start();
-        let e = Event {
-            id: 1,
-            timestamp_ms: 0,
-            operation: "query".into(),
-            database: None,
-            table: None,
-            sql: "select ?".into(),
-            parameters: vec!["secret".into()],
-            outcome: "Success".into(),
-            duration_us: 0,
-            rows: None,
-            columns: None,
-            bytes: None,
-            error: None,
-            cache: None,
-            explorer_reused: None,
-        };
-        m.events.push(e);
-        assert!(m.confirmed_sql(1, false).is_none());
-        assert!(m.confirmed_parameters(1, false).is_none());
-        assert_eq!(m.confirmed_sql(1, true).as_deref(), Some("select ?"));
-        assert_eq!(
-            m.confirmed_parameters(1, true).as_deref(),
-            Some("1: secret")
-        );
-        m.stop();
-        assert!(m.events.is_empty());
-    }
+    fn filtered_matches_legacy_behavior_for_mixed_events() {
+        use my_dbms_ffi::DiagnosticsEventOutcome as Outcome;
 
-    #[derive(Default)]
-    struct FakeApi(std::sync::Mutex<Vec<&'static str>>);
-    impl Api for FakeApi {
-        fn set_enabled(&self, on: bool) {
-            self.0.lock().unwrap().push(if on { "on" } else { "off" });
+        // Verbatim copy of the pre-optimization filter logic: it lowercases the
+        // query and every candidate field on each pass. Serves as the oracle.
+        fn legacy_matches(e: &Event, f: &Filter) -> bool {
+            if f.operation.as_ref().is_some_and(|x| x != &e.operation) {
+                return false;
+            }
+            if f.failures_only && e.outcome == "Success" {
+                return false;
+            }
+            if f.slow_only && e.duration_us < f.slow_threshold_us {
+                return false;
+            }
+            let q = f.text.trim();
+            q.is_empty()
+                || [
+                    e.operation.as_str(),
+                    e.database.as_deref().unwrap_or(""),
+                    e.table.as_deref().unwrap_or(""),
+                    e.sql.as_str(),
+                    e.error.as_deref().unwrap_or(""),
+                ]
+                .iter()
+                .any(|s| s.to_lowercase().contains(&q.to_lowercase()))
         }
-        fn snapshot(&self, _limit: u32) -> DiagnosticsSnapshotRecord {
-            self.0.lock().unwrap().push("snapshot");
-            empty_snapshot()
-        }
-        fn clear(&self) {
-            self.0.lock().unwrap().push("clear");
-        }
-    }
-    #[test]
-    fn ffi_calls_are_worker_actions_and_pause_snapshots_before_disable() {
-        let api = Arc::new(FakeApi::default());
-        let (generation, result) = run_action(api.clone(), 17, Action::Pause).join().unwrap();
-        assert_eq!(generation, 17);
-        assert!(matches!(result, WorkerResult::PausedSnapshot(_)));
-        assert_eq!(*api.0.lock().unwrap(), vec!["snapshot", "off"]);
-        let _ = run_action(api.clone(), 18, Action::ClearAfterConfirmation)
-            .join()
-            .unwrap();
-        assert_eq!(*api.0.lock().unwrap(), vec!["snapshot", "off", "clear"]);
-    }
-    #[derive(Default)]
-    struct FinalSnapshotApi(std::sync::Mutex<Vec<&'static str>>);
-    impl Api for FinalSnapshotApi {
-        fn set_enabled(&self, on: bool) {
-            self.0.lock().unwrap().push(if on { "on" } else { "off" });
-        }
-        fn snapshot(&self, _limit: u32) -> DiagnosticsSnapshotRecord {
-            self.0.lock().unwrap().push("snapshot");
-            let mut snapshot = empty_snapshot();
-            snapshot.stats.enabled = true;
-            snapshot.stats.event_count = 1;
-            snapshot.stats.statement_count = 1;
-            snapshot.stats.success_count = 1;
-            snapshot.events.push(DiagnosticsEventRecord {
-                sequence: 44,
-                timestamp_ms: 100,
-                operation: "Query rows".into(),
-                database: Some("tenant_alpha".into()),
-                table: Some("invoices".into()),
-                sql: Some("SELECT id FROM invoices WHERE id = ?".into()),
-                parameter_count: 1,
-                parameters: vec!["customer-9182".into()],
-                outcome: my_dbms_ffi::DiagnosticsEventOutcome::Success,
-                duration_us: 683_000,
-                rows: Some(1),
-                columns: Some(1),
-                bytes: Some(8),
-                error_kind: None,
+
+        fn record(
+            id: u64,
+            operation: &str,
+            database: Option<&str>,
+            table: Option<&str>,
+            sql: &str,
+            outcome: Outcome,
+            duration_us: u64,
+            error_kind: Option<&str>,
+        ) -> DiagnosticsEventRecord {
+            DiagnosticsEventRecord {
+                sequence: id,
+                timestamp_ms: 0,
+                operation: operation.into(),
+                database: database.map(str::to_string),
+                table: table.map(str::to_string),
+                sql: Some(sql.into()),
+                parameter_count: 0,
+                parameters: vec![],
+                outcome,
+                duration_us,
+                rows: None,
+                columns: None,
+                bytes: None,
+                error_kind: error_kind.map(str::to_string),
                 cache_state: None,
-                explorer_reused: Some(true),
-            });
-            snapshot
+                explorer_reused: None,
+            }
         }
-        fn clear(&self) {
-            self.0.lock().unwrap().push("clear");
+
+        let records = vec![
+            record(
+                1,
+                "execute_query",
+                Some("tenant_alpha"),
+                Some("orders"),
+                "SELECT id FROM ORDERS WHERE customer = ?",
+                Outcome::Success,
+                18_400,
+                None,
+            ),
+            record(
+                2,
+                "execute_query",
+                Some("tenant_beta"),
+                Some("invoices"),
+                "SELECT line\nFROM invoices WHERE total > ?",
+                Outcome::Error,
+                683_000,
+                Some("QueryFailed"),
+            ),
+            record(
+                3,
+                "fetch_rows",
+                Some("tenant_beta"),
+                None,
+                "FETCH 100 rows FROM invoices",
+                Outcome::Success,
+                5_000,
+                None,
+            ),
+            record(
+                4,
+                "execute_query",
+                None,
+                None,
+                "(engine signal) connection TIMED OUT",
+                Outcome::Timeout,
+                900_000,
+                Some("Timeout"),
+            ),
+            record(
+                5,
+                "update_rows",
+                Some("tenant_alpha"),
+                Some("orders"),
+                "UPDATE ORDERS SET status = ? WHERE id = ?",
+                Outcome::Success,
+                25_000,
+                None,
+            ),
+            record(
+                6,
+                "execute_query",
+                Some("tenant_beta"),
+                Some("invoices"),
+                "select id from invoices where flag = true",
+                Outcome::Error,
+                12_000,
+                Some("Deadlock"),
+            ),
+        ];
+        let events: Vec<Event> = records
+            .iter()
+            .map(|r| Event::from_record(r.clone()))
+            .collect();
+        let filters = [
+            Filter {
+                text: "orders".into(),
+                ..Default::default()
+            },
+            Filter {
+                text: "line\nFROM".into(),
+                ..Default::default()
+            },
+            Filter {
+                operation: Some("execute_query".into()),
+                ..Default::default()
+            },
+            Filter {
+                failures_only: true,
+                ..Default::default()
+            },
+            Filter {
+                text: "invoice".into(),
+                operation: Some("execute_query".into()),
+                failures_only: true,
+                ..Default::default()
+            },
+            Filter {
+                text: "  TIMEOUT  ".into(),
+                failures_only: true,
+                ..Default::default()
+            },
+            Filter {
+                text: String::new(),
+                ..Default::default()
+            },
+            Filter {
+                text: "tenant_beta\n".into(),
+                ..Default::default()
+            },
+            Filter {
+                text: "missing".into(),
+                ..Default::default()
+            },
+        ];
+
+        // Events injected directly (no import-time cache) must match the old
+        // behavior through the on-the-fly fallback.
+        let mut injected = Model::default();
+        injected.events = events.clone();
+        for (i, f) in filters.iter().enumerate() {
+            injected.filter = f.clone();
+            let actual: Vec<u64> = injected.filtered().into_iter().map(|e| e.id).collect();
+            let expected: Vec<u64> = events
+                .iter()
+                .filter(|e| legacy_matches(e, f))
+                .map(|e| e.id)
+                .collect();
+            assert_eq!(actual, expected, "injected filter #{i}: {f:?}");
+        }
+
+        // Events that came through the importer use precomputed lowercase keys
+        // and must produce the same result as before.
+        let mut imported = Model::default();
+        imported.start();
+        imported.visible = true;
+        let generation = imported.generation;
+        let mut snapshot = empty_snapshot();
+        snapshot.events = records;
+        imported.apply(generation, snapshot);
+        assert_eq!(
+            imported.cache.len(),
+            events.len(),
+            "importer precomputes a cache entry per event"
+        );
+        for e in &imported.events {
+            let c = &imported.cache[&e.id];
+            assert_eq!(c.sql_one_line, e.sql.replace('\n', " "));
+            assert_eq!(c.duration, duration_text(e.duration_us));
+            assert_eq!(c.context, context_text(e));
+        }
+        for (i, f) in filters.iter().enumerate() {
+            imported.filter = f.clone();
+            let actual: Vec<u64> = imported.filtered().into_iter().map(|e| e.id).collect();
+            let expected: Vec<u64> = imported
+                .events
+                .iter()
+                .filter(|e| legacy_matches(e, f))
+                .map(|e| e.id)
+                .collect();
+            assert_eq!(actual, expected, "imported filter #{i}: {f:?}");
         }
     }
-    #[test]
-    fn pause_keeps_the_workers_final_snapshot_after_the_recorder_is_disabled() {
-        let api = Arc::new(FinalSnapshotApi::default());
-        let mut model = Model::default();
-        model.start();
-        model.visible = true;
-        let requested_generation = model.generation;
 
-        let (generation, result) = run_action(api.clone(), requested_generation, Action::Pause)
-            .join()
-            .unwrap();
-        let WorkerResult::PausedSnapshot(final_snapshot) = result else {
-            panic!("pause must return its final recorder snapshot");
-        };
-        assert_eq!(generation, requested_generation);
-        assert_eq!(*api.0.lock().unwrap(), vec!["snapshot", "off"]);
-
-        model.apply(generation, final_snapshot);
-        assert_eq!(model.events.len(), 1);
-        assert_eq!(model.events[0].id, 44);
-        model.select(Some(44));
-        apply_local(&mut model, Action::Pause);
-        assert_eq!(model.state, CaptureState::Paused);
-        assert_eq!(model.events.len(), 1);
-        assert_eq!(model.selected, Some(44));
-
-        // A subsequent empty, disabled-recorder result cannot erase the final
-        // local snapshot or overwrite the paused selection.
-        model.apply(generation, empty_snapshot());
-        assert_eq!(model.events.len(), 1);
-        assert_eq!(model.selected, Some(44));
-    }
-    #[test]
-    fn swift_keyboard_shortcuts_keep_pause_and_clear_confirmations_explicit() {
-        assert_eq!(
-            shortcut_intent("p", true, true),
-            Some(ShortcutIntent::TogglePause)
-        );
-        assert_eq!(
-            shortcut_intent("k", true, true),
-            Some(ShortcutIntent::RequestClearConfirmation)
-        );
-        assert_eq!(shortcut_intent("k", true, false), None);
-        assert_eq!(shortcut_intent("x", true, true), None);
-    }
     fn empty_snapshot() -> DiagnosticsSnapshotRecord {
         use my_dbms_ffi::DiagnosticsStatsRecord as S;
         DiagnosticsSnapshotRecord {

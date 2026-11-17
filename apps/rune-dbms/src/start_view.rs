@@ -605,6 +605,7 @@ fn table_sidebar_row(s: &State, name: &str, k: &rune_kit::Kit) -> El {
         })
         .build(k)
         .key(name.to_owned())
+        .help("⌘-click to open in a new tab")
         .on_secondary_press(move |state: &mut State, press, tx| {
             let Some(target) = table_sidebar_host::target(state, &context_target) else {
                 return;

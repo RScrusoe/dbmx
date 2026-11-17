@@ -8,12 +8,30 @@
 //! copied only from the current bounded page; this module does not fetch or edit.
 
 use super::GridState;
+use crate::timestamp_formatter::TimestampKind;
+use my_dbms_ffi::ColumnKind;
 
 #[path = "inspector_value_host.rs"]
 pub mod value_host;
 
 #[path = "inspector_json.rs"]
 pub mod json;
+
+/// Kind-aware presentation hint for an inspector value. Mirrors Swift's
+/// `RowDetailFieldTint` (boolean polarity) plus its monospaced-digit rule for
+/// numeric columns. Derived from the column's typed `ColumnKind`, never from
+/// display text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum InspectorValueStyle {
+    #[default]
+    Plain,
+    /// Boolean true: render the positive tint dot.
+    BooleanTrue,
+    /// Boolean false: render the negative tint dot.
+    BooleanFalse,
+    /// Numeric value: render with monospaced digits, no tint dot.
+    Numeric,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InspectorCell {
@@ -24,6 +42,21 @@ pub struct InspectorCell {
     /// Timestamp-aware text for presentation. Copy uses `value` above.
     pub rendered_value: Option<String>,
     pub truncated: bool,
+    /// True when the column's `information_schema.column_key` is `"PRI"`.
+    pub is_primary_key: bool,
+    /// Boolean tint polarity or numeric monospaced-digit hint.
+    pub value_style: InspectorValueStyle,
+    /// Display-mode label (`UTC`, `Local`, `Relative`) for a rewritten datetime.
+    /// `None` for non-datetime columns or values that were not rewritten.
+    pub mode_label: Option<String>,
+    /// Canonical raw value shown under a rewritten datetime as the "DB" line.
+    /// `None` when the raw value equals the rendered value or the cell is NULL.
+    pub secondary_text: Option<String>,
+    /// Parsed JSON tree computed once in [`inspect_row`] so hosts avoid reparsing
+    /// on every view rebuild. Use [`InspectorCell::json_tree`] for a fresh parse.
+    pub cached_json_tree: Option<json::JsonValue>,
+    /// Character-count caption computed once in [`inspect_row`].
+    pub cached_caption: Option<String>,
 }
 
 impl InspectorCell {
@@ -41,6 +74,66 @@ impl InspectorCell {
             .as_deref()
             .and_then(|value| json::character_count_caption(value, self.truncated))
     }
+
+    /// Rebuild derived presentation caches after a test or caller mutates the
+    /// raw value. Production builds cells through `inspect_row`, which already
+    /// computes both caches once.
+    pub fn refresh_caches(&mut self) {
+        self.cached_json_tree = self.json_tree();
+        self.cached_caption = self.caption();
+    }
+}
+
+/// Resolve the boolean/number presentation hint from the typed column kind.
+fn value_style(kind: ColumnKind, value: Option<&str>) -> InspectorValueStyle {
+    match kind {
+        ColumnKind::Boolean => match value {
+            Some("1") => InspectorValueStyle::BooleanTrue,
+            Some("0") => InspectorValueStyle::BooleanFalse,
+            _ => InspectorValueStyle::Plain,
+        },
+        ColumnKind::SignedInteger
+        | ColumnKind::UnsignedInteger
+        | ColumnKind::FloatingPoint
+        | ColumnKind::Decimal => InspectorValueStyle::Numeric,
+        _ => InspectorValueStyle::Plain,
+    }
+}
+
+/// Return the canonical raw line and mode label for a datetime whose display
+/// mode rewrote its text, matching Swift's `secondaryText` / `timestampModeLabel`.
+fn timestamp_presentation(
+    data_type: &str,
+    value: Option<&str>,
+    rendered: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    if TimestampKind::from_mysql_type(data_type).is_none() {
+        return (None, None);
+    }
+    let (raw, rendered) = match (value, rendered) {
+        (Some(raw), Some(rendered)) if raw != rendered => (raw, rendered),
+        _ => return (None, None),
+    };
+    (Some(raw.to_owned()), Some(infer_mode_label(rendered)))
+}
+
+/// Best-effort label derived from the shape of the rewritten text. The grid
+/// projection does not retain the effective per-column display mode, so infer
+/// it from the formatter's stable output instead of guessing from settings.
+fn infer_mode_label(rendered: &str) -> String {
+    if rendered.starts_with("in ") || rendered.ends_with(" ago") {
+        "Relative".to_owned()
+    } else if rendered.ends_with('Z') {
+        "UTC".to_owned()
+    } else if rendered
+        .rsplit_once('T')
+        .and_then(|(_, time)| time.rfind(|c| c == '+' || c == '-'))
+        .is_some()
+    {
+        "Local".to_owned()
+    } else {
+        "Display".to_owned()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,14 +150,35 @@ pub fn inspect_row(grid: &GridState, row_index: usize) -> Option<InspectorRow> {
     let cells = columns
         .into_iter()
         .enumerate()
-        .map(|(column, metadata)| InspectorCell {
-            column_name: metadata.name,
-            data_type: metadata.data_type,
-            value: grid.raw_cell_value(row_index, column).map(str::to_owned),
-            rendered_value: grid
+        .map(|(column, metadata)| {
+            let value = grid.raw_cell_value(row_index, column).map(str::to_owned);
+            let rendered_value = grid
                 .display_cell_value(row_index, column)
-                .map(str::to_owned),
-            truncated: grid.cell_is_truncated(row_index, column),
+                .map(str::to_owned);
+            let is_primary_key = metadata.column_key == "PRI";
+            let value_style = value_style(grid.columns[column].kind, value.as_deref());
+            let (secondary_text, mode_label) = timestamp_presentation(
+                &metadata.data_type,
+                value.as_deref(),
+                rendered_value.as_deref(),
+            );
+            let truncated = grid.cell_is_truncated(row_index, column);
+            let mut cell = InspectorCell {
+                column_name: metadata.name,
+                data_type: metadata.data_type,
+                value,
+                rendered_value,
+                truncated,
+                is_primary_key,
+                value_style,
+                mode_label,
+                secondary_text,
+                cached_json_tree: None,
+                cached_caption: None,
+            };
+            cell.cached_json_tree = cell.json_tree();
+            cell.cached_caption = cell.caption();
+            cell
         })
         .collect();
     Some(InspectorRow {
@@ -77,15 +191,27 @@ pub fn inspect_row(grid: &GridState, row_index: usize) -> Option<InspectorRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grid::prepare_page_with_timestamps;
+    use crate::settings::TimestampDisplayMode;
+    use my_dbms_ffi::{ColumnChunk, TableColumnRecord, TablePageRecord};
 
     fn cell(value: Option<&str>) -> InspectorCell {
-        InspectorCell {
+        let mut cell = InspectorCell {
             column_name: "payload".into(),
             data_type: "JSON".into(),
             value: value.map(str::to_owned),
             rendered_value: None,
             truncated: false,
-        }
+            is_primary_key: false,
+            value_style: InspectorValueStyle::Plain,
+            mode_label: None,
+            secondary_text: None,
+            cached_json_tree: None,
+            cached_caption: None,
+        };
+        cell.cached_json_tree = cell.json_tree();
+        cell.cached_caption = cell.caption();
+        cell
     }
 
     #[test]
@@ -107,5 +233,184 @@ mod tests {
             cell(Some(value.as_str())).caption().as_deref(),
             Some("241 characters")
         );
+    }
+
+    #[test]
+    fn cached_json_tree_and_caption_match_fresh_computation() {
+        let grid = grid_from(
+            vec![column("payload", "JSON", ""), column("note", "text", "")],
+            vec![
+                chunk(ColumnKind::Text, vec![], vec![r#"{"b":2,"a":1}"#.into()]),
+                chunk(ColumnKind::Text, vec![], vec!["🌍".repeat(241)]),
+            ],
+            1,
+            TimestampDisplayMode::Raw,
+        );
+        let row = inspect_row(&grid, 0).unwrap();
+
+        let json_cell = &row.cells[0];
+        assert!(json_cell.cached_json_tree.is_some());
+        assert_eq!(json_cell.cached_json_tree, json_cell.json_tree());
+        assert_eq!(json_cell.cached_caption, json_cell.caption());
+
+        let long_cell = &row.cells[1];
+        assert_eq!(long_cell.cached_caption.as_deref(), Some("241 characters"));
+        assert_eq!(long_cell.cached_json_tree, long_cell.json_tree());
+        assert_eq!(long_cell.cached_caption, long_cell.caption());
+    }
+
+    fn column(name: &str, data_type: &str, key: &str) -> TableColumnRecord {
+        TableColumnRecord {
+            name: name.into(),
+            data_type: data_type.into(),
+            nullable: true,
+            column_key: key.into(),
+            is_auto_increment: false,
+        }
+    }
+
+    fn chunk(kind: ColumnKind, ints: Vec<i64>, strings: Vec<String>) -> ColumnChunk {
+        ColumnChunk {
+            kind,
+            null_bitmap: vec![],
+            int64_values: ints,
+            float64_values: vec![],
+            string_values: strings,
+            binary_values: vec![],
+            truncated_bitmap: vec![],
+        }
+    }
+
+    fn grid_from(
+        columns: Vec<TableColumnRecord>,
+        chunks: Vec<ColumnChunk>,
+        row_count: u32,
+        mode: TimestampDisplayMode,
+    ) -> GridState {
+        let column_count = chunks.len() as u32;
+        let page = TablePageRecord {
+            columns: Some(columns),
+            column_chunks: chunks,
+            offset: 0,
+            page_size: 25,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count,
+            column_count,
+            schema_generation: 1,
+            effective_sort: None,
+        };
+        let prepared =
+            prepare_page_with_timestamps("profile/db/table", &page, None, mode, 0).unwrap();
+        let mut grid = GridState::default();
+        grid.install_page(prepared);
+        grid
+    }
+
+    #[test]
+    fn pk_flag_follows_column_key() {
+        let grid = grid_from(
+            vec![column("id", "bigint", "PRI"), column("note", "text", "")],
+            vec![
+                chunk(ColumnKind::SignedInteger, vec![1], vec![]),
+                chunk(ColumnKind::Text, vec![], vec!["hello".into()]),
+            ],
+            1,
+            TimestampDisplayMode::Raw,
+        );
+        let row = inspect_row(&grid, 0).unwrap();
+        assert!(row.cells[0].is_primary_key);
+        assert!(!row.cells[1].is_primary_key);
+    }
+
+    #[test]
+    fn boolean_and_number_value_style_is_set() {
+        let grid = grid_from(
+            vec![
+                column("yes", "tinyint(1)", ""),
+                column("no", "tinyint(1)", ""),
+                column("count", "bigint", ""),
+                column("price", "decimal(10,2)", ""),
+                column("note", "varchar(20)", ""),
+            ],
+            vec![
+                chunk(ColumnKind::Boolean, vec![1], vec![]),
+                chunk(ColumnKind::Boolean, vec![0], vec![]),
+                chunk(ColumnKind::SignedInteger, vec![42], vec![]),
+                chunk(ColumnKind::Decimal, vec![], vec!["9.99".into()]),
+                chunk(ColumnKind::Text, vec![], vec!["hi".into()]),
+            ],
+            1,
+            TimestampDisplayMode::Raw,
+        );
+        let row = inspect_row(&grid, 0).unwrap();
+        assert_eq!(row.cells[0].value_style, InspectorValueStyle::BooleanTrue);
+        assert_eq!(row.cells[1].value_style, InspectorValueStyle::BooleanFalse);
+        assert_eq!(row.cells[2].value_style, InspectorValueStyle::Numeric);
+        assert_eq!(row.cells[3].value_style, InspectorValueStyle::Numeric);
+        assert_eq!(row.cells[4].value_style, InspectorValueStyle::Plain);
+    }
+
+    #[test]
+    fn secondary_raw_line_only_for_rewritten_datetimes() {
+        let rewritten = grid_from(
+            vec![column("created", "datetime", "")],
+            vec![chunk(
+                ColumnKind::DateTime,
+                vec![],
+                vec!["2024-01-02 03:04:05".into()],
+            )],
+            1,
+            TimestampDisplayMode::Utc,
+        );
+        let cell = &inspect_row(&rewritten, 0).unwrap().cells[0];
+        assert_eq!(cell.rendered_value.as_deref(), Some("2024-01-02T03:04:05Z"));
+        assert_eq!(cell.secondary_text.as_deref(), Some("2024-01-02 03:04:05"));
+
+        let unrewritten = grid_from(
+            vec![column("created", "datetime", "")],
+            vec![chunk(
+                ColumnKind::DateTime,
+                vec![],
+                vec!["2024-01-02 03:04:05".into()],
+            )],
+            1,
+            TimestampDisplayMode::Raw,
+        );
+        let cell = &inspect_row(&unrewritten, 0).unwrap().cells[0];
+        assert_eq!(cell.rendered_value.as_deref(), Some("2024-01-02 03:04:05"));
+        assert!(cell.secondary_text.is_none());
+
+        // A non-datetime column whose text differs from raw still has no DB line.
+        assert_eq!(
+            timestamp_presentation("text", Some("raw"), Some("raw …")),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn mode_label_only_for_datetime_columns() {
+        let grid = grid_from(
+            vec![
+                column("created", "datetime", ""),
+                column("amount", "bigint", ""),
+            ],
+            vec![
+                chunk(
+                    ColumnKind::DateTime,
+                    vec![],
+                    vec!["2024-01-02 03:04:05".into()],
+                ),
+                chunk(ColumnKind::SignedInteger, vec![42], vec![]),
+            ],
+            1,
+            TimestampDisplayMode::Utc,
+        );
+        let row = inspect_row(&grid, 0).unwrap();
+        assert_eq!(row.cells[0].mode_label.as_deref(), Some("UTC"));
+        assert!(row.cells[1].mode_label.is_none());
     }
 }

@@ -1203,6 +1203,62 @@ mod tests {
     }
 
     #[test]
+    fn mounted_palette_tab_keeps_palette_open_and_chains_selection() {
+        use rune::{Env, Key, KeyEvent, Runtime};
+        use rune_kit::Kit;
+
+        let mut state = State::default();
+        super::super::fixture_null_scratchpad_scene(&mut state);
+        state.profile = Some("fixture-profile".into());
+        state.databases = vec!["other_database".into()];
+        show_palette(&mut state);
+
+        // Drive the real host into the layer whose selection assigns
+        // `palette_open = keep_open` (Destination::Database in Layer::Databases).
+        state.palette_layer = Layer::Databases;
+        state.palette_ui.query.replace_text("db:");
+        rerank(&mut state);
+        assert_eq!(state.palette_layer, Layer::Databases);
+        assert_eq!(
+            state.palette_results.items[0].title, "other_database",
+            "the database destination must be highlighted first"
+        );
+
+        let mut runtime = Runtime::new(
+            state,
+            |host, cx| crate::command_palette_view::view(host, cx, &Kit::neutral(true)),
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        runtime.key(KeyEvent {
+            key: Key::Tab,
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+
+        assert!(
+            runtime.state.palette_open,
+            "Tab (keep_open) must leave the palette open through the real host"
+        );
+        assert_eq!(
+            runtime.state.database.as_deref(),
+            Some("other_database"),
+            "Tab must chain the highlighted database selection through the real host"
+        );
+
+        runtime.key(KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            !runtime.state.palette_open,
+            "the chained Enter selection (keep_open = false) must dismiss the palette"
+        );
+    }
+
+    #[test]
     fn inspector_add_captures_resolved_raw_json_and_distinguishes_nulls() {
         for (value, is_null, expected) in [
             (

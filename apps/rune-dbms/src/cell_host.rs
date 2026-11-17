@@ -109,10 +109,39 @@ pub(crate) fn open(s: &mut State, row: usize, column: usize) {
         access,
     )
     .ok();
+    if let Some(model) = s.cell_editor.as_mut() {
+        model.timestamp_preview = timestamp_preview_for_column(&s.grid, column);
+    }
     if let Some(request) = s.cell_editor.as_mut().and_then(prepare_open_read) {
         s.dispatch_cell_read(request);
     }
     queue_open_copy(s.cell_editor_session);
+}
+
+/// Build the interpreted-local preview renderer for a datetime column. The
+/// closure captures only the bounded column kind; it reads the cached system
+/// zone lazily so the view can call it on Rune's thread without worker access.
+fn timestamp_preview_for_column(
+    grid: &crate::grid::GridState,
+    column: usize,
+) -> Option<TimestampPreview> {
+    let kind = grid.column_metadata().get(column).and_then(|metadata| {
+        timestamp_formatter::TimestampKind::from_mysql_type(&metadata.data_type)
+    })?;
+    Some(Box::new(move |raw| {
+        let zone = timestamp_host::cached_local_zone()
+            .cloned()
+            .or_else(timestamp_host::system_local_zone)?;
+        let rendered = timestamp_formatter::render(
+            raw,
+            kind,
+            timestamp_formatter::Interpretation::default(),
+            timestamp_formatter::DisplayMode::Local,
+            Some(&zone),
+            timestamp_host::now_unix_seconds(),
+        );
+        (rendered != raw).then_some(rendered)
+    }))
 }
 
 /// Runs once at modal installation, never during rendering. Complete snapshots
@@ -214,6 +243,30 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("primary key"));
+    }
+
+    #[test]
+    fn timestamp_preview_is_attached_only_for_datetime_columns() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        assert!(timestamp_preview_for_column(&state.grid, 3).is_some());
+        assert!(timestamp_preview_for_column(&state.grid, 4).is_none());
+        assert!(timestamp_preview_for_column(&state.grid, 99).is_none());
+
+        open(&mut state, 0, 3);
+        assert!(state
+            .cell_editor
+            .as_ref()
+            .unwrap()
+            .timestamp_preview
+            .is_some());
+        open(&mut state, 0, 4);
+        assert!(state
+            .cell_editor
+            .as_ref()
+            .unwrap()
+            .timestamp_preview
+            .is_none());
     }
 
     #[test]

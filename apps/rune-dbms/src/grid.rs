@@ -30,7 +30,7 @@
 
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -88,12 +88,17 @@ pub struct GridState {
     pending_cell_activation: Option<(usize, usize)>,
     find_query: String,
     find_matches: Vec<grid_find::GridFindMatch>,
+    find_hit_set: HashSet<(usize, usize)>,
+    /// Source page index for each visible row. Rebuilt when find or local sort
+    /// state changes, then read in O(1) for every cell on every frame.
+    visible_to_source: Vec<usize>,
     find_current: usize,
     table: TableState,
     local_order: Option<Vec<usize>>,
     local_sort_enabled: bool,
     database_sort: Option<(String, SortDir)>,
     diff: Option<Arc<SnapshotDiff>>,
+    diff_added_rows: HashSet<usize>,
     header_menu: Option<(usize, (f32, f32))>,
     menu_origin: (f32, f32),
     selected_columns: std::collections::BTreeSet<usize>,
@@ -304,6 +309,7 @@ impl GridState {
         self.rows = prepared.rows;
         self.local_order = None;
         self.diff = None;
+        self.diff_added_rows.clear();
         self.hovered_cell = None;
         self.pending_cell_activation = None;
         self.header_menu = None;
@@ -311,6 +317,7 @@ impl GridState {
         self.find_query.clear();
         self.find_matches.clear();
         self.find_current = 0;
+        self.refresh_find_indexes();
         if let Some((name, direction)) = prepared.effective_sort {
             self.database_sort = Some((name.clone(), direction));
             if let Some(column) = self.columns.iter().find(|column| column.name == name) {
@@ -369,6 +376,10 @@ impl GridState {
     }
 
     pub fn install_diff(&mut self, diff: Option<Arc<SnapshotDiff>>) {
+        self.diff_added_rows = diff
+            .as_ref()
+            .map(|diff| diff.added_rows.iter().copied().collect())
+            .unwrap_or_default();
         self.diff = diff;
     }
 
@@ -378,6 +389,7 @@ impl GridState {
 
     pub fn reset_diff(&mut self) {
         self.diff = None;
+        self.diff_added_rows.clear();
     }
 
     pub fn apply_local_sort(&mut self, column_name: &str, direction: SortDir) -> bool {
@@ -461,20 +473,49 @@ impl GridState {
     }
 
     fn reorder_find_matches(&mut self) {
-        let Some(order) = &self.local_order else {
-            self.find_matches.sort_by_key(|hit| hit.row);
-            self.find_current = 0;
-            return;
-        };
-        let mut rank = vec![usize::MAX; self.rows.len()];
-        for (position, source) in order.iter().copied().enumerate() {
-            if let Some(slot) = rank.get_mut(source) {
-                *slot = position;
+        if let Some(order) = &self.local_order {
+            let mut rank = vec![usize::MAX; self.rows.len()];
+            for (position, source) in order.iter().copied().enumerate() {
+                if let Some(slot) = rank.get_mut(source) {
+                    *slot = position;
+                }
             }
+            self.find_matches
+                .sort_by_key(|hit| rank.get(hit.row).copied().unwrap_or(usize::MAX));
+        } else {
+            self.find_matches.sort_by_key(|hit| hit.row);
         }
-        self.find_matches
-            .sort_by_key(|hit| rank.get(hit.row).copied().unwrap_or(usize::MAX));
         self.find_current = 0;
+        self.refresh_find_indexes();
+    }
+
+    /// Rebuild both bounded find indexes after a find/sort mutation. The
+    /// visible mapping mirrors the former on-demand derivation: a local sort
+    /// supplies the order and find keeps only rows with at least one hit.
+    fn refresh_find_indexes(&mut self) {
+        self.find_hit_set = self
+            .find_matches
+            .iter()
+            .map(|hit| (hit.row, hit.column))
+            .collect();
+        self.visible_to_source = if self.find_query.is_empty() {
+            self.local_order
+                .clone()
+                .unwrap_or_else(|| (0..self.rows.len()).collect())
+        } else if let Some(order) = &self.local_order {
+            let hit_rows = self
+                .find_matches
+                .iter()
+                .map(|hit| hit.row)
+                .collect::<HashSet<_>>();
+            order
+                .iter()
+                .copied()
+                .filter(|source| hit_rows.contains(source))
+                .collect()
+        } else {
+            grid_find::visible_source_indices(&self.find_matches)
+        };
     }
 
     pub fn set_find_query(&mut self, query: String) {
@@ -483,12 +524,8 @@ impl GridState {
             return;
         }
         self.find_query = trimmed.to_owned();
-        self.find_matches = grid_find::matches(
-            &self
-                .rows
-                .iter()
-                .map(|row| row.values.clone())
-                .collect::<Vec<_>>(),
+        self.find_matches = grid_find::matches_rows(
+            self.rows.iter().map(|row| row.values.as_slice()),
             &self.find_query,
         );
         self.find_current = 0;
@@ -502,9 +539,7 @@ impl GridState {
         self.find_matches.len()
     }
     pub fn find_hit(&self, row: usize, column: usize) -> bool {
-        self.find_matches
-            .iter()
-            .any(|hit| hit.row == row && hit.column == column)
+        self.find_hit_set.contains(&(row, column))
     }
     pub fn remember_hovered_cell_for_row(&mut self, row: usize) {
         let hovered = self
@@ -543,23 +578,12 @@ impl GridState {
         }
     }
     fn visible_source_row(&self, visible: usize) -> Option<usize> {
-        if self.find_query.is_empty() {
-            return self
-                .local_order
-                .as_ref()
-                .and_then(|order| order.get(visible).copied())
-                .or_else(|| (visible < self.rows.len()).then_some(visible));
-        }
-        if let Some(order) = &self.local_order {
-            return order
-                .iter()
-                .copied()
-                .filter(|source| self.find_matches.iter().any(|hit| hit.row == *source))
-                .nth(visible);
-        }
-        grid_find::visible_source_indices(&self.find_matches)
-            .get(visible)
-            .copied()
+        self.visible_to_source.get(visible).copied().or_else(|| {
+            // A retained page can gain rows without a find/sort change; those
+            // rows keep the identity mapping derived at install time.
+            (self.find_query.is_empty() && self.local_order.is_none() && visible < self.rows.len())
+                .then_some(visible)
+        })
     }
 
     pub fn column_count(&self) -> usize {
@@ -695,15 +719,12 @@ impl GridState {
         for (row, values) in self.rows.iter_mut().zip(values) {
             row.values = values;
         }
-        self.find_matches = grid_find::matches(
-            &self
-                .rows
-                .iter()
-                .map(|row| row.values.clone())
-                .collect::<Vec<_>>(),
+        self.find_matches = grid_find::matches_rows(
+            self.rows.iter().map(|row| row.values.as_slice()),
             &self.find_query,
         );
         self.find_current = 0;
+        self.refresh_find_indexes();
         true
     }
 
@@ -935,10 +956,17 @@ pub fn prepare_page_with_timestamps(
         .enumerate()
         .filter_map(|(index, column)| column.primary_key.then_some(index))
         .collect::<Vec<_>>();
+    // Columnar values are indexed by non-null slot; computing those slots once
+    // per chunk avoids rescanning the null bitmap for every row and column.
+    let row_to_slot: Vec<Vec<usize>> = page
+        .column_chunks
+        .iter()
+        .map(|chunk| row_to_slots(chunk, row_count))
+        .collect();
     let mut rows: Vec<GridRow> = (0..row_count)
         .map(|row| {
             let decoded = (0..columns.len())
-                .map(|column| decode_page_cell(page, column, row))
+                .map(|column| decode_page_cell(page, column, row, &row_to_slot[column]))
                 .collect::<Vec<_>>();
             let values = decoded
                 .iter()
@@ -958,7 +986,7 @@ pub fn prepare_page_with_timestamps(
             let raw_values = decoded.iter().map(|(raw, _)| raw.clone()).collect();
             let truncated = decoded.iter().map(|(_, truncated)| *truncated).collect();
             let nulls = decoded.iter().map(|(raw, _)| raw.is_none()).collect();
-            let id = row_identity(&table_key, page, row, &primary_keys, &columns);
+            let id = row_identity(&table_key, page, row, &primary_keys, &columns, &row_to_slot);
             GridRow {
                 id,
                 values,
@@ -1195,11 +1223,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                         column: column_index,
                     })
             });
-            let added = state
-                .grid_state()
-                .diff
-                .as_ref()
-                .is_some_and(|diff| diff.added_rows.contains(&source_row));
+            let added = state.grid_state().diff_added_rows.contains(&source_row);
             if on_cell_open.is_some() || on_cell_intent.is_some() {
                 let Some(column) = state
                     .grid_state()
@@ -1239,20 +1263,14 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                     });
                 let content = if changed || added {
                     el().w_full().h_full().fill(diff_wash).child(content)
-                } else if state.grid_state().find_hit(source_row, column) {
+                } else if state.grid_state().find_hit(source_row, column_index) {
                     el().w_full().h_full().fill(find_wash).child(content)
                 } else {
                     content
                 };
                 Cell::el(content)
             } else if is_null {
-                let hit = state.grid_state().find_hit(
-                    state
-                        .grid_state()
-                        .visible_source_row(row)
-                        .unwrap_or(usize::MAX),
-                    state.grid_state().column_indices[column_id],
-                );
+                let hit = state.grid_state().find_hit(source_row, column_index);
                 let content = text(value)
                     .font(if changed { changed_font } else { cell_font })
                     .color(if changed { diff_text } else { muted_text })
@@ -1268,13 +1286,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                     cell
                 })
             } else {
-                let hit = state.grid_state().find_hit(
-                    state
-                        .grid_state()
-                        .visible_source_row(row)
-                        .unwrap_or(usize::MAX),
-                    state.grid_state().column_indices[column_id],
-                );
+                let hit = state.grid_state().find_hit(source_row, column_index);
                 let content = text(value)
                     .font(if changed { changed_font } else { cell_font })
                     .color(if changed { diff_text } else { cell_text })
@@ -1733,6 +1745,7 @@ fn row_identity(
     row: usize,
     primary_keys: &[usize],
     columns: &[GridColumn],
+    row_to_slot: &[Vec<usize>],
 ) -> String {
     let mut hasher = DefaultHasher::new();
     table_key.hash(&mut hasher);
@@ -1746,9 +1759,7 @@ fn row_identity(
             let Some(chunk) = page.column_chunks.get(index) else {
                 return true;
             };
-            let slot = (0..row)
-                .filter(|&previous| !bitmap_bit(&chunk.null_bitmap, previous))
-                .count();
+            let slot = row_to_slot[index][row];
             bitmap_bit(&chunk.null_bitmap, row) || bitmap_bit(&chunk.truncated_bitmap, slot)
         }) {
             // A NULL or previewed primary-key component cannot identify a full
@@ -1761,7 +1772,7 @@ fn row_identity(
         for index in primary_keys {
             columns[*index].id.hash(&mut hasher);
             if let Some(chunk) = page.column_chunks.get(*index) {
-                hash_chunk_value(chunk, row, &mut hasher);
+                hash_chunk_value(chunk, row, &mut hasher, &row_to_slot[*index]);
             }
         }
         format!("{table_key}:pk:{:016x}", hasher.finish())
@@ -1774,18 +1785,34 @@ fn bitmap_bit(bitmap: &[u8], bit: usize) -> bool {
         .is_some_and(|byte| byte & (1 << (bit % 8)) != 0)
 }
 
+/// Non-null value offset for each row of one chunk, computed in one pass.
+fn row_to_slots(chunk: &ColumnChunk, row_count: usize) -> Vec<usize> {
+    let mut slots = Vec::with_capacity(row_count);
+    let mut slot = 0;
+    for row in 0..row_count {
+        slots.push(slot);
+        if !bitmap_bit(&chunk.null_bitmap, row) {
+            slot += 1;
+        }
+    }
+    slots
+}
+
 /// Decode one columnar page cell to a raw optional value and truncation flag.
 /// The display projection adds `"NULL"` and `" …"` separately.
-fn decode_page_cell(page: &TablePageRecord, column: usize, row: usize) -> (Option<String>, bool) {
+fn decode_page_cell(
+    page: &TablePageRecord,
+    column: usize,
+    row: usize,
+    row_to_slot: &[usize],
+) -> (Option<String>, bool) {
     let Some(chunk) = page.column_chunks.get(column) else {
         return (Some(String::new()), false);
     };
     if bitmap_bit(&chunk.null_bitmap, row) || chunk.kind == ColumnKind::Null {
         return (None, false);
     }
-    let slot = (0..row)
-        .filter(|&previous| !bitmap_bit(&chunk.null_bitmap, previous))
-        .count();
+    let slot = row_to_slot[row];
     let value = match chunk.kind {
         ColumnKind::Null => return (None, false),
         ColumnKind::Boolean => chunk.int64_values.get(slot).map(|value| {
@@ -1820,7 +1847,12 @@ fn decode_page_cell(page: &TablePageRecord, column: usize, row: usize) -> (Optio
     (Some(value.unwrap_or_default()), truncated)
 }
 
-fn hash_chunk_value(chunk: &ColumnChunk, row: usize, hasher: &mut DefaultHasher) {
+fn hash_chunk_value(
+    chunk: &ColumnChunk,
+    row: usize,
+    hasher: &mut DefaultHasher,
+    row_to_slot: &[usize],
+) {
     let is_null = chunk
         .null_bitmap
         .get(row / 8)
@@ -1829,14 +1861,7 @@ fn hash_chunk_value(chunk: &ColumnChunk, row: usize, hasher: &mut DefaultHasher)
     if is_null || chunk.kind == ColumnKind::Null {
         return;
     }
-    let index = (0..row)
-        .filter(|previous| {
-            chunk
-                .null_bitmap
-                .get(previous / 8)
-                .map_or(true, |byte| byte & (1 << (previous % 8)) == 0)
-        })
-        .count();
+    let index = row_to_slot[row];
     if let Some(value) = chunk.string_values.get(index) {
         0_u8.hash(hasher);
         value.hash(hasher);
@@ -2130,6 +2155,222 @@ mod tests {
         assert_eq!(state.visible_row_count(), 4);
         assert_eq!(state.selected_row_indices(), vec![1]);
         assert_eq!(state.raw_cell_value(1, 0), Some("HIT one"));
+    }
+
+    fn alternating_page(rows: usize) -> TablePageRecord {
+        let values = (0..rows)
+            .map(|row| format!("{} {row:03}", if row % 2 == 0 { "hit" } else { "skip" }))
+            .collect::<Vec<_>>();
+        let borrowed = values
+            .iter()
+            .map(|value| Some(value.as_str()))
+            .collect::<Vec<_>>();
+        let mut page = text_page(&borrowed, &[], 0);
+        page.page_size = rows as u32;
+        page
+    }
+
+    /// Pre-cache derivation, retained as an oracle for the bounded mapping.
+    fn legacy_visible_source_row(grid: &GridState, visible: usize) -> Option<usize> {
+        if grid.find_query.is_empty() {
+            return grid
+                .local_order
+                .as_ref()
+                .and_then(|order| order.get(visible).copied())
+                .or_else(|| (visible < grid.rows.len()).then_some(visible));
+        }
+        if let Some(order) = &grid.local_order {
+            return order
+                .iter()
+                .copied()
+                .filter(|source| grid.find_matches.iter().any(|hit| hit.row == *source))
+                .nth(visible);
+        }
+        grid_find::visible_source_indices(&grid.find_matches)
+            .get(visible)
+            .copied()
+    }
+
+    fn assert_cached_mapping_matches_legacy(grid: &GridState) {
+        for visible in 0..=grid.rows.len() {
+            assert_eq!(
+                grid.visible_source_row(visible),
+                legacy_visible_source_row(grid, visible),
+                "visible row {visible} differs from the derived mapping"
+            );
+        }
+    }
+
+    #[test]
+    fn find_on_locally_sorted_200_row_page_maps_visible_to_source_correctly() {
+        const ROWS: usize = 200;
+        let values = (0..ROWS)
+            .map(|row| format!("{} {row:03}", if row % 2 == 0 { "hit" } else { "skip" }))
+            .collect::<Vec<_>>();
+        let borrowed = values
+            .iter()
+            .map(|value| Some(value.as_str()))
+            .collect::<Vec<_>>();
+        let mut page = text_page(&borrowed, &[], 0);
+        page.page_size = ROWS as u32;
+        let mut grid = GridState::default();
+        grid.install_page(prepare_page("profile/db/sorted", &page, None).unwrap());
+        grid.set_local_sort_enabled(true);
+        assert!(grid.apply_local_sort("note", SortDir::Descending));
+        grid.set_find_query("hit".into());
+
+        let mut expected = (0..ROWS).filter(|row| row % 2 == 0).collect::<Vec<_>>();
+        expected.sort_by(|&left, &right| values[right].cmp(&values[left]));
+        assert_eq!(grid.visible_row_count(), expected.len());
+        let mapped = (0..grid.visible_row_count())
+            .map(|visible| grid.visible_source_row(visible).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(mapped, expected);
+        for (visible, source) in mapped.into_iter().enumerate() {
+            assert_eq!(
+                grid.visible_row_identity_at(visible),
+                grid.row_identity_at(source)
+            );
+            assert_eq!(
+                grid.cell(visible, &grid.columns[0].id),
+                grid.display_cell_value(source, 0)
+            );
+        }
+        assert_cached_mapping_matches_legacy(&grid);
+    }
+
+    #[test]
+    fn cached_visible_mapping_survives_repeated_frames_and_all_find_sort_mutations() {
+        let mut grid = GridState::default();
+        grid.install_page(prepare_page("profile/db/frames", &alternating_page(48), None).unwrap());
+        // install_page rebuilds the mapping to page order.
+        assert_cached_mapping_matches_legacy(&grid);
+        let identity = grid.visible_to_source.clone();
+        for _ in 0..64 {
+            grid.set_find_query(String::new());
+            assert_eq!(grid.visible_to_source, identity);
+            assert_cached_mapping_matches_legacy(&grid);
+        }
+        // set_find_query narrows to matching source rows.
+        grid.set_find_query("hit".into());
+        let found = grid.visible_to_source.clone();
+        assert_cached_mapping_matches_legacy(&grid);
+        assert_ne!(found, identity);
+        for _ in 0..64 {
+            grid.set_find_query("hit".into());
+            assert_eq!(grid.visible_to_source, found);
+            assert_cached_mapping_matches_legacy(&grid);
+        }
+        // install_local_sort_result / reorder_find_matches reorders the lens.
+        grid.set_local_sort_enabled(true);
+        assert!(grid.apply_local_sort("note", SortDir::Descending));
+        let sorted = grid.visible_to_source.clone();
+        assert_ne!(sorted, found);
+        for _ in 0..64 {
+            grid.set_find_query("hit".into());
+            assert_eq!(grid.visible_to_source, sorted);
+            assert_cached_mapping_matches_legacy(&grid);
+        }
+        // set_local_sort_enabled(false) clears the local order.
+        grid.set_local_sort_enabled(false);
+        assert_eq!(grid.visible_to_source, found);
+        for _ in 0..64 {
+            grid.set_find_query("hit".into());
+            assert_eq!(grid.visible_to_source, found);
+            assert_cached_mapping_matches_legacy(&grid);
+        }
+        // Clearing the find query restores every source row.
+        grid.set_find_query(String::new());
+        assert_eq!(grid.visible_to_source, identity);
+        for _ in 0..64 {
+            grid.set_find_query(String::new());
+            assert_eq!(grid.visible_to_source, identity);
+            assert_cached_mapping_matches_legacy(&grid);
+        }
+        // A timestamp projection replaces the matches even with an unchanged query.
+        grid.set_find_query("hit".into());
+        let refreshed = vec![vec!["refreshed".to_owned()]; grid.row_count()];
+        assert!(grid.install_timestamp_projection("profile/db/frames", refreshed));
+        assert_eq!(grid.visible_row_count(), 0);
+        assert_cached_mapping_matches_legacy(&grid);
+    }
+
+    #[test]
+    fn null_bitmap_slots_match_quadratic_computation_over_mixed_null_rows() {
+        let values: Vec<Option<&str>> = vec![
+            Some("a"),
+            None,
+            Some("b"),
+            None,
+            None,
+            Some("c"),
+            Some("d"),
+            None,
+            Some("e"),
+            Some("f"),
+            None,
+            Some("g"),
+        ];
+        let mut page = text_page(&values, &[], 11);
+        let chunk = &page.column_chunks[0];
+        let slots = row_to_slots(chunk, page.row_count as usize);
+        assert_eq!(slots.len(), values.len());
+        for row in 0..values.len() {
+            let legacy = (0..row)
+                .filter(|&previous| !bitmap_bit(&chunk.null_bitmap, previous))
+                .count();
+            assert_eq!(slots[row], legacy, "slot for row {row}");
+        }
+
+        let prepared = prepare_page("profile/db/nullslots", &page, None).unwrap();
+        let expected_raw = values
+            .iter()
+            .enumerate()
+            .map(|(row, value)| {
+                if value.is_some() {
+                    chunk.string_values.get(slots[row]).cloned()
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        let actual_raw = prepared
+            .rows
+            .iter()
+            .map(|row| row.raw_values[0].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(actual_raw, expected_raw);
+
+        // Row identity hashes the same slot for a primary-key chunk with NULLs.
+        page.columns.as_mut().unwrap()[0].column_key = "PRI".into();
+        let prepared = prepare_page("profile/db/nullslots", &page, None).unwrap();
+        let key_id = prepared.columns[0].id.clone();
+        let expected_ids = (0..values.len())
+            .map(|row| {
+                let mut hasher = DefaultHasher::new();
+                "profile/db/nullslots".hash(&mut hasher);
+                page.schema_generation.hash(&mut hasher);
+                let slot = slots[row];
+                let is_null = bitmap_bit(&chunk.null_bitmap, row);
+                if is_null || bitmap_bit(&chunk.truncated_bitmap, slot) {
+                    page.offset.hash(&mut hasher);
+                    row.hash(&mut hasher);
+                    format!("profile/db/nullslots:row:{:016x}", hasher.finish())
+                } else {
+                    key_id.hash(&mut hasher);
+                    is_null.hash(&mut hasher);
+                    0_u8.hash(&mut hasher);
+                    chunk.string_values[slot].hash(&mut hasher);
+                    format!("profile/db/nullslots:pk:{:016x}", hasher.finish())
+                }
+            })
+            .collect::<Vec<_>>();
+        let actual_ids = prepared
+            .rows
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(actual_ids, expected_ids);
     }
 
     #[test]

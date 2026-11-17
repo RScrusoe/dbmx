@@ -89,24 +89,7 @@ pub(super) fn drain(state: &mut State, tx: &mut Tx) {
                     let result = diagnostics_host::run_effect(api.as_ref(), work);
                     handle.update(move |state, tx| {
                         if let Some(result) = result {
-                            let recorder_action = matches!(
-                                &result,
-                                diagnostics_host::WorkResult::Action(
-                                    diagnostics_host::HostAction::Start
-                                        | diagnostics_host::HostAction::Resume
-                                        | diagnostics_host::HostAction::Pause,
-                                    _
-                                )
-                            );
-                            let accepted =
-                                diagnostics_host::complete(&mut state.diagnostics, token, result);
-                            if accepted && recorder_action && !engine_available {
-                                state.diagnostics.model.stop();
-                                state.diagnostics.model.error = Some(
-                                    "Diagnostics unavailable until the database engine is ready."
-                                        .into(),
-                                );
-                            }
+                            settle_work_result(state, token, result, engine_available);
                         }
                         drain(state, tx);
                     });
@@ -115,6 +98,29 @@ pub(super) fn drain(state: &mut State, tx: &mut Tx) {
         }
     }
     drain_application_logs(state);
+}
+
+fn settle_work_result(
+    state: &mut State,
+    token: diagnostics_host::WorkToken,
+    result: diagnostics_host::WorkResult,
+    engine_available: bool,
+) {
+    let recorder_action = matches!(
+        &result,
+        diagnostics_host::WorkResult::Action(
+            diagnostics_host::HostAction::Start
+                | diagnostics_host::HostAction::Resume
+                | diagnostics_host::HostAction::Pause,
+            _
+        )
+    );
+    let accepted = diagnostics_host::complete(&mut state.diagnostics, token, result);
+    if accepted && recorder_action && !engine_available {
+        state.diagnostics.model.stop();
+        state.diagnostics.model.error =
+            Some("Diagnostics unavailable until the database engine is ready.".into());
+    }
 }
 
 /// Application-log work is independent from recorder work, but it shares the
@@ -163,4 +169,66 @@ pub(super) fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(diagnostics_host::POLL_INTERVAL_MS));
     }
     started
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Key, KeyEvent};
+
+    fn shortcut_pause_toggle(state: &mut State) {
+        let mut mods = KeyEvent {
+            key: Key::Text("p".into()),
+            mods: Default::default(),
+        }
+        .mods;
+        mods.cmd = true;
+        mods.shift = true;
+        assert!(diagnostics_host::on_key(
+            state,
+            &KeyEvent {
+                key: Key::Text("p".into()),
+                mods,
+            }
+        ));
+    }
+
+    fn complete_queued_recorder_action(state: &mut State, engine_available: bool) {
+        let (token, effect) = state
+            .diagnostics
+            .take_effect()
+            .expect("shortcut queues one recorder effect");
+        assert!(matches!(effect, diagnostics_host::Effect::Action(_)));
+        let result = diagnostics_host::run_effect(&AbsentApi, effect).expect("worker result");
+        settle_work_result(state, token, result, engine_available);
+    }
+
+    #[test]
+    fn accepted_recorder_action_without_engine_stops_capture_and_surfaces_unavailable_error() {
+        let mut state = State::default();
+        state.diagnostics.open();
+
+        state.diagnostics.model.start();
+        shortcut_pause_toggle(&mut state);
+        complete_queued_recorder_action(&mut state, false);
+        assert_eq!(
+            state.diagnostics.model.state,
+            diagnostics::CaptureState::Off
+        );
+        assert_eq!(
+            state.diagnostics.model.error.as_deref(),
+            Some("Diagnostics unavailable until the database engine is ready.")
+        );
+
+        state.diagnostics.model.start();
+        state.diagnostics.model.pause();
+        state.diagnostics.model.error = None;
+        shortcut_pause_toggle(&mut state);
+        complete_queued_recorder_action(&mut state, true);
+        assert_eq!(
+            state.diagnostics.model.state,
+            diagnostics::CaptureState::Capturing
+        );
+        assert!(state.diagnostics.model.error.is_none());
+    }
 }

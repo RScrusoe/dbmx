@@ -228,6 +228,22 @@ pub fn dismiss_completion<H: CompletionHost>(host: &mut H) {
     host.completion_state_mut().dismiss();
 }
 
+/// Accept the selected completion exactly as Tab/Enter does: replace the word
+/// at the caret and dismiss the popup. Row activation (double-click) uses this
+/// same path so keyboard and pointer acceptance cannot drift apart.
+pub fn accept_selected<H: CompletionHost>(host: &mut H) {
+    let state = host.completion_state();
+    let Some(label) = state
+        .items
+        .get(state.selected_index)
+        .map(|item| item.label.clone())
+    else {
+        return;
+    };
+    insert_completion(&mut host.query_model_mut().editor, &label);
+    dismiss_completion(host);
+}
+
 /// Handles completion keys before Rune's native text editing. Returns true
 /// only when the popup consumes the event, preserving ordinary arrows/Return.
 pub fn handle_key<H: CompletionHost>(host: &mut H, event: &KeyEvent) -> bool {
@@ -237,7 +253,7 @@ pub fn handle_key<H: CompletionHost>(host: &mut H, event: &KeyEvent) -> bool {
         state.manual_pending = true;
         return true;
     }
-    let mut accepted: Option<String> = None;
+    let mut accept = false;
     let consumed = {
         let state = host.completion_state_mut();
         if !state.visible {
@@ -248,7 +264,7 @@ pub fn handle_key<H: CompletionHost>(host: &mut H, event: &KeyEvent) -> bool {
                 let next = if matches!(&event.key, Key::Up) {
                     state.selected_index.checked_sub(1)
                 } else {
-                    (state.selected_index + 1 < state.items.len())
+                    (state.selected_index + 1 < visible_rows(state))
                         .then_some(state.selected_index + 1)
                 };
                 if let Some(index) = next {
@@ -265,26 +281,18 @@ pub fn handle_key<H: CompletionHost>(host: &mut H, event: &KeyEvent) -> bool {
             }
             Key::Escape => state.dismiss(),
             Key::Tab => {
-                accepted = state
-                    .items
-                    .get(state.selected_index)
-                    .map(|item| item.label.clone());
-                accepted.is_some()
+                accept = state.items.get(state.selected_index).is_some();
+                accept
             }
             Key::Enter if state.explicit_selection => {
-                accepted = state
-                    .items
-                    .get(state.selected_index)
-                    .map(|item| item.label.clone());
-                accepted.is_some()
+                accept = state.items.get(state.selected_index).is_some();
+                accept
             }
             _ => false,
         }
     };
-    if let Some(label) = accepted {
-        let model = host.query_model_mut();
-        insert_completion(&mut model.editor, &label);
-        dismiss_completion(host);
+    if accept {
+        accept_selected(host);
     }
     consumed
 }
@@ -515,6 +523,48 @@ mod tests {
         host.model.completion.visible = true;
         assert!(handle_key(&mut host, &KeyEvent::from(Key::Escape)));
         assert!(!host.model.completion.visible);
+    }
+
+    #[test]
+    fn double_click_accept_inserts_clicked_label_and_dismisses() {
+        let mut host = FakeHost::default();
+        host.model.editor = TextEdit::new("SELECT us");
+        host.model.completion.items = vec![suggestion("users"), suggestion("usage")];
+        host.model.completion.visible = true;
+
+        // A double-click lands on a row that the first press already selected.
+        host.model.completion.select_row(1);
+        accept_selected(&mut host);
+
+        assert_eq!(host.model.editor.text, "SELECT usage");
+        assert!(!host.model.completion.visible);
+
+        host.model.editor = TextEdit::new("SELECT us");
+        host.model.completion.visible = false;
+        accept_selected(&mut host);
+        assert_eq!(host.model.editor.text, "SELECT us");
+    }
+
+    #[test]
+    fn arrow_navigation_stays_inside_the_visible_completion_window() {
+        let mut host = FakeHost::default();
+        host.model.completion.items = (0..10).map(|i| suggestion(&format!("item{i}"))).collect();
+        host.model.completion.visible = true;
+        assert_eq!(visible_rows(&host.model.completion), 6);
+
+        for expected in 1..6 {
+            assert!(handle_key(&mut host, &KeyEvent::from(Key::Down)));
+            assert_eq!(host.model.completion.selected_index, expected);
+        }
+        assert!(!handle_key(&mut host, &KeyEvent::from(Key::Down)));
+        assert_eq!(host.model.completion.selected_index, 5);
+
+        for expected in (0..5).rev() {
+            assert!(handle_key(&mut host, &KeyEvent::from(Key::Up)));
+            assert_eq!(host.model.completion.selected_index, expected);
+        }
+        assert!(!handle_key(&mut host, &KeyEvent::from(Key::Up)));
+        assert_eq!(host.model.completion.selected_index, 0);
     }
 
     #[test]
