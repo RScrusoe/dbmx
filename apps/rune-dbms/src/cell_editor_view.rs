@@ -180,6 +180,8 @@ fn json_tree_node<H: CellEditorHost>(
         rich(line, spans)
             .key(format!("cell-editor-json-text-{path}"))
             .font(TextStyle::new(12.0, 430.0).mono())
+            .selectable(true)
+            .selection_color(kit.selection())
             .w_full()
             .h(24.0),
     );
@@ -917,6 +919,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                             let mut nodes = 0;
                             col()
                                 .key("cell-editor-json-tree")
+                                .selection_group(true)
                                 .w_full()
                                 .h_full()
                                 .min_h(0.0)
@@ -1900,6 +1903,15 @@ mod tests {
             std::fs::create_dir_all(&output).unwrap();
             let png = output.join(format!("tree-{width}x{height}.png"));
             let tree = output.join(format!("tree-{width}x{height}.tree.json"));
+            let script = output.join(format!("select-{width}x{height}.json"));
+            std::fs::write(
+                &script,
+                serde_json::json!([{"t": 0.1, "type": "drag",
+                    "x": leaf.rect[0] + 1.0, "y": leaf.rect[1] + 12.0,
+                    "dx": 150.0, "dy": 24.0, "dur": 0.3}])
+                .to_string(),
+            )
+            .unwrap();
             let args = rune::tooling::Args::parse_from(
                 [
                     "--snap".into(),
@@ -1924,7 +1936,91 @@ mod tests {
             rune::tooling::headless(rune::App::new(spec), args);
             assert!(std::fs::metadata(png).unwrap().len() > 1_000);
             assert!(std::fs::read_to_string(tree).unwrap().contains("synthetic"));
+            let selected_png = output.join(format!("selected-{width}x{height}.png"));
+            let args = rune::tooling::Args::parse_from(
+                [
+                    "--snap".into(),
+                    selected_png.to_string_lossy().into_owned(),
+                    "--script".into(),
+                    script.to_string_lossy().into_owned(),
+                    "--size".into(),
+                    format!("{width}x{height}"),
+                    "--scale".into(),
+                    "1".into(),
+                    "--theme".into(),
+                    "dark".into(),
+                ]
+                .into(),
+            );
+            let spec = rune::AppSpec::new(
+                "Tree selection",
+                (width as f32, height as f32),
+                populated_tree_root,
+                crate::view,
+            );
+            rune::tooling::headless(rune::App::new(spec), args);
+            assert!(std::fs::metadata(selected_png).unwrap().len() > 1_000);
         }
+    }
+
+    #[test]
+    fn tree_drag_selects_and_copies_colored_rows_without_mutating_source() {
+        let source = r#"{"alpha":"one","beta":42}"#;
+        let mut model = CellEditorModel::new(None, CellValue::Text(source.into()), false, true);
+        model.mode = CellEditorMode::Tree;
+        let original = model.editor.text.clone();
+        let mut runtime = rune::Runtime::new(
+            Host { model },
+            tree_test_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let rect = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect
+        };
+        let a = rect("cell-editor-json-text-$/alpha");
+        let b = rect("cell-editor-json-text-$/beta");
+        runtime.pointer_move(a[0] + 1.0, a[1] + 12.0);
+        runtime.pointer_down(a[0] + 1.0, a[1] + 12.0);
+        runtime.pointer_move(b[0] + 150.0, b[1] + 12.0);
+        runtime.pointer_up(b[0] + 150.0, b[1] + 12.0);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            runtime.selected_text().as_deref(),
+            Some("alpha: \"one\"\nbeta: 42")
+        );
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Command('c'),
+            mods: rune::Mods {
+                cmd: true,
+                ..rune::Mods::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("alpha: \"one\"\nbeta: 42")
+        );
+        assert_eq!(runtime.state.model.editor.text, original);
+        let toggle = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("cell-editor-json-toggle-$"))
+            .unwrap()
+            .rect;
+        runtime.pointer_down(toggle[0] + 12.0, toggle[1] + 12.0);
+        runtime.pointer_up(toggle[0] + 12.0, toggle[1] + 12.0);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.model.collapsed_json_paths.contains("$"));
+        assert_eq!(runtime.state.model.editor.text, original);
     }
 
     #[test]
