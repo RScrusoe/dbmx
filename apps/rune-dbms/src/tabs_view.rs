@@ -219,18 +219,21 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
                     .grow(1.0),
             )
             .child(close);
-        tab = tab.child(body).child(
-            row()
-                .key(format!("context-tab-active-mark-{}", item.id))
-                .h(2.0)
-                .mx(8.0)
-                .radius(1.0)
-                .fill(if active {
-                    accent.color
-                } else {
-                    Color::TRANSPARENT
-                }),
-        );
+        let active_mark = row()
+            .key(format!("context-tab-active-mark-{}", item.id))
+            .h(2.0)
+            .mx(8.0)
+            .radius(1.0)
+            .fill(if active {
+                accent.color
+            } else {
+                Color::TRANSPARENT
+            });
+        tab = tab.child(body).child(if active {
+            active_mark.matched("active-tab-rule")
+        } else {
+            active_mark
+        });
         contents = contents.child(tab);
     }
 

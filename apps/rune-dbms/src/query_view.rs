@@ -33,6 +33,17 @@ mod sql_gutter;
 mod sql_highlighter;
 
 const ROW_LIMITS: [u32; 5] = [25, 50, 100, 200, MAX_QUERY_ROWS];
+
+fn completion_message(statements: usize, rows: usize, has_more: bool) -> String {
+    format!(
+        "{} statement{} complete · {} {}{}",
+        statements,
+        if statements == 1 { "" } else { "s" },
+        rows,
+        if rows == 1 { "row" } else { "rows" },
+        if has_more { " shown" } else { "" }
+    )
+}
 static RUN_ICON: Icon = Icon {
     name: "query-run",
     view: 16.0,
@@ -105,16 +116,10 @@ pub fn query_completed<H: QueryConsoleHost>(
         Some(result) => {
             model.result_rows = result.page.row_count as usize;
             model.has_more = result.page.has_more;
-            model.message = format!(
-                "{} statement{} complete · {} rows{}",
+            model.message = completion_message(
                 result.statements_completed,
-                if result.statements_completed == 1 {
-                    ""
-                } else {
-                    "s"
-                },
                 model.result_rows,
-                if model.has_more { " shown" } else { "" }
+                model.has_more,
             );
             model.error = None;
             host.install_query_page(result.page);
@@ -494,6 +499,30 @@ mod tests {
     use super::*;
     use my_dbms_ffi::ProfileAccessMode;
     use rune::{Env, Ime, Runtime};
+
+    #[test]
+    fn completion_message_pluralizes_statements_and_rows_independently() {
+        assert_eq!(
+            completion_message(1, 1, false),
+            "1 statement complete · 1 row"
+        );
+        assert_eq!(
+            completion_message(1, 1, true),
+            "1 statement complete · 1 row shown"
+        );
+        assert_eq!(
+            completion_message(2, 1, false),
+            "2 statements complete · 1 row"
+        );
+        assert_eq!(
+            completion_message(1, 2, false),
+            "1 statement complete · 2 rows"
+        );
+        assert_eq!(
+            completion_message(0, 0, false),
+            "0 statements complete · 0 rows"
+        );
+    }
 
     #[test]
     fn caret_uses_live_editor_focus_and_converts_astral_characters_to_utf16() {

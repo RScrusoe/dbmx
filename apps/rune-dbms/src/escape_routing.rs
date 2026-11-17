@@ -95,7 +95,6 @@ impl State {
     }
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArrowKeyOwner {
     None,
@@ -103,7 +102,6 @@ pub enum ArrowKeyOwner {
     RowDetail,
 }
 
-#[cfg(test)]
 impl ArrowKeyOwner {
     pub fn is_panel_owner(self) -> bool {
         self == Self::RowDetail
@@ -114,7 +112,6 @@ impl ArrowKeyOwner {
     }
 }
 
-#[cfg(test)]
 pub fn arrow_key_owner(state: &State) -> ArrowKeyOwner {
     if state.alert_presented || state.table_search_focused {
         return ArrowKeyOwner::None;

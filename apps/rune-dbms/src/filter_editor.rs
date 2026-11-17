@@ -774,4 +774,61 @@ mod tests {
         let f = m.prepare(&cols, |_, v| format!("utc:{v}")).unwrap();
         assert_eq!(f[0].value.as_deref(), Some("utc:a, utc:b"));
     }
+
+    #[test]
+    fn prepare_rejects_missing_column_unsupported_operator_and_missing_value() {
+        let cols = vec![col("n", "int", false, "")];
+
+        let mut missing_column = FilterEditorModel::default();
+        missing_column.rows.push(FilterRow::new(
+            String::new(),
+            FilterOperator::Equal,
+            true,
+            "x".into(),
+            String::new(),
+        ));
+        assert_eq!(
+            missing_column.prepare(&cols, |_, v| v.to_owned()),
+            Err(FilterValidationError::MissingColumn)
+        );
+
+        let mut unsupported = FilterEditorModel::default();
+        unsupported.rows.push(FilterRow::new(
+            "n".into(),
+            FilterOperator::Contains,
+            true,
+            "x".into(),
+            String::new(),
+        ));
+        assert_eq!(
+            unsupported.prepare(&cols, |_, v| v.to_owned()),
+            Err(FilterValidationError::UnsupportedOperator)
+        );
+
+        let mut missing_value = FilterEditorModel::default();
+        missing_value.rows.push(FilterRow::new(
+            "n".into(),
+            FilterOperator::Equal,
+            true,
+            String::new(),
+            String::new(),
+        ));
+        assert_eq!(
+            missing_value.prepare(&cols, |_, v| v.to_owned()),
+            Err(FilterValidationError::MissingValue)
+        );
+
+        let mut missing_second = FilterEditorModel::default();
+        missing_second.rows.push(FilterRow::new(
+            "n".into(),
+            FilterOperator::Between,
+            true,
+            "1".into(),
+            String::new(),
+        ));
+        assert_eq!(
+            missing_second.prepare(&cols, |_, v| v.to_owned()),
+            Err(FilterValidationError::MissingSecondValue)
+        );
+    }
 }

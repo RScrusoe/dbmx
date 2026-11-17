@@ -2,8 +2,8 @@
 
 use crate::profile_editor::ProfileEditorAction;
 use my_dbms_ffi::{
-    BrowsePageSize, ConnectionProfileInput, ConnectionProfileRecord, ExplorerEngine,
-    TableBrowseInput, TableFilterInput, TablePageRecord, TableSortInput,
+    BrowsePageSize, ConnectionProfileInput, ConnectionProfileRecord, ExplorerEngine, ExplorerError,
+    RowDeleteInput, TableBrowseInput, TableFilterInput, TablePageRecord, TableSortInput,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -466,6 +466,114 @@ pub fn clear_table_session(engine: Arc<ExplorerEngine>, session_id: String) -> R
         .map_err(|error| error.to_string())
 }
 
+/// Redacted outcome of a row-delete worker call. FFI text is discarded because
+/// it can contain SQL, values, or endpoint details.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RowDeleteError {
+    ReadOnly,
+    InvalidTarget,
+    ApiFailure,
+}
+
+impl RowDeleteError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "Deleting rows is disabled for this read-only connection.",
+            Self::InvalidTarget => "These rows cannot be safely targeted by primary key.",
+            Self::ApiFailure => "The delete failed. Refresh the table and try again.",
+        }
+    }
+}
+
+fn map_row_delete_error(error: ExplorerError) -> RowDeleteError {
+    match error {
+        ExplorerError::ReadOnly => RowDeleteError::ReadOnly,
+        _ => RowDeleteError::ApiFailure,
+    }
+}
+
+/// Worker-thread boundary for delete preview and execution. Call only off the
+/// UI thread; the FFI adapter is synchronous.
+pub trait RowDeleteApi: Send + Sync + 'static {
+    fn preview_rows(
+        &self,
+        session_id: String,
+        profile_id: String,
+        database: String,
+        table: String,
+        input: RowDeleteInput,
+    ) -> Result<Vec<String>, RowDeleteError>;
+
+    fn delete_rows(
+        &self,
+        session_id: String,
+        profile_id: String,
+        database: String,
+        table: String,
+        input: RowDeleteInput,
+    ) -> Result<u64, RowDeleteError>;
+}
+
+pub struct FfiRowDeleteApi {
+    engine: Arc<ExplorerEngine>,
+}
+
+impl FfiRowDeleteApi {
+    pub fn new(engine: Arc<ExplorerEngine>) -> Self {
+        Self { engine }
+    }
+}
+
+impl RowDeleteApi for FfiRowDeleteApi {
+    fn preview_rows(
+        &self,
+        session_id: String,
+        profile_id: String,
+        database: String,
+        table: String,
+        input: RowDeleteInput,
+    ) -> Result<Vec<String>, RowDeleteError> {
+        self.engine
+            .preview_row_delete(session_id, profile_id, database, table, input)
+            .map_err(map_row_delete_error)
+    }
+
+    fn delete_rows(
+        &self,
+        session_id: String,
+        profile_id: String,
+        database: String,
+        table: String,
+        input: RowDeleteInput,
+    ) -> Result<u64, RowDeleteError> {
+        self.engine
+            .delete_rows(session_id, profile_id, database, table, input)
+            .map_err(map_row_delete_error)
+    }
+}
+
+pub fn preview_row_delete(
+    api: &dyn RowDeleteApi,
+    session_id: String,
+    profile_id: String,
+    database: String,
+    table: String,
+    input: RowDeleteInput,
+) -> Result<Vec<String>, RowDeleteError> {
+    api.preview_rows(session_id, profile_id, database, table, input)
+}
+
+pub fn delete_rows(
+    api: &dyn RowDeleteApi,
+    session_id: String,
+    profile_id: String,
+    database: String,
+    table: String,
+    input: RowDeleteInput,
+) -> Result<u64, RowDeleteError> {
+    api.delete_rows(session_id, profile_id, database, table, input)
+}
+
 #[cfg(test)]
 mod profile_action_tests {
     use super::*;
@@ -812,5 +920,91 @@ mod default_state_path_tests {
             default_state_path(home),
             home.join("Library/Application Support/MyDBMS/state.sqlite")
         );
+    }
+}
+
+#[cfg(test)]
+mod row_delete_api_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct FakeRowDeleteApi {
+        preview_result: Result<Vec<String>, RowDeleteError>,
+        delete_result: Result<u64, RowDeleteError>,
+        preview_calls: AtomicU64,
+        delete_calls: AtomicU64,
+    }
+
+    impl RowDeleteApi for FakeRowDeleteApi {
+        fn preview_rows(
+            &self,
+            _session_id: String,
+            _profile_id: String,
+            _database: String,
+            _table: String,
+            _input: RowDeleteInput,
+        ) -> Result<Vec<String>, RowDeleteError> {
+            self.preview_calls.fetch_add(1, Ordering::Relaxed);
+            self.preview_result.clone()
+        }
+
+        fn delete_rows(
+            &self,
+            _session_id: String,
+            _profile_id: String,
+            _database: String,
+            _table: String,
+            _input: RowDeleteInput,
+        ) -> Result<u64, RowDeleteError> {
+            self.delete_calls.fetch_add(1, Ordering::Relaxed);
+            self.delete_result.clone()
+        }
+    }
+
+    fn input() -> RowDeleteInput {
+        RowDeleteInput { rows: Vec::new() }
+    }
+
+    #[test]
+    fn row_delete_worker_boundary_forwards_exact_calls() {
+        let api = FakeRowDeleteApi {
+            preview_result: Ok(vec!["DELETE FROM `t` WHERE `id` = 1".into()]),
+            delete_result: Ok(1),
+            preview_calls: AtomicU64::new(0),
+            delete_calls: AtomicU64::new(0),
+        };
+        assert_eq!(
+            preview_row_delete(
+                &api,
+                "session".into(),
+                "profile".into(),
+                "database".into(),
+                "t".into(),
+                input(),
+            ),
+            Ok(vec!["DELETE FROM `t` WHERE `id` = 1".into()])
+        );
+        assert_eq!(
+            delete_rows(
+                &api,
+                "session".into(),
+                "profile".into(),
+                "database".into(),
+                "t".into(),
+                input(),
+            ),
+            Ok(1)
+        );
+        assert_eq!(api.preview_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(api.delete_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn row_delete_errors_are_redacted_and_read_only_is_distinct() {
+        assert_eq!(
+            RowDeleteError::ReadOnly.message(),
+            "Deleting rows is disabled for this read-only connection."
+        );
+        assert!(!RowDeleteError::ApiFailure.message().contains("secret"));
     }
 }

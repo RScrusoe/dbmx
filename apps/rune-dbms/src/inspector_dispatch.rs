@@ -208,6 +208,46 @@ mod tests {
         assert!(s.inspector.as_ref().unwrap().cells[4].truncated);
     }
     #[test]
+    fn missing_profile_defaults_read_only_value_read() {
+        let mut s = State::default();
+        fixture_inspector_scene(&mut s);
+        // The active profile is intentionally absent from the catalog. The
+        // inspector must still resolve truncated values, but read-only only.
+        s.profiles.clear();
+        poll(&mut s);
+        let cx = context(&s).unwrap();
+        let access = s
+            .profiles
+            .iter()
+            .find(|p| p.id == cx.profile_id)
+            .map(|p| p.access_mode)
+            .unwrap_or(ProfileAccessMode::ReadOnly);
+        assert_eq!(access, ProfileAccessMode::ReadOnly);
+        let request = value_host::prepare(&s.grid, 2, cx, s.inspector_values.generation, access)
+            .expect("a missing profile still prepares the truncated cell read-only");
+        assert_eq!(request.targets.len(), 1);
+        assert_eq!(
+            request.targets[0].1.access_mode,
+            ProfileAccessMode::ReadOnly,
+            "a missing profile fails closed to read-only"
+        );
+        let raw = s.grid.raw_cell_value(2, 4).map(str::to_owned);
+        // The fake Api panics on any preview/update call, so completing the
+        // read proves no write is dispatched for the read-only target.
+        let result = value_host::run(
+            &api(Ok(Some("complete".into()))),
+            &s.inspector_values.cancellation,
+            request,
+        )
+        .expect("a read-only target still allows the value read");
+        assert!(complete(&mut s, result));
+        assert_eq!(
+            s.inspector.as_ref().unwrap().cells[4].value.as_deref(),
+            Some("complete")
+        );
+        assert_eq!(s.grid.raw_cell_value(2, 4), raw.as_deref());
+    }
+    #[test]
     fn inspector_completion_rejects_row_page_tab_schema_and_close_changes() {
         for change in 0..5 {
             let (mut s, request) = setup();

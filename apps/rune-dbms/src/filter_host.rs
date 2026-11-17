@@ -255,4 +255,68 @@ mod tests {
         );
         assert_eq!(state.filter_editor.draft_rows(), drafts);
     }
+
+    #[test]
+    fn invalid_filter_draft_does_not_apply_or_request_page() {
+        let mut state = crate::State::default();
+        crate::fixture_grid_scene(&mut state);
+        state.filter_editor.rows = vec![crate::filter_editor::FilterRow::new(
+            "id".into(),
+            crate::filter_editor::FilterOperator::Equal,
+            true,
+            String::new(),
+            String::new(),
+        )];
+        let mut runtime = rune::Runtime::new(
+            state,
+            crate::view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+
+        let before_filters = runtime.state.browse.filters.clone();
+        let before_status = runtime.state.status.clone();
+
+        let click_apply = |rt: &mut rune::Runtime<crate::State>| {
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("filter-editor-apply"))
+                .expect("rendered Apply button")
+                .rect;
+            let p = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+            rt.pointer_down(p.0, p.1);
+            rt.pointer_up(p.0, p.1);
+            rt.frame(0.0);
+        };
+
+        click_apply(&mut runtime);
+        assert!(
+            runtime.state.filter_editor.validation.is_some(),
+            "an invalid draft shows validation feedback"
+        );
+        assert_eq!(
+            runtime.state.browse.filters, before_filters,
+            "an invalid draft is not applied"
+        );
+        assert_eq!(
+            runtime.state.status, before_status,
+            "an invalid draft dispatches zero page requests"
+        );
+
+        // Positive control: a valid draft applies and does request a page,
+        // proving the unchanged status above reflects a suppressed request.
+        runtime.state.filter_editor.rows[0].value = "5".into();
+        click_apply(&mut runtime);
+        assert_eq!(
+            runtime.state.browse.filters.len(),
+            1,
+            "a valid draft applies"
+        );
+        assert_eq!(
+            runtime.state.status, "Engine unavailable",
+            "a valid draft reaches request_table_page with no engine attached"
+        );
+    }
 }

@@ -49,6 +49,7 @@ mod profile_form;
 mod query;
 mod query_statement;
 mod row_count_host;
+mod row_delete_host;
 mod scratchpad;
 mod scratchpad_view;
 #[allow(dead_code)]
@@ -68,6 +69,7 @@ mod tabs;
 mod tabs_host;
 mod tabs_runtime;
 mod tabs_view;
+mod theme;
 mod timestamp_controls_host;
 mod timestamp_formatter;
 mod timestamp_host;
@@ -84,7 +86,7 @@ use my_dbms_ffi::{
 use my_dbms_ffi::{ColumnChunk, ColumnKind, ProfileEngine, ProfileTlsMode, TableColumnRecord};
 use rune::{
     col, icon, row, spacer, text, App, AppSpec, Cursor, Cx, Drag, El, FileDialogOptions, Phase,
-    TextEdit, TextStyle, Titlebar, Tx,
+    TextEdit, TextStyle, Titlebar, Transition, Tx,
 };
 use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Select, SelectAppearance, Sidebar,
@@ -130,6 +132,9 @@ struct State {
     cell_editor: Option<cell_editor_view::CellEditorModel>,
     cell_editor_session: u64,
     pending_cell_menu_read: Option<cell_menu_host::PendingRead>,
+    row_delete_preview: Option<row_delete_host::PendingPreview>,
+    row_delete_confirmation: Option<row_delete_host::Confirmation>,
+    row_delete_pending_delete: Option<row_delete_host::PendingDelete>,
     engine: Option<Arc<ExplorerEngine>>,
     profiles: Vec<my_dbms_ffi::ConnectionProfileRecord>,
     quick_connects: Vec<RecentQuickConnectRecord>,
@@ -350,6 +355,19 @@ impl profile_editor::ProfileEditorHost for State {
 }
 
 impl grid::GridStateAccess for State {
+    fn can_delete_rows(&self) -> bool {
+        if self.route == Route::Sql {
+            return false;
+        }
+        let count = self.grid_state().selected_row_indices().len().max(1);
+        row_delete_host::menu_label(
+            row_delete_host::access_mode(self),
+            self.grid_state().has_primary_key(),
+            count,
+        )
+        .is_some()
+    }
+
     fn grid_state(&self) -> &grid::GridState {
         if self.route == Route::Sql {
             &self.query_grid
@@ -2071,6 +2089,10 @@ fn dismiss_cell_editor_modal(state: &mut State) {
     cell_editor_view::CellEditorHost::close_cell_editor(state);
 }
 
+fn dismiss_row_delete_modal(state: &mut State) {
+    row_delete_host::cancel(state);
+}
+
 fn escape_text_input(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if matches!(event.key, rune::Key::Escape) && !event.mods.cmd && !event.mods.alt {
         route_escape(state, tx.focused())
@@ -2094,7 +2116,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     }
     if event.mods.cmd
         && event.mods.shift
-        && matches!(&event.key, rune::Key::Text(key) if key.eq_ignore_ascii_case("p"))
+        && matches!(&event.key, rune::Key::Text(key) if key.eq_ignore_ascii_case("d"))
     {
         open_diagnostics(s);
         diagnostics_dispatch::drain(s, tx);
@@ -2153,12 +2175,8 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-fn route_escape(state: &mut State, focused: Option<&str>) -> bool {
-    use escape_routing::{Action, State as EscapeState};
-
-    // Rune dialogs and its native popup/menu key paths own Escape. In
-    // particular, a diagnostics confirmation must not close a layer behind it.
-    let decision = EscapeState {
+fn escape_state(state: &State, focused: Option<&str>) -> escape_routing::State {
+    escape_routing::State {
         alert_presented: state.diagnostics.confirmation.is_some(),
         write_confirmation_presented: state
             .cell_editor
@@ -2177,7 +2195,14 @@ fn route_escape(state: &mut State, focused: Option<&str>) -> bool {
         table_search_text: state.table_search.text.clone(),
         table_search_focused: state.table_search.focused || focused == Some("table-search"),
     }
-    .resolve();
+}
+
+fn route_escape(state: &mut State, focused: Option<&str>) -> bool {
+    use escape_routing::Action;
+
+    // Rune dialogs and its native popup/menu key paths own Escape. In
+    // particular, a diagnostics confirmation must not close a layer behind it.
+    let decision = escape_state(state, focused).resolve();
 
     match decision {
         Action::None => false,
@@ -3349,6 +3374,12 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .border(1.0, k.c.border_muted)
             .fill(k.c.layer_01)
             .shadow(18.0, 36.0, k.c.scrim.alpha(0.45))
+            .border_gradient(
+                1.0,
+                theme::color(theme::PAPER).alpha(0.22),
+                k.c.border_muted,
+            )
+            .transition(Transition::scale(0.97).combined(Transition::opacity()))
             .modal(true, dismiss_cell_editor_modal);
         overlays.push(
             rune::el()
@@ -3356,7 +3387,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .fill(k.c.scrim.alpha(0.42))
+                .fill(theme::scrim(k.dark))
                 .a11y_hidden(),
         );
         overlays.push(
@@ -3368,6 +3399,37 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .padding(20.0)
                 .center()
                 .child(editor),
+        );
+    }
+    if s.row_delete_confirmation.is_some() {
+        let sheet = row_delete_host::view(s, &k)
+            .key("row-delete-modal-content")
+            .w(520.0)
+            .max_w(560.0)
+            .radius(12.0)
+            .border(1.0, k.c.border_muted)
+            .fill(k.c.layer_01)
+            .shadow(18.0, 36.0, k.c.scrim.alpha(0.45))
+            .transition(Transition::scale(0.97).combined(Transition::opacity()))
+            .modal(true, dismiss_row_delete_modal);
+        overlays.push(
+            rune::el()
+                .key("row-delete-scrim")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(theme::scrim(k.dark))
+                .a11y_hidden(),
+        );
+        overlays.push(
+            rune::el()
+                .key("row-delete-modal-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .padding(20.0)
+                .center()
+                .child(sheet),
         );
     }
     if s.export_open {
@@ -3479,7 +3541,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .fill(k.c.scrim.alpha(0.42))
+                .fill(theme::scrim(k.dark))
                 .a11y_hidden(),
         );
         overlays.push(
@@ -3497,9 +3559,14 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                         .gap(10.0)
                         .padding(18.0)
                         .radius(12.0)
-                        .border(1.0, k.c.border_muted)
+                        .border_gradient(
+                            1.0,
+                            theme::color(theme::PAPER).alpha(0.22),
+                            k.c.border_muted,
+                        )
                         .fill(k.c.layer_01)
                         .shadow(18.0, 36.0, k.c.scrim.alpha(0.45))
+                        .transition(Transition::scale(0.97).combined(Transition::opacity()))
                         .child(title)
                         .child(headers)
                         .child(if let Some(button) = current_view_sql {
@@ -5153,6 +5220,7 @@ mod tests {
     }
 
     #[test]
+    #[test]
     fn runtime_mounts_diagnostics_and_preserves_global_palette_shortcut() {
         let mut runtime = Runtime::new(
             connections::fixture_state(),
@@ -5163,7 +5231,7 @@ mod tests {
         runtime.on_key = Some(copy_shortcut);
         runtime.frame(0.0);
         let mut mods = KeyEvent {
-            key: Key::Text("p".into()),
+            key: Key::Text("d".into()),
             mods: Default::default(),
         }
         .mods;
@@ -5171,6 +5239,16 @@ mod tests {
         mods.shift = true;
         runtime.key(KeyEvent {
             key: Key::Text("p".into()),
+            mods,
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_ne!(
+            runtime.state.route,
+            Route::Diagnostics,
+            "Cmd+Shift+P belongs to Diagnostics pause/resume, not opening the window"
+        );
+        runtime.key(KeyEvent {
+            key: Key::Text("d".into()),
             mods,
         });
         runtime.frame(1.0 / 60.0);

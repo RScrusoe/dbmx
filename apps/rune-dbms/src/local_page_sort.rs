@@ -48,26 +48,26 @@ pub fn sorted_row_indexes(
     if !can_sort_locally(rows, column) {
         return None;
     }
-    let mut indexes: Vec<_> = (0..rows.len()).collect();
-    indexes.sort_by(|&a, &b| {
-        let l = &rows[a][column];
-        let r = &rows[b][column];
-        match (l, r) {
-            (CellValue::Null, CellValue::Null) => a.cmp(&b),
-            (CellValue::Null, _) => Ordering::Greater,
-            (_, CellValue::Null) => Ordering::Less,
-            _ => {
-                let ord = compare(l, r, column_type);
-                let ord = if direction == Direction::Ascending {
-                    ord
-                } else {
-                    ord.reverse()
-                };
-                ord.then_with(|| a.cmp(&b))
-            }
+    let mut decorated: Vec<(usize, SortKey)> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| (i, SortKey::new(&row[column], column_type)))
+        .collect();
+    decorated.sort_by(|a, b| match (&a.1.kind, &b.1.kind) {
+        (KeyKind::Null, KeyKind::Null) => a.0.cmp(&b.0),
+        (KeyKind::Null, _) => Ordering::Greater,
+        (_, KeyKind::Null) => Ordering::Less,
+        _ => {
+            let ord = key_cmp(&a.1, &b.1);
+            let ord = if direction == Direction::Ascending {
+                ord
+            } else {
+                ord.reverse()
+            };
+            ord.then_with(|| a.0.cmp(&b.0))
         }
     });
-    Some(indexes)
+    Some(decorated.into_iter().map(|(i, _)| i).collect())
 }
 
 pub fn is_numeric_column_type(ty: Option<&str>) -> bool {
@@ -83,39 +83,74 @@ pub fn is_numeric_column_type(ty: Option<&str>) -> bool {
     .any(|s| t.contains(s))
 }
 
-fn compare(a: &CellValue, b: &CellValue, ty: Option<&str>) -> Ordering {
-    if let (CellValue::Boolean(x), CellValue::Boolean(y)) = (a, b) {
-        return x.cmp(y);
-    }
-    if let (Some(x), Some(y)) = (numeric(a, ty), numeric(b, ty)) {
-        return decimal_cmp(&x, &y).unwrap_or_else(|| natural_cmp(&display(a), &display(b)));
-    }
-    match (a, b) {
-        (CellValue::Float(x), CellValue::Float(y)) => {
-            return match (x.is_nan(), y.is_nan()) {
-                (true, true) => Ordering::Equal,
-                (true, false) => Ordering::Greater,
-                (false, true) => Ordering::Less,
-                _ => x.partial_cmp(y).unwrap_or(Ordering::Equal),
-            };
+/// Sort key built once per row. `display` and `natural` are precomputed so the
+/// O(n log n) comparisons never rebuild strings or lowercase char buffers.
+struct SortKey {
+    display: String,
+    natural: Vec<char>,
+    kind: KeyKind,
+}
+
+/// The homogeneous (same-category) comparison that `compare` used to perform
+/// on a pair of raw values. Cross-category pairs fall back to natural display
+/// ordering, exactly as before.
+enum KeyKind {
+    Null,
+    Boolean(bool),
+    Numeric,
+    Float(f64),
+    Date,
+    DateTime,
+    Time,
+    Bytes(Vec<u8>),
+    Text,
+}
+
+impl SortKey {
+    fn new(value: &CellValue, ty: Option<&str>) -> Self {
+        let display = display(value);
+        let natural = lowercase_chars(&display);
+        let kind = match value {
+            CellValue::Null => KeyKind::Null,
+            CellValue::Boolean(x) => KeyKind::Boolean(*x),
+            CellValue::Signed(_) | CellValue::Unsigned(_) | CellValue::Decimal(_) => {
+                KeyKind::Numeric
+            }
+            CellValue::Text(_) if is_numeric_column_type(ty) => KeyKind::Numeric,
+            CellValue::Float(x) => KeyKind::Float(*x),
+            CellValue::Date(_) => KeyKind::Date,
+            CellValue::DateTime(_) => KeyKind::DateTime,
+            CellValue::Time(_) => KeyKind::Time,
+            CellValue::Bytes(x) => KeyKind::Bytes(x.clone()),
+            CellValue::Text(_) | CellValue::TruncatedText(_) => KeyKind::Text,
+        };
+        Self {
+            display,
+            natural,
+            kind,
         }
-        (CellValue::Date(x), CellValue::Date(y))
-        | (CellValue::DateTime(x), CellValue::DateTime(y))
-        | (CellValue::Time(x), CellValue::Time(y)) => return x.cmp(y),
-        (CellValue::Bytes(x), CellValue::Bytes(y)) => return x.cmp(y),
-        _ => {}
-    }
-    natural_cmp(&display(a), &display(b))
-}
-fn numeric(v: &CellValue, ty: Option<&str>) -> Option<String> {
-    match v {
-        CellValue::Signed(x) => Some(x.to_string()),
-        CellValue::Unsigned(x) => Some(x.to_string()),
-        CellValue::Decimal(s) => Some(s.clone()),
-        CellValue::Text(s) if is_numeric_column_type(ty) => Some(s.clone()),
-        _ => None,
     }
 }
+
+fn key_cmp(a: &SortKey, b: &SortKey) -> Ordering {
+    match (&a.kind, &b.kind) {
+        (KeyKind::Boolean(x), KeyKind::Boolean(y)) => x.cmp(y),
+        (KeyKind::Numeric, KeyKind::Numeric) => decimal_cmp(&a.display, &b.display)
+            .unwrap_or_else(|| natural_cmp(&a.natural, &b.natural)),
+        (KeyKind::Float(x), KeyKind::Float(y)) => match (x.is_nan(), y.is_nan()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            _ => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        },
+        (KeyKind::Date, KeyKind::Date)
+        | (KeyKind::DateTime, KeyKind::DateTime)
+        | (KeyKind::Time, KeyKind::Time) => a.display.cmp(&b.display),
+        (KeyKind::Bytes(x), KeyKind::Bytes(y)) => x.cmp(y),
+        _ => natural_cmp(&a.natural, &b.natural),
+    }
+}
+
 fn display(v: &CellValue) -> String {
     match v {
         CellValue::Null => String::new(),
@@ -131,6 +166,17 @@ fn display(v: &CellValue) -> String {
         CellValue::Float(x) => x.to_string(),
         CellValue::Bytes(x) => x.iter().map(|b| format!("{b:02x}")).collect(),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOWERCASE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn lowercase_chars(s: &str) -> Vec<char> {
+    #[cfg(test)]
+    LOWERCASE_CALLS.with(|c| c.set(c.get() + 1));
+    s.chars().flat_map(char::to_lowercase).collect()
 }
 
 // Decimal magnitude representation avoids conversion through f64 and handles
@@ -214,9 +260,7 @@ fn decimal_cmp(a: &str, b: &str) -> Option<Ordering> {
     Some(if an { mag.reverse() } else { mag })
 }
 
-fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let x: Vec<char> = a.chars().flat_map(char::to_lowercase).collect();
-    let y: Vec<char> = b.chars().flat_map(char::to_lowercase).collect();
+fn natural_cmp(x: &[char], y: &[char]) -> Ordering {
     let (mut i, mut j) = (0, 0);
     while i < x.len() && j < y.len() {
         if x[i].is_ascii_digit() && y[j].is_ascii_digit() {
@@ -382,6 +426,146 @@ mod tests {
         assert_eq!(
             decimal_cmp("9007199254740993", "9007199254740992"),
             Some(Ordering::Greater)
+        );
+    }
+
+    // ---- Regression coverage for the precomputed-key (decorate-sort-undecorate) sort ----
+
+    /// Verbatim copy of the pre-refactor comparator, kept as an oracle so the
+    /// Schwartzian transform is proven byte-for-byte compatible on mixed data.
+    fn old_natural_cmp(a: &str, b: &str) -> Ordering {
+        let x: Vec<char> = a.chars().flat_map(char::to_lowercase).collect();
+        let y: Vec<char> = b.chars().flat_map(char::to_lowercase).collect();
+        natural_cmp(&x, &y)
+    }
+    fn old_numeric(v: &CellValue, ty: Option<&str>) -> Option<String> {
+        match v {
+            CellValue::Signed(x) => Some(x.to_string()),
+            CellValue::Unsigned(x) => Some(x.to_string()),
+            CellValue::Decimal(s) => Some(s.clone()),
+            CellValue::Text(s) if is_numeric_column_type(ty) => Some(s.clone()),
+            _ => None,
+        }
+    }
+    fn old_compare(a: &CellValue, b: &CellValue, ty: Option<&str>) -> Ordering {
+        if let (CellValue::Boolean(x), CellValue::Boolean(y)) = (a, b) {
+            return x.cmp(y);
+        }
+        if let (Some(x), Some(y)) = (old_numeric(a, ty), old_numeric(b, ty)) {
+            return decimal_cmp(&x, &y)
+                .unwrap_or_else(|| old_natural_cmp(&display(a), &display(b)));
+        }
+        match (a, b) {
+            (CellValue::Float(x), CellValue::Float(y)) => {
+                return match (x.is_nan(), y.is_nan()) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Greater,
+                    (false, true) => Ordering::Less,
+                    _ => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+                };
+            }
+            (CellValue::Date(x), CellValue::Date(y))
+            | (CellValue::DateTime(x), CellValue::DateTime(y))
+            | (CellValue::Time(x), CellValue::Time(y)) => return x.cmp(y),
+            (CellValue::Bytes(x), CellValue::Bytes(y)) => return x.cmp(y),
+            _ => {}
+        }
+        old_natural_cmp(&display(a), &display(b))
+    }
+    fn old_sorted_row_indexes(
+        rows: &[Vec<CellValue>],
+        column: usize,
+        ty: Option<&str>,
+        direction: Direction,
+    ) -> Option<Vec<usize>> {
+        if !can_sort_locally(rows, column) {
+            return None;
+        }
+        let mut indexes: Vec<_> = (0..rows.len()).collect();
+        indexes.sort_by(|&a, &b| {
+            let l = &rows[a][column];
+            let r = &rows[b][column];
+            match (l, r) {
+                (CellValue::Null, CellValue::Null) => a.cmp(&b),
+                (CellValue::Null, _) => Ordering::Greater,
+                (_, CellValue::Null) => Ordering::Less,
+                _ => {
+                    let ord = old_compare(l, r, ty);
+                    let ord = if direction == Direction::Ascending {
+                        ord
+                    } else {
+                        ord.reverse()
+                    };
+                    ord.then_with(|| a.cmp(&b))
+                }
+            }
+        });
+        Some(indexes)
+    }
+
+    fn mixed_200_rows() -> Vec<Vec<CellValue>> {
+        let variants = [
+            CellValue::Null,
+            CellValue::Boolean(true),
+            CellValue::Boolean(false),
+            CellValue::Signed(-42),
+            CellValue::Signed(7),
+            CellValue::Unsigned(u64::MAX),
+            CellValue::Decimal("-0.00001".into()),
+            CellValue::Decimal("10.5".into()),
+            CellValue::Text("file10".into()),
+            CellValue::Text("file9".into()),
+            CellValue::Text("A02".into()),
+            CellValue::Text("a2".into()),
+            CellValue::Text("-10".into()),
+            CellValue::Float(f64::NAN),
+            CellValue::Float(1.0),
+            CellValue::Float(f64::NEG_INFINITY),
+            CellValue::Date("2024-01-02".into()),
+            CellValue::DateTime("2024-01-02T03:04:05".into()),
+            CellValue::Time("03:04:05".into()),
+            CellValue::Bytes(vec![0x00, 0xff]),
+        ];
+        (0..200)
+            .map(|i| vec![variants[i % variants.len()].clone()])
+            .collect()
+    }
+
+    #[test]
+    fn mixed_200_row_page_matches_old_behavior_both_directions() {
+        let page = mixed_200_rows();
+        for ty in [None, Some("DECIMAL"), Some("BIGINT")] {
+            for direction in [Direction::Ascending, Direction::Descending] {
+                assert_eq!(
+                    sorted_row_indexes(&page, 0, ty, direction),
+                    old_sorted_row_indexes(&page, 0, ty, direction),
+                    "ty={ty:?} direction={direction:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_sorting_reuses_precomputed_lowercase_keys() {
+        LOWERCASE_CALLS.with(|c| c.set(0));
+        let page = mixed_200_rows();
+        let built = sorted_row_indexes(&page, 0, Some("DECIMAL"), Direction::Ascending);
+        assert!(built.is_some());
+        assert_eq!(
+            LOWERCASE_CALLS.with(|c| c.get()),
+            200,
+            "one lowercase key per row, none per comparison"
+        );
+
+        // Repeated sorts rebuild exactly one key per row each time, never one
+        // per comparison, so the O(n log n) work stays allocation-free here.
+        for _ in 0..5 {
+            let _ = sorted_row_indexes(&page, 0, Some("DECIMAL"), Direction::Descending);
+        }
+        assert_eq!(
+            LOWERCASE_CALLS.with(|c| c.get()),
+            200 * 6,
+            "lowercase keys built only during decoration"
         );
     }
 }

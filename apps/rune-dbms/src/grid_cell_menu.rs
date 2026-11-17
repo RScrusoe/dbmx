@@ -37,6 +37,7 @@ pub enum CellMenuIntent {
     AddToScratchpad,
     CopyLocalIso,
     Open,
+    DeleteRow(usize),
 }
 
 impl CellMenuIntent {
@@ -52,6 +53,8 @@ impl CellMenuIntent {
             Self::AddToScratchpad => "Add to scratchpad".into(),
             Self::CopyLocalIso => "Copy as local ISO".into(),
             Self::Open => "Open".into(),
+            Self::DeleteRow(1) => "Delete Row".into(),
+            Self::DeleteRow(count) => format!("Delete {count} Rows"),
         }
     }
 }

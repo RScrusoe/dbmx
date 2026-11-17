@@ -211,17 +211,22 @@ fn database_recent_names(s: &State) -> Vec<String> {
     s.recent_databases.iter().take(5).cloned().collect()
 }
 
-fn database_chooser_names(s: &State) -> Vec<String> {
+fn database_chooser_names_from(s: &State, filtered: &[&str]) -> Vec<String> {
     let recent = database_recent_names(s);
     let mut seen: std::collections::HashSet<String> = recent.iter().cloned().collect();
     let mut names = recent;
     names.extend(
-        browse::filter_catalog(&s.databases, &s.database_search.text)
-            .into_iter()
-            .filter(|name| seen.insert((*name).to_owned()))
-            .map(str::to_owned),
+        filtered
+            .iter()
+            .filter(|name| seen.insert((**name).to_owned()))
+            .map(|name| (*name).to_owned()),
     );
     names
+}
+
+fn database_chooser_names(s: &State) -> Vec<String> {
+    let filtered = browse::filter_catalog(&s.databases, &s.database_search.text);
+    database_chooser_names_from(s, &filtered)
 }
 
 pub(super) fn retain_database_chooser_highlight(s: &mut State) {
@@ -296,12 +301,13 @@ fn database_chooser_key(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> b
 fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
     let recent = database_recent_names(s);
     let recent_set: std::collections::HashSet<&str> = recent.iter().map(String::as_str).collect();
-    let all = browse::filter_catalog(&s.databases, &s.database_search.text)
-        .into_iter()
-        .filter(|name| !recent_set.contains(name))
-        .map(str::to_owned)
+    let filtered = browse::filter_catalog(&s.databases, &s.database_search.text);
+    let all = filtered
+        .iter()
+        .filter(|name| !recent_set.contains(**name))
+        .map(|name| (*name).to_owned())
         .collect::<Vec<_>>();
-    let names = database_chooser_names(s);
+    let names = database_chooser_names_from(s, &filtered);
     let active = s
         .database_chooser_highlight
         .as_ref()

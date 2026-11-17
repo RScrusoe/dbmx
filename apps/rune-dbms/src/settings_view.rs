@@ -214,10 +214,20 @@ impl SettingsViewState {
                 .is_some_and(|deadline| now >= deadline)
         {
             self.autosave_deadline = None;
-            let connect = parse_timeout(&self.connect_timeout.text)
-                .ok()?
-                .clamp(1, 600);
-            let query = parse_timeout(&self.query_timeout.text).ok()?.clamp(1, 600);
+            let connect = match parse_timeout(&self.connect_timeout.text) {
+                Ok(value) => value.clamp(1, 600),
+                Err(reason) => {
+                    self.error = Some(format!("Connection timeout {reason}"));
+                    return None;
+                }
+            };
+            let query = match parse_timeout(&self.query_timeout.text) {
+                Ok(value) => value.clamp(1, 600),
+                Err(reason) => {
+                    self.error = Some(format!("Query timeout {reason}"));
+                    return None;
+                }
+            };
             if self.connect_timeout.text.trim() != connect.to_string() {
                 self.connect_timeout = TextEdit::new(connect.to_string());
             }
@@ -425,16 +435,16 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
         })
         .build(kit)
         .key("accent-color-reset");
-    let accent_status =
-        text(state.accent_error.as_deref().unwrap_or(
-            "Applies to focus, selection, and prominent controls. Reset restores teal.",
-        ))
-        .font(TextStyle::new(12.0, 430.0))
-        .color(if state.accent_error.is_some() {
-            t.danger.fg
-        } else {
-            t.text_muted
-        });
+    let accent_status = text(state.accent_error.as_deref().unwrap_or(
+        "Applies to selection, focus, and prominent controls. Reset restores the built-in teal.",
+    ))
+    .font(TextStyle::new(12.0, 430.0))
+    .wrap()
+    .color(if state.accent_error.is_some() {
+        t.danger.fg
+    } else {
+        t.text_muted
+    });
     let resume = Button::new("Resume last session")
         .variant(if state.settings.startup_mode == StartupMode::Resume {
             ButtonVariant::Submit
@@ -598,8 +608,9 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
                 ),
         )
         .child(
-            text("Seconds · 1–600. Defaults: 10 for connections and 60 for queries.")
+            text("How long to wait when opening a connection or running a table/query page fetch, from 1 to 600 seconds.")
                 .font(TextStyle::new(12.0, 430.0))
+                .wrap()
                 .color(t.text_muted),
         )
         .child(
@@ -626,12 +637,12 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
                 .font(TextStyle::new(15.0, 620.0))
                 .color(t.text_base),
         )
+        .child(row().gap(10.0).center_y().child(timestamp))
         .child(
-            row().gap(10.0).center_y().child(timestamp).child(
-                text("Changes how date and time columns are shown.")
-                    .font(TextStyle::new(12.0, 430.0))
-                    .color(t.text_muted),
-            ),
+            text("Default display for datetime columns. Copy, filter, and edit always use the canonical database value.")
+                .font(TextStyle::new(12.0, 430.0))
+                .wrap()
+                .color(t.text_muted),
         )
         .child(row().gap(12.0).center_y().child(save))
 }
@@ -835,6 +846,30 @@ mod tests {
         assert_eq!(settings.connect_timeout_seconds, Some(600));
         assert_eq!(settings.query_timeout_seconds, Some(1));
         assert!(state.accept_save(generation, Ok::<_, String>(())));
+    }
+
+    #[test]
+    fn autosave_reports_invalid_timeout_instead_of_silently_discarding_the_edit() {
+        let mut state = SettingsViewState::default();
+        state.observed_draft = Some(state.draft_signature());
+        state.poll_autosave(1.0);
+        state.connect_timeout.text = "abc".into();
+        assert!(state.poll_autosave(1.1).is_none());
+        assert!(state.poll_autosave(1.4).is_none());
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Connection timeout must be a whole number")
+        );
+        assert!(state.autosave_wake_after(1.4).is_none());
+
+        state.connect_timeout.text = "45".into();
+        state.query_timeout.text = "xyz".into();
+        assert!(state.poll_autosave(1.5).is_none());
+        assert!(state.poll_autosave(1.8).is_none());
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Query timeout must be a whole number")
+        );
     }
 
     #[test]

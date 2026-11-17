@@ -52,6 +52,10 @@ pub(super) fn dispatch(state: &mut State, target: CellTarget, intent: Intent, tx
         state.error = Some("Cell action expired because its table or page changed.".into());
         return;
     }
+    if matches!(intent, Intent::DeleteRow(_)) {
+        crate::row_delete_host::request(state, &target);
+        return;
+    }
     if matches!(target.value, CellValue::Truncated) {
         resolve_truncated(state, target, intent, tab_id, generation);
         return;
@@ -444,6 +448,9 @@ fn perform(
         }
         Intent::Open => {
             state.error = Some("SQL result cells cannot be opened as editable table cells.".into())
+        }
+        Intent::DeleteRow(_) => {
+            state.error = Some("Row deletion must be requested before value resolution.".into())
         }
     }
 }

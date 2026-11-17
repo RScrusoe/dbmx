@@ -9,7 +9,7 @@ use super::{
     command_palette::{Destination, Item, Layer, RankedResults},
     palette_highlight::PaletteHighlight,
 };
-use rune::{col, row, spacer, text, Cx, El, Key, ScrollSpec, TextEdit, TextStyle, Tx};
+use rune::{col, row, spacer, text, Cx, El, Key, ScrollSpec, TextEdit, TextStyle, Transition, Tx};
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 use std::collections::HashMap;
 
@@ -206,6 +206,7 @@ pub fn view<H: CommandPaletteHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
         .fill(c.layer_01)
         .border(1.0, c.border_muted)
         .shadow(18.0, 36.0, c.scrim.alpha(0.45))
+        .transition(Transition::offset(0.0, -8.0).combined(Transition::opacity()))
         .child(header)
         .child(rune::el().w_full().h(1.0).fill(c.border_muted))
         .child(
@@ -464,16 +465,18 @@ fn empty_message(layer: &Layer) -> String {
     }
 }
 
-fn layer_hint(layer: &Layer) -> &'static str {
+fn layer_hint(layer: &Layer) -> String {
     match layer {
-        Layer::Default => "Browse destinations · db: databases · > actions",
-        Layer::Connections => "Search connections — Return chooses one",
-        Layer::BrowseDatabases { .. } => "Search cached databases — Return chooses one",
-        Layer::BrowseTables { .. } => "Search cached tables — Return opens one",
-        Layer::RecentTables => "Recent tables — Return reopens in a new tab",
-        Layer::Databases => "Search databases — Return opens its tables",
-        Layer::Tables { .. } => "Search tables in this database",
-        Layer::Actions => "Run an action",
+        Layer::Default => "Browse a table, type db: for databases, > for actions".into(),
+        Layer::Connections => "Search connections — Enter chooses one".into(),
+        Layer::BrowseDatabases { .. } => "Search cached databases — Enter chooses one".into(),
+        Layer::BrowseTables { database } => {
+            format!("Search cached tables in {}", database.name)
+        }
+        Layer::RecentTables => "Search recently visited tables — Enter reopens in a new tab".into(),
+        Layer::Databases => "Search databases — Enter opens its tables".into(),
+        Layer::Tables { database } => format!("Tables in {}", database.name),
+        Layer::Actions => "Run an action".into(),
     }
 }
 

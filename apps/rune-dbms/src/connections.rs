@@ -7,11 +7,11 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use my_dbms_ffi::{ConnectionProfileRecord, ProfileAccessMode, RecentQuickConnectRecord};
-use rune::{col, icon, row, spacer, text, Color, Cursor, El, Key, ScrollSpec, TextStyle};
+use rune::{col, el, icon, row, spacer, text, Color, Cursor, El, Key, ScrollSpec, TextStyle};
 use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, Kit};
 
 use crate::profile_actions_host;
-use crate::{show_settings, State};
+use crate::{show_settings, theme, State};
 
 /// Debug-only data for desktop render checks. These records are invented and
 /// never reach persistent storage or a live connection.
@@ -493,8 +493,19 @@ pub fn landing(state: &State, kit: &Kit, columns: usize) -> El {
         });
 
     let hero = row()
+        .key("quick-connect-hero")
         .w_full()
         .gap(18.0)
+        .padding(18.0)
+        .radius(16.0)
+        .radial_gradient(
+            [0.18, 0.1],
+            420.0,
+            &[
+                (0.0, colors.accent.alpha(0.13)),
+                (1.0, colors.accent.alpha(0.0)),
+            ],
+        )
         .child(
             row()
                 .key("quick-connect-hero-icon")
@@ -511,9 +522,15 @@ pub fn landing(state: &State, kit: &Kit, columns: usize) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .child(
-                    text("QUICK CONNECT")
-                        .font(TextStyle::new(12.0, 650.0))
-                        .color(colors.accent),
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(el().w(6.0).h(6.0).radius(3.0).fill(colors.accent))
+                        .child(
+                            text("Quick connect")
+                                .font(TextStyle::new(12.0, 650.0))
+                                .color(colors.accent),
+                        ),
                 )
                 .child(
                     text("Pick up where you left off")
@@ -846,34 +863,23 @@ struct StartColors {
 
 impl StartColors {
     fn new(kit: &Kit) -> Self {
-        let mut colors = if kit.dark {
-            Self {
-                accent: color("#4ac9d8"),
-                accent_wash: color("#304d50"),
-                content: color("#292929"),
-                raised: color("#373737"),
-                border: color("#414141"),
-                hover: color("#373737"),
-                pressed: color("#424242"),
-                text: color("#e7e7e7"),
-                muted: color("#a4a4a4"),
-                warning: color("#f1a44e"),
-                warning_wash: color("#493b2c"),
-            }
+        let brand = if kit.dark {
+            theme::dark()
         } else {
-            Self {
-                accent: color("#0a707f"),
-                accent_wash: color("#e3f3f5"),
-                content: color("#fcfcfc"),
-                raised: color("#ffffff"),
-                border: color("#d7d7d7"),
-                hover: color("#f2f2f2"),
-                pressed: color("#e8e8e8"),
-                text: color("#252525"),
-                muted: color("#686868"),
-                warning: color("#9b5700"),
-                warning_wash: color("#f7efe3"),
-            }
+            theme::light()
+        };
+        let mut colors = Self {
+            accent: brand.signal,
+            accent_wash: brand.signal.alpha(0.15),
+            content: brand.base,
+            raised: brand.surface,
+            border: brand.rule,
+            hover: brand.surface,
+            pressed: brand.rule,
+            text: brand.text,
+            muted: kit.c.text_muted,
+            warning: brand.signal,
+            warning_wash: brand.signal.alpha(0.12),
         };
         colors.accent = kit.c.text_accent;
         colors.accent_wash = kit.alpha(kit.c.text_accent, 0.15);

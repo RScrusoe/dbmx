@@ -229,6 +229,12 @@ pub struct TimestampSourceSnapshot {
 pub trait GridStateAccess {
     fn grid_state(&self) -> &GridState;
     fn grid_state_mut(&mut self) -> &mut GridState;
+
+    /// Hosts that support row deletion opt in here. Default off keeps every
+    /// existing grid embedding unchanged.
+    fn can_delete_rows(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -711,6 +717,10 @@ impl GridState {
     }
 
     /// Selected bounded page rows, in canonical ascending page-index order.
+    pub fn has_primary_key(&self) -> bool {
+        self.columns.iter().any(|column| column.primary_key)
+    }
+
     pub fn selected_row_indices(&self) -> Vec<usize> {
         (0..self.rows.len())
             .filter(|&index| {
@@ -1629,7 +1639,12 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                 .trigger(el())
                 .open(true)
                 .gutter(0.0);
-            for action in cell_menu::actions_for_target(&target) {
+            let mut actions = cell_menu::actions_for_target(&target);
+            if state.can_delete_rows() {
+                let count = state.grid_state().selected_row_indices().len().max(1);
+                actions.push(cell_menu::CellMenuIntent::DeleteRow(count));
+            }
+            for action in actions {
                 let item_target = target.clone();
                 menu = menu.item(MenuItem::new(action.label()).on_select_tx(
                     move |state: &mut S, tx| {
