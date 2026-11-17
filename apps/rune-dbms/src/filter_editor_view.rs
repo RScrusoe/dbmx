@@ -5,8 +5,43 @@ use super::filter_editor::{
     available_operators, FilterEditorEffect, FilterEditorModel, FilterOperator,
 };
 use my_dbms_ffi::TableColumnRecord;
-use rune::{col, row, spacer, text, Cx, El, ScrollSpec};
-use rune_kit::{Button, ButtonVariant, Kit, Select, SelectAppearance, TextInput};
+use rune::{col, row, spacer, text, Cx, El, ScrollSpec, TextStyle};
+use rune_kit::{Button, ButtonVariant, Checkbox, Kit, Select, SelectAppearance, TextInput};
+
+/// The column select never gets narrower than this, nor than its longest option.
+const COLUMN_SELECT_MIN_WIDTH: f32 = 150.0;
+/// Field inset, gap, chevron cell and trailing padding around the selected label.
+const COLUMN_SELECT_CHROME: f32 = 54.0;
+
+fn column_select_width(columns: &[TableColumnRecord], label: TextStyle) -> f32 {
+    columns
+        .iter()
+        .map(|c| rune::text::measure(&c.name, &[], label, None).0 + COLUMN_SELECT_CHROME)
+        .fold(COLUMN_SELECT_MIN_WIDTH, f32::max)
+}
+
+/// Apply and Enter share one path: validate, snapshot what was applied, dispatch.
+fn apply_filters<H: FilterEditorHost>(h: &mut H) {
+    let cols = h.filter_columns().to_vec();
+    let prepared = {
+        let m = h.filter_editor();
+        m.prepare(&cols, |col, val| h.convert_filter_value(col, val))
+    };
+    match prepared {
+        Ok(filters) => {
+            h.filter_editor_mut().mark_applied(filters.clone());
+            h.filter_editor_effect(FilterEditorEffect::Apply(filters));
+        }
+        Err(error) => h.filter_editor_mut().validation = Some(error),
+    }
+}
+
+fn focus_value_field(row: &mut super::filter_editor::FilterRow) {
+    let edit = &mut row.value_edit;
+    edit.focused = true;
+    edit.anchor = edit.text.len();
+    edit.focus = edit.text.len();
+}
 
 pub trait FilterEditorHost: 'static {
     fn filter_editor(&self) -> &FilterEditorModel;
@@ -32,17 +67,31 @@ pub trait FilterEditorHost: 'static {
     }
 }
 
-pub fn view<H: FilterEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit, overlays: &mut Vec<El>) -> El {
+pub fn view<H: FilterEditorHost>(
+    host: &H,
+    cx: &mut Cx<H>,
+    kit: &Kit,
+    overlays: &mut Vec<El>,
+) -> El {
     let m = host.filter_editor();
     let columns = host.filter_columns();
+    let popup_max_width = cx
+        .layout_size("filter-header-scroll")
+        .map_or(250.0, |size| size[0]);
     let c = &kit.c;
+    // Keep the compact checkbox legible on the filter surface without changing
+    // the shared theme or other uses of the control.
+    let mut checkbox_kit = kit.clone();
+    checkbox_kit.c.border_weak = c.text_muted;
+    checkbox_kit.c.std_border = c.text_accent;
+    checkbox_kit.c.std_icon = c.text_accent;
     let all_enabled = !m.rows.is_empty() && m.rows.iter().all(|r| r.enabled);
     let mut header = row()
         .w_full()
         .center_y()
-        .gap(8.0)
+        .gap(5.0)
         .child(text("Filters"))
-        .child(text("All enabled rows use AND").color(c.text_muted))
+        .child(text("Enabled rows use AND").color(c.text_muted))
         .child(spacer().grow(1.0));
     header = header.child(
         Button::new(if all_enabled {
@@ -87,20 +136,7 @@ pub fn view<H: FilterEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit, overlays: &
     header = header.child(
         Button::new("Apply filters")
             .variant(ButtonVariant::Submit)
-            .on_press(|h: &mut H| {
-                let cols = h.filter_columns().to_vec();
-                let prepared = {
-                    let m = h.filter_editor();
-                    m.prepare(&cols, |col, val| h.convert_filter_value(col, val))
-                };
-                match prepared {
-                    Ok(filters) => {
-                        h.filter_editor_mut().mark_applied(filters.clone());
-                        h.filter_editor_effect(FilterEditorEffect::Apply(filters));
-                    }
-                    Err(error) => h.filter_editor_mut().validation = Some(error),
-                }
-            })
+            .on_press(|h: &mut H| apply_filters(h))
             .build(kit)
             .key("filter-editor-apply"),
     );
@@ -121,7 +157,9 @@ pub fn view<H: FilterEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit, overlays: &
             .label("Column")
             .placeholder("Column")
             .appearance(SelectAppearance::Field)
-            .width(150.0)
+            .width(column_select_width(&columns, kit.ty.ui_compact))
+            .popup_width(column_select_width(&columns, kit.ty.ui_compact))
+            .popup_max_width(popup_max_width)
             .current(current_column)
             .open(row_state.column_open)
             .on_toggle(move |h: &mut H| {
@@ -148,6 +186,9 @@ pub fn view<H: FilterEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit, overlays: &
                 h.filter_column_changed(value);
                 if let Some(r) = h.filter_editor_mut().row_mut(id) {
                     r.column_open = false;
+                    if r.operator.requires_value() {
+                        focus_value_field(r);
+                    }
                 }
                 h.filter_column_select_open_changed(false);
             })
@@ -192,9 +233,10 @@ pub fn view<H: FilterEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit, overlays: &
             .center_y()
             .gap(5.0)
             .child(
-                Button::new(if row_state.enabled { "☑" } else { "□" })
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(move |h: &mut H| {
+                Checkbox::new(row_state.enabled)
+                    .label("Filter enabled")
+                    .hide_label()
+                    .on_toggle(move |h: &mut H| {
                         let enabled = h
                             .filter_editor()
                             .rows
@@ -203,12 +245,8 @@ pub fn view<H: FilterEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit, overlays: &
                             .is_some_and(|r| !r.enabled);
                         h.filter_editor_mut().set_enabled(id, enabled);
                     })
-                    .build(kit)
-                    .label(if row_state.enabled {
-                        "Disable filter"
-                    } else {
-                        "Enable filter"
-                    })
+                    .build(&checkbox_kit)
+                    .size(24.0, 24.0)
                     .key(format!("filter-enabled-{id}")),
             )
             .child(column_select)
@@ -256,6 +294,7 @@ pub fn view<H: FilterEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit, overlays: &
                     h.filter_editor_mut().edit_value(id, false, value.clone());
                     h.filter_value_changed(&value);
                 })
+                .on_submit(move |h: &mut H, _| apply_filters(h))
                 .build(kit)
                 .key(format!("filter-value-{id}"));
             line = if first_row {
@@ -284,6 +323,7 @@ pub fn view<H: FilterEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit, overlays: &
                         h.filter_editor_mut().edit_value(id, true, value.clone());
                         h.filter_value_changed(&value);
                     })
+                    .on_submit(move |h: &mut H, _| apply_filters(h))
                     .build(kit)
                     .key(format!("filter-second-value-{id}"));
                 line = line.child(second);
@@ -295,17 +335,7 @@ pub fn view<H: FilterEditorHost>(host: &H, _: &mut Cx<H>, kit: &Kit, overlays: &
                 .on_press(move |h: &mut H| {
                     let cols = h.filter_columns().to_vec();
                     h.filter_editor_mut().remove_row(id, &cols);
-                    let prepared = {
-                        let m = h.filter_editor();
-                        m.prepare(&cols, |col, val| h.convert_filter_value(col, val))
-                    };
-                    match prepared {
-                        Ok(filters) => {
-                            h.filter_editor_mut().mark_applied(filters.clone());
-                            h.filter_editor_effect(FilterEditorEffect::Apply(filters));
-                        }
-                        Err(error) => h.filter_editor_mut().validation = Some(error),
-                    }
+                    apply_filters(h);
                 })
                 .build(kit)
                 .key(format!("filter-remove-{id}")),
@@ -413,6 +443,15 @@ mod runtime_tests {
                 "10".into(),
                 "20".into(),
             ));
+        h.model
+            .rows
+            .push(super::super::filter_editor::FilterRow::new(
+                "email".into(),
+                FilterOperator::Equal,
+                false,
+                "example".into(),
+                "".into(),
+            ));
         h.model.selected_row = h.model.rows.first().map(|r| r.id);
         h
     }
@@ -431,6 +470,228 @@ mod runtime_tests {
         rt.pointer_up(p.0, p.1);
         rt.frame(1.0 / 60.0);
     }
+    #[test]
+    fn row_checkbox_pointer_keyboard_and_check_all_preserve_state() {
+        let host = synthetic_host();
+        let first = host.model.rows[0].id;
+        let second = host.model.rows[1].id;
+        let mut rt = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        fn node<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+            if value["key"] == key {
+                return Some(value);
+            }
+            value["children"]
+                .as_array()?
+                .iter()
+                .find_map(|child| node(child, key))
+        }
+        let tree = rt.accessibility_json();
+        for (id, state) in [(first, "checked"), (second, "unchecked")] {
+            let key = format!("filter-enabled-{id}");
+            let checkbox = node(&tree, &key).expect("accessible checkbox");
+            assert_eq!(checkbox["role"], "check-box");
+            assert_eq!(checkbox["name"], "Filter enabled");
+            assert!(checkbox["states"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s == state));
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(&key))
+                .unwrap()
+                .rect;
+            assert!(rect[2] >= 24.0 && rect[3] >= 24.0, "{rect:?}");
+        }
+        click(&mut rt, &format!("filter-enabled-{first}"));
+        assert!(!rt.state.model.rows[0].enabled);
+        click(&mut rt, &format!("filter-enabled-{second}"));
+        assert!(rt.state.model.rows[1].enabled);
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert!(
+            !rt.state.model.rows[1].enabled,
+            "Space toggles focused checkbox"
+        );
+        click(&mut rt, "filter-editor-toggle-all");
+        assert!(rt.state.model.rows.iter().all(|row| row.enabled));
+        click(&mut rt, "filter-editor-toggle-all");
+        assert!(rt.state.model.rows.iter().all(|row| !row.enabled));
+        assert!(rt.state.effects.is_empty());
+    }
+
+    #[test]
+    fn column_select_fits_the_longest_column_name() {
+        let mut host = synthetic_host();
+        host.columns.push(TableColumnRecord {
+            name: "internal_recruiter_placement_owner_email".into(),
+            data_type: "varchar(255)".into(),
+            nullable: true,
+            column_key: String::new(),
+            is_auto_increment: false,
+        });
+        let id = host.model.rows[0].id;
+        let mut rt = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let kit = crate::settings_view::appearance::kit_with_accent(
+            &rune_theme_opencode::kit(true),
+            None,
+        );
+        let widest = rt
+            .state
+            .columns
+            .iter()
+            .map(|c| rune::text::measure(&c.name, &[], kit.ty.ui_compact, None).0)
+            .fold(0.0, f32::max);
+        let trigger = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(format!("filter-column-{id}-trigger").as_str()))
+            .expect("column select")
+            .rect;
+        assert!(
+            trigger[2] >= widest + COLUMN_SELECT_CHROME,
+            "column select {trigger:?} cuts off a {widest} point name"
+        );
+    }
+
+    #[test]
+    fn long_column_option_fits_popup_at_both_window_sizes() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut host = synthetic_host();
+            let name = "widest_recruiter_placement_owner_email_address_identifier_column";
+            host.columns.push(TableColumnRecord {
+                name: name.into(),
+                data_type: "varchar(255)".into(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            });
+            let id = host.model.rows[0].id;
+            let mut rt = Runtime::new(host, runtime_view, size, Env::new(true, 1.0));
+            rt.frame(0.0);
+            click(&mut rt, &format!("filter-column-{id}-trigger"));
+            let option = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.label.as_deref() == Some(name))
+                .expect("long option");
+            let kit = crate::settings_view::appearance::kit_with_accent(
+                &rune_theme_opencode::kit(true),
+                None,
+            );
+            let measured = rune::text::measure(name, &[], kit.ty.ui_compact, None).0;
+            assert!(
+                option.rect[2] >= measured + 42.0,
+                "option {:?}, label width {measured}",
+                option.rect
+            );
+            assert!(
+                option.rect[0] >= 0.0 && option.rect[0] + option.rect[2] <= size.0 + 1.0,
+                "option outside viewport: {:?}",
+                option.rect
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_column_popup_scrolls_horizontally() {
+        let mut host = synthetic_host();
+        let name = "widest_recruiter_placement_owner_email_address_identifier_column";
+        host.columns.push(TableColumnRecord {
+            name: name.into(),
+            data_type: "varchar".into(),
+            nullable: true,
+            column_key: String::new(),
+            is_auto_increment: false,
+        });
+        let id = host.model.rows[0].id;
+        let mut rt = Runtime::new(host, runtime_view, (293.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        click(&mut rt, &format!("filter-column-{id}-trigger"));
+        let option = |rt: &Runtime<Host>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.label.as_deref() == Some(name))
+                .expect("long option")
+                .rect
+        };
+        let before = option(&rt);
+        rt.wheel_xy(145.0, before[1] + before[3] / 2.0, -500.0, 0.0);
+        rt.frame(0.1);
+        let after = option(&rt);
+        assert!(
+            after[0] < before[0],
+            "popup must scroll: {before:?} -> {after:?}"
+        );
+    }
+
+    #[test]
+    fn choosing_a_column_focuses_the_value_and_enter_applies() {
+        let mut host = synthetic_host();
+        host.model.rows.truncate(1);
+        host.model.rows[0].column = String::new();
+        host.model.rows[0].value_edit = rune::TextEdit::new("");
+        let id = host.model.rows[0].id;
+        let mut rt = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(!rt.state.model.rows[0].value_edit.focused);
+        click(&mut rt, &format!("filter-column-{id}-trigger"));
+        let option = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.key.as_deref().is_some_and(|k| k.starts_with("option"))
+                    && e.label.as_deref() == Some("email")
+            })
+            .expect("email option")
+            .rect;
+        let p = (option[0] + option[2] / 2.0, option[1] + option[3] / 2.0);
+        rt.pointer_down(p.0, p.1);
+        rt.pointer_up(p.0, p.1);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.model.rows[0].column, "email");
+        assert!(
+            rt.state.model.rows[0].value_edit.focused,
+            "the value field takes focus after choosing a column"
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.focused && e.path.contains(&format!("filter-value-{id}/"))),
+            "the value field holds keyboard focus"
+        );
+        rt.key(KeyEvent {
+            key: Key::Text("example".into()),
+            mods: Default::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.model.rows[0].value_edit.text, "example");
+        assert!(rt.state.effects.is_empty(), "typing does not apply");
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            matches!(
+                rt.state.effects.as_slice(),
+                [FilterEditorEffect::Apply(v)]
+                    if v.len() == 1
+                        && v[0].column == "email"
+                        && v[0].value.as_deref() == Some("example")
+            ),
+            "{:?}",
+            rt.state.effects
+        );
+    }
+
     #[test]
     fn runtime_second_value_operator_and_apply_keep_draft_apart_from_keystrokes() {
         let mut host = Host::default();
@@ -658,6 +919,65 @@ mod runtime_tests {
         assert!(
             matches!(rt.state.effects.last(), Some(FilterEditorEffect::Apply(v)) if v.is_empty())
         );
+    }
+
+    #[test]
+    fn full_window_filter_fixture_exports() {
+        fn fixture() -> crate::State {
+            let mut state = crate::State::default();
+            crate::fixture_grid_scene(&mut state);
+            state.filter_editor.add_row(&state.grid.column_metadata());
+            state
+        }
+        let dir = std::env::var_os("RUNE_FILTER_ARTIFACT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("rune-filter-harness"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (width, height) in [(900u32, 620u32), (1280, 800)] {
+            let mut runtime = Runtime::new(
+                fixture(),
+                crate::view,
+                (width as f32, height as f32),
+                Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+            let viewport = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("filter-header-scroll"))
+                .expect("header viewport")
+                .rect;
+            let apply = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("filter-editor-apply"))
+                .expect("Apply button")
+                .rect;
+            assert!(
+                apply[0] >= viewport[0] && apply[0] + apply[2] <= viewport[0] + viewport[2] + 1.0,
+                "Apply clipped: {apply:?} in {viewport:?}"
+            );
+            let path = dir.join(format!("filter-full-window-{width}x{height}.png"));
+            let spec = AppSpec::new(
+                "Filter fixture",
+                (width as f32, height as f32),
+                fixture,
+                crate::view,
+            );
+            let args = Args::parse_from(vec![
+                "rune".into(),
+                "--scale".into(),
+                "1".into(),
+                "--snap".into(),
+                path.to_string_lossy().into_owned(),
+                "--at".into(),
+                "0".into(),
+            ]);
+            headless(App::new(spec).windowless(), args);
+            let png = std::fs::read(path).expect("full-window fixture PNG");
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), width);
+            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), height);
+        }
     }
 
     #[test]

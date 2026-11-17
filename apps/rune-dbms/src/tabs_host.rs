@@ -459,13 +459,7 @@ fn clear_session(state: &State, session_id: String) {
 
 pub(super) fn reorder(state: &mut State, id: &str, destination: usize) {
     if let Some(workspace) = state.tabs.as_mut() {
-        let source = workspace.tabs().iter().position(|tab| tab.id == id);
-        if let Some(source) = source {
-            if source != destination && destination < workspace.tabs().len() {
-                let target = workspace.tabs()[destination].id.clone();
-                let _ = workspace.move_relative(id, &target);
-            }
-        }
+        let _ = workspace.move_to(id, destination);
     }
     refresh_presentations(state);
     persist_navigation(state);
@@ -570,6 +564,41 @@ mod tests {
         state.settings.reset_accent();
         let kit = app_kit(&state, true);
         assert_eq!(state.tabs_view_accent(&kit).color, kit.c.text_accent);
+    }
+
+    #[test]
+    fn reorder_keeps_active_session_and_cached_browse_state() {
+        let mut state = workspace(startup_session::SavedSessionTab {
+            profile_id: "second-profile".into(),
+            database_name: Some("second-db".into()),
+            table_name: Some("second-table".into()),
+        });
+        let key = contextual_ui_key(&state, "first-profile", "first-db", "first-table");
+        state.ui_sessions.save(
+            key.clone(),
+            browse::BrowseState {
+                offset: 75,
+                selected_row: Some("row-1".into()),
+                ..Default::default()
+            },
+        );
+        let session = active_session_id(&state);
+        reorder(&mut state, "rune-tab-1", 1);
+        assert_eq!(
+            state
+                .tab_items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["rune-tab-2", "rune-tab-1"]
+        );
+        assert_eq!(active_tab_id(&state), "rune-tab-1");
+        assert_eq!(active_session_id(&state), session);
+        assert_eq!(state.ui_sessions.get(&key).offset, 75);
+        assert_eq!(
+            state.ui_sessions.get(&key).selected_row.as_deref(),
+            Some("row-1")
+        );
     }
 
     #[test]

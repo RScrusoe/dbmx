@@ -1135,7 +1135,12 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
     let cell_text = kit.c.text_base;
     let muted_text = kit.c.text_muted;
     let find_wash = kit.c.text_accent.alpha(0.14);
-    let diff_wash = kit.c.success.fg.alpha(0.14);
+    let diff_text = kit.c.success.fg;
+    let diff_wash = diff_text.alpha(0.14);
+    let changed_font = rune::TextStyle {
+        weight: 600.0,
+        ..cell_font
+    };
     let columns = state
         .grid_state()
         .columns
@@ -1156,6 +1161,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
 
     let mut table = Table::new(table_state, table_state_mut, row_count, row_id::<S>)
         .name("Database table rows")
+        .row_drag_select(true)
         .zebra(true)
         .cell(move |state: &S, row, column_id| {
             let Some(value) = state.grid_state().cell(row, column_id) else {
@@ -1195,8 +1201,14 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                 };
                 let value = value.to_owned();
                 let content = text(value.clone())
-                    .font(cell_font)
-                    .color(if is_null { muted_text } else { cell_text })
+                    .font(if changed { changed_font } else { cell_font })
+                    .color(if changed {
+                        diff_text
+                    } else if is_null {
+                        muted_text
+                    } else {
+                        cell_text
+                    })
                     .truncate()
                     .shrink()
                     .min_w(0.0)
@@ -1232,8 +1244,8 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                     state.grid_state().column_indices[column_id],
                 );
                 let content = text(value)
-                    .font(cell_font)
-                    .color(muted_text)
+                    .font(if changed { changed_font } else { cell_font })
+                    .color(if changed { diff_text } else { muted_text })
                     .truncate()
                     .shrink()
                     .min_w(0.0);
@@ -1254,8 +1266,8 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                     state.grid_state().column_indices[column_id],
                 );
                 let content = text(value)
-                    .font(cell_font)
-                    .color(cell_text)
+                    .font(if changed { changed_font } else { cell_font })
+                    .color(if changed { diff_text } else { cell_text })
                     .truncate()
                     .shrink()
                     .min_w(0.0);
@@ -3644,6 +3656,206 @@ mod tests {
             runtime.state.grid.table.column_width(&column_id),
             Some(287.0)
         );
+    }
+
+    fn refresh_visual_state() -> CellActivationState {
+        let mut state = CellActivationState {
+            grid: GridState::default(),
+            opened: Vec::new(),
+            header_sorts: Vec::new(),
+        };
+        state
+            .grid
+            .install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+        let changed = crate::snapshot_diff::DiffCell { row: 0, column: 1 };
+        state.grid.install_diff(Some(Arc::new(SnapshotDiff {
+            added_rows: vec![1],
+            changed_cells: vec![changed],
+            changed_cell_set: [changed].into_iter().collect(),
+        })));
+        state
+    }
+
+    #[test]
+    fn refresh_visuals_follow_source_rows_after_sort_and_find() {
+        let mut state = refresh_visual_state();
+        state.grid.set_local_sort_enabled(true);
+        assert!(state.grid.apply_local_sort("id", SortDir::Descending));
+        state.grid.set_find_query("row".into());
+        let mut runtime = rune::Runtime::new(
+            state,
+            activation_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        runtime.frame(1.0);
+        let color = |label: &str| {
+            runtime
+                .elements()
+                .into_iter()
+                .find(|e| e.text.as_deref() == Some(label))
+                .unwrap()
+                .text_color
+                .unwrap()
+        };
+        let expected = rune_theme_opencode::kit(false).c.success.fg;
+        assert_eq!(color("first row"), expected);
+        assert_ne!(color("second row"), expected);
+        runtime.update(|state, _| state.grid.reset_diff());
+        runtime.frame(1.0);
+        assert_ne!(color_after_refresh(&runtime, "first row"), expected);
+    }
+
+    fn color_after_refresh(
+        runtime: &rune::Runtime<CellActivationState>,
+        label: &str,
+    ) -> rune::Color {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some(label))
+            .unwrap()
+            .text_color
+            .unwrap()
+    }
+
+    #[test]
+    fn row_drag_selects_visible_range_after_sort_and_find() {
+        let mut state = refresh_visual_state();
+        let mut page = activation_page();
+        page.row_count = 3;
+        page.column_chunks[0].int64_values.push(50);
+        page.column_chunks[1].string_values.push("unmatched".into());
+        state
+            .grid
+            .install_page(prepare_page("profile/db/table", &page, None).unwrap());
+        state.grid.set_local_sort_enabled(true);
+        assert!(state.grid.apply_local_sort("id", SortDir::Descending));
+        state.grid.set_find_query("row".into());
+        let mut runtime = rune::Runtime::new(
+            state,
+            activation_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        let row_ids: Vec<_> = (0..2)
+            .map(|i| runtime.state.grid.row_identity_at(i).unwrap().to_owned())
+            .collect();
+        let mut rows: Vec<_> = runtime
+            .elements()
+            .into_iter()
+            .filter(|e| e.role == "row" && e.key.as_ref().is_some_and(|key| row_ids.contains(key)))
+            .collect();
+        rows.sort_by(|a, b| a.rect[1].total_cmp(&b.rect[1]));
+        assert_eq!(rows.len(), 2);
+        let x = rows[0].rect[0] + 30.0;
+        let y = rows[0].rect[1] + rows[0].rect[3] / 2.0;
+        let end = rows[1].rect[1] + rows[1].rect[3] / 2.0;
+        runtime.pointer_move(x, y);
+        runtime.pointer_down(x, y);
+        runtime.pointer_move(x, end);
+        runtime.frame(1.0 / 60.0);
+        runtime.pointer_up(x, end);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.grid.selected_row_indices(), vec![0, 1]);
+    }
+
+    #[test]
+    fn refresh_visuals_render_at_shell_sizes() {
+        use rune::tooling::{headless, Args};
+        let output =
+            std::env::temp_dir().join(format!("mydbms-grid-refresh-{}", std::process::id()));
+        std::fs::create_dir_all(&output).unwrap();
+        for (width, height) in [(900u32, 620u32), (1280, 800)] {
+            let png = output.join(format!("{width}x{height}.png"));
+            let args = Args::parse_from(
+                [
+                    "--snap".into(),
+                    png.to_string_lossy().into_owned(),
+                    "--size".into(),
+                    format!("{width}x{height}"),
+                    "--scale".into(),
+                    "1".into(),
+                    "--theme".into(),
+                    "dark".into(),
+                ]
+                .into(),
+            );
+            let spec = rune::AppSpec::new(
+                "Refresh diff",
+                (width as f32, height as f32),
+                refresh_visual_state,
+                activation_view,
+            );
+            headless(rune::App::new(spec).windowless(), args);
+            let image = std::fs::read(&png).unwrap();
+            assert_eq!(&image[..8], b"\x89PNG\r\n\x1a\n");
+        }
+        eprintln!("refresh render artifacts: {}", output.display());
+    }
+
+    #[test]
+    fn full_shell_refresh_visuals_export_at_both_sizes() {
+        use rune::tooling::{headless, Args};
+        fn fixture() -> crate::State {
+            let mut state = crate::State::default();
+            crate::fixture_grid_scene(&mut state);
+            let changed = crate::snapshot_diff::DiffCell { row: 0, column: 1 };
+            state.grid.install_diff(Some(Arc::new(SnapshotDiff {
+                added_rows: vec![1],
+                changed_cells: vec![changed],
+                changed_cell_set: [changed].into_iter().collect(),
+            })));
+            state
+        }
+        let output =
+            std::env::temp_dir().join(format!("mydbms-shell-refresh-{}", std::process::id()));
+        std::fs::create_dir_all(&output).unwrap();
+        for (width, height) in [(900u32, 620u32), (1280, 800)] {
+            let mut runtime = rune::Runtime::new(
+                fixture(),
+                crate::view,
+                (width as f32, height as f32),
+                rune::Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            runtime.frame(1.0);
+            let green = crate::app_kit(&runtime.state, true).c.success.fg;
+            let elements = runtime.elements();
+            let changed = elements
+                .iter()
+                .find(|e| e.text.as_deref() == Some("invoice.created"))
+                .expect("changed cell rendered");
+            assert_eq!(changed.text_color, Some(green));
+            assert!(
+                elements.iter().any(|e| e.fill == green.alpha(0.14)),
+                "diff wash rendered"
+            );
+            let path = output.join(format!("{width}x{height}.png"));
+            let spec = rune::AppSpec::new(
+                "Full shell refresh",
+                (width as f32, height as f32),
+                fixture,
+                crate::view,
+            );
+            let args = Args::parse_from(vec![
+                "rune".into(),
+                "--snap".into(),
+                path.to_string_lossy().into_owned(),
+                "--scale".into(),
+                "1".into(),
+                "--theme".into(),
+                "dark".into(),
+            ]);
+            headless(rune::App::new(spec).windowless(), args);
+            let png = std::fs::read(path).unwrap();
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), width);
+            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), height);
+        }
+        eprintln!("full-shell refresh render artifacts: {}", output.display());
     }
 
     #[test]

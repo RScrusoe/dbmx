@@ -1,0 +1,73 @@
+diff --git a/crates/rune-kit/src/select.rs b/crates/rune-kit/src/select.rs
+index 486dca8..62cc455 100644
+--- a/crates/rune-kit/src/select.rs
++++ b/crates/rune-kit/src/select.rs
+@@ -28,6 +28,8 @@ pub struct Select {
+     options: Vec<(Option<String>, String)>,
+     details: Vec<Option<String>>,
+     width: f32,
++    popup_width: Option<f32>,
++    popup_max_width: Option<f32>,
+     current: Option<String>,
+     placeholder: String,
+     name: Option<String>,
+@@ -49,6 +51,8 @@ impl Select {
+             options: options.iter().map(|o| (None, o.as_ref().to_owned())).collect(),
+             details: Vec::new(),
+             width: 280.0,
++            popup_width: None,
++            popup_max_width: None,
+             current: None,
+             placeholder: String::new(),
+             name: None,
+@@ -79,6 +83,16 @@ impl Select {
+         self.width = w;
+         self
+     }
++    /// Opt into a wider option list; overflow remains horizontally scrollable.
++    pub fn popup_width(mut self, width: f32) -> Self {
++        self.popup_width = Some(width);
++        self
++    }
++    /// Constrain an opted-in popup to its available viewport.
++    pub fn popup_max_width(mut self, width: f32) -> Self {
++        self.popup_max_width = Some(width);
++        self
++    }
+     pub fn current(mut self, c: Option<&str>) -> Self {
+         self.current = c.map(str::to_owned);
+         self
+@@ -213,6 +227,15 @@ impl Select {
+             list = list.child(item);
+             after_item = true;
+         }
++        if let Some(width) = self.popup_width {
++            list = list.w(width);
++        }
++        let list = if self.popup_width.is_some() {
++            col().w_full().scroll_x().child(list)
++        } else {
++            list
++        };
++        let max_width = self.popup_width.unwrap_or(368.0).min(self.popup_max_width.unwrap_or(f32::INFINITY)).max(160.0);
+         let mut content = shadows(
+             k,
+             col()
+@@ -221,13 +244,16 @@ impl Select {
+                 .label(self.name.clone().unwrap_or_else(|| self.placeholder.clone()))
+                 .focus_return(&anchor_key)
+                 .min_w(160.0)
+-                .max_w(368.0)
++                .max_w(max_width)
+                 .radius(6.0)
+                 .fill(c.layer_01)
+                 .child(col().key("listbox").role("listbox").label(self.name.clone().unwrap_or_else(|| self.placeholder.clone()))
+                     .focus_group().max_h(LISTBOX_MAX_HEIGHT).min_h(0.0).shrink().child(fit_scroll_bar(k, &self.key, list))),
+             &k.elevation.floating,
+         );
++        if self.popup_width.is_some() {
++            content = content.w(max_width);
++        }
+         if let Some(modal) = modal {
+             content = modal(content);
+         }

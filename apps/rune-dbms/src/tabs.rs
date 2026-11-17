@@ -276,8 +276,29 @@ impl TabWorkspace {
         Some(self.activation_effect())
     }
 
-    /// `relative_to` follows Swift's drag semantics: source left of target is
-    /// inserted after target; source right of target is inserted before it.
+    /// Move a tab to a final index without changing its identity or active selection.
+    pub fn move_to(&mut self, id: &str, destination: usize) -> Result<bool, TabError> {
+        let source = self
+            .tabs
+            .iter()
+            .position(|tab| tab.id == id)
+            .ok_or(TabError::MissingTab)?;
+        let destination = destination.min(self.tabs.len().saturating_sub(1));
+        if source == destination {
+            return Ok(false);
+        }
+        let active_id = self.active().id.clone();
+        let tab = self.tabs.remove(source);
+        self.tabs.insert(destination, tab);
+        self.active = self
+            .tabs
+            .iter()
+            .position(|item| item.id == active_id)
+            .unwrap_or(0);
+        Ok(true)
+    }
+
+    /// Move to the target position in the direction of travel.
     pub fn move_relative(&mut self, source_id: &str, target_id: &str) -> Result<bool, TabError> {
         let source = self
             .tabs
@@ -751,6 +772,47 @@ mod tests {
         ws.cycle(false);
         assert_eq!(ws.active().id, "tab-2");
     }
+    #[test]
+    fn moving_tab_preserves_session_identity_and_retained_context() {
+        let mut alloc = allocator();
+        let mut ws = TabWorkspace::new(&mut alloc);
+        target(&mut ws, "orders");
+        let key = TableUiKey {
+            profile_id: "p".into(),
+            database: "d".into(),
+            table: "orders".into(),
+        };
+        ws.active_mut().save_table_context(
+            key.clone(),
+            TableUiContext {
+                offset: 75,
+                selected_row: Some("row-1".into()),
+                ..Default::default()
+            },
+        );
+        ws.add_blank(&mut alloc).unwrap();
+        ws.add_blank(&mut alloc).unwrap();
+        ws.select_id("tab-0").unwrap();
+        assert!(ws.move_to("tab-0", 2).unwrap());
+        assert_eq!(
+            ws.tabs()
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            ["tab-1", "tab-2", "tab-0"]
+        );
+        assert_eq!(ws.active().id, "tab-0");
+        assert_eq!(ws.active().session_id, "session-0");
+        assert_eq!(ws.active().table_context(&key).offset, 75);
+        assert_eq!(
+            ws.active().table_context(&key).selected_row.as_deref(),
+            Some("row-1")
+        );
+        assert!(ws.move_to("tab-0", 0).unwrap());
+        assert_eq!(ws.active().session_id, "session-0");
+        assert_eq!(ws.active().table_context(&key).offset, 75);
+    }
+
     #[test]
     fn sql_and_table_ui_are_isolated_by_tab() {
         let mut alloc = allocator();

@@ -74,6 +74,7 @@ class PrepareRuneTests(unittest.TestCase):
                 "            disabled_opacity: 0.4,\n"
                 "        },\n"
             ),
+            "crates/rune-kit/src/select.rs": "base select\n",
             "unrelated.txt": "keep me\n",
         }
         for name, content in paths.items():
@@ -86,6 +87,8 @@ class PrepareRuneTests(unittest.TestCase):
                          "base text\n", "patched text\n")
         self.write_patch("header-selection.patch", "crates/rune/src/window.rs",
                          "base window\n", "patched window\n")
+        self.write_patch("filter-select-width.patch", "crates/rune-kit/src/select.rs",
+                         "base select\n", "patched select\n")
         self.git("add", ".", cwd=self.rune)
         self.git("commit", "-qm", "fixture", cwd=self.rune)
         self.make_wrapper()
@@ -137,7 +140,7 @@ class PrepareRuneTests(unittest.TestCase):
         self.assertNotIn("sheen: Some(", actions)
         second = self.run_prepare(True)
         self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertEqual(self.git("status", "--porcelain", cwd=self.rune).stdout.count(" M "), 4)
+        self.assertEqual(self.git("status", "--porcelain", cwd=self.rune).stdout.count(" M "), 5)
 
     def test_conflict_fails_without_reset_or_unrelated_damage(self):
         self.init_rune()

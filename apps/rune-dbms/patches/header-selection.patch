@@ -1,8 +1,6 @@
-diff --git a/crates/rune-kit/src/table.rs b/crates/rune-kit/src/table.rs
-index 13c02f1..9cca8db 100644
 --- a/crates/rune-kit/src/table.rs
 +++ b/crates/rune-kit/src/table.rs
-@@ -192,6 +192,7 @@ pub struct TableState {
+@@ -192,6 +192,7 @@
      widths: HashMap<String, f32>,
      /// Each column's laid-out width, for starting a drag.
      laid_out: HashMap<String, f32>,
@@ -10,7 +8,7 @@ index 13c02f1..9cca8db 100644
      resize_start: Option<Option<f32>>,
      selected: HashSet<String>,
      cursor: Option<String>,
-@@ -218,6 +219,7 @@ impl TableState {
+@@ -218,6 +219,7 @@
              sort: None,
              widths: HashMap::new(),
              laid_out: HashMap::new(),
@@ -18,47 +16,54 @@ index 13c02f1..9cca8db 100644
              resize_start: None,
              selected: HashSet::new(),
              cursor: None,
-@@ -296,6 +298,14 @@ impl TableState {
+@@ -295,7 +297,15 @@
+     }
      pub fn clear_selection(&mut self) {
          self.selected.clear();
-     }
++    }
 +    /// The column under a window-point press, using its current scrolled layout.
 +    pub fn header_at(&self, x: f32, y: f32) -> Option<&str> {
 +        self.header_rects.iter().find_map(|(id, r)| {
 +            (x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3])
 +                .then_some(id.as_str())
 +        })
-+    }
+     }
 +
      /// Selects `id` and scrolls its row into view.
      pub fn reveal(&mut self, id: impl Into<String>, tx: &mut Tx) {
          let id = id.into();
-@@ -473,6 +483,9 @@ pub struct Table<S> {
+@@ -473,6 +483,10 @@
      row_id: RowIdFn<S>,
      columns: Vec<TableColumn>,
      cell: Option<CellFn<S>>,
 +    selected_columns: HashSet<String>,
 +    horizontal_scroll: bool,
++    row_drag_select: bool,
 +    on_header_press: Option<Rc<dyn Fn(&mut S, &str, Option<[f32; 4]>, &mut Tx) -> bool>>,
      on_sort: Option<Rc<dyn Fn(&mut S, &str, SortDir, &mut Tx)>>,
      on_select: Option<Rc<dyn Fn(&mut S, &str, &mut Tx)>>,
      on_open: Option<Rc<dyn Fn(&mut S, &str, &mut Tx)>>,
-@@ -485,7 +498,7 @@ impl<S: 'static> Table<S> {
+@@ -485,7 +499,7 @@
      /// `get` and `get_mut` find the [`TableState`]; `len` counts the rows and `row_id` names
      /// row `i` (in the app's current order) with an id unique among them.
      pub fn new(get: fn(&S) -> &TableState, get_mut: fn(&mut S) -> &mut TableState, len: fn(&S) -> usize, row_id: RowIdFn<S>) -> Self {
 -        Table { get, get_mut, len, row_id, columns: Vec::new(), cell: None, on_sort: None, on_select: None, on_open: None, zebra: false, style: None, name: None }
-+        Table { get, get_mut, len, row_id, columns: Vec::new(), cell: None, selected_columns: HashSet::new(), horizontal_scroll: false, on_header_press: None, on_sort: None, on_select: None, on_open: None, zebra: false, style: None, name: None }
++        Table { get, get_mut, len, row_id, columns: Vec::new(), cell: None, selected_columns: HashSet::new(), horizontal_scroll: false, row_drag_select: false, on_header_press: None, on_sort: None, on_select: None, on_open: None, zebra: false, style: None, name: None }
      }
      pub fn column(mut self, c: TableColumn) -> Self {
          self.columns.push(c);
-@@ -496,6 +509,22 @@ impl<S: 'static> Table<S> {
+@@ -496,6 +510,27 @@
          self.cell = Some(Rc::new(f));
          self
      }
 +    /// Scroll the header and vertical body together on the horizontal axis.
 +    pub fn horizontal_scroll(mut self, enabled: bool) -> Self {
 +        self.horizontal_scroll = enabled;
++        self
++    }
++    /// Allow a primary-button drag to select a contiguous range of rows.
++    pub fn row_drag_select(mut self, enabled: bool) -> Self {
++        self.row_drag_select = enabled;
 +        self
 +    }
 +    /// Tint these column headers and cells, independently of row selection.
@@ -75,12 +80,12 @@ index 13c02f1..9cca8db 100644
      /// A sortable column's header was clicked: the table already shows the new sort; reorder
      /// the rows to match.
      pub fn on_sort(mut self, f: impl Fn(&mut S, &str, SortDir, &mut Tx) + 'static) -> Self {
-@@ -529,16 +558,17 @@ impl<S: 'static> Table<S> {
+@@ -529,16 +564,17 @@
 
      /// The table, filling the height its parent gives it.
      pub fn build(self, s: &S, k: &Kit) -> El {
 -        let Table { get, get_mut, len, row_id, columns, cell, on_sort, on_select, on_open, zebra, style, name } = self;
-+        let Table { get, get_mut, len, row_id, columns, cell, selected_columns, horizontal_scroll, on_header_press, on_sort, on_select, on_open, zebra, style, name } = self;
++        let Table { get, get_mut, len, row_id, columns, cell, selected_columns, horizontal_scroll, row_drag_select, on_header_press, on_sort, on_select, on_open, zebra, style, name } = self;
          let style = style.unwrap_or_else(|| TableStyle::from_kit(k));
          let state = get(s);
          let count = len(s);
@@ -95,7 +100,7 @@ index 13c02f1..9cca8db 100644
          let sz = sizes.clone();
          let sel = on_select.clone();
          let open = on_open.clone();
-@@ -566,7 +596,9 @@ impl<S: 'static> Table<S> {
+@@ -566,8 +602,11 @@
              }
              for (j, c) in cols.iter().enumerate() {
                  let content = cell.as_ref().map_or_else(|| Cell::text(""), |f| f(s, i, &c.id));
@@ -104,9 +109,42 @@ index 13c02f1..9cca8db 100644
 +                if selected_columns.contains(&c.id) { cell = cell.fill(style.selected); }
 +                r = r.child(cell);
              }
++            let drag_select = sel.clone();
              let sel = sel.clone();
              r = r.on_press_tx(move |s: &mut S, tx: &mut Tx| {
-@@ -618,8 +650,8 @@ impl<S: 'static> Table<S> {
+                 let n = len(s);
+@@ -584,6 +623,30 @@
+                     f(s, &id, tx);
+                 }
+             });
++            if row_drag_select {
++                r = r.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
++                    if tx.button() != rune::PointerButton::Primary { return; }
++                    let mods = tx.mods();
++                    if mods.cmd || mods.shift || mods.alt || mods.ctrl || mods.logo { return; }
++                    if d.phase != Phase::Move || (d.data == 0.0 && d.dx.abs().max(d.dy.abs()) < 4.0) { return; }
++                    let n = len(s);
++                    if i >= n || n == 0 { return; }
++                    let target = ((i as f32 + (d.start_y + d.dy) / d.h.max(1.0)).floor() as isize)
++                        .clamp(0, n as isize - 1) as usize;
++                    let mut st = std::mem::take(get_mut(s));
++                    if d.data == 0.0 {
++                        st.select(row_id(s, i).into_owned());
++                        d.data = 1.0;
++                    }
++                    if st.multi { st.extend(target, n, &|j| row_id(s, j)); }
++                    else { st.select(row_id(s, target).into_owned()); }
++                    *get_mut(s) = st;
++                    if let Some(f) = &drag_select {
++                        let id = row_id(s, target).into_owned();
++                        f(s, &id, tx);
++                    }
++                });
++            }
+             if let Some(f) = open.clone() {
+                 r = r.on_double_press_tx(move |s: &mut S, tx: &mut Tx| {
+                     if i < len(s) {
+@@ -618,8 +681,8 @@
              .key(state.key.clone())
              .role("grid")
              .focusable(true)
@@ -117,7 +155,7 @@ index 13c02f1..9cca8db 100644
          if let Some(n) = name {
              root = root.label(n);
          }
-@@ -627,7 +659,7 @@ impl<S: 'static> Table<S> {
+@@ -627,7 +690,7 @@
          if let Some(id) = &state.cursor {
              root = root.active_descendant(id.clone());
          }
@@ -126,7 +164,7 @@ index 13c02f1..9cca8db 100644
              .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
                  let n = len(s);
                  let mut st = std::mem::take(get_mut(s));
-@@ -651,9 +683,15 @@ impl<S: 'static> Table<S> {
+@@ -651,9 +714,15 @@
                          true
                      }
                  }
@@ -145,7 +183,7 @@ index 13c02f1..9cca8db 100644
      }
  }
 
-@@ -700,11 +738,12 @@ fn header_row<S: 'static>(
+@@ -700,11 +769,12 @@
      columns: &Rc<Vec<TableColumn>>,
      sizes: &Rc<Vec<Width>>,
      style: &TableStyle,
@@ -159,7 +197,7 @@ index 13c02f1..9cca8db 100644
      let mut h = row()
          .key("header")
          .role("row")
-@@ -730,14 +769,22 @@ fn header_row<S: 'static>(
+@@ -730,14 +800,22 @@
          let mut cell = justify(sized(row().role("columnheader").label(c.title.clone()).sorted(sorted.map(|d| d == SortDir::Ascending)).h_full().px(style.cell_pad).center_y(), c, sizes[j]), c.align)
              .key(c.id.clone())
              .child(inner);
@@ -184,11 +222,10 @@ index 13c02f1..9cca8db 100644
                  let st = get_mut(s);
                  let dir = st.next_sort(&id);
                  st.set_sort(id.clone(), dir);
-@@ -797,6 +844,85 @@ fn resize_handle<S: 'static>(c: TableColumn, get_mut: fn(&mut S) -> &mut TableSt
- mod tests {
+@@ -798,6 +876,85 @@
      use super::*;
 
-+    #[test]
+     #[test]
 +    fn selected_columns_tint_header_and_cells_without_losing_row_selection() {
 +        use rune::{Cx, Env, Runtime};
 +        #[derive(Default)]
@@ -267,14 +304,13 @@ index 13c02f1..9cca8db 100644
 +        assert_eq!(rt.state.presses[1].2, Some(header.rect), "anchor survives a view rebuild");
 +    }
 +
-     #[test]
++    #[test]
      fn a_column_clamps_to_its_bounds() {
          let c = TableColumn::new("a", "A").min(60.0).max(200.0);
-diff --git a/crates/rune/src/el/tx.rs b/crates/rune/src/el/tx.rs
-index 6dd085c..9ef89ee 100644
+         assert_eq!(c.clamp(10.0), 60.0);
 --- a/crates/rune/src/el/tx.rs
 +++ b/crates/rune/src/el/tx.rs
-@@ -119,6 +119,9 @@ pub enum Shell {
+@@ -119,6 +119,9 @@
  }
 
  impl Tx {

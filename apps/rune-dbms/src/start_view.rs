@@ -983,6 +983,30 @@ mod table_sidebar_tests {
     }
 
     #[test]
+    fn double_press_database_trigger_keeps_chooser_open() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut state = State::default();
+            fixture_grid_scene(&mut state);
+            let mut rt = Runtime::new(state, crate::view, size, Env::new(true, 1.0));
+            rt.frame(0.0);
+            let trigger = rect_for(&rt, "database-select-trigger");
+            let (x, y) = (trigger[0] + trigger[2] / 2.0, trigger[1] + trigger[3] / 2.0);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.1);
+            assert!(rt.state.database_select_open);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.2);
+            assert!(rt.state.database_select_open);
+            assert!(rt
+                .elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("database-chooser-dialog")));
+        }
+    }
+
+    #[test]
     fn database_chooser_search_and_keyboard_selection_work() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);

@@ -4,7 +4,9 @@
 //! an immutable presentation snapshot, keeps the small menu state, and handles callbacks. The
 //! view emits intent only: select, add, close, duplicate, and reorder.
 
-use rune::{col, icon, row, text, Color, Cursor, Cx, El, Key, KeyEvent, TextStyle, Tx};
+use rune::{
+    col, icon, row, text, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, TextStyle, Tx,
+};
 use rune_kit::{Kit, Menu, MenuItem};
 
 pub const MAX_VISIBLE_TABS: usize = 8;
@@ -87,6 +89,11 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
     let active_id = host.tabs_view_active_id().to_owned();
     let accent = host.tabs_view_accent(kit);
     let count = items.len().min(MAX_VISIBLE_TABS);
+    let tab_bounds: Vec<_> = items
+        .iter()
+        .take(count)
+        .map(|item| cx.window_layout(&format!("context-tab-{}", item.id)))
+        .collect();
     let mut contents = row()
         .key("context-tab-strip-items")
         .h(TAB_HEIGHT)
@@ -159,6 +166,23 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
             .on_press_tx({
                 let id = item.id.clone();
                 move |host: &mut H, _: &mut Tx| host.tabs_view_select(&id)
+            })
+            .on_drag({
+                let id = item.id.clone();
+                let bounds = tab_bounds.clone();
+                move |host: &mut H, drag: &mut Drag, _: &mut Tx| {
+                    if drag.phase != Phase::Up || drag.cancelled() || drag.dx.abs() < 4.0 {
+                        return;
+                    }
+                    let [x, y] = drag.window_point();
+                    if let Some(index) = bounds.iter().position(|rect| {
+                        rect.is_some_and(|r| {
+                            x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
+                        })
+                    }) {
+                        host.tabs_view_reorder(&id, index);
+                    }
+                }
             })
             .on_hover_change(move |host: &mut H, hovering, _| {
                 let state = host.tabs_view_state_mut();
@@ -644,6 +668,131 @@ mod tests {
                 "close:one"
             ]
         );
+    }
+
+    #[test]
+    fn runtime_drag_drops_on_another_tab_at_both_sizes() {
+        use rune::{Env, Runtime};
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let host = Host {
+                items: vec![
+                    TabPresentation::new("one", "First", true),
+                    TabPresentation::new("two", "Second", true),
+                ],
+                active: "one".into(),
+                add_ok: true,
+                ..Host::default()
+            };
+            let mut runtime = Runtime::new(host, runtime_view, size, Env::new(true, 1.0));
+            runtime.frame(0.0);
+            runtime.frame(0.1);
+            let elements = runtime.elements();
+            let a = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("context-tab-one"))
+                .unwrap()
+                .rect;
+            let b = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("context-tab-two"))
+                .unwrap()
+                .rect;
+            let start = (a[0] + 20.0, a[1] + a[3] / 2.0);
+            let end = (b[0] + 20.0, b[1] + b[3] / 2.0);
+            runtime.pointer_move(start.0, start.1);
+            runtime.pointer_down(start.0, start.1);
+            runtime.pointer_move(end.0, end.1);
+            runtime.pointer_up(end.0, end.1);
+            runtime.frame(0.2);
+            assert_eq!(runtime.state.actions, ["reorder:one:1"]);
+        }
+    }
+
+    #[test]
+    fn runtime_reverse_drag_and_cancelled_drag() {
+        use rune::{Env, Runtime};
+        let host = Host {
+            items: vec![
+                TabPresentation::new("one", "First", true),
+                TabPresentation::new("two", "Second", true),
+            ],
+            active: "one".into(),
+            add_ok: true,
+            ..Host::default()
+        };
+        let mut runtime = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let a = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("context-tab-one"))
+            .unwrap()
+            .rect;
+        let b = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("context-tab-two"))
+            .unwrap()
+            .rect;
+        let start = (b[0] + 20.0, b[1] + b[3] / 2.0);
+        let end = (a[0] + 20.0, a[1] + a[3] / 2.0);
+        runtime.pointer_down(start.0, start.1);
+        runtime.pointer_move(end.0, end.1);
+        runtime.pointer_up(end.0, end.1);
+        runtime.frame(0.1);
+        assert_eq!(runtime.state.actions, ["reorder:two:0"]);
+        runtime.state.actions.clear();
+        runtime.pointer_down(start.0, start.1);
+        runtime.pointer_move(end.0, end.1);
+        runtime.key(KeyEvent {
+            key: Key::Escape,
+            mods: Default::default(),
+        });
+        runtime.pointer_up(end.0, end.1);
+        runtime.frame(0.2);
+        assert!(
+            runtime.state.actions.is_empty(),
+            "cancelled drag must not reorder or select"
+        );
+    }
+
+    #[test]
+    fn runtime_drag_uses_scrolled_tab_positions() {
+        use rune::{Env, Runtime};
+        let host = Host {
+            items: (0..8)
+                .map(|i| TabPresentation::new(format!("{i}"), format!("Tab {i}"), true))
+                .collect(),
+            active: "0".into(),
+            add_ok: false,
+            ..Host::default()
+        };
+        let mut runtime = Runtime::new(host, runtime_view, (350.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.wheel_xy(150.0, 20.0, -10000.0, 0.0);
+        runtime.frame(0.1);
+        runtime.frame(0.2);
+        let elements = runtime.elements();
+        let a = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("context-tab-5"))
+            .unwrap()
+            .rect;
+        let b = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("context-tab-6"))
+            .unwrap()
+            .rect;
+        assert!(
+            a[0] >= 0.0 && b[0] + b[2] <= 350.0,
+            "targets must be visible: {a:?}, {b:?}"
+        );
+        let start = (a[0] + 20.0, a[1] + a[3] / 2.0);
+        let end = (b[0] + 20.0, b[1] + b[3] / 2.0);
+        runtime.pointer_down(start.0, start.1);
+        runtime.pointer_move(end.0, end.1);
+        runtime.pointer_up(end.0, end.1);
+        runtime.frame(0.3);
+        assert_eq!(runtime.state.actions, ["reorder:5:6"]);
     }
 
     #[test]
