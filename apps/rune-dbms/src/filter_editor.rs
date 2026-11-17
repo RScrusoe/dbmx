@@ -208,7 +208,6 @@ pub struct FilterEditorModel {
     pub applied: Vec<TableFilterInput>,
     pub validation: Option<FilterValidationError>,
     pub selected_row: Option<u64>,
-    pub all_toggle_open: bool,
 }
 
 /// Emitted only by Apply or Clear; the host must schedule any engine work.

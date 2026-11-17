@@ -182,6 +182,68 @@ fn profile_editor_lower_fields_scroll_into_view_while_actions_stay_reachable() {
     }
 }
 
+#[test]
+fn narrow_landing_footer_actions_scroll_into_view_and_activate() {
+    for action in ["Browse databases", "Add connection"] {
+        let mut runtime = rune::Runtime::new(
+            connections::fixture_state(),
+            crate::view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let landing = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("quick-connect-landing"))
+            .expect("quick-connect landing viewport")
+            .rect;
+
+        runtime.wheel(landing[0] + 20.0, landing[1] + 20.0, -100_000.0);
+        for frame in 1..12 {
+            runtime.frame(frame as f64 / 60.0);
+        }
+
+        let button = runtime
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.role == "button"
+                    && element.label.as_deref() == Some(action)
+                    && element.rect[0] >= landing[0]
+            })
+            .unwrap_or_else(|| panic!("missing landing footer action {action}"));
+        assert!(
+            button.visible[2] + 1.0 >= button.rect[2] && button.visible[3] + 1.0 >= button.rect[3],
+            "landing footer action {action} is not fully visible after scrolling: {button:?}"
+        );
+        assert!(button.rect[0] >= 0.0 && button.rect[1] >= 0.0);
+        assert!(button.rect[0] + button.rect[2] <= 900.0 + 1.0);
+        assert!(button.rect[1] + button.rect[3] <= 620.0 + 1.0);
+
+        let x = button.rect[0] + button.rect[2] / 2.0;
+        let y = button.rect[1] + button.rect[3] / 2.0;
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(12.0 / 60.0);
+
+        match action {
+            "Browse databases" => {
+                assert_eq!(runtime.state.profile.as_deref(), Some("fixture-profile-01"));
+                assert!(!runtime.state.database_catalog_loading);
+                assert!(!runtime.state.loading);
+                assert!(runtime
+                    .state
+                    .database_catalog_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("engine is not ready")));
+            }
+            "Add connection" => assert!(runtime.state.profile_editor.is_some()),
+            _ => unreachable!(),
+        }
+    }
+}
+
 fn state_diagnostics_normal() -> State {
     let mut state = State::default();
     crate::fixture_diagnostics_scene(&mut state);

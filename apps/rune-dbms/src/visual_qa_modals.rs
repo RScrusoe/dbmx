@@ -35,6 +35,31 @@ fn state_cell_editor_large_json() -> State {
     state
 }
 
+fn state_cell_editor_default_json_tree() -> State {
+    let mut state = state_cell_editor_plain();
+    let target = state
+        .cell_editor
+        .as_ref()
+        .and_then(|model| model.target.clone());
+    state.cell_editor = Some(cell_editor_view::CellEditorModel::new(
+        target,
+        cell_editor::CellValue::Text(r#"{"event":"invoice.created","items":[1,true,null],"metadata":{"source":"synthetic"}}"#.into()),
+        false,
+        false,
+    ));
+    state
+}
+
+fn state_cell_editor_loading() -> State {
+    let mut state = state_cell_editor_plain();
+    if let Some(model) = state.cell_editor.as_mut() {
+        model.truncated = true;
+        model.loading = true;
+        model.message = "Loading complete value…".into();
+    }
+    state
+}
+
 fn state_cell_editor_sql_null() -> State {
     let mut state = State::default();
     fixture_null_scratchpad_scene(&mut state);
@@ -143,6 +168,11 @@ fn visual_qa_modals_capture() {
         ("cell-editor-plain", state_cell_editor_plain),
         ("cell-editor-large-json", state_cell_editor_large_json),
         ("cell-editor-large-json-end", state_cell_editor_large_json),
+        (
+            "cell-editor-default-json-tree",
+            state_cell_editor_default_json_tree,
+        ),
+        ("cell-editor-loading", state_cell_editor_loading),
         ("cell-editor-sql-null", state_cell_editor_sql_null),
         ("cell-editor-long-sql", state_cell_editor_long_sql),
         ("cell-editor-long-sql-end", state_cell_editor_long_sql),
@@ -189,6 +219,32 @@ fn visual_qa_modals_capture() {
                         .find(|element| element.key.as_deref() == Some("cell-editor-text"))
                         .expect("cell editor text");
                     assert!(node.rect[2] > 100.0 && node.rect[3] > 50.0);
+                }
+                "cell-editor-default-json-tree" => {
+                    assert_eq!(
+                        runtime.state.cell_editor.as_ref().unwrap().mode,
+                        CellEditorMode::Tree
+                    );
+                    for key in [
+                        "cell-editor-json-tree",
+                        "cell-editor-json-toggle-$",
+                        "cell-editor-json-text-$",
+                    ] {
+                        assert!(
+                            elements
+                                .iter()
+                                .any(|element| element.key.as_deref() == Some(key)),
+                            "missing {key}"
+                        );
+                    }
+                }
+                "cell-editor-loading" => {
+                    assert!(elements
+                        .iter()
+                        .any(|element| element.key.as_deref() == Some("cell-editor-loading")));
+                    assert!(!elements
+                        .iter()
+                        .any(|element| element.text.as_deref() == Some("Load full value")));
                 }
                 "cell-editor-sql-null" => {
                     let node = elements

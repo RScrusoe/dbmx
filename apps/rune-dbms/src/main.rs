@@ -3151,6 +3151,14 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .gap(6.0)
             .center_y()
             .child(heading.key("browse-table-heading"))
+            .child(if s.loading {
+                text("Loading…")
+                    .key("browse-loading-indicator")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+            } else {
+                rune::el()
+            })
             .child(find_input)
             .child(
                 text(s.grid.find_count_text())
@@ -3165,16 +3173,20 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .child(local_sort)
             .child(clear_sort)
             .child(
-                text(browse_status.clone())
-                    .font(k.ty.small)
-                    .color(if browse_status_is_error {
-                        k.c.danger.fg
-                    } else {
-                        k.c.text_muted
-                    })
-                    .truncate()
-                    .max_w(160.0)
-                    .help(browse_status),
+                text(if s.loading {
+                    String::new()
+                } else {
+                    browse_status.clone()
+                })
+                .font(k.ty.small)
+                .color(if browse_status_is_error {
+                    k.c.danger.fg
+                } else {
+                    k.c.text_muted
+                })
+                .truncate()
+                .max_w(160.0)
+                .help(browse_status),
             );
         browse = browse.child(find_toolbar).child(filter_editor);
         let copy = Button::new("Copy rows")
@@ -3253,6 +3265,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .w_full()
             .min_h(28.0)
             .scroll_x()
+            .scroll_edge_fade(12.0)
             .center_y()
             .gap(4.0)
             .child(copy)

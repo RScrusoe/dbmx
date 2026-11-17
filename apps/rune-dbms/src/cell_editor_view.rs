@@ -120,8 +120,14 @@ fn json_tree_node<H: CellEditorHost>(
     let expandable = json_tree_count(value) > 0;
     let collapsed = model.collapsed_json_paths.contains(path);
     let display = match value {
-        serde_json::Value::Object(map) => format!("{{{} keys}}", map.len()),
-        serde_json::Value::Array(items) => format!("[{} items]", items.len()),
+        serde_json::Value::Object(map) => {
+            let noun = if map.len() == 1 { "key" } else { "keys" };
+            format!("{{{} {noun}}}", map.len())
+        }
+        serde_json::Value::Array(items) => {
+            let noun = if items.len() == 1 { "item" } else { "items" };
+            format!("[{} {noun}]", items.len())
+        }
         _ => value.to_string(),
     };
     let line = if label == "$" {
@@ -1767,6 +1773,33 @@ mod tests {
 
     fn tree_test_view(host: &Host, cx: &mut Cx<Host>) -> El {
         view(host, cx, &Kit::neutral(true))
+    }
+
+    #[test]
+    fn json_tree_container_counts_use_singular_only_for_one() {
+        for (source, expected) in [
+            ("{}", "{0 keys}"),
+            (r#"{"a":1}"#, "{1 key}"),
+            (r#"{"a":1,"b":2}"#, "{2 keys}"),
+            ("[]", "[0 items]"),
+            ("[1]", "[1 item]"),
+            ("[1,2]", "[2 items]"),
+        ] {
+            let model = CellEditorModel::new(None, CellValue::Text(source.into()), false, true);
+            let mut runtime = rune::Runtime::new(
+                Host { model },
+                tree_test_view,
+                (900.0, 620.0),
+                rune::Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            let root = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("cell-editor-json-text-$"))
+                .expect("root tree text");
+            assert_eq!(root.text.as_deref(), Some(expected), "source: {source}");
+        }
     }
 
     fn click_test_view(host: &ClickHost, cx: &mut Cx<ClickHost>) -> El {

@@ -304,3 +304,24 @@ fn full_window_cell_menu_copy_value_is_reachable_by_wheel() {
             .any(|node| node.key.as_deref() == Some("grid-cell-menu-scroll-area")));
     }
 }
+
+#[test]
+fn loading_indicator_is_visible_without_scrolling_the_compact_toolbar() {
+    for (w, h) in [(900.0, 620.0), (1280.0, 800.0)] {
+        let mut state = loading_page();
+        state.table = Some("very_long_table_name_that_must_not_hide_the_loading_status".into());
+        state.inspector = grid::inspector::inspect_row(&state.grid, 0);
+        let mut rt = rune::Runtime::new(state, view, (w, h), rune::Env::new(true, 1.0));
+        rt.frame(0.1);
+        let elements = rt.elements();
+        let indicator = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("browse-loading-indicator"))
+            .expect("visible loading indicator");
+        assert!(indicator.rect[0] >= 0.0 && indicator.rect[0] + indicator.rect[2] <= w);
+        assert!(indicator.rect[1] >= 0.0 && indicator.rect[1] + indicator.rect[3] <= h);
+        assert!(indicator.visible[2] + 1.0 >= indicator.rect[2]);
+        assert!(indicator.visible[3] + 1.0 >= indicator.rect[3]);
+        assert!(rt.state.loading);
+    }
+}

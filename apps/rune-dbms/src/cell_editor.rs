@@ -283,17 +283,6 @@ impl CellEditorController {
         &self.value
     }
 
-    pub fn is_complete(&self) -> bool {
-        self.complete_value
-    }
-
-    pub fn pending_confirmation(&self) -> Option<PendingCellUpdate> {
-        self.pending.as_ref().map(|pending| PendingCellUpdate {
-            token: pending.token,
-            sql: pending.sql.clone(),
-        })
-    }
-
     /// Begin a targeted full-value load. Repeated requests supersede earlier
     /// reads; an FFI `None` follows existing Swift behavior and means SQL NULL.
     pub fn begin_read(&mut self) -> CellReadRequest {

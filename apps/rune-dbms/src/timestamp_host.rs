@@ -90,14 +90,6 @@ pub fn render_with_zone(
     )
 }
 
-pub fn format_grid_snapshot(
-    snapshot: &crate::grid::TimestampSourceSnapshot,
-    mode: TimestampDisplayMode,
-    now: i64,
-) -> Vec<Vec<String>> {
-    format_grid_snapshot_with_column_modes(snapshot, &vec![mode; snapshot.data_types.len()], now)
-}
-
 /// Format a retained bounded page using the effective mode for each column.
 /// The input snapshot contains raw values, so changing presentation never
 /// changes clipboard, edit, or export data.

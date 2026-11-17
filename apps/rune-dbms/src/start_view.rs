@@ -754,14 +754,12 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
                         .child(refresh),
                 )
                 .child(
-                    text(if s.has_page {
-                        ""
-                    } else {
-                        "Connection not verified"
-                    })
-                    .key("table-context-status")
-                    .font(k.ty.small)
-                    .color(k.c.text_muted),
+                    // A page or catalog can be served from cache, so neither
+                    // its presence nor absence establishes connection health.
+                    text("Connection status unknown")
+                        .key("table-context-status")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
                 ),
         )
         .child(
@@ -1730,7 +1728,7 @@ mod table_sidebar_tests {
         let elements = runtime.elements();
         assert!(elements
             .iter()
-            .any(|e| e.text.as_deref() == Some("Connection not verified")));
+            .any(|e| e.text.as_deref() == Some("Connection status unknown")));
         let count = elements
             .iter()
             .find(|e| e.key.as_deref() == Some("table-context-count"))
@@ -1740,6 +1738,31 @@ mod table_sidebar_tests {
             .find(|e| e.key.as_deref() == Some("table-search"))
             .unwrap();
         assert!(count.rect[1] < search.rect[1]);
+    }
+
+    #[test]
+    fn connection_status_does_not_infer_health_from_catalog_or_retained_page() {
+        let mut state = sidebar_state();
+        // A catalog may be available after a successful request, without a
+        // selected page. Its source may also have been the cache.
+        state.has_page = false;
+        state.status = "Choose a table".into();
+        let mut runtime = mounted(state);
+        assert!(texts(&runtime).contains(&"Connection status unknown".to_owned()));
+
+        // A failed refresh can leave the previously displayed page mounted.
+        runtime.state.has_page = true;
+        runtime.state.status = "Browse failed".into();
+        runtime.state.error = Some("Synthetic connection failure".into());
+        runtime.frame(0.0);
+        assert!(texts(&runtime).contains(&"Connection status unknown".to_owned()));
+
+        // Switching contexts must not turn a retained page into proof of the
+        // new context's connection status either.
+        runtime.state.profile = Some("another-profile".into());
+        runtime.state.database = Some("another-tenant".into());
+        runtime.frame(0.0);
+        assert!(texts(&runtime).contains(&"Connection status unknown".to_owned()));
     }
 
     #[test]
