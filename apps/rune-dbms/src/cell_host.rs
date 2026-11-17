@@ -11,9 +11,11 @@ impl CellEditorHost for State {
     }
     fn dispatch_cell_read(&mut self, request: CellReadRequest) {
         let Some(engine) = self.engine.clone() else {
+            read_unavailable(self);
             return;
         };
         let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+            read_unavailable(self);
             return;
         };
         let session = self.cell_editor_session;
@@ -107,7 +109,34 @@ pub(crate) fn open(s: &mut State, row: usize, column: usize) {
         access,
     )
     .ok();
+    if let Some(request) = s.cell_editor.as_mut().and_then(prepare_open_read) {
+        s.dispatch_cell_read(request);
+    }
     queue_open_copy(s.cell_editor_session);
+}
+
+/// Runs once at modal installation, never during rendering. Complete snapshots
+/// need no read; incomplete values remain protected when safe targeting is absent.
+fn prepare_open_read(model: &mut CellEditorModel) -> Option<CellReadRequest> {
+    if !model.truncated || model.loading {
+        return None;
+    }
+    if model.target.is_none() {
+        model.error =
+            Some("The complete value cannot be loaded without an intact primary key.".into());
+        return None;
+    }
+    let request = model.begin_full_value_read().ok()?;
+    model.message = "Loading complete value…".into();
+    Some(request)
+}
+
+fn read_unavailable(state: &mut State) {
+    if let Some(model) = state.cell_editor.as_mut() {
+        model.loading = false;
+        model.error =
+            Some("The complete value could not be loaded. Reopen the cell to retry.".into());
+    }
 }
 
 /// Queue clipboard work on Rune's thread after the editor has been installed.
@@ -125,5 +154,78 @@ fn queue_open_copy(session: u64) {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(truncated: bool, read_only: bool) -> CellEditorModel {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut model = model_from_grid(
+            &state.grid,
+            0,
+            4,
+            "test-session".into(),
+            "fixture-profile".into(),
+            "fixture_database".into(),
+            "fixture_events".into(),
+            1,
+            if read_only {
+                ProfileAccessMode::ReadOnly
+            } else {
+                ProfileAccessMode::ReadWrite
+            },
+        )
+        .unwrap();
+        model.truncated = truncated;
+        model
+    }
+
+    #[test]
+    fn modal_open_automatically_reads_truncated_values_once_in_both_access_modes() {
+        for read_only in [true, false] {
+            let mut model = model(true, read_only);
+            assert!(model.target.is_some());
+            assert!(prepare_open_read(&mut model).is_some());
+            assert!(model.loading);
+            assert!(!model.editable());
+            assert_eq!(model.message, "Loading complete value…");
+            assert!(prepare_open_read(&mut model).is_none());
+        }
+    }
+
+    #[test]
+    fn modal_open_does_not_refetch_complete_or_unsafe_values() {
+        let mut complete = model(false, false);
+        let original = complete.editor.text.clone();
+        assert!(prepare_open_read(&mut complete).is_none());
+        assert!(!complete.loading);
+        assert_eq!(complete.editor.text, original);
+        let mut unsafe_value =
+            CellEditorModel::new(None, CellValue::Text("preview".into()), true, false);
+        assert!(prepare_open_read(&mut unsafe_value).is_none());
+        assert!(!unsafe_value.loading);
+        assert!(!unsafe_value.editable());
+        assert!(unsafe_value
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("primary key"));
+    }
+
+    #[test]
+    fn modal_open_reports_unavailable_worker_without_staying_loading() {
+        let mut state = State::default();
+        state.cell_editor = Some(model(true, false));
+        let request = prepare_open_read(state.cell_editor.as_mut().unwrap()).unwrap();
+        state.dispatch_cell_read(request);
+        let model = state.cell_editor.as_ref().unwrap();
+        assert!(!model.loading);
+        assert!(model.truncated);
+        assert!(model.error.is_some());
+        assert!(!model.editable());
     }
 }

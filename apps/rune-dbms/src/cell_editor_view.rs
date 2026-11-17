@@ -16,7 +16,10 @@ use super::{
 };
 use my_dbms_ffi::{PrimaryKeyValueInput, ProfileAccessMode};
 use rune::{col, rich, row, text, Cx, El, ScrollSpec, Span, TextEdit, TextStyle};
-use rune_kit::{Button, ButtonVariant, Kit};
+use rune_kit::{
+    syntax::{self, SyntaxTheme},
+    Button, ButtonVariant, Kit,
+};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,6 +34,14 @@ fn automatic_copy_payload(text: &str, incomplete: bool, is_null: bool) -> Option
     use unicode_segmentation::UnicodeSegmentation;
     (!incomplete && !is_null && !text.is_empty() && text.graphemes(true).take(51).count() <= 50)
         .then(|| text.to_owned())
+}
+
+fn editor_spans(source: &str, mode: CellEditorMode, kit: &Kit) -> Vec<Span> {
+    if mode == CellEditorMode::Json {
+        SyntaxTheme::from_kit(kit).spans(&syntax::highlight(Some("json"), source), 0)
+    } else {
+        Vec::new()
+    }
 }
 
 fn pretty_json(input: &str) -> Option<String> {
@@ -415,7 +426,7 @@ impl CellEditorModel {
             saving: false,
             closed: false,
             message: if truncated {
-                "Preview only. Load the complete value before editing.".into()
+                "Complete value required before editing.".into()
             } else if read_only {
                 "Read-only inspection".into()
             } else {
@@ -629,7 +640,6 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
         .max(100.0);
     let model = host.cell_editor();
     let t = &kit.c;
-    let can_read = model.truncated && model.target.is_some() && !model.loading;
     let can_preview =
         model.editable() && model.confirmation.is_none() && model.mode != CellEditorMode::Tree;
     let has_confirmation = model.confirmation.is_some();
@@ -686,20 +696,6 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
             }
         })
         .build(kit);
-    let read = Button::new(if model.loading {
-        "Loading…"
-    } else {
-        "Load complete value"
-    })
-    .variant(ButtonVariant::Neutral)
-    .disabled(!can_read)
-    .on_press(|host: &mut H| {
-        let request = host.cell_editor_mut().begin_full_value_read().ok();
-        if let Some(request) = request {
-            host.dispatch_cell_read(request);
-        }
-    })
-    .build(kit);
     let preview = Button::new("Preview update")
         .variant(ButtonVariant::Submit)
         .disabled(!can_preview)
@@ -815,7 +811,14 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                     .build(kit),
             );
     }
-    toolbar = toolbar.child(copy).child(read);
+    toolbar = toolbar.child(copy);
+    if model.loading {
+        toolbar = toolbar.child(
+            text("Loading complete value…")
+                .key("cell-editor-loading")
+                .color(t.text_muted),
+        );
+    }
 
     let mut body = col()
         .key("cell-editor")
@@ -921,6 +924,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                                 &model.editor,
                                 TextStyle::new(13.0, 450.0).mono().lh(20.0),
                             )
+                            .spans(editor_spans(&model.editor.text, model.mode, kit))
                             .key("cell-editor-text")
                             .w_full()
                             .min_h(value_viewport_height)
@@ -1034,6 +1038,65 @@ mod tests {
     use super::*;
     use crate::cell_editor::CellEditorApi;
     use my_dbms_ffi::CellUpdateInput;
+
+    #[test]
+    fn loading_complete_value_has_no_manual_load_button() {
+        let mut model = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Text("prefix".into()),
+            true,
+            false,
+        );
+        model.loading = true;
+        let mut runtime = rune::Runtime::new(
+            Host { model },
+            tree_test_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        assert!(!elements.iter().any(|e| e.role == "button"
+            && matches!(e.label.as_deref(), Some("Load complete value" | "Loading…"))));
+        assert!(elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("cell-editor-loading")));
+    }
+
+    #[test]
+    fn json_editor_highlights_types_and_unicode_without_changing_text_style() {
+        use rune_kit::syntax::{Paint, Syntax};
+        let source = r#"{"名前":"é😀", "n": 12.5, "ok": true, "x": null}"#;
+        let highlights = syntax::highlight(Some("json"), source);
+        for (token, kind) in [
+            ("\"名前\"", Syntax::Property),
+            ("\"é😀\"", Syntax::String),
+            ("12.5", Syntax::Number),
+            ("true", Syntax::Number),
+            ("null", Syntax::Number),
+        ] {
+            assert!(highlights.iter().any(
+                |(range, paint)| &source[range.clone()] == token && *paint == Paint::Kind(kind)
+            ));
+        }
+        let kit = Kit::neutral(true);
+        let spans = editor_spans(source, CellEditorMode::Json, &kit);
+        assert!(!spans.is_empty());
+        assert!(spans
+            .iter()
+            .all(|span| source.is_char_boundary(span.start as usize)
+                && source.is_char_boundary(span.end as usize)
+                && span.color.is_some()
+                && span.weight.is_none()
+                && !span.mono
+                && span.bg.is_none()
+                && span.underline.is_none()));
+        assert!(editor_spans(source, CellEditorMode::Text, &kit).is_empty());
+        assert_eq!(
+            source,
+            r#"{"名前":"é😀", "n": 12.5, "ok": true, "x": null}"#
+        );
+    }
 
     #[test]
     fn short_cell_value_keeps_blank_editor_area_focusable() {
