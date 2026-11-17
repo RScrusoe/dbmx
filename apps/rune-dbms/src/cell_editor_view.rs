@@ -152,21 +152,33 @@ fn json_tree_node<H: CellEditorHost>(
         .gap(2.0);
     if expandable {
         let toggle_path = path.to_owned();
-        let disclosure = Button::new(if collapsed { "▸" } else { "▾" })
-            .variant(ButtonVariant::Neutral)
+        let disclosure = row()
+            .key(format!("cell-editor-json-toggle-{path}"))
+            .role("button")
+            .label(if collapsed { "▸" } else { "▾" })
+            .expanded(!collapsed)
+            .focusable(true)
+            .w(24.0)
+            .h(24.0)
+            .center()
+            .child(
+                text(if collapsed { "▸" } else { "▾" })
+                    .color(kit.c.text_base)
+                    .a11y_hidden(),
+            )
             .on_press(move |host: &mut H| {
                 let paths = &mut host.cell_editor_mut().collapsed_json_paths;
                 if !paths.insert(toggle_path.clone()) {
                     paths.remove(&toggle_path);
                 }
-            })
-            .build(kit);
+            });
         row_el = row_el.child(disclosure);
     } else {
-        row_el = row_el.child(text(" ").w(25.0));
+        row_el = row_el.child(text(" ").w(24.0));
     }
     row_el = row_el.child(
         rich(line, spans)
+            .key(format!("cell-editor-json-text-{path}"))
             .font(TextStyle::new(12.0, 430.0).mono())
             .w_full()
             .h(24.0),
@@ -217,6 +229,9 @@ fn navigate_match(model: &mut CellEditorModel, forward: bool) {
     let query = model.find.text.to_lowercase();
     if query.is_empty() {
         return;
+    }
+    if model.mode == CellEditorMode::Tree {
+        model.mode = CellEditorMode::Json;
     }
     let mut haystack = String::new();
     let mut source_offsets = vec![0; 1];
@@ -413,7 +428,7 @@ impl CellEditorModel {
             editor: TextEdit::new(editor_text),
             find: TextEdit::new(""),
             mode: if initial_json.is_some() {
-                CellEditorMode::Json
+                CellEditorMode::Tree
             } else {
                 CellEditorMode::Text
             },
@@ -555,13 +570,14 @@ pub fn read_completed<H: CellEditorHost>(host: &mut H, result: CellReadResult) {
             match controller.value() {
                 CellValue::Null => {
                     model.is_null = true;
+                    model.mode = CellEditorMode::Text;
                     model.editor = TextEdit::new("");
                 }
                 CellValue::Text(value) => {
                     model.is_null = false;
                     let pretty = pretty_json(value);
                     model.mode = if pretty.is_some() {
-                        CellEditorMode::Json
+                        CellEditorMode::Tree
                     } else {
                         CellEditorMode::Text
                     };
@@ -1339,7 +1355,7 @@ mod tests {
     fn json_opens_pretty_while_controller_keeps_original_value() {
         let raw = r#"{"x":[1]}"#;
         let model = CellEditorModel::new(None, CellValue::Text(raw.into()), false, true);
-        assert_eq!(model.mode, CellEditorMode::Json);
+        assert_eq!(model.mode, CellEditorMode::Tree);
         assert!(model.editor.text.contains('\n'));
         assert_eq!(model.editor.text, pretty_json(raw).unwrap());
     }
@@ -1529,6 +1545,54 @@ mod tests {
     }
 
     #[test]
+    fn finding_in_default_tree_shows_json_without_changing_value() {
+        let model = CellEditorModel::new(
+            None,
+            CellValue::Text(r#"{"name":"needle"}"#.into()),
+            false,
+            true,
+        );
+        let original = model.editor.text.clone();
+        let mut runtime = rune::Runtime::new(
+            Host { model },
+            tree_test_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        click_host_button(&mut runtime, "Next");
+        assert_eq!(runtime.state.model.mode, CellEditorMode::Tree);
+        let find = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("cell-editor-find"))
+            .unwrap();
+        runtime.pointer_down(find.rect[0] + 5.0, find.rect[1] + 5.0);
+        runtime.pointer_up(find.rect[0] + 5.0, find.rect[1] + 5.0);
+        for c in "needle".chars() {
+            runtime.key(rune::KeyEvent {
+                key: rune::Key::Text(c.to_string()),
+                mods: Default::default(),
+            });
+        }
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.model.mode, CellEditorMode::Tree);
+        click_host_button(&mut runtime, "Next");
+        assert_eq!(runtime.state.model.mode, CellEditorMode::Json);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("cell-editor-value-scroll")));
+        assert_eq!(runtime.state.model.editor.selected(), "needle");
+        assert_eq!(runtime.state.model.editor.text, original);
+        runtime.state.model.mode = CellEditorMode::Tree;
+        click_host_button(&mut runtime, "Previous");
+        assert_eq!(runtime.state.model.mode, CellEditorMode::Json);
+        assert_eq!(runtime.state.model.editor.selected(), "needle");
+        assert_eq!(runtime.state.model.editor.text, original);
+    }
+
+    #[test]
     fn save_compacts_valid_json_in_text_mode_and_preserves_invalid_json() {
         for (draft, expected) in [("{ \"x\": 1 }", "{\"x\":1}"), ("{invalid", "{invalid")] {
             let mut model = CellEditorModel::new(
@@ -1612,6 +1676,65 @@ mod tests {
 
         fn close_cell_editor(&mut self) {
             self.close_requested = true;
+        }
+    }
+
+    struct ReadValueApi(Option<String>);
+
+    impl CellEditorApi for ReadValueApi {
+        fn read_cell(&self, _: &CellTarget) -> Result<Option<String>, CellEditorError> {
+            Ok(self.0.clone())
+        }
+        fn preview_cell_update(
+            &self,
+            target: &CellTarget,
+            input: CellUpdateInput,
+        ) -> Result<String, CellEditorError> {
+            SuccessApi.preview_cell_update(target, input)
+        }
+        fn update_cell(
+            &self,
+            target: &CellTarget,
+            input: CellUpdateInput,
+        ) -> Result<(), CellEditorError> {
+            SuccessApi.update_cell(target, input)
+        }
+    }
+
+    #[test]
+    fn accepted_full_reads_select_tree_for_json_and_text_for_other_values() {
+        for (value, expected) in [
+            (Some(r#"{"nested":[1]}"#), CellEditorMode::Tree),
+            (Some("ordinary text"), CellEditorMode::Text),
+            (None, CellEditorMode::Text),
+        ] {
+            let mut host = Host {
+                model: CellEditorModel::new(
+                    Some(target(ProfileAccessMode::ReadWrite)),
+                    CellValue::Text("prefix".into()),
+                    true,
+                    false,
+                ),
+            };
+            let request = host.model.begin_full_value_read().unwrap();
+            let result =
+                CellEditorController::run_read(&ReadValueApi(value.map(str::to_owned)), request);
+            read_completed(&mut host, result);
+            let mut runtime = rune::Runtime::new(
+                host,
+                tree_test_view,
+                (900.0, 620.0),
+                rune::Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            assert_eq!(runtime.state.model.mode, expected);
+            assert_eq!(
+                runtime
+                    .elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("cell-editor-json-tree")),
+                expected == CellEditorMode::Tree
+            );
         }
     }
 
@@ -1728,6 +1851,82 @@ mod tests {
         runtime.frame(1.0 / 60.0);
     }
 
+    fn populated_tree_root() -> crate::State {
+        let mut state = crate::State::default();
+        crate::fixture_grid_scene(&mut state);
+        crate::cell_host::open(&mut state, 0, 4);
+        state.cell_editor = Some(CellEditorModel::new(
+            None,
+            CellValue::Text(
+                r#"{"account":{"name":"synthetic","enabled":true},"items":[3,{"id":17}]}"#.into(),
+            ),
+            false,
+            true,
+        ));
+        state
+    }
+
+    #[test]
+    fn full_modal_tree_layout_has_aligned_nested_rows_and_captures() {
+        for (width, height) in [(900, 620), (1280, 800)] {
+            let mut runtime = rune::Runtime::new(
+                populated_tree_root(),
+                crate::view,
+                (width as f32, height as f32),
+                rune::Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+            let keyed = |key: &str| {
+                elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap()
+            };
+            for path in ["$", "$/account", "$/items", "$/items/1"] {
+                let node = keyed(&format!("cell-editor-json-node-{path}"));
+                let toggle = keyed(&format!("cell-editor-json-toggle-{path}"));
+                let label = keyed(&format!("cell-editor-json-text-{path}"));
+                assert!(toggle.rect[2] <= 24.0 && toggle.rect[3] <= node.rect[3]);
+                assert!((toggle.rect[1] - node.rect[1]).abs() < 1.0);
+                assert!((toggle.rect[0] + toggle.rect[2] + 2.0 - label.rect[0]).abs() < 1.0);
+            }
+            let container = keyed("cell-editor-json-text-$/account");
+            let sibling = keyed("cell-editor-json-text-$/items");
+            let leaf = keyed("cell-editor-json-text-$/account/name");
+            assert!((container.rect[0] - sibling.rect[0]).abs() < 1.0);
+            assert!((leaf.rect[0] - container.rect[0] - 16.0).abs() < 1.0);
+            let output = std::env::temp_dir().join("mydbms-json-tree-layout");
+            std::fs::create_dir_all(&output).unwrap();
+            let png = output.join(format!("tree-{width}x{height}.png"));
+            let tree = output.join(format!("tree-{width}x{height}.tree.json"));
+            let args = rune::tooling::Args::parse_from(
+                [
+                    "--snap".into(),
+                    png.to_string_lossy().into_owned(),
+                    "--tree".into(),
+                    tree.to_string_lossy().into_owned(),
+                    "--size".into(),
+                    format!("{width}x{height}"),
+                    "--scale".into(),
+                    "1".into(),
+                    "--theme".into(),
+                    "dark".into(),
+                ]
+                .into(),
+            );
+            let spec = rune::AppSpec::new(
+                "Tree layout",
+                (width as f32, height as f32),
+                populated_tree_root,
+                crate::view,
+            );
+            rune::tooling::headless(rune::App::new(spec), args);
+            assert!(std::fs::metadata(png).unwrap().len() > 1_000);
+            assert!(std::fs::read_to_string(tree).unwrap().contains("synthetic"));
+        }
+    }
+
     #[test]
     fn rune_tree_scene_renders_and_collapses_nested_json_at_narrow_and_wide_sizes() {
         for size in [(900.0, 620.0), (1280.0, 800.0)] {
@@ -1764,12 +1963,42 @@ mod tests {
             runtime.pointer_down(x, y);
             runtime.pointer_up(x, y);
             runtime.frame(1.0 / 60.0);
-            let elements = runtime.elements();
-            assert!(elements.iter().any(|element| {
-                element.key.as_deref() == Some("cell-editor-json-node-$/account/name")
-                    && element.visible[2] > 0.0
-                    && element.visible[3] > 0.0
-            }));
+            assert!(runtime.elements().iter().any(|e| e.key.as_deref()
+                == Some("cell-editor-json-node-$/account/name")
+                && e.visible[2] > 0.0
+                && e.visible[3] > 0.0));
+            for _ in 0..40 {
+                if runtime.elements().iter().any(|e| {
+                    e.key.as_deref() == Some("cell-editor-json-toggle-$/account") && e.focused
+                }) {
+                    break;
+                }
+                runtime.key(rune::KeyEvent {
+                    key: rune::Key::Tab,
+                    mods: rune::Mods::default(),
+                });
+                runtime.key_up(rune::KeyEvent {
+                    key: rune::Key::Tab,
+                    mods: rune::Mods::default(),
+                });
+                runtime.frame(1.0 / 60.0);
+            }
+            assert!(runtime.elements().iter().any(|e| e.key.as_deref()
+                == Some("cell-editor-json-toggle-$/account")
+                && e.focused));
+            runtime.key(rune::KeyEvent {
+                key: rune::Key::Text(" ".into()),
+                mods: rune::Mods::default(),
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime
+                    .state
+                    .model
+                    .collapsed_json_paths
+                    .contains("$/account"),
+                "Space collapses the focused disclosure"
+            );
         }
     }
 
