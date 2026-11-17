@@ -6085,7 +6085,7 @@ mod tests {
             rt.frame(frame as f64 / 60.0);
         }
         let elements = rt.elements();
-        for key in ["database-search", "route-browse", "route-sql"] {
+        for key in ["database-select-trigger", "route-browse", "route-sql"] {
             let e = elements
                 .iter()
                 .find(|e| e.key.as_deref() == Some(key))
@@ -7572,13 +7572,14 @@ mod tests {
         state.databases = vec!["tenant_alpha".into(), "archive".into()];
         state.database = Some("tenant_alpha".into());
         let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
+        click_element(&mut runtime, "database-select-trigger");
         click_element(&mut runtime, "database-search");
         type_into(&mut runtime, "tenant");
         assert_eq!(runtime.state.database_search.text, "tenant");
-        click_element(&mut runtime, "database-trigger");
         let visible = runtime.elements();
-        assert!(visible.iter().any(|e| e.key.as_deref() == Some("option0")));
-        assert!(!visible.iter().any(|e| e.key.as_deref() == Some("option1")));
+        let options: Vec<_> = visible.iter().filter(|e| e.role == "option").collect();
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].label.as_deref(), Some("tenant_alpha"));
 
         let mut state = State::default();
         fixture_grid_scene(&mut state);

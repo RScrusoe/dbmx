@@ -66,35 +66,6 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .build(k)
                 .key("database-select-trigger"),
             );
-        if !s.database_select_open {
-            context_controls = context_controls.child(
-                TextInput::new(&s.database_search)
-                    .placeholder("Filter databases")
-                    .label("Filter databases")
-                    .width(Some(150.0))
-                    .on_edit(|s: &mut State| &mut s.database_search)
-                    .build(k)
-                    .key("database-search"),
-            );
-            let database_options = browse::filter_catalog(&s.databases, &s.database_search.text);
-            let current_database = s.database.as_deref();
-            let database_select = Select::new("database", &database_options)
-                .label("Database")
-                .placeholder("Database")
-                .appearance(SelectAppearance::Field)
-                .width(170.0)
-                .current(current_database)
-                .open(s.database_dropdown_open)
-                .disabled(s.profile_editor.is_some() || database_options.is_empty())
-                .on_toggle(|s: &mut State| s.database_dropdown_open = !s.database_dropdown_open)
-                .on_close(|s: &mut State| s.database_dropdown_open = false)
-                .on_choose(|s: &mut State, name: &str, _| {
-                    s.database_dropdown_open = false;
-                    choose_database(s, name.to_owned());
-                })
-                .build(k, &mut overlays);
-            context_controls = context_controls.child(database_select);
-        }
     } else {
         context_controls = context_controls.child(
             text("No connection   No table selected")
@@ -962,7 +933,7 @@ mod table_sidebar_tests {
     }
 
     #[test]
-    fn context_toolbar_stays_one_row_and_keeps_inline_database_controls() {
+    fn context_toolbar_stays_one_row_without_duplicate_database_controls() {
         for size in [(900.0, 620.0), (1280.0, 800.0)] {
             let mut state = State::default();
             fixture_grid_scene(&mut state);
@@ -972,7 +943,6 @@ mod table_sidebar_tests {
             let scroll = rect_for(&rt, "start-context-controls-scroll");
             for key in [
                 "database-select-trigger",
-                "database-search",
                 "route-browse",
                 "route-overview",
                 "route-sql",
@@ -986,77 +956,70 @@ mod table_sidebar_tests {
             }
             assert!(scroll[0] >= toolbar[0]);
             assert!(scroll[0] + scroll[2] <= toolbar[0] + toolbar[2] + 1.0);
+            assert!(!rt
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("database-search")));
+            assert!(!rt
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some("Filter databases")));
             assert!(rt
                 .elements()
                 .iter()
                 .any(|element| element.text.as_deref() == Some("fixture_database")));
 
-            if size.0 == 1280.0 {
-                let search = rect_for(&rt, "database-search");
-                let (x, y) = (search[0] + search[2] / 2.0, search[1] + search[3] / 2.0);
-                rt.pointer_down(x, y);
-                rt.pointer_up(x, y);
-                rt.frame(1.0 / 60.0);
-                for character in "fixture".chars() {
-                    rt.key(KeyEvent {
-                        key: Key::Text(character.to_string()),
-                        mods: Default::default(),
-                    });
-                    rt.frame(2.0 / 60.0);
-                }
-                assert_eq!(rt.state.database_search.text, "fixture");
-            }
-
-            if size.0 == 900.0 {
-                let trigger_before = rect_for(&rt, "database-select-trigger");
-                let routes_before: Vec<_> = ["route-browse", "route-overview", "route-sql"]
-                    .iter()
-                    .map(|key| rect_for(&rt, key))
-                    .collect();
-                rt.wheel_xy(
-                    scroll[0] + scroll[2] - 10.0,
-                    scroll[1] + scroll[3] / 2.0,
-                    -100.0,
-                    0.0,
-                );
-                for frame in 1..12 {
-                    rt.frame(frame as f64 / 60.0);
-                }
-                let trigger_after = rect_for(&rt, "database-select-trigger");
-                assert!(
-                    trigger_after[0] < trigger_before[0],
-                    "horizontal wheel should reveal the remaining context controls"
-                );
-                assert!(
-                    trigger_after[0] >= scroll[0]
-                        && trigger_after[0] + trigger_after[2] <= scroll[0] + scroll[2],
-                    "database chooser must be fully reachable: {trigger_after:?} / {scroll:?}"
-                );
-                for (index, key) in ["route-browse", "route-overview", "route-sql"]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let element = rt
-                        .elements()
-                        .into_iter()
-                        .find(|element| element.key.as_deref() == Some(key))
-                        .unwrap();
-                    let rect = element.rect;
-                    assert_eq!(rect, routes_before[index], "{key} must stay fixed");
-                    assert!(rect[0] + rect[2] <= toolbar[0] + toolbar[2] + 1.0);
-                    assert!(element.visible[2] + 1.0 >= rect[2], "{key} is clipped");
-                }
-                let x = trigger_after[0] + trigger_after[2] / 2.0;
-                let y = trigger_after[1] + trigger_after[3] / 2.0;
-                rt.pointer_down(x, y);
-                rt.pointer_up(x, y);
-                rt.frame(0.25);
-                assert!(
-                    rt.state.database_select_open,
-                    "revealed chooser must respond to click"
-                );
-            }
+            let trigger = rect_for(&rt, "database-select-trigger");
+            let (x, y) = (trigger[0] + trigger[2] / 2.0, trigger[1] + trigger[3] / 2.0);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.25);
+            assert!(rt.state.database_select_open, "chooser trigger opens modal");
+            assert!(rt
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("database-search")));
         }
+    }
+
+    #[test]
+    fn database_chooser_search_and_keyboard_selection_work() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.databases = vec!["fixture_database".into(), "fixture_archive".into()];
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let trigger = rect_for(&rt, "database-select-trigger");
+        let (x, y) = (trigger[0] + trigger[2] / 2.0, trigger[1] + trigger[3] / 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        for character in "archive".chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(character.to_string()),
+                mods: Default::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.database_search.text, "archive");
+        assert!(rt
+            .elements()
+            .iter()
+            .any(|element| element.text.as_deref() == Some("fixture_archive")));
+
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Default::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.database.as_deref(), Some("fixture_archive"));
+        assert!(!rt.state.database_select_open);
     }
 
     #[test]
