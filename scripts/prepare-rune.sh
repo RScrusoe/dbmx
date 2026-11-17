@@ -14,7 +14,7 @@ if [ "$actual_revision" != "$expected_revision" ]; then
     exit 1
 fi
 
-for patch_name in native-quit-loop.patch sql-gutter-fragments.patch header-selection.patch flat-buttons.patch filter-select-width.patch; do
+for patch_name in native-quit-loop.patch sql-gutter-fragments.patch header-selection.patch flat-buttons.patch filter-select-width.patch double-press-modal.patch; do
     patch_file="$project_root/apps/rune-dbms/patches/$patch_name"
     if git -C "$rune_source" apply --reverse --check "$patch_file" 2>/dev/null; then
         continue
