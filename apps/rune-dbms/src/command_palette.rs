@@ -302,6 +302,7 @@ pub struct Match {
     pub matched_indexes: Vec<usize>,
 }
 
+#[cfg(test)]
 pub fn fuzzy_match(query: &str, target: &str) -> Option<Match> {
     fuzzy_match_graphemes(
         &graphemes(&query.to_lowercase()),
@@ -348,6 +349,7 @@ fn fuzzy_match_graphemes(query: &[String], target: &[String]) -> Option<Match> {
 }
 
 /// Convert grapheme indexes from `fuzzy_match` into UTF-8 byte ranges for UI text APIs.
+#[cfg(test)]
 pub fn matched_byte_ranges(target: &str, indexes: &[usize]) -> Vec<std::ops::Range<usize>> {
     let boundaries: Vec<usize> = target
         .grapheme_indices(true)

@@ -6,7 +6,6 @@ use unicode_segmentation::UnicodeSegmentation;
 
 pub const MAX_UI_SESSIONS: usize = 10;
 pub const MAX_CATALOG_SEARCH_CHARS: usize = 256;
-pub const MAX_FILTER_VALUE_CHARS: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrowseState {

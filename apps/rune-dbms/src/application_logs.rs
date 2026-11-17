@@ -155,6 +155,7 @@ impl<F: LogFileSystem, P: LogProcessRunner> ApplicationLogSnapshot<F, P> {
             process,
         }
     }
+    #[cfg(test)]
     pub fn log_directory(&self) -> &Path {
         &self.directory
     }

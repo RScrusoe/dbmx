@@ -257,6 +257,7 @@ pub struct BrowsePageRequest {
     pub refresh: bool,
 }
 
+#[cfg(test)]
 pub trait BrowsePageApi: Send + Sync + 'static {
     fn browse_page(&self, request: BrowsePageRequest) -> Result<TablePageRecord, String>;
 }
@@ -282,6 +283,7 @@ impl FfiBrowsePageApi {
     }
 }
 
+#[cfg(test)]
 impl BrowsePageApi for FfiBrowsePageApi {
     fn browse_page(&self, request: BrowsePageRequest) -> Result<TablePageRecord, String> {
         browse_page_default_session_with(self, request)
@@ -303,6 +305,7 @@ impl BrowsePageSessionApi for FfiBrowsePageApi {
 }
 
 /// Injectable page boundary used by the app worker and synthetic adapter tests.
+#[cfg(test)]
 pub fn browse_page_with(
     api: &dyn BrowsePageApi,
     request: BrowsePageRequest,
@@ -327,6 +330,7 @@ pub fn clear_table_session_with(
 }
 
 /// Compatibility route for callers that still use the single default session.
+#[cfg(test)]
 pub fn browse_page_default_session_with(
     api: &dyn BrowsePageSessionApi,
     request: BrowsePageRequest,

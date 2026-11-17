@@ -235,6 +235,7 @@ impl CancellationGate {
         self.current.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
     }
 
+    #[cfg(test)]
     fn invalidate(&self) {
         self.current.fetch_add(1, Ordering::AcqRel);
     }
@@ -461,6 +462,7 @@ impl CellEditorController {
         self.generation = self.gate.issue();
     }
 
+    #[cfg(test)]
     pub fn replace_context(&mut self, target: CellTarget, initial: CellValue, truncated: bool) {
         self.gate.invalidate();
         self.target = target;

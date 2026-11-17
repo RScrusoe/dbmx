@@ -9,7 +9,6 @@
 use crate::grid::TypedExportFormat;
 use my_dbms_ffi::{
     ColumnChunk, ColumnKind, ExplorerEngine, PrimaryKeyValueInput, TableExportInput,
-    TableSortDirection, TableSortInput,
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -853,6 +852,7 @@ mod tests {
         BrowsePageSize, ConnectionProfileInput, ExplorerEngine, ProfileAccessMode, ProfileEngine,
         ProfileTlsMode, TableBrowseInput,
     };
+    use my_dbms_ffi::{TableSortDirection, TableSortInput};
     use std::sync::{atomic::AtomicBool, Arc};
     use std::time::{SystemTime, UNIX_EPOCH};
 

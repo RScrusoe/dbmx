@@ -1056,10 +1056,6 @@ impl ScratchpadHost for State {
 }
 
 impl State {
-    fn install_scratchpad_filters(&mut self, entry: &ScratchpadEntry) {
-        self.install_scratchpad_filter_keys(entry.provenance.primary_key_values.clone());
-    }
-
     fn install_scratchpad_filter_keys(&mut self, keys: Vec<scratchpad::ScratchpadPrimaryKeyValue>) {
         self.browse.filters = keys
             .into_iter()

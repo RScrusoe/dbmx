@@ -251,6 +251,7 @@ impl HostState {
     }
     /// Request a Rune confirmation from another owner callback. This only
     /// changes modal state; it never queues an engine or clipboard effect.
+    #[cfg(test)]
     pub fn request_confirmation(&mut self, request: Confirmation) {
         if self.visible {
             self.begin_confirmation(request);

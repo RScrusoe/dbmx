@@ -806,6 +806,7 @@ pub fn edit_profile(state: &mut State, profile_id: &str) {
     ));
 }
 
+#[cfg(test)]
 pub fn profile_saved(state: &mut State, profile_id: &str) {
     let revision = state
         .profile_revisions

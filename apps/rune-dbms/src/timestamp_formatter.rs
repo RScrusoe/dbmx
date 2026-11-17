@@ -77,6 +77,7 @@ impl Instant {
 pub enum TimeZoneError {
     InvalidTzif,
     UnsupportedVersion,
+    #[cfg(test)]
     InvalidIdentifier,
 }
 
@@ -88,6 +89,7 @@ impl fmt::Display for TimeZoneError {
             match self {
                 Self::InvalidTzif => "invalid TZif timezone data",
                 Self::UnsupportedVersion => "unsupported TZif version",
+                #[cfg(test)]
                 Self::InvalidIdentifier => "invalid IANA timezone identifier",
             }
         )
@@ -200,6 +202,7 @@ impl TimeZoneRules {
 
     /// Resolve an IANA identifier to bytes under a caller-controlled
     /// zoneinfo root. The identifier cannot escape that root.
+    #[cfg(test)]
     pub fn load_iana(
         identifier: &str,
         zoneinfo_root: &std::path::Path,
@@ -319,6 +322,7 @@ pub fn render(
 /// Cell-oriented convenience matching Swift's timestamp NULL presentation.
 /// Callers should handle non-timestamp column display themselves, as the
 /// engine's typed cell rendering remains authoritative for those values.
+#[cfg(test)]
 pub fn render_nullable(
     raw: Option<&str>,
     kind: TimestampKind,

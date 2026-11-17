@@ -1013,6 +1013,7 @@ fn install_grid_page(
     }
 }
 
+#[cfg(test)]
 fn profile_option_label(profiles: &[ConnectionProfileRecord], index: usize) -> Option<String> {
     let profile = profiles.get(index)?;
     let duplicate_count = profiles
@@ -1030,6 +1031,7 @@ fn profile_option_label(profiles: &[ConnectionProfileRecord], index: usize) -> O
     Some(format!("{} ({occurrence})", profile.name))
 }
 
+#[cfg(test)]
 fn profile_id_for_option(profiles: &[ConnectionProfileRecord], option: &str) -> Option<String> {
     profiles
         .iter()
@@ -2013,35 +2015,6 @@ fn schedule_local_sort(s: &mut State, column: &str, direction: SortDir) {
     });
 }
 
-fn apply_filter(s: &mut State) {
-    let column = s
-        .filter_column
-        .clone()
-        .or_else(|| s.grid.column_metadata().first().map(|c| c.name.clone()));
-    let value: String = s
-        .filter_value
-        .text
-        .chars()
-        .take(browse::MAX_FILTER_VALUE_CHARS)
-        .collect();
-    s.filter_value.replace_text(value.clone());
-    s.browse.filters = column
-        .filter(|_| !value.is_empty())
-        .map(|column| {
-            vec![TableFilterInput {
-                column,
-                operator: TableFilterOperator::Contains,
-                value: Some(value),
-                second_value: None,
-            }]
-        })
-        .unwrap_or_default();
-    s.browse.offset = 0;
-    if s.table.is_some() {
-        request_table_page(s, false, None);
-    }
-}
-
 fn select_page_size(s: &mut State, value: &str, _tx: &mut Tx) {
     s.page_size_select_open = false;
     s.browse.page_size = match value {
@@ -2647,6 +2620,7 @@ fn fixture_settings_scene(s: &mut State) {
     s.route = Route::Settings;
 }
 
+#[cfg(debug_assertions)]
 fn fixture_diagnostics_scene(s: &mut State) {
     *s = State::default();
     s.route = Route::Diagnostics;
@@ -4338,6 +4312,7 @@ fn copy_inspector_row(s: &mut State, row: usize, tx: &mut Tx) {
     }
 }
 
+#[cfg(test)]
 fn inspector_row_json(grid: &grid::GridState, row: usize) -> Result<String, &'static str> {
     inspector_row_json_resolved(grid, row, None)
 }

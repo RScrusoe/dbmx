@@ -236,6 +236,7 @@ pub struct DiffBaseline {
 }
 
 impl DiffBaseline {
+    #[cfg(test)]
     pub fn install(&mut self, page: DiffPage) -> Option<Arc<SnapshotDiff>> {
         self.visible = self
             .previous
@@ -270,6 +271,7 @@ impl DiffBaseline {
         self.visible.clone()
     }
 
+    #[cfg(test)]
     pub fn visible(&self) -> Option<&SnapshotDiff> {
         self.visible.as_deref()
     }
@@ -281,6 +283,7 @@ impl DiffBaseline {
         self.visible = None;
     }
 
+    #[cfg(test)]
     pub fn clear(&mut self) {
         self.previous = None;
         self.visible = None;

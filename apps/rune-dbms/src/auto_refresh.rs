@@ -20,6 +20,7 @@ pub enum AutoRefreshInterval {
 }
 
 impl AutoRefreshInterval {
+    #[cfg(test)]
     pub const ALL: [Self; 3] = [Self::FiveSeconds, Self::TenSeconds, Self::ThirtySeconds];
 
     pub const fn as_duration(self) -> Duration {
@@ -81,6 +82,7 @@ impl Default for AutoRefreshState {
 impl AutoRefreshState {
     pub const BACKGROUND_GRACE: Duration = Duration::from_secs(300);
 
+    #[cfg(test)]
     pub const fn is_active(&self) -> bool {
         self.interval.is_some()
     }
@@ -112,6 +114,7 @@ impl AutoRefreshState {
         reasons
     }
 
+    #[cfg(test)]
     pub fn is_suspended(&self, now: Duration) -> bool {
         !self.pause_reasons(now).is_empty()
     }
@@ -132,6 +135,7 @@ impl CancellationToken {
     }
 
     /// Check before continuing refresh work after an await or other yield.
+    #[cfg(test)]
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
@@ -206,6 +210,7 @@ impl<K: Clone + Eq + Hash> AutoRefreshController<K> {
         self.selected_table.as_ref()
     }
 
+    #[cfg(test)]
     pub fn interval_for(&self, table: &K) -> Option<AutoRefreshInterval> {
         self.intervals_by_table.get(table).copied()
     }
@@ -219,6 +224,7 @@ impl<K: Clone + Eq + Hash> AutoRefreshController<K> {
         }
     }
 
+    #[cfg(test)]
     pub fn cycle_started_at(&self) -> Option<Duration> {
         self.cycle_started_at
     }

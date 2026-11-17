@@ -47,6 +47,7 @@ impl PaletteHighlight {
         self.should_scroll = false;
     }
 
+    #[cfg(test)]
     pub fn clamp(&mut self, count: usize) {
         self.index = if count == 0 {
             0

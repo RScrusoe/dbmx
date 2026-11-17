@@ -98,6 +98,7 @@ impl Tab {
         }
     }
 
+    #[cfg(test)]
     pub fn table_context(&self, key: &TableUiKey) -> TableUiContext {
         self.table_ui
             .iter()
@@ -106,6 +107,7 @@ impl Tab {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub fn save_table_context(&mut self, key: TableUiKey, state: TableUiContext) {
         if let Some((_, existing)) = self.table_ui.iter_mut().find(|(stored, _)| stored == &key) {
             *existing = state;
@@ -369,6 +371,7 @@ impl TabWorkspace {
         self.last_location = Some(entry);
     }
 
+    #[cfg(test)]
     pub fn history(&self) -> &TableHistory {
         &self.history
     }
@@ -410,15 +413,19 @@ pub struct TableHistory {
 }
 
 impl TableHistory {
+    #[cfg(test)]
     pub fn can_back(&self) -> bool {
         !self.back.is_empty()
     }
+    #[cfg(test)]
     pub fn can_forward(&self) -> bool {
         !self.forward.is_empty()
     }
+    #[cfg(test)]
     pub fn back_stack(&self) -> &[HistoryEntry] {
         &self.back
     }
+    #[cfg(test)]
     pub fn forward_stack(&self) -> &[HistoryEntry] {
         &self.forward
     }
@@ -501,6 +508,7 @@ impl SavedSession {
             active_tab_index,
         }
     }
+    #[cfg(test)]
     pub fn decode(json: &str) -> Option<Self> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -524,6 +532,7 @@ impl SavedSession {
 
 /// Restore assigns fresh independent IDs; persisted slots and active index
 /// remain stable. Missing profiles are blanked by the host before resolution.
+#[cfg(test)]
 pub fn restore_session(
     saved: &SavedSession,
     mut allocate: impl FnMut() -> (String, String),

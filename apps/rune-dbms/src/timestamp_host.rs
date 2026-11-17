@@ -68,6 +68,7 @@ pub fn now_unix_seconds() -> i64 {
         .map_or(0, |duration| duration.as_secs().min(i64::MAX as u64) as i64)
 }
 
+#[cfg(test)]
 pub fn render(raw: &str, data_type: &str, mode: TimestampDisplayMode, now: i64) -> String {
     TimestampRenderContext::new(mode, now).render(raw, data_type)
 }

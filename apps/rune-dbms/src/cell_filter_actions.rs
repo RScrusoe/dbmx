@@ -27,14 +27,17 @@ pub struct CellFilterRowAction {
 }
 
 impl CellFilterRowAction {
+    #[cfg(test)]
     pub fn column(&self) -> &str {
         &self.column
     }
 
+    #[cfg(test)]
     pub fn operator(&self) -> FilterOperator {
         self.operator
     }
 
+    #[cfg(test)]
     pub fn value(&self) -> &str {
         &self.value
     }
@@ -50,12 +53,14 @@ impl CellFilterRowAction {
     }
 }
 
+#[cfg(test)]
 pub fn available_operators(column: Option<&TableColumnRecord>) -> Vec<FilterOperator> {
     filter_editor_operators(column)
 }
 
 /// Operators shown for a non-NULL cell. Match Swift's `requiresValue &&
 /// !requiresSecondValue` filtering, preserving the source operator ordering.
+#[cfg(test)]
 pub fn cell_value_operators(column: Option<&TableColumnRecord>) -> Vec<FilterOperator> {
     filter_editor_operators(column)
         .into_iter()
@@ -63,6 +68,7 @@ pub fn cell_value_operators(column: Option<&TableColumnRecord>) -> Vec<FilterOpe
         .collect()
 }
 
+#[cfg(test)]
 pub fn default_operator(column: Option<&TableColumnRecord>) -> FilterOperator {
     let operators = filter_editor_operators(column);
     if operators.contains(&FilterOperator::Equal) {
