@@ -18,7 +18,7 @@ use my_dbms_ffi::{PrimaryKeyValueInput, ProfileAccessMode};
 use rune::{col, rich, row, text, Cx, El, ScrollSpec, Span, TextEdit, TextStyle};
 use rune_kit::{
     syntax::{self, SyntaxTheme},
-    Button, ButtonVariant, Kit,
+    Button, ButtonVariant, ControlSize, Kit,
 };
 use std::collections::BTreeSet;
 
@@ -831,11 +831,14 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
         .child(toolbar)
         .child(
             row()
+                .key("cell-editor-find-row")
                 .w_full()
+                .h(28.0)
                 .center_y()
                 .gap(8.0)
                 .child(
                     text("Find")
+                        .key("cell-editor-find-label")
                         .font(TextStyle::new(12.0, 500.0))
                         .color(t.text_muted),
                 )
@@ -844,7 +847,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                         .key("cell-editor-find-field")
                         .grow(1.0)
                         .min_w(100.0)
-                        .h(32.0)
+                        .h(28.0)
                         .center_y()
                         .padding(5.0)
                         .radius(6.0)
@@ -853,14 +856,17 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                         .child(
                             rune::text_input(&model.find, TextStyle::new(12.0, 430.0))
                                 .key("cell-editor-find")
-                                .w_full()
-                                .h(22.0)
+                                .single_line()
+                                .grow(1.0)
+                                .shrink()
+                                .color(t.text_base)
                                 .placeholder("Find in this value", t.text_faint)
                                 .on_edit(|host: &mut H| &mut host.cell_editor_mut().find),
                         ),
                 )
                 .child(
                     Button::new("Previous")
+                        .control_size(ControlSize::Large)
                         .variant(ButtonVariant::Neutral)
                         .on_press(|host: &mut H| {
                             let model = host.cell_editor_mut();
@@ -870,6 +876,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                 )
                 .child(
                     Button::new("Next")
+                        .control_size(ControlSize::Large)
                         .variant(ButtonVariant::Neutral)
                         .on_press(|host: &mut H| {
                             let model = host.cell_editor_mut();
@@ -1365,6 +1372,98 @@ mod tests {
         assert_eq!(model.editor.anchor, 8);
         navigate_match(&mut model, true);
         assert_eq!(model.editor.anchor, 0);
+    }
+
+    fn populated_find_root() -> crate::State {
+        let mut state = crate::State::default();
+        crate::fixture_grid_scene(&mut state);
+        crate::cell_host::open(&mut state, 0, 4);
+        state
+            .cell_editor
+            .as_mut()
+            .expect("fixture cell")
+            .find
+            .replace_text("synthetic");
+        state
+    }
+
+    #[test]
+    fn populated_find_has_compact_aligned_geometry_in_full_modal() {
+        for (width, height) in [(900, 620), (1280, 800)] {
+            let mut runtime = rune::Runtime::new(
+                populated_find_root(),
+                crate::view,
+                (width as f32, height as f32),
+                rune::Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+            let keyed = |key: &str| {
+                elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap()
+            };
+            let row = keyed("cell-editor-find-row");
+            let label = keyed("cell-editor-find-label");
+            let field = keyed("cell-editor-find-field");
+            let input = keyed("cell-editor-find");
+            let button = |name: &str| {
+                elements
+                    .iter()
+                    .find(|e| {
+                        e.role == "button"
+                            && e.label.as_deref() == Some(name)
+                            && (e.rect[1] - row.rect[1]).abs() <= 2.0
+                    })
+                    .unwrap()
+            };
+            let previous = button("Previous");
+            let next = button("Next");
+            let center = |e: &rune::ElementInfo| e.rect[1] + e.rect[3] / 2.0;
+            assert!(row.rect[3] <= 29.0, "row: {:?}", row.rect);
+            for e in [label, field, input, previous, next] {
+                assert!(
+                    (center(e) - center(row)).abs() <= 2.0,
+                    "misaligned: {:?} vs {:?}",
+                    e.rect,
+                    row.rect
+                );
+            }
+            assert!((field.rect[3] - previous.rect[3]).abs() <= 1.0);
+            assert!(label.rect[0] + label.rect[2] <= field.rect[0]);
+            assert!(field.rect[0] + field.rect[2] <= previous.rect[0]);
+            assert!(previous.rect[0] + previous.rect[2] <= next.rect[0]);
+
+            let output = std::env::temp_dir().join("mydbms-cell-find-layout");
+            std::fs::create_dir_all(&output).unwrap();
+            let png = output.join(format!("find-{width}x{height}.png"));
+            let tree = output.join(format!("find-{width}x{height}.tree.json"));
+            let args = rune::tooling::Args::parse_from(
+                [
+                    "--snap".into(),
+                    png.to_string_lossy().into_owned(),
+                    "--tree".into(),
+                    tree.to_string_lossy().into_owned(),
+                    "--size".into(),
+                    format!("{width}x{height}"),
+                    "--scale".into(),
+                    "1".into(),
+                    "--theme".into(),
+                    "dark".into(),
+                ]
+                .into(),
+            );
+            let spec = rune::AppSpec::new(
+                "Find layout",
+                (width as f32, height as f32),
+                populated_find_root,
+                crate::view,
+            );
+            rune::tooling::headless(rune::App::new(spec), args);
+            assert!(std::fs::metadata(png).unwrap().len() > 1_000);
+            assert!(std::fs::read_to_string(tree).unwrap().contains("synthetic"));
+        }
     }
 
     #[test]
