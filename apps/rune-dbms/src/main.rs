@@ -2976,51 +2976,38 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         let active_profile = s
             .profile
             .as_deref()
-            .and_then(|id| s.profiles.iter().find(|p| p.id == id));
+            .and_then(|id| s.profiles.iter().find(|profile| profile.id == id));
         let access_label = active_profile
-            .map(|p| {
-                if p.access_mode == ProfileAccessMode::ReadOnly {
+            .map(|profile| {
+                if profile.access_mode == ProfileAccessMode::ReadOnly {
                     "Read only"
                 } else {
                     "Read/write"
                 }
             })
             .unwrap_or("No connection");
-        let heading = row()
-            .w_full()
-            .center_y()
-            .gap(10.0)
-            .child(
-                text(s.table.as_deref().unwrap_or("Table"))
-                    .role("heading")
-                    .level(1)
-                    .font(TextStyle::new(18.0, 650.0))
-                    .color(k.c.text_base),
-            )
-            .child(
-                text(format!(
-                    "{} · {}",
-                    s.database.as_deref().unwrap_or(""),
-                    access_label
-                ))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-            )
-            .child(spacer())
-            .child(
-                text(
-                    s.grid
-                        .local_sort_error()
-                        .or(s.error.as_deref())
-                        .unwrap_or(&s.status),
-                )
-                .font(k.ty.small)
-                .color(if s.error.is_some() {
-                    k.c.danger.fg
-                } else {
-                    k.c.text_muted
-                }),
-            );
+        let table_title = s.table.as_deref().unwrap_or("Table");
+        let table_help = format!(
+            "Table: {table_title}\nDatabase: {}\nAccess: {access_label}",
+            s.database.as_deref().unwrap_or("—")
+        );
+        let browse_status = s
+            .grid
+            .local_sort_error()
+            .or(s.error.as_deref())
+            .unwrap_or(&s.status)
+            .to_owned();
+        let browse_status_is_error = s.error.is_some();
+        let heading = row().center_y().gap(10.0).child(
+            text(table_title)
+                .role("heading")
+                .level(1)
+                .font(TextStyle::new(18.0, 650.0))
+                .truncate()
+                .color(k.c.text_base)
+                .max_w(180.0)
+                .help(table_help),
+        );
         let refresh_table = s.table.clone();
         let page_refresh = IconButton::new(&rune_theme_opencode::icons::REFRESH)
             .variant(IconButtonVariant::Ghost)
@@ -3032,14 +3019,16 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     choose_table(s, table, true);
                 }
             })
-            .build(&k);
+            .build(&k)
+            .key("browse-page-refresh");
         let page_stop = IconButton::new(&rune_theme_opencode::icons::STOP)
             .variant(IconButtonVariant::Ghost)
             .label("Stop loading")
             .help("Discard the current page request")
             .disabled(!s.loading)
             .on_press(stop_page_load)
-            .build(&k);
+            .build(&k)
+            .key("browse-stop-loading");
         let local_sort = Button::new(if s.grid.local_sort_enabled() {
             "Sort: On page"
         } else {
@@ -3071,7 +3060,6 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .on_press(clear_table_sort)
             .build(&k)
             .key("browse-clear-sort");
-        browse = browse.child(heading.key("browse-table-heading"));
         let page_sizes = ["25", "50", "100", "200"];
         let current_size = s.browse.page_size_value().to_string();
         let size_select = Select::new("page-size", &page_sizes)
@@ -3114,7 +3102,6 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .w_full()
             .h(filter_height)
             .min_h(90.0);
-        browse = browse.child(filter_editor);
         let find_input = TextInput::new(&s.grid_find_text)
             .placeholder("Find on page")
             .label("Find on page")
@@ -3157,10 +3144,13 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         let find_toolbar = row()
             .key("browse-find-toolbar")
             .w_full()
-            .flex_wrap()
-            .min_h(36.0)
+            .min_w(0.0)
+            .h(36.0)
+            .scroll_x()
+            .scroll_edge_fade(12.0)
             .gap(6.0)
             .center_y()
+            .child(heading.key("browse-table-heading"))
             .child(find_input)
             .child(
                 text(s.grid.find_count_text())
@@ -3170,11 +3160,23 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .child(find_previous)
             .child(find_next)
             .child(clear_find)
-            .child(spacer())
             .child(page_refresh)
             .child(page_stop)
             .child(local_sort)
-            .child(clear_sort);
+            .child(clear_sort)
+            .child(
+                text(browse_status.clone())
+                    .font(k.ty.small)
+                    .color(if browse_status_is_error {
+                        k.c.danger.fg
+                    } else {
+                        k.c.text_muted
+                    })
+                    .truncate()
+                    .max_w(160.0)
+                    .help(browse_status),
+            );
+        browse = browse.child(find_toolbar).child(filter_editor);
         let copy = Button::new("Copy rows")
             .variant(ButtonVariant::Neutral)
             .control_size(rune_kit::ControlSize::Small)
@@ -3222,7 +3224,6 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         .min_w(0.0)
         .min_h(0.0);
         browse = browse.child(browse_grid);
-        content = content.child(find_toolbar);
         let mut workspace = row()
             .key("browse-grid-inspector")
             .w_full()
@@ -4918,11 +4919,48 @@ mod tests {
             runtime.frame(0.25);
             runtime.frame(0.5);
             let elements = runtime.elements();
+            let rect = |key: &str| {
+                elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key} at {width}x{height}"))
+                    .rect
+            };
+            let toolbar = rect("browse-find-toolbar");
+            let heading = rect("browse-table-heading");
+            let filter = rect("browse-filter-editor");
+            let grid = rect("browse-grid");
+            assert_eq!(toolbar[3], 36.0, "toolbar must remain a single row");
+            assert!(heading[1] >= toolbar[1] && heading[1] + heading[3] <= toolbar[1] + toolbar[3]);
+            for key in [
+                "browse-grid-find",
+                "browse-find-previous",
+                "browse-find-next",
+                "browse-find-clear",
+                "browse-sort-scope",
+                "browse-clear-sort",
+            ] {
+                let control = rect(key);
+                assert!(
+                    control[1] >= toolbar[1] && control[1] + control[3] <= toolbar[1] + toolbar[3],
+                    "{key} shares the toolbar row: {control:?} / {toolbar:?}"
+                );
+                if width == 1280 {
+                    assert!(
+                        control[0] + control[2] <= width as f32 + 1.0,
+                        "{key} should fit without scrolling at 1280x800: {control:?}"
+                    );
+                }
+            }
+            assert!(filter[1] >= toolbar[1] + toolbar[3]);
+            assert!(grid[1] >= filter[1] + filter[3]);
             for key in [
                 "browse-grid",
                 "browse-sort-scope",
                 "browse-clear-sort",
                 "browse-grid-find",
+                "browse-page-refresh",
+                "browse-stop-loading",
                 "browse-export-open",
                 "browse-export-full-table",
                 "browse-copy-sql",
@@ -4933,10 +4971,15 @@ mod tests {
                     .iter()
                     .find(|e| e.key.as_deref() == Some(key))
                     .unwrap_or_else(|| panic!("missing {key}"));
+                let horizontal_toolbar_control = matches!(
+                    key,
+                    "browse-sort-scope" | "browse-clear-sort" | "browse-grid-find"
+                );
                 assert!(
                     e.rect[0] >= 0.0
                         && e.rect[1] >= 0.0
-                        && e.rect[0] + e.rect[2] <= width as f32 + 1.0
+                        && (horizontal_toolbar_control
+                            || e.rect[0] + e.rect[2] <= width as f32 + 1.0)
                         && e.rect[1] + e.rect[3] <= height as f32 + 1.0,
                     "{key}: {:?}",
                     e.rect
@@ -4994,6 +5037,33 @@ mod tests {
                 args,
             );
             assert!(png.exists());
+            if width == 900 {
+                for _ in 0..12 {
+                    let clear_sort = runtime
+                        .elements()
+                        .into_iter()
+                        .find(|element| element.key.as_deref() == Some("browse-clear-sort"))
+                        .expect("Clear sort remains mounted in the scrollable toolbar");
+                    if clear_sort.visible[2] > 0.0 {
+                        break;
+                    }
+                    runtime.wheel(
+                        toolbar[0] + toolbar[2] / 2.0,
+                        toolbar[1] + toolbar[3] / 2.0,
+                        -180.0,
+                    );
+                    runtime.frame(1.0 / 60.0);
+                }
+                let clear_sort = runtime
+                    .elements()
+                    .into_iter()
+                    .find(|element| element.key.as_deref() == Some("browse-clear-sort"))
+                    .expect("Clear sort remains mounted in the scrollable toolbar");
+                assert!(
+                    clear_sort.visible[2] > 0.0,
+                    "horizontal scrolling reaches Clear sort at 900x620: {clear_sort:?}"
+                );
+            }
         }
     }
 

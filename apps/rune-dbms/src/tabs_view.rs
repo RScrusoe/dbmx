@@ -68,7 +68,7 @@ pub trait TabsViewHost: 'static {
     fn tabs_view_items(&self) -> &[TabPresentation];
     fn tabs_view_active_id(&self) -> &str;
     fn tabs_view_can_add(&self) -> bool;
-    fn tabs_view_accent(&self) -> TabsViewAccent;
+    fn tabs_view_accent(&self, kit: &Kit) -> TabsViewAccent;
     fn tabs_view_state(&self) -> &TabsViewState;
     fn tabs_view_state_mut(&mut self) -> &mut TabsViewState;
 
@@ -85,7 +85,7 @@ pub trait TabsViewHost: 'static {
 pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut Vec<El>) -> El {
     let items = host.tabs_view_items();
     let active_id = host.tabs_view_active_id().to_owned();
-    let accent = host.tabs_view_accent();
+    let accent = host.tabs_view_accent(kit);
     let count = items.len().min(MAX_VISIBLE_TABS);
     let mut contents = row()
         .key("context-tab-strip-items")
@@ -405,10 +405,10 @@ mod tests {
         fn tabs_view_can_add(&self) -> bool {
             self.add_ok
         }
-        fn tabs_view_accent(&self) -> TabsViewAccent {
+        fn tabs_view_accent(&self, kit: &Kit) -> TabsViewAccent {
             TabsViewAccent {
-                color: rune::color::hex("#4ac9d8").unwrap(),
-                wash: rune::color::hex("#304d50").unwrap(),
+                color: kit.c.text_accent,
+                wash: kit.alpha(kit.c.text_accent, 0.15),
             }
         }
         fn tabs_view_state(&self) -> &TabsViewState {

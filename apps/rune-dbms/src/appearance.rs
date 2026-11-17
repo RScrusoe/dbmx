@@ -209,6 +209,7 @@ pub fn kit_with_accent(base: &Kit, stored_hex: Option<&str>) -> Kit {
     kit.c.text_accent = accent;
     kit.c.icon_accent = accent;
     kit.c.border_focus = accent;
+    kit.c.border_active = accent;
     kit
 }
 
@@ -452,6 +453,7 @@ mod tests {
             ),
         );
         assert_eq!(customized.c.text_accent.hex(), "#ffff00ff");
+        assert_eq!(customized.c.border_active, customized.c.border_focus);
         assert!(white_contrast_ratio(customized.c.bg_accent) >= 4.5);
 
         let mut prefs = AccentPreferences::new(MemoryStore::default());

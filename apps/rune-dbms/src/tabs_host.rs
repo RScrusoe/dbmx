@@ -499,10 +499,10 @@ impl TabsViewHost for State {
     fn tabs_view_can_add(&self) -> bool {
         self.tabs.as_ref().is_some_and(TabWorkspace::can_add)
     }
-    fn tabs_view_accent(&self) -> TabsViewAccent {
+    fn tabs_view_accent(&self, kit: &rune_kit::Kit) -> TabsViewAccent {
         TabsViewAccent {
-            color: rune::color::hex("#78A9FF").unwrap(),
-            wash: rune::color::hex("#26364D").unwrap(),
+            color: kit.c.text_accent,
+            wash: kit.alpha(kit.c.text_accent, 0.15),
         }
     }
     fn tabs_view_state(&self) -> &TabsViewState {
@@ -554,6 +554,22 @@ mod tests {
         state.databases = vec!["first-db".into()];
         state.tables = vec!["first-table".into()];
         state
+    }
+
+    #[test]
+    fn active_tabs_follow_applied_accent_in_both_appearances() {
+        let mut state = State::default();
+        state.settings.initialize_accent(Some("#9255D9"));
+        for dark in [false, true] {
+            let kit = app_kit(&state, dark);
+            let accent = state.tabs_view_accent(&kit);
+            assert_eq!(accent.color, kit.c.text_accent);
+            assert_eq!(accent.wash, kit.alpha(kit.c.text_accent, 0.15));
+            assert_eq!(accent.color.hex(), "#9255d9ff");
+        }
+        state.settings.reset_accent();
+        let kit = app_kit(&state, true);
+        assert_eq!(state.tabs_view_accent(&kit).color, kit.c.text_accent);
     }
 
     #[test]

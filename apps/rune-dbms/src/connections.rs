@@ -481,7 +481,7 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
 }
 
 pub fn landing(state: &State, kit: &Kit, columns: usize) -> El {
-    let colors = StartColors::new(kit.dark);
+    let colors = StartColors::new(kit);
     let destinations = available_destinations(&state.profiles, &state.quick_connects);
     let mut body = col()
         .w_full()
@@ -497,6 +497,7 @@ pub fn landing(state: &State, kit: &Kit, columns: usize) -> El {
         .gap(18.0)
         .child(
             row()
+                .key("quick-connect-hero-icon")
                 .w(64.0)
                 .h(64.0)
                 .center()
@@ -844,8 +845,8 @@ struct StartColors {
 }
 
 impl StartColors {
-    fn new(dark: bool) -> Self {
-        if dark {
+    fn new(kit: &Kit) -> Self {
+        let mut colors = if kit.dark {
             Self {
                 accent: color("#4ac9d8"),
                 accent_wash: color("#304d50"),
@@ -873,7 +874,10 @@ impl StartColors {
                 warning: color("#9b5700"),
                 warning_wash: color("#f7efe3"),
             }
-        }
+        };
+        colors.accent = kit.c.text_accent;
+        colors.accent_wash = kit.alpha(kit.c.text_accent, 0.15);
+        colors
     }
 }
 
@@ -881,6 +885,7 @@ impl StartColors {
 mod tests {
     use super::*;
     use my_dbms_ffi::{ProfileEngine, ProfileTlsMode};
+    use rune::{Env, Runtime};
 
     fn profile(id: &str, name: &str, folder: Option<&str>) -> ConnectionProfileRecord {
         ConnectionProfileRecord {
@@ -951,6 +956,26 @@ mod tests {
         let available = available_destinations(&profiles, &destinations);
         assert_eq!(available.len(), 1);
         assert_eq!(available[0].profile_id, "kept");
+    }
+
+    #[test]
+    fn custom_accent_reaches_quick_connect_landing_style() {
+        let mut state = State::default();
+        state.settings.initialize_accent(Some("#9255D9"));
+        let kit = crate::settings_view::appearance::kit_with_accent(
+            &rune_theme_opencode::kit(false),
+            Some("#9255D9"),
+        );
+        let expected = rune::theme::with_blend(false, || kit.alpha(kit.c.text_accent, 0.15));
+        let mut runtime = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(false, 1.0));
+        runtime.frame(0.0);
+
+        let hero_icon = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("quick-connect-hero-icon"))
+            .expect("Quick Connect hero icon is mounted");
+        assert_eq!(hero_icon.fill, expected);
     }
 
     #[test]

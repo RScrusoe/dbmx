@@ -102,11 +102,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .color(k.c.text_muted),
         );
     }
-    let selected_route_fill = if k.dark {
-        hex("#467d83").expect("valid palette color")
-    } else {
-        hex("#c1e7eb").expect("valid palette color")
-    };
+    let selected_route_fill = k.alpha(k.c.bg_accent, 0.15);
     let routes = row()
         .gap(1.0)
         .radius(7.0)
@@ -840,7 +836,11 @@ mod table_sidebar_tests {
             fixture_grid_scene(&mut state);
             let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(dark, 1.0));
             rt.frame(0.0);
-            let selected = hex(if dark { "#467d83" } else { "#c1e7eb" }).unwrap();
+            // Runtime::new defaults to linear-light blending.
+            let selected = rune::theme::with_blend(false, || {
+                let kit = app_kit(&rt.state, dark);
+                kit.alpha(kit.c.bg_accent, 0.15)
+            });
             let assert_active = |rt: &Runtime<State>, key: &str| {
                 for route in ["route-browse", "route-overview", "route-sql"] {
                     let fill = rt
@@ -882,6 +882,82 @@ mod table_sidebar_tests {
             rt.frame(4.0);
             click(&mut rt, "route-overview");
             assert_eq!(rt.state.route, Route::Browse);
+        }
+    }
+
+    #[test]
+    fn custom_accent_tints_selected_route_control() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.settings.initialize_accent(Some("#9255D9"));
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+
+        let expected = rune::theme::with_blend(false, || {
+            let kit = app_kit(&rt.state, false);
+            kit.alpha(kit.c.bg_accent, 0.15)
+        });
+        let route = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("route-browse"))
+            .expect("Browse route control is mounted");
+        assert_eq!(route.fill, expected);
+    }
+
+    #[test]
+    fn custom_accent_visual_artifacts_cover_landing_and_browse() {
+        use rune::tooling::{headless, Args};
+
+        fn populated_landing() -> State {
+            let mut state = connections::fixture_state();
+            state.settings.initialize_accent(Some("#9255D9"));
+            state
+        }
+
+        fn empty_landing() -> State {
+            let mut state = populated_landing();
+            state.quick_connects.clear();
+            state
+        }
+
+        fn browse() -> State {
+            let mut state = State::default();
+            fixture_grid_scene(&mut state);
+            state.settings.initialize_accent(Some("#9255D9"));
+            state
+        }
+
+        let output = std::env::temp_dir().join("mydbms-accent-visual-qa");
+        std::fs::create_dir_all(&output).expect("create accent screenshot directory");
+        let captures: &[(&str, (u32, u32), fn() -> State)] = &[
+            ("landing-populated", (1280, 800), populated_landing),
+            ("landing-empty", (1280, 800), empty_landing),
+            ("browse-900x620", (900, 620), browse),
+            ("browse-1280x800", (1280, 800), browse),
+        ];
+        for (name, (width, height), state) in captures {
+            let path = output.join(format!("{name}.png"));
+            let spec = rune::AppSpec::new(
+                "MyDBMS custom accent review",
+                (*width as f32, *height as f32),
+                *state,
+                crate::view,
+            );
+            let args = Args::parse_from(vec![
+                "rune".into(),
+                "--scale".into(),
+                "1".into(),
+                "--snap".into(),
+                path.to_string_lossy().into_owned(),
+                "--at".into(),
+                "0".into(),
+            ]);
+            headless(rune::App::new(spec).windowless(), args);
+            let png = std::fs::read(path).expect("Rune custom accent screenshot");
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), *width);
+            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), *height);
         }
     }
 
