@@ -62,6 +62,7 @@ fn completion(s: &State, generation: u64) -> PageCompletion {
         key,
         result: Ok((prepared, true, false, 1, 0, None)),
         timestamp_handle: app.handle(),
+        refresh_status: None,
     }
 }
 

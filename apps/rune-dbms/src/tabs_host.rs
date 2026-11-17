@@ -113,16 +113,17 @@ pub(super) fn refresh_presentations(state: &mut State) {
                 .profile_id
                 .as_deref()
                 .and_then(|id| state.profiles.iter().find(|p| p.id == id));
-            let title = match (&tab.identity.database, &tab.identity.table) {
-                (Some(database), Some(table)) => format!(
-                    "{} · {database} › {table}",
-                    profile.map_or("Connection", |p| p.name.as_str())
-                ),
-                (Some(database), None) => format!(
-                    "{} · {database}",
-                    profile.map_or("Connection", |p| p.name.as_str())
-                ),
-                _ => profile.map_or_else(|| "New tab".to_owned(), |p| p.name.clone()),
+            // Mirrors ExplorerViewModel.title(profiles:) exactly: database +
+            // profile (+ optional table), then database alone, profile alone,
+            // then the blank tab.
+            let title = match (&tab.identity.database, profile) {
+                (Some(database), Some(profile)) => match &tab.identity.table {
+                    Some(table) => format!("{} · {database} › {table}", profile.name),
+                    None => format!("{} · {database}", profile.name),
+                },
+                (Some(database), None) => database.clone(),
+                (None, Some(profile)) => format!("{} · Choose database", profile.name),
+                (None, None) => "New Tab".to_owned(),
             };
             TabPresentation::new(
                 tab.id.clone(),
@@ -367,6 +368,12 @@ pub(super) fn open_table_in_new_tab(state: &mut State, table: String) {
 }
 
 pub(super) fn duplicate(state: &mut State) {
+    // A no-op (blank tab or tab cap) must not snapshot the active tab:
+    // snapshot_active takes the query grid and clears the SQL editor, and the
+    // early return would leave that state unrestored.
+    if !state.tabs.as_ref().is_some_and(TabWorkspace::can_duplicate) {
+        return;
+    }
     if navigation_host::cancel_pending_history(state, false) {
         restore_active(state, false);
     }
@@ -389,6 +396,29 @@ pub(super) fn duplicate(state: &mut State) {
         restore_active(state, true);
         persist_navigation(state);
     }
+}
+
+/// Context-menu "Duplicate Tab" must clone the right-clicked tab, not whichever
+/// tab was active. Guard on the target first so a no-op never changes context,
+/// then select it so the shared duplicate path snapshots and clones its state.
+fn duplicate_target(state: &mut State, id: &str) {
+    let target_duplicable = state.tabs.as_ref().is_some_and(|tabs| {
+        tabs.can_add()
+            && tabs
+                .tabs()
+                .iter()
+                .find(|tab| tab.id == id)
+                .is_some_and(|tab| {
+                    tab.identity.profile_id.is_some() && tab.identity.database.is_some()
+                })
+    });
+    if !target_duplicable {
+        return;
+    }
+    if active_tab_id(state) != id {
+        select(state, id);
+    }
+    duplicate(state);
 }
 
 pub(super) fn close(state: &mut State, id: &str) {
@@ -466,6 +496,9 @@ pub(super) fn reorder(state: &mut State, id: &str, destination: usize) {
 }
 
 pub(super) fn switch_by_cycle(state: &mut State, forward: bool) {
+    if !state.tabs.as_ref().is_some_and(TabWorkspace::can_cycle) {
+        return;
+    }
     super::next_generation(&mut state.quick_connect_generation);
     state.quick_connect_pending = None;
     super::stash_active_browse_state(state);
@@ -514,8 +547,8 @@ impl TabsViewHost for State {
     fn tabs_view_close(&mut self, id: &str) {
         close(self, id);
     }
-    fn tabs_view_duplicate(&mut self, _id: &str) {
-        duplicate(self);
+    fn tabs_view_duplicate(&mut self, id: &str) {
+        duplicate_target(self, id);
     }
     fn tabs_view_reorder(&mut self, id: &str, destination_index: usize) {
         reorder(self, id, destination_index);
@@ -548,6 +581,170 @@ mod tests {
         state.databases = vec!["first-db".into()];
         state.tables = vec!["first-table".into()];
         state
+    }
+
+    fn profile(id: &str, name: &str) -> my_dbms_ffi::ConnectionProfileRecord {
+        my_dbms_ffi::ConnectionProfileRecord {
+            id: id.into(),
+            name: name.into(),
+            host: "db.invalid".into(),
+            port: 3306,
+            username: "test".into(),
+            access_mode: my_dbms_ffi::ProfileAccessMode::ReadOnly,
+            tls_mode: my_dbms_ffi::ProfileTlsMode::Required,
+            default_database: None,
+            folder: None,
+            engine: my_dbms_ffi::ProfileEngine::MySql,
+            d1_account_id: None,
+        }
+    }
+
+    #[test]
+    fn tab_titles_follow_explorer_view_model_five_branches() {
+        let mut state = State::default();
+        state.profiles = vec![profile("p1", "Local")];
+        initialize(
+            &mut state,
+            Some(startup_session::SavedSession {
+                tabs: vec![
+                    startup_session::SavedSessionTab {
+                        profile_id: "p1".into(),
+                        database_name: Some("d".into()),
+                        table_name: Some("t".into()),
+                    },
+                    startup_session::SavedSessionTab {
+                        profile_id: "p1".into(),
+                        database_name: Some("d".into()),
+                        table_name: None,
+                    },
+                    startup_session::SavedSessionTab {
+                        profile_id: String::new(),
+                        database_name: Some("d".into()),
+                        table_name: None,
+                    },
+                    startup_session::SavedSessionTab {
+                        profile_id: "p1".into(),
+                        database_name: None,
+                        table_name: None,
+                    },
+                    startup_session::SavedSessionTab {
+                        profile_id: String::new(),
+                        database_name: None,
+                        table_name: None,
+                    },
+                ],
+                active_tab_index: 0,
+            }),
+        );
+        let titles = state
+            .tab_items
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            titles,
+            [
+                "Local · d › t",
+                "Local · d",
+                "d",
+                "Local · Choose database",
+                "New Tab"
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_at_tab_cap_is_a_no_op_and_keeps_sql_console() {
+        let mut state = State::default();
+        initialize(
+            &mut state,
+            Some(startup_session::SavedSession {
+                tabs: (1..=8)
+                    .map(|index| startup_session::SavedSessionTab {
+                        profile_id: "p1".into(),
+                        database_name: Some(format!("db{index}")),
+                        table_name: None,
+                    })
+                    .collect(),
+                active_tab_index: 0,
+            }),
+        );
+        state.query_model.editor = rune::TextEdit::new("select cap".to_owned());
+        let active = active_tab_id(&state);
+        let generation = state.quick_connect_generation;
+
+        duplicate(&mut state);
+
+        assert_eq!(active_tab_id(&state), active);
+        assert_eq!(state.query_model.editor.text, "select cap");
+        assert!(state.query_tab_runtime.is_empty());
+        assert_eq!(state.tabs.as_ref().unwrap().tabs().len(), 8);
+        assert_eq!(state.quick_connect_generation, generation);
+    }
+
+    #[test]
+    fn duplicate_on_blank_tab_is_a_no_op_and_keeps_sql_console() {
+        let mut state = State::default();
+        initialize(&mut state, None);
+        state.query_model.editor = rune::TextEdit::new("select blank".to_owned());
+        let active = active_tab_id(&state);
+        let generation = state.quick_connect_generation;
+
+        duplicate(&mut state);
+
+        assert_eq!(active_tab_id(&state), active);
+        assert_eq!(state.query_model.editor.text, "select blank");
+        assert!(state.query_tab_runtime.is_empty());
+        assert_eq!(state.tabs.as_ref().unwrap().tabs().len(), 1);
+        assert_eq!(state.quick_connect_generation, generation);
+    }
+
+    #[test]
+    fn cycle_with_one_tab_is_a_no_op_and_keeps_sql_console() {
+        let mut state = State::default();
+        initialize(&mut state, None);
+        state.query_model.editor = rune::TextEdit::new("select one".to_owned());
+        let active = active_tab_id(&state);
+        let generation = state.quick_connect_generation;
+
+        switch_by_cycle(&mut state, true);
+        switch_by_cycle(&mut state, false);
+
+        assert_eq!(active_tab_id(&state), active);
+        assert_eq!(state.query_model.editor.text, "select one");
+        assert!(state.query_tab_runtime.is_empty());
+        assert_eq!(state.quick_connect_generation, generation);
+    }
+
+    #[test]
+    fn context_menu_duplicate_copies_the_clicked_tab() {
+        let mut state = workspace(startup_session::SavedSessionTab {
+            profile_id: "second-profile".into(),
+            database_name: Some("second-db".into()),
+            table_name: Some("second-table".into()),
+        });
+        select(&mut state, "rune-tab-2");
+        state.query_model.editor = rune::TextEdit::new("select from second".to_owned());
+        select(&mut state, "rune-tab-1");
+        assert_eq!(active_tab_id(&state), "rune-tab-1");
+
+        state.tabs_view_duplicate("rune-tab-2");
+
+        assert_eq!(active_tab_id(&state), "rune-tab-3");
+        assert_eq!(state.profile.as_deref(), Some("second-profile"));
+        assert_eq!(state.database.as_deref(), Some("second-db"));
+        assert_eq!(state.table.as_deref(), Some("second-table"));
+        {
+            let tabs = state.tabs.as_ref().unwrap().tabs();
+            assert_eq!(tabs.len(), 3);
+            assert!(tabs.iter().any(|tab| tab.id == "rune-tab-1"
+                && tab.identity.profile_id.as_deref() == Some("first-profile")));
+        }
+        // A duplicate starts with a fresh SQL console, exactly like ⌘D.
+        assert!(state.query_model.editor.text.is_empty());
+        // The clicked tab keeps its own SQL draft; duplicating it did not blank it.
+        select(&mut state, "rune-tab-2");
+        assert_eq!(state.query_model.editor.text, "select from second");
     }
 
     #[test]

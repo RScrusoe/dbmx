@@ -495,6 +495,7 @@ impl query::query_view::QueryConsoleHost for State {
             self.query_model.result_rows = self.query_grid.row_count();
         }
         self.query_inspector = None;
+        self.query_inspector_filter = TextEdit::default();
     }
 }
 
@@ -503,6 +504,10 @@ impl query::query_view::QueryInspectorHost for State {
         self.query_inspector.as_ref()
     }
     fn query_inspector_mut(&mut self) -> &mut Option<query::query_view::QueryInspectorModel> {
+        // query_view replaces or clears the model through this single seam
+        // (open, step, close). A column filter belongs to one inspected row,
+        // so it must not survive onto the next model.
+        self.query_inspector_filter = TextEdit::default();
         &mut self.query_inspector
     }
     fn query_inspector_filter(&self) -> &TextEdit {
@@ -693,12 +698,7 @@ fn queue_timestamp_reformat(state: &mut State, handle: rune::AppHandle<State>) {
         ),
     ];
     snapshots.extend(state.query_tab_runtime.iter().map(|(id, runtime)| {
-        let modes = timestamp_controls_host::column_modes(
-            &runtime.grid.column_metadata(),
-            query_identity.as_ref(),
-            &state.timestamp_overrides,
-            mode,
-        );
+        let modes = retained_query_tab_timestamp_modes(state, id, &runtime.grid, mode);
         (
             TimestampGridTarget::RetainedQueryTab(id.clone()),
             runtime.grid.timestamp_source_snapshot(),
@@ -855,6 +855,34 @@ fn query_timestamp_identity(state: &State) -> Option<timestamp_controls_host::Ta
         database: context.database,
         table: String::new(),
     })
+}
+
+/// A retained SQL tab's overrides are keyed by the profile/database captured on
+/// that tab, never by the active connection. This keeps an override on one tab
+/// from appearing on a different tab that happens to share a column name.
+fn retained_query_tab_timestamp_modes(
+    state: &State,
+    tab_id: &str,
+    grid: &grid::GridState,
+    mode: settings::TimestampDisplayMode,
+) -> Vec<settings::TimestampDisplayMode> {
+    let identity = state
+        .tabs
+        .as_ref()
+        .and_then(|tabs| tabs.tabs().iter().find(|tab| tab.id == tab_id))
+        .and_then(|tab| {
+            Some(timestamp_controls_host::TableIdentity {
+                profile_id: tab.identity.profile_id.clone()?,
+                database: tab.identity.database.clone()?,
+                table: String::new(),
+            })
+        });
+    timestamp_controls_host::column_modes(
+        &grid.column_metadata(),
+        identity.as_ref(),
+        &state.timestamp_overrides,
+        mode,
+    )
 }
 
 fn query_header_timestamp_options(
@@ -1715,6 +1743,10 @@ fn take_pending_recent_visit(
 }
 
 fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>) {
+    // Consume the one-shot status now: it belongs only to the refresh that
+    // immediately follows the write that produced it. A later request sees
+    // None, and a superseded completion drops the status with its page.
+    let refresh_status = s.pending_refresh_status.take();
     let (Some(profile), Some(database), Some(table)) =
         (s.profile.clone(), s.database.clone(), s.table.clone())
     else {
@@ -1840,6 +1872,7 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
                         displayed_request,
                         result,
                         timestamp_handle,
+                        refresh_status,
                     },
                 );
             });
@@ -1847,7 +1880,6 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
     } else {
         s.loading = false;
         s.status = "Engine unavailable".into();
-        s.pending_refresh_status = None;
         navigation_host::page_failed(s, &tab_id, &profile, &database, &table);
         s.browse_refresh.complete_current();
     }
@@ -1882,6 +1914,7 @@ struct PageCompletion {
     displayed_request: TableBrowseInput,
     result: PageResult,
     timestamp_handle: rune::AppHandle<State>,
+    refresh_status: Option<String>,
 }
 
 fn complete_table_page(s: &mut State, completion: PageCompletion) {
@@ -1897,6 +1930,7 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
         displayed_request,
         result,
         timestamp_handle,
+        refresh_status,
     } = completion;
     if page_completion_is_current(
         s,
@@ -1970,7 +2004,7 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                         ..displayed_request
                     },
                 });
-                s.status = s.pending_refresh_status.take().unwrap_or_else(|| {
+                s.status = refresh_status.unwrap_or_else(|| {
                     if row_count == 0 {
                         "No rows on this page".into()
                     } else {
@@ -2001,7 +2035,6 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                 navigation_host::page_failed(s, &tab_id, &profile, &database, &table);
                 take_pending_recent_visit(s, &profile, &database, &table);
                 s.status = "Browse failed".into();
-                s.pending_refresh_status = None;
                 s.error = Some(e);
                 s.loading = false;
             }
@@ -2287,7 +2320,18 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         tabs_host::close(s, &id);
         return true;
     }
-    if event.is_command('r') && s.table.is_some() {
+    let browse_refresh_modal_open = s.cell_editor.is_some()
+        || s.row_delete_confirmation.is_some()
+        || s.profile_editor.is_some()
+        || s.database_select_open
+        || s.palette_open
+        || s.export_open
+        || s.diagnostics.confirmation.is_some();
+    if event.is_command('r')
+        && s.route == Route::Browse
+        && s.table.is_some()
+        && !browse_refresh_modal_open
+    {
         let table = s.table.clone().unwrap_or_default();
         choose_table(s, table, true);
         return true;
@@ -5551,6 +5595,110 @@ mod tests {
     }
 
     #[test]
+    fn retained_query_tab_timestamp_override_is_scoped_to_its_own_database() {
+        fn timestamp_grid() -> grid::GridState {
+            let page = TablePageRecord {
+                columns: Some(vec![TableColumnRecord {
+                    name: "created_at".into(),
+                    data_type: "DATETIME".into(),
+                    nullable: false,
+                    column_key: String::new(),
+                    is_auto_increment: false,
+                }]),
+                column_chunks: vec![ColumnChunk {
+                    kind: ColumnKind::DateTime,
+                    null_bitmap: Vec::new(),
+                    int64_values: Vec::new(),
+                    float64_values: Vec::new(),
+                    string_values: vec!["2026-01-18 09:00:00".into()],
+                    binary_values: Vec::new(),
+                    truncated_bitmap: Vec::new(),
+                }],
+                offset: 0,
+                page_size: 100,
+                has_more: false,
+                connection_acquire_ms: 0,
+                metadata_ms: 0,
+                query_decode_ms: 0,
+                pool_reused: false,
+                row_count: 1,
+                column_count: 1,
+                schema_generation: 1,
+                effective_sort: None,
+            };
+            let prepared = grid::prepare_page("query:timestamp-tab", &page, None).unwrap();
+            let mut grid_state = grid::GridState::default();
+            grid_state.install_page(prepared);
+            grid_state
+        }
+
+        let mut state = State::default();
+        tabs_host::initialize(&mut state, None);
+        let tabs = state.tabs.as_mut().unwrap();
+        let first_id = tabs.active().id.clone();
+        tabs.active_mut().identity = tabs::TabIdentity {
+            profile_id: Some("profile-a".into()),
+            database: Some("tenant-a".into()),
+            table: None,
+        };
+        let _ = tabs.add_blank(|| ("rune-tab-2".into(), "rune-tab-session-2".into()));
+        let second_id = tabs.active().id.clone();
+        tabs.active_mut().identity = tabs::TabIdentity {
+            profile_id: Some("profile-a".into()),
+            database: Some("tenant-b".into()),
+            table: None,
+        };
+        state.profiles = vec![ConnectionProfileRecord {
+            id: "profile-a".into(),
+            name: "Fixture".into(),
+            host: "fixture.invalid".into(),
+            port: 3306,
+            username: "fixture".into(),
+            access_mode: ProfileAccessMode::ReadOnly,
+            tls_mode: ProfileTlsMode::Required,
+            default_database: Some("tenant-a".into()),
+            folder: None,
+            engine: ProfileEngine::MySql,
+            d1_account_id: None,
+        }];
+        state.profile = Some("profile-a".into());
+        state.database = Some("tenant-a".into());
+        state.route = Route::Sql;
+
+        let first_identity = timestamp_controls_host::TableIdentity {
+            profile_id: "profile-a".into(),
+            database: "tenant-a".into(),
+            table: String::new(),
+        };
+        timestamp_controls_host::set(
+            &mut state.timestamp_overrides,
+            &first_identity,
+            "created_at",
+            Some(settings::TimestampDisplayMode::Raw),
+        );
+
+        let default_mode = state.settings.settings.default_timestamp_mode;
+        let first_modes =
+            retained_query_tab_timestamp_modes(&state, &first_id, &timestamp_grid(), default_mode);
+        let second_modes =
+            retained_query_tab_timestamp_modes(&state, &second_id, &timestamp_grid(), default_mode);
+        assert_eq!(
+            first_modes,
+            vec![settings::TimestampDisplayMode::Raw],
+            "the override belongs to tenant-a"
+        );
+        assert_eq!(
+            second_modes,
+            vec![default_mode],
+            "an override on one SQL tab must not appear on another tab's grid"
+        );
+        assert_ne!(first_modes, second_modes);
+
+        let active_identity = query_timestamp_identity(&state).unwrap();
+        assert_eq!(active_identity.database, "tenant-a");
+    }
+
+    #[test]
     fn query_header_timestamp_action_rejects_stale_generation_and_context() {
         let mut state = query_timestamp_state();
         let stale_options = query_header_timestamp_options(&state, "created_at").unwrap();
@@ -6929,6 +7077,84 @@ mod tests {
     }
 
     #[test]
+    fn superseded_delete_refresh_does_not_leak_status_to_a_later_page() {
+        let app = App::new(AppSpec::new("test", (100.0, 100.0), State::default, view));
+        let handle = app.handle();
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.page_generation = 2;
+        let tab_id = tabs_host::active_tab_id(&state);
+        let session_id = tabs_host::active_session_id(&state);
+        let key = grid_table_key("fixture-profile", "fixture_database", "fixture_events");
+        let presentation_key = tabs_host::contextual_ui_key(
+            &state,
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+        );
+        let displayed_request = TableBrowseInput {
+            offset: 0,
+            page_size: BrowsePageSize::TwentyFive,
+            filters: Vec::new(),
+            sort: None,
+            default_sort: None,
+        };
+
+        let stale =
+            grid::prepare_page("browse:stale", &no_primary_key_page("stale"), None).unwrap();
+        complete_table_page(
+            &mut state,
+            PageCompletion {
+                profile: "fixture-profile".into(),
+                database: "fixture_database".into(),
+                table: "fixture_events".into(),
+                tab_id: tab_id.clone(),
+                session_id: session_id.clone(),
+                generation: 1,
+                key: key.clone(),
+                presentation_key: presentation_key.clone(),
+                displayed_request: displayed_request.clone(),
+                result: Ok((stale, false, false, 1, 0, None)),
+                timestamp_handle: handle.clone(),
+                refresh_status: Some("Deleted 2 rows.".into()),
+            },
+        );
+        assert_ne!(state.status, "Deleted 2 rows.");
+
+        let current =
+            grid::prepare_page("browse:current", &no_primary_key_page("current"), None).unwrap();
+        complete_table_page(
+            &mut state,
+            PageCompletion {
+                profile: "fixture-profile".into(),
+                database: "fixture_database".into(),
+                table: "fixture_events".into(),
+                tab_id,
+                session_id,
+                generation: 2,
+                key,
+                presentation_key,
+                displayed_request,
+                result: Ok((current, false, false, 1, 0, None)),
+                timestamp_handle: handle,
+                refresh_status: None,
+            },
+        );
+        assert_eq!(state.status, "Rows 1–1 loaded");
+    }
+
+    #[test]
+    fn engine_unavailable_page_request_clears_pending_refresh_status() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        assert!(state.engine.is_none());
+        state.pending_refresh_status = Some("Deleted 2 rows.".into());
+        request_table_page(&mut state, true, None);
+        assert!(state.pending_refresh_status.is_none());
+        assert_eq!(state.status, "Engine unavailable");
+    }
+
+    #[test]
     fn route_switches_preserve_editor_and_keep_sql_rows_separate_from_browse() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
@@ -7219,6 +7445,67 @@ mod tests {
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
         runtime.on_key = Some(copy_shortcut);
         runtime.frame(0.0);
+        command(&mut runtime, 'r');
+        assert!(runtime.state.page_generation > before);
+    }
+
+    fn isolated_test_engine(label: &str) -> Arc<ExplorerEngine> {
+        let artifact_dir =
+            std::env::temp_dir().join(format!("mydbms-rune-{}-{}", label, std::process::id()));
+        let _ = std::fs::remove_dir_all(&artifact_dir);
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+        ExplorerEngine::open(
+            artifact_dir
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("isolated test engine")
+    }
+
+    #[test]
+    fn shortcut_command_r_refresh_is_scoped_to_browse_route() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        assert!(state.table.is_some(), "SQL fixture retains the last table");
+        state.engine = Some(isolated_test_engine("command-r-route"));
+        let before = state.page_generation;
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+
+        command(&mut runtime, 'r');
+        assert_eq!(
+            runtime.state.page_generation, before,
+            "command-R outside Browse must not refresh a table that is not on screen"
+        );
+
+        runtime.update(|state, _| state.route = Route::Browse);
+        command(&mut runtime, 'r');
+        assert!(
+            runtime.state.page_generation > before,
+            "command-R in Browse still refreshes the visible table"
+        );
+    }
+
+    #[test]
+    fn shortcut_command_r_is_ignored_while_a_modal_is_open() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("command-r-modal"));
+        state.palette_open = true;
+        let before = state.page_generation;
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+
+        command(&mut runtime, 'r');
+        assert_eq!(
+            runtime.state.page_generation, before,
+            "command-R must not fire underneath an open modal"
+        );
+
+        runtime.update(|state, _| state.palette_open = false);
         command(&mut runtime, 'r');
         assert!(runtime.state.page_generation > before);
     }
@@ -10517,5 +10804,73 @@ mod query_inspector_wiring_tests {
         assert!(!has_key(&rt, "query-inspector"));
         assert!(!has_key(&rt, "sql-grid-inspector"));
         assert!(has_key(&rt, "browse-grid-inspector"));
+    }
+
+    #[test]
+    fn closing_and_reopening_query_inspector_clears_the_stale_filter() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let mut rt = mounted(state);
+        open_query_inspector(&mut rt);
+
+        rt.update(|state, _| {
+            state
+                .query_inspector_filter
+                .replace_text("absent_column".to_string());
+        });
+        assert_eq!(rt.state.query_inspector_filter.text, "absent_column");
+
+        rt.update(|state, _| query::query_view::close_query_inspector::<State>(state));
+        assert!(rt.state.query_inspector.is_none());
+        assert!(
+            rt.state.query_inspector_filter.text.is_empty(),
+            "closing the inspector must not leave a stale column filter behind"
+        );
+
+        open_query_inspector(&mut rt);
+        assert!(rt.state.query_inspector.is_some());
+        assert!(
+            rt.state.query_inspector_filter.text.is_empty(),
+            "a freshly opened inspector must show every column"
+        );
+    }
+
+    #[test]
+    fn installing_a_new_query_page_clears_the_stale_inspector_filter() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let mut rt = mounted(state);
+        open_query_inspector(&mut rt);
+        rt.update(|state, _| {
+            state
+                .query_inspector_filter
+                .replace_text("absent_column".to_string());
+            state.query_prepared = Some(next_query_prepared());
+        });
+
+        let page = TablePageRecord {
+            columns: None,
+            column_chunks: Vec::new(),
+            offset: 0,
+            page_size: 0,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 0,
+            column_count: 0,
+            schema_generation: 0,
+            effective_sort: None,
+        };
+        rt.update(|state, _| {
+            query::query_view::QueryConsoleHost::install_query_page(state, page);
+        });
+
+        assert!(rt.state.query_inspector.is_none());
+        assert!(
+            rt.state.query_inspector_filter.text.is_empty(),
+            "a new query result must not inherit the previous filter"
+        );
     }
 }

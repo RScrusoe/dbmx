@@ -518,9 +518,9 @@ fn detail_view<H: 'static>(m: &Model, e: &Event, k: &rune_kit::Kit, a: Actions<H
         copy_parameters.disabled(true).build(k)
     });
     d = d.child(section(
-        "Cache and explorer memo",
+        "Cache and explorer pool",
         &format!(
-            "Cache: {} · Evictions: {} · Explorer memo reused: {}",
+            "Cache: {} · Evictions: {} · Explorer pool reused: {}",
             e.cache.as_deref().unwrap_or("Not applicable"),
             if e.cache.as_deref() == Some("Eviction") {
                 1

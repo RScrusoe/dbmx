@@ -56,6 +56,8 @@ pub struct TabsViewAccent {
 pub struct TabsViewState {
     pub context_menu: Option<TabContextMenuState>,
     pub hovered_tab_id: Option<String>,
+    /// Tab currently under the pointer during a reorder drag, stroked in accent.
+    pub drag_target_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -94,6 +96,12 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
         .take(count)
         .map(|item| cx.window_layout(&format!("context-tab-{}", item.id)))
         .collect();
+    let drag_target_ids: Vec<String> = items
+        .iter()
+        .take(count)
+        .map(|item| item.id.clone())
+        .collect();
+    let drop_target_id = host.tabs_view_state().drag_target_id.clone();
     let mut contents = row()
         .key("context-tab-strip-items")
         .h(TAB_HEIGHT)
@@ -170,7 +178,22 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
             .on_drag({
                 let id = item.id.clone();
                 let bounds = tab_bounds.clone();
+                let target_ids = drag_target_ids.clone();
                 move |host: &mut H, drag: &mut Drag, _: &mut Tx| {
+                    let finished = drag.phase == Phase::Up || drag.cancelled();
+                    if finished {
+                        host.tabs_view_state_mut().drag_target_id = None;
+                    } else {
+                        let [x, y] = drag.window_point();
+                        host.tabs_view_state_mut().drag_target_id = bounds
+                            .iter()
+                            .position(|rect| {
+                                rect.is_some_and(|r| {
+                                    x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
+                                })
+                            })
+                            .and_then(|index| target_ids.get(index).cloned());
+                    }
                     if drag.phase != Phase::Up || drag.cancelled() || drag.dx.abs() < 4.0 {
                         return;
                     }
@@ -198,6 +221,9 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
                     point: [point.x, point.y],
                 });
             });
+        if drop_target_id.as_deref() == Some(item.id.as_str()) {
+            tab = tab.border(1.5, accent.color);
+        }
         let body = row()
             .key(format!("context-tab-body-{}", item.id))
             .h(TAB_HEIGHT - 2.0)
@@ -671,6 +697,44 @@ mod tests {
                 "close:one"
             ]
         );
+    }
+
+    #[test]
+    fn runtime_drag_marks_and_clears_drop_target() {
+        use rune::{Env, Runtime};
+        let host = Host {
+            items: vec![
+                TabPresentation::new("one", "First", true),
+                TabPresentation::new("two", "Second", true),
+            ],
+            active: "one".into(),
+            add_ok: true,
+            ..Host::default()
+        };
+        let mut runtime = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let a = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("context-tab-one"))
+            .unwrap()
+            .rect;
+        let b = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("context-tab-two"))
+            .unwrap()
+            .rect;
+        let start = (a[0] + 20.0, a[1] + a[3] / 2.0);
+        let end = (b[0] + 20.0, b[1] + b[3] / 2.0);
+        runtime.pointer_move(start.0, start.1);
+        runtime.pointer_down(start.0, start.1);
+        runtime.pointer_move(end.0, end.1);
+        runtime.frame(0.05);
+        assert_eq!(runtime.state.state.drag_target_id.as_deref(), Some("two"));
+        runtime.pointer_up(end.0, end.1);
+        runtime.frame(0.1);
+        assert!(runtime.state.state.drag_target_id.is_none());
+        assert_eq!(runtime.state.actions, ["reorder:one:1"]);
     }
 
     #[test]

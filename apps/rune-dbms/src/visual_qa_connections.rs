@@ -130,7 +130,9 @@ fn profile_editor_lower_fields_scroll_into_view_while_actions_stay_reachable() {
             .rect;
         let folder_before = elements
             .iter()
-            .find(|element| element.role == "group" && element.label.as_deref() == Some("Folder"))
+            .find(|element| {
+                element.role == "group" && element.label.as_deref() == Some("Folder (optional)")
+            })
             .expect("Folder field");
         let access_before = elements
             .iter()
@@ -151,7 +153,7 @@ fn profile_editor_lower_fields_scroll_into_view_while_actions_stay_reachable() {
         }
 
         let elements = runtime.elements();
-        for (label, role) in [("Folder", "group"), ("Access", "radiogroup")] {
+        for (label, role) in [("Folder (optional)", "group"), ("Access", "radiogroup")] {
             let field = elements
                 .iter()
                 .find(|element| element.role == role && element.label.as_deref() == Some(label))
@@ -163,11 +165,7 @@ fn profile_editor_lower_fields_scroll_into_view_while_actions_stay_reachable() {
             assert!(field.rect[1] >= viewport[1] - 1.0);
             assert!(field.rect[1] + field.rect[3] <= viewport[1] + viewport[3] + 1.0);
         }
-        let footer_labels = if name == "new" {
-            ["Cancel", "Test connection", "Save profile"]
-        } else {
-            ["Cancel", "Test connection", "Save changes"]
-        };
+        let footer_labels = ["Cancel", "Test Connection", "Save"];
         for label in footer_labels {
             let button = elements
                 .iter()

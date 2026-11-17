@@ -91,7 +91,7 @@ pub fn view<H: FilterEditorHost>(
         .center_y()
         .gap(5.0)
         .child(text("Filters"))
-        .child(text("Enabled rows use AND").color(c.text_muted))
+        .child(text("All enabled rows use AND").color(c.text_muted))
         .child(spacer().grow(1.0));
     header = header.child(
         Button::new(if all_enabled {
@@ -888,6 +888,20 @@ mod runtime_tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn header_labels_all_enabled_rows_use_and() {
+        let host = synthetic_host();
+        let mut rt = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let texts = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .collect::<Vec<_>>();
+        assert!(texts.iter().any(|t| t == "All enabled rows use AND"));
+        assert!(!texts.iter().any(|t| t == "Enabled rows use AND"));
     }
 
     #[test]

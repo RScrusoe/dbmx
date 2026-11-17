@@ -310,15 +310,25 @@ fn id_key(id: ScratchpadEntryId) -> String {
 
 fn display_cell_value(entry: &ScratchpadEntry) -> &str {
     if entry.is_null_value {
-        "SQL NULL"
+        "—"
     } else {
         &entry.value
     }
 }
 
 fn format_capture_time(millis: u128) -> String {
-    let seconds = (millis / 1_000) % 86_400;
-    format!("{:02}:{:02} UTC", seconds / 3_600, (seconds % 3_600) / 60)
+    let Ok(seconds) = i64::try_from(millis / 1_000) else {
+        return String::new();
+    };
+    let Ok(timestamp) = jiff::Timestamp::from_second(seconds) else {
+        return String::new();
+    };
+    // Swift presents capture time with Foundation's `.shortened` style in the
+    // host's local zone (e.g. "2:35 PM"); jiff reads the same system zone.
+    timestamp
+        .to_zoned(jiff::tz::TimeZone::system())
+        .strftime("%-I:%M %p")
+        .to_string()
 }
 
 fn separator(color: rune::Color) -> El {
@@ -339,8 +349,25 @@ mod tests {
 
     #[test]
     fn null_label_stays_distinct_from_literal_null_text() {
-        assert_eq!(display_cell_value(&entry(None)), "SQL NULL");
+        assert_eq!(display_cell_value(&entry(None)), "—");
         assert_eq!(display_cell_value(&entry(Some("NULL"))), "NULL");
         assert_eq!(display_cell_value(&entry(Some(""))), "");
+        assert_eq!(entry(None).copy_value(), "NULL");
+    }
+
+    #[test]
+    fn capture_time_uses_local_shortened_format() {
+        let formatted = format_capture_time(1_700_000_000_000);
+        assert!(!formatted.contains("UTC"), "no UTC suffix: {formatted}");
+        let (clock, meridiem) = formatted
+            .rsplit_once(' ')
+            .expect("expected a space before AM/PM");
+        assert!(meridiem == "AM" || meridiem == "PM", "{formatted}");
+        let mut parts = clock.split(':');
+        let hour = parts.next().unwrap().parse::<u32>().unwrap();
+        let minute = parts.next().unwrap().parse::<u32>().unwrap();
+        assert!(parts.next().is_none(), "{formatted}");
+        assert!((1..=12).contains(&hour), "{formatted}");
+        assert!(minute < 60, "{formatted}");
     }
 }

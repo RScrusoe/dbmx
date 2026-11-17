@@ -57,30 +57,38 @@ pub(super) fn cancel_pending_history(state: &mut State, keep_active_tab: bool) -
 }
 
 fn begin_table_history_step(state: &mut State, forward: bool, activate: impl FnOnce(&mut State)) {
-    super::stash_active_browse_state(state);
-    super::tabs_host::snapshot_active(state);
     let Some(previous) = state.tabs.clone() else {
         return;
     };
-    let effect = state
+    // Resolve the destination on a throwaway copy first. `snapshot_active` moves
+    // the SQL console out of the active shell with no restore, so at a history
+    // boundary (no reachable entry) we must bail out before snapshotting anything.
+    let destination = {
+        let mut probe = previous.clone();
+        match probe.step_history(forward) {
+            Some(tabs::Effect::Activate {
+                tab_id, identity, ..
+            }) => match (identity.profile_id, identity.database, identity.table) {
+                (Some(profile), Some(database), Some(table)) => (tab_id, profile, database, table),
+                _ => return,
+            },
+            _ => return,
+        }
+    };
+
+    super::stash_active_browse_state(state);
+    super::tabs_host::snapshot_active(state);
+    let stepped = state
         .tabs
         .as_mut()
         .and_then(|workspace| workspace.step_history(forward));
-    let Some(tabs::Effect::Activate {
-        tab_id, identity, ..
-    }) = effect
-    else {
-        return;
-    };
-    let (Some(profile), Some(database), Some(table)) =
-        (identity.profile_id, identity.database, identity.table)
-    else {
+    if stepped.is_none() {
         state.tabs = Some(previous);
         return;
-    };
+    }
     state.pending_history_navigation = Some(PendingHistoryNavigation {
         previous,
-        target: (tab_id, profile, database, table),
+        target: destination,
     });
     activate(state);
 }
@@ -232,6 +240,32 @@ mod history_shortcut_tests {
         );
         assert!(state.pending_history_navigation.is_none());
         assert_eq!(state.tabs.as_ref().unwrap().history().back_stack().len(), 2);
+    }
+
+    #[test]
+    fn stepping_past_a_history_boundary_is_a_noop_and_keeps_the_sql_console() {
+        let mut state = State::default();
+        super::super::fixture_null_scratchpad_scene(&mut state);
+        tabs_host::initialize(&mut state, None);
+        state.query_model.editor.text = "SELECT keep me".into();
+        let active_before = tabs_host::active_tab_id(&state);
+        let runtime_count_before = state.query_tab_runtime.len();
+        let grid_key_before = state.grid_key.clone();
+
+        // No table history has been recorded, so both directions are at a
+        // boundary. No activation should run and nothing should be snapshotted.
+        begin_table_history_step(&mut state, false, |_| {
+            panic!("a boundary step must not activate a tab")
+        });
+        begin_table_history_step(&mut state, true, |_| {
+            panic!("a boundary step must not activate a tab")
+        });
+
+        assert_eq!(tabs_host::active_tab_id(&state), active_before);
+        assert_eq!(state.query_model.editor.text, "SELECT keep me");
+        assert_eq!(state.query_tab_runtime.len(), runtime_count_before);
+        assert_eq!(state.grid_key, grid_key_before);
+        assert!(state.pending_history_navigation.is_none());
     }
 
     #[test]
@@ -437,6 +471,20 @@ fn candidates(state: &State) -> Vec<Item> {
                         "{} {} {}",
                         profile.name, recent.database_name, recent.table_name
                     )),
+                });
+            }
+            for tab in &state.tab_items {
+                items.push(Item {
+                    id: format!("tab:{}", tab.id),
+                    title: tab.title.clone(),
+                    subtitle: Some("Open tab".into()),
+                    destination: Destination::Tab {
+                        context_id: tab.id.clone(),
+                        title: tab.title.clone(),
+                    },
+                    recency_rank: (tabs_host::active_tab_id(state) == tab.id).then_some(-1),
+                    frequency: None,
+                    search_text: None,
                 });
             }
         }
@@ -821,8 +869,11 @@ impl CommandPaletteHost for State {
                     }
                 }
             },
-            Destination::Tab { .. } => {
-                self.status = "Unavailable: this tab destination is not available.".into()
+            Destination::Tab { context_id, .. } => {
+                tabs_host::select(self, &context_id);
+                if !keep_open {
+                    self.palette_dismiss();
+                }
             }
             Destination::LoadDatabaseCatalog { profile_id } => {
                 load_database_catalog(self, profile_id, false)
@@ -1057,7 +1108,11 @@ impl ScratchpadHost for State {
 
 impl State {
     fn install_scratchpad_filter_keys(&mut self, keys: Vec<scratchpad::ScratchpadPrimaryKeyValue>) {
-        self.browse.filters = keys
+        let key_columns = keys
+            .iter()
+            .map(|key| key.column.clone())
+            .collect::<Vec<_>>();
+        let mut filters = keys
             .into_iter()
             .map(|key| TableFilterInput {
                 column: key.column,
@@ -1065,7 +1120,17 @@ impl State {
                 value: Some(key.value),
                 second_value: None,
             })
-            .collect();
+            .collect::<Vec<_>>();
+        // Match Swift: primary-key equalities lead, then any active filter on a
+        // column that a key already covers is dropped and the rest are kept.
+        filters.extend(
+            self.browse
+                .filters
+                .iter()
+                .filter(|f| !key_columns.iter().any(|column| column == &f.column))
+                .cloned(),
+        );
+        self.browse.filters = filters;
         self.filter_editor
             .install_applied(&self.grid.column_metadata(), &self.browse.filters);
         self.browse.filter_draft = self.filter_editor.draft_rows();
@@ -1303,6 +1368,69 @@ mod tests {
     }
 
     #[test]
+    fn palette_lists_open_tabs_and_selecting_one_activates_it() {
+        let mut state = State::default();
+        super::super::fixture_null_scratchpad_scene(&mut state);
+        tabs_host::initialize(&mut state, None);
+        state.profile = Some("fixture-profile".into());
+        state.database = Some("fixture_database".into());
+        state.table = Some("fixture_events".into());
+        tabs_host::navigation_changed(&mut state);
+        let first_tab = tabs_host::active_tab_id(&state);
+
+        tabs_host::add(&mut state);
+        state.profile = Some("fixture-profile".into());
+        state.database = Some("other_database".into());
+        state.table = Some("other_table".into());
+        tabs_host::navigation_changed(&mut state);
+        let second_tab = tabs_host::active_tab_id(&state);
+        assert_ne!(first_tab, second_tab);
+
+        show_palette(&mut state);
+        let tab_destinations = state
+            .palette_results
+            .items
+            .iter()
+            .filter_map(|item| match &item.destination {
+                Destination::Tab { context_id, title } => Some((context_id.clone(), title.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(tab_destinations.len(), 2);
+        assert!(tab_destinations.iter().any(|(id, _)| id == &first_tab));
+        assert!(tab_destinations.iter().any(|(id, _)| id == &second_tab));
+        assert!(tab_destinations
+            .iter()
+            .all(|(_, title)| title.contains("Fixture connection")));
+
+        let first_item = state
+            .palette_results
+            .items
+            .iter()
+            .find(|item| matches!(&item.destination, Destination::Tab { context_id, .. } if context_id == &first_tab))
+            .unwrap()
+            .clone();
+        CommandPaletteHost::palette_select(&mut state, first_item, false);
+        assert_eq!(tabs_host::active_tab_id(&state), first_tab);
+        assert_eq!(state.database.as_deref(), Some("fixture_database"));
+        assert_eq!(state.table.as_deref(), Some("fixture_events"));
+        assert!(!state.palette_open);
+
+        // keep_open leaves the palette up while still activating the target.
+        show_palette(&mut state);
+        let second_item = state
+            .palette_results
+            .items
+            .iter()
+            .find(|item| matches!(&item.destination, Destination::Tab { context_id, .. } if context_id == &second_tab))
+            .unwrap()
+            .clone();
+        CommandPaletteHost::palette_select(&mut state, second_item, true);
+        assert_eq!(tabs_host::active_tab_id(&state), second_tab);
+        assert!(state.palette_open);
+    }
+
+    #[test]
     fn palette_cross_context_open_keeps_source_tab_sql_filter_and_selection() {
         let mut state = State::default();
         super::super::fixture_null_scratchpad_scene(&mut state);
@@ -1448,6 +1576,41 @@ mod tests {
             Some(expected_row.as_str())
         );
         assert_eq!(state.status, "Returned to captured row in retained page");
+    }
+
+    #[test]
+    fn scratchpad_filter_keys_keep_existing_non_overlapping_filters() {
+        let mut state = State::default();
+        let overlapping = TableFilterInput {
+            column: "id".into(),
+            operator: TableFilterOperator::Equal,
+            value: Some("99".into()),
+            second_value: None,
+        };
+        let retained = TableFilterInput {
+            column: "status".into(),
+            operator: TableFilterOperator::Equal,
+            value: Some("open".into()),
+            second_value: None,
+        };
+        state.browse.filters = vec![overlapping.clone(), retained.clone()];
+        state.install_scratchpad_filter_keys(vec![crate::scratchpad::ScratchpadPrimaryKeyValue {
+            column: "id".into(),
+            value: "3".into(),
+        }]);
+        assert_eq!(
+            state.browse.filters,
+            vec![
+                TableFilterInput {
+                    column: "id".into(),
+                    operator: TableFilterOperator::Equal,
+                    value: Some("3".into()),
+                    second_value: None,
+                },
+                retained,
+            ],
+            "PK equalities lead and non-overlapping active filters are preserved"
+        );
     }
 
     #[test]

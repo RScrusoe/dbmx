@@ -156,7 +156,10 @@ impl ProfileEditorState {
             id: form.id.clone().unwrap_or_else(new_profile_id),
             name: form.name.clone(),
             host: form.host.clone(),
-            port: form.port.parse::<u16>().unwrap_or(0),
+            port: form.port.parse::<u16>().unwrap_or(match form.engine {
+                ProfileEngine::D1 => 3306,
+                ProfileEngine::MySql => 0,
+            }),
             username: form.username.clone(),
             password: form.password.clone(),
             replace_saved_password: form.replace_saved_password,
@@ -357,7 +360,7 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
             kit,
         ));
         body = body.child(field(
-            "Username",
+            "Username (optional)",
             input(
                 &editor.username,
                 "Optional",
@@ -406,7 +409,7 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
             );
         }
         body = body.child(field(
-            "Default database",
+            "Database (optional)",
             input(
                 &editor.default_database,
                 "Optional",
@@ -433,7 +436,7 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
             kit,
         ));
         body = body.child(field(
-            "Account ID",
+            "Account ID (optional)",
             input(
                 &editor.d1_account_id,
                 "Optional",
@@ -446,13 +449,13 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
             kit,
         ));
         body = body.child(
-            text("Uses your local Wrangler login. MyDBMS does not store a D1 token.")
+            text("Uses your local Wrangler login. MyDBMS does not store a D1 token. Read-write mode edits cells and rows with SQL shown for confirmation first.")
                 .font(kit.ty.small)
                 .color(kit.c.text_muted),
         );
     }
     body = body.child(field(
-        "Folder",
+        "Folder (optional)",
         input(
             &editor.folder,
             "Optional",
@@ -481,7 +484,7 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
                 }),
         )
         .item(
-            RadioItem::new("Read and write", !readonly)
+            RadioItem::new("Read/write", !readonly)
                 .description("Writes allowed by this profile, subject to server privileges.")
                 .disabled(saving)
                 .on_select(|s: &mut S| {
@@ -503,7 +506,7 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
                 .build(kit),
         )
         .child(
-            Button::new("Test connection")
+            Button::new("Test Connection")
                 .icon(&rune_theme_opencode::icons::FLASK)
                 .variant(ButtonVariant::Neutral)
                 .disabled(!enabled)
@@ -511,16 +514,12 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
                 .build(kit),
         )
         .child(
-            Button::new(if form.id.is_some() {
-                "Save changes"
-            } else {
-                "Save profile"
-            })
-            .icon(&rune_theme_opencode::icons::CHECK)
-            .variant(ButtonVariant::Contrast)
-            .disabled(!enabled)
-            .on_press_tx(|s: &mut S, tx| dispatch(s, ProfileEditorAction::Save, tx))
-            .build(kit),
+            Button::new("Save")
+                .icon(&rune_theme_opencode::icons::CHECK)
+                .variant(ButtonVariant::Contrast)
+                .disabled(!enabled)
+                .on_press_tx(|s: &mut S, tx| dispatch(s, ProfileEditorAction::Save, tx))
+                .build(kit),
         );
     let mut footer = col().gap(8.0).w_full().pt(12.0);
     if let Some(message) = &editor.validation_error {
@@ -677,7 +676,7 @@ mod tests {
             let elements = rt.elements();
             for (key, label) in [
                 (Some("profile-validation-error"), "Enter a profile name."),
-                (None, "Test connection"),
+                (None, "Test Connection"),
                 (None, "Connection failed"),
             ] {
                 let element = elements
@@ -774,8 +773,17 @@ mod tests {
         let input = editor.input(|| "generated".into()).unwrap();
         assert_eq!(input.id, "generated");
         assert_eq!(input.engine, FfiEngine::D1);
-        assert_eq!(input.port, 0);
+        assert_eq!(input.port, 3306);
         assert_eq!(input.d1_account_id.as_deref(), Some("acct"));
+
+        let mut editor = ProfileEditorState::new(ProfileForm {
+            name: "Prod".into(),
+            engine: ProfileEngine::D1,
+            default_database: "prod".into(),
+            port: "443".into(),
+            ..ProfileForm::default()
+        });
+        assert_eq!(editor.input(|| "generated".into()).unwrap().port, 443);
     }
 
     #[test]
