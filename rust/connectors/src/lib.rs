@@ -3768,8 +3768,20 @@ fn decode_temporal_bytes(
     let value = row
         .try_get_unchecked::<Option<&[u8]>, _>(index)
         .map_err(|_| ConnectorError::CellDecode)?;
-    let Some(value) = value else {
-        return Ok(TableCellValue::Null);
+    let value = if let Some(value) = value {
+        value
+    } else {
+        // sqlx 0.8.6's `is_null` treats a binary temporal value whose first
+        // byte is `\0` (MySQL's zero-date wire form) as SQL NULL, so the
+        // `Option` decoder hides it. The unchecked byte decoder skips
+        // `is_null`; a genuine NULL surfaces as `Err` and stays Null.
+        let Ok(raw) = row.try_get_unchecked::<&[u8], _>(index) else {
+            return Ok(TableCellValue::Null);
+        };
+        if raw.first() != Some(&0) {
+            return Ok(TableCellValue::Null);
+        }
+        raw
     };
     let rendered = match kind {
         TemporalKind::Date => decode_mysql_date(value),
@@ -3783,6 +3795,11 @@ fn decode_temporal_bytes(
 }
 
 fn decode_mysql_date(value: &[u8]) -> Option<String> {
+    // MySQL wires a zero-date as a single zero length byte; render its
+    // canonical text instead of failing the page (F-031).
+    if value.first() == Some(&0) {
+        return Some("0000-00-00".to_owned());
+    }
     if value.len() == 10 && value.iter().all(u8::is_ascii_digit) {
         return std::str::from_utf8(value).ok().map(str::to_owned);
     }
@@ -3800,6 +3817,11 @@ fn decode_mysql_date(value: &[u8]) -> Option<String> {
 }
 
 fn decode_mysql_datetime(value: &[u8]) -> Option<String> {
+    // MySQL wires a zero-date as a single zero length byte; render its
+    // canonical text instead of failing the page (F-031).
+    if value.first() == Some(&0) {
+        return Some("0000-00-00 00:00:00".to_owned());
+    }
     if value.len() >= 19 && value[4] == b'-' {
         return std::str::from_utf8(value).ok().map(str::to_owned);
     }
@@ -7542,6 +7564,22 @@ mod tests {
             super::decode_mysql_datetime(text.as_bytes()).as_deref(),
             Some(text)
         );
+    }
+
+    #[test]
+    fn mysql_zero_date_renders_raw_and_genuine_null_stays_none() {
+        // MySQL's zero-date wire form is a single zero length byte (F-031).
+        assert_eq!(
+            super::decode_mysql_date(&[0x00]).as_deref(),
+            Some("0000-00-00")
+        );
+        assert_eq!(
+            super::decode_mysql_datetime(&[0x00]).as_deref(),
+            Some("0000-00-00 00:00:00")
+        );
+        // A genuine NULL carries no bytes; neither decoder invents a value.
+        assert_eq!(super::decode_mysql_date(&[]), None);
+        assert_eq!(super::decode_mysql_datetime(&[]), None);
     }
 
     #[test]

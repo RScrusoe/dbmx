@@ -1529,7 +1529,7 @@ async fn hostile_contains_values_bind_literally() {
 
 #[tokio::test]
 #[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
-async fn zero_date_row_loads_but_masks_dates_as_null() {
+async fn zero_dates_render_raw_without_failing_page() {
     let explorer = live_explorer().await;
     let mut request = browse(25);
     request.sort = Some(table_sort("id", SortDirection::Ascending));
@@ -1539,14 +1539,15 @@ async fn zero_date_row_loads_but_masks_dates_as_null() {
         .expect("the zero-date row must not fail the page load");
     assert_eq!(page.rows.len(), 4);
 
-    // CURRENT BEHAVIOR — KNOWN F-031 GAP ("zero-dates render raw without
-    // error"): sqlx-mysql treats binary Date/Datetime/Timestamp values that
-    // begin with a zero length byte as SQL NULL (its `is_null` helper) before
-    // the connector can decode them, so these cells surface as Null instead
-    // of raw "0000-00-00" text. If this assertion ever fails because the cell
-    // became a raw string, the gap is closed — flip it to expect the string.
-    expect_null(cell_in(&page, 3, "only_date"));
-    expect_null(cell_in(&page, 3, "created_at"));
+    // F-031: binary zero-dates arrive with a leading zero length byte, which
+    // sqlx-mysql's `is_null` masks as SQL NULL. The connector now reads the raw
+    // bytes and renders the canonical text; a genuine NULL (updated_ts) stays
+    // Null.
+    assert_eq!(expect_date(cell_in(&page, 3, "only_date")), "0000-00-00");
+    assert_eq!(
+        expect_datetime(cell_in(&page, 3, "created_at")),
+        "0000-00-00 00:00:00"
+    );
 
     assert_eq!(expect_decimal(cell_in(&page, 3, "price")), "1.0000");
     let (label, _) = expect_text(cell_in(&page, 3, "short_text"));

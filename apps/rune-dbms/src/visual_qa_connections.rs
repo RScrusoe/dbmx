@@ -26,6 +26,12 @@ fn state_connections_landing() -> State {
     connections::fixture_state()
 }
 
+fn state_landing_zero_profiles() -> State {
+    let mut state = State::default();
+    state.quick_connects_loaded = true;
+    state
+}
+
 fn state_connections_selected() -> State {
     let mut state = connections::fixture_state();
     state.profile = Some("fixture-profile-01".into());
@@ -242,6 +248,38 @@ fn narrow_landing_footer_actions_scroll_into_view_and_activate() {
     }
 }
 
+#[test]
+fn narrow_landing_footer_actions_are_visible_before_scrolling() {
+    let mut runtime = rune::Runtime::new(
+        connections::fixture_state(),
+        crate::view,
+        (900.0, 620.0),
+        rune::Env::new(true, 1.0),
+    );
+    runtime.frame(0.0);
+    let elements = runtime.elements();
+    let landing = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("quick-connect-landing"))
+        .expect("quick-connect landing viewport");
+
+    for action in ["Browse databases", "Add connection"] {
+        let button = elements
+            .iter()
+            .find(|element| element.role == "button" && element.label.as_deref() == Some(action))
+            .unwrap_or_else(|| panic!("missing landing footer action {action}"));
+        assert!(
+            button.rect[1] >= landing.rect[1] - 1.0
+                && button.rect[1] + button.rect[3] <= landing.rect[1] + landing.rect[3] + 1.0,
+            "landing footer action {action} starts outside the viewport: {button:?}"
+        );
+        assert!(
+            button.visible[3] + 1.0 >= button.rect[3],
+            "landing footer action {action} is clipped before scrolling: {button:?}"
+        );
+    }
+}
+
 fn state_diagnostics_normal() -> State {
     let mut state = State::default();
     crate::fixture_diagnostics_scene(&mut state);
@@ -287,6 +325,10 @@ fn visual_qa_connections_capture() {
 
     let scenarios: &[(&str, fn() -> State)] = &[
         ("connections-landing", state_connections_landing),
+        (
+            "connections-landing-zero-profiles",
+            state_landing_zero_profiles,
+        ),
         ("connections-selected", state_connections_selected),
         ("connection-new", state_connection_new),
         ("connection-edit", state_connection_edit),
@@ -318,7 +360,7 @@ fn visual_qa_connections_capture() {
 
             // Relevant visible control/bounds assertions.
             match *slug {
-                "connections-landing" => {
+                "connections-landing" | "connections-landing-zero-profiles" => {
                     let node = elements
                         .iter()
                         .find(|e| e.key.as_deref() == Some("quick-connect-landing"))

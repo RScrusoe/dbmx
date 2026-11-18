@@ -541,14 +541,8 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
 pub fn landing(state: &State, kit: &Kit, columns: usize) -> El {
     let colors = StartColors::new(kit);
     let destinations = available_destinations(&state.profiles, &state.quick_connects);
-    let mut body = col()
-        .w_full()
-        .gap(26.0)
-        .padding(44.0)
-        .max_w(960.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        });
+    let first_run = state.quick_connects_loaded && state.profiles.is_empty();
+    let mut body = col().w_full().gap(26.0).padding(44.0).max_w(960.0);
 
     let hero = row()
         .key("quick-connect-hero")
@@ -591,17 +585,25 @@ pub fn landing(state: &State, kit: &Kit, columns: usize) -> El {
                         ),
                 )
                 .child(
-                    text("Pick up where you left off")
-                        .role("heading")
-                        .level(1)
-                        .font(TextStyle::new(27.0, 650.0))
-                        .color(colors.text),
+                    text(if first_run {
+                        "Start with a connection"
+                    } else {
+                        "Pick up where you left off"
+                    })
+                    .role("heading")
+                    .level(1)
+                    .font(TextStyle::new(27.0, 650.0))
+                    .color(colors.text),
                 )
                 .child(
-                    text("Jump straight back into a cluster, database, and the table you were investigating.")
-                        .font(kit.ty.body)
-                        .color(colors.muted)
-                        .wrap(),
+                    text(if first_run {
+                        "Add a connection to browse its databases and tables. Recent destinations will appear here as you work."
+                    } else {
+                        "Jump straight back into a cluster, database, and the table you were investigating."
+                    })
+                    .font(kit.ty.body)
+                    .color(colors.muted)
+                    .wrap(),
                 ),
         );
     body = body.child(hero);
@@ -709,7 +711,23 @@ pub fn landing(state: &State, kit: &Kit, columns: usize) -> El {
             recent_content = recent_content.child(cards);
         }
     }
-    body = body.child(col().gap(14.0).child(recent_heading).child(recent_content));
+    body = body.child(
+        col()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(14.0)
+            .child(recent_heading)
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(recent_content),
+            ),
+    );
 
     let first_profile = state.profiles.first().map(|profile| profile.id.clone());
     let choose_database = Button::new("Browse databases")
