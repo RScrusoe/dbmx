@@ -69,11 +69,16 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
             )
             .child(chevron())
             .child(
-                Button::new(s.database.as_deref().unwrap_or(if s.loading {
-                    "Loading databases…"
-                } else {
-                    "Choose database"
-                }))
+                Button::new(
+                    s.database
+                        .as_deref()
+                        .map(|_| "Change…")
+                        .unwrap_or(if s.loading {
+                            "Loading databases…"
+                        } else {
+                            "Choose…"
+                        }),
+                )
                 .variant(ButtonVariant::Neutral)
                 .disabled(s.loading || s.databases.is_empty() || s.profile_editor.is_some())
                 .on_press(|s: &mut State| {

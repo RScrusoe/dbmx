@@ -823,4 +823,27 @@ mod tests {
         let texts = rendered_text(s);
         assert!(texts.iter().any(|text| text.contains(LOADING_TITLE)));
     }
+
+    #[test]
+    fn current_completion_installs_data_and_clears_loading() {
+        let mut s = installed_state();
+        // Simulate an in-flight request: the pane is spinning with no data,
+        // but identity/generation are live for the current context.
+        s.overview.data = None;
+        s.overview.loading = true;
+        let live_identity = overview_identity(&s).unwrap();
+        let live_generation = s.overview.generation;
+        assert!(overview_is_current(&s));
+
+        let data = installed_state().overview.data.unwrap();
+        complete_request(&mut s, live_identity, live_generation, Ok(data));
+
+        assert!(s.overview.data.is_some());
+        assert!(!s.overview.loading);
+        assert!(s.overview.error.is_none());
+        let texts = rendered_text(s);
+        assert!(texts
+            .iter()
+            .any(|text| text.contains("STALE_ENGINE_MARKER")));
+    }
 }

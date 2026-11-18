@@ -100,7 +100,7 @@ impl Default for QueryConsoleModel {
             row_limit: 200,
             last_run_sql: String::new(),
             controller: QueryConsoleController::new(),
-            message: "Write a query, then run the statement at the caret.".into(),
+            message: "Write a query and press Command-Return".into(),
             error: None,
             result_rows: 0,
             has_more: false,
@@ -185,13 +185,13 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
         .on_press(|host: &mut H| run(host, StatementSelection::All))
         .build(kit)
         .key("query-run-all");
-    let stop = Button::new("Stop")
+    let stop = Button::new("Cancel")
         .variant(ButtonVariant::Neutral)
         .disabled(!running)
         .on_press(|host: &mut H| stop(host))
         .build(kit)
         .key("query-stop");
-    let limit = Button::new(format!("Limit: {}", model.row_limit))
+    let limit = Button::new(format!("Limit {}", model.row_limit))
         .variant(ButtonVariant::Neutral)
         .help("Cycle the maximum rows returned by a query")
         .on_press(|host: &mut H| {
@@ -562,7 +562,8 @@ pub fn caret_utf16(edit: &TextEdit) -> usize {
 
 /// Shown for bounded previews and in the panel footer. Query rows carry no
 /// primary-key identity, so their full values cannot be loaded later.
-pub const QUERY_PREVIEW_NOTE: &str = "Preview only — full value can't be loaded for query results.";
+pub const QUERY_PREVIEW_NOTE: &str =
+    "Preview only — the full value can't be loaded for query results.";
 
 /// One typed field of an inspected query row. Owned bounded-preview values only;
 /// no mutator and no path to resolve a full value from the database.

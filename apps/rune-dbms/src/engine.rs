@@ -316,8 +316,48 @@ pub trait ProfileEditorApi: Send + Sync + 'static {
     ) -> Result<ConnectionProfileRecord, ProfileActionError>;
 }
 
+/// Redacted classification of a profile-action failure. It keeps just enough
+/// of `ExplorerError` for the host to choose distinct, engine-neutral copy
+/// without exposing FFI detail at the UI boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ProfileActionError;
+pub enum ProfileActionErrorKind {
+    InvalidProfile,
+    SavedPasswordUnavailable,
+    ConnectionFailed,
+    TimedOut,
+    DefaultDatabaseUnverifiable,
+    Persistence,
+    Initialization,
+    InvalidConnectionTimeout,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProfileActionError {
+    pub kind: ProfileActionErrorKind,
+}
+
+impl ProfileActionError {
+    pub fn new(kind: ProfileActionErrorKind) -> Self {
+        Self { kind }
+    }
+}
+
+fn map_profile_action_error(error: ExplorerError) -> ProfileActionError {
+    use ProfileActionErrorKind as Kind;
+    let kind = match error {
+        ExplorerError::InvalidProfile => Kind::InvalidProfile,
+        ExplorerError::ProfileNotFound => Kind::SavedPasswordUnavailable,
+        ExplorerError::Connection => Kind::ConnectionFailed,
+        ExplorerError::OperationTimedOut => Kind::TimedOut,
+        ExplorerError::Explorer => Kind::DefaultDatabaseUnverifiable,
+        ExplorerError::Persistence => Kind::Persistence,
+        ExplorerError::Initialization => Kind::Initialization,
+        ExplorerError::InvalidConnectionTimeout => Kind::InvalidConnectionTimeout,
+        _ => Kind::Other,
+    };
+    ProfileActionError::new(kind)
+}
 
 pub struct FfiProfileEditorApi {
     engine: Arc<ExplorerEngine>,
@@ -331,13 +371,13 @@ impl FfiProfileEditorApi {
 
 impl ProfileEditorApi for FfiProfileEditorApi {
     fn test_draft(&self, input: ConnectionProfileInput) -> Result<(), ProfileActionError> {
-        my_dbms_ffi::test_draft_connection(input).map_err(|_| ProfileActionError)
+        my_dbms_ffi::test_draft_connection(input).map_err(map_profile_action_error)
     }
 
     fn test_saved(&self, input: ConnectionProfileInput) -> Result<(), ProfileActionError> {
         self.engine
             .test_connection(input)
-            .map_err(|_| ProfileActionError)
+            .map_err(map_profile_action_error)
     }
 
     fn save(
@@ -346,7 +386,7 @@ impl ProfileEditorApi for FfiProfileEditorApi {
     ) -> Result<ConnectionProfileRecord, ProfileActionError> {
         self.engine
             .save_profile(input)
-            .map_err(|_| ProfileActionError)
+            .map_err(map_profile_action_error)
     }
 }
 
@@ -465,7 +505,7 @@ pub fn profile_editor_action(
             Ok(ProfileEditorResult::Tested)
         }
         ProfileEditorAction::Save => api.save(input).map(ProfileEditorResult::Saved),
-        ProfileEditorAction::Cancel => Err(ProfileActionError),
+        ProfileEditorAction::Cancel => Err(ProfileActionError::new(ProfileActionErrorKind::Other)),
     }
 }
 
@@ -734,6 +774,45 @@ mod profile_action_tests {
         assert_eq!(
             *api.calls.lock().unwrap(),
             ["draft-test", "saved-test", "save"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod profile_action_error_tests {
+    use super::*;
+
+    #[test]
+    fn explorer_error_kinds_are_preserved_for_distinct_host_copy() {
+        use ProfileActionErrorKind as Kind;
+        let cases = [
+            (ExplorerError::OperationTimedOut, Kind::TimedOut),
+            (ExplorerError::Connection, Kind::ConnectionFailed),
+            (ExplorerError::Explorer, Kind::DefaultDatabaseUnverifiable),
+            (
+                ExplorerError::ProfileNotFound,
+                Kind::SavedPasswordUnavailable,
+            ),
+            (ExplorerError::InvalidProfile, Kind::InvalidProfile),
+            (ExplorerError::Persistence, Kind::Persistence),
+            (ExplorerError::Initialization, Kind::Initialization),
+            (
+                ExplorerError::InvalidConnectionTimeout,
+                Kind::InvalidConnectionTimeout,
+            ),
+            (ExplorerError::ReadOnly, Kind::Other),
+        ];
+        for (error, expected) in cases {
+            let label = format!("{error:?}");
+            assert_eq!(map_profile_action_error(error).kind, expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn timeout_and_connection_failure_keep_distinct_kinds() {
+        assert_ne!(
+            map_profile_action_error(ExplorerError::OperationTimedOut).kind,
+            map_profile_action_error(ExplorerError::Connection).kind
         );
     }
 }

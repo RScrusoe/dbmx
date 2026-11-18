@@ -372,15 +372,15 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
     let state = host.settings_state();
     let t = &kit.c;
     let connect = TextInput::new(&state.connect_timeout)
-        .label("Connection timeout")
-        .placeholder("10")
+        .label("Connect timeout:")
+        .placeholder("Seconds")
         .width(Some(100.0))
         .disabled(state.loading)
         .on_edit(|host: &mut H| &mut host.settings_state_mut().connect_timeout)
         .build(kit);
     let query = TextInput::new(&state.query_timeout)
-        .label("Query timeout")
-        .placeholder("60")
+        .label("Query timeout:")
+        .placeholder("Seconds")
         .width(Some(100.0))
         .disabled(state.loading)
         .on_edit(|host: &mut H| &mut host.settings_state_mut().query_timeout)

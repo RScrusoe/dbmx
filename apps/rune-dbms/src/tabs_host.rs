@@ -255,7 +255,7 @@ pub(super) fn restore_active(state: &mut State, request_page: bool) {
         state.query_grid = grid::GridState::default();
         state.query_model.editor = rune::TextEdit::new(tab.sql.clone());
         state.query_model.row_limit = QueryConsoleModel::default().row_limit;
-        state.query_model.message = "Write a query, then run the statement at the caret.".into();
+        state.query_model.message = "Write a query and press Command-Return".into();
         state.query_model.error = None;
         state.query_model.result_rows = 0;
         state.query_model.has_more = false;

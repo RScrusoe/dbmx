@@ -1156,6 +1156,30 @@ fn upsert_profile(profiles: &mut Vec<ConnectionProfileRecord>, saved: Connection
     profiles.push(saved);
 }
 
+/// Mirrors Swift's `profileTestError`: each FFI error class becomes a short,
+/// redacted string with no identifiers or paths.
+fn profile_action_error_message(
+    kind: engine::ProfileActionErrorKind,
+    action: profile_editor::ProfileEditorAction,
+) -> &'static str {
+    use engine::ProfileActionErrorKind as Kind;
+    use profile_editor::profile_error_message as Message;
+    match kind {
+        Kind::InvalidProfile => Message::INVALID_PROFILE,
+        Kind::SavedPasswordUnavailable => Message::SAVED_PASSWORD_UNAVAILABLE,
+        Kind::ConnectionFailed => Message::CONNECTION_FAILED,
+        Kind::TimedOut => Message::TIMED_OUT,
+        Kind::DefaultDatabaseUnverifiable => Message::DEFAULT_DATABASE_UNVERIFIABLE,
+        Kind::Persistence => Message::PERSISTENCE,
+        Kind::Initialization => Message::INITIALIZATION,
+        Kind::InvalidConnectionTimeout => Message::INVALID_TIMEOUT,
+        Kind::Other => match action {
+            profile_editor::ProfileEditorAction::Save => Message::SAVE_FAILED,
+            _ => Message::TEST_FAILED,
+        },
+    }
+}
+
 fn complete_profile_editor_action(
     state: &mut State,
     session_id: u64,
@@ -1195,17 +1219,11 @@ fn complete_profile_editor_action(
                 }
             }
         }
-        Err(_) if action == profile_editor::ProfileEditorAction::Save => {
+        Err(error) => {
+            let message = profile_action_error_message(error.kind, action);
             if state.profile_editor_session_id == session_id {
                 if let Some(editor) = state.profile_editor.as_mut() {
-                    editor.finish(generation, Err("Profile could not be saved.".into()));
-                }
-            }
-        }
-        Err(_) => {
-            if state.profile_editor_session_id == session_id {
-                if let Some(editor) = state.profile_editor.as_mut() {
-                    editor.finish(generation, Err("Connection test failed.".into()));
+                    editor.finish(generation, Err(message.into()));
                 }
             }
         }
@@ -3457,8 +3475,10 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .on_key(escape_text_input)
             .build(&k)
             .key("query-grid-find");
-        let query_find_previous = Button::new("‹")
+        let query_find_previous = Button::new("Previous match")
             .variant(ButtonVariant::Neutral)
+            .label_with(|font, ink| text("‹").font(font).color(ink))
+            .help("Previous match")
             .disabled(s.query_grid.find_count() == 0)
             .on_press_tx(|s: &mut State, tx: &mut Tx| {
                 s.query_grid.find_previous();
@@ -3466,8 +3486,10 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             })
             .build(&k)
             .key("query-find-previous");
-        let query_find_next = Button::new("›")
+        let query_find_next = Button::new("Next match")
             .variant(ButtonVariant::Neutral)
+            .label_with(|font, ink| text("›").font(font).color(ink))
+            .help("Next match")
             .disabled(s.query_grid.find_count() == 0)
             .on_press_tx(|s: &mut State, tx: &mut Tx| {
                 s.query_grid.find_next();
@@ -3475,8 +3497,10 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             })
             .build(&k)
             .key("query-find-next");
-        let query_find_clear = Button::new("×")
+        let query_find_clear = Button::new("Clear find")
             .variant(ButtonVariant::Neutral)
+            .label_with(|font, ink| text("×").font(font).color(ink))
+            .help("Clear find")
             .disabled(s.query_find_text.text.is_empty())
             .on_press(|s: &mut State| {
                 s.query_find_text.text.clear();
@@ -3617,7 +3641,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         let page_refresh = IconButton::new(&rune_theme_opencode::icons::REFRESH)
             .variant(IconButtonVariant::Ghost)
             .label("Refresh page")
-            .help("Reload this bounded page")
+            .help("Reload the current page (⌘R)")
             .disabled(s.loading)
             .on_press(move |s: &mut State| {
                 if let Some(table) = refresh_table.clone() {
@@ -3629,7 +3653,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         let page_stop = IconButton::new(&rune_theme_opencode::icons::STOP)
             .variant(IconButtonVariant::Ghost)
             .label("Stop loading")
-            .help("Discard the current page request")
+            .help("Cancel the running query")
             .disabled(!s.loading)
             .on_press(stop_page_load)
             .build(&k)
@@ -3688,8 +3712,10 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .on_key(escape_text_input)
             .build(&k)
             .key("browse-grid-find");
-        let find_previous = Button::new("‹")
+        let find_previous = Button::new("Previous match")
             .variant(ButtonVariant::Neutral)
+            .label_with(|font, ink| text("‹").font(font).color(ink))
+            .help("Previous match")
             .disabled(s.grid.find_count() == 0)
             .on_press_tx(|s: &mut State, tx: &mut Tx| {
                 s.grid.find_previous();
@@ -3697,8 +3723,10 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             })
             .build(&k)
             .key("browse-find-previous");
-        let find_next = Button::new("›")
+        let find_next = Button::new("Next match")
             .variant(ButtonVariant::Neutral)
+            .label_with(|font, ink| text("›").font(font).color(ink))
+            .help("Next match")
             .disabled(s.grid.find_count() == 0)
             .on_press_tx(|s: &mut State, tx: &mut Tx| {
                 s.grid.find_next();
@@ -3706,8 +3734,10 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             })
             .build(&k)
             .key("browse-find-next");
-        let clear_find = Button::new("×")
+        let clear_find = Button::new("Clear find")
             .variant(ButtonVariant::Neutral)
+            .label_with(|font, ink| text("×").font(font).color(ink))
+            .help("Clear find")
             .disabled(s.grid_find_text.text.is_empty())
             .on_press(|s: &mut State| {
                 s.grid_find_text.text.clear();
@@ -10587,6 +10617,47 @@ mod tests {
         assert_eq!(
             profile_id_for_option(&profiles, "Production (2)").as_deref(),
             Some("profile-b")
+        );
+    }
+
+    #[test]
+    fn profile_error_messages_are_distinct_actionable_and_redacted() {
+        use engine::ProfileActionErrorKind as Kind;
+        let test = profile_editor::ProfileEditorAction::Test;
+        let timeout = profile_action_error_message(Kind::TimedOut, test);
+        let failed = profile_action_error_message(Kind::ConnectionFailed, test);
+        assert_ne!(timeout, failed);
+        assert_eq!(timeout, "Connection timed out.");
+        assert_eq!(failed, "Connection failed.");
+        let unverifiable = profile_action_error_message(Kind::DefaultDatabaseUnverifiable, test);
+        assert_eq!(
+            unverifiable,
+            "The connection succeeded, but the default database could not be verified."
+        );
+        let no_password = profile_action_error_message(Kind::SavedPasswordUnavailable, test);
+        assert_eq!(
+            no_password,
+            "The saved password for this profile is unavailable."
+        );
+        for message in [
+            timeout,
+            failed,
+            unverifiable,
+            no_password,
+            profile_action_error_message(Kind::InvalidProfile, test),
+            profile_action_error_message(Kind::Persistence, test),
+            profile_action_error_message(Kind::Initialization, test),
+            profile_action_error_message(Kind::InvalidConnectionTimeout, test),
+            profile_action_error_message(Kind::Other, test),
+        ] {
+            assert!(!message.contains("MySQL"), "{message}");
+            assert!(!message.contains("D1"), "{message}");
+            assert!(!message.contains('/'), "{message}");
+            assert!(!message.contains("db.example"), "{message}");
+        }
+        assert_eq!(
+            profile_action_error_message(Kind::Other, profile_editor::ProfileEditorAction::Save),
+            "Profile could not be saved."
         );
     }
 

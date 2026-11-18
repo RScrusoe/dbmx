@@ -6,7 +6,7 @@ fn state_query_idle() -> State {
     crate::fixture_grid_scene(&mut state);
     state.route = Route::Sql;
     state.query_model = query::query_view::QueryConsoleModel::default();
-    state.query_model.message = "Write a query, then run the statement at the caret.".into();
+    state.query_model.message = "Write a query and press Command-Return".into();
     state
 }
 

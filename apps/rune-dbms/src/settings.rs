@@ -382,4 +382,39 @@ mod tests {
             Some(600)
         );
     }
+
+    #[test]
+    fn load_settings_propagates_store_read_error() {
+        struct FailingReadStore;
+
+        impl SettingsStore for FailingReadStore {
+            type Error = std::io::Error;
+
+            fn read_app_setting(&self, _key: &str) -> Result<Option<String>, Self::Error> {
+                Err(std::io::Error::other("read failure"))
+            }
+            fn write_app_setting(&self, _key: &str, _value: &str) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn read_connect_timeout_secs(&self) -> Result<Option<u32>, Self::Error> {
+                Ok(None)
+            }
+            fn read_query_timeout_secs(&self) -> Result<Option<u32>, Self::Error> {
+                Ok(None)
+            }
+            fn write_connect_timeout_secs(&self, _seconds: u32) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn write_query_timeout_secs(&self, _seconds: u32) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let result = load_settings(&FailingReadStore);
+        assert!(
+            result.is_err(),
+            "store read errors must not fall back to defaults"
+        );
+        assert_eq!(result.unwrap_err().to_string(), "read failure");
+    }
 }

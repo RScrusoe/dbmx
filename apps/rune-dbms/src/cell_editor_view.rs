@@ -769,8 +769,10 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                     model.error = None;
                     model.update_match_count();
                 } else {
-                    model.error =
-                        Some("This value is not valid JSON; it remains editable as text.".into());
+                    model.error = Some(
+                        "This value is not valid JSON. Switch to Text to save it as plain text."
+                            .into(),
+                    );
                 }
             }
             CellEditorMode::Json => {
@@ -825,7 +827,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
             }
         })
         .build(kit);
-    let confirm = Button::new("Confirm update")
+    let confirm = Button::new("Save")
         .variant(ButtonVariant::Submit)
         .disabled(!has_confirmation)
         .on_press(|host: &mut H| {
@@ -833,7 +835,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                 let model = host.cell_editor_mut();
                 match model.begin_confirm() {
                     Ok(request) => {
-                        model.message = "Updating cell…".into();
+                        model.message = "Saving cell…".into();
                         model.error = None;
                         Some(request)
                     }
@@ -1375,7 +1377,7 @@ mod tests {
                 clipboard.text().as_deref().map(String::as_str),
                 Some(sql.as_str())
             );
-            for label in ["Confirm update", "Cancel"] {
+            for label in ["Save", "Cancel"] {
                 let button = rt
                     .elements()
                     .into_iter()
@@ -1397,7 +1399,7 @@ mod tests {
                 rune::Env::new(true, 1.0),
             );
             cancel_runtime.frame(0.0);
-            for label in ["Confirm update", "Cancel"] {
+            for label in ["Save", "Cancel"] {
                 let button = cancel_runtime
                     .elements()
                     .into_iter()
@@ -1430,7 +1432,7 @@ mod tests {
                 .expect("preview confirmation")
                 .token;
             assert!(pending_token > 0);
-            click_button(&mut confirm_runtime, "Confirm update");
+            click_button(&mut confirm_runtime, "Save");
             assert!(confirm_runtime.state.model.saving);
             assert!(confirm_runtime.state.model.confirmation.is_none());
             assert!(!confirm_runtime.state.model.closed);

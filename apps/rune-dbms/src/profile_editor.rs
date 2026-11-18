@@ -20,6 +20,41 @@ use crate::profile_form::{ProfileAccessMode, ProfileEngine, ProfileForm, Profile
 const D1_TEST_CONNECTION_FAILED_MESSAGE: &str =
     "Cloudflare D1 could not connect. Check the D1 database name and that wrangler is installed and logged in.";
 
+/// Short, engine-neutral, redacted messages produced by the host completion
+/// handler. They contain no identifiers or paths and are safe to show for any
+/// engine, so D1 redaction must not rewrite them.
+pub mod profile_error_message {
+    pub const INVALID_PROFILE: &str = "The connection profile is invalid.";
+    pub const SAVED_PASSWORD_UNAVAILABLE: &str =
+        "The saved password for this profile is unavailable.";
+    pub const CONNECTION_FAILED: &str = "Connection failed.";
+    pub const TIMED_OUT: &str = "Connection timed out.";
+    pub const DEFAULT_DATABASE_UNVERIFIABLE: &str =
+        "The connection succeeded, but the default database could not be verified.";
+    pub const PERSISTENCE: &str = "The saved connection state could not be read.";
+    pub const INITIALIZATION: &str = "The embedded database explorer could not initialize.";
+    pub const INVALID_TIMEOUT: &str = "The connection timeout must be between 1 and 600 seconds.";
+    pub const OPERATION: &str = "The connection test could not be completed.";
+    pub const TEST_FAILED: &str = "Connection test failed.";
+    pub const SAVE_FAILED: &str = "Profile could not be saved.";
+
+    /// Distinct host copy that passes through D1 redaction unchanged. The
+    /// generic test/save fallback is deliberately absent so it still receives
+    /// engine-specific wording when a D1 test fails.
+    pub const PASS_THROUGH: &[&str] = &[
+        INVALID_PROFILE,
+        SAVED_PASSWORD_UNAVAILABLE,
+        CONNECTION_FAILED,
+        TIMED_OUT,
+        DEFAULT_DATABASE_UNVERIFIABLE,
+        PERSISTENCE,
+        INITIALIZATION,
+        INVALID_TIMEOUT,
+        OPERATION,
+        SAVE_FAILED,
+    ];
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileEditorAction {
     Cancel,
@@ -211,7 +246,9 @@ impl ProfileEditorState {
         self.status = match result {
             Ok(message) => ProfileEditorStatus::Succeeded(message),
             Err(message) => ProfileEditorStatus::Failed(match (action, self.form.engine) {
-                (ProfileEditorAction::Test, ProfileEngine::D1) => {
+                (ProfileEditorAction::Test, ProfileEngine::D1)
+                    if !profile_error_message::PASS_THROUGH.contains(&message.as_str()) =>
+                {
                     D1_TEST_CONNECTION_FAILED_MESSAGE.into()
                 }
                 _ => message,
@@ -735,6 +772,51 @@ mod tests {
             ProfileEditorStatus::Failed(message) => {
                 assert!(message.contains("Cloudflare D1"), "{message}");
                 assert!(message.contains("wrangler"), "{message}");
+                assert!(!message.contains("MySQL"), "{message}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn d1_distinct_test_errors_pass_through_without_engine_leakage() {
+        for message in [
+            profile_error_message::TIMED_OUT,
+            profile_error_message::CONNECTION_FAILED,
+            profile_error_message::DEFAULT_DATABASE_UNVERIFIABLE,
+            profile_error_message::SAVED_PASSWORD_UNAVAILABLE,
+        ] {
+            let mut editor = ProfileEditorState::new(ProfileForm {
+                engine: ProfileEngine::D1,
+                ..ProfileForm::default()
+            });
+            let generation = editor.begin(ProfileEditorAction::Test);
+            assert!(editor.finish(generation, Err(message.into())));
+            match &editor.status {
+                ProfileEditorStatus::Failed(actual) => {
+                    assert_eq!(actual, message, "distinct copy must pass through for D1");
+                    assert!(!actual.contains("MySQL"), "engine name leaked: {actual}");
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn d1_test_failure_still_redacts_foreign_engine_names() {
+        let mut editor = ProfileEditorState::new(ProfileForm {
+            engine: ProfileEngine::D1,
+            ..ProfileForm::default()
+        });
+        let generation = editor.begin(ProfileEditorAction::Test);
+        assert!(editor.finish(
+            generation,
+            Err("MySQL could not establish a connection.".into())
+        ));
+        match &editor.status {
+            ProfileEditorStatus::Failed(message) => {
+                assert_eq!(message, D1_TEST_CONNECTION_FAILED_MESSAGE);
+                assert!(message.contains("Cloudflare D1"), "{message}");
                 assert!(!message.contains("MySQL"), "{message}");
             }
             other => panic!("unexpected: {other:?}"),

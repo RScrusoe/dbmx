@@ -2,7 +2,8 @@
 
 use crate::{
     auto_refresh::{
-        AutoRefreshController, AutoRefreshInterval, AutoRefreshState, PollResult, RefreshTicket,
+        AutoRefreshController, AutoRefreshInterval, AutoRefreshState, PauseReason, PollResult,
+        RefreshTicket,
     },
     State,
 };
@@ -24,6 +25,9 @@ pub(super) struct TableOwner {
 pub(super) struct HostState {
     controller: AutoRefreshController<TableOwner>,
     ticket: Option<RefreshTicket<TableOwner>>,
+    /// SQL execution only, excluding generic page loading. Mirrors Swift's
+    /// `isQueryRunning`, which is set solely around `executeQuery`.
+    sql_query_running: bool,
 }
 
 pub(super) fn monotonic_now() -> Duration {
@@ -72,7 +76,13 @@ impl HostState {
     }
 
     pub(super) fn pause_help(&self) -> Option<String> {
-        let reasons = self.controller.state().pause_reasons(monotonic_now());
+        let reasons = self
+            .controller
+            .state()
+            .pause_reasons(monotonic_now())
+            .into_iter()
+            .filter(|reason| *reason != PauseReason::QueryRunning || self.sql_query_running)
+            .collect::<Vec<_>>();
         (!reasons.is_empty()).then(|| {
             format!(
                 "Refresh paused: {}",
@@ -101,7 +111,13 @@ impl HostState {
         {
             self.controller.select_table(None, monotonic_now());
         }
-        self.ticket = None;
+        if self
+            .ticket
+            .as_ref()
+            .is_some_and(|ticket| ticket.table.tab_id == tab_id)
+        {
+            self.ticket = None;
+        }
     }
 
     pub(super) fn poll(
@@ -180,10 +196,12 @@ pub(super) fn poll_at(state: &mut State, now: Duration) -> bool {
         .filter_editor
         .prepare(&state.grid.column_metadata(), |_, value| value.to_owned())
         .is_ok_and(|draft| draft != state.filter_editor.applied);
-    let query_running = state.query_model.active_token.is_some()
+    let sql_query_running = state.query_model.active_token.is_some();
+    let query_running = sql_query_running
         || state.route != crate::Route::Browse
         || !state.has_page
         || state.loading;
+    state.browse_refresh.sql_query_running = sql_query_running;
     state.browse_refresh.poll(
         selected,
         state.cell_editor.is_some(),
@@ -418,5 +436,120 @@ mod tests {
             true,
         ));
         assert!(!poll_at(&mut editor, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn disposing_a_different_tab_mid_flight_keeps_the_active_ticket() {
+        let mut host = HostState::default();
+        let active = owner("tab-1", "events");
+        host.controller
+            .select_table(Some(active.clone()), Duration::ZERO);
+        host.controller
+            .set_interval(Some(AutoRefreshInterval::FiveSeconds), Duration::ZERO);
+        assert!(host.poll(
+            Some(active.clone()),
+            false,
+            false,
+            false,
+            Duration::from_secs(5)
+        ));
+        let ticket = host.ticket.clone().expect("refresh should start a ticket");
+        assert!(host.controller.is_ticket_current(&ticket));
+
+        host.dispose_tab("tab-2");
+
+        assert_eq!(host.ticket, Some(ticket.clone()));
+        assert!(host.controller.is_ticket_current(&ticket));
+        host.complete_current();
+        assert!(host.ticket.is_none());
+        assert!(!host.controller.is_ticket_current(&ticket));
+    }
+
+    #[test]
+    fn disposing_the_owning_tab_clears_the_ticket() {
+        let mut host = HostState::default();
+        let active = owner("tab-1", "events");
+        host.controller
+            .select_table(Some(active.clone()), Duration::ZERO);
+        host.controller
+            .set_interval(Some(AutoRefreshInterval::FiveSeconds), Duration::ZERO);
+        assert!(host.poll(
+            Some(active.clone()),
+            false,
+            false,
+            false,
+            Duration::from_secs(5)
+        ));
+        assert!(host.ticket.is_some());
+
+        host.dispose_tab("tab-1");
+
+        assert!(host.ticket.is_none());
+        assert_eq!(host.controller.interval_for(&active), None);
+        assert_eq!(host.controller.selected_table(), None);
+    }
+
+    #[test]
+    fn auto_refresh_resumes_after_a_background_tab_close() {
+        let mut host = HostState::default();
+        let active = owner("tab-1", "events");
+        host.controller
+            .select_table(Some(active.clone()), Duration::ZERO);
+        host.controller
+            .set_interval(Some(AutoRefreshInterval::FiveSeconds), Duration::ZERO);
+        assert!(host.poll(
+            Some(active.clone()),
+            false,
+            false,
+            false,
+            Duration::from_secs(5)
+        ));
+
+        host.dispose_tab("tab-9");
+
+        assert!(!host.poll(
+            Some(active.clone()),
+            false,
+            false,
+            false,
+            Duration::from_secs(10)
+        ));
+        host.complete_current();
+        assert!(host.poll(Some(active), false, false, false, Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn pause_help_hides_loading_only_query_running_but_keeps_sql_query_running() {
+        let mut host = HostState::default();
+        let table = owner("tab-1", "events");
+        host.controller
+            .select_table(Some(table.clone()), Duration::ZERO);
+        host.controller
+            .set_interval(Some(AutoRefreshInterval::FiveSeconds), Duration::ZERO);
+
+        // Loading gates the tick, but no SQL statement is executing.
+        assert!(!host.poll(
+            Some(table.clone()),
+            false,
+            true,
+            false,
+            Duration::from_secs(5)
+        ));
+        host.sql_query_running = false;
+        assert_eq!(host.pause_help(), None);
+
+        // Real SQL execution keeps the reason visible.
+        assert!(!host.poll(
+            Some(table.clone()),
+            false,
+            true,
+            false,
+            Duration::from_secs(10)
+        ));
+        host.sql_query_running = true;
+        assert_eq!(
+            host.pause_help().as_deref(),
+            Some("Refresh paused: query running")
+        );
     }
 }
