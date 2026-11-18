@@ -199,8 +199,9 @@ pub struct TableExportPage {
     pub page_size: u32,
     pub has_more: bool,
     /// The last row's primary key, to start the following page. `None` when the
-    /// table has no primary key (the caller then advances by row count, which
-    /// is the only stable option left) and `None` once the table is exhausted.
+    /// table has no primary key or a binary key column (the caller then advances
+    /// by row count, the only correct option left) and `None` once the table is
+    /// exhausted.
     pub next_primary_key: Option<Vec<my_dbms_domain::PrimaryKeyValue>>,
     pub metrics: TableLoadMetrics,
 }
@@ -2004,9 +2005,10 @@ fn cell_cursor_text(cell: &TableCellValue) -> Result<String, ConnectorError> {
     }
 }
 
-/// Hex-encodes binary key values. A primary key is never `NULL`; a byte key is
-/// still addressable because the cursor is compared as a string against the
-/// same column, and hex is the only lossless textual form available here.
+/// Hex-encodes a binary cell for the text-based row identity form. This is not
+/// used for keyset paging: a binary key column makes `export_cursor_columns`
+/// fall back to offset paging, because `MySQL` would compare these hex bytes
+/// against the column's raw bytes and get the wrong lower bound.
 fn bytes_cursor_text(value: &[u8]) -> String {
     let mut encoded = String::with_capacity(value.len() * 2);
     for byte in value {
@@ -3192,8 +3194,13 @@ fn full_projections(columns: &[ColumnDescription]) -> String {
 /// key column to its position in the projection, so the cursor can be read
 /// straight out of a decoded row without a second query.
 ///
-/// Returns an empty vector when the table has no primary key; that is not an
-/// error, because offset paging is still better than refusing to export.
+/// Returns an empty vector to signal offset paging when keyset paging is not
+/// usable: either the table has no primary key, or at least one key column is
+/// binary. A binary key cannot be compared through the text cursor binding —
+/// `MySQL` compares the hex text's bytes against the column's raw bytes, so the
+/// exclusive lower bound is wrong and a binary-keyed export could skip or
+/// duplicate rows. Offset paging keeps every row; that is not an error, and it
+/// is better than refusing to export.
 fn export_cursor_columns(
     columns: &[ColumnDescription],
     primary_key_columns: &[String],
@@ -3204,21 +3211,27 @@ fn export_cursor_columns(
     if primary_key_columns.len() > MAX_PRIMARY_KEY_COLUMNS {
         return Err(ConnectorError::InvalidBrowseRequest);
     }
-    primary_key_columns
-        .iter()
-        .map(|name| {
-            validate_identifier(name, "primary key column")?;
-            let column = validated_column(columns, name)?;
-            if column.column_key != "PRI" {
-                return Err(ConnectorError::InvalidBrowseRequest);
-            }
-            let index = columns
-                .iter()
-                .position(|candidate| candidate.name == column.name)
-                .ok_or(ConnectorError::InvalidBrowseRequest)?;
-            Ok((index, column.name.clone()))
-        })
-        .collect()
+    let mut cursor_columns = Vec::with_capacity(primary_key_columns.len());
+    let mut has_binary_key = false;
+    for name in primary_key_columns {
+        validate_identifier(name, "primary key column")?;
+        let column = validated_column(columns, name)?;
+        if column.column_key != "PRI" {
+            return Err(ConnectorError::InvalidBrowseRequest);
+        }
+        let index = columns
+            .iter()
+            .position(|candidate| candidate.name == column.name)
+            .ok_or(ConnectorError::InvalidBrowseRequest)?;
+        if mysql_column_kind(&column.data_type) == ColumnKind::Bytes {
+            has_binary_key = true;
+        }
+        cursor_columns.push((index, column.name.clone()));
+    }
+    if has_binary_key {
+        return Ok(Vec::new());
+    }
+    Ok(cursor_columns)
 }
 
 /// Builds the keyset-paged export query.
@@ -5696,6 +5709,88 @@ mod tests {
         assert!(!plan.sql.contains("ORDER BY"));
         assert!(!plan.sql.contains("WHERE"));
         assert!(plan.cursor_column_indexes.is_empty());
+    }
+
+    #[test]
+    fn export_query_falls_back_to_offset_paging_for_a_binary_primary_key() {
+        // A hex-encoded byte cursor cannot be bound back against a binary key:
+        // MySQL compares the text's bytes ("00abff") against the column's raw
+        // bytes and picks the wrong lower bound, so a binary-keyed export would
+        // skip or duplicate rows. Offset paging keeps every row instead.
+        let binary_key = ColumnDescription {
+            name: "token".to_owned(),
+            data_type: "varbinary(16)".to_owned(),
+            nullable: false,
+            column_key: "PRI".to_owned(),
+            is_auto_increment: false,
+        };
+        let request = export_request(Some(vec![PrimaryKeyValue {
+            column: "token".to_owned(),
+            value: "00abff".to_owned(),
+        }]));
+        let plan = build_export_query(
+            "shop",
+            "sessions",
+            std::slice::from_ref(&binary_key),
+            &["token".to_owned()],
+            &request,
+        )
+        .expect("binary-key export builds");
+
+        assert!(!plan.uses_keyset_paging);
+        assert!(plan.cursor_values.is_empty());
+        assert!(plan.cursor_column_indexes.is_empty());
+        assert_eq!(
+            plan.sql,
+            "SELECT `token` FROM `shop`.`sessions` LIMIT ? OFFSET ?"
+        );
+
+        // A composite key falls back too if any one of its columns is binary.
+        let composite = vec![
+            ColumnDescription {
+                name: "tenant".to_owned(),
+                data_type: "varchar(64)".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "token".to_owned(),
+                data_type: "blob".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: false,
+            },
+        ];
+        let composite_request = export_request(None);
+        let plan = build_export_query(
+            "shop",
+            "sessions",
+            &composite,
+            &["tenant".to_owned(), "token".to_owned()],
+            &composite_request,
+        )
+        .expect("composite binary-key export builds");
+        assert!(!plan.uses_keyset_paging);
+        assert!(plan.cursor_column_indexes.is_empty());
+        assert_eq!(
+            plan.sql,
+            "SELECT `tenant`, `token` FROM `shop`.`sessions` LIMIT ? OFFSET ?"
+        );
+
+        // Text and integer keys still take the keyset path unchanged.
+        let columns = export_columns();
+        let integer_request = export_request(None);
+        let plan = build_export_query(
+            "shop",
+            "orders",
+            &columns,
+            &["id".to_owned()],
+            &integer_request,
+        )
+        .expect("integer-key export builds");
+        assert!(plan.uses_keyset_paging);
+        assert_eq!(plan.cursor_column_indexes, vec![(0, "id".to_owned())]);
     }
 
     #[test]
