@@ -11,7 +11,7 @@ use rune::{col, el, icon, row, spacer, text, Color, Cursor, El, Key, ScrollSpec,
 use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, Kit};
 
 use crate::profile_actions_host;
-use crate::{show_settings, theme, State};
+use crate::{show_settings, theme, ConnectionStatus, State};
 
 /// Debug-only data for desktop render checks. These records are invented and
 /// never reach persistent storage or a live connection.
@@ -401,12 +401,39 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
         .and_then(|id| state.profiles.iter().find(|profile| profile.id == id))
         .map(|profile| {
             let access = access_mode_label(profile.access_mode);
-            let status = if state.loading {
-                "Connecting…"
-            } else if state.error.is_some() {
-                "Unavailable"
-            } else {
-                "Ready"
+            // Dedicated connection health, never derived from the shared
+            // `error`/`loading` flags: a copy or query failure must not turn a
+            // healthy connection red, nor must an idle app look connected.
+            let (label, badge_icon, tint) = match state.connection_status {
+                ConnectionStatus::Connected => (
+                    "Connected",
+                    &rune_theme_opencode::icons::CIRCLE_CHECK,
+                    kit.c.success.fg,
+                ),
+                ConnectionStatus::Connecting => (
+                    "Connecting…",
+                    &rune_theme_opencode::icons::MONITOR,
+                    kit.c.text_muted,
+                ),
+                ConnectionStatus::Failed => (
+                    "Failed",
+                    &rune_theme_opencode::icons::CIRCLE_X,
+                    kit.c.danger.fg,
+                ),
+                ConnectionStatus::Disconnected => (
+                    "Disconnected",
+                    &rune_theme_opencode::icons::CIRCLE_X,
+                    kit.c.danger.fg,
+                ),
+            };
+            let help = match state.connection_status_changed_at {
+                Some(changed_at) => format!(
+                    "Connection status changed {}s ago",
+                    crate::browse_refresh_host::monotonic_now()
+                        .saturating_sub(changed_at)
+                        .as_secs()
+                ),
+                None => "Connection status".to_owned(),
             };
             row()
                 .key("connection-status-footer")
@@ -426,7 +453,19 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
                 )
                 .child(spacer())
                 .child(text(access).font(kit.ty.small).color(kit.c.text_faint))
-                .child(text(status).font(kit.ty.small).color(kit.c.text_faint))
+                .child(
+                    row()
+                        .key("connection-status-badge")
+                        .gap(4.0)
+                        .center_y()
+                        .px(7.0)
+                        .py(3.0)
+                        .radius(10.0)
+                        .fill(tint.alpha(0.14))
+                        .help(help)
+                        .child(icon(badge_icon, 9.0).color(tint))
+                        .child(text(label).font(kit.ty.small).color(tint)),
+                )
         });
 
     let import_notice = state.import_notice.as_ref().map(|notice| {
@@ -1001,6 +1040,75 @@ mod tests {
             .find(|element| element.key.as_deref() == Some("quick-connect-hero-icon"))
             .expect("Quick Connect hero icon is mounted");
         assert_eq!(hero_icon.fill, expected);
+    }
+
+    fn badge_of(runtime: &rune::Runtime<State>) -> (String, rune::Color) {
+        let elements = runtime.elements();
+        assert!(
+            elements
+                .iter()
+                .any(|element| element.key.as_deref() == Some("connection-status-footer")),
+            "footer still reserves space for the badge"
+        );
+        let label = elements
+            .iter()
+            .find(|element| {
+                matches!(
+                    element.text.as_deref(),
+                    Some("Connected" | "Failed" | "Disconnected" | "Connecting…")
+                )
+            })
+            .expect("connection status badge label is mounted");
+        (
+            label.text.clone().unwrap_or_default(),
+            label.text_color.expect("badge label has a text color"),
+        )
+    }
+
+    #[test]
+    fn connection_badge_stays_connected_despite_an_unrelated_copy_error() {
+        let kit = rune_theme_opencode::kit(false);
+        let mut state = fixture_state();
+        state.profile = Some("fixture-profile-01".into());
+        state.connection_status = ConnectionStatus::Connected;
+        state.loading = false;
+        state.error = Some("Select one or more rows to copy".into());
+        let mut runtime = Runtime::new(state, crate::view, (900.0, 620.0), Env::new(false, 1.0));
+        runtime.frame(0.0);
+
+        let (label, color) = badge_of(&runtime);
+        assert_eq!(label, "Connected");
+        assert_eq!(color, kit.c.success.fg);
+        let texts = runtime
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect::<Vec<_>>();
+        assert!(!texts.iter().any(|text| text == "Unavailable"));
+        assert!(!texts.iter().any(|text| text == "Ready"));
+    }
+
+    #[test]
+    fn connection_badge_shows_failed_and_connecting_from_dedicated_status() {
+        let kit = rune_theme_opencode::kit(false);
+        let mut state = fixture_state();
+        state.profile = Some("fixture-profile-01".into());
+        state.loading = false;
+        state.error = None;
+
+        state.connection_status = ConnectionStatus::Failed;
+        let mut runtime = Runtime::new(state, crate::view, (900.0, 620.0), Env::new(false, 1.0));
+        runtime.frame(0.0);
+        let (label, color) = badge_of(&runtime);
+        assert_eq!(label, "Failed");
+        assert_eq!(color, kit.c.danger.fg);
+
+        runtime.update(|state, _| {
+            state.connection_status = ConnectionStatus::Connecting;
+        });
+        runtime.frame(0.0);
+        let (label, _) = badge_of(&runtime);
+        assert_eq!(label, "Connecting…");
     }
 
     #[test]

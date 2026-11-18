@@ -134,6 +134,18 @@ struct InspectorPresentation {
     raw_columns: std::collections::HashSet<String>,
 }
 
+/// Last-known health of the active connection. Kept separate from the generic
+/// `error`/`loading` flags so an unrelated copy, query, or export failure can
+/// never misreport the connection as down — or an idle app as connected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ConnectionStatus {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+    Failed,
+}
+
 #[derive(Default)]
 struct State {
     route: Route,
@@ -226,6 +238,10 @@ struct State {
     pending_refresh_status: Option<String>,
     error: Option<String>,
     loading: bool,
+    /// Dedicated, last-known connection health. Only catalog/page lifecycle
+    /// events change it; generic UI errors never do.
+    connection_status: ConnectionStatus,
+    connection_status_changed_at: Option<Duration>,
     /// Monotonic instant the current browse load started; drives the slow-load
     /// escape copy and button. Cleared when the load finishes or is stopped.
     table_load_started_at: Option<std::time::Duration>,
@@ -688,6 +704,20 @@ fn next_generation(generation: &mut u64) -> u64 {
     *generation
 }
 
+impl State {
+    fn set_connection_status(&mut self, status: ConnectionStatus) {
+        self.connection_status = status;
+        self.connection_status_changed_at = Some(browse_refresh_host::monotonic_now());
+    }
+}
+
+/// The engine surfaces `ExplorerError::Connection` as this fixed, redacted
+/// string. A browse failure with any other cause must not mark the connection
+/// down, mirroring Swift's `ExplorerClientError.connection` check.
+fn is_connection_failure(message: &str) -> bool {
+    message == "database connection failed"
+}
+
 /// Seconds a table load must stay in flight before the loading pane offers the
 /// "stop and load without filters" escape hatch.
 const SLOW_LOAD_ESCAPE_SECS: u64 = 3;
@@ -1122,6 +1152,7 @@ fn return_to_connections(s: &mut State) {
     s.has_page = false;
     s.loading = false;
     s.error = None;
+    s.set_connection_status(ConnectionStatus::Disconnected);
     s.database_catalog_loading = false;
     s.database_catalog_error = None;
     s.route = Route::Browse;
@@ -1508,6 +1539,14 @@ fn open_quick_connect(s: &mut State, target: RecentQuickConnectRecord) {
     startup_host::open_destination(s, target);
 }
 
+/// Starts a profile switch with an unverified connection. Kept as a seam so
+/// the Connecting -> Connected/Failed lifecycle can be tested without a live
+/// engine or worker thread.
+fn begin_profile_connection(s: &mut State, id: String) {
+    s.profile = Some(id);
+    s.set_connection_status(ConnectionStatus::Connecting);
+}
+
 fn choose_profile(s: &mut State, id: String) {
     next_generation(&mut s.quick_connect_generation);
     s.quick_connect_pending = None;
@@ -1519,7 +1558,7 @@ fn choose_profile(s: &mut State, id: String) {
     let generation = next_generation(&mut s.database_catalog_generation);
     next_generation(&mut s.table_catalog_generation);
     next_generation(&mut s.page_generation);
-    s.profile = Some(id.clone());
+    begin_profile_connection(s, id.clone());
     s.database = None;
     s.databases.clear();
     s.recent_databases.clear();
@@ -1567,11 +1606,13 @@ fn choose_profile(s: &mut State, id: String) {
                                 s.database_chooser_highlight = s.database.clone();
                                 s.error = None;
                                 s.database_catalog_error = None;
+                                s.set_connection_status(ConnectionStatus::Connected);
                             }
                             Err(error) => {
                                 s.status = "Database catalog failed".into();
                                 s.error = Some(error);
                                 s.database_catalog_error = s.error.clone();
+                                s.set_connection_status(ConnectionStatus::Failed);
                             }
                         }
                     }
@@ -1583,12 +1624,14 @@ fn choose_profile(s: &mut State, id: String) {
             s.status = "Engine unavailable".into();
             s.database_catalog_error =
                 Some("Database catalog unavailable: app handle is missing.".into());
+            s.set_connection_status(ConnectionStatus::Failed);
         }
     } else {
         s.loading = false;
         s.database_catalog_loading = false;
         s.database_catalog_error =
             Some("Database catalog unavailable: engine is not ready.".into());
+        s.set_connection_status(ConnectionStatus::Failed);
     }
 }
 
@@ -1651,8 +1694,12 @@ fn complete_database_catalog_load(
             s.database_select_open = true;
             s.database_search.focused = true;
             start_view::retain_database_chooser_highlight(s);
+            s.set_connection_status(ConnectionStatus::Connected);
         }
-        Err(error) => s.database_catalog_error = Some(error),
+        Err(error) => {
+            s.database_catalog_error = Some(error);
+            s.set_connection_status(ConnectionStatus::Failed);
+        }
     }
 }
 
@@ -1675,6 +1722,7 @@ fn choose_database(s: &mut State, name: String) {
     let generation = next_generation(&mut s.table_catalog_generation);
     next_generation(&mut s.page_generation);
     s.database = Some(name.clone());
+    s.set_connection_status(ConnectionStatus::Connecting);
     s.table = None;
     tabs_host::navigation_changed(s);
     s.browse = browse::BrowseState::default();
@@ -1689,6 +1737,7 @@ fn choose_database(s: &mut State, name: String) {
     let Some(engine) = s.engine.clone() else {
         s.loading = false;
         s.status = "Engine unavailable".into();
+        s.set_connection_status(ConnectionStatus::Failed);
         return;
     };
     let handle = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|x| x.clone()));
@@ -1711,11 +1760,13 @@ fn choose_database(s: &mut State, name: String) {
                             s.status = "Choose a table".into();
                             s.loading = false;
                             s.error = None;
+                            s.set_connection_status(ConnectionStatus::Connected);
                         }
                         Err(e) => {
                             s.status = "Table catalog failed".into();
                             s.error = Some(e);
                             s.loading = false;
+                            s.set_connection_status(ConnectionStatus::Failed);
                         }
                     }
                 }
@@ -1724,6 +1775,7 @@ fn choose_database(s: &mut State, name: String) {
     } else {
         s.loading = false;
         s.status = "Engine unavailable".into();
+        s.set_connection_status(ConnectionStatus::Failed);
     }
 }
 
@@ -1737,6 +1789,7 @@ fn refresh_table_catalog(s: &mut State) {
     s.status = "Refreshing table catalog".into();
     s.error = None;
     s.loading = true;
+    s.set_connection_status(ConnectionStatus::Connecting);
     let handle = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|x| x.clone()));
     if let Some(handle) = handle {
         std::thread::spawn(move || {
@@ -1755,6 +1808,7 @@ fn refresh_table_catalog(s: &mut State) {
                             s.tables = tables;
                             s.status = "Table catalog refreshed".into();
                             s.error = None;
+                            s.set_connection_status(ConnectionStatus::Connected);
                             if s.table
                                 .as_ref()
                                 .is_some_and(|table| !s.tables.contains(table))
@@ -1768,6 +1822,7 @@ fn refresh_table_catalog(s: &mut State) {
                         Err(error) => {
                             s.status = "Table catalog refresh failed".into();
                             s.error = Some(error);
+                            s.set_connection_status(ConnectionStatus::Failed);
                         }
                     }
                 }
@@ -1776,6 +1831,7 @@ fn refresh_table_catalog(s: &mut State) {
     } else {
         s.loading = false;
         s.status = "Engine unavailable".into();
+        s.set_connection_status(ConnectionStatus::Failed);
     }
 }
 
@@ -1871,6 +1927,7 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
             .unwrap_or_default();
         s.loading = false;
         s.status = "Engine unavailable".into();
+        s.set_connection_status(ConnectionStatus::Failed);
         navigation_host::page_failed(s, &tab_id, &profile, &database, &table);
         s.browse_refresh.complete_current();
         return;
@@ -1993,6 +2050,7 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
     } else {
         s.loading = false;
         s.status = "Engine unavailable".into();
+        s.set_connection_status(ConnectionStatus::Failed);
         s.table_load_started_at = None;
         s.table_load_elapsed_secs = 0;
         navigation_host::page_failed(s, &tab_id, &profile, &database, &table);
@@ -2103,6 +2161,7 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                     s.filter_editor_key = Some(key.clone());
                 }
                 s.has_page = true;
+                s.set_connection_status(ConnectionStatus::Connected);
                 s.grid_has_more = has_more;
                 s.browse.offset = page_offset;
                 s.current_view_sql_generation = s.current_view_sql_generation.wrapping_add(1);
@@ -2147,6 +2206,9 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
             Err(e) => {
                 navigation_host::page_failed(s, &tab_id, &profile, &database, &table);
                 take_pending_recent_visit(s, &profile, &database, &table);
+                if is_connection_failure(&e) {
+                    s.set_connection_status(ConnectionStatus::Failed);
+                }
                 s.status = "Browse failed".into();
                 s.error = Some(e);
                 s.loading = false;
@@ -12784,5 +12846,63 @@ mod query_find_tests {
         assert!(!state.query_find_visible);
         assert!(state.query_find_text.text.is_empty());
         assert!(state.query_grid.find_query().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod connection_status_tests {
+    use super::*;
+
+    #[test]
+    fn connection_status_defaults_to_disconnected_and_records_change_time() {
+        let mut state = State::default();
+        assert_eq!(state.connection_status, ConnectionStatus::Disconnected);
+        assert_eq!(state.connection_status_changed_at, None);
+
+        state.set_connection_status(ConnectionStatus::Connected);
+        assert_eq!(state.connection_status, ConnectionStatus::Connected);
+        assert!(state.connection_status_changed_at.is_some());
+    }
+
+    #[test]
+    fn switching_profile_shows_connecting_then_connected_on_catalog_success() {
+        let mut state = initial_state();
+        begin_profile_connection(&mut state, "profile-1".into());
+        assert_eq!(state.connection_status, ConnectionStatus::Connecting);
+
+        let generation = state.database_catalog_generation;
+        complete_database_catalog_load(
+            &mut state,
+            "profile-1",
+            generation,
+            Ok(vec!["tenant_01".into()]),
+            vec![],
+        );
+        assert_eq!(state.connection_status, ConnectionStatus::Connected);
+    }
+
+    #[test]
+    fn catalog_failure_marks_connection_failed() {
+        let mut state = initial_state();
+        begin_profile_connection(&mut state, "profile-1".into());
+        let generation = state.database_catalog_generation;
+
+        complete_database_catalog_load(
+            &mut state,
+            "profile-1",
+            generation,
+            Err("database connection failed".into()),
+            vec![],
+        );
+        assert_eq!(state.connection_status, ConnectionStatus::Failed);
+    }
+
+    #[test]
+    fn only_connection_browse_failures_mark_the_connection_down() {
+        assert!(is_connection_failure("database connection failed"));
+        assert!(!is_connection_failure("query result could not be decoded"));
+        assert!(!is_connection_failure(
+            "the selected rows could not be copied"
+        ));
     }
 }
