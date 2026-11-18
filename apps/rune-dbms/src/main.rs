@@ -92,7 +92,9 @@ use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Select, SelectAppearance, Sidebar,
     SidebarRow, SortDir, TableState, TextInput,
 };
-use std::collections::{HashMap, HashSet};
+use std::borrow::Borrow;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -144,6 +146,134 @@ enum ConnectionStatus {
     Connecting,
     Connected,
     Failed,
+}
+
+/// Bounded catalog cache. Sibling modules access these fields through the
+/// familiar HashMap API, so the bound is enforced inside every write path
+/// (`insert`, `entry().or_insert_with`) rather than at a handful of call sites.
+const PALETTE_CATALOG_CAPACITY: usize = 24;
+
+fn cache_palette_catalog<K: Clone + Eq + Hash>(
+    entries: &mut HashMap<K, Vec<String>>,
+    recency: &mut VecDeque<K>,
+    key: K,
+    value: Vec<String>,
+) {
+    recency.retain(|existing| existing != &key);
+    entries.insert(key.clone(), value);
+    recency.push_back(key);
+    while entries.len() > PALETTE_CATALOG_CAPACITY {
+        let Some(oldest) = recency.pop_front() else {
+            break;
+        };
+        entries.remove(&oldest);
+    }
+}
+
+#[derive(Debug)]
+struct PaletteCatalogCache<K: Eq + Hash> {
+    entries: HashMap<K, Vec<String>>,
+    recency: VecDeque<K>,
+}
+
+impl<K: Eq + Hash> Default for PaletteCatalogCache<K> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            recency: VecDeque::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash + Clone> PaletteCatalogCache<K> {
+    fn get<Q: ?Sized>(&self, key: &Q) -> Option<&Vec<String>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq,
+    {
+        self.entries.get(key)
+    }
+
+    fn contains_key<Q: ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq,
+    {
+        self.entries.contains_key(key)
+    }
+
+    fn insert(&mut self, key: K, value: Vec<String>) -> Option<Vec<String>> {
+        let previous = self.entries.remove(&key);
+        cache_palette_catalog(&mut self.entries, &mut self.recency, key, value);
+        previous
+    }
+
+    fn remove<Q: ?Sized>(&mut self, key: &Q) -> Option<Vec<String>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq,
+    {
+        let removed = self.entries.remove(key);
+        if removed.is_some() {
+            let entries = &self.entries;
+            self.recency
+                .retain(|existing| entries.contains_key::<K>(existing));
+        }
+        removed
+    }
+
+    fn retain<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&K, &mut Vec<String>) -> bool,
+    {
+        let mut removed = Vec::new();
+        self.entries.retain(|key, value| {
+            let retained = keep(key, value);
+            if !retained {
+                removed.push(key.clone());
+            }
+            retained
+        });
+        self.recency
+            .retain(|key| !removed.iter().any(|candidate| candidate == key));
+    }
+
+    fn entry(&mut self, key: K) -> PaletteCatalogEntry<'_, K> {
+        PaletteCatalogEntry { cache: self, key }
+    }
+
+    fn touch(&mut self, key: &K) {
+        if let Some(index) = self.recency.iter().position(|existing| existing == key) {
+            if let Some(existing) = self.recency.remove(index) {
+                self.recency.push_back(existing);
+            }
+        }
+    }
+}
+
+struct PaletteCatalogEntry<'a, K: Eq + Hash + Clone> {
+    cache: &'a mut PaletteCatalogCache<K>,
+    key: K,
+}
+
+impl<'a, K: Eq + Hash + Clone> PaletteCatalogEntry<'a, K> {
+    fn or_insert_with<F: FnOnce() -> Vec<String>>(self, default: F) -> &'a mut Vec<String> {
+        let Self { cache, key } = self;
+        if cache.entries.contains_key(&key) {
+            cache.touch(&key);
+        } else {
+            cache_palette_catalog(
+                &mut cache.entries,
+                &mut cache.recency,
+                key.clone(),
+                default(),
+            );
+        }
+        cache
+            .entries
+            .get_mut(&key)
+            .expect("catalog entry exists after or_insert_with")
+    }
 }
 
 #[derive(Default)]
@@ -292,8 +422,8 @@ struct State {
     export_include_headers: bool,
     export_generation: u64,
     current_view_sql_generation: u64,
-    palette_database_catalogs: HashMap<String, Vec<String>>,
-    palette_table_catalogs: HashMap<(String, String), Vec<String>>,
+    palette_database_catalogs: PaletteCatalogCache<String>,
+    palette_table_catalogs: PaletteCatalogCache<(String, String)>,
     diagnostics: diagnostics_host::HostState,
     browse_presentation: browse_presentation_host::BrowsePresentationHost,
     complete_table_export: complete_table_export_host::HostState,
@@ -13474,5 +13604,110 @@ mod query_tab_isolation_tests {
             "needle",
             "a re-armed generation must let typing filter the new tab's results"
         );
+    }
+}
+
+#[cfg(test)]
+mod palette_catalog_cache_tests {
+    use super::*;
+
+    #[test]
+    fn inserting_more_catalogs_than_capacity_keeps_only_the_newest() {
+        let mut entries = HashMap::new();
+        let mut recency = VecDeque::new();
+        for index in 0..PALETTE_CATALOG_CAPACITY + 5 {
+            cache_palette_catalog(
+                &mut entries,
+                &mut recency,
+                format!("profile-{index}"),
+                vec![format!("db-{index}")],
+            );
+        }
+
+        assert_eq!(entries.len(), PALETTE_CATALOG_CAPACITY);
+        assert_eq!(recency.len(), PALETTE_CATALOG_CAPACITY);
+        for index in 0..5 {
+            assert!(!entries.contains_key(&format!("profile-{index}")));
+        }
+        for index in 5..PALETTE_CATALOG_CAPACITY + 5 {
+            assert_eq!(
+                entries.get(&format!("profile-{index}")),
+                Some(&vec![format!("db-{index}")])
+            );
+        }
+    }
+
+    #[test]
+    fn refreshing_a_catalog_makes_it_the_most_recent_survivor() {
+        let mut cache = PaletteCatalogCache::<String>::default();
+        for index in 0..PALETTE_CATALOG_CAPACITY {
+            cache.insert(format!("profile-{index}"), vec![format!("db-{index}")]);
+        }
+
+        cache.insert("profile-0".into(), vec!["refreshed-db".into()]);
+        cache.insert("profile-new".into(), vec!["new-db".into()]);
+
+        assert_eq!(cache.entries.len(), PALETTE_CATALOG_CAPACITY);
+        assert!(cache.contains_key("profile-0"));
+        assert_eq!(cache.get("profile-0"), Some(&vec!["refreshed-db".into()]));
+        assert!(cache.contains_key("profile-new"));
+        assert!(!cache.contains_key("profile-1"));
+    }
+
+    #[test]
+    fn a_catalog_remains_findable_after_unrelated_catalogs_are_evicted() {
+        let mut state = State::default();
+        for index in 0..PALETTE_CATALOG_CAPACITY + 2 {
+            state
+                .palette_database_catalogs
+                .insert(format!("profile-{index}"), vec![format!("db-{index}")]);
+            state.palette_table_catalogs.insert(
+                (format!("profile-{index}"), "shared-db".into()),
+                vec![format!("table-{index}")],
+            );
+        }
+
+        assert!(!state.palette_database_catalogs.contains_key("profile-0"));
+        assert_eq!(
+            state.palette_database_catalogs.get("profile-2"),
+            Some(&vec!["db-2".into()])
+        );
+        assert_eq!(
+            state
+                .palette_table_catalogs
+                .get(&("profile-2".into(), "shared-db".into())),
+            Some(&vec!["table-2".into()])
+        );
+
+        state
+            .palette_table_catalogs
+            .retain(|(profile, _), _| profile != "profile-2");
+        assert_eq!(
+            state.palette_table_catalogs.entries.len(),
+            PALETTE_CATALOG_CAPACITY - 1
+        );
+        assert_eq!(
+            state.palette_table_catalogs.recency.len(),
+            PALETTE_CATALOG_CAPACITY - 1
+        );
+    }
+
+    #[test]
+    fn entry_or_insert_and_remove_keep_recency_in_sync() {
+        let mut cache = PaletteCatalogCache::<String>::default();
+        cache
+            .entry("profile".into())
+            .or_insert_with(|| vec!["db".into()]);
+        assert_eq!(cache.get("profile"), Some(&vec!["db".into()]));
+        assert_eq!(cache.recency.len(), 1);
+
+        cache
+            .entry("profile".into())
+            .or_insert_with(|| vec!["ignored".into()]);
+        assert_eq!(cache.get("profile"), Some(&vec!["db".into()]));
+
+        assert_eq!(cache.remove("profile"), Some(vec!["db".into()]));
+        assert!(cache.recency.is_empty());
+        assert!(!cache.contains_key("profile"));
     }
 }

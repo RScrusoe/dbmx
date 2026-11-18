@@ -10,6 +10,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_FILTER_ROW_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Defensive cap on draft filter rows. The session already bounds tables per tab,
+/// but a row is cheap and repeated "Add filter" clicks must not grow memory freely.
+pub const MAX_FILTER_ROWS: usize = 32;
+/// Matches the connector's per-value limit so a draft never exceeds what Apply accepts.
+pub const MAX_FILTER_VALUE_CHARS: usize = 4096;
+
+/// Truncate a draft to at most `MAX_FILTER_VALUE_CHARS` characters, on a char boundary.
+fn cap_value_chars(value: &mut String) {
+    if value.chars().count() <= MAX_FILTER_VALUE_CHARS {
+        return;
+    }
+    let byte = value
+        .char_indices()
+        .nth(MAX_FILTER_VALUE_CHARS)
+        .map(|(i, _)| i)
+        .unwrap_or(value.len());
+    value.truncate(byte);
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FilterOperator {
     Contains,
@@ -200,6 +219,22 @@ impl FilterRow {
             .as_deref()
             .unwrap_or(&self.second_value)
     }
+    /// Cap the live Rune edit buffer to the connector limit and clamp the caret
+    /// back inside it. Call from the field's change handler so keystrokes and
+    /// pastes cannot grow the buffer without bound.
+    pub fn cap_value_edit(&mut self, second: bool) -> String {
+        let edit = if second {
+            &mut self.second_value_edit
+        } else {
+            &mut self.value_edit
+        };
+        cap_value_chars(&mut edit.text);
+        let len = edit.text.len();
+        if edit.anchor > len || edit.focus > len {
+            edit.set_caret(len);
+        }
+        edit.text.clone()
+    }
 }
 
 #[derive(Default)]
@@ -316,7 +351,13 @@ impl FilterEditorModel {
         self.selected_row = self.rows.first().map(|r| r.id);
         self.validation = None;
     }
+    pub fn can_add_row(&self) -> bool {
+        self.rows.len() < MAX_FILTER_ROWS
+    }
     pub fn add_row(&mut self, columns: &[TableColumnRecord]) {
+        if !self.can_add_row() {
+            return;
+        }
         let c = columns
             .iter()
             .find(|c| !self.rows.iter().any(|r| r.column == c.name))
@@ -394,6 +435,8 @@ impl FilterEditorModel {
     pub fn edit_value(&mut self, id: u64, second: bool, value: String) {
         self.selected_row = Some(id);
         if let Some(r) = self.row_mut(id) {
+            let mut value = value;
+            cap_value_chars(&mut value);
             if second {
                 r.second_value_draft = Some(value);
                 r.enabled = !r.column.is_empty();
@@ -830,5 +873,86 @@ mod tests {
             missing_second.prepare(&cols, |_, v| v.to_owned()),
             Err(FilterValidationError::MissingSecondValue)
         );
+    }
+
+    #[test]
+    fn add_row_stops_at_the_row_cap() {
+        let cols = vec![col("id", "int", false, "PRI")];
+        let mut m = FilterEditorModel::default();
+        for _ in 0..MAX_FILTER_ROWS {
+            assert!(m.can_add_row());
+            m.add_row(&cols);
+        }
+        assert_eq!(m.rows.len(), MAX_FILTER_ROWS);
+        assert!(!m.can_add_row());
+        m.add_row(&cols);
+        assert_eq!(
+            m.rows.len(),
+            MAX_FILTER_ROWS,
+            "add_row is a no-op once the cap is reached"
+        );
+        m.remove_row(m.rows[0].id, &cols);
+        assert!(m.can_add_row());
+        m.add_row(&cols);
+        assert_eq!(m.rows.len(), MAX_FILTER_ROWS);
+    }
+
+    #[test]
+    fn draft_value_text_is_capped_on_edit() {
+        let mut m = FilterEditorModel::default();
+        let row = FilterRow::new(
+            "note".into(),
+            FilterOperator::Contains,
+            true,
+            String::new(),
+            String::new(),
+        );
+        let id = row.id;
+        m.rows.push(row);
+
+        let ascii = "x".repeat(MAX_FILTER_VALUE_CHARS + 10);
+        m.edit_value(id, false, ascii.clone());
+        assert_eq!(
+            m.rows[0].displayed_value().chars().count(),
+            MAX_FILTER_VALUE_CHARS
+        );
+        m.edit_value(id, true, ascii);
+        assert_eq!(
+            m.rows[0].displayed_second_value().chars().count(),
+            MAX_FILTER_VALUE_CHARS
+        );
+
+        let multibyte = "😀".repeat(MAX_FILTER_VALUE_CHARS + 10);
+        m.edit_value(id, false, multibyte);
+        assert_eq!(
+            m.rows[0].displayed_value().chars().count(),
+            MAX_FILTER_VALUE_CHARS,
+            "cap is measured in characters and lands on a char boundary"
+        );
+    }
+
+    #[test]
+    fn value_edit_buffer_is_capped_and_caret_clamped() {
+        let mut row = FilterRow::new(
+            "note".into(),
+            FilterOperator::Contains,
+            true,
+            String::new(),
+            String::new(),
+        );
+        row.value_edit.text = "😀".repeat(MAX_FILTER_VALUE_CHARS + 5);
+        let end = row.value_edit.text.len();
+        row.value_edit.anchor = end;
+        row.value_edit.focus = end;
+
+        let capped = row.cap_value_edit(false);
+        assert_eq!(capped.chars().count(), MAX_FILTER_VALUE_CHARS);
+        assert_eq!(row.value_edit.text, capped);
+        assert_eq!(
+            row.value_edit.anchor,
+            row.value_edit.text.len(),
+            "caret is clamped back inside the truncated buffer"
+        );
+        assert_eq!(row.value_edit.focus, row.value_edit.text.len());
     }
 }

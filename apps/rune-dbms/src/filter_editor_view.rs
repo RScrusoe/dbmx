@@ -112,6 +112,7 @@ pub fn view<H: FilterEditorHost>(
         Button::new("Add filter")
             .variant(ButtonVariant::Neutral)
             .help("Add another filter row")
+            .disabled(!m.can_add_row())
             .on_press(|h: &mut H| {
                 let cols = h.filter_columns().to_vec();
                 h.filter_editor_mut().add_row(&cols);
@@ -291,7 +292,7 @@ pub fn view<H: FilterEditorHost>(
                     let value = h
                         .filter_editor_mut()
                         .row_mut(id)
-                        .map(|r| r.value_edit.text.clone())
+                        .map(|r| r.cap_value_edit(false))
                         .unwrap_or_default();
                     h.filter_editor_mut().edit_value(id, false, value.clone());
                     h.filter_value_changed(&value);
@@ -320,7 +321,7 @@ pub fn view<H: FilterEditorHost>(
                         let value = h
                             .filter_editor_mut()
                             .row_mut(id)
-                            .map(|r| r.second_value_edit.text.clone())
+                            .map(|r| r.cap_value_edit(true))
                             .unwrap_or_default();
                         h.filter_editor_mut().edit_value(id, true, value.clone());
                         h.filter_value_changed(&value);
