@@ -584,10 +584,16 @@ pub struct QueryInspectorField {
 }
 
 impl QueryInspectorField {
-    /// Text copied by the read-only field button. Always the raw bounded value
-    /// already held in memory; no full-value FFI read is possible here.
+    /// Text copied by the read-only field button. JSON values are compacted to
+    /// the same canonical bytes Swift pastes via `compactJSONForSave`; every
+    /// other bounded value is copied verbatim. No full-value FFI read happens
+    /// here. SQL NULL is copied as the text `"NULL"`.
     pub fn copy_value(&self) -> String {
-        self.value.as_deref().unwrap_or("NULL").to_owned()
+        let raw = self.value.as_deref().unwrap_or("NULL");
+        match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(parsed) => serde_json::to_string(&parsed).unwrap_or_else(|_| raw.to_owned()),
+            Err(_) => raw.to_owned(),
+        }
     }
 }
 
@@ -1416,6 +1422,32 @@ mod tests {
             caption: None,
         };
         assert_eq!(field.copy_value(), "NULL");
+    }
+
+    #[test]
+    fn query_inspector_field_copy_canonicalizes_json_and_preserves_other_bytes() {
+        fn field(value: Option<&str>) -> QueryInspectorField {
+            QueryInspectorField {
+                column_name: "payload".into(),
+                data_type: "JSON".into(),
+                value: value.map(str::to_owned),
+                rendered_value: None,
+                truncated: false,
+                is_primary_key: false,
+                value_style: InspectorValueStyle::Plain,
+                mode_label: None,
+                secondary_text: None,
+                caption: None,
+            }
+        }
+
+        assert_eq!(
+            field(Some(" { \"a\" : [ 1, 2 ], \"b\" : 2 } ")).copy_value(),
+            r#"{"a":[1,2],"b":2}"#
+        );
+        assert_eq!(field(Some("ordinary  text")).copy_value(), "ordinary  text");
+        assert_eq!(field(Some("7")).copy_value(), "7");
+        assert_eq!(field(None).copy_value(), "NULL");
     }
 
     #[test]

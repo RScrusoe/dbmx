@@ -5546,17 +5546,23 @@ fn open_grid_cell(s: &mut State, row: usize, column: usize, _tx: &mut Tx) {
     cell_host::open(s, row, column);
 }
 
+/// Clipboard bytes for a raw cell value. Swift's row-detail copy canonicalizes
+/// tree-eligible JSON with `compactJSONForSave`; compact any value that parses
+/// as JSON so both platforms paste identical bytes. Plain values are preserved.
+fn canonicalize_copy_value(raw: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(parsed) => serde_json::to_string(&parsed).unwrap_or_else(|_| raw.to_owned()),
+        Err(_) => raw.to_owned(),
+    }
+}
+
 /// Clipboard payload for a fully resolved inspector field. Swift's row-detail
 /// copy canonicalizes tree-eligible JSON with `compactJSONForSave`, so copying
 /// the raw database bytes here would paste a different string on each platform.
 fn inspector_field_copy_value(cell: &grid::inspector::InspectorCell) -> Option<String> {
     if cell.cached_json_tree.is_some() {
         if let Some(raw) = cell.value.as_deref() {
-            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) {
-                if let Ok(canonical) = serde_json::to_string(&parsed) {
-                    return Some(canonical);
-                }
-            }
+            return Some(canonicalize_copy_value(raw));
         }
     }
     cell.value.clone()
@@ -5580,7 +5586,9 @@ fn copy_inspector_field(s: &mut State, row: usize, column: usize, tx: &mut Tx) {
             s.error = Some("Copy blocked: this field is only a truncated preview".into());
             return;
         }
-        s.grid.raw_cell_value(row, column).map(str::to_owned)
+        s.grid
+            .raw_cell_value(row, column)
+            .map(canonicalize_copy_value)
     };
     tx.copy(value.as_deref().unwrap_or("NULL"));
     s.error = None;
@@ -7451,6 +7459,97 @@ mod tests {
             .into_iter()
             .find(|element| element.key.as_deref() == Some("row-inspector-copy-0-4"))
             .expect("mounted JSON copy button")
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_move(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some(r#"{"a":[1,2],"b":2}"#)
+        );
+    }
+
+    #[test]
+    fn canonicalize_copy_value_compacts_json_and_preserves_plain_bytes() {
+        assert_eq!(
+            canonicalize_copy_value(" { \"a\" : [ 1, 2 ], \"b\" : 2 } "),
+            r#"{"a":[1,2],"b":2}"#
+        );
+        assert_eq!(canonicalize_copy_value("ordinary  text"), "ordinary  text");
+        assert_eq!(canonicalize_copy_value("7"), "7");
+        assert_eq!(canonicalize_copy_value("NULL"), "NULL");
+    }
+
+    #[test]
+    fn mounted_fallback_field_copy_canonicalizes_whitespace_json() {
+        fn stale_inspector_state() -> State {
+            let mut state = State::default();
+            let page = TablePageRecord {
+                columns: Some(vec![TableColumnRecord {
+                    name: "payload".into(),
+                    data_type: "TEXT".into(),
+                    nullable: false,
+                    column_key: String::new(),
+                    is_auto_increment: false,
+                }]),
+                column_chunks: vec![ColumnChunk {
+                    kind: ColumnKind::Text,
+                    null_bitmap: Vec::new(),
+                    int64_values: Vec::new(),
+                    float64_values: Vec::new(),
+                    string_values: vec![" { \"a\" : [ 1, 2 ], \"b\" : 2 } ".into()],
+                    binary_values: Vec::new(),
+                    truncated_bitmap: Vec::new(),
+                }],
+                offset: 0,
+                page_size: 25,
+                has_more: false,
+                connection_acquire_ms: 0,
+                metadata_ms: 0,
+                query_decode_ms: 0,
+                pool_reused: false,
+                row_count: 1,
+                column_count: 1,
+                schema_generation: 1,
+                effective_sort: None,
+            };
+            let prepared = grid::prepare_page_with_timestamps(
+                "browse:p:d:1",
+                &page,
+                None,
+                settings::TimestampDisplayMode::Raw,
+                0,
+            )
+            .expect("fixture page is well formed");
+            state.grid.install_page(prepared);
+            state.database = Some("fixture_database".into());
+            state.has_page = true;
+            let mut inspected = grid::inspector::inspect_row(&state.grid, 0).unwrap();
+            // A stale identity leaves no resolved cell, so the copy falls back
+            // to the grid's raw value while the button stays mounted.
+            inspected.row_identity = "stale-row".into();
+            state.inspector = Some(inspected);
+            state
+        }
+
+        let mut runtime = Runtime::new(
+            stale_inspector_state(),
+            view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        runtime.frame(0.0);
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("row-inspector-copy-0-0"))
+            .expect("mounted fallback JSON copy button")
             .rect;
         let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
         runtime.pointer_move(point.0, point.1);
