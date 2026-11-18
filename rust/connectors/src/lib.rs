@@ -66,8 +66,12 @@ pub const MAX_QUERY_ROWS: u32 = MAX_PAGE_ROWS;
 /// an explicit override.
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u32 = 10;
 /// Default page/general query timeout, used when a [`ConnectionConfig`] does
-/// not carry an explicit override.
-pub const DEFAULT_QUERY_TIMEOUT_SECS: u32 = 60;
+/// not carry an explicit override. Explicit user-requested database sorts use
+/// the wider explicit-sort budget instead.
+pub const DEFAULT_QUERY_TIMEOUT_SECS: u32 = 15;
+/// Floor for an explicit user-requested database sort: unindexed investigation
+/// sorts can take far longer than an ordinary bounded page query.
+const EXPLICIT_SORT_QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 // Drops pool connections that sat idle for this long before the MySQL
 // server's own `wait_timeout` kills them from underneath us, so acquiring a
@@ -2733,11 +2737,15 @@ fn resolve_effective_sort(
     heuristic_default_sort(columns)
 }
 
-fn table_page_query_timeout(_request: &TableBrowseRequest, query_timeout: Duration) -> Duration {
-    // Sorted and unsorted page fetches share one configurable budget; the
-    // request is kept as a parameter so callers can add a distinct sorted
-    // budget later without changing this function's shape.
-    query_timeout
+fn table_page_query_timeout(request: &TableBrowseRequest, query_timeout: Duration) -> Duration {
+    // `sort` is the caller's explicit (or restored, previously explicit)
+    // database sort. Connector-chosen default sorts stay on the ordinary
+    // budget; a configured budget above the floor is preserved for sorts too.
+    if request.sort.is_some() {
+        query_timeout.max(EXPLICIT_SORT_QUERY_TIMEOUT)
+    } else {
+        query_timeout
+    }
 }
 
 /// An export page moves whole rows, so the ordinary grid budget can expire on a
@@ -6768,11 +6776,11 @@ mod tests {
     }
 
     #[test]
-    fn table_page_query_timeout_is_sixty_seconds_for_sorted_and_unsorted_queries() {
-        let configured = Duration::from_secs(60);
+    fn table_page_query_timeout_extends_only_for_explicit_sort() {
+        let configured = Duration::from_secs(15);
         assert_eq!(
             super::table_page_query_timeout(&request(25), configured),
-            Duration::from_secs(60)
+            Duration::from_secs(15)
         );
 
         let mut explicit = request(25);
@@ -6789,20 +6797,21 @@ mod tests {
         defaulted.default_sort = explicit.sort;
         assert_eq!(
             super::table_page_query_timeout(&defaulted, configured),
-            Duration::from_secs(60)
+            Duration::from_secs(15)
         );
 
         assert_eq!(COUNT_QUERY_TIMEOUT, Duration::from_secs(5));
     }
 
     #[test]
-    fn default_connect_and_query_timeout_constants_preserve_previous_hardcoded_values() {
+    fn default_timeout_constants_match_the_documented_budgets() {
         assert_eq!(super::DEFAULT_CONNECT_TIMEOUT_SECS, 10);
-        assert_eq!(super::DEFAULT_QUERY_TIMEOUT_SECS, 60);
+        assert_eq!(super::DEFAULT_QUERY_TIMEOUT_SECS, 15);
+        assert_eq!(super::EXPLICIT_SORT_QUERY_TIMEOUT, Duration::from_secs(60));
     }
 
     #[test]
-    fn table_page_query_timeout_uses_the_configured_duration_for_sorted_and_unsorted() {
+    fn table_page_query_timeout_preserves_configured_budgets_and_floors_explicit_sorts() {
         let custom = Duration::from_secs(17);
         assert_eq!(
             super::table_page_query_timeout(&request(25), custom),
@@ -6814,7 +6823,13 @@ mod tests {
             column: "id".to_owned(),
             direction: SortDirection::Ascending,
         });
-        assert_eq!(super::table_page_query_timeout(&sorted, custom), custom);
+        assert_eq!(
+            super::table_page_query_timeout(&sorted, custom),
+            Duration::from_secs(60)
+        );
+
+        let raised = Duration::from_secs(90);
+        assert_eq!(super::table_page_query_timeout(&sorted, raised), raised);
     }
 
     #[test]
