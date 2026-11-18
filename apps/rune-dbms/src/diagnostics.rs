@@ -731,6 +731,92 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cache_prunes_evicted_event_ids_and_clears_on_stop() {
+        use my_dbms_ffi::DiagnosticsEventOutcome as Outcome;
+
+        fn record(id: u64) -> DiagnosticsEventRecord {
+            DiagnosticsEventRecord {
+                sequence: id,
+                timestamp_ms: id,
+                operation: "execute_query".into(),
+                database: Some(format!("tenant_{}", id % 7)),
+                table: Some("orders".into()),
+                sql: Some(format!("select {id} from orders")),
+                parameter_count: 0,
+                parameters: vec![],
+                outcome: Outcome::Success,
+                duration_us: id * 1_000,
+                rows: None,
+                columns: None,
+                bytes: None,
+                error_kind: None,
+                cache_state: None,
+                explorer_reused: None,
+            }
+        }
+
+        // Import past the ring capacity: apply() evicts the oldest ids from
+        // events and prune_cache() must drop their cached display text too.
+        let mut m = Model::default();
+        m.start();
+        m.visible = true;
+        let total = EVENT_LIMIT as u64 + 25;
+        let generation = m.generation;
+        let mut snapshot = empty_snapshot();
+        snapshot.events = (1..=total).map(record).collect();
+        m.apply(generation, snapshot);
+
+        let expected_oldest_retained = total - EVENT_LIMIT as u64 + 1;
+        assert_eq!(m.events.len(), EVENT_LIMIT);
+        assert_eq!(m.cache.len(), EVENT_LIMIT);
+        assert_eq!(m.events.first().unwrap().id, expected_oldest_retained);
+        for e in &m.events {
+            assert!(
+                m.cache.contains_key(&e.id),
+                "retained id {} lost its cache",
+                e.id
+            );
+        }
+        for id in 1..expected_oldest_retained {
+            assert!(!m.cache.contains_key(&id), "evicted id {id} still cached");
+        }
+        // Retained events serve freshly derived text, not a stale entry.
+        let e = &m.events[0];
+        assert_eq!(
+            m.cached_duration(e).as_ref(),
+            duration_text(e.duration_us).as_str()
+        );
+        assert_eq!(m.cached_context(e).as_ref(), context_text(e).as_str());
+
+        // stop() is a privacy boundary: no cache entry survives.
+        let mut stop_model = Model::default();
+        stop_model.start();
+        stop_model.visible = true;
+        let generation = stop_model.generation;
+        let mut snapshot = empty_snapshot();
+        snapshot.events = (1..=3).map(record).collect();
+        stop_model.apply(generation, snapshot);
+        assert_eq!(stop_model.cache.len(), 3);
+        stop_model.stop();
+        assert!(stop_model.cache.is_empty(), "stop() must clear the cache");
+
+        // clear_local() clears the cache as well.
+        let mut clear_model = Model::default();
+        clear_model.start();
+        clear_model.visible = true;
+        let generation = clear_model.generation;
+        let mut snapshot = empty_snapshot();
+        snapshot.events = (1..=4).map(record).collect();
+        clear_model.apply(generation, snapshot);
+        assert_eq!(clear_model.cache.len(), 4);
+        clear_model.clear_local();
+        assert!(
+            clear_model.cache.is_empty(),
+            "clear_local() must clear the cache"
+        );
+    }
+
     fn empty_snapshot() -> DiagnosticsSnapshotRecord {
         use my_dbms_ffi::DiagnosticsStatsRecord as S;
         DiagnosticsSnapshotRecord {

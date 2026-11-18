@@ -964,4 +964,277 @@ mod tests {
         assert!(state.error.is_none());
         assert!(state.row_delete_pending_delete.is_none());
     }
+
+    /// A browse fixture whose primary key spans two columns of different types:
+    /// an integer and a string. Cell-edit tests never exercised this shape.
+    fn composite_pk_fixture() -> State {
+        let mut state = fixture();
+        read_write(&mut state);
+        let columns = vec![
+            TableColumnRecord {
+                name: "tenant_id".into(),
+                data_type: "BIGINT".into(),
+                nullable: false,
+                column_key: "PRI".into(),
+                is_auto_increment: false,
+            },
+            TableColumnRecord {
+                name: "code".into(),
+                data_type: "VARCHAR(64)".into(),
+                nullable: false,
+                column_key: "PRI".into(),
+                is_auto_increment: false,
+            },
+            TableColumnRecord {
+                name: "note".into(),
+                data_type: "TEXT".into(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ];
+        let chunk = |kind, ints: Vec<i64>, strings: Vec<String>| ColumnChunk {
+            kind,
+            null_bitmap: Vec::new(),
+            int64_values: ints,
+            float64_values: Vec::new(),
+            string_values: strings,
+            binary_values: Vec::new(),
+            truncated_bitmap: Vec::new(),
+        };
+        let page = TablePageRecord {
+            columns: Some(columns),
+            column_chunks: vec![
+                chunk(ColumnKind::SignedInteger, vec![1001, 1002], Vec::new()),
+                chunk(
+                    ColumnKind::Text,
+                    Vec::new(),
+                    vec!["sales".into(), "support".into()],
+                ),
+                chunk(
+                    ColumnKind::Text,
+                    Vec::new(),
+                    vec!["first".into(), "second".into()],
+                ),
+            ],
+            offset: 0,
+            page_size: 25,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 2,
+            column_count: 3,
+            schema_generation: 2,
+            effective_sort: None,
+        };
+        let key = grid_table_key("fixture-profile", "fixture_database", "fixture_events");
+        let prepared =
+            grid::prepare_page(key.clone(), &page, None).expect("composite PK fixture is valid");
+        state.grid.install_page(prepared);
+        state.grid_key = Some(key);
+        state.has_page = true;
+        state
+    }
+
+    #[test]
+    fn real_host_delete_lifecycle_previews_confirms_deletes_then_refreshes() {
+        let mut state = fixture();
+        read_write(&mut state);
+        state.engine = Some(isolated_engine("real-host-lifecycle"));
+        let target = menu_target(&state);
+
+        let app = App::new(AppSpec::new(
+            "row delete lifecycle",
+            (900.0, 620.0),
+            State::default,
+            delete_test_view,
+        ));
+        // Keep the real host installed for the whole lifecycle. `request` and
+        // `confirm` dispatch their workers through it, and each worker result is
+        // drained back through the same UI-thread update queue the real event
+        // loop uses, instead of calling the completion helpers as unit slices.
+        ACTIVE_HANDLE.with(|handle| {
+            *handle.lock().expect("host lock") = Some(app.handle());
+        });
+
+        let mut runtime = rune::Runtime::new(
+            state,
+            crate::view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+
+        // request -> worker -> preview pending
+        request(&mut runtime.state, &target);
+        let operation_id = runtime
+            .state
+            .row_delete_preview
+            .as_ref()
+            .expect("a read-write page request arms a preview")
+            .operation_id;
+        let delete_input = runtime
+            .state
+            .row_delete_preview
+            .as_ref()
+            .unwrap()
+            .input
+            .clone();
+        assert_eq!(runtime.state.status, "Preparing delete SQL…");
+        assert!(runtime.state.error.is_none());
+
+        // The worker renders the exact SQL for the captured input, then its
+        // completion is applied by the host's update queue.
+        let preview_sql = vec![format!(
+            "DELETE FROM `fixture_database`.`fixture_events` WHERE `id` = {}",
+            delete_input.rows[0].primary_key_values[0].value
+        )];
+        let sql_for_worker = preview_sql.clone();
+        runtime.update(move |state, _| {
+            complete_preview(state, operation_id, Ok(sql_for_worker));
+        });
+
+        let confirmation = runtime
+            .state
+            .row_delete_confirmation
+            .as_ref()
+            .expect("the preview completion shows a destructive confirmation");
+        assert_eq!(confirmation.operation_id, operation_id);
+        assert_eq!(confirmation.sql, preview_sql);
+        assert_eq!(
+            confirmation.input.rows.len(),
+            delete_input.rows.len(),
+            "the confirmation must carry every captured row"
+        );
+        for (confirmed, captured) in confirmation.input.rows.iter().zip(delete_input.rows.iter()) {
+            assert_eq!(confirmed.primary_key_values, captured.primary_key_values);
+        }
+        assert_eq!(confirmation.row_count, 1);
+        assert_eq!(
+            runtime.state.status,
+            "Review the SQL, then confirm the delete."
+        );
+
+        // confirm -> worker -> a single pending delete
+        confirm(&mut runtime.state);
+        let dispatched = runtime
+            .state
+            .row_delete_pending_delete
+            .as_ref()
+            .expect("confirm dispatched exactly one delete worker")
+            .operation_id;
+        assert_eq!(dispatched, operation_id);
+        assert!(runtime.state.row_delete_confirmation.is_none());
+        assert_eq!(runtime.state.status, "Deleting rows…");
+        confirm(&mut runtime.state);
+        assert_eq!(
+            runtime
+                .state
+                .row_delete_pending_delete
+                .as_ref()
+                .map(|pending| pending.operation_id),
+            Some(operation_id),
+            "a second confirm cannot dispatch another delete"
+        );
+
+        // worker -> complete_delete -> one refresh carrying the one-shot status
+        let mut refresh_calls = 0;
+        let mut refresh_status = None;
+        runtime.update(|state, _| {
+            complete_delete_with(state, operation_id, Ok(1), |state| {
+                refresh_calls += 1;
+                refresh_status = state.pending_refresh_status.clone();
+            });
+        });
+        assert_eq!(refresh_calls, 1, "exactly one refresh must be requested");
+        assert_eq!(refresh_status.as_deref(), Some("Deleted 1 row."));
+        assert!(runtime.state.row_delete_pending_delete.is_none());
+        assert!(runtime.state.error.is_none());
+
+        ACTIVE_HANDLE.with(|handle| {
+            *handle.lock().expect("host lock") = None;
+        });
+    }
+
+    #[test]
+    fn multi_row_delete_with_composite_and_mixed_type_primary_keys() {
+        let mut state = composite_pk_fixture();
+        state.engine = Some(isolated_engine("composite-pk"));
+
+        let keys = primary_keys_for_row(&state.grid, 0).expect("composite primary key");
+        assert_eq!(
+            keys.len(),
+            2,
+            "both PK columns must be captured, in table order"
+        );
+        assert_eq!(keys[0].column, "tenant_id");
+        assert_eq!(keys[0].value, "1001", "integer PK keeps its string value");
+        assert_eq!(keys[1].column, "code");
+        assert_eq!(keys[1].value, "sales", "string PK keeps its raw value");
+
+        let mut target = menu_target(&state);
+        target.source_row = 0;
+        let input = captured_delete_input(&mut state, &target);
+        assert_eq!(input.rows.len(), 1);
+        assert_eq!(input.rows[0].primary_key_values, keys);
+
+        let operation_id = state
+            .row_delete_preview
+            .as_ref()
+            .expect("preview pending")
+            .operation_id;
+        let sql = vec![format!(
+            "DELETE FROM `fixture_database`.`fixture_events` WHERE `tenant_id` = '{}' AND `code` = '{}'",
+            keys[0].value, keys[1].value
+        )];
+        complete_preview(&mut state, operation_id, Ok(sql.clone()));
+        let confirmation = state
+            .row_delete_confirmation
+            .as_ref()
+            .expect("confirmation shown for composite key");
+        assert_eq!(confirmation.sql, sql);
+        assert!(
+            confirmation.sql[0].contains("`tenant_id` = '1001'"),
+            "integer PK value must be present and safely quoted"
+        );
+        assert!(
+            confirmation.sql[0].contains("`code` = 'sales'"),
+            "string PK value must be present and safely quoted"
+        );
+    }
+
+    #[test]
+    fn delete_completion_fenced_on_tab_database_and_table_change() {
+        let changes: [(&str, fn(&mut State)); 3] = [
+            ("tab switch", |state| tabs_host::add(state)),
+            ("database change", |state| {
+                state.database = Some("other_database".into());
+            }),
+            ("table change", |state| {
+                state.table = Some("other_table".into());
+            }),
+        ];
+        for (label, change) in changes {
+            let mut state = fixture();
+            let context = confirmation(&mut state, 41).context;
+            state.row_delete_pending_delete = Some(PendingDelete {
+                operation_id: 41,
+                context: context.clone(),
+            });
+            change(&mut state);
+
+            assert!(
+                !context_is_current(&state, &context),
+                "{label} must invalidate the delete context"
+            );
+            let mut refreshed = false;
+            complete_delete_with(&mut state, 41, Ok(1), |_| refreshed = true);
+            assert!(!refreshed, "{label} must fence the delete completion");
+            assert!(
+                state.pending_refresh_status.is_none(),
+                "{label} must not arm a one-shot status"
+            );
+        }
+    }
 }

@@ -294,17 +294,19 @@ pub(super) fn request_import(s: &mut State, tx: &mut Tx) {
             std::thread::spawn(move || {
                 let mut saved = Vec::new();
                 let result = (|| {
-                    let bytes = std::fs::read(path).map_err(|_| "Could not read the import file.")?;
-                    let inputs = connection_import::parse(&bytes).map_err(|_| "The favorites file could not be imported.")?;
+                    let bytes = std::fs::read(path)
+                        .map_err(|_| "Could not read the import file.".to_owned())?;
+                    let inputs = connection_import::parse(&bytes)
+                        .map_err(|error| error.to_string())?;
                     let count = inputs.len();
                     for input in inputs {
                         let ticket = mutations.enqueue(input.id.clone());
                         let mutation_id = ticket.id();
                         let record = ticket.run_result(|| engine.save_profile(input))
-                            .map_err(|_| "Import stopped before all connections were saved. Already saved connections are retained.")?;
+                            .map_err(|_| "Import stopped before all connections were saved. Already saved connections are retained.".to_owned())?;
                         saved.push((mutation_id, record));
                     }
-                    Ok::<_, &str>(count)
+                    Ok::<_, String>(count)
                 })();
                 handle.update(move |s, _| {
                     s.import_busy = false;
@@ -313,7 +315,7 @@ pub(super) fn request_import(s: &mut State, tx: &mut Tx) {
                     }
                     s.import_notice = Some(match result {
                         Ok(count) => format!("Imported {count} connections."),
-                        Err(message) => message.into(),
+                        Err(message) => message,
                     });
                 });
             });
@@ -326,7 +328,7 @@ pub(super) fn open_destination(s: &mut State, target: RecentQuickConnectRecord) 
         return;
     }
     if !s.profiles.iter().any(|p| p.id == target.profile_id) {
-        s.quick_connect_error = Some("This connection is no longer available.".into());
+        s.quick_connect_error = Some("That connection is no longer available.".into());
         return;
     }
     let Some(engine) = s.engine.clone() else {
@@ -422,10 +424,16 @@ fn resolve_with(
     let mut databases = databases()?;
     if !databases.contains(&target.database_name) {
         let Some(name) = resolve()? else {
-            return Err("The saved database is no longer available.".into());
+            return Err(format!(
+                "The database {} could not be found.",
+                target.database_name
+            ));
         };
         if name != target.database_name {
-            return Err("The saved database is no longer available.".into());
+            return Err(format!(
+                "The database {} could not be found.",
+                target.database_name
+            ));
         }
         databases.push(name);
     }
@@ -434,7 +442,10 @@ fn resolve_with(
         names = tables(true)?;
     }
     if !names.contains(&target.table_name) {
-        return Err("The saved table is no longer available. Choose another destination.".into());
+        return Err(format!(
+            "The table {} could not be found in {}.",
+            target.table_name, target.database_name
+        ));
     }
     Ok((databases, names))
 }
@@ -791,13 +802,13 @@ mod tests {
             &mut state,
             8,
             target(),
-            Err("The saved table is no longer available.".into()),
+            Err("The table events could not be found in tenant.".into()),
         );
         assert!(state.quick_connect_pending.is_none());
         assert!(!state.loading);
         assert_eq!(
             state.quick_connect_error.as_deref(),
-            Some("The saved table is no longer available.")
+            Some("The table events could not be found in tenant.")
         );
         assert_eq!(state.status, "Recent destination unavailable");
     }

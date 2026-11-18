@@ -555,6 +555,27 @@ impl SavedSession {
     }
 }
 
+/// Build a tab identity from persisted navigation fields.
+///
+/// why: Swift never selects a table without a database (ExplorerViewModel.swift),
+/// so a saved table must be dropped when its database is absent. Both the
+/// production restore and the test-only restore use this single rule.
+// why: production restore wiring in `tabs_host::initialize` is landed separately;
+// until then only the test-only restore calls this.
+#[allow(dead_code)]
+pub fn saved_identity(
+    profile_id: &str,
+    database: Option<String>,
+    table: Option<String>,
+) -> TabIdentity {
+    let table = table.filter(|_| database.is_some());
+    TabIdentity {
+        profile_id: (!profile_id.is_empty()).then(|| profile_id.to_string()),
+        database,
+        table,
+    }
+}
+
 /// Restore assigns fresh independent IDs; persisted slots and active index
 /// remain stable. Missing profiles are blanked by the host before resolution.
 #[cfg(test)]
@@ -569,12 +590,11 @@ pub fn restore_session(
         let (id, session) = allocate();
         let mut tab = Tab::new(id, session);
         if !saved_tab.profile_id.is_empty() && profile_exists(&saved_tab.profile_id) {
-            tab.identity.profile_id = Some(saved_tab.profile_id.clone());
-            tab.identity.database = saved_tab.database_name.clone();
-            tab.identity.table = saved_tab
-                .table_name
-                .clone()
-                .filter(|_| tab.identity.database.is_some());
+            tab.identity = saved_identity(
+                &saved_tab.profile_id,
+                saved_tab.database_name.clone(),
+                saved_tab.table_name.clone(),
+            );
             if tab.identity.profile_id.is_some() {
                 effects.push(Effect::ResolveSavedIdentity {
                     tab_id: tab.id.clone(),
@@ -867,6 +887,44 @@ mod tests {
         assert!(SavedSession::decode(r#"{"tabs":[],"activeTabIndex":0}"#).is_none());
         assert!(SavedSession::decode("bad").is_none());
     }
+
+    #[test]
+    fn saved_identity_keeps_table_only_when_database_is_present() {
+        let without_database = saved_identity("p", None, Some("orphan".into()));
+        assert_eq!(without_database.profile_id.as_deref(), Some("p"));
+        assert_eq!(without_database.database, None);
+        assert_eq!(without_database.table, None);
+
+        let with_database = saved_identity("p", Some("d".into()), Some("orders".into()));
+        assert_eq!(with_database.profile_id.as_deref(), Some("p"));
+        assert_eq!(with_database.database.as_deref(), Some("d"));
+        assert_eq!(with_database.table.as_deref(), Some("orders"));
+    }
+
+    #[test]
+    fn restore_blanks_saved_table_without_database_and_keeps_it_with_one() {
+        let saved = SavedSession::new(
+            vec![
+                SavedTab {
+                    profile_id: "p".into(),
+                    database_name: None,
+                    table_name: Some("orphan".into()),
+                },
+                SavedTab {
+                    profile_id: "p".into(),
+                    database_name: Some("d".into()),
+                    table_name: Some("orders".into()),
+                },
+            ],
+            0,
+        );
+        let (ws, _) = restore_session(&saved, allocator(), |_| true);
+        assert_eq!(ws.tabs()[0].identity.database, None);
+        assert_eq!(ws.tabs()[0].identity.table, None);
+        assert_eq!(ws.tabs()[1].identity.database.as_deref(), Some("d"));
+        assert_eq!(ws.tabs()[1].identity.table.as_deref(), Some("orders"));
+    }
+
     #[test]
     fn history_skips_unreachable_and_prunes_closed_tabs() {
         let mut alloc = allocator();

@@ -87,12 +87,11 @@ pub(super) fn initialize(state: &mut State, saved: Option<startup_session::Saved
                 let _ = workspace.add_blank(|| allocate(state));
                 workspace.active_mut()
             };
-            tab.identity = TabIdentity {
-                profile_id: (!saved_tab.profile_id.is_empty())
-                    .then(|| saved_tab.profile_id.clone()),
-                database: saved_tab.database_name.clone(),
-                table: saved_tab.table_name.clone(),
-            };
+            tab.identity = tabs::saved_identity(
+                &saved_tab.profile_id,
+                saved_tab.database_name.clone(),
+                saved_tab.table_name.clone(),
+            );
         }
         let _ = workspace.select(saved.active_tab_index);
     }
@@ -854,6 +853,36 @@ mod tests {
         assert_eq!(state.table.as_deref(), Some("second-table"));
         assert_eq!(state.databases, ["second-db"]);
         assert_eq!(state.tables, ["second-table"]);
+    }
+
+    #[test]
+    fn initialize_blanks_saved_table_without_database_and_keeps_it_with_one() {
+        let mut state = State::default();
+        initialize(
+            &mut state,
+            Some(startup_session::SavedSession {
+                tabs: vec![
+                    startup_session::SavedSessionTab {
+                        profile_id: "p1".into(),
+                        database_name: None,
+                        table_name: Some("orphan".into()),
+                    },
+                    startup_session::SavedSessionTab {
+                        profile_id: "p1".into(),
+                        database_name: Some("d".into()),
+                        table_name: Some("orders".into()),
+                    },
+                ],
+                active_tab_index: 0,
+            }),
+        );
+        let tabs = state.tabs.as_ref().unwrap().tabs();
+        assert_eq!(tabs[0].identity.profile_id.as_deref(), Some("p1"));
+        assert_eq!(tabs[0].identity.database, None);
+        assert_eq!(tabs[0].identity.table, None);
+        assert_eq!(tabs[1].identity.profile_id.as_deref(), Some("p1"));
+        assert_eq!(tabs[1].identity.database.as_deref(), Some("d"));
+        assert_eq!(tabs[1].identity.table.as_deref(), Some("orders"));
     }
 }
 

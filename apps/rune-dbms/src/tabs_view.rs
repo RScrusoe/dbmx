@@ -131,6 +131,7 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
                 .focusable(true)
                 .on_key(handle_key::<H>)
                 .label(format!("Close {label}"))
+                .help(format!("Close {label}"))
                 .on_press_tx(move |host: &mut H, _: &mut Tx| host.tabs_view_close(&id))
                 .child(
                     text("×")

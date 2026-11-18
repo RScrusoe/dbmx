@@ -557,6 +557,21 @@ mod tests {
     }
 
     #[test]
+    fn import_error_variants_produce_distinct_messages() {
+        let unreadable = ImportError::Unreadable.to_string();
+        let no_connections = ImportError::NoConnections.to_string();
+        assert_ne!(unreadable, no_connections);
+        assert_eq!(
+            unreadable,
+            "The Sequel Ace favorites file could not be read."
+        );
+        assert_eq!(
+            no_connections,
+            "No connection favorites were recognized in that file."
+        );
+    }
+
+    #[test]
     fn nested_dictionary_walk_uses_key_as_folder() {
         let mut nested = Dictionary::new();
         nested.insert("host".to_owned(), string("db.example"));

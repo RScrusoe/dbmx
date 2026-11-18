@@ -1,5 +1,23 @@
 //! Swift TableOverviewView port. Metadata requests run on workers.
 use crate::*;
+use rune::Icon;
+
+static KEY_ICON: Icon = Icon {
+    name: "overview-key",
+    view: 16.0,
+    body: r#"<circle cx="5.5" cy="5.5" r="3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M7.6 7.6 13 13m-2.2 0h2.2v-2.2M10.4 10.4l1.5-1.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+};
+static BOLT_ICON: Icon = Icon {
+    name: "overview-bolt",
+    view: 16.0,
+    body: r#"<path d="M9 1.5 3.5 9H8l-1.5 5.5L13 7H8.5L9 1.5Z" fill="currentColor"/>"#,
+};
+static COLUMNS_ICON: Icon = Icon {
+    name: "overview-columns",
+    view: 16.0,
+    body: r#"<rect x="1.5" y="2.5" width="13" height="11" rx="1" stroke="currentColor"/><path d="M6 2.5v11M10.5 2.5v11" stroke="currentColor"/>"#,
+};
+
 const PROPERTY_MIN_WIDTH: f32 = 220.0;
 const PROPERTY_LABEL_WIDTH: f32 = 110.0;
 const COLUMN_NUMBER_WIDTH: f32 = 30.0;
@@ -79,17 +97,12 @@ fn bytes(n: Option<u64>) -> String {
         unit += 1;
     }
     unit = unit.saturating_sub(1);
-    // Foundation's file byte-count style uses three significant digits.
-    let digits = if unit >= 4 && scaled >= 1000.0 {
-        2
-    } else if unit < 2 {
-        0
-    } else if scaled >= 100.0 {
-        0
-    } else if scaled >= 10.0 {
-        1
-    } else {
-        2
+    // Foundation's file byte-count style grows precision with the unit:
+    // no fraction for kB, one for MB, two from GB upward.
+    let digits = match unit {
+        0 => 0,
+        1 => 1,
+        _ => 2,
     };
     let rounded = format!("{scaled:.digits$}");
     let compact = if rounded.contains('.') {
@@ -136,9 +149,38 @@ fn property_value(value: Option<String>) -> String {
 pub(crate) fn idle_description(table_name: &str) -> String {
     format!("Load schema, index, and table statistics for {table_name}.")
 }
+const IDLE_TITLE: &str = "Table overview is ready";
+const LOADING_TITLE: &str = "Loading table overview…";
+const LOADING_DESCRIPTION: &str = "This query is still running.";
+const ERROR_TITLE: &str = "Couldn’t load table overview";
+fn state_message(title: &str, description: String, k: &rune_kit::Kit) -> El {
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+        .child(text(description).font(k.ty.small).color(k.c.text_muted))
+}
 fn cancel(s: &mut State) {
     next_generation(&mut s.overview.generation);
     s.overview.loading = false;
+}
+fn section_header(
+    title: &str,
+    subtitle: Option<&str>,
+    glyph: &'static Icon,
+    k: &rune_kit::Kit,
+) -> El {
+    let header = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(icon(glyph, 15.0).color(k.c.icon_base))
+        .child(text(title).font(k.ty.ui_medium).color(k.c.text_base));
+    if let Some(subtitle) = subtitle {
+        header.child(text(subtitle).font(k.ty.small).color(k.c.text_muted))
+    } else {
+        header
+    }
 }
 pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
     let mut body = col()
@@ -195,19 +237,22 @@ pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
     );
     if s.overview.loading {
         return body
-            .child(text("Loading table overview…").color(k.c.text_muted))
+            .child(state_message(LOADING_TITLE, LOADING_DESCRIPTION.into(), k))
             .child(Button::new("Cancel").on_press(cancel).build(k));
     }
     if let Some(error) = &s.overview.error {
         return body
-            .child(text(error).color(k.c.danger.fg))
+            .child(state_message(ERROR_TITLE, error.clone(), k))
             .child(Button::new("Retry").on_press(request).build(k));
     }
     let Some(data) = &s.overview.data else {
-        return body.child(
-            text(idle_description(s.table.as_deref().unwrap_or("this table")))
-                .color(k.c.text_muted),
-        );
+        return body
+            .child(state_message(
+                IDLE_TITLE,
+                idle_description(s.table.as_deref().unwrap_or("this table")),
+                k,
+            ))
+            .child(Button::new("Load Overview").on_press(request).build(k));
     };
     let stats = &data.stats;
     let mut cards = row().w_full().flex_wrap().gap(12.0);
@@ -280,11 +325,12 @@ pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
                 ),
         );
     }
-    body = body.child(cards).child(
-        text("Table properties")
-            .font(k.ty.ui_medium)
-            .color(k.c.text_base),
-    );
+    body = body.child(cards).child(section_header(
+        "Table properties",
+        None,
+        &rune_theme_opencode::icons::INFO,
+        k,
+    ));
     let mut properties = row().w_full().flex_wrap().gap(14.0);
     for (label, value) in [
         ("Storage engine", stats.engine.clone()),
@@ -335,24 +381,32 @@ pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
                 ),
         );
     }
-    body = body.child(properties);
+    let mut properties_block = col().w_full().gap(14.0).child(properties);
     if let Some(comment) = stats.comment.as_deref().filter(|value| !value.is_empty()) {
-        body = body.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(12.0)
-                .child(text("Comment").w(150.0).color(k.c.text_muted))
-                .child(
-                    text(comment)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .color(k.c.text_base)
-                        .wrap_anywhere(),
-                ),
-        );
+        properties_block = properties_block
+            .child(el().role("separator").h(1.0).w_full().fill(k.c.border_base))
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(12.0)
+                    .child(text("Comment").w(150.0).color(k.c.text_muted))
+                    .child(
+                        text(comment)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .color(k.c.text_base)
+                            .wrap_anywhere(),
+                    ),
+            );
     }
-    body = body.child(text("Columns").font(k.ty.ui_medium).color(k.c.text_base));
+    body = body.child(properties_block);
+    body = body.child(section_header(
+        "Columns",
+        Some(&format!("{} columns", data.columns.len())),
+        &COLUMNS_ICON,
+        k,
+    ));
     body = body.child(
         row()
             .w_full()
@@ -388,7 +442,13 @@ pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
                                 .wrap_anywhere(),
                         )
                         .child(if column.is_auto_increment {
-                            text("AUTO").font(k.ty.small).color(k.c.warning.fg)
+                            text("AUTO")
+                                .font(k.ty.small)
+                                .color(k.c.text_accent)
+                                .px(5.0)
+                                .py(2.0)
+                                .radius(8.0)
+                                .fill(k.alpha(k.c.text_accent, 0.15))
                         } else {
                             text("")
                         }),
@@ -403,7 +463,11 @@ pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
                 .child(
                     text(if column.nullable { "YES" } else { "NO" })
                         .w(COLUMN_NULL_WIDTH)
-                        .color(k.c.text_muted),
+                        .color(if column.nullable {
+                            k.c.text_muted
+                        } else {
+                            k.c.text_base
+                        }),
                 )
                 .child(
                     text(if column.column_key.is_empty() {
@@ -420,7 +484,12 @@ pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
                 ),
         );
     }
-    body = body.child(text("Indexes").font(k.ty.ui_medium).color(k.c.text_base));
+    body = body.child(section_header(
+        "Indexes",
+        Some(&format!("{} definitions", data.indexes.len())),
+        &BOLT_ICON,
+        k,
+    ));
     if data.indexes.is_empty() {
         body = body.child(text("No indexes were reported for this table.").color(k.c.text_muted));
     }
@@ -437,22 +506,41 @@ pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
         );
     }
     for index in &data.indexes {
+        let mut name = row()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(7.0)
+            .child(
+                icon(
+                    if index.is_primary {
+                        &KEY_ICON
+                    } else {
+                        &BOLT_ICON
+                    },
+                    13.0,
+                )
+                .color(if index.is_primary {
+                    k.c.warning.fg
+                } else {
+                    k.c.text_muted
+                }),
+            )
+            .child(
+                text(&index.name)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .color(k.c.text_base)
+                    .wrap_anywhere(),
+            );
+        if index.is_unique {
+            name = name.child(text("UNIQUE").font(k.ty.small).color(k.c.text_muted));
+        }
         body = body.child(
             row()
                 .w_full()
                 .min_w(0.0)
                 .gap(8.0)
-                .child(
-                    text(format!(
-                        "{}{}",
-                        index.name,
-                        if index.is_unique { "  UNIQUE" } else { "" },
-                    ))
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .color(k.c.text_base)
-                    .wrap_anywhere(),
-                )
+                .child(name)
                 .child(
                     text(index.columns.join(", "))
                         .grow(1.0)
@@ -461,16 +549,12 @@ pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
                         .wrap_anywhere(),
                 )
                 .child(
-                    text(format!(
-                        "{} · {}",
-                        if index.is_primary { "PRIMARY" } else { "INDEX" },
-                        index.index_type
-                    ))
-                    .w(INDEX_TYPE_WIDTH)
-                    .min_w(0.0)
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .wrap_anywhere(),
+                    text(&index.index_type)
+                        .w(INDEX_TYPE_WIDTH)
+                        .min_w(0.0)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap_anywhere(),
                 )
                 .child(
                     text(count(index.cardinality))
@@ -499,8 +583,10 @@ mod tests {
         assert_eq!(bytes(Some(0)), "Zero kB");
         assert_eq!(bytes(Some(512)), "512 bytes");
         assert_eq!(bytes(Some(1024)), "1 kB");
+        assert_eq!(bytes(Some(1_500)), "2 kB");
         assert_eq!(bytes(Some(4_096)), "4 kB");
         assert_eq!(bytes(Some(1_048_576)), "1 MB");
+        assert_eq!(bytes(Some(1_572_864)), "1.6 MB");
         assert_eq!(bytes(Some(1_073_741_824)), "1.07 GB");
         assert_eq!(bytes(Some(1_099_511_627_776)), "1.1 TB");
         assert_eq!(bytes(Some(u64::MAX)), "9,223.37 PB");
@@ -519,6 +605,14 @@ mod tests {
             idle_description("`odd table`"),
             "Load schema, index, and table statistics for `odd table`."
         );
+    }
+
+    #[test]
+    fn overview_state_copy_matches_swift() {
+        assert_eq!(IDLE_TITLE, "Table overview is ready");
+        assert_eq!(LOADING_TITLE, "Loading table overview…");
+        assert_eq!(LOADING_DESCRIPTION, "This query is still running.");
+        assert_eq!(ERROR_TITLE, "Couldn’t load table overview");
     }
 
     #[test]

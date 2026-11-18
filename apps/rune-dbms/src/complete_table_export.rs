@@ -191,21 +191,29 @@ impl<'a> FfiPageSource<'a> {
         for (column, chunk) in columns.iter_mut().zip(&record.column_chunks) {
             column.kind = chunk.kind;
         }
-        let rows = (0..record.row_count as usize)
+        let row_count = record.row_count as usize;
+        let slots = record
+            .column_chunks
+            .iter()
+            .map(|chunk| row_to_slots(chunk, row_count))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rows = (0..row_count)
             .map(|row| {
                 record
                     .column_chunks
                     .iter()
-                    .map(|chunk| decode_chunk_cell(chunk, row))
+                    .enumerate()
+                    .map(|(column, chunk)| decode_chunk_cell(chunk, row, &slots[column]))
                     .collect::<Result<Vec<_>, _>>()
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let truncated = (0..record.row_count as usize)
+        let truncated = (0..row_count)
             .map(|row| {
                 record
                     .column_chunks
                     .iter()
-                    .map(|chunk| chunk_truncated(chunk, row))
+                    .enumerate()
+                    .map(|(column, chunk)| chunk_truncated(chunk, row, &slots[column]))
                     .collect::<Result<Vec<_>, _>>()
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -227,16 +235,30 @@ fn bitmap_bit(bitmap: &[u8], index: usize) -> Result<bool, ()> {
         .ok_or(())
 }
 
-fn decode_chunk_cell(chunk: &ColumnChunk, row: usize) -> Result<Option<String>, ()> {
-    if bitmap_bit(&chunk.null_bitmap, row)? || chunk.kind == ColumnKind::Null {
-        return Ok(None);
-    }
+/// Non-null value offset for every row of one chunk, computed in one pass.
+/// Returns `Result` because the export decoder treats a missing null-bitmap
+/// byte as a page error rather than an implicit non-null value.
+fn row_to_slots(chunk: &ColumnChunk, row_count: usize) -> Result<Vec<usize>, ()> {
+    let mut slots = Vec::with_capacity(row_count);
     let mut slot = 0usize;
-    for previous in 0..row {
-        if !bitmap_bit(&chunk.null_bitmap, previous)? {
+    for row in 0..row_count {
+        slots.push(slot);
+        if !bitmap_bit(&chunk.null_bitmap, row)? {
             slot += 1;
         }
     }
+    Ok(slots)
+}
+
+fn decode_chunk_cell(
+    chunk: &ColumnChunk,
+    row: usize,
+    row_to_slot: &[usize],
+) -> Result<Option<String>, ()> {
+    if bitmap_bit(&chunk.null_bitmap, row)? || chunk.kind == ColumnKind::Null {
+        return Ok(None);
+    }
+    let slot = *row_to_slot.get(row).ok_or(())?;
     let value = match chunk.kind {
         ColumnKind::Null => None,
         ColumnKind::Boolean => {
@@ -269,13 +291,11 @@ fn decode_chunk_cell(chunk: &ColumnChunk, row: usize) -> Result<Option<String>, 
     value.map(Some).ok_or(())
 }
 
-fn chunk_truncated(chunk: &ColumnChunk, row: usize) -> Result<bool, ()> {
+fn chunk_truncated(chunk: &ColumnChunk, row: usize, row_to_slot: &[usize]) -> Result<bool, ()> {
     if bitmap_bit(&chunk.null_bitmap, row)? || chunk.kind == ColumnKind::Null {
         return Ok(false);
     }
-    let slot = (0..row).try_fold(0usize, |slot, previous| {
-        Ok::<_, ()>(slot + usize::from(!bitmap_bit(&chunk.null_bitmap, previous)?))
-    })?;
+    let slot = *row_to_slot.get(row).ok_or(())?;
     // The FFI omits an all-zero truncation bitmap to save space. Missing
     // truncation bits therefore mean false (the null bitmap is always padded).
     Ok(chunk
@@ -1422,17 +1442,18 @@ mod tests {
             binary_values: vec![],
             truncated_bitmap: vec![0b0000_0010],
         };
+        let text_slots = row_to_slots(&text, 3).unwrap();
         assert_eq!(
-            decode_chunk_cell(&text, 0).unwrap(),
+            decode_chunk_cell(&text, 0, &text_slots).unwrap(),
             Some("raw value".into())
         );
-        assert!(!chunk_truncated(&text, 0).unwrap());
-        assert_eq!(decode_chunk_cell(&text, 1).unwrap(), None);
+        assert!(!chunk_truncated(&text, 0, &text_slots).unwrap());
+        assert_eq!(decode_chunk_cell(&text, 1, &text_slots).unwrap(), None);
         assert_eq!(
-            decode_chunk_cell(&text, 2).unwrap(),
+            decode_chunk_cell(&text, 2, &text_slots).unwrap(),
             Some("complete".into())
         );
-        assert!(chunk_truncated(&text, 2).unwrap());
+        assert!(chunk_truncated(&text, 2, &text_slots).unwrap());
 
         let bytes = ColumnChunk {
             kind: ColumnKind::Bytes,
@@ -1443,7 +1464,11 @@ mod tests {
             binary_values: vec![vec![0x00, 0xA5]],
             truncated_bitmap: vec![0],
         };
-        assert_eq!(decode_chunk_cell(&bytes, 0).unwrap(), Some("0x00a5".into()));
+        let bytes_slots = row_to_slots(&bytes, 1).unwrap();
+        assert_eq!(
+            decode_chunk_cell(&bytes, 0, &bytes_slots).unwrap(),
+            Some("0x00a5".into())
+        );
 
         let no_truncation_bitmap = ColumnChunk {
             kind: ColumnKind::Text,
@@ -1454,7 +1479,208 @@ mod tests {
             binary_values: vec![],
             truncated_bitmap: vec![],
         };
-        assert!(!chunk_truncated(&no_truncation_bitmap, 0).unwrap());
+        let no_truncation_slots = row_to_slots(&no_truncation_bitmap, 1).unwrap();
+        assert!(!chunk_truncated(&no_truncation_bitmap, 0, &no_truncation_slots).unwrap());
+    }
+
+    // Oracles: the exact per-row quadratic computation the precomputed slots
+    // replaced. Kept verbatim so a future change to slots cannot silently
+    // alter NULL, value, or truncation semantics.
+    fn legacy_slot(chunk: &ColumnChunk, row: usize) -> Result<usize, ()> {
+        (0..row).try_fold(0usize, |slot, previous| {
+            Ok::<_, ()>(slot + usize::from(!bitmap_bit(&chunk.null_bitmap, previous)?))
+        })
+    }
+
+    fn legacy_decode_chunk_cell(chunk: &ColumnChunk, row: usize) -> Result<Option<String>, ()> {
+        if bitmap_bit(&chunk.null_bitmap, row)? || chunk.kind == ColumnKind::Null {
+            return Ok(None);
+        }
+        let mut slot = 0usize;
+        for previous in 0..row {
+            if !bitmap_bit(&chunk.null_bitmap, previous)? {
+                slot += 1;
+            }
+        }
+        let value = match chunk.kind {
+            ColumnKind::Null => None,
+            ColumnKind::Boolean => {
+                chunk
+                    .int64_values
+                    .get(slot)
+                    .map(|v| if *v == 0 { "0".into() } else { "1".into() })
+            }
+            ColumnKind::SignedInteger => chunk.int64_values.get(slot).map(ToString::to_string),
+            ColumnKind::UnsignedInteger => chunk
+                .int64_values
+                .get(slot)
+                .map(|v| (*v as u64).to_string()),
+            ColumnKind::FloatingPoint => chunk.float64_values.get(slot).map(ToString::to_string),
+            ColumnKind::Decimal
+            | ColumnKind::Text
+            | ColumnKind::Date
+            | ColumnKind::DateTime
+            | ColumnKind::Time
+            | ColumnKind::Json => chunk.string_values.get(slot).cloned(),
+            ColumnKind::Bytes => chunk.binary_values.get(slot).map(|bytes| {
+                let mut out = String::with_capacity(2 + bytes.len() * 2);
+                out.push_str("0x");
+                for byte in bytes {
+                    out.push_str(&format!("{byte:02x}"));
+                }
+                out
+            }),
+        };
+        value.map(Some).ok_or(())
+    }
+
+    fn legacy_chunk_truncated(chunk: &ColumnChunk, row: usize) -> Result<bool, ()> {
+        if bitmap_bit(&chunk.null_bitmap, row)? || chunk.kind == ColumnKind::Null {
+            return Ok(false);
+        }
+        let slot = legacy_slot(chunk, row)?;
+        Ok(chunk
+            .truncated_bitmap
+            .get(slot / 8)
+            .is_some_and(|byte| byte & (1 << (slot % 8)) != 0))
+    }
+
+    fn patterned_chunk(
+        kind: ColumnKind,
+        null_pattern: &[bool],
+        int64_values: Vec<i64>,
+        float64_values: Vec<f64>,
+        string_values: Vec<String>,
+        binary_values: Vec<Vec<u8>>,
+        truncated_bitmap: Vec<u8>,
+    ) -> ColumnChunk {
+        let mut null_bitmap = vec![0u8; (null_pattern.len() + 7) / 8];
+        for (row, is_null) in null_pattern.iter().enumerate() {
+            if *is_null {
+                null_bitmap[row / 8] |= 1 << (row % 8);
+            }
+        }
+        ColumnChunk {
+            kind,
+            null_bitmap,
+            int64_values,
+            float64_values,
+            string_values,
+            binary_values,
+            truncated_bitmap,
+        }
+    }
+
+    #[test]
+    fn row_to_slots_match_quadratic_decoder_over_mixed_null_pages() {
+        // 20 rows span three null-bitmap bytes; the two patterns differ so a
+        // wrong slot cannot hide behind an all-null or all-present column.
+        // Before: O(rows^2 x columns) bitmap probes per page. After: one
+        // O(rows x columns) pass; allocation is O(rows x columns) slots.
+        let row_count = 20usize;
+        let pattern_a: Vec<bool> = (0..row_count)
+            .map(|row| matches!(row, 0 | 3 | 4 | 9 | 10 | 11 | 17))
+            .collect();
+        let pattern_b: Vec<bool> = (0..row_count)
+            .map(|row| matches!(row, 1 | 2 | 7 | 8 | 15 | 19))
+            .collect();
+
+        let text = patterned_chunk(
+            ColumnKind::Text,
+            &pattern_a,
+            vec![],
+            vec![],
+            (0..13).map(|n| format!("text-{n}")).collect(),
+            vec![],
+            vec![0b0000_0100, 0b1000_0000], // truncation on value slots 2 and 15
+        );
+        let integers = patterned_chunk(
+            ColumnKind::SignedInteger,
+            &pattern_b,
+            (0..14).map(|n| -n as i64).collect(),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let booleans = patterned_chunk(
+            ColumnKind::Boolean,
+            &pattern_a,
+            (0..13).map(|n| n % 2).collect(),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let bytes = patterned_chunk(
+            ColumnKind::Bytes,
+            &pattern_b,
+            vec![],
+            vec![],
+            vec![],
+            (0..14).map(|n| vec![n as u8, 0xA5]).collect(),
+            vec![0b0000_0011],
+        );
+        let floats = patterned_chunk(
+            ColumnKind::FloatingPoint,
+            &pattern_a,
+            vec![],
+            (0..13).map(|n| n as f64 * 0.5).collect(),
+            vec![],
+            vec![],
+            vec![],
+        );
+        let nulls = patterned_chunk(
+            ColumnKind::Null,
+            &pattern_a,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let no_truncation_bitmap = patterned_chunk(
+            ColumnKind::Text,
+            &pattern_b,
+            vec![],
+            vec![],
+            (0..14).map(|n| format!("plain-{n}")).collect(),
+            vec![],
+            vec![],
+        );
+
+        for chunk in [
+            text,
+            integers,
+            booleans,
+            bytes,
+            floats,
+            nulls,
+            no_truncation_bitmap,
+        ] {
+            let slots = row_to_slots(&chunk, row_count).unwrap();
+            assert_eq!(slots.len(), row_count);
+            for row in 0..row_count {
+                let legacy = legacy_slot(&chunk, row).unwrap();
+                assert_eq!(slots[row], legacy, "slot for row {row}");
+                assert_eq!(
+                    decode_chunk_cell(&chunk, row, &slots).unwrap(),
+                    legacy_decode_chunk_cell(&chunk, row).unwrap(),
+                    "value for row {row}"
+                );
+                assert_eq!(
+                    chunk_truncated(&chunk, row, &slots).unwrap(),
+                    legacy_chunk_truncated(&chunk, row).unwrap(),
+                    "truncation for row {row}"
+                );
+                // A NULL row still carries a slot (the next non-null value's)
+                // but must decode to no value and no truncation.
+                if chunk.null_bitmap[row / 8] & (1 << (row % 8)) != 0 {
+                    assert_eq!(decode_chunk_cell(&chunk, row, &slots).unwrap(), None);
+                    assert!(!chunk_truncated(&chunk, row, &slots).unwrap());
+                }
+            }
+        }
     }
 
     #[test]

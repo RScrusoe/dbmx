@@ -95,6 +95,7 @@ use rune_kit::{
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct SelectedExportContext {
@@ -212,6 +213,16 @@ struct State {
     pending_refresh_status: Option<String>,
     error: Option<String>,
     loading: bool,
+    /// Monotonic instant the current browse load started; drives the slow-load
+    /// escape copy and button. Cleared when the load finishes or is stopped.
+    table_load_started_at: Option<std::time::Duration>,
+    /// Whole seconds the current load has run, projected once per poll for the
+    /// loading pane so the view stays a pure function of state.
+    table_load_elapsed_secs: u64,
+    /// Monotonic instant the currently displayed page was installed.
+    page_loaded_at: Option<std::time::Duration>,
+    /// Precomputed relative freshness label for the browse footer.
+    page_freshness_label: String,
     profile_select_open: bool,
     database_select_open: bool,
     database_dropdown_open: bool,
@@ -651,6 +662,39 @@ fn install_settings_shutdown(state: &mut State, engine: Arc<ExplorerEngine>) {
 fn next_generation(generation: &mut u64) -> u64 {
     *generation = generation.wrapping_add(1);
     *generation
+}
+
+/// Seconds a table load must stay in flight before the loading pane offers the
+/// "stop and load without filters" escape hatch.
+const SLOW_LOAD_ESCAPE_SECS: u64 = 3;
+
+/// Point after which a retained page's freshness switches from "just now" to a
+/// relative age, and the cadence used to refresh that relative label.
+const FRESHNESS_JUST_NOW_SECS: u64 = 10;
+const FRESHNESS_RELATIVE_STEP_SECS: u64 = 60;
+
+fn freshness_label_for(age: Duration) -> String {
+    let secs = age.as_secs();
+    if secs < FRESHNESS_JUST_NOW_SECS {
+        "Updated just now".to_owned()
+    } else if secs < FRESHNESS_RELATIVE_STEP_SECS {
+        "Updated 1m ago".to_owned()
+    } else {
+        format!("Updated {}m ago", secs / FRESHNESS_RELATIVE_STEP_SECS)
+    }
+}
+
+/// Delay until the displayed freshness label next changes, so an idle window
+/// only wakes on a real transition instead of drawing every frame.
+fn freshness_wake_after(age: Duration) -> Duration {
+    let secs = age.as_secs();
+    let remaining = if secs < FRESHNESS_JUST_NOW_SECS {
+        FRESHNESS_JUST_NOW_SECS as f64 - age.as_secs_f64()
+    } else {
+        FRESHNESS_RELATIVE_STEP_SECS as f64
+            - (age.as_secs_f64() % FRESHNESS_RELATIVE_STEP_SECS as f64)
+    };
+    Duration::from_secs_f64(remaining.max(0.5))
 }
 
 enum TimestampGridTarget {
@@ -1793,6 +1837,8 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
     };
     s.error = None;
     s.loading = true;
+    s.table_load_started_at = Some(browse_refresh_host::monotonic_now());
+    s.table_load_elapsed_secs = 0;
     let handle = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|x| x.clone()));
     if let Some(handle) = handle {
         std::thread::spawn(move || {
@@ -1880,6 +1926,8 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
     } else {
         s.loading = false;
         s.status = "Engine unavailable".into();
+        s.table_load_started_at = None;
+        s.table_load_elapsed_secs = 0;
         navigation_host::page_failed(s, &tab_id, &profile, &database, &table);
         s.browse_refresh.complete_current();
     }
@@ -2016,6 +2064,10 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                     }
                 });
                 s.loading = false;
+                s.table_load_started_at = None;
+                s.table_load_elapsed_secs = 0;
+                s.page_loaded_at = Some(browse_refresh_host::monotonic_now());
+                s.page_freshness_label = freshness_label_for(Duration::ZERO);
                 navigation_host::apply_pending_scratchpad_return(
                     s,
                     &tab_id,
@@ -2037,6 +2089,8 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                 s.status = "Browse failed".into();
                 s.error = Some(e);
                 s.loading = false;
+                s.table_load_started_at = None;
+                s.table_load_elapsed_secs = 0;
             }
         }
         s.browse_refresh.complete_current();
@@ -2489,6 +2543,29 @@ fn stop_page_load(s: &mut State) {
         next_generation(&mut s.page_generation);
         s.loading = false;
         s.status = "Stopped waiting · request may finish in the engine".into();
+        s.table_load_started_at = None;
+        s.table_load_elapsed_secs = 0;
+    }
+}
+
+/// Slow-load escape: abandon the in-flight page request, clear every applied
+/// filter (and its editor drafts), then reload the first page unfiltered. The
+/// refresh flag keeps the no-filters reload distinct from the filter-driven
+/// request that may still be running in the engine.
+fn cancel_and_load_without_filters(s: &mut State) {
+    if s.loading {
+        stop_page_load(s);
+    }
+    s.browse.filters.clear();
+    s.filter_editor
+        .install_applied(&s.grid.column_metadata(), &[]);
+    s.browse.filter_draft = s.filter_editor.draft_rows();
+    s.filter_value.replace_text("");
+    s.filter_column = None;
+    s.browse.offset = 0;
+    s.status = "Stopped · reloading without filters".into();
+    if s.table.is_some() {
+        request_table_page(s, true, None);
     }
 }
 
@@ -3330,7 +3407,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .build(&k)
             .key("browse-page-next");
         let page_range = if s.grid.row_count() == 0 {
-            "No rows".to_owned()
+            "No matching rows".to_owned()
         } else {
             format!(
                 "Rows {}–{}",
@@ -3478,6 +3555,47 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0);
+        if let Some(error) = s.error.as_deref() {
+            let banner_message = error.to_owned();
+            browse = browse.child(
+                row()
+                    .key("retained-data-error-banner")
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .padding(6.0)
+                    .radius(6.0)
+                    .fill(k.c.warning.bg)
+                    .border(1.0, k.c.warning.border)
+                    .child(text("⚠").font(k.ty.ui_medium).color(k.c.warning.fg))
+                    .child(
+                        text(banner_message)
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .wrap_anywhere()
+                            .grow(1.0),
+                    )
+                    .child(
+                        Button::new("Retry")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(rune_kit::ControlSize::Small)
+                            .on_press(|state: &mut State| {
+                                request_table_page(state, false, state.browse.sort.clone())
+                            })
+                            .build(&k)
+                            .key("retained-error-retry"),
+                    )
+                    .child(
+                        IconButton::new(&rune_theme_opencode::icons::CLOSE)
+                            .variant(IconButtonVariant::Ghost)
+                            .label("Dismiss error")
+                            .help("Dismiss this error; the displayed page is kept.")
+                            .on_press(|state: &mut State| state.error = None)
+                            .build(&k)
+                            .key("retained-error-dismiss"),
+                    ),
+            );
+        }
         browse = browse.child(browse_grid);
         let mut workspace = row()
             .key("browse-grid-inspector")
@@ -3525,6 +3643,65 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             );
         }
         let count_control = row_count_host::control(s, &k);
+        let selected_count = s.grid.selected_row_indices().len();
+        let selection_segment = if selected_count > 1 {
+            text(format!("{selected_count} selected"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key("browse-selection-count")
+        } else {
+            el()
+        };
+        let enabled_filters = s
+            .filter_editor
+            .rows
+            .iter()
+            .filter(|row| row.enabled)
+            .count();
+        let filter_segment = if enabled_filters == 1 {
+            text("1 filter")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key("browse-filter-summary")
+        } else if enabled_filters > 1 {
+            text(format!("{enabled_filters} filters"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key("browse-filter-summary")
+        } else {
+            el()
+        };
+        let active_sort = if s.grid.local_sort_enabled() {
+            s.browse.local_sort.as_ref()
+        } else {
+            s.browse.sort.as_ref()
+        };
+        let sort_segment = match active_sort {
+            Some(sort) => {
+                let arrow = match sort.direction {
+                    TableSortDirection::Ascending => "↑",
+                    TableSortDirection::Descending => "↓",
+                };
+                let scope = if s.grid.local_sort_enabled() {
+                    " (page)"
+                } else {
+                    ""
+                };
+                text(format!("{arrow} {}{scope}", sort.column))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .key("browse-sort-summary")
+            }
+            None => el(),
+        };
+        let freshness_segment = if s.page_loaded_at.is_some() {
+            text(s.page_freshness_label.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key("browse-freshness")
+        } else {
+            el()
+        };
         let footer = row()
             .key("browse-status-footer")
             .w_full()
@@ -3551,9 +3728,28 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .child(text(page_range).font(k.ty.small).color(k.c.text_muted))
             .child(next)
             .child(auto_controls)
-            .child(count_control);
+            .child(count_control)
+            // Informational segments trail the actionable controls so they
+            // never push a required control out of the footer viewport.
+            .child(selection_segment)
+            .child(filter_segment)
+            .child(sort_segment)
+            .child(freshness_segment);
         content = content.child(footer);
     } else if let Some(table) = s.table.as_deref() {
+        let slow_load = s.loading && s.table_load_elapsed_secs >= SLOW_LOAD_ESCAPE_SECS;
+        let loading_copy = if s.loading {
+            if slow_load {
+                format!(
+                    "Still running after {}s. The saved filters may be slow — you can stop and load without them.",
+                    s.table_load_elapsed_secs
+                )
+            } else {
+                "Loading table…".to_owned()
+            }
+        } else {
+            s.status.clone()
+        };
         let mut empty = col()
             .key("browse-page-unavailable")
             .w_full()
@@ -3561,14 +3757,10 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .padding(16.0)
             .child(text(format!("{table} · No page loaded")).font(k.ty.ui_medium));
         empty = empty.child(
-            text(if s.loading {
-                "Loading table…"
-            } else {
-                &s.status
-            })
-            .font(k.ty.body)
-            .color(k.c.text_muted)
-            .wrap_anywhere(),
+            text(loading_copy)
+                .font(k.ty.body)
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
         );
         if let Some(error) = s.error.as_deref() {
             empty = empty.child(
@@ -3591,6 +3783,17 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     .key("browse-page-retry"),
             ),
         );
+        if slow_load {
+            empty = empty.child(
+                row().w_full().child(
+                    Button::new("Stop and load without filters")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(cancel_and_load_without_filters)
+                        .build(&k)
+                        .key("load-without-filters"),
+                ),
+            );
+        }
         content = content.child(empty);
     } else {
         content = content.child(
@@ -4853,8 +5056,39 @@ fn shell_poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     if auto_refresh && state.route == Route::Browse && state.has_page && !state.loading {
         request_table_page(state, true, None);
     }
+
+    let monotonic = browse_refresh_host::monotonic_now();
+    let mut timing_changed = false;
+    if state.loading {
+        if let Some(started) = state.table_load_started_at {
+            let elapsed = monotonic.saturating_sub(started).as_secs();
+            if elapsed != state.table_load_elapsed_secs {
+                state.table_load_elapsed_secs = elapsed;
+                timing_changed = true;
+            }
+            tx.wake_after(Duration::from_secs(1));
+        }
+    }
+    if state.has_page {
+        if let Some(loaded) = state.page_loaded_at {
+            let age = monotonic.saturating_sub(loaded);
+            let label = freshness_label_for(age);
+            if label != state.page_freshness_label {
+                state.page_freshness_label = label;
+                timing_changed = true;
+            }
+            tx.wake_after(freshness_wake_after(age));
+        }
+    }
+
     browse_refresh_host::schedule_wake(state, tx);
-    inspector || diagnostics || export || auto_refresh || settings_changed || query_completion
+    inspector
+        || diagnostics
+        || export
+        || auto_refresh
+        || settings_changed
+        || query_completion
+        || timing_changed
 }
 
 #[cfg(test)]
@@ -10069,6 +10303,197 @@ mod tests {
                 .column_width(grid_state.column_identity_at(0).unwrap()),
             Some(240.0)
         );
+    }
+
+    fn click_browse_control(runtime: &mut Runtime<State>, key: &str) {
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing mounted element {key}"))
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_move(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn slow_load_escape_appears_only_after_threshold_and_reloads_without_filters() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("slow-load-escape"));
+        state.has_page = false;
+        state.loading = true;
+        state.table_load_elapsed_secs = 0;
+        state.browse.filters = vec![my_dbms_ffi::TableFilterInput {
+            column: "id".into(),
+            operator: TableFilterOperator::Equal,
+            value: Some("999".into()),
+            second_value: None,
+        }];
+        state
+            .filter_editor
+            .install_applied(&state.grid.column_metadata(), &state.browse.filters);
+
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
+        runtime.frame(0.0);
+        assert!(
+            !runtime
+                .elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("load-without-filters")),
+            "escape must stay hidden below the elapsed threshold"
+        );
+
+        runtime.update(|state, _| state.table_load_elapsed_secs = SLOW_LOAD_ESCAPE_SECS);
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("load-without-filters")),
+            "escape must appear once the load is slow"
+        );
+        assert!(elements.iter().any(|e| e
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("Still running after"))));
+
+        let generation = runtime.state.page_generation;
+        click_browse_control(&mut runtime, "load-without-filters");
+        assert!(
+            runtime.state.page_generation > generation,
+            "a new page was requested"
+        );
+        assert!(
+            runtime.state.browse.filters.is_empty(),
+            "filters were cleared"
+        );
+        assert!(
+            runtime.state.filter_editor.applied.is_empty(),
+            "applied filter drafts were cleared"
+        );
+        assert_eq!(runtime.state.browse.offset, 0);
+    }
+
+    #[test]
+    fn retained_data_error_banner_retries_and_dismisses_without_dropping_the_page() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("retained-banner"));
+        state.error = Some("Stale page error".into());
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        assert!(elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("retained-data-error-banner")));
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("browse-grid")),
+            "the retained snapshot stays mounted under the banner"
+        );
+
+        click_browse_control(&mut runtime, "retained-error-dismiss");
+        runtime.frame(0.0);
+        assert!(runtime.state.error.is_none());
+        assert!(runtime.state.has_page);
+        assert!(!runtime
+            .elements()
+            .iter()
+            .any(|e| { e.key.as_deref() == Some("retained-data-error-banner") && !e.exiting }));
+
+        runtime.update(|state, _| state.error = Some("Stale page error".into()));
+        runtime.frame(0.0);
+        let generation = runtime.state.page_generation;
+        click_browse_control(&mut runtime, "retained-error-retry");
+        assert!(
+            runtime.state.page_generation > generation,
+            "Retry re-requests the page"
+        );
+        assert!(runtime.state.error.is_none());
+        assert!(runtime.state.has_page);
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("browse-grid")),
+            "Retry keeps the retained page mounted"
+        );
+    }
+
+    #[test]
+    fn browse_footer_reports_selection_filter_sort_and_freshness() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.filter_editor.add_row(&state.grid.column_metadata());
+        state.browse.local_sort_enabled = true;
+        state.grid.set_local_sort_enabled(true);
+        state.browse.local_sort = Some(my_dbms_ffi::TableSortInput {
+            column: "created_at".into(),
+            direction: my_dbms_ffi::TableSortDirection::Descending,
+        });
+        state.page_loaded_at = Some(browse_refresh_host::monotonic_now());
+        state.page_freshness_label = freshness_label_for(Duration::ZERO);
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
+        runtime.frame(0.0);
+
+        let row_ids: Vec<_> = (0..2)
+            .map(|i| runtime.state.grid.row_identity_at(i).unwrap().to_owned())
+            .collect();
+        let mut rows: Vec<_> = runtime
+            .elements()
+            .into_iter()
+            .filter(|e| e.role == "row" && e.key.as_ref().is_some_and(|key| row_ids.contains(key)))
+            .collect();
+        rows.sort_by(|a, b| a.rect[1].total_cmp(&b.rect[1]));
+        assert_eq!(rows.len(), 2);
+        let x = rows[0].rect[0] + 30.0;
+        let y = rows[0].rect[1] + rows[0].rect[3] / 2.0;
+        let end = rows[1].rect[1] + rows[1].rect[3] / 2.0;
+        runtime.pointer_move(x, y);
+        runtime.pointer_down(x, y);
+        runtime.pointer_move(x, end);
+        runtime.frame(1.0 / 60.0);
+        runtime.pointer_up(x, end);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.grid.selected_row_indices().len(), 2);
+
+        let elements = runtime.elements();
+        let text_of = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .and_then(|e| e.text.as_deref())
+                .unwrap_or_else(|| panic!("missing footer segment {key}"))
+        };
+        assert_eq!(text_of("browse-selection-count"), "2 selected");
+        assert_eq!(text_of("browse-filter-summary"), "1 filter");
+        assert!(
+            text_of("browse-sort-summary").contains("created_at")
+                && text_of("browse-sort-summary").contains("(page)")
+        );
+        assert_eq!(text_of("browse-freshness"), "Updated just now");
+    }
+
+    #[test]
+    fn empty_browse_page_footer_says_no_matching_rows() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let key = grid_table_key("fixture-profile", "fixture_database", "fixture_events");
+        let empty = grid::prepare_page(key.clone(), &primary_key_page(&[]), None).unwrap();
+        state.grid.install_page(empty);
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|e| e.text.as_deref().is_some_and(|t| t == "No matching rows")));
     }
 }
 

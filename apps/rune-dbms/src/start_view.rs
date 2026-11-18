@@ -572,6 +572,17 @@ fn table_count_label(count: usize) -> String {
     }
 }
 
+/// Header count: the total when unfiltered, "filtered of total" while filtering.
+fn table_context_count_label(s: &State) -> String {
+    let total = table_count_label(s.tables.len());
+    if s.table_search.text.is_empty() {
+        total
+    } else {
+        let filtered = browse::filter_catalog(&s.tables, &s.table_search.text).len();
+        format!("{filtered} of {total}")
+    }
+}
+
 fn table_sidebar_section(key: &str, label: &str, count: usize, k: &rune_kit::Kit) -> El {
     row().key(key.to_owned()).h(28.0).px(8.0).center_y().child(
         text(format!("{label}  {count}"))
@@ -753,7 +764,7 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
                                 .min_w(0.0),
                         )
                         .child(
-                            text(table_count_label(s.tables.len()))
+                            text(table_context_count_label(s))
                                 .key("table-context-count")
                                 .font(k.ty.small)
                                 .color(k.c.text_muted),
@@ -1875,6 +1886,19 @@ mod table_sidebar_tests {
                 "context count for {tables:?}"
             );
         }
+    }
+
+    #[test]
+    fn table_context_count_shows_filtered_of_total_while_filter_active() {
+        let state = catalog_state(&["customers", "orders", RAW_TABLE_NAME]);
+        assert_eq!(context_count(&mounted(state)), "3 tables");
+
+        let mut state = catalog_state(&["customers", "orders", RAW_TABLE_NAME]);
+        state.table_search.text = "order".into();
+        let runtime = mounted(state);
+        assert_eq!(context_count(&runtime), "1 of 3 tables");
+        let labels = texts(&runtime);
+        assert!(labels.iter().any(|label| label == "ALL TABLES  1"));
     }
 
     #[test]

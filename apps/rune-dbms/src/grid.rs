@@ -29,6 +29,7 @@
 //! its fallback identity is positional because cell contents are never row keys.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -105,6 +106,12 @@ pub struct GridState {
     column_anchor: Option<usize>,
     cell_menu: Option<(cell_menu::CellTarget, (f32, f32))>,
     local_sort_error: Option<String>,
+    /// Width overrides observed by the last view build. Rune's header resize
+    /// handle reports a divider double-click by resetting a column's width, so
+    /// a present -> absent transition is the autofit request signal.
+    width_snapshot: RefCell<HashMap<String, f32>>,
+    /// Autofit widths awaiting persistence into Rune's table state.
+    autofit_pending: RefCell<Vec<(String, f32)>>,
 }
 
 #[cfg(test)]
@@ -296,6 +303,8 @@ impl GridState {
             self.table = TableState::new()
                 .key(format!("grid:{}", prepared.table_key))
                 .multi_select(true);
+            self.width_snapshot.borrow_mut().clear();
+            self.autofit_pending.borrow_mut().clear();
         }
         self.table_key = prepared.table_key;
         self.schema_generation = Some(prepared.schema_generation);
@@ -1179,6 +1188,33 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
         weight: 600.0,
         ..cell_font
     };
+    let autofit_enabled = on_header_sort.is_some();
+    let mut autofit_widths = HashMap::new();
+    if autofit_enabled {
+        let grid = state.grid_state();
+        let current = grid
+            .columns
+            .iter()
+            .filter_map(|column| {
+                grid.table_state()
+                    .column_width(&column.id)
+                    .map(|width| (column.id.clone(), width))
+            })
+            .collect::<HashMap<_, _>>();
+        let previous = grid.width_snapshot.replace(current.clone());
+        for id in previous.keys().filter(|id| !current.contains_key(*id)) {
+            if let Some(index) = grid.column_indices.get(id).copied() {
+                autofit_widths.insert(id.clone(), autofit_column_width(grid, index, cell_font));
+            }
+        }
+        if !autofit_widths.is_empty() {
+            grid.autofit_pending.borrow_mut().extend(
+                autofit_widths
+                    .iter()
+                    .map(|(id, width)| (id.clone(), *width)),
+            );
+        }
+    }
     let columns = state
         .grid_state()
         .columns
@@ -1186,7 +1222,12 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
         .map(|column| {
             let numeric = is_numeric_type(&column.data_type);
             let table_column = TableColumn::new(column.id.clone(), column.name.clone())
-                .width(default_column_width(column))
+                .width(
+                    autofit_widths
+                        .get(&column.id)
+                        .copied()
+                        .unwrap_or_else(|| default_column_width(column)),
+                )
                 .min(72.0)
                 .sortable();
             if numeric {
@@ -1375,6 +1416,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
     for column in columns {
         table = table.column(column);
     }
+    let flush_pending = autofit_enabled && !state.grid_state().autofit_pending.borrow().is_empty();
     let table = table
         .horizontal_scroll(true)
         .build(state, kit)
@@ -1384,6 +1426,22 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
             state.grid_state_mut().menu_origin = (x, y);
             tx.live_only();
         })
+        .child(
+            el().key("autofit-flush")
+                .role("none")
+                .w(if flush_pending { 1.0 } else { 0.0 })
+                .h(0.0)
+                .on_layout_tx(move |state: &mut S, _, tx| {
+                    let grid = state.grid_state_mut();
+                    let pending = std::mem::take(&mut *grid.autofit_pending.borrow_mut());
+                    for (id, width) in pending.iter() {
+                        grid.table.set_column_width(id.clone(), *width);
+                    }
+                    if pending.is_empty() {
+                        tx.live_only();
+                    }
+                }),
+        )
         .on_secondary_press_local(move |state: &mut S, event, _tx| {
             if event.x < 0.0 {
                 return;
@@ -1737,6 +1795,56 @@ fn default_column_width(column: &GridColumn) -> f32 {
     } else {
         220.0
     }
+}
+
+const AUTOFIT_SAMPLE_ROWS: usize = 50;
+const AUTOFIT_TEXT_LIMIT: usize = 160;
+const AUTOFIT_MAX_WIDTH: f32 = 1200.0;
+const AUTOFIT_MIN_WIDTH: f32 = 60.0;
+const AUTOFIT_CELL_PADDING: f32 = 36.0;
+const AUTOFIT_HEADER_RESERVE: f32 = 44.0;
+const AUTOFIT_HEADER_MAX_WIDTH: f32 = 500.0;
+
+fn autofit_sample_rows(row_count: usize) -> Vec<usize> {
+    if row_count <= AUTOFIT_SAMPLE_ROWS {
+        return (0..row_count).collect();
+    }
+    let head = (AUTOFIT_SAMPLE_ROWS + 1) / 2;
+    let tail = AUTOFIT_SAMPLE_ROWS - head;
+    (0..head).chain((row_count - tail)..row_count).collect()
+}
+
+fn autofit_percentile(widths: &mut [f32], percentile: f32) -> f32 {
+    if widths.is_empty() {
+        return 0.0;
+    }
+    widths.sort_by(f32::total_cmp);
+    let index = (percentile / 100.0 * widths.len() as f32) as usize;
+    widths[index.min(widths.len() - 1)]
+}
+
+/// Width needed to show the header and the 90th-percentile rendered value of a
+/// bounded page, sampled from the head and tail of at most 50 rows.
+fn autofit_column_width(grid: &GridState, column: usize, font: rune::TextStyle) -> f32 {
+    let Some(metadata) = grid.columns.get(column) else {
+        return AUTOFIT_MIN_WIDTH;
+    };
+    let measure = |text: &str| rune::text::measure(text, &[], font, None).0;
+    let header_width = (measure(&metadata.name).max(measure(&metadata.data_type))
+        + AUTOFIT_HEADER_RESERVE)
+        .min(AUTOFIT_HEADER_MAX_WIDTH);
+    let mut value_widths = Vec::new();
+    for row in autofit_sample_rows(grid.rows.len()) {
+        let text = grid
+            .display_cell_value(row, column)
+            .unwrap_or("")
+            .chars()
+            .take(AUTOFIT_TEXT_LIMIT)
+            .collect::<String>();
+        value_widths.push(measure(&text) + AUTOFIT_CELL_PADDING);
+    }
+    let value_width = autofit_percentile(&mut value_widths, 90.0).min(AUTOFIT_MAX_WIDTH);
+    header_width.max(value_width).max(AUTOFIT_MIN_WIDTH).round()
 }
 
 fn row_identity(
@@ -3912,6 +4020,154 @@ mod tests {
             runtime.state.grid.table.column_width(&column_id),
             Some(287.0)
         );
+    }
+
+    fn long_value_page(value: &str) -> TablePageRecord {
+        let mut page = activation_page();
+        if let Some(chunks) = page.column_chunks.get_mut(1) {
+            chunks.string_values = vec![value.to_owned(), value.to_owned()];
+        }
+        page
+    }
+
+    fn double_click_column_divider(
+        runtime: &mut rune::Runtime<CellActivationState>,
+        column_id: &str,
+    ) {
+        runtime.frame(0.0);
+        let divider = runtime
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.role == "separator"
+                    && element.key.as_deref() == Some("resize")
+                    && element.path.contains(column_id)
+            })
+            .expect("column resize divider is mounted");
+        let (x, y) = (
+            divider.rect[0] + divider.rect[2] / 2.0,
+            divider.rect[1] + divider.rect[3] / 2.0,
+        );
+        for _ in 0..2 {
+            runtime.pointer_down(x, y);
+            runtime.frame(1.0 / 120.0);
+            runtime.pointer_up(x, y);
+            runtime.frame(1.0 / 120.0);
+        }
+        runtime.frame(1.0 / 120.0);
+        runtime.frame(1.0 / 120.0);
+    }
+
+    #[test]
+    fn divider_double_click_autofits_column_to_long_content() {
+        let mut state = CellActivationState {
+            grid: GridState::default(),
+            opened: Vec::new(),
+            header_sorts: Vec::new(),
+        };
+        state.grid.install_page(
+            prepare_page("db/table", &long_value_page(&"x".repeat(40)), None).unwrap(),
+        );
+        let column_id = state.grid.column_identity_at(1).unwrap().to_owned();
+        let mut runtime = rune::Runtime::new(
+            state,
+            activation_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        double_click_column_divider(&mut runtime, &column_id);
+        let width = runtime.state.grid.table.column_width(&column_id);
+        assert!(
+            width.is_some_and(|w| w > 220.0 && w <= 1200.0),
+            "long content should widen the column: {width:?}"
+        );
+    }
+
+    #[test]
+    fn divider_double_click_autofit_respects_1200_point_cap() {
+        let mut state = CellActivationState {
+            grid: GridState::default(),
+            opened: Vec::new(),
+            header_sorts: Vec::new(),
+        };
+        state.grid.install_page(
+            prepare_page("db/table", &long_value_page(&"W".repeat(400)), None).unwrap(),
+        );
+        let column_id = state.grid.column_identity_at(1).unwrap().to_owned();
+        let mut runtime = rune::Runtime::new(
+            state,
+            activation_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        double_click_column_divider(&mut runtime, &column_id);
+        assert_eq!(
+            runtime.state.grid.table.column_width(&column_id),
+            Some(1200.0)
+        );
+    }
+
+    #[test]
+    fn divider_double_click_autofit_persists_across_frames() {
+        let mut state = CellActivationState {
+            grid: GridState::default(),
+            opened: Vec::new(),
+            header_sorts: Vec::new(),
+        };
+        state.grid.install_page(
+            prepare_page("db/table", &long_value_page(&"x".repeat(40)), None).unwrap(),
+        );
+        let column_id = state.grid.column_identity_at(1).unwrap().to_owned();
+        let mut runtime = rune::Runtime::new(
+            state,
+            activation_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        double_click_column_divider(&mut runtime, &column_id);
+        let width = runtime.state.grid.table.column_width(&column_id);
+        for _ in 0..3 {
+            runtime.frame(1.0 / 120.0);
+            assert_eq!(runtime.state.grid.table.column_width(&column_id), width);
+        }
+        assert!(width.is_some_and(|w| w > 220.0 && w <= 1200.0));
+    }
+
+    #[test]
+    fn plain_header_click_opens_menu_without_autofit() {
+        let mut state = CellActivationState {
+            grid: GridState::default(),
+            opened: Vec::new(),
+            header_sorts: Vec::new(),
+        };
+        state.grid.install_page(
+            prepare_page("db/table", &long_value_page(&"x".repeat(40)), None).unwrap(),
+        );
+        let column_id = state.grid.column_identity_at(1).unwrap().to_owned();
+        let mut runtime = rune::Runtime::new(
+            state,
+            activation_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        let header = runtime
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.role == "columnheader" && element.key.as_deref() == Some(&column_id)
+            })
+            .expect("column header is mounted");
+        let (x, y) = (header.rect[0] + 40.0, header.rect[1] + header.rect[3] / 2.0);
+        runtime.pointer_down(x, y);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 120.0);
+        assert_eq!(
+            runtime.state.grid.header_menu.as_ref().map(|menu| menu.0),
+            Some(1)
+        );
+        assert!(runtime.state.grid.table.column_width(&column_id).is_none());
     }
 
     fn refresh_visual_state() -> CellActivationState {

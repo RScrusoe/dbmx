@@ -122,7 +122,9 @@ pub fn view<H: 'static>(
         } else {
             ("Pause", actions.pause)
         };
-        let b = Button::new(label).variant(ButtonVariant::Neutral);
+        let b = Button::new(label)
+            .variant(ButtonVariant::Neutral)
+            .help("Pause or resume recording database operations");
         head = head.child(if let Some(f) = action {
             b.on_press(f).build(k)
         } else {
