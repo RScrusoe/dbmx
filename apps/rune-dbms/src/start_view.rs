@@ -683,6 +683,7 @@ fn table_sidebar_empty_label(s: &State) -> String {
 fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
     let refresh = IconButton::new(&rune_theme_opencode::icons::REFRESH)
         .label("Refresh tables")
+        .help("Reload the table list for this database")
         .variant(IconButtonVariant::Ghost)
         .disabled(s.loading)
         .on_press(refresh_table_catalog)

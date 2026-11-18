@@ -90,6 +90,7 @@ pub fn view<H: CommandPaletteHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
                 "Refresh catalog"
             })
             .variant(ButtonVariant::Neutral)
+            .help("Refresh catalog")
             .disabled(host.palette_loading())
             .on_press(|host: &mut H| host.palette_refresh())
             .build(kit)

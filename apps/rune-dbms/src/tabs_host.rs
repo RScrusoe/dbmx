@@ -239,7 +239,8 @@ pub(super) fn snapshot_active(state: &mut State) {
     }
     if let Some(active_id) = active_id {
         let grid = std::mem::take(&mut state.query_grid);
-        let runtime = tabs_runtime::QueryTabRuntime::take(grid, &mut state.query_model);
+        let mut runtime = tabs_runtime::QueryTabRuntime::take(grid, &mut state.query_model);
+        runtime.capture_query_context(state);
         state.query_tab_runtime.insert(active_id, runtime);
     }
 }
@@ -250,6 +251,7 @@ pub(super) fn restore_active(state: &mut State, request_page: bool) {
     };
     super::invalidate_query_context(state);
     if let Some(runtime) = state.query_tab_runtime.remove(&tab.id) {
+        runtime.apply_query_context(state);
         state.query_grid = runtime.restore(&mut state.query_model);
     } else {
         state.query_grid = grid::GridState::default();
@@ -913,6 +915,52 @@ mod tests {
             QueryConsoleModel::default().row_limit
         );
         assert_eq!(state.query_model.row_limit, 200);
+    }
+
+    #[test]
+    fn switching_sql_tabs_preserves_the_origin_tabs_find_and_sort() {
+        let mut state = workspace(startup_session::SavedSessionTab {
+            profile_id: "second-profile".into(),
+            database_name: Some("second-db".into()),
+            table_name: Some("second-table".into()),
+        });
+        for id in ["rune-tab-1", "rune-tab-2"] {
+            let _ = state.tabs.as_mut().unwrap().select_id(id);
+            state.tabs.as_mut().unwrap().active_mut().route = "sql".into();
+        }
+        let _ = state.tabs.as_mut().unwrap().select_id("rune-tab-1");
+        state.route = Route::Sql;
+
+        state.query_find_text.replace_text("example".to_owned());
+        state.query_find_visible = true;
+        state.query_find_generation = state.query_generation;
+        state.query_local_sort = Some(TableSortInput {
+            column: "email".into(),
+            direction: TableSortDirection::Ascending,
+        });
+        state.query_local_sort_generation = state.query_generation;
+        state.query_grid.set_local_sort_enabled(true);
+
+        // Switching away captures tab 1's find/sort; the new tab starts clean.
+        select(&mut state, "rune-tab-2");
+        assert!(state.query_find_text.text.is_empty());
+        assert!(!state.query_find_visible);
+        assert!(state.query_local_sort.is_none());
+        assert!(!state.query_grid.local_sort_enabled());
+
+        // Switching back restores tab 1's find/sort, not just clears it.
+        select(&mut state, "rune-tab-1");
+        assert_eq!(state.route, Route::Sql);
+        assert_eq!(state.query_find_text.text, "example");
+        assert!(state.query_find_visible);
+        assert_eq!(
+            state
+                .query_local_sort
+                .as_ref()
+                .map(|sort| sort.column.as_str()),
+            Some("email")
+        );
+        assert!(state.query_grid.local_sort_enabled());
     }
 }
 

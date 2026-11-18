@@ -1084,6 +1084,14 @@ fn invalidate_query_context(s: &mut State) {
     s.query_model.active_token = None;
     s.query_context_key = None;
     next_generation(&mut s.query_generation);
+    // Find and page-local sort describe the result that is being left behind.
+    // Drop them so they never appear on a tab that never had them, and re-arm
+    // both fences to the new generation; otherwise typing into find is rejected
+    // as stale until a fresh query runs.
+    close_query_find(s, None);
+    s.query_local_sort = None;
+    s.query_grid.set_local_sort_enabled(false);
+    s.query_local_sort_generation = s.query_generation;
 }
 
 fn query_completion_is_current(
@@ -12904,5 +12912,156 @@ mod connection_status_tests {
         assert!(!is_connection_failure(
             "the selected rows could not be copied"
         ));
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod query_tab_isolation_tests {
+    use super::*;
+    use my_dbms_ffi::{ColumnChunk, ColumnKind, TableColumnRecord};
+
+    fn two_sql_tabs() -> State {
+        let mut state = State::default();
+        tabs_host::initialize(
+            &mut state,
+            Some(startup_session::SavedSession {
+                tabs: vec![
+                    startup_session::SavedSessionTab {
+                        profile_id: "p1".into(),
+                        database_name: Some("db_a".into()),
+                        table_name: None,
+                    },
+                    startup_session::SavedSessionTab {
+                        profile_id: "p1".into(),
+                        database_name: Some("db_b".into()),
+                        table_name: None,
+                    },
+                ],
+                active_tab_index: 0,
+            }),
+        );
+        let first = state.tabs.as_ref().unwrap().tabs()[0].id.clone();
+        let second = state.tabs.as_ref().unwrap().tabs()[1].id.clone();
+        for id in [&first, &second] {
+            let _ = state.tabs.as_mut().unwrap().select_id(id);
+            state.tabs.as_mut().unwrap().active_mut().route = "sql".into();
+        }
+        let _ = state.tabs.as_mut().unwrap().select_id(&first);
+        fixture_sql_scene(&mut state);
+        state.route = Route::Sql;
+        state
+    }
+
+    fn install_find_page(state: &mut State) {
+        let page = TablePageRecord {
+            columns: Some(vec![TableColumnRecord {
+                name: "email".into(),
+                data_type: "VARCHAR(64)".into(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            }]),
+            column_chunks: vec![ColumnChunk {
+                kind: ColumnKind::Text,
+                null_bitmap: Vec::new(),
+                int64_values: Vec::new(),
+                float64_values: Vec::new(),
+                string_values: vec![
+                    "delta@example.test".into(),
+                    "alpha@other.test".into(),
+                    "charlie@example.test".into(),
+                    "bravo@other.test".into(),
+                ],
+                binary_values: Vec::new(),
+                truncated_bitmap: Vec::new(),
+            }],
+            offset: 0,
+            page_size: 100,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 4,
+            column_count: 1,
+            schema_generation: 1,
+            effective_sort: None,
+        };
+        let prepared =
+            grid::prepare_page("query:tab-isolation", &page, None).expect("fixture page");
+        state.query_grid.install_page(prepared);
+    }
+
+    fn second_tab_id(state: &State) -> String {
+        state
+            .tabs
+            .as_ref()
+            .expect("workspace")
+            .tabs()
+            .get(1)
+            .expect("second tab")
+            .id
+            .clone()
+    }
+
+    #[test]
+    fn switching_sql_tabs_does_not_show_the_previous_tabs_find_or_sort() {
+        let mut state = two_sql_tabs();
+        install_find_page(&mut state);
+        open_query_find(&mut state);
+        state.query_find_text.replace_text("example".to_owned());
+        apply_query_find(&mut state, "example".into());
+        state.query_local_sort = Some(TableSortInput {
+            column: "email".into(),
+            direction: TableSortDirection::Ascending,
+        });
+        state.query_local_sort_generation = state.query_generation;
+        state.query_grid.set_local_sort_enabled(true);
+        assert_eq!(state.query_find_text.text, "example");
+        assert!(state.query_find_visible);
+        assert!(state.query_local_sort.is_some());
+
+        let target = second_tab_id(&state);
+        tabs_host::select(&mut state, &target);
+
+        assert_eq!(state.route, Route::Sql);
+        assert!(
+            state.query_find_text.text.is_empty(),
+            "another SQL tab must not show the previous tab's find text"
+        );
+        assert!(
+            !state.query_find_visible,
+            "a find pill open on one tab must not stay open on another"
+        );
+        assert!(
+            state.query_local_sort.is_none(),
+            "another SQL tab must not show the previous tab's page sort"
+        );
+        assert!(!state.query_grid.local_sort_enabled());
+    }
+
+    #[test]
+    fn find_generation_is_rearmed_so_typing_works_after_a_tab_switch() {
+        let mut state = two_sql_tabs();
+        install_find_page(&mut state);
+        open_query_find(&mut state);
+        state.query_find_text.replace_text("example".to_owned());
+        apply_query_find(&mut state, "example".into());
+        assert_eq!(state.query_grid.find_query(), "example");
+
+        let previous_find_generation = state.query_find_generation;
+        let target = second_tab_id(&state);
+        tabs_host::select(&mut state, &target);
+
+        assert_ne!(state.query_find_generation, previous_find_generation);
+        assert_eq!(state.query_find_generation, state.query_generation);
+        assert_eq!(state.query_local_sort_generation, state.query_generation);
+
+        apply_query_find(&mut state, "needle".into());
+        assert_eq!(
+            state.query_grid.find_query(),
+            "needle",
+            "a re-armed generation must let typing filter the new tab's results"
+        );
     }
 }

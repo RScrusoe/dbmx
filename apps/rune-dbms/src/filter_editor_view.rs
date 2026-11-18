@@ -111,6 +111,7 @@ pub fn view<H: FilterEditorHost>(
     header = header.child(
         Button::new("Add filter")
             .variant(ButtonVariant::Neutral)
+            .help("Add another filter row")
             .on_press(|h: &mut H| {
                 let cols = h.filter_columns().to_vec();
                 h.filter_editor_mut().add_row(&cols);
@@ -333,6 +334,7 @@ pub fn view<H: FilterEditorHost>(
         line = line.child(
             Button::new("Remove")
                 .variant(ButtonVariant::Ghost)
+                .help("Remove this filter row")
                 .on_press(move |h: &mut H| {
                     let cols = h.filter_columns().to_vec();
                     h.filter_editor_mut().remove_row(id, &cols);
