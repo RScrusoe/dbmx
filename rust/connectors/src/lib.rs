@@ -2228,9 +2228,9 @@ const HEURISTIC_SORT_CANDIDATES: [&str; 6] = [
 const ALLOWED_QUERY_KEYWORDS: [&str; 6] = ["select", "with", "show", "describe", "desc", "explain"];
 
 /// Statement types that change schema, data, or server state at parenthesis
-/// depth zero. Shared by the `WITH` handoff check and the `EXPLAIN` target
-/// check: `EXPLAIN ANALYZE` really runs its target, so a write there is a write
-/// and must be judged by the same set.
+/// depth zero. Shared by the `WITH` handoff check and the `EXPLAIN`/`DESCRIBE`/
+/// `DESC` target check: `ANALYZE` really runs its target, so a write there is a
+/// write and must be judged by the same set.
 const WRITE_KEYWORDS: [&str; 24] = [
     "insert",
     "update",
@@ -2377,22 +2377,39 @@ fn has_top_level_write_statement(sql: &str) -> bool {
         .any(|(word, depth)| depth == 0 && WRITE_KEYWORDS.contains(&word.as_str()))
 }
 
-/// Reports whether an `EXPLAIN [ANALYZE]` statement targets a write. Only the
-/// keyword directly after `EXPLAIN` (and the optional `ANALYZE`) decides this:
-/// write-shaped identifiers deeper in an otherwise read query must not turn
-/// that read into a write.
+/// Reports whether an `EXPLAIN`/`DESCRIBE`/`DESC [ANALYZE]` statement targets
+/// a write. `DESCRIBE` and `DESC` are exact `MySQL` synonyms of `EXPLAIN`, and
+/// `ANALYZE` really executes its target, so a write there is a write no matter
+/// which of the three leading keywords introduced it. Write-shaped identifiers
+/// deeper in an otherwise read query must not turn that read into a write.
 fn explain_analysis_writes(sql: &str) -> bool {
     let mut words = outside_quote_words(sql)
         .into_iter()
         .filter_map(|(word, depth)| (depth == 0).then_some(word));
-    if words.next().as_deref() != Some("explain") {
+    if !matches!(
+        words.next().as_deref(),
+        Some("explain" | "describe" | "desc")
+    ) {
         return false;
     }
     let mut target = words.next();
     if target.as_deref() == Some("analyze") {
         target = words.next();
     }
-    target.is_some_and(|word| WRITE_KEYWORDS.contains(&word.as_str()))
+    // `FORMAT = <format_name>` may sit between `ANALYZE` and the real target;
+    // `=` is not a word token, so skipping the clause means dropping the
+    // `format` and format-name tokens.
+    if target.as_deref() == Some("format") {
+        words.next();
+        target = words.next();
+    }
+    match target.as_deref() {
+        // `ANALYZE WITH … <stmt>` hands control to whatever statement follows
+        // the CTEs, so reuse the depth-zero `WITH` check on the full text.
+        Some("with") => has_top_level_write_statement(sql),
+        Some(word) => WRITE_KEYWORDS.contains(&word),
+        None => false,
+    }
 }
 
 /// Tokenizes `sql` into lowercase alphanumeric words and `(` / `)` markers,
@@ -4482,6 +4499,9 @@ mod tests {
             "EXPLAIN ANALYZE UPDATE t SET a = 1",
             "EXPLAIN ANALYZE DELETE FROM t",
             "EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
+            "DESCRIBE ANALYZE UPDATE t SET a = 1",
+            "DESC ANALYZE DELETE FROM t",
+            "EXPLAIN ANALYZE WITH cte AS (SELECT 1) UPDATE t SET a = 1",
         ] {
             assert!(super::query_may_write(sql), "expected write shape: {sql}");
         }
@@ -7365,6 +7385,35 @@ mod tests {
     }
 
     #[test]
+    fn read_only_profiles_reject_describe_and_desc_analyze_writes() {
+        // DESCRIBE/DESC are exact EXPLAIN synonyms and ANALYZE executes its
+        // target, so these bypass shapes are writes despite a read first word.
+        for sql in [
+            "DESCRIBE ANALYZE UPDATE t SET a = 1",
+            "DESC ANALYZE DELETE FROM t",
+            "describe analyze update t set a = 1",
+            "desc analyze delete from t",
+            "EXPLAIN ANALYZE WITH cte AS (SELECT 1) UPDATE t SET a = 1",
+            "DESCRIBE ANALYZE WITH cte AS (SELECT 1) DELETE FROM t",
+            "EXPLAIN ANALYZE FORMAT=JSON UPDATE t SET a = 1",
+        ] {
+            assert_eq!(
+                validate_query_statement(sql, AccessMode::ReadOnly),
+                Err(ConnectorError::InvalidQuery),
+                "expected read-only reject: {sql}"
+            );
+            assert!(
+                super::query_may_write(sql),
+                "expected possible write: {sql}"
+            );
+            assert!(
+                validate_query_statement(sql, AccessMode::ReadWrite).is_ok(),
+                "a read-write profile may run: {sql}"
+            );
+        }
+    }
+
+    #[test]
     fn read_only_profiles_keep_explain_reads_legal() {
         for sql in [
             "EXPLAIN SELECT * FROM t",
@@ -7372,11 +7421,18 @@ mod tests {
             "EXPLAIN FORMAT=JSON SELECT * FROM t",
             "EXPLAIN ANALYZE SELECT * FROM t WHERE note = 'update'",
             "EXPLAIN SELECT `update`, `set` FROM t",
+            "DESCRIBE ANALYZE SELECT * FROM t",
+            "DESC ANALYZE SELECT * FROM t",
+            "DESCRIBE SELECT * FROM t",
+            "DESC SELECT * FROM t",
+            "EXPLAIN ANALYZE WITH cte AS (SELECT 1) SELECT * FROM cte",
+            "DESCRIBE ANALYZE FORMAT=JSON SELECT * FROM t",
         ] {
             assert!(
                 validate_query_statement(sql, AccessMode::ReadOnly).is_ok(),
                 "expected read-only accept: {sql}"
             );
+            assert!(!super::query_may_write(sql), "expected read shape: {sql}");
         }
     }
 
