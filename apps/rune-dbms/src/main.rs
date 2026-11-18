@@ -189,6 +189,11 @@ struct State {
     grid_has_more: bool,
     grid: grid::GridState,
     query_grid: grid::GridState,
+    query_find_text: TextEdit,
+    query_find_visible: bool,
+    /// Query generation the query find pill was armed for. Edits from an older
+    /// generation must never filter a replacement result page.
+    query_find_generation: u64,
     query_inspector: Option<query::query_view::QueryInspectorModel>,
     query_inspector_filter: TextEdit,
     query_tab_runtime: std::collections::HashMap<String, tabs_runtime::QueryTabRuntime>,
@@ -523,6 +528,7 @@ impl query::query_view::QueryConsoleHost for State {
             self.query_grid.install_page(prepared);
             self.query_model.result_rows = self.query_grid.row_count();
         }
+        close_query_find(self, None);
         self.query_inspector = None;
         self.query_inspector_filter = TextEdit::default();
     }
@@ -2429,10 +2435,41 @@ fn dismiss_row_delete_modal(state: &mut State) {
     row_delete_host::cancel(state);
 }
 
+fn open_query_find(s: &mut State) {
+    s.query_find_generation = s.query_generation;
+    s.query_find_text
+        .replace_text(s.query_grid.find_query().to_owned());
+    s.query_find_visible = true;
+    s.query_find_text.focused = true;
+}
+
+fn close_query_find(s: &mut State, tx: Option<&mut Tx>) {
+    s.query_find_visible = false;
+    s.query_find_text.replace_text(String::new());
+    s.query_find_text.focused = false;
+    s.query_grid.set_find_query(String::new());
+    s.query_find_generation = s.query_generation;
+    if let Some(tx) = tx {
+        tx.blur();
+    }
+}
+
+fn apply_query_find(s: &mut State, query: String) {
+    if s.query_generation != s.query_find_generation {
+        return;
+    }
+    s.query_grid.set_find_query(query);
+}
+
 fn route_escape_with_focus(state: &mut State, tx: &mut Tx) -> bool {
     let focused = tx.focused().map(str::to_owned);
     let handled = route_escape(state, focused.as_deref());
-    if handled && focused.as_deref() == Some("browse-grid-find") {
+    if handled
+        && matches!(
+            focused.as_deref(),
+            Some("browse-grid-find" | "query-grid-find")
+        )
+    {
         tx.blur();
     }
     handled
@@ -2446,6 +2483,7 @@ fn text_input_owns_focus(s: &State, tx: &Tx) -> bool {
             "table-search"
                 | "database-search"
                 | "browse-grid-find"
+                | "query-grid-find"
                 | "filter-value"
                 | "sql-editor"
                 | "row-inspector-filter"
@@ -2456,6 +2494,7 @@ fn text_input_owns_focus(s: &State, tx: &Tx) -> bool {
         || s.table_search.focused
         || s.database_search.focused
         || s.grid_find_text.focused
+        || s.query_find_text.focused
         || s.filter_value.focused
         || s.filter_editor
             .rows
@@ -2539,10 +2578,19 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         choose_table(s, table, true);
         return true;
     }
-    if event.is_command('f') && s.route == Route::Browse && !typing_in_text_input {
-        s.grid_find_visible = true;
-        s.grid_find_text.focused = true;
-        return true;
+    if event.is_command('f') && !typing_in_text_input {
+        match s.route {
+            Route::Browse => {
+                s.grid_find_visible = true;
+                s.grid_find_text.focused = true;
+                return true;
+            }
+            Route::Sql => {
+                open_query_find(s);
+                return true;
+            }
+            _ => {}
+        }
     }
     for index in 1..=8usize {
         if event.is_command(char::from(b'0' + index as u8)) {
@@ -2597,7 +2645,10 @@ fn escape_state(state: &State, focused: Option<&str>) -> escape_routing::State {
         cell_inspector_presented: false,
         sql_completion_presented: state.route == Route::Sql
             && query::query_completion::completion_visible(state),
-        grid_find_presented: state.grid_find_visible || state.grid_find_text.focused,
+        grid_find_presented: state.grid_find_visible
+            || state.grid_find_text.focused
+            || state.query_find_visible
+            || state.query_find_text.focused,
         scratchpad_presented: state.scratchpad_open,
         row_detail_presented: state.inspector.is_some(),
         row_detail_column_filter: state.inspector_filter.text.clone(),
@@ -2643,10 +2694,14 @@ fn route_escape(state: &mut State, focused: Option<&str>) -> bool {
             true
         }
         Action::CloseGridFind => {
-            state.grid_find_visible = false;
-            state.grid_find_text.replace_text(String::new());
-            state.grid_find_text.focused = false;
-            state.grid.set_find_query(String::new());
+            if state.route == Route::Sql || (state.query_find_visible && !state.grid_find_visible) {
+                close_query_find(state, None);
+            } else {
+                state.grid_find_visible = false;
+                state.grid_find_text.replace_text(String::new());
+                state.grid_find_text.focused = false;
+                state.grid.set_find_query(String::new());
+            }
             true
         }
         Action::HideScratchpad => {
@@ -3379,6 +3434,71 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         let sort_suffix = query::query_view::query_sort_label(s.query_local_sort.as_ref())
             .filter(|_| s.query_grid.local_sort_enabled())
             .unwrap_or_default();
+        let query_find_input = TextInput::new(&s.query_find_text)
+            .placeholder("Find in results")
+            .label("Find in results")
+            .width(Some(160.0))
+            .on_edit(|s: &mut State| {
+                let query = s.query_find_text.text.clone();
+                apply_query_find(s, query);
+                &mut s.query_find_text
+            })
+            .on_key(escape_text_input)
+            .build(&k)
+            .key("query-grid-find");
+        let query_find_previous = Button::new("‹")
+            .variant(ButtonVariant::Neutral)
+            .disabled(s.query_grid.find_count() == 0)
+            .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                s.query_grid.find_previous();
+                s.query_grid.reveal_current_find(tx);
+            })
+            .build(&k)
+            .key("query-find-previous");
+        let query_find_next = Button::new("›")
+            .variant(ButtonVariant::Neutral)
+            .disabled(s.query_grid.find_count() == 0)
+            .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                s.query_grid.find_next();
+                s.query_grid.reveal_current_find(tx);
+            })
+            .build(&k)
+            .key("query-find-next");
+        let query_find_clear = Button::new("×")
+            .variant(ButtonVariant::Neutral)
+            .disabled(s.query_find_text.text.is_empty())
+            .on_press(|s: &mut State| {
+                s.query_find_text.text.clear();
+                s.query_grid.set_find_query(String::new());
+            })
+            .build(&k)
+            .key("query-find-clear");
+        let query_find_toggle = IconButton::new(&rune_theme_opencode::icons::MAGNIFYING_GLASS)
+            .variant(IconButtonVariant::Ghost)
+            .expanded(s.query_find_visible)
+            .label("Find in results")
+            .help("Find in results (⌘F)")
+            .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                if state.query_find_visible {
+                    close_query_find(state, Some(tx));
+                } else {
+                    open_query_find(state);
+                }
+            })
+            .build(&k)
+            .key("query-find-toggle");
+        let query_find_controls = row()
+            .gap(6.0)
+            .center_y()
+            .child(query_find_input)
+            .child(
+                text(s.query_grid.find_count_text())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            )
+            .child(query_find_previous)
+            .child(query_find_next)
+            .child(query_find_clear);
         let mut results = col()
             .key("sql-results")
             .w_full()
@@ -3417,19 +3537,27 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .grow(1.0)
                 .min_h(0.0),
             );
+        if s.query_find_visible {
+            results = results.child(query_find_controls);
+        }
         results = results.child(
-            row().w_full().child(
-                Button::new("Export selected…")
-                    .variant(ButtonVariant::Neutral)
-                    .disabled(s.query_grid.selected_row_indices().is_empty())
-                    .on_press(|state: &mut State| {
-                        state.export_open = true;
-                        state.export_include_headers = true;
-                        state.selected_export_error = None;
-                    })
-                    .build(&k)
-                    .key("query-export-open"),
-            ),
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    Button::new("Export selected…")
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(s.query_grid.selected_row_indices().is_empty())
+                        .on_press(|state: &mut State| {
+                            state.export_open = true;
+                            state.export_include_headers = true;
+                            state.selected_export_error = None;
+                        })
+                        .build(&k)
+                        .key("query-export-open"),
+                )
+                .child(query_find_toggle),
         );
         let results = if s.query_inspector.is_some() {
             row()
@@ -12346,5 +12474,231 @@ mod query_inspector_wiring_tests {
             rt.state.query_inspector_filter.text.is_empty(),
             "a new query result must not inherit the previous filter"
         );
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod query_find_tests {
+    use super::*;
+    use my_dbms_ffi::{ColumnChunk, ColumnKind, TableColumnRecord};
+    use rune::{Env, Key, KeyEvent, Runtime};
+
+    fn query_find_page() -> TablePageRecord {
+        TablePageRecord {
+            columns: Some(vec![TableColumnRecord {
+                name: "email".into(),
+                data_type: "VARCHAR(64)".into(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            }]),
+            column_chunks: vec![ColumnChunk {
+                kind: ColumnKind::Text,
+                null_bitmap: Vec::new(),
+                int64_values: Vec::new(),
+                float64_values: Vec::new(),
+                string_values: vec![
+                    "delta@example.test".into(),
+                    "alpha@other.test".into(),
+                    "charlie@example.test".into(),
+                    "bravo@other.test".into(),
+                ],
+                binary_values: Vec::new(),
+                truncated_bitmap: Vec::new(),
+            }],
+            offset: 0,
+            page_size: 100,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 4,
+            column_count: 1,
+            schema_generation: 1,
+            effective_sort: None,
+        }
+    }
+
+    fn install_query_find_page(state: &mut State) {
+        let prepared = grid::prepare_page("query:find-fixture", &query_find_page(), None)
+            .expect("fixture page");
+        state.query_grid.install_page(prepared);
+    }
+
+    fn query_find_scene() -> State {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        install_query_find_page(&mut state);
+        state
+    }
+
+    fn mounted(state: State) -> Runtime<State> {
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        runtime
+    }
+
+    fn press_escape(runtime: &mut Runtime<State>) {
+        runtime.key(KeyEvent {
+            key: Key::Escape,
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+    }
+
+    fn click_element(runtime: &mut Runtime<State>, key: &str) {
+        runtime.frame(0.0);
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("expected visible control {key}"))
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+    }
+
+    fn command(runtime: &mut Runtime<State>, key: char) {
+        runtime.key(KeyEvent {
+            key: Key::Command(key),
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn cmd_f_on_sql_route_opens_and_focuses_query_find() {
+        let mut runtime = mounted(query_find_scene());
+        assert!(!runtime.state.grid_find_visible);
+
+        command(&mut runtime, 'f');
+        runtime.frame(1.0 / 60.0);
+
+        assert_eq!(runtime.state.route, Route::Sql);
+        assert!(runtime.state.query_find_visible);
+        assert!(runtime.state.query_find_text.focused);
+        assert!(!runtime.state.grid_find_visible);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("query-grid-find")));
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("query-find-next")));
+    }
+
+    #[test]
+    fn cmd_f_does_not_steal_focus_from_the_sql_editor() {
+        let mut state = query_find_scene();
+        state.query_model.editor.focused = true;
+        let mut runtime = mounted(state);
+
+        command(&mut runtime, 'f');
+
+        assert!(!runtime.state.query_find_visible);
+        assert!(runtime.state.query_model.editor.focused);
+    }
+
+    #[test]
+    fn typing_in_query_find_filters_the_query_grid() {
+        let mut runtime = mounted(query_find_scene());
+        click_element(&mut runtime, "query-find-toggle");
+        click_element(&mut runtime, "query-grid-find");
+
+        for ch in "example".chars() {
+            runtime.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Default::default(),
+            });
+            runtime.frame(1.0 / 60.0);
+        }
+
+        assert_eq!(runtime.state.query_find_text.text, "example");
+        assert_eq!(runtime.state.query_grid.find_query(), "example");
+        assert_eq!(runtime.state.query_grid.find_count(), 2);
+        assert_eq!(runtime.state.query_grid.visible_row_count(), 2);
+
+        click_element(&mut runtime, "query-find-clear");
+        assert!(runtime.state.query_grid.find_query().is_empty());
+        assert_eq!(runtime.state.query_grid.visible_row_count(), 4);
+    }
+
+    #[test]
+    fn escape_closes_query_find_before_row_detail() {
+        let mut state = State::default();
+        fixture_inspector_scene(&mut state);
+        state.route = Route::Sql;
+        install_query_find_page(&mut state);
+        assert!(state.inspector.is_some());
+        let mut runtime = mounted(state);
+        command(&mut runtime, 'f');
+        for ch in "example".chars() {
+            runtime.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Default::default(),
+            });
+            runtime.frame(1.0 / 60.0);
+        }
+        assert_eq!(runtime.state.query_grid.find_count(), 2);
+
+        press_escape(&mut runtime);
+        runtime.frame(1.0 / 60.0);
+
+        assert!(!runtime.state.query_find_visible);
+        assert!(!runtime.state.query_find_text.focused);
+        assert!(runtime.state.query_find_text.text.is_empty());
+        assert!(runtime.state.query_grid.find_query().is_empty());
+        assert!(runtime.state.inspector.is_some());
+        assert!(!runtime
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("query-grid-find") && element.focused));
+    }
+
+    #[test]
+    fn stale_query_generation_rejects_a_query_find_edit() {
+        let mut state = query_find_scene();
+        open_query_find(&mut state);
+        apply_query_find(&mut state, "delta".into());
+        assert_eq!(state.query_grid.find_query(), "delta");
+
+        let generation = state.query_generation;
+        state.query_generation += 1;
+        apply_query_find(&mut state, "alpha".into());
+        assert_eq!(
+            state.query_grid.find_query(),
+            "delta",
+            "an edit armed for an older result must not filter the new one"
+        );
+        assert_eq!(state.query_generation, generation + 1);
+
+        open_query_find(&mut state);
+        apply_query_find(&mut state, "alpha".into());
+        assert_eq!(state.query_grid.find_query(), "alpha");
+
+        let page = TablePageRecord {
+            columns: None,
+            column_chunks: Vec::new(),
+            offset: 0,
+            page_size: 100,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 0,
+            column_count: 0,
+            schema_generation: 0,
+            effective_sort: None,
+        };
+        query::query_view::QueryConsoleHost::install_query_page(&mut state, page);
+        assert!(!state.query_find_visible);
+        assert!(state.query_find_text.text.is_empty());
+        assert!(state.query_grid.find_query().is_empty());
     }
 }
