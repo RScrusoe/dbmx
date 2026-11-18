@@ -2637,6 +2637,13 @@ fn escape_text_input(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> 
 }
 
 fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    let modal_open = s.cell_editor.is_some()
+        || s.row_delete_confirmation.is_some()
+        || s.profile_editor.is_some()
+        || s.database_select_open
+        || s.palette_open
+        || s.export_open
+        || s.diagnostics.confirmation.is_some();
     if table_sidebar_navigation::on_key(s, event, tx) {
         return true;
     }
@@ -2649,15 +2656,16 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
-    if event.mods.cmd
-        && event.mods.shift
-        && matches!(&event.key, rune::Key::Text(key) if key.eq_ignore_ascii_case("d"))
+    if event.mods.shift
+        && (event.is_command('d')
+            || (event.mods.cmd
+                && matches!(&event.key, rune::Key::Text(key) if key.eq_ignore_ascii_case("d"))))
     {
         open_diagnostics(s);
         diagnostics_dispatch::drain(s, tx);
         return true;
     }
-    if event.is_command('k') {
+    if event.is_command('k') && !modal_open {
         navigation_host::show_palette(s);
         return true;
     }
@@ -2666,17 +2674,17 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         navigation_host::step_table_history(s, forward);
         return true;
     }
-    if event.is_command('t') {
+    if event.is_command('t') && !modal_open {
         tabs_host::add(s);
         overview::invalidate_overview(s);
         return true;
     }
-    if event.is_command('d') {
+    if event.is_command('d') && !modal_open {
         tabs_host::duplicate(s);
         overview::invalidate_overview(s);
         return true;
     }
-    if event.is_command('w') {
+    if event.is_command('w') && !modal_open {
         let id = s
             .tabs
             .as_ref()
@@ -2686,18 +2694,11 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         overview::invalidate_overview(s);
         return true;
     }
-    let browse_refresh_modal_open = s.cell_editor.is_some()
-        || s.row_delete_confirmation.is_some()
-        || s.profile_editor.is_some()
-        || s.database_select_open
-        || s.palette_open
-        || s.export_open
-        || s.diagnostics.confirmation.is_some();
     let typing_in_text_input = text_input_owns_focus(s, tx);
     if event.is_command('r')
         && s.route == Route::Browse
         && s.table.is_some()
-        && !browse_refresh_modal_open
+        && !modal_open
         && !typing_in_text_input
     {
         let table = s.table.clone().unwrap_or_default();
@@ -2719,7 +2720,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     for index in 1..=8usize {
-        if event.is_command(char::from(b'0' + index as u8)) {
+        if event.is_command(char::from(b'0' + index as u8)) && !modal_open {
             if let Some(id) = s
                 .tabs
                 .as_ref()
@@ -2732,7 +2733,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
-    if event.mods.ctrl && matches!(event.key, rune::Key::Tab) {
+    if event.mods.ctrl && matches!(event.key, rune::Key::Tab) && !modal_open {
         tabs_host::switch_by_cycle(s, !event.mods.shift);
         overview::invalidate_overview(s);
         return true;
@@ -2777,11 +2778,13 @@ fn escape_state(state: &State, focused: Option<&str>) -> escape_routing::State {
             || state.grid_find_text.focused
             || state.query_find_visible
             || state.query_find_text.focused,
+        scratchpad_clear_confirmation_open: state.scratchpad_ui.clear_confirmation_open,
         scratchpad_presented: state.scratchpad_open,
         row_detail_presented: state.inspector.is_some(),
         row_detail_column_filter: state.inspector_filter.text.clone(),
         table_search_text: state.table_search.text.clone(),
-        table_search_focused: state.table_search.focused || focused == Some("table-search"),
+        table_search_focused: state.table_search.focused
+            || matches!(focused, Some("table-search" | "table-sidebar-list")),
     }
 }
 
@@ -2830,6 +2833,10 @@ fn route_escape(state: &mut State, focused: Option<&str>) -> bool {
                 state.grid_find_text.focused = false;
                 state.grid.set_find_query(String::new());
             }
+            true
+        }
+        Action::CancelScratchpadClear => {
+            state.scratchpad_ui.clear_confirmation_open = false;
             true
         }
         Action::HideScratchpad => {
@@ -4534,7 +4541,8 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                                 .min_w(0.0)
                                 .wrap_anywhere()
                         }))
-                        .child(close),
+                        .child(close)
+                        .modal(true, |state: &mut State| state.export_open = false),
                 ),
         );
     }
@@ -8730,6 +8738,81 @@ mod tests {
         runtime.update(|state, _| state.palette_open = false);
         command(&mut runtime, 'r');
         assert!(runtime.state.page_generation > before);
+    }
+
+    #[test]
+    fn shortcut_command_w_is_ignored_while_cell_editor_is_open() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.cell_editor = Some(cell_editor_view::CellEditorModel::new(
+            None,
+            cell_editor::CellValue::Text("draft".into()),
+            false,
+            true,
+        ));
+        let before = tabs_host::active_tab_id(&state);
+        let count_before = state.tabs.as_ref().unwrap().tabs().len();
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+
+        command(&mut runtime, 'w');
+
+        assert_eq!(tabs_host::active_tab_id(&runtime.state), before);
+        assert_eq!(
+            runtime.state.tabs.as_ref().unwrap().tabs().len(),
+            count_before
+        );
+    }
+
+    #[test]
+    fn shortcut_command_shift_d_opens_diagnostics_for_command_key_form() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        let mut mods = KeyEvent {
+            key: Key::Text("d".into()),
+            mods: Default::default(),
+        }
+        .mods;
+        mods.cmd = true;
+        mods.shift = true;
+        let count_before = runtime.state.tabs.as_ref().unwrap().tabs().len();
+
+        runtime.key(KeyEvent {
+            key: Key::Command('d'),
+            mods,
+        });
+        runtime.frame(1.0 / 60.0);
+
+        assert_eq!(runtime.state.route, Route::Diagnostics);
+        assert_eq!(
+            runtime.state.tabs.as_ref().unwrap().tabs().len(),
+            count_before
+        );
+    }
+
+    #[test]
+    fn escape_cancels_scratchpad_clear_confirmation_before_hiding_panel() {
+        let mut state = State::default();
+        state.scratchpad_open = true;
+        state.scratchpad_ui.clear_confirmation_open = true;
+        assert!(route_escape(&mut state, None));
+        assert!(!state.scratchpad_ui.clear_confirmation_open);
+        assert!(state.scratchpad_open);
+        assert!(route_escape(&mut state, None));
+        assert!(!state.scratchpad_open);
+    }
+
+    #[test]
+    fn table_sidebar_list_focus_routes_escape_like_table_search() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.table_search.replace_text("invoice");
+        assert!(route_escape(&mut state, Some("table-sidebar-list")));
+        assert!(state.table_search.text.is_empty());
     }
 
     #[test]

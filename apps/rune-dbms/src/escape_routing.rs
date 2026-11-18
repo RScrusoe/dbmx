@@ -12,6 +12,7 @@ pub enum Layer {
     CellInspector,
     SqlCompletion,
     GridFind,
+    ScratchpadClearConfirmation,
     Scratchpad,
     RowDetail,
     TableSearch,
@@ -27,6 +28,7 @@ pub enum Action {
     DismissCellInspector,
     DismissSqlCompletion,
     CloseGridFind,
+    CancelScratchpadClear,
     HideScratchpad,
     ClearRowDetailColumnFilter,
     CloseRowDetail,
@@ -44,6 +46,7 @@ pub struct State {
     pub cell_inspector_presented: bool,
     pub sql_completion_presented: bool,
     pub grid_find_presented: bool,
+    pub scratchpad_clear_confirmation_open: bool,
     pub scratchpad_presented: bool,
     pub row_detail_presented: bool,
     pub row_detail_column_filter: String,
@@ -61,6 +64,10 @@ impl State {
             (Layer::CellInspector, self.cell_inspector_presented),
             (Layer::SqlCompletion, self.sql_completion_presented),
             (Layer::GridFind, self.grid_find_presented),
+            (
+                Layer::ScratchpadClearConfirmation,
+                self.scratchpad_clear_confirmation_open,
+            ),
             (Layer::Scratchpad, self.scratchpad_presented),
             (Layer::RowDetail, self.row_detail_presented),
             (Layer::TableSearch, self.table_search_focused),
@@ -81,6 +88,7 @@ impl State {
             Some(Layer::CellInspector) => Action::DismissCellInspector,
             Some(Layer::SqlCompletion) => Action::DismissSqlCompletion,
             Some(Layer::GridFind) => Action::CloseGridFind,
+            Some(Layer::ScratchpadClearConfirmation) => Action::CancelScratchpadClear,
             Some(Layer::Scratchpad) => Action::HideScratchpad,
             Some(Layer::RowDetail) if !self.row_detail_column_filter.is_empty() => {
                 Action::ClearRowDetailColumnFilter
@@ -176,6 +184,30 @@ mod tests {
             ..State::default()
         };
         assert_eq!(typed_search.resolve(), Action::ClearTableSearch);
+    }
+
+    #[test]
+    fn scratchpad_clear_confirmation_owns_escape_before_the_panel() {
+        let state = State {
+            scratchpad_presented: true,
+            scratchpad_clear_confirmation_open: true,
+            row_detail_presented: true,
+            ..State::default()
+        };
+        assert_eq!(
+            state.topmost_layer(),
+            Some(Layer::ScratchpadClearConfirmation)
+        );
+        assert_eq!(state.resolve(), Action::CancelScratchpadClear);
+        let without_confirmation = State {
+            scratchpad_presented: true,
+            ..State::default()
+        };
+        assert_eq!(
+            without_confirmation.topmost_layer(),
+            Some(Layer::Scratchpad)
+        );
+        assert_eq!(without_confirmation.resolve(), Action::HideScratchpad);
     }
 
     #[test]

@@ -14,12 +14,16 @@ pub(super) struct PendingHistoryNavigation {
 }
 
 /// The Swift commands are Control-minus and Control-plus. Keep them out of
-/// text inputs and modal editors; the browse grid remains a valid focus target.
+/// text inputs and modal editors; the browse grid and table sidebar list remain
+/// valid navigation focus targets.
 pub(super) fn history_shortcut(event: &rune::KeyEvent, focused: Option<&str>) -> bool {
     if !event.mods.ctrl || event.mods.cmd {
         return false;
     }
-    if !matches!(focused, None | Some("browse-grid")) {
+    if !matches!(
+        focused,
+        None | Some("browse-grid") | Some("table-sidebar-list")
+    ) {
         return false;
     }
     matches!(&event.key, rune::Key::Text(key) if key == "-" || key == "+")
@@ -212,6 +216,14 @@ mod history_shortcut_tests {
         assert!(history_shortcut(
             &event("+", true, false),
             Some("browse-grid")
+        ));
+        assert!(history_shortcut(
+            &event("-", true, false),
+            Some("table-sidebar-list")
+        ));
+        assert!(history_shortcut(
+            &event("+", true, false),
+            Some("table-sidebar-list")
         ));
         assert!(!history_shortcut(
             &event("-", true, false),
