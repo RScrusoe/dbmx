@@ -120,6 +120,13 @@ pub fn format_grid_snapshot_with_column_modes(
             row.iter()
                 .enumerate()
                 .map(|(column, raw)| match raw {
+                    None if snapshot
+                        .data_types
+                        .get(column)
+                        .is_some_and(|data_type| is_timestamp_type(data_type)) =>
+                    {
+                        "—".to_owned()
+                    }
                     None => "NULL".to_owned(),
                     Some(raw) => {
                         let rendered = snapshot
@@ -213,5 +220,22 @@ mod tests {
         assert_eq!(retained[0][0], "2024-01-02 03:04:05");
         assert_eq!(retained[0][1], "2024-01-02T03:04:05Z");
         assert_eq!(source.rows[0][0].as_deref(), Some("2024-01-02 03:04:05"));
+    }
+
+    #[test]
+    fn null_timestamp_cells_render_em_dash_while_other_columns_stay_null() {
+        let source = crate::grid::TimestampSourceSnapshot {
+            table_key: "profile:tenant:events".into(),
+            data_types: vec!["datetime".into(), "int".into()],
+            rows: vec![vec![None, None]],
+            truncated: vec![vec![false, false]],
+        };
+        let projected = format_grid_snapshot_with_column_modes(
+            &source,
+            &[TimestampDisplayMode::Raw, TimestampDisplayMode::Raw],
+            0,
+        );
+        assert_eq!(projected[0][0], "—");
+        assert_eq!(projected[0][1], "NULL");
     }
 }

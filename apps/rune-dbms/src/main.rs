@@ -175,6 +175,7 @@ struct State {
     filter_editor: filter_editor::FilterEditorModel,
     filter_editor_key: Option<String>,
     grid_find_text: TextEdit,
+    grid_find_visible: bool,
     filter_column: Option<String>,
     browse: browse::BrowseState,
     /// Request that produced the currently installed browse page. Filter drafts
@@ -2327,9 +2328,46 @@ fn dismiss_row_delete_modal(state: &mut State) {
     row_delete_host::cancel(state);
 }
 
+fn route_escape_with_focus(state: &mut State, tx: &mut Tx) -> bool {
+    let focused = tx.focused().map(str::to_owned);
+    let handled = route_escape(state, focused.as_deref());
+    if handled && focused.as_deref() == Some("browse-grid-find") {
+        tx.blur();
+    }
+    handled
+}
+
+fn text_input_owns_focus(s: &State, tx: &Tx) -> bool {
+    let focused_key = tx.focused();
+    let key_is_text_input = focused_key.is_some_and(|key| {
+        matches!(
+            key,
+            "table-search"
+                | "database-search"
+                | "browse-grid-find"
+                | "filter-value"
+                | "sql-editor"
+                | "row-inspector-filter"
+                | "query-inspector-filter"
+        ) || key.starts_with("filter-value-")
+    });
+    key_is_text_input
+        || s.table_search.focused
+        || s.database_search.focused
+        || s.grid_find_text.focused
+        || s.filter_value.focused
+        || s.filter_editor
+            .rows
+            .iter()
+            .any(|row| row.value_edit.focused || row.second_value_edit.focused)
+        || s.query_model.editor.focused
+        || s.query_inspector_filter.focused
+        || s.inspector_filter.focused
+}
+
 fn escape_text_input(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if matches!(event.key, rune::Key::Escape) && !event.mods.cmd && !event.mods.alt {
-        route_escape(state, tx.focused())
+        route_escape_with_focus(state, tx)
     } else {
         false
     }
@@ -2344,7 +2382,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if !event.mods.cmd && !event.mods.alt && matches!(event.key, rune::Key::Escape) {
-        if route_escape(s, tx.focused()) {
+        if route_escape_with_focus(s, tx) {
             return true;
         }
     }
@@ -2389,16 +2427,19 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         || s.palette_open
         || s.export_open
         || s.diagnostics.confirmation.is_some();
+    let typing_in_text_input = text_input_owns_focus(s, tx);
     if event.is_command('r')
         && s.route == Route::Browse
         && s.table.is_some()
         && !browse_refresh_modal_open
+        && !typing_in_text_input
     {
         let table = s.table.clone().unwrap_or_default();
         choose_table(s, table, true);
         return true;
     }
-    if event.is_command('f') && s.route == Route::Browse {
+    if event.is_command('f') && s.route == Route::Browse && !typing_in_text_input {
+        s.grid_find_visible = true;
         s.grid_find_text.focused = true;
         return true;
     }
@@ -2455,7 +2496,7 @@ fn escape_state(state: &State, focused: Option<&str>) -> escape_routing::State {
         cell_inspector_presented: false,
         sql_completion_presented: state.route == Route::Sql
             && query::query_completion::completion_visible(state),
-        grid_find_presented: !state.grid_find_text.text.is_empty(),
+        grid_find_presented: state.grid_find_visible || state.grid_find_text.focused,
         scratchpad_presented: state.scratchpad_open,
         row_detail_presented: state.inspector.is_some(),
         row_detail_column_filter: state.inspector_filter.text.clone(),
@@ -2501,7 +2542,9 @@ fn route_escape(state: &mut State, focused: Option<&str>) -> bool {
             true
         }
         Action::CloseGridFind => {
+            state.grid_find_visible = false;
             state.grid_find_text.replace_text(String::new());
+            state.grid_find_text.focused = false;
             state.grid.set_find_query(String::new());
             true
         }
@@ -8000,6 +8043,53 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_command_f_while_table_search_focused_does_not_steal_focus() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        click_element(&mut runtime, "table-search");
+        assert!(runtime.state.table_search.focused);
+
+        command(&mut runtime, 'f');
+
+        assert!(runtime.state.table_search.focused);
+        assert!(!runtime.state.grid_find_text.focused);
+        assert!(!runtime.state.grid_find_visible);
+    }
+
+    #[test]
+    fn shortcut_command_r_while_filter_draft_focused_does_not_refresh() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("command-r-filter-draft"));
+        let before = state.page_generation;
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        click_element(&mut runtime, "filter-value");
+        assert!(
+            runtime
+                .state
+                .filter_editor
+                .rows
+                .iter()
+                .any(|row| row.value_edit.focused)
+                || runtime.state.filter_value.focused
+                || runtime.elements().iter().any(|element| element.focused
+                    && element
+                        .key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("filter-value")))
+        );
+
+        command(&mut runtime, 'r');
+
+        assert_eq!(runtime.state.page_generation, before);
+    }
+
+    #[test]
     fn shortcut_command_digits_select_nth_tab_and_ignore_nine() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
@@ -11178,6 +11268,46 @@ mod escape_routing_runtime_tests {
         assert!(runtime.state.inspector.is_some());
         press_escape(&mut runtime);
         assert!(runtime.state.inspector.is_none());
+    }
+
+    #[test]
+    fn mounted_empty_focused_find_escape_closes_find_not_row_detail() {
+        let mut state = State::default();
+        fixture_inspector_scene(&mut state);
+        assert!(state.inspector.is_some());
+        let mut runtime = mounted(state);
+        click(&mut runtime, "browse-grid-find");
+        assert!(runtime.state.grid_find_text.focused);
+        assert!(runtime.state.grid_find_text.text.is_empty());
+
+        press_escape(&mut runtime);
+
+        assert!(!runtime.state.grid_find_visible);
+        assert!(runtime.state.grid_find_text.text.is_empty());
+        assert!(runtime.state.inspector.is_some());
+    }
+
+    #[test]
+    fn mounted_command_f_then_escape_clears_find_focus() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut runtime = mounted(state);
+        runtime.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.grid_find_visible);
+        assert!(runtime.state.grid_find_text.focused);
+
+        press_escape(&mut runtime);
+
+        assert!(!runtime.state.grid_find_visible);
+        assert!(!runtime.state.grid_find_text.focused);
+        assert!(!runtime
+            .elements()
+            .iter()
+            .any(|element| element.label.as_deref() == Some("Find on page") && element.focused));
     }
 
     #[test]

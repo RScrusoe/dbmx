@@ -246,7 +246,12 @@ pub fn accept_selected<H: CompletionHost>(host: &mut H) {
 
 /// Handles completion keys before Rune's native text editing. Returns true
 /// only when the popup consumes the event, preserving ordinary arrows/Return.
+/// While an IME composition is active, all keys belong to the input method's
+/// candidate picker, so the popup yields them to the editor instead.
 pub fn handle_key<H: CompletionHost>(host: &mut H, event: &KeyEvent) -> bool {
+    if host.query_model().editor.preedit.is_some() {
+        return false;
+    }
     let manual = event.mods.ctrl && matches!(&event.key, Key::Text(s) if s == " ");
     if manual {
         let state = host.completion_state_mut();
@@ -523,6 +528,28 @@ mod tests {
         host.model.completion.visible = true;
         assert!(handle_key(&mut host, &KeyEvent::from(Key::Escape)));
         assert!(!host.model.completion.visible);
+    }
+
+    #[test]
+    fn composing_ime_keeps_popup_keys_from_being_consumed() {
+        let mut host = FakeHost::default();
+        host.model.editor = TextEdit::new("SELECT us");
+        host.model.editor.preedit = Some(("あ".into(), Some((3, 3))));
+        host.model.completion.items = vec![suggestion("users"), suggestion("usage")];
+        host.model.completion.visible = true;
+        host.model.completion.explicit_selection = true;
+
+        for key in [Key::Up, Key::Down, Key::Enter, Key::Tab] {
+            assert!(!handle_key(&mut host, &KeyEvent::from(key)));
+        }
+        assert_eq!(host.model.editor.text, "SELECT us");
+        assert!(host.model.completion.visible);
+        assert_eq!(host.model.completion.selected_index, 0);
+        assert!(host.model.completion.explicit_selection);
+
+        host.model.editor.preedit = None;
+        assert!(handle_key(&mut host, &KeyEvent::from(Key::Down)));
+        assert_eq!(host.model.completion.selected_index, 1);
     }
 
     #[test]

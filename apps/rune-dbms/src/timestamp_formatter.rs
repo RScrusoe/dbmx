@@ -553,21 +553,17 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 }
 
 fn format_canonical(instant: Instant) -> String {
-    let local = instant.seconds;
-    let (y, m, d) = civil_from_days(local.div_euclid(SECONDS_PER_DAY));
-    let sod = local.rem_euclid(SECONDS_PER_DAY);
-    let mut out = format!(
+    // Swift's canonical filter string is second precision; fractional seconds
+    // are parsed but deliberately omitted to preserve that contract.
+    let seconds = instant.seconds;
+    let (y, m, d) = civil_from_days(seconds.div_euclid(SECONDS_PER_DAY));
+    let sod = seconds.rem_euclid(SECONDS_PER_DAY);
+    format!(
         "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
         sod / 3600,
         sod / 60 % 60,
         sod % 60
-    );
-    if instant.nanoseconds != 0 {
-        let frac = format!("{:09}", instant.nanoseconds);
-        out.push('.');
-        out.push_str(frac.trim_end_matches('0'));
-    }
-    out
+    )
 }
 
 fn split_explicit_offset(input: &str) -> Option<(&str, i32)> {
@@ -845,6 +841,15 @@ mod tests {
         assert_eq!(
             canonical_filter_value("2026-08-21T10:30:00", TimestampKind::DateTime, Some(&ny)),
             "2026-08-21 14:30:00"
+        );
+        assert_eq!(
+            canonical_filter_value(
+                "2026-08-21 10:30:00.123456",
+                TimestampKind::DateTime,
+                Some(&ny)
+            ),
+            "2026-08-21 14:30:00",
+            "canonical filter text is second precision; fractions are dropped"
         );
         assert_eq!(
             canonical_filter_value("2026-08-21T10:30:00-04:00", TimestampKind::DateTime, None),

@@ -1,26 +1,23 @@
 //! State adapter between the reusable filter editor and the browse worker.
 use crate::{filter_editor::FilterEditorEffect, filter_editor_view::FilterEditorHost, State};
-use crate::{settings::TimestampDisplayMode, timestamp_formatter as formatter, timestamp_host};
+use crate::{timestamp_formatter as formatter, timestamp_host};
 use my_dbms_ffi::TableColumnRecord;
 
+/// Datetime filter input is always canonicalized for the executed predicate;
+/// display mode only affects how stored values are rendered.
 fn canonicalize_with_zone(
     value: &str,
     kind: formatter::TimestampKind,
-    mode: TimestampDisplayMode,
     zone: Option<&formatter::TimeZoneRules>,
 ) -> String {
-    if mode == TimestampDisplayMode::Local {
-        // Date-only predicates have no wall-clock component to reinterpret.
-        if value.len() == 10
-            && value.as_bytes().get(4) == Some(&b'-')
-            && value.as_bytes().get(7) == Some(&b'-')
-        {
-            return value.to_owned();
-        }
-        formatter::canonical_filter_value(value, kind, zone)
-    } else {
-        value.to_owned()
+    // Date-only predicates have no wall-clock component to reinterpret.
+    if value.len() == 10
+        && value.as_bytes().get(4) == Some(&b'-')
+        && value.as_bytes().get(7) == Some(&b'-')
+    {
+        return value.to_owned();
     }
+    formatter::canonical_filter_value(value, kind, zone)
 }
 
 fn convert_current_value(
@@ -46,12 +43,7 @@ fn convert_current_value(
     let Some(kind) = formatter::TimestampKind::from_mysql_type(&metadata.data_type) else {
         return value.to_owned();
     };
-    let mode = state
-        .timestamp_overrides
-        .get(&crate::timestamp_controls_host::key(&identity, column))
-        .copied()
-        .unwrap_or(state.settings.settings.default_timestamp_mode);
-    canonicalize_with_zone(value, kind, mode, zone)
+    canonicalize_with_zone(value, kind, zone)
 }
 
 impl FilterEditorHost for State {
@@ -132,6 +124,7 @@ impl FilterEditorHost for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::TimestampDisplayMode;
 
     fn zone() -> formatter::TimeZoneRules {
         formatter::TimeZoneRules::from_tzif(
@@ -141,36 +134,16 @@ mod tests {
     }
 
     #[test]
-    fn apply_canonicalizes_both_between_values_only_in_local_mode() {
+    fn apply_canonicalizes_both_between_values() {
         let ny = zone();
         for (endpoint, expected) in [
             ("2026-08-21 10:30:00", "2026-08-21 14:30:00"),
             ("2026-08-21 11:45:00", "2026-08-21 15:45:00"),
         ] {
             assert_eq!(
-                canonicalize_with_zone(
-                    endpoint,
-                    formatter::TimestampKind::DateTime,
-                    TimestampDisplayMode::Local,
-                    Some(&ny)
-                ),
+                canonicalize_with_zone(endpoint, formatter::TimestampKind::DateTime, Some(&ny)),
                 expected
             );
-            for mode in [
-                TimestampDisplayMode::Raw,
-                TimestampDisplayMode::Utc,
-                TimestampDisplayMode::Relative,
-            ] {
-                assert_eq!(
-                    canonicalize_with_zone(
-                        endpoint,
-                        formatter::TimestampKind::DateTime,
-                        mode,
-                        Some(&ny)
-                    ),
-                    endpoint
-                );
-            }
         }
     }
 
@@ -179,12 +152,7 @@ mod tests {
         let ny = zone();
         for input in ["2026-08-21", "2026-08-21T10:30:00-04:00", "not a date"] {
             assert_eq!(
-                canonicalize_with_zone(
-                    input,
-                    formatter::TimestampKind::DateTime,
-                    TimestampDisplayMode::Local,
-                    Some(&ny)
-                ),
+                canonicalize_with_zone(input, formatter::TimestampKind::DateTime, Some(&ny)),
                 input
             );
         }
@@ -192,7 +160,6 @@ mod tests {
             canonicalize_with_zone(
                 "2026-08-21 10:30:00",
                 formatter::TimestampKind::DateTime,
-                TimestampDisplayMode::Local,
                 None
             ),
             "2026-08-21 10:30:00"
@@ -212,28 +179,29 @@ mod tests {
             .name;
         let input = "2026-08-21 10:30:00";
         let canonical = "2026-08-21 14:30:00";
-        state.settings.settings.default_timestamp_mode = TimestampDisplayMode::Local;
+        assert_eq!(
+            state.settings.settings.default_timestamp_mode,
+            TimestampDisplayMode::Relative
+        );
         assert_eq!(
             convert_current_value(&state, &column, input, Some(&ny)),
-            canonical
+            canonical,
+            "the default Relative mode still canonicalizes datetime predicates"
         );
         let identity = crate::timestamp_identity(&state).unwrap();
         let key = crate::timestamp_controls_host::key(&identity, &column);
-        state
-            .timestamp_overrides
-            .insert(key.clone(), TimestampDisplayMode::Raw);
-        assert_eq!(
-            convert_current_value(&state, &column, input, Some(&ny)),
-            input
-        );
-        state.settings.settings.default_timestamp_mode = TimestampDisplayMode::Utc;
-        state
-            .timestamp_overrides
-            .insert(key, TimestampDisplayMode::Local);
-        assert_eq!(
-            convert_current_value(&state, &column, input, Some(&ny)),
-            canonical
-        );
+        for mode in [
+            TimestampDisplayMode::Raw,
+            TimestampDisplayMode::Local,
+            TimestampDisplayMode::Utc,
+        ] {
+            state.timestamp_overrides.insert(key.clone(), mode);
+            assert_eq!(
+                convert_current_value(&state, &column, input, Some(&ny)),
+                canonical,
+                "mode {mode:?} still canonicalizes datetime predicates"
+            );
+        }
         state.database = Some("different_database".into());
         assert_eq!(
             convert_current_value(&state, &column, input, Some(&ny)),
@@ -272,7 +240,6 @@ mod tests {
         let ny = zone();
         let mut state = crate::State::default();
         crate::fixture_grid_scene(&mut state);
-        state.settings.settings.default_timestamp_mode = TimestampDisplayMode::Local;
         let columns = state.grid.column_metadata();
         let column = columns
             .iter()

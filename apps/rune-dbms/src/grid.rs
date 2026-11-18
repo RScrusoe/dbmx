@@ -1087,6 +1087,7 @@ pub fn prepare_page_with_timestamps(
                 .iter()
                 .enumerate()
                 .map(|(column, (raw, truncated))| match raw {
+                    None if is_timestamp_type(&columns[column].data_type) => "—".to_owned(),
                     None => "NULL".to_owned(),
                     Some(value) => {
                         let rendered = timestamp_renderer.render(value, &columns[column].data_type);
@@ -2222,6 +2223,35 @@ mod tests {
         grid.install_page(raw);
         assert_eq!(grid.display_cell_value(0, 0), Some("2024-01-02 03:04:05"));
         assert_eq!(grid.raw_cell_value(0, 0), Some("2024-01-02 03:04:05"));
+    }
+
+    #[test]
+    fn null_timestamp_cell_renders_em_dash_while_other_nulls_stay_null() {
+        let mut datetime_page = text_page(&[None], &[], 0);
+        datetime_page.columns.as_mut().unwrap()[0].data_type = "datetime".into();
+        let prepared = prepare_page_with_timestamps(
+            "profile/db/events",
+            &datetime_page,
+            None,
+            crate::settings::TimestampDisplayMode::Raw,
+            0,
+        )
+        .unwrap();
+        assert_eq!(prepared.rows[0].values[0], "—");
+        assert_eq!(prepared.rows[0].raw_values[0], None);
+
+        let mut int_page = text_page(&[None], &[], 0);
+        int_page.columns.as_mut().unwrap()[0].data_type = "int".into();
+        let prepared = prepare_page_with_timestamps(
+            "profile/db/events",
+            &int_page,
+            None,
+            crate::settings::TimestampDisplayMode::Raw,
+            0,
+        )
+        .unwrap();
+        assert_eq!(prepared.rows[0].values[0], "NULL");
+        assert_eq!(prepared.rows[0].raw_values[0], None);
     }
 
     #[test]
