@@ -307,9 +307,9 @@ pub fn view<H: 'static>(
     let detail = if let Some(e) = selected {
         detail_view(model, e, k, actions)
     } else {
-        col().grow(1.0).min_w(0.0).h_full().gap(8.0).padding(22.0)
+        col().grow(1.0).min_w(0.0).w_full().h_full().center().gap(8.0).padding(22.0)
         .child(text("Select an operation").font(TextStyle::new(18.0,600.0)).color(k.c.text_base))
-        .child(text("Choose a timeline entry to inspect SQL, parameters, total duration, cache, and errors.").color(k.c.text_muted).wrap_anywhere())
+        .child(text("Choose a timeline entry to inspect SQL, parameters, total duration, cache, and errors.").font(k.ty.small).color(k.c.text_muted).wrap_anywhere())
     };
     split = split.child(detail);
     root.child(split)
@@ -417,6 +417,11 @@ fn metric_strip(m: &Model, k: &rune_kit::Kit) -> El {
             format!("{} dropped events", x.dropped),
         ),
     ];
+    let status_tint = if x.errors > 0 {
+        k.c.danger.fg
+    } else {
+        k.c.success.fg
+    };
     let mut strip = row()
         .w_full()
         .gap(8.0)
@@ -424,6 +429,11 @@ fn metric_strip(m: &Model, k: &rune_kit::Kit) -> El {
         .scroll_x()
         .scroll_edge_fade(12.0);
     for (title, value, sub) in cards {
+        let (value_color, sub_color) = match title {
+            "Health" => (status_tint, k.c.text_muted),
+            "Outcomes" => (k.c.text_base, status_tint),
+            _ => (k.c.text_base, k.c.text_muted),
+        };
         strip = strip.child(
             col()
                 .min_w(150.0)
@@ -432,13 +442,8 @@ fn metric_strip(m: &Model, k: &rune_kit::Kit) -> El {
                 .border(1.0, k.c.border_muted)
                 .clip_rounded(6.0)
                 .child(text(title).font(k.ty.small).color(k.c.text_muted))
-                .child(text(value).font(k.ty.body).color(k.c.text_base))
-                .child(
-                    text(sub)
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .wrap_anywhere(),
-                ),
+                .child(text(value).font(k.ty.body).color(value_color))
+                .child(text(sub).font(k.ty.small).color(sub_color).wrap_anywhere()),
         );
     }
     strip
@@ -689,6 +694,36 @@ mod tests {
             after[0] >= 0.0 && after[0] + after[2] <= 900.0,
             "final metric not fully visible: {after:?}"
         );
+    }
+
+    #[test]
+    fn health_and_outcomes_cards_signal_error_status() {
+        use rune::{Cx, Env, Runtime};
+        fn render(model: &Model, cx: &mut Cx<Model>) -> El {
+            metric_strip(model, &rune_theme_opencode::kit(cx.system_dark()))
+        }
+        let kit = rune_theme_opencode::kit(false);
+        let color_of = |rt: &Runtime<Model>, label: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.text.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("missing metric label {label}"))
+                .text_color
+                .expect("metric label has a color")
+        };
+        let mut healthy = Model::default();
+        healthy.metrics.errors = 0;
+        let mut rt = Runtime::new(healthy, render, (1280.0, 100.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert_eq!(color_of(&rt, "0 failures"), kit.c.success.fg);
+        assert_eq!(color_of(&rt, "0 failed · 0 timed out"), kit.c.success.fg);
+
+        let mut failing = Model::default();
+        failing.metrics.errors = 3;
+        let mut rt = Runtime::new(failing, render, (1280.0, 100.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert_eq!(color_of(&rt, "3 failures"), kit.c.danger.fg);
+        assert_eq!(color_of(&rt, "3 failed · 0 timed out"), kit.c.danger.fg);
     }
 
     #[test]

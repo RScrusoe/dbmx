@@ -4,6 +4,7 @@ use rune::{Key, KeyEvent, Tx};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Recent table ownership follows the Swift `recentTablesByContext` model:
 /// three table names per profile/database, with a hard cap on retained contexts.
@@ -152,9 +153,21 @@ impl Writer {
         }
     }
     fn flush(&self) {
+        // Shutdown can spare only ~2s for a save before terminating (see Swift's
+        // applicationShouldTerminate), so stop waiting instead of hanging forever.
+        const DEADLINE: Duration = Duration::from_secs(2);
+        let deadline = Instant::now() + DEADLINE;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while state.running {
-            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next, _timed_out) = self
+                .idle
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
         }
     }
 }
@@ -191,6 +204,31 @@ pub(super) fn record_visit(state: &mut State, profile: &str, database: &str, tab
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn shutdown_flush_gives_up_when_worker_never_signals() {
+        let writer = Arc::new(Writer::default());
+        // The worker blocks forever on a channel nobody releases, so it never
+        // reaches notify_all(). flush() must still return near the 2s deadline.
+        let (_keep_alive, never_released) = mpsc::channel::<()>();
+        writer.schedule(Box::new(move || {
+            let _ = never_released.recv();
+        }));
+        let started = Instant::now();
+        writer.flush();
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_secs(2),
+            "flush should wait for the save window, waited {:?}",
+            waited
+        );
+        assert!(
+            waited < Duration::from_secs(5),
+            "flush must give up instead of hanging forever, waited {:?}",
+            waited
+        );
+    }
 
     #[test]
     fn context_recents_survive_other_database_churn_and_stay_bounded() {

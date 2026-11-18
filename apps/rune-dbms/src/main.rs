@@ -297,7 +297,6 @@ struct State {
     quick_connect_generation: u64,
     pending_recent_visit: Option<(String, String, String)>,
     saved_session: Option<startup_session::SavedSession>,
-    active_saved_tab_index: usize,
     startup_generation: u64,
     tabs: Option<tabs::TabWorkspace>,
     pending_history_navigation: Option<navigation_host::PendingHistoryNavigation>,
@@ -1518,6 +1517,13 @@ fn initial_state() -> State {
     state
 }
 
+fn apply_startup_accent(state: &mut State, startup_generation: u64, accent: Option<&str>) {
+    if state.startup_generation != startup_generation {
+        return;
+    }
+    state.settings.initialize_accent(accent);
+}
+
 fn start(handle: rune::AppHandle<State>, startup_generation: u64, recent_revision: u64) {
     std::thread::spawn(move || {
         // Filter Apply only reads cached rules; filesystem access belongs here.
@@ -1529,7 +1535,9 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64, recent_revisio
                 settings_view::appearance::NativeAccentPreferenceStore::default(),
             );
             let accent = preferences.stored_hex();
-            handle.update(move |state, _| state.settings.initialize_accent(accent.as_deref()));
+            handle.update(move |state, _| {
+                apply_startup_accent(state, startup_generation, accent.as_deref())
+            });
         }
         let result = engine::open_default_state().map(|(engine, profiles)| {
             let quick_connects = engine.recent_quick_connects();
@@ -1623,10 +1631,6 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64, recent_revisio
                     // The mounted context strip now owns restored navigation;
                     // avoid rendering the older, non-interactive saved-tab row.
                     state.saved_session = None;
-                    state.active_saved_tab_index = state
-                        .saved_session
-                        .as_ref()
-                        .map_or(0, |session| session.active_tab_index);
                     state.error = None;
                     state.loading = false;
                     if state.route == Route::Settings {
@@ -5705,11 +5709,26 @@ fn main() {
         start(app.handle(), 1, 0);
     }
     app.run();
-    settings_save_host::flush_settings_save();
-    #[cfg(target_os = "macos")]
-    settings_view::appearance::flush_native_accent();
-    tabs_host::flush_session_save();
-    table_sidebar_navigation::flush();
+    flush_on_shutdown();
+}
+
+/// Flush every shutdown writer at once so the total quit budget stays near a
+/// single ~2s window instead of summing each writer's own deadline. Each writer
+/// keeps its own deadline internally as a fallback.
+fn flush_on_shutdown() {
+    std::thread::scope(|scope| {
+        let settings = scope.spawn(settings_save_host::flush_settings_save);
+        #[cfg(target_os = "macos")]
+        let accent = scope.spawn(settings_view::appearance::flush_native_accent);
+        let tabs = scope.spawn(tabs_host::flush_session_save);
+        let sidebar = scope.spawn(table_sidebar_navigation::flush);
+
+        let _ = settings.join();
+        #[cfg(target_os = "macos")]
+        let _ = accent.join();
+        let _ = tabs.join();
+        let _ = sidebar.join();
+    });
 }
 
 fn shell_poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
@@ -5898,6 +5917,20 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("id", "3"), ("event", "invoice.created")]
         );
+    }
+
+    #[test]
+    fn startup_accent_ignores_stale_generation() {
+        let mut state = State::default();
+        let generation = state.startup_generation;
+        state.settings.initialize_accent(Some("#B63D70"));
+        let user_accent = state.settings.accent_applied.clone();
+
+        apply_startup_accent(&mut state, generation.wrapping_add(1), Some("#00FF00"));
+        assert_eq!(state.settings.accent_applied, user_accent);
+
+        apply_startup_accent(&mut state, generation, Some("#00FF00"));
+        assert_eq!(state.settings.accent_applied.as_deref(), Some("#00FF00"));
     }
 
     #[test]

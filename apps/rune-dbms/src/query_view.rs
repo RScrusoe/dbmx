@@ -34,6 +34,7 @@ mod sql_gutter;
 mod sql_highlighter;
 
 const ROW_LIMITS: [u32; 5] = [25, 50, 100, 200, MAX_QUERY_ROWS];
+const IDLE_PROMPT: &str = "Write a query and press Command-Return";
 
 /// SQL results are a read-only snapshot: a header action may reorder the
 /// installed page in memory or clear that order, but must never re-run SQL to
@@ -76,6 +77,10 @@ fn previous_run_hint(model: &QueryConsoleModel) -> Option<&'static str> {
     (!model.last_run_sql.is_empty() && model.editor.text.is_empty()).then_some("previous run")
 }
 
+fn idle_prompt(model: &QueryConsoleModel, running: bool) -> bool {
+    !running && model.error.is_none() && model.message == IDLE_PROMPT
+}
+
 /// State a host embeds in its Rune application state. Keep this value alive
 /// while switching destinations to preserve the user's draft and caret.
 pub struct QueryConsoleModel {
@@ -100,7 +105,7 @@ impl Default for QueryConsoleModel {
             row_limit: 200,
             last_run_sql: String::new(),
             controller: QueryConsoleController::new(),
-            message: "Write a query and press Command-Return".into(),
+            message: IDLE_PROMPT.into(),
             error: None,
             result_rows: 0,
             has_more: false,
@@ -221,27 +226,40 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
             format!("{} · {access}", context.database)
         })
         .unwrap_or_else(|| "Choose a profile and database".into());
-    let status = row()
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(
-            text(if running {
-                "◌"
-            } else if model.error.is_some() {
-                "!"
-            } else {
-                "●"
-            })
-            .font(TextStyle::new(12.0, 650.0))
-            .color(if running { t.text_accent } else { status_color }),
-        )
-        .child(
-            text(model.error.as_deref().unwrap_or(&model.message))
-                .font(TextStyle::new(12.0, 430.0))
-                .color(status_color)
-                .w_full(),
-        );
+    let status = if idle_prompt(model, running) {
+        row()
+            .key("query-idle-prompt")
+            .w_full()
+            .center()
+            .py(6.0)
+            .child(
+                text(IDLE_PROMPT)
+                    .font(TextStyle::new(14.0, 430.0))
+                    .color(t.text_muted),
+            )
+    } else {
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(
+                text(if running {
+                    "◌"
+                } else if model.error.is_some() {
+                    "!"
+                } else {
+                    "●"
+                })
+                .font(TextStyle::new(12.0, 650.0))
+                .color(if running { t.text_accent } else { status_color }),
+            )
+            .child(
+                text(model.error.as_deref().unwrap_or(&model.message))
+                    .font(TextStyle::new(12.0, 430.0))
+                    .color(status_color)
+                    .w_full(),
+            )
+    };
 
     let completion_position = match (
         cx.caret("sql-editor"),
@@ -1193,6 +1211,19 @@ mod tests {
     #[test]
     fn default_row_limit_matches_swift_console() {
         assert_eq!(QueryConsoleModel::default().row_limit, 200);
+    }
+
+    #[test]
+    fn idle_prompt_hides_for_running_error_and_completion_messages() {
+        let mut model = QueryConsoleModel::default();
+        assert_eq!(model.message, IDLE_PROMPT);
+        assert!(idle_prompt(&model, false));
+        assert!(!idle_prompt(&model, true));
+        model.error = Some("boom".into());
+        assert!(!idle_prompt(&model, false));
+        model.error = None;
+        model.message = "Running query…".into();
+        assert!(!idle_prompt(&model, false));
     }
 
     #[test]

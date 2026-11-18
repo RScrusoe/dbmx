@@ -950,7 +950,7 @@ impl StartColors {
             content: brand.base,
             raised: brand.surface,
             border: brand.rule,
-            hover: brand.surface,
+            hover: brand.rule.alpha(0.5),
             pressed: brand.rule,
             text: brand.text,
             muted: kit.c.text_muted,
@@ -1018,6 +1018,22 @@ mod tests {
         assert_eq!(columns_for_pane_width(500.0), 1);
         assert_eq!(columns_for_pane_width(640.0), 2);
         assert_eq!(columns_for_pane_width(1020.0), 3);
+    }
+
+    #[test]
+    fn recent_card_hover_is_distinct_from_resting_and_pressed_states() {
+        for dark in [false, true] {
+            let kit = rune_theme_opencode::kit(dark);
+            let colors = StartColors::new(&kit);
+            assert_ne!(
+                colors.hover, colors.raised,
+                "hover must not match the card's resting fill (dark={dark})"
+            );
+            assert_ne!(
+                colors.hover, colors.pressed,
+                "hover must not match the pressed fill (dark={dark})"
+            );
+        }
     }
 
     #[test]
