@@ -23,33 +23,51 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let sidebar_max = cx
         .layout_with("start-shell", |rect| sidebar_max_width(rect[2]))
         .unwrap_or(420.0);
+    let chevron = || text("›").font(k.ty.small).color(k.c.text_muted);
     let mut context_controls = row()
         .key("start-context-controls")
         .h_full()
         .center_y()
-        .gap(10.0)
+        .gap(6.0)
         .child(icon(&rune_theme_opencode::icons::SERVER, 15.0).color(k.c.icon_muted));
     if let Some(profile) = s
         .profiles
         .iter()
         .find(|p| Some(&p.id) == s.profile.as_ref())
     {
-        context_controls = context_controls.child(
-            text(profile.name.clone())
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .truncate()
-                .max_w(150.0),
+        let access_label = if profile.access_mode == ProfileAccessMode::ReadOnly {
+            "Read only"
+        } else {
+            "Read/write"
+        };
+        let table_help = format!(
+            "Cluster: {}\nDatabase: {}\nTable: {}\nAccess: {access_label}",
+            profile.name,
+            s.database.as_deref().unwrap_or("—"),
+            s.table.as_deref().unwrap_or("—"),
         );
         context_controls = context_controls
             .child(
-                IconButton::new(&rune_theme_opencode::icons::EDIT)
-                    .label("Edit connection")
-                    .variant(IconButtonVariant::Ghost)
-                    .on_press(open_edit_profile)
-                    .build(k)
-                    .key("connection-edit"),
+                row()
+                    .center_y()
+                    .gap(4.0)
+                    .child(
+                        text(profile.name.clone())
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .truncate()
+                            .max_w(150.0),
+                    )
+                    .child(
+                        IconButton::new(&rune_theme_opencode::icons::EDIT)
+                            .label("Edit connection")
+                            .variant(IconButtonVariant::Ghost)
+                            .on_press(open_edit_profile)
+                            .build(k)
+                            .key("connection-edit"),
+                    ),
             )
+            .child(chevron())
             .child(
                 Button::new(s.database.as_deref().unwrap_or(if s.loading {
                     "Loading databases…"
@@ -64,7 +82,21 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                     s.database_chooser_highlight = s.database.clone();
                 })
                 .build(k)
+                .fill(k.alpha(k.c.bg_accent, 0.12))
+                .radius(6.0)
                 .key("database-select-trigger"),
+            )
+            .child(chevron())
+            .child(
+                text(s.table.as_deref().unwrap_or("Table"))
+                    .role("heading")
+                    .level(1)
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .max_w(180.0)
+                    .help(table_help)
+                    .key("browse-table-heading"),
             );
     } else {
         context_controls = context_controls.child(

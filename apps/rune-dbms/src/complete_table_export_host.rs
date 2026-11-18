@@ -109,6 +109,7 @@ pub struct HostState {
     cancel: Option<Arc<AtomicBool>>,
     error: Option<&'static str>,
     pending_destination: Option<PathBuf>,
+    destination: Option<PathBuf>,
 }
 
 impl Default for HostState {
@@ -122,6 +123,7 @@ impl Default for HostState {
             cancel: None,
             error: None,
             pending_destination: None,
+            destination: None,
         }
     }
 }
@@ -163,6 +165,7 @@ impl HostState {
         self.phase = Phase::Idle;
         self.error = None;
         self.pending_destination = None;
+        self.destination = None;
     }
     fn token(&self) -> Token {
         Token {
@@ -212,6 +215,7 @@ impl HostState {
             self.phase = Phase::AwaitingLargeTableConfirmation { estimate };
             None
         } else {
+            self.destination = Some(path.clone());
             Some((token, path))
         }
     }
@@ -220,6 +224,7 @@ impl HostState {
             return None;
         }
         let path = self.pending_destination.take()?;
+        self.destination = Some(path.clone());
         self.phase = Phase::ChoosingDestination;
         Some((self.token(), path))
     }
@@ -233,6 +238,7 @@ impl HostState {
             self.phase = Phase::Idle;
             self.error = None;
             self.pending_destination = None;
+            self.destination = None;
         }
     }
     pub fn destination_cancelled(&mut self, token: Token) {
@@ -240,12 +246,14 @@ impl HostState {
             self.phase = Phase::Idle;
             self.generation = self.generation.wrapping_add(1);
             self.pending_destination = None;
+            self.destination = None;
         }
     }
     pub fn destination_failed(&mut self, token: Token) {
         if self.current(token) && self.phase == Phase::ChoosingDestination {
             self.phase = Phase::Failed;
             self.error = Some("The save dialog could not be opened. Try again.");
+            self.destination = None;
         }
     }
     pub fn begin_worker(&mut self, token: Token) -> Option<Arc<AtomicBool>> {
@@ -274,6 +282,7 @@ impl HostState {
         self.phase = Phase::Idle;
         self.error = None;
         self.pending_destination = None;
+        self.destination = None;
     }
     pub fn progress(&mut self, token: Token, rows: usize) {
         if self.current(token) && matches!(self.phase, Phase::Running { .. }) {
@@ -288,10 +297,14 @@ impl HostState {
         self.pending_destination = None;
         match result {
             Ok(rows) => self.phase = Phase::Complete { rows },
-            Err(CompleteTableExportError::Cancelled) => self.phase = Phase::Idle,
+            Err(CompleteTableExportError::Cancelled) => {
+                self.phase = Phase::Idle;
+                self.destination = None;
+            }
             Err(error) => {
                 self.phase = Phase::Failed;
                 self.error = Some(redacted_error(&error));
+                self.destination = None;
             }
         }
     }
@@ -314,6 +327,14 @@ fn redacted_error(error: &CompleteTableExportError) -> &'static str {
         }
         _ => "The table could not be exported. Try again.",
     }
+}
+
+fn destination_filename(state: &HostState) -> Option<&str> {
+    state
+        .destination
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
 }
 
 /// The shell provides native Save dialog presentation and worker dispatch.
@@ -447,10 +468,12 @@ pub fn section<H: Host>(host: &H, _: &mut Cx<H>, kit: &Kit, actions: Actions<H>)
             });
         }
         Phase::Complete { rows } => {
+            let filename = destination_filename(state).unwrap_or("export file");
             body = body.child(
                 text(format!(
-                    "Export complete · {} rows",
-                    grouped_count(*rows as u64)
+                    "Exported {} rows to {}.",
+                    grouped_count(*rows as u64),
+                    filename
                 ))
                 .color(kit.c.success.fg),
             );
@@ -462,6 +485,11 @@ pub fn section<H: Host>(host: &H, _: &mut Cx<H>, kit: &Kit, actions: Actions<H>)
             });
         }
         Phase::Failed => {
+            body = body.child(
+                text("Export failed")
+                    .font(TextStyle::new(15.0, 620.0))
+                    .color(kit.c.danger.fg),
+            );
             body = body.child(
                 text(state.error.unwrap_or("The table could not be exported."))
                     .key("complete-export-error")
@@ -944,6 +972,11 @@ mod tests {
         for size in [(900.0, 620.0), (1280.0, 800.0)] {
             let mut complete_host = runtime_host(None);
             let token = complete_host.state.request().unwrap();
+            let (_, destination) = complete_host
+                .state
+                .destination_selected(token, PathBuf::from("/tmp/orders.csv"))
+                .unwrap();
+            assert_eq!(destination, PathBuf::from("/tmp/orders.csv"));
             assert!(complete_host.state.begin_worker(token).is_some());
             complete_host.state.finish(token, Ok(42));
             let mut complete_rt =
@@ -953,7 +986,7 @@ mod tests {
                 element
                     .text
                     .as_deref()
-                    .is_some_and(|text| text.contains("Export complete · 42 rows"))
+                    .is_some_and(|text| text.contains("Exported 42 rows to orders.csv."))
             }));
             click(&mut complete_rt, "complete-export-again");
             assert_eq!(complete_rt.state.state.phase(), &Phase::Idle);
@@ -972,6 +1005,7 @@ mod tests {
                 .filter_map(|element| element.text.as_deref())
                 .collect::<Vec<_>>()
                 .join(" ");
+            assert!(visible.contains("Export failed"));
             assert!(visible.contains("The table could not be read."));
             assert!(!visible.contains("profile"));
             assert!(!visible.contains("tenant"));

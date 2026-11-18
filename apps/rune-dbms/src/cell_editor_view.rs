@@ -705,9 +705,13 @@ pub fn update_completed<H: CellEditorHost>(host: &mut H, result: CellUpdateResul
     };
     match controller.accept_update(result) {
         Ok(()) => {
+            let column = model
+                .target
+                .as_ref()
+                .map_or("column", |target| target.target_column.as_str());
             model.confirmation = None;
             model.saving = false;
-            model.message = "Cell updated".into();
+            model.message = format!("Updated {column}.");
             model.error = None;
             model.closed = true;
         }
@@ -2809,5 +2813,30 @@ mod tests {
             update_host.model.error.as_deref(),
             Some(CellEditorError::ApiFailure.message())
         );
+    }
+
+    #[test]
+    fn successful_update_reports_the_edited_column_in_status() {
+        let mut host = Host {
+            model: CellEditorModel::new(
+                Some(target(ProfileAccessMode::ReadWrite)),
+                CellValue::Text("old".into()),
+                false,
+                false,
+            ),
+        };
+        host.model.editor.text = "new".into();
+        let preview = host.model.begin_preview().unwrap();
+        preview_completed(
+            &mut host,
+            CellEditorController::run_preview(&SuccessApi, preview),
+        );
+        let request = host.model.begin_confirm().unwrap();
+        update_completed(
+            &mut host,
+            CellEditorController::run_confirmed_update(&SuccessApi, request),
+        );
+        assert_eq!(host.model.message, "Updated body.");
+        assert!(host.model.closed);
     }
 }

@@ -208,6 +208,9 @@ struct State {
     inspector_filter: TextEdit,
     grid_key: Option<String>,
     status: String,
+    /// Secondary line paired with the status; rendered only while its matching
+    /// title is current so a stale detail can never outlive its confirmation.
+    status_detail: Option<String>,
     /// One-shot status shown when the next page load finishes. Used by
     /// destructive writes so "Deleted N rows" is not overwritten by the
     /// refresh they trigger.
@@ -681,6 +684,14 @@ const SLOW_LOAD_ESCAPE_SECS: u64 = 3;
 /// relative age, and the cadence used to refresh that relative label.
 const FRESHNESS_JUST_NOW_SECS: u64 = 10;
 const FRESHNESS_RELATIVE_STEP_SECS: u64 = 60;
+
+/// Fixed copy for a failed export write. Deliberately omits the underlying
+/// `io::Error` so an absolute path or server detail can never reach the UI.
+const EXPORT_WRITE_FAILURE_MESSAGE: &str =
+    "Could not write export file. The selected rows could not be exported.";
+const CURRENT_VIEW_SQL_COPY_TITLE: &str = "Current-view SQL copied";
+const CURRENT_VIEW_SQL_COPY_DETAIL: &str =
+    "Copied the SQL for the current table view to the clipboard.";
 
 fn freshness_label_for(age: Duration) -> String {
     let secs = age.as_secs();
@@ -1818,6 +1829,7 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
         s.browse_refresh.complete_current();
         return;
     };
+    clear_local_sort(s);
     browse_refresh_host::reconcile_count_context(s);
     let generation = next_generation(&mut s.page_generation);
     let tab_id = s
@@ -2003,14 +2015,7 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                 navigation_host::page_installed(s, &tab_id, &profile, &database, &table);
                 let same_table = s.grid_key.as_deref() == Some(key.as_str());
                 install_grid_page(&mut s.grid, &key, same_table, prepared, has_primary_key);
-                s.grid.set_local_sort_enabled(s.browse.local_sort_enabled);
-                if let Some(local_sort) = &s.browse.local_sort {
-                    let direction = match local_sort.direction {
-                        TableSortDirection::Ascending => SortDir::Ascending,
-                        TableSortDirection::Descending => SortDir::Descending,
-                    };
-                    schedule_local_sort(s, &local_sort.column.clone(), direction);
-                }
+                clear_local_sort(s);
                 if let Some((page, compared_to, visible)) = prepared_diff {
                     install_browse_diff_prepared(
                         s,
@@ -2201,10 +2206,7 @@ fn header_menu_sort(
 ) {
     match scope {
         grid::HeaderSortScope::Database => {
-            s.browse.local_sort_enabled = false;
-            s.browse.local_sort = None;
-            next_generation(&mut s.local_sort_generation);
-            s.grid.set_local_sort_enabled(false);
+            clear_local_sort(s);
             request_table_sort(s, column, direction, tx);
         }
         grid::HeaderSortScope::CurrentPage => {
@@ -2221,10 +2223,7 @@ fn header_menu_sort(
 
 fn clear_table_sort(s: &mut State) {
     if s.browse.local_sort.is_some() {
-        s.browse.local_sort = None;
-        s.browse.local_sort_enabled = false;
-        s.grid.set_local_sort_enabled(false);
-        next_generation(&mut s.local_sort_generation);
+        clear_local_sort(s);
         if let (Some(profile), Some(database), Some(table)) = (&s.profile, &s.database, &s.table) {
             let key = tabs_host::contextual_ui_key(s, profile, database, table);
             clear_browse_diff(s, &key);
@@ -2236,13 +2235,20 @@ fn clear_table_sort(s: &mut State) {
     }
     if s.browse.sort.is_some() {
         s.browse.sort = None;
-        s.browse.local_sort = None;
-        s.browse.local_sort_enabled = false;
         s.browse.offset = 0;
-        s.grid.set_local_sort_enabled(false);
-        next_generation(&mut s.local_sort_generation);
+        clear_local_sort(s);
         request_table_page(s, false, None);
     }
+}
+
+/// A fresh server page replaces the sorted rows, so any page-local order is
+/// stale. Drop the descriptor and the flag together and invalidate in-flight
+/// sort workers before the replacement page is displayed.
+fn clear_local_sort(s: &mut State) {
+    s.browse.local_sort = None;
+    s.browse.local_sort_enabled = false;
+    next_generation(&mut s.local_sort_generation);
+    s.grid.set_local_sort_enabled(false);
 }
 
 fn schedule_local_sort(s: &mut State, column: &str, direction: SortDir) {
@@ -3362,24 +3368,6 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .min_w(0.0)
             .min_h(0.0)
             .gap(0.0);
-        let active_profile = s
-            .profile
-            .as_deref()
-            .and_then(|id| s.profiles.iter().find(|profile| profile.id == id));
-        let access_label = active_profile
-            .map(|profile| {
-                if profile.access_mode == ProfileAccessMode::ReadOnly {
-                    "Read only"
-                } else {
-                    "Read/write"
-                }
-            })
-            .unwrap_or("No connection");
-        let table_title = s.table.as_deref().unwrap_or("Table");
-        let table_help = format!(
-            "Table: {table_title}\nDatabase: {}\nAccess: {access_label}",
-            s.database.as_deref().unwrap_or("—")
-        );
         let browse_status = s
             .grid
             .local_sort_error()
@@ -3387,16 +3375,6 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .unwrap_or(&s.status)
             .to_owned();
         let browse_status_is_error = s.error.is_some();
-        let heading = row().center_y().gap(10.0).child(
-            text(table_title)
-                .role("heading")
-                .level(1)
-                .font(TextStyle::new(18.0, 650.0))
-                .truncate()
-                .color(k.c.text_base)
-                .max_w(180.0)
-                .help(table_help),
-        );
         let refresh_table = s.table.clone();
         let page_refresh = IconButton::new(&rune_theme_opencode::icons::REFRESH)
             .variant(IconButtonVariant::Ghost)
@@ -3418,37 +3396,6 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .on_press(stop_page_load)
             .build(&k)
             .key("browse-stop-loading");
-        let local_sort = Button::new(if s.grid.local_sort_enabled() {
-            "Sort: On page"
-        } else {
-            "Sort: Database"
-        })
-        .variant(ButtonVariant::Neutral)
-        .on_press(|state: &mut State| {
-            let enabled = !state.grid.local_sort_enabled();
-            state.grid.set_local_sort_enabled(enabled);
-            state.browse.local_sort_enabled = enabled;
-            if !enabled {
-                state.browse.local_sort = None;
-            }
-            next_generation(&mut state.local_sort_generation);
-            if let (Some(profile), Some(database), Some(table)) =
-                (&state.profile, &state.database, &state.table)
-            {
-                let key = tabs_host::contextual_ui_key(state, profile, database, table);
-                clear_browse_diff(state, &key);
-            } else {
-                state.grid.reset_diff();
-            }
-        })
-        .build(&k)
-        .key("browse-sort-scope");
-        let clear_sort = Button::new("Clear sort")
-            .variant(ButtonVariant::Neutral)
-            .disabled(s.browse.local_sort.is_none() && s.browse.sort.is_none())
-            .on_press(clear_table_sort)
-            .build(&k)
-            .key("browse-clear-sort");
         let page_sizes = ["25", "50", "100", "200"];
         let current_size = s.browse.page_size_value().to_string();
         let size_select = Select::new("page-size", &page_sizes)
@@ -3530,6 +3477,41 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             })
             .build(&k)
             .key("browse-find-clear");
+        let find_toggle = IconButton::new(&rune_theme_opencode::icons::MAGNIFYING_GLASS)
+            .variant(IconButtonVariant::Ghost)
+            .expanded(s.grid_find_visible)
+            .label("Find in page")
+            .help("Find in page (⌘F)")
+            .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                if state.grid_find_visible {
+                    state.grid_find_visible = false;
+                    state.grid_find_text.replace_text(String::new());
+                    state.grid_find_text.focused = false;
+                    state.grid.set_find_query(String::new());
+                    tx.blur();
+                } else {
+                    state.grid_find_visible = true;
+                    state.grid_find_text.focused = true;
+                }
+            })
+            .build(&k)
+            .key("browse-find-toggle");
+        let find_controls = if s.grid_find_visible {
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(find_input)
+                .child(
+                    text(s.grid.find_count_text())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                )
+                .child(find_previous)
+                .child(find_next)
+                .child(clear_find)
+        } else {
+            rune::el()
+        };
         let find_toolbar = row()
             .key("browse-find-toolbar")
             .w_full()
@@ -3539,7 +3521,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .scroll_edge_fade(12.0)
             .gap(6.0)
             .center_y()
-            .child(heading.key("browse-table-heading"))
+            .child(find_toggle)
             .child(if s.loading {
                 text("Loading…")
                     .key("browse-loading-indicator")
@@ -3548,19 +3530,9 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             } else {
                 rune::el()
             })
-            .child(find_input)
-            .child(
-                text(s.grid.find_count_text())
-                    .font(k.ty.small)
-                    .color(k.c.text_muted),
-            )
-            .child(find_previous)
-            .child(find_next)
-            .child(clear_find)
+            .child(find_controls)
             .child(page_refresh)
             .child(page_stop)
-            .child(local_sort)
-            .child(clear_sort)
             .child(
                 text(if s.loading {
                     String::new()
@@ -3796,6 +3768,19 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         } else {
             el()
         };
+        let status_detail_segment = if s.status == CURRENT_VIEW_SQL_COPY_TITLE {
+            s.status_detail
+                .as_deref()
+                .map(|detail| {
+                    text(detail.to_owned())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .key("browse-status-detail")
+                })
+                .unwrap_or_else(el)
+        } else {
+            el()
+        };
         let footer = row()
             .key("browse-status-footer")
             .w_full()
@@ -3828,7 +3813,8 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .child(selection_segment)
             .child(filter_segment)
             .child(sort_segment)
-            .child(freshness_segment);
+            .child(freshness_segment)
+            .child(status_detail_segment);
         content = content.child(footer);
     } else if let Some(table) = s.table.as_deref() {
         let slow_load = s.loading && s.table_load_elapsed_secs >= SLOW_LOAD_ESCAPE_SECS;
@@ -4366,7 +4352,8 @@ fn finish_current_view_sql_copy(
     match result {
         Ok(sql) => {
             tx.copy(sql);
-            state.status = "Current-view SQL copied".into();
+            state.status = CURRENT_VIEW_SQL_COPY_TITLE.into();
+            state.status_detail = Some(CURRENT_VIEW_SQL_COPY_DETAIL.into());
             state.export_open = false;
         }
         Err(message) => set_current_view_sql_error(state, from_export, message),
@@ -4488,10 +4475,9 @@ fn save_selected_export(
                         state.status = "Selected rows exported".into();
                         state.export_open = false;
                     }
-                    Err(error) if current => set_selected_export_error(
-                        state,
-                        format!("Could not write export file: {error}"),
-                    ),
+                    Err(_) if current => {
+                        set_selected_export_error(state, EXPORT_WRITE_FAILURE_MESSAGE.into())
+                    }
                     _ => {}
                 },
                 Ok(None) => {}
@@ -4553,9 +4539,9 @@ fn save_selected_export(
                                             state.status = "Selected rows exported".into();
                                             state.export_open = false;
                                         }
-                                        Err(error) => set_selected_export_error(
+                                        Err(_) => set_selected_export_error(
                                             state,
-                                            format!("Could not write export file: {error}"),
+                                            EXPORT_WRITE_FAILURE_MESSAGE.into(),
                                         ),
                                     }
                                 }
@@ -5717,8 +5703,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mydbms-rune-shell-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (width, height) in [(900u32, 620u32), (1280, 800)] {
+            let mut state = browse_controls_one_filter();
+            state.grid_find_visible = true;
             let mut runtime = Runtime::new(
-                browse_controls_one_filter(),
+                state,
                 view,
                 (width as f32, height as f32),
                 Env::new(true, 1.0),
@@ -5735,18 +5723,26 @@ mod tests {
                     .rect
             };
             let toolbar = rect("browse-find-toolbar");
+            let context_toolbar = rect("start-context-toolbar");
             let heading = rect("browse-table-heading");
             let filter = rect("browse-filter-editor");
             let grid = rect("browse-grid");
             assert_eq!(toolbar[3], 36.0, "toolbar must remain a single row");
-            assert!(heading[1] >= toolbar[1] && heading[1] + heading[3] <= toolbar[1] + toolbar[3]);
+            assert!(
+                heading[1] >= context_toolbar[1]
+                    && heading[1] + heading[3] <= context_toolbar[1] + context_toolbar[3],
+                "table heading belongs to the context breadcrumb: {heading:?} / {context_toolbar:?}"
+            );
+            assert!(
+                heading[1] + heading[3] <= toolbar[1] + 1.0,
+                "table heading sits above the browse toolbar: {heading:?} / {toolbar:?}"
+            );
             for key in [
+                "browse-find-toggle",
                 "browse-grid-find",
                 "browse-find-previous",
                 "browse-find-next",
                 "browse-find-clear",
-                "browse-sort-scope",
-                "browse-clear-sort",
             ] {
                 let control = rect(key);
                 assert!(
@@ -5764,8 +5760,7 @@ mod tests {
             assert!(grid[1] >= filter[1] + filter[3]);
             for key in [
                 "browse-grid",
-                "browse-sort-scope",
-                "browse-clear-sort",
+                "browse-find-toggle",
                 "browse-grid-find",
                 "browse-page-refresh",
                 "browse-stop-loading",
@@ -5779,10 +5774,7 @@ mod tests {
                     .iter()
                     .find(|e| e.key.as_deref() == Some(key))
                     .unwrap_or_else(|| panic!("missing {key}"));
-                let horizontal_toolbar_control = matches!(
-                    key,
-                    "browse-sort-scope" | "browse-clear-sort" | "browse-grid-find"
-                );
+                let horizontal_toolbar_control = matches!(key, "browse-grid-find");
                 assert!(
                     e.rect[0] >= 0.0
                         && e.rect[1] >= 0.0
@@ -5845,33 +5837,6 @@ mod tests {
                 args,
             );
             assert!(png.exists());
-            if width == 900 {
-                for _ in 0..12 {
-                    let clear_sort = runtime
-                        .elements()
-                        .into_iter()
-                        .find(|element| element.key.as_deref() == Some("browse-clear-sort"))
-                        .expect("Clear sort remains mounted in the scrollable toolbar");
-                    if clear_sort.visible[2] > 0.0 {
-                        break;
-                    }
-                    runtime.wheel(
-                        toolbar[0] + toolbar[2] / 2.0,
-                        toolbar[1] + toolbar[3] / 2.0,
-                        -180.0,
-                    );
-                    runtime.frame(1.0 / 60.0);
-                }
-                let clear_sort = runtime
-                    .elements()
-                    .into_iter()
-                    .find(|element| element.key.as_deref() == Some("browse-clear-sort"))
-                    .expect("Clear sort remains mounted in the scrollable toolbar");
-                assert!(
-                    clear_sort.visible[2] > 0.0,
-                    "horizontal scrolling reaches Clear sort at 900x620: {clear_sort:?}"
-                );
-            }
         }
     }
 
@@ -9200,6 +9165,7 @@ mod tests {
         let source_row = state.grid.row_identity_at(1).unwrap().to_owned();
         state.inspector = grid::inspector::inspect_row(&state.grid, 0);
         let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
+        click_element(&mut runtime, "browse-find-toggle");
         click_element(&mut runtime, "browse-grid-find");
         type_into(&mut runtime, "payment");
         assert_eq!(runtime.state.grid_find_text.text, "payment");
@@ -9312,6 +9278,7 @@ mod tests {
         runtime.on_key = Some(copy_shortcut);
         let clipboard = rune::clipboard::memory();
         runtime.use_clipboard(&clipboard);
+        click_element(&mut runtime, "browse-find-toggle");
         click_element(&mut runtime, "browse-grid-find");
         type_into(&mut runtime, "payment");
         assert_eq!(runtime.state.grid.visible_row_count(), 4);
@@ -9378,7 +9345,7 @@ mod tests {
         let selected_csv = runtime.state.grid.selected_rows_csv().unwrap();
         assert!(selected_csv.contains("1002,payment.authorized"));
 
-        click_element(&mut runtime, "browse-clear-sort");
+        clear_table_sort(&mut runtime.state);
         assert!(!runtime.state.grid.local_sort_enabled());
         assert!(runtime.state.browse.local_sort.is_none());
         assert_eq!(runtime.state.browse.sort, server_sort);
@@ -9401,6 +9368,111 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(visible_matches, restored_matches);
+    }
+
+    #[test]
+    fn page_local_sort_is_cleared_when_next_page_is_requested() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("clear-local-sort-next-page"));
+        header_menu_sort(
+            &mut state,
+            "event",
+            grid::HeaderSortScope::CurrentPage,
+            SortDir::Ascending,
+            &mut Tx::default(),
+        );
+        assert!(state.browse.local_sort.is_some());
+        assert!(state.grid.local_sort_enabled());
+        let generation = state.local_sort_generation;
+
+        next_page(&mut state);
+
+        assert!(state.browse.local_sort.is_none());
+        assert!(!state.browse.local_sort_enabled);
+        assert!(!state.grid.local_sort_enabled());
+        assert!(state.local_sort_generation > generation);
+    }
+
+    #[test]
+    fn page_local_sort_is_cleared_when_a_filter_is_applied() {
+        use crate::filter_editor::FilterEditorEffect;
+        use crate::filter_editor_view::FilterEditorHost;
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("clear-local-sort-filter-apply"));
+        header_menu_sort(
+            &mut state,
+            "event",
+            grid::HeaderSortScope::CurrentPage,
+            SortDir::Ascending,
+            &mut Tx::default(),
+        );
+        assert!(state.browse.local_sort.is_some());
+
+        state.filter_editor_effect(FilterEditorEffect::Apply(vec![TableFilterInput {
+            column: "event".into(),
+            operator: TableFilterOperator::Equal,
+            value: Some("invoice.created".into()),
+            second_value: None,
+        }]));
+
+        assert!(state.browse.local_sort.is_none());
+        assert!(!state.browse.local_sort_enabled);
+        assert!(!state.grid.local_sort_enabled());
+        assert_eq!(state.browse.offset, 0);
+        assert_eq!(state.browse.filters.len(), 1);
+    }
+
+    #[test]
+    fn current_page_sort_applies_without_refetch_until_a_fresh_page() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let page_generation = state.page_generation;
+        let original = (0..state.grid.row_count())
+            .map(|index| {
+                state
+                    .grid
+                    .visible_row_identity_at(index)
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+
+        header_menu_sort(
+            &mut state,
+            "event",
+            grid::HeaderSortScope::CurrentPage,
+            SortDir::Ascending,
+            &mut Tx::default(),
+        );
+        assert_eq!(state.page_generation, page_generation);
+        assert!(state.browse.local_sort.is_some());
+        assert!(state.grid.local_sort_enabled());
+
+        assert!(state.grid.apply_local_sort("event", SortDir::Ascending));
+        let sorted = (0..state.grid.row_count())
+            .map(|index| {
+                state
+                    .grid
+                    .visible_row_identity_at(index)
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_ne!(sorted, original);
+        assert_eq!(state.page_generation, page_generation);
+        assert_eq!(
+            (0..state.grid.row_count())
+                .map(|index| state
+                    .grid
+                    .visible_row_identity_at(index)
+                    .unwrap()
+                    .to_owned())
+                .collect::<Vec<_>>(),
+            sorted
+        );
     }
 
     #[test]
@@ -9761,6 +9833,65 @@ mod tests {
         assert_eq!(runtime.state.page_generation, page_generation);
         assert_eq!(runtime.state.grid.row_count(), row_count);
         assert_eq!(runtime.state.grid.selected_row_indices(), selection);
+    }
+
+    #[test]
+    fn export_write_failure_status_omits_filesystem_path_and_raw_error() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let selected = state.grid.row_identity_at(1).unwrap().to_owned();
+        state.grid.table_state_mut().select(selected);
+        let missing_parent = std::env::temp_dir().join(format!(
+            "mydbms-export-redaction-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let file_name = "secret-tenant-rows.csv";
+        let path = missing_parent.join(file_name);
+        assert!(!missing_parent.exists());
+
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
+        click_element(&mut runtime, "browse-export-open");
+        click_element(&mut runtime, "export-save-csv");
+        runtime.resolve_file_dialog(Some(path.clone())).unwrap();
+        runtime.frame(1.0 / 60.0);
+
+        let message = runtime
+            .state
+            .selected_export_error
+            .as_deref()
+            .expect("export failure status");
+        assert!(message.contains("Could not write export file"));
+        assert!(!message.contains(file_name));
+        assert!(!message.contains(&*missing_parent.to_string_lossy()));
+        assert!(!message.contains("No such file"));
+        assert!(!message.contains("(os error"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn current_view_sql_copy_status_includes_detail_message() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
+        runtime.update(|state, tx| {
+            finish_current_view_sql_copy(state, tx, Ok("SELECT 1".into()), false);
+        });
+        runtime.frame(1.0 / 60.0);
+
+        assert_eq!(runtime.state.status, "Current-view SQL copied");
+        assert_eq!(
+            runtime.state.status_detail.as_deref(),
+            Some("Copied the SQL for the current table view to the clipboard.")
+        );
+        assert!(runtime.elements().iter().any(|node| {
+            node.key.as_deref() == Some("browse-status-detail")
+                && node.text.as_deref()
+                    == Some("Copied the SQL for the current table view to the clipboard.")
+        }));
     }
 
     #[test]
@@ -11253,6 +11384,7 @@ mod escape_routing_runtime_tests {
         state.grid_find_text.replace_text("invoice");
         state.grid.set_find_query("invoice".into());
         let mut runtime = mounted(state);
+        click(&mut runtime, "browse-find-toggle");
         click(&mut runtime, "browse-grid-find");
         press_escape(&mut runtime);
         assert!(runtime.state.grid_find_text.text.is_empty());
@@ -11276,6 +11408,7 @@ mod escape_routing_runtime_tests {
         fixture_inspector_scene(&mut state);
         assert!(state.inspector.is_some());
         let mut runtime = mounted(state);
+        click(&mut runtime, "browse-find-toggle");
         click(&mut runtime, "browse-grid-find");
         assert!(runtime.state.grid_find_text.focused);
         assert!(runtime.state.grid_find_text.text.is_empty());
