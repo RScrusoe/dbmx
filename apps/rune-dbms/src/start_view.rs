@@ -240,7 +240,13 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn database_recent_names(s: &State) -> Vec<String> {
-    s.recent_databases.iter().take(5).cloned().collect()
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    s.recent_databases
+        .iter()
+        .take(5)
+        .filter(|name| seen.insert(name.as_str()))
+        .cloned()
+        .collect()
 }
 
 fn database_chooser_names_from(s: &State, filtered: &[&str]) -> Vec<String> {
@@ -331,15 +337,9 @@ fn database_chooser_key(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> b
 }
 
 fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
-    let recent = database_recent_names(s);
-    let recent_set: std::collections::HashSet<&str> = recent.iter().map(String::as_str).collect();
     let filtered = browse::filter_catalog(&s.databases, &s.database_search.text);
-    let all = filtered
-        .iter()
-        .filter(|name| !recent_set.contains(**name))
-        .map(|name| (*name).to_owned())
-        .collect::<Vec<_>>();
     let names = database_chooser_names_from(s, &filtered);
+    let recent_count = database_recent_names(s).len();
     let active = s
         .database_chooser_highlight
         .as_ref()
@@ -404,11 +404,11 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
                 .child(row.on_press(move |s: &mut State| choose_database(s, target.clone())));
         }
     };
-    if !recent.is_empty() {
-        add_section(&mut rows, "Recently Used", &recent);
+    if recent_count > 0 {
+        add_section(&mut rows, "Recently Used", &names[..recent_count]);
     }
-    if !all.is_empty() {
-        add_section(&mut rows, "All Databases", &all);
+    if names.len() > recent_count {
+        add_section(&mut rows, "All Databases", &names[recent_count..]);
     }
     if s.database_catalog_loading || s.database_catalog_error.is_some() {
         rows = col()
@@ -537,6 +537,7 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
         .child(header)
         .child(search_row)
         .child(rows)
+        .on_key(database_chooser_key)
         .modal(true, |s: &mut State| {
             s.database_select_open = false;
             s.database_chooser_highlight = None;
@@ -1092,6 +1093,82 @@ mod table_sidebar_tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.database.as_deref(), Some("fixture_archive"));
         assert!(!rt.state.database_select_open);
+    }
+
+    #[test]
+    fn chooser_dedups_recent_databases_and_keeps_row_indices_aligned() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.databases = vec!["alpha".into(), "beta".into(), "gamma".into()];
+        state.recent_databases = vec!["alpha".into(), "alpha".into(), "beta".into()];
+        state.database = Some("alpha".into());
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let trigger = rect_for(&rt, "database-select-trigger");
+        let (x, y) = (trigger[0] + trigger[2] / 2.0, trigger[1] + trigger[3] / 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for step in 1..=30 {
+            rt.frame(step as f64 / 60.0);
+        }
+
+        assert_eq!(
+            database_chooser_names(&rt.state),
+            ["alpha", "beta", "gamma"]
+        );
+        let row_elements: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("database-row-"))
+            })
+            .collect();
+        assert_eq!(
+            row_elements.len(),
+            3,
+            "duplicate recent names must not paint duplicate rows"
+        );
+        for (index, name) in ["alpha", "beta", "gamma"].iter().enumerate() {
+            let key = format!("database-row-{index}");
+            let row = row_elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key.as_str()))
+                .unwrap_or_else(|| panic!("missing {key}"));
+            assert_eq!(row.label.as_deref(), Some(*name));
+        }
+        let selected_fill = row_elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("database-row-0"))
+            .unwrap()
+            .fill;
+        assert_eq!(
+            row_elements
+                .iter()
+                .filter(|e| e.fill == selected_fill)
+                .count(),
+            1,
+            "exactly one row is selected"
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Default::default(),
+        });
+        rt.frame(1.0);
+        assert_eq!(rt.state.database_chooser_highlight.as_deref(), Some("beta"));
+        let target = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("database-row-1"))
+            .expect("scroll target row 1");
+        assert_eq!(
+            target.label.as_deref(),
+            Some("beta"),
+            "scroll index 1 targets the beta row"
+        );
     }
 
     #[test]
