@@ -65,7 +65,7 @@ fn state_query_running() -> State {
         state.query_model.row_limit,
     ) {
         state.query_model.active_token = Some(request.token);
-        state.query_model.message = "Running statement…".into();
+        state.query_model.message = "Running query…".into();
     }
     state
 }

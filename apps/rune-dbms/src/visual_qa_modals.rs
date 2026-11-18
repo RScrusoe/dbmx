@@ -300,7 +300,7 @@ fn visual_qa_modals_capture() {
                             element
                                 .text
                                 .as_deref()
-                                .is_some_and(|text| text.contains("about 15,001 rows"))
+                                .is_some_and(|text| text.contains("approximately 15,001 rows"))
                         })
                         .expect("large table confirmation");
                     assert!(element.rect[2] > 0.0);

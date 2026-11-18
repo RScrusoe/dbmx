@@ -114,6 +114,16 @@ pub struct GridState {
     autofit_pending: RefCell<Vec<(String, f32)>>,
 }
 
+/// One cell's presentation inputs, derived in a single pass for a visible row.
+struct CellView<'a> {
+    source_row: usize,
+    value: &'a str,
+    is_null: bool,
+    changed: bool,
+    added: bool,
+    hit: bool,
+}
+
 #[cfg(test)]
 impl GridState {
     pub(crate) fn visual_review_menu(&mut self, header: bool) {
@@ -338,6 +348,78 @@ impl GridState {
             self.database_sort = None;
             self.table.clear_sort();
         }
+    }
+
+    /// Drop rows from the retained page snapshot by stable identity after a
+    /// successful delete. Returns the number of rows removed. Derived source-row
+    /// coordinates are remapped into the compacted page so the retained lens,
+    /// find highlights and selection keep pointing at the same surviving rows.
+    pub fn remove_rows_by_identity(&mut self, identities: &[String]) -> usize {
+        if identities.is_empty() || self.rows.is_empty() {
+            return 0;
+        }
+        let removed: HashSet<&str> = identities.iter().map(String::as_str).collect();
+        let old_len = self.rows.len();
+        let mut remap: Vec<Option<usize>> = Vec::with_capacity(old_len);
+        let mut kept: Vec<GridRow> = Vec::with_capacity(old_len);
+        for row in self.rows.drain(..) {
+            if removed.contains(row.id.as_str()) {
+                remap.push(None);
+            } else {
+                remap.push(Some(kept.len()));
+                kept.push(row);
+            }
+        }
+        let removed_count = old_len - kept.len();
+        self.rows = kept;
+        if removed_count == 0 {
+            return 0;
+        }
+
+        let map = |old: usize| -> Option<usize> { remap.get(old).copied().flatten() };
+        if let Some(order) = self.local_order.take() {
+            self.local_order = Some(order.into_iter().filter_map(|old| map(old)).collect());
+        }
+        self.find_matches = std::mem::take(&mut self.find_matches)
+            .into_iter()
+            .filter_map(|hit| {
+                map(hit.row).map(|row| grid_find::GridFindMatch {
+                    row,
+                    column: hit.column,
+                })
+            })
+            .collect();
+
+        // Diff coordinates belong to the old row set; keep them off surviving
+        // rows rather than showing misleading highlights after compaction.
+        self.reset_diff();
+        self.hovered_cell = self
+            .hovered_cell
+            .and_then(|(row, column)| map(row).map(|row| (row, column)));
+        self.pending_cell_activation = self
+            .pending_cell_activation
+            .and_then(|(row, column)| map(row).map(|row| (row, column)));
+        if let Some((target, point)) = self.cell_menu.take() {
+            if let Some(source_row) = map(target.source_row) {
+                self.cell_menu = Some((
+                    cell_menu::CellTarget {
+                        source_row,
+                        ..target
+                    },
+                    point,
+                ));
+            }
+        }
+
+        // TableState selects by stable row id and has no per-row deselect. The
+        // delete flow removes the whole selection together, so clearing it here
+        // leaves every surviving row's selection intact.
+        if removed.iter().any(|id| self.table.is_selected(id)) {
+            self.table.clear_selection();
+        }
+
+        self.reorder_find_matches();
+        removed_count
     }
 
     pub fn column_metadata(&self) -> Vec<TableColumnRecord> {
@@ -685,6 +767,30 @@ impl GridState {
             .and_then(|item| item.nulls.get(*column))
             .copied()
             .unwrap_or(false)
+    }
+
+    fn cell_view(&self, visible_row: usize, column: usize) -> Option<CellView<'_>> {
+        let source_row = self.visible_source_row(visible_row)?;
+        let row = self.rows.get(source_row)?;
+        let value = row.values.get(column)?.as_str();
+        let is_null = row.nulls.get(column).copied().unwrap_or(false);
+        let changed = self.diff.as_ref().is_some_and(|diff| {
+            diff.changed_cell_set
+                .contains(&crate::snapshot_diff::DiffCell {
+                    row: source_row,
+                    column,
+                })
+        });
+        let added = self.diff_added_rows.contains(&source_row);
+        let hit = self.find_hit(source_row, column);
+        Some(CellView {
+            source_row,
+            value,
+            is_null,
+            changed,
+            added,
+            hit,
+        })
     }
 
     /// Raw cell value for clipboard serialization. SQL NULL is `None`; display
@@ -1243,37 +1349,22 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
         .row_drag_select(true)
         .zebra(true)
         .cell(move |state: &S, row, column_id| {
-            let Some(value) = state.grid_state().cell(row, column_id) else {
+            let Some(column_index) = state.grid_state().column_indices.get(column_id).copied()
+            else {
                 return Cell::text("").muted();
             };
-            let source_row = state
-                .grid_state()
-                .visible_source_row(row)
-                .unwrap_or(usize::MAX);
-            let is_null = state.grid_state().cell_is_null(row, column_id);
-            let column_index = state
-                .grid_state()
-                .column_indices
-                .get(column_id)
-                .copied()
-                .unwrap_or(usize::MAX);
-            let changed = state.grid_state().diff.as_ref().is_some_and(|diff| {
-                diff.changed_cell_set
-                    .contains(&crate::snapshot_diff::DiffCell {
-                        row: source_row,
-                        column: column_index,
-                    })
-            });
-            let added = state.grid_state().diff_added_rows.contains(&source_row);
+            let Some(view) = state.grid_state().cell_view(row, column_index) else {
+                return Cell::text("").muted();
+            };
+            let CellView {
+                source_row,
+                value,
+                is_null,
+                changed,
+                added,
+                hit,
+            } = view;
             if on_cell_open.is_some() || on_cell_intent.is_some() {
-                let Some(column) = state
-                    .grid_state()
-                    .columns
-                    .iter()
-                    .position(|column| column.id == column_id)
-                else {
-                    return Cell::text(value).mono().muted();
-                };
                 let value = value.to_owned();
                 let content = text(value.clone())
                     .font(if changed { changed_font } else { cell_font })
@@ -1289,6 +1380,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                     .min_w(0.0)
                     .help_when_truncated(value);
                 let row_index = source_row;
+                let column = column_index;
                 let content = el()
                     .w_full()
                     .h_full()
@@ -1304,14 +1396,13 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                     });
                 let content = if changed || added {
                     el().w_full().h_full().fill(diff_wash).child(content)
-                } else if state.grid_state().find_hit(source_row, column_index) {
+                } else if hit {
                     el().w_full().h_full().fill(find_wash).child(content)
                 } else {
                     content
                 };
                 Cell::el(content)
             } else if is_null {
-                let hit = state.grid_state().find_hit(source_row, column_index);
                 let content = text(value)
                     .font(if changed { changed_font } else { cell_font })
                     .color(if changed { diff_text } else { muted_text })
@@ -1327,7 +1418,6 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                     cell
                 })
             } else {
-                let hit = state.grid_state().find_hit(source_row, column_index);
                 let content = text(value)
                     .font(if changed { changed_font } else { cell_font })
                     .color(if changed { diff_text } else { cell_text })
@@ -2401,6 +2491,82 @@ mod tests {
         assert!(grid.install_timestamp_projection("profile/db/frames", refreshed));
         assert_eq!(grid.visible_row_count(), 0);
         assert_cached_mapping_matches_legacy(&grid);
+    }
+
+    #[test]
+    fn remove_rows_by_identity_rebuilds_find_and_sort_lenses() {
+        let values: Vec<Option<&str>> = (0..12)
+            .map(|row| Some(if row % 2 == 0 { "hit" } else { "skip" }))
+            .collect();
+        let mut page = text_page(&values, &[], 0);
+        page.page_size = 12;
+        let mut grid = GridState::default();
+        grid.install_page(prepare_page("profile/db/pkless", &page, None).unwrap());
+        // No PK column: identity is positional for this page. Sort and find
+        // make the visible order differ from the source order.
+        grid.set_local_sort_enabled(true);
+        assert!(grid.apply_local_sort("note", SortDir::Descending));
+        grid.set_find_query("hit".into());
+
+        let before: Vec<String> = (0..grid.visible_row_count())
+            .map(|visible| grid.visible_row_identity_at(visible).unwrap().to_owned())
+            .collect();
+        assert_eq!(before.len(), 6);
+        let removed = vec![grid.visible_row_identity_at(2).unwrap().to_owned()];
+        let expected: Vec<String> = before
+            .iter()
+            .filter(|id| !removed.contains(id))
+            .cloned()
+            .collect();
+
+        assert_eq!(grid.remove_rows_by_identity(&removed), 1);
+        assert_eq!(grid.row_count(), 11);
+        assert_eq!(grid.visible_row_count(), 5);
+        let after: Vec<String> = (0..grid.visible_row_count())
+            .map(|visible| grid.visible_row_identity_at(visible).unwrap().to_owned())
+            .collect();
+        assert_eq!(after, expected);
+        assert_cached_mapping_matches_legacy(&grid);
+        assert!(grid
+            .find_matches
+            .iter()
+            .all(|hit| hit.row < grid.row_count()));
+        assert!(grid.local_order.as_ref().is_some_and(|order| {
+            order.len() == grid.row_count() && order.iter().all(|&row| row < grid.row_count())
+        }));
+    }
+
+    #[test]
+    fn remove_rows_by_identity_preserves_surviving_selection_and_remaps_interaction_state() {
+        let mut grid = GridState::default();
+        grid.install_page(prepare_page("profile/db/rows", &page(&[1, 2, 3, 4]), None).unwrap());
+        let survivor = grid.row_identity_at(3).unwrap().to_owned();
+        grid.table_state_mut().select(survivor.clone());
+        grid.hovered_cell = Some((3, 0));
+        grid.pending_cell_activation = Some((3, 0));
+
+        let removed = vec![grid.row_identity_at(0).unwrap().to_owned()];
+        assert_eq!(grid.remove_rows_by_identity(&removed), 1);
+        assert_eq!(grid.row_count(), 3);
+        assert!(
+            grid.table_state().is_selected(&survivor),
+            "a surviving row keeps its selection"
+        );
+        assert_eq!(grid.hovered_cell, Some((2, 0)));
+        assert_eq!(grid.pending_cell_activation, Some((2, 0)));
+    }
+
+    #[test]
+    fn remove_rows_by_identity_clears_state_for_a_deleted_selected_row() {
+        let mut grid = GridState::default();
+        grid.install_page(prepare_page("profile/db/rows", &page(&[1, 2, 3]), None).unwrap());
+        let selected = grid.row_identity_at(1).unwrap().to_owned();
+        grid.table_state_mut().select(selected.clone());
+        grid.hovered_cell = Some((1, 0));
+
+        assert_eq!(grid.remove_rows_by_identity(&[selected]), 1);
+        assert_eq!(grid.table_state().selected_len(), 0);
+        assert_eq!(grid.hovered_cell, None);
     }
 
     #[test]

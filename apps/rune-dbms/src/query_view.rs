@@ -51,11 +51,21 @@ static RUN_ICON: Icon = Icon {
     body: r#"<path d="M5 3.5v9l7-4.5-7-4.5Z" fill="currentColor"/>"#,
 };
 
+/// Swift shows "previous run" once a query has been submitted and the editor
+/// has since been cleared. Kept as a pure function so the contract is testable
+/// without a render runtime.
+fn previous_run_hint(model: &QueryConsoleModel) -> Option<&'static str> {
+    (!model.last_run_sql.is_empty() && model.editor.text.is_empty()).then_some("previous run")
+}
+
 /// State a host embeds in its Rune application state. Keep this value alive
 /// while switching destinations to preserve the user's draft and caret.
 pub struct QueryConsoleModel {
     pub editor: TextEdit,
     pub row_limit: u32,
+    /// SQL submitted by the last run. Kept so a cleared editor can still show
+    /// the Swift "previous run" hint; never persisted or logged.
+    pub last_run_sql: String,
     pub controller: QueryConsoleController,
     pub message: String,
     pub error: Option<String>,
@@ -69,7 +79,8 @@ impl Default for QueryConsoleModel {
     fn default() -> Self {
         Self {
             editor: TextEdit::new(""),
-            row_limit: 100,
+            row_limit: 200,
+            last_run_sql: String::new(),
             controller: QueryConsoleController::new(),
             message: "Write a query, then run the statement at the caret.".into(),
             error: None,
@@ -264,6 +275,14 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                         .color(t.text_muted),
                 )
                 .child(rune::spacer().grow(1.0))
+                .child(if let Some(hint) = previous_run_hint(model) {
+                    text(hint)
+                        .key("query-previous-run-hint")
+                        .font(TextStyle::new(11.0, 430.0))
+                        .color(t.text_faint)
+                } else {
+                    el().key("query-previous-run-hint-hidden").h(0.0)
+                })
                 .child(limit),
         )
         .child(
@@ -483,12 +502,13 @@ fn run<H: QueryConsoleHost>(host: &mut H, selection: StatementSelection) {
         }
         PrepareQuery::Dispatch(request) => {
             model.active_token = Some(request.token.clone());
-            model.message = if selection == StatementSelection::Current {
-                "Running statement…"
+            let display_sql = if selection == StatementSelection::Current {
+                request.statements.join("\n")
             } else {
-                "Running all statements…"
-            }
-            .into();
+                model.editor.text.clone()
+            };
+            model.last_run_sql = display_sql;
+            model.message = "Running query…".into();
             model.error = None;
             host.dispatch_query(request);
         }
@@ -1091,6 +1111,72 @@ mod tests {
         rt.ime(rune::Ime::Commit("値".into()));
         rt.frame(4.0 / 60.0);
         rt.update(|state, _| assert_eq!(state.editor.text, "SELECT 値"));
+    }
+
+    #[derive(Default)]
+    struct QueryRunHost {
+        model: QueryConsoleModel,
+        context: Option<QueryContext>,
+        dispatched: Vec<QueryExecutionRequest>,
+    }
+
+    impl QueryConsoleHost for QueryRunHost {
+        fn query_model(&self) -> &QueryConsoleModel {
+            &self.model
+        }
+        fn query_model_mut(&mut self) -> &mut QueryConsoleModel {
+            &mut self.model
+        }
+        fn query_context(&self) -> Option<QueryContext> {
+            self.context.clone()
+        }
+        fn dispatch_query(&mut self, request: QueryExecutionRequest) {
+            self.dispatched.push(request);
+        }
+        fn stop_query_worker(&mut self, _generation: u64) {}
+        fn install_query_page(&mut self, _page: TablePageRecord) {}
+    }
+
+    #[test]
+    fn default_row_limit_matches_swift_console() {
+        assert_eq!(QueryConsoleModel::default().row_limit, 200);
+    }
+
+    #[test]
+    fn submitting_a_query_remembers_it_for_the_previous_run_hint() {
+        let context = QueryContext {
+            profile_id: "fixture-profile".into(),
+            database: "fixture-db".into(),
+            access_mode: ProfileAccessMode::ReadOnly,
+        };
+        let mut host = QueryRunHost {
+            model: QueryConsoleModel::default(),
+            context: Some(context),
+            dispatched: Vec::new(),
+        };
+
+        assert_eq!(previous_run_hint(&host.model), None);
+
+        let source = "SELECT 1;\nSELECT 2;";
+        host.model.editor = TextEdit::new(source);
+        run(&mut host, StatementSelection::Current);
+        assert_eq!(host.dispatched.len(), 1);
+        assert_eq!(
+            host.model.last_run_sql,
+            host.dispatched[0].statements.join("\n")
+        );
+        assert_eq!(host.model.message, "Running query…");
+        assert_eq!(previous_run_hint(&host.model), None);
+
+        host.model.editor = TextEdit::new("");
+        assert_eq!(previous_run_hint(&host.model), Some("previous run"));
+
+        host.model.editor = TextEdit::new(source);
+        run(&mut host, StatementSelection::All);
+        assert_eq!(host.dispatched.len(), 2);
+        assert_eq!(host.model.last_run_sql, source);
+        host.model.editor = TextEdit::new("");
+        assert_eq!(previous_run_hint(&host.model), Some("previous run"));
     }
 
     #[test]

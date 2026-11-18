@@ -16,11 +16,12 @@ use super::{
 };
 use my_dbms_ffi::{PrimaryKeyValueInput, ProfileAccessMode};
 use rune::{col, rich, row, text, Cx, El, ScrollSpec, Span, TextEdit, TextStyle};
-use rune_kit::{
-    syntax::{self, SyntaxTheme},
-    Button, ButtonVariant, ControlSize, Kit,
-};
+#[allow(unused_imports)]
+use rune_kit::syntax::{self, Highlighter, SyntaxTheme};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 /// Optional renderer for an interpreted-local preview line. Absent for
 /// non-datetime cells, or when the value cannot be converted to local time.
@@ -40,12 +41,33 @@ fn automatic_copy_payload(text: &str, incomplete: bool, is_null: bool) -> Option
         .then(|| text.to_owned())
 }
 
+thread_local! {
+    // Rune's `Highlighter` caches highlights by source; the derived `Vec<Span>` is
+    // rebuilt on each call, so keep the last (source, theme) result as well.
+    static JSON_HIGHLIGHTER: Highlighter = Highlighter::builtin();
+    static JSON_SPANS: RefCell<Option<(String, SyntaxTheme, Rc<Vec<Span>>)>> = const { RefCell::new(None) };
+}
+
 fn editor_spans(source: &str, mode: CellEditorMode, kit: &Kit) -> Vec<Span> {
-    if mode == CellEditorMode::Json {
-        SyntaxTheme::from_kit(kit).spans(&syntax::highlight(Some("json"), source), 0)
-    } else {
-        Vec::new()
+    if mode != CellEditorMode::Json {
+        return Vec::new();
     }
+    let theme = SyntaxTheme::from_kit(kit);
+    let cached = JSON_SPANS.with(|cell| {
+        let cache = cell.borrow();
+        cache.as_ref().and_then(|(text, cached_theme, spans)| {
+            (text == source && *cached_theme == theme).then(|| spans.clone())
+        })
+    });
+    if let Some(spans) = cached {
+        return (*spans).clone();
+    }
+    let highlights = JSON_HIGHLIGHTER.with(|h| h.highlight(Some("json"), source));
+    let spans = theme.spans(&highlights, 0);
+    JSON_SPANS.with(|cell| {
+        *cell.borrow_mut() = Some((source.to_owned(), theme, Rc::new(spans.clone())));
+    });
+    spans
 }
 
 fn pretty_json(input: &str) -> Option<String> {
@@ -418,8 +440,30 @@ pub struct CellEditorModel {
     pub match_count: usize,
     pub timestamp_preview: Option<TimestampPreview>,
     pub collapsed_json_paths: BTreeSet<String>,
+    parsed_json: RefCell<Option<(String, Option<Rc<serde_json::Value>>)>>,
     pending_auto_copy: Option<String>,
     has_automatically_copied: bool,
+}
+
+impl CellEditorModel {
+    /// Parsed JSON for Tree mode, reused until `editor.text` changes. The
+    /// interior mutability keeps the read-only `view` path allocation-free on
+    /// frames where the value is unchanged.
+    fn parsed_json(&self) -> Option<Rc<serde_json::Value>> {
+        let text = &self.editor.text;
+        let cached = self.parsed_json.borrow();
+        if let Some((source, value)) = cached.as_ref() {
+            if source == text {
+                return value.clone();
+            }
+        }
+        drop(cached);
+        let value = serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .map(Rc::new);
+        *self.parsed_json.borrow_mut() = Some((text.clone(), value.clone()));
+        value
+    }
 }
 
 impl CellEditorModel {
@@ -478,6 +522,7 @@ impl CellEditorModel {
             match_count: 0,
             timestamp_preview: None,
             collapsed_json_paths: BTreeSet::new(),
+            parsed_json: RefCell::new(None),
         }
     }
 
@@ -690,6 +735,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
         .map_or(100.0, |size| size[1])
         .max(100.0);
     let model = host.cell_editor();
+    let parsed_json = model.parsed_json();
     let t = &kit.c;
     let can_preview =
         model.editable() && model.confirmation.is_none() && model.mode != CellEditorMode::Tree;
@@ -704,11 +750,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
     };
     let switch_mode = Button::new(match model.mode {
         CellEditorMode::Text => "JSON",
-        CellEditorMode::Json
-            if serde_json::from_str::<serde_json::Value>(&model.editor.text).is_ok() =>
-        {
-            "Tree"
-        }
+        CellEditorMode::Json if parsed_json.is_some() => "Tree",
         CellEditorMode::Json | CellEditorMode::Tree => "Text",
     })
     .variant(ButtonVariant::Neutral)
@@ -728,7 +770,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                 }
             }
             CellEditorMode::Json => {
-                if serde_json::from_str::<serde_json::Value>(&model.editor.text).is_ok() {
+                if model.parsed_json().is_some() {
                     model.mode = CellEditorMode::Tree;
                 } else {
                     model.mode = CellEditorMode::Text;
@@ -861,9 +903,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                         let model = host.cell_editor_mut();
                         let mut paths = BTreeSet::new();
                         let mut remaining = 5_000;
-                        if let Ok(value) =
-                            serde_json::from_str::<serde_json::Value>(&model.editor.text)
-                        {
+                        if let Some(value) = model.parsed_json() {
                             json_container_paths(&value, "$", &mut paths, &mut remaining);
                         }
                         model.collapsed_json_paths = paths;
@@ -968,27 +1008,32 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                 .fill(t.layer_01)
                 .border(1.0, t.border_muted)
                 .child(if model.mode == CellEditorMode::Tree {
-                    match serde_json::from_str::<serde_json::Value>(&model.editor.text) {
-                        Ok(value) => {
-                            let mut nodes = 0;
-                            col()
-                                .key("cell-editor-json-tree")
-                                .selection_group(true)
-                                .w_full()
-                                .h_full()
-                                .min_h(0.0)
-                                .scroll(ScrollSpec {
-                                    stick_bottom: false,
-                                })
-                                .child(json_tree_node::<H>(
-                                    &value, "$", "$", 0, model, kit, &mut nodes,
-                                ))
-                        }
-                        Err(_) => text("Invalid JSON")
+                    if let Some(value) = parsed_json.as_ref() {
+                        let mut nodes = 0;
+                        col()
+                            .key("cell-editor-json-tree")
+                            .selection_group(true)
+                            .w_full()
+                            .h_full()
+                            .min_h(0.0)
+                            .scroll(ScrollSpec {
+                                stick_bottom: false,
+                            })
+                            .child(json_tree_node::<H>(
+                                value.as_ref(),
+                                "$",
+                                "$",
+                                0,
+                                model,
+                                kit,
+                                &mut nodes,
+                            ))
+                    } else {
+                        text("Invalid JSON")
                             .key("cell-editor-json-tree")
                             .color(t.text_muted)
                             .w_full()
-                            .h_full(),
+                            .h_full()
                     }
                 } else {
                     col()

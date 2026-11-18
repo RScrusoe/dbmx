@@ -4,13 +4,19 @@
 
 use crate::query_statement::{self, SqlStatement};
 use my_dbms_ffi::{
-    ExplorerEngine, ExplorerError, ProfileAccessMode, QueryInput, SqlCompletionRecord,
-    TablePageRecord,
+    ExplorerEngine, ExplorerError, ProfileAccessMode, ProfileEngine, QueryInput,
+    SqlCompletionRecord, TablePageRecord,
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+
+/// Swift names the engine on connection failures so a D1 test never reads as a
+/// MySQL failure. These must stay verbatim to preserve Swift/Rune parity.
+const D1_CONNECTION_FAILED_MESSAGE: &str =
+    "Cloudflare D1 could not connect. Check the D1 database name and that wrangler is installed and logged in.";
+const D1_CONNECTION_TIMED_OUT_MESSAGE: &str = "The Cloudflare D1 connection timed out.";
 
 #[path = "query_completion.rs"]
 pub mod query_completion;
@@ -198,6 +204,7 @@ pub struct QueryConsoleController {
     active_token: Option<QueryExecutionToken>,
     state: QueryConsoleState,
     active_access_mode: Option<ProfileAccessMode>,
+    active_engine: ProfileEngine,
 }
 
 impl Default for QueryConsoleController {
@@ -213,7 +220,14 @@ impl QueryConsoleController {
             active_token: None,
             state: QueryConsoleState::Idle,
             active_access_mode: None,
+            active_engine: ProfileEngine::MySql,
         }
+    }
+
+    /// Record the engine of the profile backing this console so connection
+    /// failures are reported with the engine that actually failed.
+    pub fn set_engine(&mut self, engine: ProfileEngine) {
+        self.active_engine = engine;
     }
 
     pub fn state(&self) -> &QueryConsoleState {
@@ -301,7 +315,7 @@ impl QueryConsoleController {
             },
             Err(error) => QueryConsoleState::Failed {
                 generation,
-                message: query_error_message(error, self.active_access_mode),
+                message: query_error_message(error, self.active_access_mode, self.active_engine),
             },
         };
         true
@@ -352,8 +366,15 @@ pub fn execute_request(
 
 /// Keep UI errors independent of SQL/server detail. The FFI currently returns
 /// stable redacted enum errors; mapping here prevents accidental debug formatting.
-pub fn safe_error_message(error: ExplorerError) -> String {
+/// Connection failures name the active engine, matching Swift's redacted errors.
+pub fn safe_error_message(error: ExplorerError, engine: ProfileEngine) -> String {
     match error {
+        ExplorerError::Connection if engine == ProfileEngine::D1 => {
+            D1_CONNECTION_FAILED_MESSAGE.into()
+        }
+        ExplorerError::OperationTimedOut if engine == ProfileEngine::D1 => {
+            D1_CONNECTION_TIMED_OUT_MESSAGE.into()
+        }
         ExplorerError::InvalidProfile => "Connection profile is invalid.".into(),
         ExplorerError::ProfileNotFound => "Connection profile was not found.".into(),
         ExplorerError::Persistence => "Application state could not be read.".into(),
@@ -373,13 +394,17 @@ pub fn safe_error_message(error: ExplorerError) -> String {
     }
 }
 
-fn query_error_message(error: ExplorerError, access_mode: Option<ProfileAccessMode>) -> String {
+fn query_error_message(
+    error: ExplorerError,
+    access_mode: Option<ProfileAccessMode>,
+    engine: ProfileEngine,
+) -> String {
     match error {
         ExplorerError::InvalidQuery => match access_mode {
             Some(ProfileAccessMode::ReadOnly) => "This connection is read-only. Only one read statement (SELECT, WITH, SHOW, DESCRIBE, or EXPLAIN — including EXPLAIN ANALYZE) can run here.".into(),
             _ => "Only one statement can run at a time, and USE is not allowed here — the database comes from the active tab.".into(),
         },
-        other => safe_error_message(other),
+        other => safe_error_message(other, engine),
     }
 }
 
@@ -508,8 +533,63 @@ mod tests {
         assert!(new.token.is_cancelled());
         assert!(!controller.accept_result(new.generation, Err(ExplorerError::Explorer)));
         assert_eq!(
-            safe_error_message(ExplorerError::InvalidQuery),
+            safe_error_message(ExplorerError::InvalidQuery, ProfileEngine::MySql),
             "Query is not allowed by the active connection policy."
         );
+    }
+
+    #[test]
+    fn d1_connection_failure_names_cloudflare_d1_and_wrangler() {
+        let message = safe_error_message(ExplorerError::Connection, ProfileEngine::D1);
+        assert!(message.contains("Cloudflare D1"), "{message}");
+        assert!(message.contains("wrangler"), "{message}");
+        assert!(!message.contains("MySQL"), "{message}");
+    }
+
+    #[test]
+    fn d1_timeout_uses_swift_message_and_non_connection_errors_are_unchanged() {
+        assert_eq!(
+            safe_error_message(ExplorerError::OperationTimedOut, ProfileEngine::D1),
+            D1_CONNECTION_TIMED_OUT_MESSAGE
+        );
+        assert_eq!(
+            safe_error_message(ExplorerError::InvalidQuery, ProfileEngine::D1),
+            "Query is not allowed by the active connection policy."
+        );
+    }
+
+    #[test]
+    fn mysql_connection_failure_and_timeout_keep_existing_messages() {
+        assert_eq!(
+            safe_error_message(ExplorerError::Connection, ProfileEngine::MySql),
+            "Database connection failed."
+        );
+        assert_eq!(
+            safe_error_message(ExplorerError::OperationTimedOut, ProfileEngine::MySql),
+            "Database operation timed out."
+        );
+    }
+
+    #[test]
+    fn controller_uses_d1_message_when_active_profile_is_d1() {
+        let mut controller = QueryConsoleController::new();
+        let request = match controller.prepare(
+            &context(ProfileAccessMode::ReadWrite),
+            "SELECT 1",
+            0,
+            StatementSelection::Current,
+            10,
+        ) {
+            PrepareQuery::Dispatch(request) => request,
+            other => panic!("unexpected: {other:?}"),
+        };
+        controller.set_engine(ProfileEngine::D1);
+        assert!(controller.accept_result(request.generation, Err(ExplorerError::Connection)));
+        match controller.state() {
+            QueryConsoleState::Failed { message, .. } => {
+                assert_eq!(message, D1_CONNECTION_FAILED_MESSAGE)
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }

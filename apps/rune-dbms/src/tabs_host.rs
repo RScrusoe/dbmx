@@ -1,6 +1,7 @@
 //! Mounted context-tab host: the pure workspace owns identities and limits;
 //! this module connects its effects to Rune state and the retained engine.
 use super::*;
+use crate::query::query_view::QueryConsoleModel;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use tabs::{BrowseRequest, Effect, TabIdentity, TabWorkspace};
@@ -240,7 +241,7 @@ pub(super) fn restore_active(state: &mut State, request_page: bool) {
     } else {
         state.query_grid = grid::GridState::default();
         state.query_model.editor = rune::TextEdit::new(tab.sql.clone());
-        state.query_model.row_limit = 100;
+        state.query_model.row_limit = QueryConsoleModel::default().row_limit;
         state.query_model.message = "Write a query, then run the statement at the caret.".into();
         state.query_model.error = None;
         state.query_model.result_rows = 0;
@@ -883,6 +884,22 @@ mod tests {
         assert_eq!(tabs[1].identity.profile_id.as_deref(), Some("p1"));
         assert_eq!(tabs[1].identity.database.as_deref(), Some("d"));
         assert_eq!(tabs[1].identity.table.as_deref(), Some("orders"));
+    }
+
+    #[test]
+    fn restoring_tab_without_saved_runtime_uses_default_row_limit() {
+        let mut state = State::default();
+        initialize(&mut state, None);
+        state.query_model.row_limit = 50;
+        assert!(state.query_tab_runtime.is_empty());
+
+        restore_active(&mut state, false);
+
+        assert_eq!(
+            state.query_model.row_limit,
+            QueryConsoleModel::default().row_limit
+        );
+        assert_eq!(state.query_model.row_limit, 200);
     }
 }
 

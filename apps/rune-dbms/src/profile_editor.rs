@@ -15,6 +15,11 @@ use rune_kit::{
 
 use crate::profile_form::{ProfileAccessMode, ProfileEngine, ProfileForm, ProfileTlsMode};
 
+/// A D1 test failure must not read as a MySQL failure, matching Swift's
+/// redacted connection-test error. Keep this verbatim for parity.
+const D1_TEST_CONNECTION_FAILED_MESSAGE: &str =
+    "Cloudflare D1 could not connect. Check the D1 database name and that wrangler is installed and logged in.";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileEditorAction {
     Cancel,
@@ -199,9 +204,18 @@ impl ProfileEditorState {
         {
             return false;
         }
+        let action = match &self.status {
+            ProfileEditorStatus::Working { action, .. } => *action,
+            _ => return false,
+        };
         self.status = match result {
             Ok(message) => ProfileEditorStatus::Succeeded(message),
-            Err(message) => ProfileEditorStatus::Failed(message),
+            Err(message) => ProfileEditorStatus::Failed(match (action, self.form.engine) {
+                (ProfileEditorAction::Test, ProfileEngine::D1) => {
+                    D1_TEST_CONNECTION_FAILED_MESSAGE.into()
+                }
+                _ => message,
+            }),
         };
         true
     }
@@ -706,6 +720,53 @@ mod tests {
                 .unwrap()
                 .rect;
             assert!(message[1] >= fields[1] + fields[3]);
+        }
+    }
+
+    #[test]
+    fn d1_test_failure_names_cloudflare_d1_and_wrangler() {
+        let mut editor = ProfileEditorState::new(ProfileForm {
+            engine: ProfileEngine::D1,
+            ..ProfileForm::default()
+        });
+        let generation = editor.begin(ProfileEditorAction::Test);
+        assert!(editor.finish(generation, Err("Connection test failed.".into())));
+        match &editor.status {
+            ProfileEditorStatus::Failed(message) => {
+                assert!(message.contains("Cloudflare D1"), "{message}");
+                assert!(message.contains("wrangler"), "{message}");
+                assert!(!message.contains("MySQL"), "{message}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mysql_test_failure_keeps_the_host_message() {
+        let mut editor = ProfileEditorState::default();
+        let generation = editor.begin(ProfileEditorAction::Test);
+        assert!(editor.finish(generation, Err("Connection test failed.".into())));
+        match &editor.status {
+            ProfileEditorStatus::Failed(message) => {
+                assert_eq!(message, "Connection test failed.")
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn d1_save_failure_is_not_rewritten_as_a_connection_failure() {
+        let mut editor = ProfileEditorState::new(ProfileForm {
+            engine: ProfileEngine::D1,
+            ..ProfileForm::default()
+        });
+        let generation = editor.begin(ProfileEditorAction::Save);
+        assert!(editor.finish(generation, Err("Profile could not be saved.".into())));
+        match &editor.status {
+            ProfileEditorStatus::Failed(message) => {
+                assert_eq!(message, "Profile could not be saved.")
+            }
+            other => panic!("unexpected: {other:?}"),
         }
     }
 

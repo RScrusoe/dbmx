@@ -398,7 +398,7 @@ pub fn section<H: Host>(host: &H, _: &mut Cx<H>, kit: &Kit, actions: Actions<H>)
         Phase::AwaitingLargeTableConfirmation { estimate } => {
             body = body.child(
                 text(format!(
-                    "This table has about {} rows. Exporting it may take a while.",
+                    "This table has approximately {} rows. Exporting may take a while.",
                     grouped_count(*estimate)
                 ))
                 .key("complete-export-warning")
@@ -407,7 +407,8 @@ pub fn section<H: Host>(host: &H, _: &mut Cx<H>, kit: &Kit, actions: Actions<H>)
                 .wrap_anywhere()
                 .color(kit.c.text_muted),
             );
-            let confirm = Button::new("Continue export").variant(ButtonVariant::Submit);
+            let confirm = Button::new(format!("Export {} Rows", grouped_count(*estimate)))
+                .variant(ButtonVariant::Submit);
             let cancel = Button::new("Cancel").variant(ButtonVariant::Neutral);
             body = body.child(
                 row()
@@ -493,7 +494,7 @@ pub fn section<H: Host>(host: &H, _: &mut Cx<H>, kit: &Kit, actions: Actions<H>)
 
 fn host_complete_title(state: &HostState) -> String {
     let _ = state;
-    "Full table export".into()
+    "Large Table Export".into()
 }
 
 /// Wire to the shell's native `tx.save_file` callback. The callback must pass
@@ -1026,7 +1027,7 @@ mod tests {
                 .into(),
             );
             let spec = rune::AppSpec::new(
-                "Full table export",
+                "Large Table Export",
                 (width as f32, height as f32),
                 render_confirmation_host,
                 runtime_view,
@@ -1034,8 +1035,8 @@ mod tests {
             rune::tooling::headless(rune::App::new(spec), args);
             assert!(std::fs::metadata(&png).unwrap().len() > 1_000);
             let rendered = std::fs::read_to_string(tree).unwrap();
-            assert!(rendered.contains("15,000 rows"));
-            assert!(rendered.contains("Continue export"));
+            assert!(rendered.contains("approximately 15,000 rows"));
+            assert!(rendered.contains("Export 15,000 Rows"));
         }
     }
 

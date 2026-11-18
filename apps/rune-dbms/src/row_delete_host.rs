@@ -313,7 +313,7 @@ fn apply_delete_result(
     state: &mut State,
     operation_id: u64,
     result: Result<u64, engine::RowDeleteError>,
-) -> Option<DeleteContext> {
+) -> Option<(DeleteContext, u64)> {
     if state
         .row_delete_pending_delete
         .as_ref()
@@ -332,7 +332,7 @@ fn apply_delete_result(
                 "Deleted {deleted} row{}.",
                 if deleted == 1 { "" } else { "s" }
             ));
-            Some(pending.context)
+            Some((pending.context, deleted))
         }
         Err(error) => {
             state.error = Some(error.message().into());
@@ -342,6 +342,7 @@ fn apply_delete_result(
     }
 }
 
+#[cfg(test)]
 pub fn complete_delete_with(
     state: &mut State,
     operation_id: u64,
@@ -358,9 +359,30 @@ pub fn complete_delete(
     operation_id: u64,
     result: Result<u64, engine::RowDeleteError>,
 ) {
-    complete_delete_with(state, operation_id, result, |state| {
+    let Some((context, deleted)) = apply_delete_result(state, operation_id, result) else {
+        return;
+    };
+    // The FFI invalidated the server-side page cache, so a fully successful
+    // single-page delete can be applied to the retained snapshot locally. Any
+    // partial or ambiguous result still needs an authoritative page fetch.
+    let can_patch_locally = context.route == Route::Browse
+        && deleted == context.row_identities.len() as u64
+        && context.row_identities.iter().all(|identity| {
+            (0..state.grid.row_count())
+                .filter(|&row| state.grid.row_identity_at(row) == Some(identity.as_str()))
+                .count()
+                == 1
+        });
+
+    if can_patch_locally {
+        state.grid.remove_rows_by_identity(&context.row_identities);
+        state.status = state.pending_refresh_status.take().unwrap_or_default();
+        // Fence completions captured against the previous page generation.
+        state.page_generation = state.page_generation.wrapping_add(1);
+        state.browse_refresh.complete_current();
+    } else {
         request_table_page(state, true, None);
-    });
+    }
 }
 
 pub fn view(state: &State, kit: &rune_kit::Kit) -> El {
@@ -963,6 +985,105 @@ mod tests {
         assert_eq!(state.status, "Fixture · synthetic rows only");
         assert!(state.error.is_none());
         assert!(state.row_delete_pending_delete.is_none());
+    }
+
+    #[test]
+    fn complete_delete_patches_retained_page_without_fetching_on_full_success() {
+        let mut state = fixture();
+        read_write(&mut state);
+        let context = confirmation(&mut state, 61).context;
+        let generation_before = state.page_generation;
+        let rows_before = state.grid.row_count();
+        state.row_delete_pending_delete = Some(PendingDelete {
+            operation_id: 61,
+            context,
+        });
+
+        // No engine is installed: a page fetch would report "Engine unavailable"
+        // and leave the grid untouched, so status and row count prove the local
+        // path ran without any fetch request.
+        complete_delete(&mut state, 61, Ok(1));
+
+        assert_eq!(
+            state.grid.row_count(),
+            rows_before - 1,
+            "the deleted row must leave the retained page"
+        );
+        assert_eq!(
+            state.status, "Deleted 1 row.",
+            "the one-shot status must land directly in status"
+        );
+        assert!(
+            state.pending_refresh_status.is_none(),
+            "the one-shot status must be consumed"
+        );
+        assert_eq!(
+            state.page_generation,
+            generation_before + 1,
+            "the local patch must fence stale completions"
+        );
+        assert!(!state.loading, "no page fetch may be dispatched");
+        assert!(state.error.is_none());
+        assert!(state.row_delete_pending_delete.is_none());
+    }
+
+    #[test]
+    fn partial_delete_result_falls_back_to_full_page_refresh() {
+        let mut state = fixture();
+        read_write(&mut state);
+        let mut context = confirmation(&mut state, 62).context;
+        // Two rows were targeted, but the worker deleted only one: the retained
+        // snapshot cannot be trusted and must be refetched.
+        context
+            .row_identities
+            .push(state.grid.row_identity_at(3).unwrap().to_owned());
+        let rows_before = state.grid.row_count();
+        state.row_delete_pending_delete = Some(PendingDelete {
+            operation_id: 62,
+            context,
+        });
+
+        complete_delete(&mut state, 62, Ok(1));
+
+        assert_eq!(
+            state.grid.row_count(),
+            rows_before,
+            "a partial delete must not be patched locally"
+        );
+        assert_eq!(
+            state.status, "Engine unavailable",
+            "the fallback request_table_page path must run"
+        );
+        assert!(
+            state.pending_refresh_status.is_none(),
+            "the fallback consumes the one-shot status"
+        );
+    }
+
+    #[test]
+    fn stale_delete_context_neither_patches_nor_refreshes_the_page() {
+        let mut state = fixture();
+        read_write(&mut state);
+        let context = confirmation(&mut state, 63).context;
+        let rows_before = state.grid.row_count();
+        let status_before = state.status.clone();
+        let generation_before = state.page_generation;
+        state.row_delete_pending_delete = Some(PendingDelete {
+            operation_id: 63,
+            context,
+        });
+        state.page_generation += 1;
+
+        complete_delete(&mut state, 63, Ok(1));
+
+        assert_eq!(state.grid.row_count(), rows_before);
+        assert_eq!(state.status, status_before);
+        assert_eq!(
+            state.page_generation,
+            generation_before + 1,
+            "a stale completion must not bump the generation again"
+        );
+        assert!(state.pending_refresh_status.is_none());
     }
 
     /// A browse fixture whose primary key spans two columns of different types:

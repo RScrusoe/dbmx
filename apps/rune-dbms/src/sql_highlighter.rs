@@ -4,7 +4,9 @@
 //! ends tokens on ASCII delimiters, so even non-ASCII text inside strings/comments
 //! remains on valid UTF-8 boundaries.
 
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use rune::{color::hex, Color, Span};
 use rune_kit::syntax::{Highlighter, Paint};
@@ -96,15 +98,27 @@ thread_local! {
     // Distinct keys retain the two appearance palettes without rescanning on each render.
     static LIGHT: Highlighter = Highlighter::new(|_, source| highlights(source, Palette::new(false))).key("mydbms-swift-sql-light-v1");
     static DARK: Highlighter = Highlighter::new(|_, source| highlights(source, Palette::new(true))).key("mydbms-swift-sql-dark-v1");
+    // The derived `Vec<Span>` is rebuilt on every call even on a highlight cache
+    // hit, so keep the last (source, palette) result ready to clone.
+    static SPANS: RefCell<Option<(String, bool, Rc<Vec<Span>>)>> = const { RefCell::new(None) };
 }
 
 pub(super) fn spans(source: &str, dark: bool) -> Vec<Span> {
+    let cached = SPANS.with(|cell| {
+        let cache = cell.borrow();
+        cache.as_ref().and_then(|(text, cached_dark, spans)| {
+            (text == source && *cached_dark == dark).then(|| spans.clone())
+        })
+    });
+    if let Some(spans) = cached {
+        return (*spans).clone();
+    }
     let found = if dark {
         DARK.with(|h| h.highlight(Some("mydbms-sql"), source))
     } else {
         LIGHT.with(|h| h.highlight(Some("mydbms-sql"), source))
     };
-    found
+    let spans: Vec<Span> = found
         .iter()
         .map(|(range, paint)| {
             let color = match paint {
@@ -115,7 +129,11 @@ pub(super) fn spans(source: &str, dark: bool) -> Vec<Span> {
             span.color = Some(color);
             span
         })
-        .collect()
+        .collect();
+    SPANS.with(|cell| {
+        *cell.borrow_mut() = Some((source.to_owned(), dark, Rc::new(spans.clone())));
+    });
+    spans
 }
 
 fn highlights(source: &str, palette: Palette) -> Vec<(Range<usize>, Paint)> {

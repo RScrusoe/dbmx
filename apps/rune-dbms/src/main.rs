@@ -442,6 +442,14 @@ impl query::query_view::QueryConsoleHost for State {
         })
     }
     fn dispatch_query(&mut self, request: query::QueryExecutionRequest) {
+        // The controller picks redacted error copy from the active profile's
+        // engine when the worker result is accepted. Every query run funnels
+        // through here before that result arrives, so record the engine on the
+        // profile backing this request (covers browse-initiated and restored
+        // SQL tabs alike).
+        if let Some(profile) = self.profiles.iter().find(|p| p.id == request.profile_id) {
+            self.query_model.controller.set_engine(profile.engine);
+        }
         let Some(engine) = self.engine.clone() else {
             return;
         };
@@ -2569,6 +2577,24 @@ fn cancel_and_load_without_filters(s: &mut State) {
     }
 }
 
+/// Failure recovery from the load-failed pane: keep the selected table, clear
+/// every applied filter (and its editor drafts), then request the first page
+/// unfiltered. Unlike the slow-load escape there is no in-flight request to
+/// abandon, so no stop status is reported.
+fn retry_without_filters(s: &mut State) {
+    s.browse.filters.clear();
+    s.filter_editor
+        .install_applied(&s.grid.column_metadata(), &[]);
+    s.browse.filter_draft = s.filter_editor.draft_rows();
+    s.filter_value.replace_text("");
+    s.filter_column = None;
+    s.browse.offset = 0;
+    s.error = None;
+    if s.table.is_some() {
+        request_table_page(s, true, None);
+    }
+}
+
 impl browse::BrowseState {
     fn page_size_value(&self) -> u64 {
         match self.page_size {
@@ -3538,6 +3564,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .on_press(complete_table_export_dispatch::open)
             .build(&k)
             .key("browse-export-full-table");
+        let show_empty_state = s.grid.row_count() == 0 && !s.loading && s.error.is_none();
         let browse_grid = grid::build_with_header_menu_layer(
             s,
             &k,
@@ -3552,7 +3579,6 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             Some(overlays),
         )
         .key("browse-grid")
-        .grow(1.0)
         .min_w(0.0)
         .min_h(0.0);
         if let Some(error) = s.error.as_deref() {
@@ -3596,7 +3622,32 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     ),
             );
         }
-        browse = browse.child(browse_grid);
+        browse = browse.child(if show_empty_state {
+            browse_grid
+        } else {
+            browse_grid.grow(1.0)
+        });
+        if show_empty_state {
+            browse = browse.child(
+                col()
+                    .key("browse-empty-state")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .center()
+                    .gap(8.0)
+                    .child(
+                        text("This table has no rows")
+                            .font(TextStyle::new(15.0, 620.0))
+                            .color(k.c.text_base),
+                    )
+                    .child(
+                        text("No rows loaded for this page. Adjust the filters or refresh to try again.")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    ),
+            );
+        }
         let mut workspace = row()
             .key("browse-grid-inspector")
             .w_full()
@@ -3750,12 +3801,22 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         } else {
             s.status.clone()
         };
+        let failed = !s.loading && s.error.is_some();
+        let state_title = if failed {
+            "Couldn't load table".to_owned()
+        } else {
+            format!("{table} · No page loaded")
+        };
         let mut empty = col()
             .key("browse-page-unavailable")
             .w_full()
             .gap(8.0)
             .padding(16.0)
-            .child(text(format!("{table} · No page loaded")).font(k.ty.ui_medium));
+            .child(
+                text(state_title)
+                    .font(k.ty.ui_medium)
+                    .key("browse-page-state-title"),
+            );
         empty = empty.child(
             text(loading_copy)
                 .font(k.ty.body)
@@ -3783,6 +3844,17 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     .key("browse-page-retry"),
             ),
         );
+        if failed {
+            empty = empty.child(
+                row().w_full().child(
+                    Button::new("Retry without filters")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(retry_without_filters)
+                        .build(&k)
+                        .key("browse-page-retry-without-filters"),
+                ),
+            );
+        }
         if slow_load {
             empty = empty.child(
                 row().w_full().child(
@@ -4705,7 +4777,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             .build(kit)
             .key(format!("row-inspector-capture-{row_index}-{column}"));
         use grid::inspector::InspectorValueStyle;
-        let json_tree = cell.cached_json_tree.clone();
+        let json_tree = cell.cached_json_tree.as_ref();
         let shows_raw = json_tree.is_some() && inspector_shows_raw(s, &cell.column_name);
         let caption = cell.cached_caption.clone().map(|caption| {
             if cell.truncated {
@@ -4719,10 +4791,23 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             InspectorValueStyle::BooleanFalse => Some(kit.c.danger.fg),
             _ => None,
         };
-        let mut rendered_nodes = 0;
-        let presentation = if let (Some(tree), false) = (json_tree.as_ref(), shows_raw) {
-            inspector_json_node(tree, "$", "$", 0, &mut rendered_nodes, kit)
-                .key(format!("row-inspector-json-tree-{column}"))
+        let presentation = if let (Some(tree), false) = (json_tree, shows_raw) {
+            let tree_key = format!("row-inspector-json-tree-{column}");
+            rune::memo(
+                tree_key.clone(),
+                (
+                    inspector.row_identity.as_str(),
+                    column,
+                    shows_raw,
+                    cell.data_type.as_str(),
+                    cell.truncated,
+                    cell.value.as_deref(),
+                ),
+                || {
+                    let mut rendered_nodes = 0;
+                    inspector_json_node(tree, "$", "$", 0, &mut rendered_nodes, kit).key(tree_key)
+                },
+            )
         } else {
             let dot = tint_dot.map(|color| el().w(7.0).h(7.0).radius(4.0).fill(color));
             let mut value_row = row().w_full().gap(6.0).center_y();
@@ -4743,7 +4828,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                 .min_w(0.0)
                 .child(value_row)
         };
-        let toggle = json_tree.as_ref().map(|_| {
+        let toggle = json_tree.map(|_| {
             Button::new(if shows_raw { "Tree" } else { "Raw" })
                 .variant(ButtonVariant::Ghost)
                 .help("Switch between the JSON tree and the raw value")
@@ -7459,6 +7544,67 @@ mod tests {
             request.generation,
             Err(my_dbms_ffi::ExplorerError::Explorer)
         ));
+    }
+
+    #[test]
+    fn query_dispatch_records_profile_engine_for_error_copy() {
+        fn dispatched_connection_error(engine: ProfileEngine) -> String {
+            let mut state = State::default();
+            state.profiles.push(ConnectionProfileRecord {
+                id: "wired-profile".into(),
+                name: "Synthetic".into(),
+                host: String::new(),
+                port: 0,
+                username: String::new(),
+                access_mode: ProfileAccessMode::ReadOnly,
+                tls_mode: ProfileTlsMode::Required,
+                default_database: None,
+                folder: None,
+                engine,
+                d1_account_id: None,
+            });
+            state.profile = Some("wired-profile".into());
+            state.database = Some("tenant".into());
+
+            let request = match state.query_model.controller.prepare(
+                &query::QueryContext {
+                    profile_id: "wired-profile".into(),
+                    database: "tenant".into(),
+                    access_mode: ProfileAccessMode::ReadOnly,
+                },
+                "SELECT 1",
+                0,
+                query::StatementSelection::All,
+                10,
+            ) {
+                query::PrepareQuery::Dispatch(request) => request,
+                _ => unreachable!(),
+            };
+            state.query_model.active_token = Some(request.token.clone());
+            // No engine is installed, so dispatch only records the profile's
+            // engine on the controller before returning.
+            state.dispatch_query(request.clone());
+            query::query_view::query_completed(
+                &mut state,
+                request.generation,
+                Err(my_dbms_ffi::ExplorerError::Connection),
+            );
+            match state.query_model.controller.state() {
+                query::QueryConsoleState::Failed { message, .. } => message.clone(),
+                other => panic!("expected failed query state, got {other:?}"),
+            }
+        }
+
+        let d1 = dispatched_connection_error(ProfileEngine::D1);
+        assert!(
+            d1.contains("Cloudflare D1"),
+            "expected Cloudflare D1 error copy, got {d1:?}"
+        );
+        let mysql = dispatched_connection_error(ProfileEngine::MySql);
+        assert!(
+            !mysql.contains("Cloudflare D1") && mysql.contains("connection"),
+            "MySQL must keep the generic connection copy, got {mysql:?}"
+        );
     }
 
     #[test]
@@ -10494,6 +10640,103 @@ mod tests {
             .elements()
             .iter()
             .any(|e| e.text.as_deref().is_some_and(|t| t == "No matching rows")));
+    }
+
+    #[test]
+    fn empty_table_state_renders_only_for_loaded_empty_page() {
+        let key = grid_table_key("fixture-profile", "fixture_database", "fixture_events");
+        let empty_page = || grid::prepare_page(key.clone(), &primary_key_page(&[]), None).unwrap();
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
+        runtime.frame(0.0);
+        assert!(
+            !runtime
+                .elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("browse-empty-state")),
+            "a populated page must not show the empty state"
+        );
+
+        runtime.update(|state, _| state.grid.install_page(empty_page()));
+        runtime.frame(0.0);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("browse-empty-state")));
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("This table has no rows")));
+
+        runtime.update(|state, _| state.loading = true);
+        runtime.frame(0.0);
+        assert!(
+            !runtime
+                .elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("browse-empty-state")),
+            "an in-flight reload must not show the empty state"
+        );
+
+        runtime.update(|state, _| {
+            state.loading = false;
+            state.error = Some("Retained error".into());
+        });
+        runtime.frame(0.0);
+        assert!(
+            !runtime
+                .elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("browse-empty-state")),
+            "an error takes precedence over the empty state"
+        );
+    }
+
+    #[test]
+    fn failed_pane_shows_both_retry_actions_and_retry_without_filters_reloads() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("failed-pane-retry"));
+        state.has_page = false;
+        state.loading = false;
+        state.error = Some("Connection reset".into());
+        state.browse.filters = vec![my_dbms_ffi::TableFilterInput {
+            column: "id".into(),
+            operator: TableFilterOperator::Equal,
+            value: Some("999".into()),
+            second_value: None,
+        }];
+        state
+            .filter_editor
+            .install_applied(&state.grid.column_metadata(), &state.browse.filters);
+        state.browse.offset = 25;
+
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        assert!(elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("browse-page-state-title")
+                && e.text.as_deref() == Some("Couldn't load table")));
+        assert!(elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("browse-page-retry")));
+        assert!(elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("browse-page-retry-without-filters")));
+
+        let generation = runtime.state.page_generation;
+        click_browse_control(&mut runtime, "browse-page-retry-without-filters");
+        assert!(
+            runtime.state.page_generation > generation,
+            "Retry without filters requests a fresh page"
+        );
+        assert!(runtime.state.browse.filters.is_empty());
+        assert!(runtime.state.filter_editor.applied.is_empty());
+        assert_eq!(runtime.state.browse.offset, 0);
+        assert!(runtime.state.error.is_none());
     }
 }
 

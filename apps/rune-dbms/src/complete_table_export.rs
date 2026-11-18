@@ -10,8 +10,9 @@ use crate::grid::TypedExportFormat;
 use my_dbms_ffi::{
     ColumnChunk, ColumnKind, ExplorerEngine, PrimaryKeyValueInput, TableExportInput,
 };
+#[allow(unused_imports)]
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -337,13 +338,20 @@ fn export_with_partial(
 ) -> Result<usize, CompleteTableExportError> {
     // Only clean up a file that this invocation created. A name collision
     // must never remove another export's partial file.
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(partial)
         .map_err(|_| CompleteTableExportError::WriteFailed)?;
-    let result = export_to_partial(table, format, &mut file, cancelled, load_page, progress);
-    drop(file);
+    let mut buffered = BufWriter::with_capacity(64 * 1024, file);
+    let result = export_to_partial(table, format, &mut buffered, cancelled, load_page, progress);
+    // into_inner flushes buffered bytes and drops the File. A flush failure must
+    // surface here so an incomplete partial file is never renamed into place.
+    let flush = buffered
+        .into_inner()
+        .map(|_| ())
+        .map_err(|_| CompleteTableExportError::WriteFailed);
+    let result = result.and_then(|rows| flush.map(|_| rows));
     match result {
         Ok(rows) => {
             if cancelled.load(Ordering::Relaxed) {
@@ -363,10 +371,10 @@ fn export_with_partial(
     }
 }
 
-fn export_to_partial(
+fn export_to_partial<W: Write>(
     table: &str,
     format: CompleteTableFormat,
-    file: &mut File,
+    file: &mut W,
     cancelled: &AtomicBool,
     load_page: &mut PageLoader<'_>,
     progress: &mut Progress<'_>,
@@ -380,10 +388,10 @@ fn export_to_partial(
     Ok(rows)
 }
 
-fn write_pages(
+fn write_pages<W: Write>(
     table: &str,
     format: CompleteTableFormat,
-    file: &mut File,
+    file: &mut W,
     cancelled: &AtomicBool,
     load_page: &mut PageLoader<'_>,
     progress: &mut Progress<'_>,
@@ -512,13 +520,13 @@ fn check_cancel(cancelled: &AtomicBool) -> Result<(), CompleteTableExportError> 
     }
 }
 
-fn write_bytes(file: &mut File, bytes: &[u8]) -> Result<(), CompleteTableExportError> {
+fn write_bytes<W: Write>(file: &mut W, bytes: &[u8]) -> Result<(), CompleteTableExportError> {
     file.write_all(bytes)
         .map_err(|_| CompleteTableExportError::WriteFailed)
 }
 
-fn write_csv_header(
-    file: &mut File,
+fn write_csv_header<W: Write>(
+    file: &mut W,
     columns: &[CompleteTableColumn],
 ) -> Result<(), CompleteTableExportError> {
     for (i, column) in columns.iter().enumerate() {
@@ -530,7 +538,10 @@ fn write_csv_header(
     write_bytes(file, b"\r\n")
 }
 
-fn write_csv_row(file: &mut File, row: &[Option<String>]) -> Result<(), CompleteTableExportError> {
+fn write_csv_row<W: Write>(
+    file: &mut W,
+    row: &[Option<String>],
+) -> Result<(), CompleteTableExportError> {
     for (i, value) in row.iter().enumerate() {
         if i > 0 {
             write_bytes(file, b",")?;
@@ -540,7 +551,10 @@ fn write_csv_row(file: &mut File, row: &[Option<String>]) -> Result<(), Complete
     write_bytes(file, b"\r\n")
 }
 
-fn write_csv_field(file: &mut File, value: Option<&str>) -> Result<(), CompleteTableExportError> {
+fn write_csv_field<W: Write>(
+    file: &mut W,
+    value: Option<&str>,
+) -> Result<(), CompleteTableExportError> {
     let Some(value) = value else {
         return Ok(());
     };
@@ -559,8 +573,8 @@ fn write_csv_field(file: &mut File, value: Option<&str>) -> Result<(), CompleteT
     }
 }
 
-fn write_json_row(
-    file: &mut File,
+fn write_json_row<W: Write>(
+    file: &mut W,
     columns: &[CompleteTableColumn],
     row: &[Option<String>],
 ) -> Result<(), CompleteTableExportError> {
@@ -579,8 +593,8 @@ fn write_json_row(
     write_bytes(file, b"}")
 }
 
-fn write_sql_prefix(
-    file: &mut File,
+fn write_sql_prefix<W: Write>(
+    file: &mut W,
     table: &str,
     columns: &[CompleteTableColumn],
 ) -> Result<(), CompleteTableExportError> {
@@ -599,8 +613,8 @@ fn write_sql_prefix(
     )
 }
 
-fn write_sql_rows(
-    file: &mut File,
+fn write_sql_rows<W: Write>(
+    file: &mut W,
     columns: &[CompleteTableColumn],
     rows: &[Vec<Option<String>>],
     cancelled: &AtomicBool,
@@ -625,7 +639,7 @@ fn write_sql_rows(
 fn quote_id(value: &str) -> String {
     format!("`{}`", value.replace('`', "``"))
 }
-fn write_sql_string(file: &mut File, value: &str) -> Result<(), CompleteTableExportError> {
+fn write_sql_string<W: Write>(file: &mut W, value: &str) -> Result<(), CompleteTableExportError> {
     write_bytes(file, b"'")?;
     for byte in value.bytes() {
         match byte {
@@ -637,8 +651,8 @@ fn write_sql_string(file: &mut File, value: &str) -> Result<(), CompleteTableExp
     write_bytes(file, b"'")
 }
 
-fn write_sql_literal(
-    file: &mut File,
+fn write_sql_literal<W: Write>(
+    file: &mut W,
     value: Option<&str>,
     kind: ColumnKind,
     data_type: &str,
@@ -691,7 +705,7 @@ fn write_sql_literal(
     }
 }
 
-fn write_json_string(file: &mut File, value: &str) -> Result<(), CompleteTableExportError> {
+fn write_json_string<W: Write>(file: &mut W, value: &str) -> Result<(), CompleteTableExportError> {
     write_bytes(file, b"\"")?;
     for ch in value.chars() {
         match ch {
@@ -734,8 +748,8 @@ fn swift_float_exponent(number: String) -> String {
     format!("{mantissa}{sign}{digits}")
 }
 
-fn write_typed_json(
-    file: &mut File,
+fn write_typed_json<W: Write>(
+    file: &mut W,
     value: &str,
     data_type: &str,
     kind: ColumnKind,
@@ -1128,6 +1142,36 @@ mod tests {
         assert_eq!(fs::read_to_string(&partial).unwrap(), "another operation");
         fs::remove_file(path).unwrap();
         fs::remove_file(partial).unwrap();
+    }
+
+    #[test]
+    fn flush_failure_is_reported_as_write_failure() {
+        struct FailingFlush;
+
+        impl Write for FailingFlush {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("simulated flush failure"))
+            }
+        }
+
+        let mut writer = FailingFlush;
+        let mut loader =
+            |_: &ExportPageRequest| Ok(page(vec![vec![Some("1".into()), None]], false, false));
+        assert_eq!(
+            export_to_partial(
+                "events",
+                CompleteTableFormat::Csv,
+                &mut writer,
+                &AtomicBool::new(false),
+                &mut loader,
+                &mut |_| {},
+            ),
+            Err(CompleteTableExportError::WriteFailed)
+        );
     }
 
     #[test]
