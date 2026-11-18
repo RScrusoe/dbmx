@@ -115,22 +115,74 @@ impl Default for NativeAccentPreferenceStore {
     }
 }
 
-/// Queue native writes in input order; synchronization and disk access stay off Rune's thread.
-#[cfg(target_os = "macos")]
-pub fn enqueue_native_accent(value: String) {
-    static WRITES: std::sync::OnceLock<std::sync::mpsc::Sender<String>> =
-        std::sync::OnceLock::new();
-    let sender = WRITES.get_or_init(|| {
-        let (sender, receiver) = std::sync::mpsc::channel::<String>();
-        std::thread::spawn(move || {
-            let mut store = NativeAccentPreferenceStore::default();
-            for value in receiver {
-                store.set_string(ACCENT_DEFAULTS_KEY, &value);
+/// A queued native preference write, or a barrier whose ack fires after all preceding writes.
+#[cfg(any(target_os = "macos", test))]
+enum NativeAccentMessage {
+    Write(String),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+/// Processes messages in FIFO order; synchronization and disk access stay off Rune's thread.
+#[cfg(any(target_os = "macos", test))]
+fn run_native_accent_writer<S: AccentPreferenceStore>(
+    receiver: std::sync::mpsc::Receiver<NativeAccentMessage>,
+    mut store: S,
+) {
+    for message in receiver {
+        match message {
+            NativeAccentMessage::Write(value) => store.set_string(ACCENT_DEFAULTS_KEY, &value),
+            // The channel is FIFO, so this ack proves every earlier write has landed.
+            NativeAccentMessage::Flush(ack) => {
+                let _ = ack.send(());
             }
+        }
+    }
+}
+
+/// Enqueue a barrier and wait for its ack, giving up at `deadline` instead of hanging shutdown.
+#[cfg(any(target_os = "macos", test))]
+fn flush_accent_channel(
+    sender: &std::sync::mpsc::Sender<NativeAccentMessage>,
+    deadline: std::time::Duration,
+) {
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+    if sender.send(NativeAccentMessage::Flush(ack_tx)).is_err() {
+        return;
+    }
+    let _ = ack_rx.recv_timeout(deadline);
+}
+
+#[cfg(target_os = "macos")]
+static NATIVE_ACCENT_WRITES: std::sync::OnceLock<std::sync::mpsc::Sender<NativeAccentMessage>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn native_accent_sender() -> &'static std::sync::mpsc::Sender<NativeAccentMessage> {
+    NATIVE_ACCENT_WRITES.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel::<NativeAccentMessage>();
+        std::thread::spawn(move || {
+            run_native_accent_writer(receiver, NativeAccentPreferenceStore::default());
         });
         sender
-    });
-    let _ = sender.send(value);
+    })
+}
+
+/// Queue native writes in input order. Enqueueing never blocks Rune's thread.
+#[cfg(target_os = "macos")]
+pub fn enqueue_native_accent(value: String) {
+    let _ = native_accent_sender().send(NativeAccentMessage::Write(value));
+}
+
+/// Wait briefly for all previously enqueued accent writes to reach native preferences.
+///
+/// Rune gives shutdown only ~2s before terminating, so a stuck writer must not hang the app.
+#[cfg(target_os = "macos")]
+pub fn flush_native_accent() {
+    // Never spawn a writer at shutdown if no accent was ever changed.
+    let Some(sender) = NATIVE_ACCENT_WRITES.get() else {
+        return;
+    };
+    flush_accent_channel(sender, std::time::Duration::from_secs(2));
 }
 
 /// Accent behavior bound to an injected preference store.
@@ -463,5 +515,53 @@ mod tests {
         prefs.reset();
         assert_eq!(prefs.stored_hex().as_deref(), Some(""));
         assert_eq!(prefs.apply(base).c.text_accent.hex(), "#0a7082ff");
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedStore(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+    impl AccentPreferenceStore for SharedStore {
+        fn get_string(&self, _key: &str) -> Option<String> {
+            None
+        }
+        fn set_string(&mut self, _key: &str, value: &str) {
+            self.0.lock().unwrap().push(value.to_owned());
+        }
+    }
+
+    #[test]
+    fn accent_flush_ack_follows_all_queued_writes() {
+        let (tx, rx) = std::sync::mpsc::channel::<NativeAccentMessage>();
+        let seen = SharedStore::default();
+        let store = seen.clone();
+        std::thread::spawn(move || run_native_accent_writer(rx, store));
+        tx.send(NativeAccentMessage::Write("#111111".into()))
+            .unwrap();
+        tx.send(NativeAccentMessage::Write("#222222".into()))
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        flush_accent_channel(&tx, std::time::Duration::from_secs(2));
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(*seen.0.lock().unwrap(), ["#111111", "#222222"]);
+    }
+
+    #[test]
+    fn accent_flush_gives_up_when_worker_never_acks() {
+        let (tx, rx) = std::sync::mpsc::channel::<NativeAccentMessage>();
+        // Keep the receiver alive but never run a worker, so no Flush ack is sent.
+        let _receiver = rx;
+        let short = std::time::Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        flush_accent_channel(&tx, short);
+        let waited = started.elapsed();
+        assert!(
+            waited >= short,
+            "flush returned before the deadline: {waited:?}"
+        );
+        assert!(
+            waited < std::time::Duration::from_secs(2),
+            "flush hung: {waited:?}"
+        );
     }
 }

@@ -37,9 +37,62 @@ pub(crate) struct OverviewState {
     pub loading: bool,
     pub error: Option<String>,
     pub generation: u64,
+    /// Context the stored data (or in-flight request) belongs to. A mismatch
+    /// with the active context means every field here belongs to another table.
+    pub identity: Option<(String, String, String)>,
 }
+
+pub(crate) fn overview_identity(s: &State) -> Option<(String, String, String)> {
+    Some((s.profile.clone()?, s.database.clone()?, s.table.clone()?))
+}
+
+fn overview_is_current(s: &State) -> bool {
+    s.overview.identity.is_some() && s.overview.identity == overview_identity(s)
+}
+
+/// Drop everything tied to the previous connection context. Every
+/// table/database/profile (and tab) context change funnels through here so a
+/// stale overview can never be shown under a new table name.
+pub(crate) fn invalidate_overview(s: &mut State) {
+    s.overview.data = None;
+    s.overview.error = None;
+    s.overview.loading = false;
+    s.overview.identity = None;
+    next_generation(&mut s.overview.generation);
+}
+
+fn complete_request(
+    s: &mut State,
+    identity: (String, String, String),
+    generation: u64,
+    result: Result<my_dbms_ffi::TableOverviewRecord, my_dbms_ffi::ExplorerError>,
+) {
+    if s.overview.generation != generation || s.overview.identity.as_ref() != Some(&identity) {
+        // A newer request or an explicit invalidation already owns the pane.
+        return;
+    }
+    if overview_identity(s).as_ref() != Some(&identity) {
+        // The connection context changed without an overview invalidation
+        // (for example a tab switch). Abandon the result instead of leaving a
+        // spinner that can never complete for this context.
+        s.overview.loading = false;
+        return;
+    }
+    s.overview.loading = false;
+    match result {
+        Ok(data) => s.overview.data = Some(data),
+        Err(_) => {
+            s.overview.error =
+                Some("Table metadata could not be loaded. Try Refresh metadata.".into())
+        }
+    }
+}
+
 pub(crate) fn request(s: &mut State) {
     s.route = Route::Overview;
+    let Some(identity) = overview_identity(s) else {
+        return;
+    };
     let (Some(engine), Some(profile), Some(database), Some(table)) = (
         s.engine.clone(),
         s.profile.clone(),
@@ -55,25 +108,10 @@ pub(crate) fn request(s: &mut State) {
     s.overview.loading = true;
     s.overview.error = None;
     s.overview.data = None;
+    s.overview.identity = Some(identity.clone());
     std::thread::spawn(move || {
         let result = engine.table_overview(profile.clone(), database.clone(), table.clone());
-        handle.update(move |s, _| {
-            if s.overview.generation != generation
-                || s.profile.as_ref() != Some(&profile)
-                || s.database.as_ref() != Some(&database)
-                || s.table.as_ref() != Some(&table)
-            {
-                return;
-            }
-            s.overview.loading = false;
-            match result {
-                Ok(data) => s.overview.data = Some(data),
-                Err(_) => {
-                    s.overview.error =
-                        Some("Table metadata could not be loaded. Try Refresh metadata.".into())
-                }
-            }
-        });
+        handle.update(move |s, _| complete_request(s, identity, generation, result));
     });
 }
 fn count(n: Option<u64>) -> String {
@@ -111,8 +149,14 @@ fn bytes(n: Option<u64>) -> String {
         &rounded
     };
     let (integer, fraction) = compact.split_once('.').unwrap_or((compact, ""));
-    let integer = integer
-        .parse::<u64>()
+    let parsed = integer.parse::<u64>();
+    // Rounding can carry a value just under the next unit to 1000; promote
+    // instead of surfacing a misleading "1,000 kB".
+    if parsed == Ok(1000) {
+        let next = (unit + 1).min(UNITS.len() - 1);
+        return format!("1 {}", UNITS[next]);
+    }
+    let integer = parsed
         .map(grouped_count)
         .unwrap_or_else(|_| integer.to_owned());
     let number = if fraction.is_empty() {
@@ -161,8 +205,7 @@ fn state_message(title: &str, description: String, k: &rune_kit::Kit) -> El {
         .child(text(description).font(k.ty.small).color(k.c.text_muted))
 }
 fn cancel(s: &mut State) {
-    next_generation(&mut s.overview.generation);
-    s.overview.loading = false;
+    invalidate_overview(s);
 }
 fn section_header(
     title: &str,
@@ -235,6 +278,15 @@ pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
                     .key("refresh-table-overview"),
             ),
     );
+    if !overview_is_current(s) {
+        return body
+            .child(state_message(
+                IDLE_TITLE,
+                idle_description(s.table.as_deref().unwrap_or("this table")),
+                k,
+            ))
+            .child(Button::new("Load Overview").on_press(request).build(k));
+    }
     if s.overview.loading {
         return body
             .child(state_message(LOADING_TITLE, LOADING_DESCRIPTION.into(), k))
@@ -592,6 +644,12 @@ mod tests {
         assert_eq!(bytes(Some(u64::MAX)), "9,223.37 PB");
     }
     #[test]
+    fn byte_rounding_promotes_unit() {
+        assert_eq!(bytes(Some(999_999)), "1 MB");
+        assert_eq!(bytes(Some(999_999_999)), "1 GB");
+        assert_eq!(bytes(Some(999_999_999_999)), "1 TB");
+    }
+    #[test]
     fn charset_and_idle_copy_match_swift() {
         assert_eq!(
             character_set(Some("utf8mb4_0900_ai_ci"), Some("utf8mb4")),
@@ -622,5 +680,147 @@ mod tests {
         assert!(PROPERTY_MIN_WIDTH <= 240.0);
         assert!(COLUMN_FIXED_WIDTH <= 360.0);
         assert!(INDEX_FIXED_WIDTH <= 240.0);
+    }
+
+    fn installed_state() -> State {
+        let mut s = State::default();
+        crate::tabs_host::initialize(&mut s, None);
+        s.route = Route::Overview;
+        s.profile = Some("profile-a".into());
+        s.database = Some("tenant_a".into());
+        s.table = Some("table_a".into());
+        s.overview.identity = overview_identity(&s);
+        s.overview.generation = 7;
+        s.overview.data = Some(my_dbms_ffi::TableOverviewRecord {
+            columns: vec![],
+            indexes: vec![],
+            stats: my_dbms_ffi::TableStatsRecord {
+                engine: Some("STALE_ENGINE_MARKER".into()),
+                collation: None,
+                comment: None,
+                estimated_rows: Some(42),
+                data_length: None,
+                index_length: None,
+                created_at: None,
+                updated_at: None,
+                data_free: None,
+                avg_row_length: None,
+                row_format: None,
+                charset: None,
+                auto_increment_next: None,
+            },
+        });
+        s
+    }
+
+    fn rendered_text(s: State) -> Vec<String> {
+        let mut runtime =
+            rune::Runtime::new(s, crate::view, (900.0, 620.0), rune::Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime
+            .elements()
+            .iter()
+            .filter_map(|element| element.text.as_deref().map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn switching_table_clears_stale_overview_and_shows_idle() {
+        let mut s = installed_state();
+        assert!(overview_is_current(&s));
+
+        crate::choose_table(&mut s, "table_b".into(), false);
+
+        assert!(s.overview.data.is_none());
+        assert!(s.overview.error.is_none());
+        assert!(!s.overview.loading);
+        assert!(s.overview.identity.is_none());
+        assert!(!overview_is_current(&s));
+        let texts = rendered_text(s);
+        assert!(texts.iter().any(|text| text.contains(IDLE_TITLE)));
+        assert!(!texts
+            .iter()
+            .any(|text| text.contains("STALE_ENGINE_MARKER")));
+    }
+
+    #[test]
+    fn stale_in_flight_completion_cannot_install_data_under_new_table() {
+        let mut s = installed_state();
+        s.overview.data = None;
+        s.overview.loading = true;
+        let stale_identity = overview_identity(&s).unwrap();
+        let stale_generation = s.overview.generation;
+
+        // A table switch invalidates: the stale worker result is rejected and
+        // must not leave a spinner or metadata behind.
+        crate::choose_table(&mut s, "table_b".into(), false);
+        complete_request(
+            &mut s,
+            stale_identity.clone(),
+            stale_generation,
+            Ok(installed_state().overview.data.unwrap()),
+        );
+        assert!(s.overview.data.is_none());
+        assert!(!s.overview.loading);
+        assert!(s.overview.identity.is_none());
+    }
+
+    #[test]
+    fn context_change_without_invalidation_clears_loading_and_cannot_install_stale_data() {
+        let mut s = installed_state();
+        s.overview.data = None;
+        s.overview.loading = true;
+        let stale_identity = overview_identity(&s).unwrap();
+        let stale_generation = s.overview.generation;
+
+        // Tab switches change the shared context outside this module. The
+        // completion must abandon its result rather than strand loading=true.
+        s.table = Some("table_b".into());
+        assert!(!overview_is_current(&s));
+        complete_request(
+            &mut s,
+            stale_identity.clone(),
+            stale_generation,
+            Ok(installed_state().overview.data.unwrap()),
+        );
+        assert!(s.overview.data.is_none());
+        assert!(!s.overview.loading);
+
+        // Returning to the original table must not resurrect the stale result:
+        // the pane is idle and the user has an explicit Load Overview action.
+        s.table = Some("table_a".into());
+        assert!(overview_is_current(&s));
+        assert!(s.overview.data.is_none());
+        let texts = rendered_text(s);
+        assert!(texts.iter().any(|text| text.contains(IDLE_TITLE)));
+        assert!(!texts
+            .iter()
+            .any(|text| text.contains("STALE_ENGINE_MARKER")));
+    }
+
+    #[test]
+    fn switching_away_and_back_requires_a_fresh_overview() {
+        let mut s = installed_state();
+        let generation = s.overview.generation;
+
+        crate::choose_table(&mut s, "table_b".into(), false);
+        let after_switch = s.overview.generation;
+        assert!(after_switch > generation);
+        crate::choose_table(&mut s, "table_a".into(), false);
+
+        assert!(s.overview.generation > after_switch);
+        assert!(s.overview.identity.is_none());
+        assert!(s.overview.data.is_none());
+        assert!(!overview_is_current(&s));
+    }
+
+    #[test]
+    fn current_context_loading_still_renders_the_spinner() {
+        let mut s = installed_state();
+        s.overview.data = None;
+        s.overview.loading = true;
+        assert!(overview_is_current(&s));
+        let texts = rendered_text(s);
+        assert!(texts.iter().any(|text| text.contains(LOADING_TITLE)));
     }
 }

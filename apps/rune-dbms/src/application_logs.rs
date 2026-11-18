@@ -77,15 +77,12 @@ pub trait LogProcessRunner: Send + Sync {
 pub struct SystemLogFileSystem;
 impl LogFileSystem for SystemLogFileSystem {
     fn create_dir(&self, p: &Path) -> io::Result<()> {
-        let existed = p.exists();
         fs::create_dir_all(p)?;
         #[cfg(unix)]
-        if !existed {
+        {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(p, fs::Permissions::from_mode(0o700))?;
         }
-        #[cfg(not(unix))]
-        let _ = existed;
         Ok(())
     }
     fn create_private_file(&self, p: &Path) -> io::Result<File> {
@@ -372,6 +369,33 @@ mod tests {
         drop(file);
         std::fs::remove_file(file_path).unwrap();
         std::fs::remove_dir(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_dir_repairs_permissions_on_a_pre_existing_loose_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "mydbms-log-repair-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        SystemLogFileSystem.create_dir(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        fs::remove_dir(&path).unwrap();
     }
 
     #[test]

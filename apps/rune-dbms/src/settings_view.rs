@@ -85,11 +85,21 @@ impl Drop for SettingsViewState {
             // Invalid numeric text retains the last valid value, like Swift's
             // numeric binding; valid boundary values are clamped as on Apply.
             let mut snapshot = self.settings.clone();
-            if let Ok(value) = parse_timeout(&self.connect_timeout.text) {
-                snapshot.connect_timeout_seconds = Some(value.clamp(1, 600) as u32);
+            match parse_timeout(&self.connect_timeout.text) {
+                Ok(value) => snapshot.connect_timeout_seconds = Some(value.clamp(1, 600) as u32),
+                // save_settings requires both timeouts to be Some; an invalid
+                // draft must not collapse the whole final save to nothing.
+                Err(_) => {
+                    snapshot.connect_timeout_seconds =
+                        Some(snapshot.effective_connect_timeout_seconds());
+                }
             }
-            if let Ok(value) = parse_timeout(&self.query_timeout.text) {
-                snapshot.query_timeout_seconds = Some(value.clamp(1, 600) as u32);
+            match parse_timeout(&self.query_timeout.text) {
+                Ok(value) => snapshot.query_timeout_seconds = Some(value.clamp(1, 600) as u32),
+                Err(_) => {
+                    snapshot.query_timeout_seconds =
+                        Some(snapshot.effective_query_timeout_seconds());
+                }
             }
             save(snapshot);
         }
@@ -188,6 +198,12 @@ impl SettingsViewState {
             Err(_) => {
                 self.message = "Settings could not be loaded.".into();
                 self.error = Some(self.message.clone());
+                // A failed load must not arm an autosave of the default draft:
+                // ~0.2s later that would overwrite the user's real preferences.
+                // Observe the current draft as-is so no change is detected and
+                // the load error stays visible until the user acts.
+                self.observed_draft = Some(self.draft_signature());
+                self.autosave_deadline = None;
             }
         }
         true
@@ -945,6 +961,29 @@ mod tests {
     }
 
     #[test]
+    fn failed_load_never_arms_autosave_of_default_draft() {
+        let mut state = SettingsViewState::default();
+        let SettingsAction::Load { generation } = state.begin_load() else {
+            unreachable!()
+        };
+        assert!(state.accept_load(generation, Err("settings store unreadable")));
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Settings could not be loaded.")
+        );
+        // A failed load must not make the unchanged default draft look like a
+        // new edit: no save may be armed and the error must stay visible.
+        for now in [1.0, 1.2, 1.5, 2.0, 5.0] {
+            assert!(state.poll_autosave(now).is_none(), "save armed at {now}");
+            assert!(state.autosave_wake_after(now).is_none());
+            assert_eq!(
+                state.error.as_deref(),
+                Some("Settings could not be loaded.")
+            );
+        }
+    }
+
+    #[test]
     fn stale_completion_is_ignored_and_errors_are_redacted() {
         let mut s = SettingsViewState::default();
         let SettingsAction::Load { generation } = s.begin_load() else {
@@ -1272,5 +1311,26 @@ mod shutdown_tests {
                 .connect_timeout_seconds,
             Some(42)
         );
+    }
+
+    #[test]
+    fn shutdown_persists_both_timeouts_when_a_draft_value_is_invalid() {
+        let received = Arc::new(Mutex::new(None));
+        let capture = received.clone();
+        let mut state = SettingsViewState::default();
+        // A successful load with no overrides leaves both timeout fields None;
+        // save_settings requires them to be Some before it writes anything.
+        state.settings.connect_timeout_seconds = None;
+        state.settings.query_timeout_seconds = None;
+        state.settings.default_timestamp_mode = TimestampDisplayMode::Utc;
+        state.install_shutdown_save(move |settings| *capture.lock().unwrap() = Some(settings));
+        state.connect_timeout = TextEdit::new("not a number");
+        drop(state);
+        let settings = received.lock().unwrap().clone().unwrap();
+        // The invalid draft falls back to the effective value instead of
+        // collapsing the whole final save. Both fields stay persistable.
+        assert_eq!(settings.connect_timeout_seconds, Some(10));
+        assert_eq!(settings.query_timeout_seconds, Some(60));
+        assert_eq!(settings.default_timestamp_mode, TimestampDisplayMode::Utc);
     }
 }

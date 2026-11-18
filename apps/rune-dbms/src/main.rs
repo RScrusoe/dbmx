@@ -1109,6 +1109,7 @@ fn page_completion_is_current(
 
 fn return_to_connections(s: &mut State) {
     stash_active_browse_state(s);
+    overview::invalidate_overview(s);
     invalidate_query_context(s);
     next_generation(&mut s.quick_connect_generation);
     next_generation(&mut s.database_catalog_generation);
@@ -1494,6 +1495,7 @@ fn choose_profile(s: &mut State, id: String) {
     s.quick_connect_pending = None;
     s.quick_connect_error = None;
     reset_row_detail_state(s);
+    overview::invalidate_overview(s);
     invalidate_query_context(s);
     stash_active_browse_state(s);
     let generation = next_generation(&mut s.database_catalog_generation);
@@ -1640,6 +1642,7 @@ thread_local! { static ACTIVE_HANDLE: std::sync::Mutex<Option<rune::AppHandle<St
 
 fn choose_database(s: &mut State, name: String) {
     reset_row_detail_state(s);
+    overview::invalidate_overview(s);
     invalidate_query_context(s);
     stash_active_browse_state(s);
     let Some(profile) = s.profile.clone() else {
@@ -1738,6 +1741,7 @@ fn refresh_table_catalog(s: &mut State) {
                                 .as_ref()
                                 .is_some_and(|table| !s.tables.contains(table))
                             {
+                                overview::invalidate_overview(s);
                                 s.table = None;
                                 s.has_page = false;
                                 next_generation(&mut s.page_generation);
@@ -1767,6 +1771,7 @@ fn reset_row_detail_state(s: &mut State) {
 
 fn choose_table(s: &mut State, name: String, refresh: bool) {
     s.table_sidebar_highlight = None;
+    overview::invalidate_overview(s);
     reset_row_detail_state(s);
     if let Some(model) = s.cell_editor.as_mut() {
         model.cancel();
@@ -2545,10 +2550,12 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     }
     if event.is_command('t') {
         tabs_host::add(s);
+        overview::invalidate_overview(s);
         return true;
     }
     if event.is_command('d') {
         tabs_host::duplicate(s);
+        overview::invalidate_overview(s);
         return true;
     }
     if event.is_command('w') {
@@ -2558,6 +2565,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
             .map(|tabs| tabs.active().id.clone())
             .unwrap_or_default();
         tabs_host::close(s, &id);
+        overview::invalidate_overview(s);
         return true;
     }
     let browse_refresh_modal_open = s.cell_editor.is_some()
@@ -2601,12 +2609,14 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
                 .map(|tab| tab.id.clone())
             {
                 tabs_host::select(s, &id);
+                overview::invalidate_overview(s);
             }
             return true;
         }
     }
     if event.mods.ctrl && matches!(event.key, rune::Key::Tab) {
         tabs_host::switch_by_cycle(s, !event.mods.shift);
+        overview::invalidate_overview(s);
         return true;
     }
     let scratchpad_shortcut = event.is_command('y') && event.mods.shift && event.mods.cmd
@@ -3225,6 +3235,7 @@ const APP_SCENES: &[(&str, fn(&mut State))] = &[
     ("fixture-overview", |s| {
         fixture_grid_scene(s);
         s.route = Route::Overview;
+        s.overview.identity = overview::overview_identity(s);
         s.overview.data = Some(my_dbms_ffi::TableOverviewRecord {
             columns: s.grid.column_metadata().to_vec(),
             indexes: vec![],
@@ -5404,6 +5415,8 @@ fn main() {
     }
     app.run();
     settings_save_host::flush_settings_save();
+    #[cfg(target_os = "macos")]
+    settings_view::appearance::flush_native_accent();
     tabs_host::flush_session_save();
     table_sidebar_navigation::flush();
 }

@@ -143,11 +143,13 @@ pub fn view<H: 'static>(
         ("Reveal Parameter Values", actions.reveal_after_confirmation)
     };
     let b = Button::new(label).variant(ButtonVariant::Neutral);
-    head = head.child(if let Some(f) = action {
-        b.on_press(f).build(k)
-    } else {
-        b.disabled(true).build(k)
-    });
+    head = head.child(
+        if let Some(f) = action.filter(|_| any_event_has_parameters(model)) {
+            b.on_press(f).build(k)
+        } else {
+            b.disabled(true).build(k)
+        },
+    );
     head = head.child(application_logs);
     root = root.child(head).child(metric_strip(model, k));
     if model.loading {
@@ -232,11 +234,7 @@ pub fn view<H: 'static>(
     } else {
         all.disabled(true).build(k)
     });
-    let mut operation_names: Vec<String> =
-        model.events.iter().map(|e| e.operation.clone()).collect();
-    operation_names.sort();
-    operation_names.dedup();
-    for name in operation_names.into_iter().take(12) {
+    for name in operation_filter_names(model) {
         let chosen = model.filter.operation.as_deref() == Some(name.as_str());
         let label = if chosen {
             format!("✓ {name}")
@@ -315,6 +313,35 @@ pub fn view<H: 'static>(
     };
     split = split.child(detail);
     root.child(split)
+}
+
+/// First 12 distinct operation names, plus the active filter even when it
+/// sorts beyond that window so it can always be deselected.
+fn operation_filter_names(model: &Model) -> Vec<String> {
+    let mut names: Vec<String> = model.events.iter().map(|e| e.operation.clone()).collect();
+    names.sort();
+    names.dedup();
+    let mut visible: Vec<String> = names.into_iter().take(12).collect();
+    if let Some(selected) = model.filter.operation.as_ref() {
+        if !visible.iter().any(|n| n == selected) {
+            visible.push(selected.clone());
+        }
+    }
+    visible
+}
+
+fn any_event_has_parameters(model: &Model) -> bool {
+    model.events.iter().any(|e| !e.parameters.is_empty())
+}
+
+fn cache_explorer_text(e: &Event) -> String {
+    format!(
+        "Cache state: {} · Explorer pool reused: {}",
+        e.cache.as_deref().unwrap_or("Not applicable"),
+        e.explorer_reused
+            .map(|v| if v { "yes" } else { "no" })
+            .unwrap_or("unavailable")
+    )
 }
 
 fn metric_strip(m: &Model, k: &rune_kit::Kit) -> El {
@@ -521,18 +548,7 @@ fn detail_view<H: 'static>(m: &Model, e: &Event, k: &rune_kit::Kit, a: Actions<H
     });
     d = d.child(section(
         "Cache and explorer pool",
-        &format!(
-            "Cache: {} · Evictions: {} · Explorer pool reused: {}",
-            e.cache.as_deref().unwrap_or("Not applicable"),
-            if e.cache.as_deref() == Some("Eviction") {
-                1
-            } else {
-                0
-            },
-            e.explorer_reused
-                .map(|v| if v { "yes" } else { "no" })
-                .unwrap_or("unavailable")
-        ),
+        &cache_explorer_text(e),
         k,
     ));
     if let Some(err) = &e.error {
@@ -832,5 +848,57 @@ mod tests {
         assert!(render_detail_with_text(&model, "Reveal…"));
         model.reveal_parameters = true;
         assert!(!render_detail_with_text(&model, "Reveal…"));
+    }
+
+    #[test]
+    fn selected_operation_filter_is_visible_even_beyond_the_first_twelve() {
+        let mut model = Model::default();
+        for i in 0..15 {
+            model
+                .events
+                .push(test_event(&format!("op-{i:02}"), "SELECT 1"));
+        }
+        let names = operation_filter_names(&model);
+        assert_eq!(names.len(), 12);
+        assert!(!names.iter().any(|n| n == "op-14"));
+
+        model.filter.operation = Some("op-14".into());
+        let names = operation_filter_names(&model);
+        assert!(names.iter().any(|n| n == "op-14"));
+        assert_eq!(names.len(), 13);
+
+        model.filter.operation = Some("op-00".into());
+        let names = operation_filter_names(&model);
+        assert_eq!(names.iter().filter(|n| *n == "op-00").count(), 1);
+        assert_eq!(names.len(), 12);
+    }
+
+    #[test]
+    fn reveal_button_gate_tracks_any_event_with_parameters() {
+        let mut model = Model::default();
+        assert!(!any_event_has_parameters(&model));
+
+        model.events.push({
+            let mut e = test_event("run query", "SELECT ?");
+            e.parameters.clear();
+            e
+        });
+        assert!(!any_event_has_parameters(&model));
+
+        model.events.push(test_event("run query", "SELECT ?"));
+        assert!(any_event_has_parameters(&model));
+    }
+
+    #[test]
+    fn cache_section_states_cache_without_a_fabricated_eviction_count() {
+        let mut e = test_event("fetch table page", "SELECT 1");
+        e.cache = Some("Eviction".into());
+        let text = cache_explorer_text(&e);
+        assert!(text.contains("Cache state: Eviction"), "{text}");
+        assert!(!text.contains("Evictions"), "{text}");
+
+        e.cache = None;
+        let text = cache_explorer_text(&e);
+        assert!(text.contains("Cache state: Not applicable"), "{text}");
     }
 }

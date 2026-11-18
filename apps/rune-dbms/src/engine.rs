@@ -37,14 +37,10 @@ impl crate::settings::SettingsStore for FfiSettingsStore {
             .map_err(|_| SettingsStoreError)
     }
     fn read_connect_timeout_secs(&self) -> Result<Option<u32>, Self::Error> {
-        self.engine
-            .read_connect_timeout_secs()
-            .map_err(|_| SettingsStoreError)
+        map_timeout_read(self.engine.read_connect_timeout_secs())
     }
     fn read_query_timeout_secs(&self) -> Result<Option<u32>, Self::Error> {
-        self.engine
-            .read_query_timeout_secs()
-            .map_err(|_| SettingsStoreError)
+        map_timeout_read(self.engine.read_query_timeout_secs())
     }
     fn write_connect_timeout_secs(&self, seconds: u32) -> Result<(), Self::Error> {
         self.engine
@@ -55,6 +51,20 @@ impl crate::settings::SettingsStore for FfiSettingsStore {
         self.engine
             .write_query_timeout_secs(seconds)
             .map_err(|_| SettingsStoreError)
+    }
+}
+
+fn map_timeout_read(
+    result: Result<Option<u32>, ExplorerError>,
+) -> Result<Option<u32>, SettingsStoreError> {
+    match result {
+        Ok(value) => Ok(value),
+        // A corrupt or out-of-range stored value surfaces as an invalid
+        // timeout. Cache-style handling of that value (treat it as unset so
+        // the caller applies its default) keeps one bad row from aborting the
+        // entire settings load; genuine storage failures still propagate.
+        Err(ExplorerError::InvalidConnectionTimeout) => Ok(None),
+        Err(_) => Err(SettingsStoreError),
     }
 }
 
@@ -192,6 +202,105 @@ mod settings_save_tests {
             save_settings(&store, &settings).unwrap_err(),
             "Startup setting could not be saved."
         );
+    }
+}
+
+#[cfg(test)]
+mod timeout_read_tests {
+    use super::*;
+    use crate::settings::{
+        load_settings, SettingsStore, DEFAULT_CONNECT_TIMEOUT_SECONDS,
+        DEFAULT_QUERY_TIMEOUT_SECONDS,
+    };
+
+    fn corrupt_stored_timeout() -> Result<Option<u32>, ExplorerError> {
+        Err(ExplorerError::InvalidConnectionTimeout)
+    }
+
+    fn storage_failure() -> Result<Option<u32>, ExplorerError> {
+        Err(ExplorerError::Persistence)
+    }
+
+    fn stored_timeout(seconds: u32) -> Result<Option<u32>, ExplorerError> {
+        Ok(Some(seconds))
+    }
+
+    struct FfiBackedStore {
+        connect: fn() -> Result<Option<u32>, ExplorerError>,
+        query: fn() -> Result<Option<u32>, ExplorerError>,
+    }
+
+    impl SettingsStore for FfiBackedStore {
+        type Error = SettingsStoreError;
+        fn read_app_setting(&self, _key: &str) -> Result<Option<String>, Self::Error> {
+            Ok(None)
+        }
+        fn write_app_setting(&self, _key: &str, _value: &str) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn read_connect_timeout_secs(&self) -> Result<Option<u32>, Self::Error> {
+            map_timeout_read((self.connect)())
+        }
+        fn read_query_timeout_secs(&self) -> Result<Option<u32>, Self::Error> {
+            map_timeout_read((self.query)())
+        }
+        fn write_connect_timeout_secs(&self, _seconds: u32) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn write_query_timeout_secs(&self, _seconds: u32) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn corrupt_stored_timeout_reads_as_none_without_failing_the_load() {
+        assert_eq!(map_timeout_read(corrupt_stored_timeout()).unwrap(), None);
+
+        let store = FfiBackedStore {
+            connect: corrupt_stored_timeout,
+            query: corrupt_stored_timeout,
+        };
+        let settings = load_settings(&store).expect("corrupt values must not abort settings load");
+        assert_eq!(settings.connect_timeout_seconds, None);
+        assert_eq!(settings.query_timeout_seconds, None);
+        assert_eq!(
+            settings.effective_connect_timeout_seconds(),
+            DEFAULT_CONNECT_TIMEOUT_SECONDS
+        );
+        assert_eq!(
+            settings.effective_query_timeout_seconds(),
+            DEFAULT_QUERY_TIMEOUT_SECONDS
+        );
+    }
+
+    #[test]
+    fn storage_failure_still_propagates_from_either_timeout_read() {
+        assert!(map_timeout_read(storage_failure()).is_err());
+
+        let connect_failure = FfiBackedStore {
+            connect: storage_failure,
+            query: || stored_timeout(30),
+        };
+        assert!(load_settings(&connect_failure).is_err());
+
+        let query_failure = FfiBackedStore {
+            connect: || stored_timeout(20),
+            query: storage_failure,
+        };
+        assert!(load_settings(&query_failure).is_err());
+    }
+
+    #[test]
+    fn valid_stored_timeouts_are_preserved() {
+        assert_eq!(map_timeout_read(stored_timeout(20)).unwrap(), Some(20));
+
+        let store = FfiBackedStore {
+            connect: || stored_timeout(20),
+            query: || stored_timeout(90),
+        };
+        let settings = load_settings(&store).unwrap();
+        assert_eq!(settings.connect_timeout_seconds, Some(20));
+        assert_eq!(settings.query_timeout_seconds, Some(90));
     }
 }
 
