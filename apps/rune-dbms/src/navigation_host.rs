@@ -1143,6 +1143,9 @@ impl State {
                 .unwrap_or_default(),
         );
         self.browse.offset = 0;
+        if self.table.is_some() {
+            crate::request_table_page(self, true, None);
+        }
     }
 }
 
@@ -1610,6 +1613,25 @@ mod tests {
                 retained,
             ],
             "PK equalities lead and non-overlapping active filters are preserved"
+        );
+    }
+
+    #[test]
+    fn scratchpad_filter_keys_reset_offset_and_request_a_fresh_page() {
+        let mut state = State::default();
+        super::super::fixture_null_scratchpad_scene(&mut state);
+        state.browse.offset = 12;
+        state.install_scratchpad_filter_keys(vec![crate::scratchpad::ScratchpadPrimaryKeyValue {
+            column: "id".into(),
+            value: "3".into(),
+        }]);
+        assert_eq!(
+            state.browse.offset, 0,
+            "the filtered page must start from the first row"
+        );
+        assert_eq!(
+            state.status, "Engine unavailable",
+            "installing PK filters dispatches a page request (the fixture has no engine)"
         );
     }
 

@@ -195,6 +195,10 @@ struct State {
     query_model: query::query_view::QueryConsoleModel,
     query_prepared: Option<grid::PreparedGridPage>,
     query_generation: u64,
+    /// Page-local sort descriptor for the installed SQL result. Never a
+    /// database sort: the SQL text owns the order returned by the engine.
+    query_local_sort: Option<TableSortInput>,
+    query_local_sort_generation: u64,
     query_context_key: Option<(String, String)>,
     query_editor_height: f32,
     settings: settings_view::SettingsViewState,
@@ -467,6 +471,7 @@ impl query::query_view::QueryConsoleHost for State {
             .map(|tabs| tabs.active().id.clone())
             .unwrap_or_default();
         let host_generation = next_generation(&mut self.query_generation);
+        clear_query_sort(self);
         self.query_context_key = Some(context_key.clone());
         let generation = request.generation;
         let timestamp_mode = self.settings.settings.default_timestamp_mode;
@@ -514,6 +519,7 @@ impl query::query_view::QueryConsoleHost for State {
     }
     fn install_query_page(&mut self, _page: TablePageRecord) {
         if let Some(prepared) = self.query_prepared.take() {
+            clear_query_sort(self);
             self.query_grid.install_page(prepared);
             self.query_model.result_rows = self.query_grid.row_count();
         }
@@ -1481,6 +1487,7 @@ fn choose_profile(s: &mut State, id: String) {
     next_generation(&mut s.quick_connect_generation);
     s.quick_connect_pending = None;
     s.quick_connect_error = None;
+    reset_row_detail_state(s);
     invalidate_query_context(s);
     stash_active_browse_state(s);
     let generation = next_generation(&mut s.database_catalog_generation);
@@ -1626,6 +1633,7 @@ fn complete_database_catalog_load(
 thread_local! { static ACTIVE_HANDLE: std::sync::Mutex<Option<rune::AppHandle<State>>> = const { std::sync::Mutex::new(None) }; }
 
 fn choose_database(s: &mut State, name: String) {
+    reset_row_detail_state(s);
     invalidate_query_context(s);
     stash_active_browse_state(s);
     let Some(profile) = s.profile.clone() else {
@@ -1743,8 +1751,17 @@ fn refresh_table_catalog(s: &mut State) {
     }
 }
 
+/// A new snapshot or connection-context switch owns a different row, so the
+/// previous selection and its column filter must not survive. Mirrors Swift's
+/// `resetRowDetailState` called on every snapshot install and context switch.
+fn reset_row_detail_state(s: &mut State) {
+    s.inspector = None;
+    s.inspector_filter.replace_text(String::new());
+}
+
 fn choose_table(s: &mut State, name: String, refresh: bool) {
     s.table_sidebar_highlight = None;
+    reset_row_detail_state(s);
     if let Some(model) = s.cell_editor.as_mut() {
         model.cancel();
     }
@@ -2013,6 +2030,7 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
         match result {
             Ok((prepared, has_primary_key, has_more, row_count, page_offset, prepared_diff)) => {
                 navigation_host::page_installed(s, &tab_id, &profile, &database, &table);
+                reset_row_detail_state(s);
                 let same_table = s.grid_key.as_deref() == Some(key.as_str());
                 install_grid_page(&mut s.grid, &key, same_table, prepared, has_primary_key);
                 clear_local_sort(s);
@@ -2272,6 +2290,83 @@ fn schedule_local_sort(s: &mut State, column: &str, direction: SortDir) {
             }
         });
     });
+}
+
+/// A header click on SQL results sorts the installed page only. The query is
+/// never re-run to change the order returned by the database.
+fn query_grid_sort(s: &mut State, column: &str, direction: SortDir, _tx: &mut Tx) {
+    schedule_query_local_sort(s, column, direction);
+}
+
+/// Right-click header menu for SQL results. Database scope is refused: it
+/// would change the SQL result, which the console treats as read-only.
+fn query_header_menu_sort(
+    s: &mut State,
+    column: &str,
+    scope: grid::HeaderSortScope,
+    direction: SortDir,
+    _tx: &mut Tx,
+) {
+    if !query::query_view::query_sort_scope_allows(scope) {
+        return;
+    }
+    match scope {
+        grid::HeaderSortScope::Database => {}
+        grid::HeaderSortScope::CurrentPage => schedule_query_local_sort(s, column, direction),
+        grid::HeaderSortScope::Clear => clear_query_sort(s),
+    }
+}
+
+fn schedule_query_local_sort(s: &mut State, column: &str, direction: SortDir) {
+    let Some(source) = s.query_grid.local_sort_source(column, direction) else {
+        return;
+    };
+    let table_key = source.table_key.clone();
+    let query_generation = s.query_generation;
+    let generation = next_generation(&mut s.query_local_sort_generation);
+    s.query_local_sort = Some(TableSortInput {
+        column: column.to_owned(),
+        direction: match direction {
+            SortDir::Ascending => TableSortDirection::Ascending,
+            SortDir::Descending => TableSortDirection::Descending,
+        },
+    });
+    s.query_grid.set_local_sort_enabled(true);
+    let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let prepared = grid::prepare_local_sort(source);
+        handle.update(move |state, _| {
+            install_query_local_sort(state, prepared, &table_key, query_generation, generation);
+        });
+    });
+}
+
+/// A page-local order must never outlive the result it was derived from.
+fn install_query_local_sort(
+    s: &mut State,
+    prepared: Option<(String, String, SortDir, Vec<usize>)>,
+    table_key: &str,
+    query_generation: u64,
+    generation: u64,
+) -> bool {
+    if s.query_generation != query_generation
+        || s.query_local_sort_generation != generation
+        || s.query_grid.table_key() != table_key
+    {
+        return false;
+    }
+    s.query_grid.install_local_sort_result(prepared)
+}
+
+fn clear_query_sort(s: &mut State) {
+    if s.query_local_sort.is_none() && !s.query_grid.local_sort_enabled() {
+        return;
+    }
+    s.query_local_sort = None;
+    next_generation(&mut s.query_local_sort_generation);
+    s.query_grid.set_local_sort_enabled(false);
 }
 
 fn select_page_size(s: &mut State, value: &str, _tx: &mut Tx) {
@@ -3281,6 +3376,9 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     _ => {}
                 }
             });
+        let sort_suffix = query::query_view::query_sort_label(s.query_local_sort.as_ref())
+            .filter(|_| s.query_grid.local_sort_enabled())
+            .unwrap_or_default();
         let mut results = col()
             .key("sql-results")
             .w_full()
@@ -3289,13 +3387,14 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .gap(6.0)
             .child(
                 text(format!(
-                    "Results · {} {}",
+                    "Results · {} {}{}",
                     s.query_grid.row_count(),
                     if s.query_grid.row_count() == 1 {
                         "row"
                     } else {
                         "rows"
-                    }
+                    },
+                    sort_suffix
                 ))
                 .font(k.ty.small)
                 .color(k.c.text_muted),
@@ -3304,12 +3403,12 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 grid::build_with_header_menu_layer(
                     s,
                     &k,
-                    |_s, _column, _direction, _tx| {},
+                    query_grid_sort,
                     None,
                     Some(query::query_view::inspect_query_row::<State>),
                     None,
                     Some(cell_menu_host::dispatch),
-                    None,
+                    Some(query_header_menu_sort),
                     Some(query_header_timestamp_options),
                     Some(query_header_timestamp_action),
                     Some(overlays),
@@ -5033,15 +5132,35 @@ fn open_grid_cell(s: &mut State, row: usize, column: usize, _tx: &mut Tx) {
     cell_host::open(s, row, column);
 }
 
+/// Clipboard payload for a fully resolved inspector field. Swift's row-detail
+/// copy canonicalizes tree-eligible JSON with `compactJSONForSave`, so copying
+/// the raw database bytes here would paste a different string on each platform.
+fn inspector_field_copy_value(cell: &grid::inspector::InspectorCell) -> Option<String> {
+    if cell.cached_json_tree.is_some() {
+        if let Some(raw) = cell.value.as_deref() {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) {
+                if let Ok(canonical) = serde_json::to_string(&parsed) {
+                    return Some(canonical);
+                }
+            }
+        }
+    }
+    cell.value.clone()
+}
+
 fn copy_inspector_field(s: &mut State, row: usize, column: usize, tx: &mut Tx) {
     let resolved = s
         .inspector
         .as_ref()
-        .filter(|i| i.row_index == row && inspector_dispatch::values_current(s))
+        // Identity is the stale-row guard: a complete cell for the exact row
+        // stays copyable while a fresh values read is in flight.
+        .filter(|i| {
+            i.row_index == row && Some(i.row_identity.as_str()) == s.grid.row_identity_at(row)
+        })
         .and_then(|i| i.cells.get(column))
         .filter(|c| !c.truncated);
     let value = if let Some(cell) = resolved {
-        cell.value.clone()
+        inspector_field_copy_value(cell)
     } else {
         if s.grid.cell_is_truncated(row, column) {
             s.error = Some("Copy blocked: this field is only a truncated preview".into());
@@ -6647,17 +6766,19 @@ mod tests {
         }
     }
 
+    fn synthetic_long_json_value() -> String {
+        serde_json::json!({
+            "long_property_name_for_layout_review": "synthetic value ".repeat(30),
+            "nested": {"unbroken": "synthetic".repeat(25), "items": [1, 2, 3]}
+        })
+        .to_string()
+    }
+
     fn long_json_inspector_fixture() -> State {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
         let mut inspected = grid::inspector::inspect_row(&state.grid, 0).unwrap();
-        inspected.cells[4].value = Some(
-            serde_json::json!({
-                "long_property_name_for_layout_review": "synthetic value ".repeat(30),
-                "nested": {"unbroken": "synthetic".repeat(25), "items": [1, 2, 3]}
-            })
-            .to_string(),
-        );
+        inspected.cells[4].value = Some(synthetic_long_json_value());
         inspected.cells[4].rendered_value = None;
         for cell in &mut inspected.cells {
             cell.refresh_caches();
@@ -6667,11 +6788,6 @@ mod tests {
         state.inspector_width = 320.0;
         state
     }
-
-    // Raw copy always reads the grid's stored cell, never the preview the
-    // inspector renders, so the long synthetic preview above must not change it.
-    const FIXTURE_RAW_PAYLOAD_JSON: &str =
-        r#"{"source":"fixture","event":"invoice.created","sequence":1001}"#;
 
     #[test]
     fn full_view_long_json_inspector_viewport_and_bounds_at_target_sizes() {
@@ -6783,10 +6899,11 @@ mod tests {
             runtime.pointer_up(point.0, point.1);
             runtime.frame(1.0 / 60.0);
             runtime.frame(1.0 / 60.0);
+            let expected = synthetic_long_json_value();
             assert_eq!(
                 clipboard.text().as_deref().map(String::as_str),
-                Some(FIXTURE_RAW_PAYLOAD_JSON),
-                "raw JSON copy must survive the layout change at {width}x{height}"
+                Some(expected.as_str()),
+                "a complete inspector cell for the exact row must survive the layout change at {width}x{height}"
             );
         }
     }
@@ -6881,6 +6998,81 @@ mod tests {
         assert_eq!(
             inspector_row_json(&state.grid, usize::MAX),
             Err("The inspected row is unavailable")
+        );
+    }
+
+    #[test]
+    fn mounted_copy_field_canonicalizes_tree_eligible_json() {
+        fn inspector_fixture() -> State {
+            let mut state = State::default();
+            fixture_grid_scene(&mut state);
+            let mut inspected = grid::inspector::inspect_row(&state.grid, 0).unwrap();
+            let cell = &mut inspected.cells[4];
+            cell.value = Some(" { \"a\" : [ 1, 2 ], \"b\" : 2 } ".into());
+            cell.rendered_value = cell.value.clone();
+            cell.refresh_caches();
+            state.inspector = Some(inspected);
+            state
+        }
+
+        let mut runtime = Runtime::new(
+            inspector_fixture(),
+            view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        runtime.frame(0.0);
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("row-inspector-copy-0-4"))
+            .expect("mounted JSON copy button")
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_move(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some(r#"{"a":[1,2],"b":2}"#)
+        );
+    }
+
+    #[test]
+    fn copy_inspector_field_uses_complete_cell_while_values_are_stale() {
+        fn state_with_resolved_row() -> State {
+            let mut state = State::default();
+            fixture_grid_scene(&mut state);
+            let mut inspected = grid::inspector::inspect_row(&state.grid, 2).unwrap();
+            let cell = &mut inspected.cells[4];
+            cell.value = Some("{\"complete\":true}".into());
+            cell.rendered_value = cell.value.clone();
+            cell.truncated = false;
+            cell.refresh_caches();
+            state.inspector = Some(inspected);
+            state
+        }
+
+        let mut state = state_with_resolved_row();
+        assert!(state.grid.cell_is_truncated(2, 4));
+        state.loading = true;
+        assert!(!inspector_dispatch::values_current(&state));
+        copy_inspector_field(&mut state, 2, 4, &mut Tx::default());
+        assert!(state.error.is_none());
+        assert_eq!(state.status, "Field copied");
+
+        // A row whose identity no longer matches must not reuse the stale cell.
+        let mut stale = state_with_resolved_row();
+        stale.inspector.as_mut().unwrap().row_identity = "stale-row".into();
+        copy_inspector_field(&mut stale, 2, 4, &mut Tx::default());
+        assert_eq!(
+            stale.error.as_deref(),
+            Some("Copy blocked: this field is only a truncated preview")
         );
     }
 
@@ -7561,6 +7753,69 @@ mod tests {
             },
         );
         assert_eq!(state.status, "Rows 1–1 loaded");
+    }
+
+    #[test]
+    fn complete_table_page_clears_stale_inspector_and_column_filter() {
+        let app = App::new(AppSpec::new("test", (100.0, 100.0), State::default, view));
+        let handle = app.handle();
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.inspector = grid::inspector::inspect_row(&state.grid, 0);
+        state.inspector_filter = TextEdit::new("payload");
+        state.page_generation = 2;
+        let tab_id = tabs_host::active_tab_id(&state);
+        let session_id = tabs_host::active_session_id(&state);
+        let key = grid_table_key("fixture-profile", "fixture_database", "fixture_events");
+        let presentation_key = tabs_host::contextual_ui_key(
+            &state,
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+        );
+        let displayed_request = TableBrowseInput {
+            offset: 0,
+            page_size: BrowsePageSize::TwentyFive,
+            filters: Vec::new(),
+            sort: None,
+            default_sort: None,
+        };
+        let refreshed =
+            grid::prepare_page("browse:refreshed", &no_primary_key_page("refreshed"), None)
+                .unwrap();
+        complete_table_page(
+            &mut state,
+            PageCompletion {
+                profile: "fixture-profile".into(),
+                database: "fixture_database".into(),
+                table: "fixture_events".into(),
+                tab_id,
+                session_id,
+                generation: 2,
+                key,
+                presentation_key,
+                displayed_request,
+                result: Ok((refreshed, false, false, 1, 0, None)),
+                timestamp_handle: handle,
+                refresh_status: None,
+            },
+        );
+        assert!(state.inspector.is_none());
+        assert!(state.inspector_filter.text.is_empty());
+    }
+
+    #[test]
+    fn choose_table_clears_stale_inspector_and_column_filter() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.inspector = grid::inspector::inspect_row(&state.grid, 0);
+        state.inspector_filter = TextEdit::new("payload");
+        assert!(state.inspector.is_some());
+
+        choose_table(&mut state, "another_table".into(), false);
+
+        assert!(state.inspector.is_none());
+        assert!(state.inspector_filter.text.is_empty());
     }
 
     #[test]
@@ -11707,6 +11962,217 @@ mod query_results_footer_tests {
             click(&mut rt);
             assert!(rt.state.export_open, "selected row can open export");
         }
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod query_local_sort_tests {
+    use super::*;
+    use my_dbms_ffi::{ColumnChunk, ColumnKind, TableColumnRecord};
+
+    const QUERY_SORT_KEY: &str = "query:sort-fixture";
+
+    fn query_sort_scene() -> State {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let page = TablePageRecord {
+            columns: Some(vec![TableColumnRecord {
+                name: "email".into(),
+                data_type: "VARCHAR(64)".into(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            }]),
+            column_chunks: vec![ColumnChunk {
+                kind: ColumnKind::Text,
+                null_bitmap: Vec::new(),
+                int64_values: Vec::new(),
+                float64_values: Vec::new(),
+                string_values: vec![
+                    "delta@example.test".into(),
+                    "alpha@example.test".into(),
+                    "charlie@example.test".into(),
+                    "bravo@example.test".into(),
+                ],
+                binary_values: Vec::new(),
+                truncated_bitmap: Vec::new(),
+            }],
+            offset: 0,
+            page_size: 100,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 4,
+            column_count: 1,
+            schema_generation: 1,
+            effective_sort: None,
+        };
+        let prepared = grid::prepare_page(QUERY_SORT_KEY, &page, None).expect("fixture page");
+        state.query_grid.install_page(prepared);
+        state
+    }
+
+    fn visible_emails(state: &State) -> Vec<String> {
+        let source_ids = (0..state.query_grid.row_count())
+            .map(|source| state.query_grid.row_identity_at(source).unwrap().to_owned())
+            .collect::<Vec<_>>();
+        (0..state.query_grid.row_count())
+            .map(|visible| {
+                let identity = state.query_grid.visible_row_identity_at(visible).unwrap();
+                let source = source_ids
+                    .iter()
+                    .position(|candidate| candidate == identity)
+                    .unwrap();
+                state
+                    .query_grid
+                    .raw_cell_value(source, 0)
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn sorted_emails() -> Vec<String> {
+        ["alpha", "bravo", "charlie", "delta"]
+            .iter()
+            .map(|name| format!("{name}@example.test"))
+            .collect()
+    }
+
+    fn complete_sort(
+        state: &mut State,
+        generation: u64,
+        sort_generation: u64,
+        direction: SortDir,
+    ) -> bool {
+        let source = state
+            .query_grid
+            .local_sort_source("email", direction)
+            .expect("email column is sortable");
+        let prepared = grid::prepare_local_sort(source);
+        install_query_local_sort(state, prepared, QUERY_SORT_KEY, generation, sort_generation)
+    }
+
+    #[test]
+    fn header_menu_current_page_sort_reorders_the_query_grid_without_refetch() {
+        let mut state = query_sort_scene();
+        let query_generation = state.query_generation;
+        let original = visible_emails(&state);
+        assert_ne!(original, sorted_emails());
+
+        query_header_menu_sort(
+            &mut state,
+            "email",
+            grid::HeaderSortScope::CurrentPage,
+            SortDir::Ascending,
+            &mut Tx::default(),
+        );
+        assert_eq!(state.query_generation, query_generation);
+        assert!(state.query_grid.local_sort_enabled());
+        assert_eq!(visible_emails(&state), original, "sort applies on install");
+
+        let sort_generation = state.query_local_sort_generation;
+        assert!(complete_sort(
+            &mut state,
+            query_generation,
+            sort_generation,
+            SortDir::Ascending
+        ));
+        assert_eq!(visible_emails(&state), sorted_emails());
+        assert_eq!(state.query_generation, query_generation);
+
+        let mut runtime =
+            rune::Runtime::new(state, view, (900.0, 620.0), rune::Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.elements().iter().any(|element| element
+            .text
+            .as_deref()
+            .is_some_and(|text| text == "Results · 4 rows · ↑ email (page)")));
+    }
+
+    #[test]
+    fn stale_query_generation_rejects_a_page_sort() {
+        let mut state = query_sort_scene();
+        let query_generation = state.query_generation;
+        let original = visible_emails(&state);
+        query_header_menu_sort(
+            &mut state,
+            "email",
+            grid::HeaderSortScope::CurrentPage,
+            SortDir::Ascending,
+            &mut Tx::default(),
+        );
+        let sort_generation = state.query_local_sort_generation;
+        state.query_generation += 1;
+
+        assert!(!complete_sort(
+            &mut state,
+            query_generation,
+            sort_generation,
+            SortDir::Ascending
+        ));
+        assert_eq!(visible_emails(&state), original);
+    }
+
+    #[test]
+    fn clear_sort_restores_the_original_query_row_order() {
+        let mut state = query_sort_scene();
+        let query_generation = state.query_generation;
+        let original = visible_emails(&state);
+        query_header_menu_sort(
+            &mut state,
+            "email",
+            grid::HeaderSortScope::CurrentPage,
+            SortDir::Ascending,
+            &mut Tx::default(),
+        );
+        let sort_generation = state.query_local_sort_generation;
+        assert!(complete_sort(
+            &mut state,
+            query_generation,
+            sort_generation,
+            SortDir::Ascending
+        ));
+        assert_eq!(visible_emails(&state), sorted_emails());
+
+        query_header_menu_sort(
+            &mut state,
+            "email",
+            grid::HeaderSortScope::Clear,
+            SortDir::Ascending,
+            &mut Tx::default(),
+        );
+        assert!(state.query_local_sort.is_none());
+        assert!(!state.query_grid.local_sort_enabled());
+        assert_eq!(visible_emails(&state), original);
+    }
+
+    #[test]
+    fn query_grid_blocks_database_sort_and_header_clicks_stay_page_local() {
+        let mut state = query_sort_scene();
+        let query_generation = state.query_generation;
+        let sort_generation = state.query_local_sort_generation;
+        let original = visible_emails(&state);
+
+        query_header_menu_sort(
+            &mut state,
+            "email",
+            grid::HeaderSortScope::Database,
+            SortDir::Ascending,
+            &mut Tx::default(),
+        );
+        assert_eq!(state.query_generation, query_generation);
+        assert_eq!(state.query_local_sort_generation, sort_generation);
+        assert!(state.query_local_sort.is_none());
+        assert!(!state.query_grid.local_sort_enabled());
+        assert_eq!(visible_emails(&state), original);
+
+        query_grid_sort(&mut state, "email", SortDir::Ascending, &mut Tx::default());
+        assert_eq!(state.query_generation, query_generation);
+        assert!(state.query_local_sort.is_some());
+        assert!(state.query_grid.local_sort_enabled());
     }
 }
 

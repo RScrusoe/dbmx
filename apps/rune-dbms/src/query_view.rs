@@ -24,7 +24,7 @@ use super::{
     PrepareQuery, QueryConsoleController, QueryConsoleState, QueryContext, QueryExecutionRequest,
     QueryExecutionToken, StatementSelection, MAX_QUERY_ROWS,
 };
-use crate::grid::{inspector::InspectorValueStyle, GridState};
+use crate::grid::{inspector::InspectorValueStyle, GridState, HeaderSortScope};
 use rune::{col, el, row, text, Cx, El, Icon, ScrollSpec, TextEdit, TextStyle, Tx};
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 
@@ -34,6 +34,24 @@ mod sql_gutter;
 mod sql_highlighter;
 
 const ROW_LIMITS: [u32; 5] = [25, 50, 100, 200, MAX_QUERY_ROWS];
+
+/// SQL results are a read-only snapshot: a header action may reorder the
+/// installed page in memory or clear that order, but must never re-run SQL to
+/// change the order returned by the database.
+pub fn query_sort_scope_allows(scope: HeaderSortScope) -> bool {
+    matches!(scope, HeaderSortScope::CurrentPage | HeaderSortScope::Clear)
+}
+
+/// Footer segment for an active page-local query sort. Query results have no
+/// database sort, so the label always states the scope explicitly.
+pub fn query_sort_label(sort: Option<&my_dbms_ffi::TableSortInput>) -> Option<String> {
+    let sort = sort?;
+    let arrow = match sort.direction {
+        my_dbms_ffi::TableSortDirection::Ascending => "↑",
+        my_dbms_ffi::TableSortDirection::Descending => "↓",
+    };
+    Some(format!(" · {arrow} {} (page)", sort.column))
+}
 
 fn completion_message(statements: usize, rows: usize, has_more: bool) -> String {
     format!(
@@ -876,6 +894,34 @@ mod tests {
         ColumnChunk, ColumnKind, ProfileAccessMode, TableColumnRecord, TablePageRecord,
     };
     use rune::{Env, Ime, Runtime};
+
+    #[test]
+    fn query_header_actions_allow_page_sort_and_clear_but_not_database_sort() {
+        assert!(query_sort_scope_allows(HeaderSortScope::CurrentPage));
+        assert!(query_sort_scope_allows(HeaderSortScope::Clear));
+        assert!(!query_sort_scope_allows(HeaderSortScope::Database));
+    }
+
+    #[test]
+    fn query_sort_label_marks_the_scope_as_page_local() {
+        let ascending = my_dbms_ffi::TableSortInput {
+            column: "email".into(),
+            direction: my_dbms_ffi::TableSortDirection::Ascending,
+        };
+        let descending = my_dbms_ffi::TableSortInput {
+            column: "email".into(),
+            direction: my_dbms_ffi::TableSortDirection::Descending,
+        };
+        assert_eq!(
+            query_sort_label(Some(&ascending)).as_deref(),
+            Some(" · ↑ email (page)")
+        );
+        assert_eq!(
+            query_sort_label(Some(&descending)).as_deref(),
+            Some(" · ↓ email (page)")
+        );
+        assert_eq!(query_sort_label(None), None);
+    }
 
     #[test]
     fn completion_message_pluralizes_statements_and_rows_independently() {

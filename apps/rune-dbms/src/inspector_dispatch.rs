@@ -275,7 +275,7 @@ mod tests {
         row_inspector(s, s.inspector.as_ref().unwrap(), &kit)
     }
     #[test]
-    fn mounted_inspector_resolved_copy_uses_complete_raw_value_at_both_sizes() {
+    fn mounted_inspector_resolved_copy_uses_complete_canonical_json_at_both_sizes() {
         for size in [(900.0, 620.0), (1280.0, 800.0)] {
             let (mut s, request) = setup();
             let raw = " {\"complete\":true} ";
@@ -300,7 +300,10 @@ mod tests {
             runtime.pointer_down(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
             runtime.pointer_up(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
             runtime.frame(0.0);
-            assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(raw));
+            assert_eq!(
+                clipboard.text().as_deref().map(String::as_str),
+                Some("{\"complete\":true}")
+            );
             assert!(runtime.state.grid.cell_is_truncated(2, 4));
             let json = inspector_row_json_resolved(
                 &runtime.state.grid,
