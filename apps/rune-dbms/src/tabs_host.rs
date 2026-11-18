@@ -503,6 +503,9 @@ fn clear_session(state: &State, session_id: String) {
 }
 
 pub(super) fn reorder(state: &mut State, id: &str, destination: usize) {
+    // Reordering never switches tabs, so keep the active tab: restoring the
+    // pre-jump workspace here would yank the user to the history source tab.
+    navigation_host::cancel_pending_history(state, true);
     if let Some(workspace) = state.tabs.as_mut() {
         let _ = workspace.move_to(id, destination);
     }
@@ -516,8 +519,11 @@ pub(super) fn switch_by_cycle(state: &mut State, forward: bool) {
     }
     super::next_generation(&mut state.quick_connect_generation);
     state.quick_connect_pending = None;
-    super::stash_active_browse_state(state);
-    snapshot_active(state);
+    let cancelled_history = navigation_host::cancel_pending_history(state, false);
+    if !cancelled_history {
+        super::stash_active_browse_state(state);
+        snapshot_active(state);
+    }
     if state
         .tabs
         .as_mut()

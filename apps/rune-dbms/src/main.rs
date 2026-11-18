@@ -237,6 +237,11 @@ struct State {
     /// refresh they trigger.
     pending_refresh_status: Option<String>,
     error: Option<String>,
+    /// Error from a failed refresh of an already-installed page. Kept apart
+    /// from `error` so unrelated UI failures never masquerade as a grid banner.
+    retained_data_error: Option<String>,
+    /// Footer status to restore once a retained-page error is dismissed.
+    retained_page_status: Option<String>,
     loading: bool,
     /// Dedicated, last-known connection health. Only catalog/page lifecycle
     /// events change it; generic UI errors never do.
@@ -1082,6 +1087,8 @@ fn invalidate_query_context(s: &mut State) {
     s.cell_editor_session = s.cell_editor_session.wrapping_add(1);
     s.query_model.controller.cancel();
     s.query_model.active_token = None;
+    s.query_model.message = "Write a query and press Command-Return".into();
+    s.query_model.error = None;
     s.query_context_key = None;
     next_generation(&mut s.query_generation);
     // Find and page-local sort describe the result that is being left behind.
@@ -1145,10 +1152,24 @@ fn page_completion_is_current(
         && generation_is_current(state.page_generation, generation)
 }
 
+/// Clears a retained-page error and its failed-load status together, so the
+/// footer never keeps showing "Browse failed" after the banner is dismissed.
+fn clear_retained_browse_error(s: &mut State) {
+    s.retained_data_error = None;
+    s.error = None;
+    if let Some(status) = s.retained_page_status.take() {
+        s.status = status;
+    } else if s.status == "Browse failed" {
+        s.status.clear();
+    }
+}
+
 fn return_to_connections(s: &mut State) {
     stash_active_browse_state(s);
     overview::invalidate_overview(s);
     invalidate_query_context(s);
+    s.retained_data_error = None;
+    s.retained_page_status = None;
     next_generation(&mut s.quick_connect_generation);
     next_generation(&mut s.database_catalog_generation);
     next_generation(&mut s.table_catalog_generation);
@@ -1736,6 +1757,8 @@ fn choose_database(s: &mut State, name: String) {
     s.browse = browse::BrowseState::default();
     s.tables.clear();
     s.has_page = false;
+    s.retained_data_error = None;
+    s.retained_page_status = None;
     s.status = "Loading tables".into();
     s.error = None;
     s.loading = true;
@@ -1962,12 +1985,14 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
         (s.grid_key.as_deref() == Some(key.as_str())).then(|| s.grid.column_metadata());
     let timestamp_mode = s.settings.settings.default_timestamp_mode;
     let timestamp_now = timestamp_host::now_unix_seconds();
+    s.retained_page_status = s.has_page.then(|| s.status.clone());
     s.status = if sort.is_some() {
         "Sorting page".into()
     } else {
         "Loading page".into()
     };
     s.error = None;
+    s.retained_data_error = None;
     s.loading = true;
     s.table_load_started_at = Some(browse_refresh_host::monotonic_now());
     s.table_load_elapsed_secs = 0;
@@ -2169,6 +2194,8 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                     s.filter_editor_key = Some(key.clone());
                 }
                 s.has_page = true;
+                s.retained_data_error = None;
+                s.retained_page_status = None;
                 s.set_connection_status(ConnectionStatus::Connected);
                 s.grid_has_more = has_more;
                 s.browse.offset = page_offset;
@@ -2218,6 +2245,9 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                     s.set_connection_status(ConnectionStatus::Failed);
                 }
                 s.status = "Browse failed".into();
+                if s.has_page {
+                    s.retained_data_error = Some(e.clone());
+                }
                 s.error = Some(e);
                 s.loading = false;
                 s.table_load_started_at = None;
@@ -2850,6 +2880,15 @@ fn stop_page_load(s: &mut State) {
         s.status = "Stopped waiting · request may finish in the engine".into();
         s.table_load_started_at = None;
         s.table_load_elapsed_secs = 0;
+        // The abandoned request will never post its completion, so release the
+        // auto-refresh ticket it owns or every later tick stays InFlight.
+        s.browse_refresh.complete_current();
+        s.row_count.cancel_exact();
+        if let (Some(profile), Some(database), Some(table)) =
+            (s.profile.clone(), s.database.clone(), s.table.clone())
+        {
+            take_pending_recent_visit(s, &profile, &database, &table);
+        }
     }
 }
 
@@ -2867,6 +2906,7 @@ fn cancel_and_load_without_filters(s: &mut State) {
     s.browse.filter_draft = s.filter_editor.draft_rows();
     s.filter_value.replace_text("");
     s.filter_column = None;
+    s.browse.sort = None;
     s.browse.offset = 0;
     s.status = "Stopped · reloading without filters".into();
     if s.table.is_some() {
@@ -2885,8 +2925,10 @@ fn retry_without_filters(s: &mut State) {
     s.browse.filter_draft = s.filter_editor.draft_rows();
     s.filter_value.replace_text("");
     s.filter_column = None;
+    s.browse.sort = None;
     s.browse.offset = 0;
     s.error = None;
+    s.retained_data_error = None;
     if s.table.is_some() {
         request_table_page(s, true, None);
     }
@@ -3723,7 +3765,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         let page_stop = IconButton::new(&rune_theme_opencode::icons::STOP)
             .variant(IconButtonVariant::Ghost)
             .label("Stop loading")
-            .help("Cancel the running query")
+            .help("Stop loading this page")
             .disabled(!s.loading)
             .on_press(stop_page_load)
             .build(&k)
@@ -3897,7 +3939,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         .key("browse-grid")
         .min_w(0.0)
         .min_h(0.0);
-        if let Some(error) = s.error.as_deref() {
+        if let Some(error) = s.retained_data_error.as_deref() {
             let banner_message = error.to_owned();
             browse = browse.child(
                 row()
@@ -3922,7 +3964,8 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                             .variant(ButtonVariant::Neutral)
                             .control_size(rune_kit::ControlSize::Small)
                             .on_press(|state: &mut State| {
-                                request_table_page(state, false, state.browse.sort.clone())
+                                clear_retained_browse_error(state);
+                                request_table_page(state, false, state.browse.sort.clone());
                             })
                             .build(&k)
                             .key("retained-error-retry"),
@@ -3932,7 +3975,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                             .variant(IconButtonVariant::Ghost)
                             .label("Dismiss error")
                             .help("Dismiss this error; the displayed page is kept.")
-                            .on_press(|state: &mut State| state.error = None)
+                            .on_press(clear_retained_browse_error)
                             .build(&k)
                             .key("retained-error-dismiss"),
                     ),
@@ -4161,6 +4204,8 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             s.status.clone()
         };
         let failed = !s.loading && s.error.is_some();
+        let can_retry_without_filters =
+            failed && (!s.browse.filters.is_empty() || s.browse.sort.is_some());
         let state_title = if failed {
             "Couldn't load table".to_owned()
         } else {
@@ -4203,7 +4248,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     .key("browse-page-retry"),
             ),
         );
-        if failed {
+        if can_retry_without_filters {
             empty = empty.child(
                 row().w_full().child(
                     Button::new("Retry without filters")
@@ -7995,6 +8040,83 @@ mod tests {
     }
 
     #[test]
+    fn complete_table_page_records_retained_error_only_when_a_page_is_installed() {
+        let app = App::new(AppSpec::new("test", (100.0, 100.0), State::default, view));
+        let handle = app.handle();
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.page_generation = 2;
+        let tab_id = tabs_host::active_tab_id(&state);
+        let session_id = tabs_host::active_session_id(&state);
+        let key = grid_table_key("fixture-profile", "fixture_database", "fixture_events");
+        let presentation_key = tabs_host::contextual_ui_key(
+            &state,
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+        );
+        let displayed_request = TableBrowseInput {
+            offset: 0,
+            page_size: BrowsePageSize::TwentyFive,
+            filters: Vec::new(),
+            sort: None,
+            default_sort: None,
+        };
+
+        state.has_page = true;
+        complete_table_page(
+            &mut state,
+            PageCompletion {
+                profile: "fixture-profile".into(),
+                database: "fixture_database".into(),
+                table: "fixture_events".into(),
+                tab_id: tab_id.clone(),
+                session_id: session_id.clone(),
+                generation: 2,
+                key: key.clone(),
+                presentation_key: presentation_key.clone(),
+                displayed_request: displayed_request.clone(),
+                result: Err("page refresh failed".into()),
+                timestamp_handle: handle.clone(),
+                refresh_status: None,
+            },
+        );
+        assert_eq!(
+            state.retained_data_error.as_deref(),
+            Some("page refresh failed")
+        );
+        assert_eq!(state.error.as_deref(), Some("page refresh failed"));
+        assert_eq!(state.status, "Browse failed");
+
+        state.has_page = false;
+        state.retained_data_error = None;
+        state.error = None;
+        state.page_generation = 3;
+        complete_table_page(
+            &mut state,
+            PageCompletion {
+                profile: "fixture-profile".into(),
+                database: "fixture_database".into(),
+                table: "fixture_events".into(),
+                tab_id,
+                session_id,
+                generation: 3,
+                key,
+                presentation_key,
+                displayed_request,
+                result: Err("page load failed".into()),
+                timestamp_handle: handle,
+                refresh_status: None,
+            },
+        );
+        assert!(
+            state.retained_data_error.is_none(),
+            "a load failure with no installed page belongs only to the failed pane"
+        );
+        assert_eq!(state.error.as_deref(), Some("page load failed"));
+    }
+
+    #[test]
     fn complete_table_page_clears_stale_inspector_and_column_filter() {
         let app = App::new(AppSpec::new("test", (100.0, 100.0), State::default, view));
         let handle = app.handle();
@@ -8319,6 +8441,131 @@ mod tests {
             .elements()
             .iter()
             .any(|e| e.key.as_deref() == Some("browse-auto-refresh-stop")));
+    }
+
+    #[test]
+    fn stop_during_auto_refresh_releases_ticket_and_next_tick_fires() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        browse_refresh_host::poll_at(&mut state, browse_refresh_host::monotonic_now());
+        state.browse_refresh.set_interval_next();
+        let armed_at = browse_refresh_host::monotonic_now();
+        assert!(state.browse_refresh.is_on());
+
+        // The tick hands a ticket to the in-flight page request.
+        assert!(browse_refresh_host::poll_at(
+            &mut state,
+            armed_at + Duration::from_secs(5)
+        ));
+        state.loading = true;
+
+        stop_page_load(&mut state);
+        assert!(!state.loading);
+
+        // The abandoned request never completes, so Stop must release its
+        // ticket or every later tick stays InFlight.
+        assert!(browse_refresh_host::poll_at(
+            &mut state,
+            armed_at + Duration::from_secs(10)
+        ));
+    }
+
+    #[test]
+    fn invalidating_query_context_resets_running_message_and_error() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.route = Route::Sql;
+        state.query_model.message = "Running query…".into();
+        state.query_model.error = Some("query blew up".into());
+        invalidate_query_context(&mut state);
+        assert_eq!(
+            state.query_model.message,
+            "Write a query and press Command-Return"
+        );
+        assert!(state.query_model.error.is_none());
+        assert!(state.query_model.active_token.is_none());
+    }
+
+    #[test]
+    fn stop_cancels_exact_row_count_but_keeps_the_estimate() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let context = row_count_host::CountContext {
+            profile_id: "fixture-profile".into(),
+            database: "fixture_database".into(),
+            table: "fixture_events".into(),
+            session_id: tabs_host::active_session_id(&state),
+        };
+        let estimate = state
+            .row_count
+            .set_context(Some(context), vec![])
+            .expect("first context starts an estimate");
+        let estimate_value = row_count_host::CountValue {
+            value: 1_234,
+            is_exact: false,
+        };
+        assert!(state
+            .row_count
+            .complete_worker(estimate.completion(Ok(estimate_value))));
+        assert!(state.row_count.state().offers_exact_count());
+
+        let exact = state
+            .row_count
+            .exact_request()
+            .expect("an estimate offers an exact count");
+        assert!(state.row_count.is_resolving_exact_count());
+
+        state.loading = true;
+        stop_page_load(&mut state);
+
+        assert!(!state.row_count.is_resolving_exact_count());
+        assert!(!state.row_count.complete_worker(exact.completion(Ok(
+            row_count_host::CountValue {
+                value: 1_200,
+                is_exact: true,
+            }
+        ))));
+        assert_eq!(
+            state.row_count.state(),
+            row_count_host::RowCountState::Available(estimate_value)
+        );
+    }
+
+    #[test]
+    fn stop_clears_only_the_matching_deferred_recent_visit() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.pending_recent_visit = Some((
+            "fixture-profile".into(),
+            "fixture_database".into(),
+            "fixture_events".into(),
+        ));
+        state.loading = true;
+        stop_page_load(&mut state);
+        assert!(state.pending_recent_visit.is_none());
+
+        state.pending_recent_visit = Some((
+            "fixture-profile".into(),
+            "fixture_database".into(),
+            "other_table".into(),
+        ));
+        state.loading = true;
+        stop_page_load(&mut state);
+        assert!(state.pending_recent_visit.is_some());
+    }
+
+    #[test]
+    fn stop_loading_help_describes_the_page_fetch() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let stop = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("browse-stop-loading"))
+            .expect("stop control is mounted");
+        assert_eq!(stop.help.as_deref(), Some("Stop loading this page"));
     }
 
     #[test]
@@ -11319,6 +11566,10 @@ mod tests {
         state
             .filter_editor
             .install_applied(&state.grid.column_metadata(), &state.browse.filters);
+        state.browse.sort = Some(my_dbms_ffi::TableSortInput {
+            column: "created_at".into(),
+            direction: my_dbms_ffi::TableSortDirection::Descending,
+        });
 
         let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
         runtime.frame(0.0);
@@ -11358,6 +11609,10 @@ mod tests {
             runtime.state.filter_editor.applied.is_empty(),
             "applied filter drafts were cleared"
         );
+        assert!(
+            runtime.state.browse.sort.is_none(),
+            "the database sort must be cleared too"
+        );
         assert_eq!(runtime.state.browse.offset, 0);
     }
 
@@ -11366,7 +11621,10 @@ mod tests {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
         state.engine = Some(isolated_test_engine("retained-banner"));
+        state.retained_data_error = Some("Stale page error".into());
         state.error = Some("Stale page error".into());
+        state.status = "Browse failed".into();
+        state.retained_page_status = Some("Fixture · synthetic rows only".into());
         let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
         runtime.frame(0.0);
         let elements = runtime.elements();
@@ -11383,13 +11641,27 @@ mod tests {
         click_browse_control(&mut runtime, "retained-error-dismiss");
         runtime.frame(0.0);
         assert!(runtime.state.error.is_none());
+        assert!(runtime.state.retained_data_error.is_none());
+        assert_eq!(runtime.state.status, "Fixture · synthetic rows only");
         assert!(runtime.state.has_page);
         assert!(!runtime
             .elements()
             .iter()
             .any(|e| { e.key.as_deref() == Some("retained-data-error-banner") && !e.exiting }));
+        assert!(
+            !runtime
+                .elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Browse failed")),
+            "the failed-load status must not stay in the footer after dismiss"
+        );
 
-        runtime.update(|state, _| state.error = Some("Stale page error".into()));
+        runtime.update(|state, _| {
+            state.retained_data_error = Some("Stale page error".into());
+            state.error = Some("Stale page error".into());
+            state.status = "Browse failed".into();
+            state.retained_page_status = Some("Fixture · synthetic rows only".into());
+        });
         runtime.frame(0.0);
         let generation = runtime.state.page_generation;
         click_browse_control(&mut runtime, "retained-error-retry");
@@ -11398,6 +11670,11 @@ mod tests {
             "Retry re-requests the page"
         );
         assert!(runtime.state.error.is_none());
+        assert!(runtime.state.retained_data_error.is_none());
+        assert_ne!(
+            runtime.state.status, "Browse failed",
+            "Retry must clear the failed-load status before re-requesting"
+        );
         assert!(runtime.state.has_page);
         assert!(
             runtime
@@ -11406,6 +11683,24 @@ mod tests {
                 .any(|e| e.key.as_deref() == Some("browse-grid")),
             "Retry keeps the retained page mounted"
         );
+    }
+
+    #[test]
+    fn unrelated_browse_errors_do_not_create_a_retained_data_banner() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.retained_data_error = None;
+        state.error = Some("Copy blocked: selected rows contain truncated values".into());
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
+        runtime.frame(0.0);
+        assert!(
+            !runtime
+                .elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("retained-data-error-banner")),
+            "a copy/export/SQL failure must not look like a stale page with Retry"
+        );
+        assert!(runtime.state.error.is_some());
     }
 
     #[test]
@@ -11546,6 +11841,10 @@ mod tests {
         state
             .filter_editor
             .install_applied(&state.grid.column_metadata(), &state.browse.filters);
+        state.browse.sort = Some(my_dbms_ffi::TableSortInput {
+            column: "created_at".into(),
+            direction: my_dbms_ffi::TableSortDirection::Descending,
+        });
         state.browse.offset = 25;
 
         let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
@@ -11570,8 +11869,37 @@ mod tests {
         );
         assert!(runtime.state.browse.filters.is_empty());
         assert!(runtime.state.filter_editor.applied.is_empty());
+        assert!(
+            runtime.state.browse.sort.is_none(),
+            "Retry without filters must also drop the database sort"
+        );
         assert_eq!(runtime.state.browse.offset, 0);
         assert!(runtime.state.error.is_none());
+    }
+
+    #[test]
+    fn failed_pane_hides_retry_without_filters_when_there_is_nothing_to_clear() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.has_page = false;
+        state.loading = false;
+        state.error = Some("Connection reset".into());
+        assert!(state.browse.filters.is_empty());
+        assert!(state.browse.sort.is_none());
+
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("browse-page-retry")));
+        assert!(
+            !runtime
+                .elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("browse-page-retry-without-filters")),
+            "the escape is pointless without filters or a sort"
+        );
     }
 }
 

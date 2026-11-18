@@ -35,11 +35,11 @@ pub(super) fn restore_saved_active(state: &mut State, startup_generation: u64) {
         startup_generation,
         action_generation: next_generation(&mut state.quick_connect_generation),
     };
-    state.loading = true;
-    state.status = "Restoring saved destination…".into();
     let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
         return;
     };
+    state.loading = true;
+    state.status = "Restoring saved destination…".into();
     std::thread::spawn(move || {
         let result = resolve_saved_destination(engine, &origin);
         handle.update(move |state, _| complete_saved_destination(state, origin, result));
@@ -725,6 +725,38 @@ mod tests {
         assert_eq!(state.databases, ["second-context"]);
         assert_eq!(state.tables, ["second-context-table"]);
         assert!(!state.palette_database_catalogs.contains_key("synthetic"));
+    }
+
+    #[test]
+    fn restore_saved_active_without_handle_leaves_loading_false() {
+        let mut state = restored_state();
+        state.profiles = vec![my_dbms_ffi::ConnectionProfileRecord {
+            id: "synthetic".into(),
+            name: "Synthetic".into(),
+            host: "db.invalid".into(),
+            port: 3306,
+            username: "test".into(),
+            access_mode: my_dbms_ffi::ProfileAccessMode::ReadOnly,
+            tls_mode: my_dbms_ffi::ProfileTlsMode::Required,
+            default_database: None,
+            folder: None,
+            engine: my_dbms_ffi::ProfileEngine::MySql,
+            d1_account_id: None,
+        }];
+        let path = std::env::temp_dir().join(format!(
+            "mydbms-startup-no-handle-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        state.engine = Some(
+            ExplorerEngine::open(path.to_string_lossy().into_owned()).expect("test engine opens"),
+        );
+        ACTIVE_HANDLE.with(|h| *h.lock().unwrap() = None);
+
+        let generation = state.startup_generation;
+        assert!(!state.loading);
+        restore_saved_active(&mut state, generation);
+        assert!(!state.loading);
     }
 
     #[test]

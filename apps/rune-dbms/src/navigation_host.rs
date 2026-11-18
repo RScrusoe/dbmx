@@ -38,6 +38,12 @@ pub(super) fn cancel_pending_history(state: &mut State, keep_active_tab: bool) -
     let Some(pending) = state.pending_history_navigation.take() else {
         return false;
     };
+    // The history step moved the destination tab's runtime into the live query
+    // model. Save it back to that tab (still active at this point) before
+    // restoring the prior workspace, or the cancelling tab operation discards it.
+    if !keep_active_tab {
+        super::tabs_host::snapshot_active(state);
+    }
     let active_id = keep_active_tab
         .then(|| {
             state
@@ -164,6 +170,40 @@ mod history_shortcut_tests {
         event.mods.ctrl = ctrl;
         event.mods.cmd = cmd;
         event
+    }
+
+    /// Two tabs with a back entry pointing at tab 2, so a backward step lands
+    /// there while the prior workspace (tab 1 active) is retained as pending.
+    fn jump_scene() -> State {
+        let mut state = State::default();
+        let mut workspace =
+            tabs::TabWorkspace::new(|| ("jump-tab-1".into(), "jump-session-1".into()));
+        workspace.active_mut().identity = tabs::TabIdentity {
+            profile_id: Some("profile".into()),
+            database: Some("database".into()),
+            table: Some("a".into()),
+        };
+        workspace.record_visible_table();
+        let _ = workspace.add_blank(|| ("jump-tab-2".into(), "jump-session-2".into()));
+        workspace.active_mut().identity = tabs::TabIdentity {
+            profile_id: Some("profile".into()),
+            database: Some("database".into()),
+            table: Some("b".into()),
+        };
+        workspace.record_visible_table();
+        let _ = workspace.select(0);
+        workspace.active_mut().identity.table = Some("c".into());
+        workspace.record_visible_table();
+        state.tabs = Some(workspace);
+        state
+    }
+
+    fn arm_jump_to_second_tab(state: &mut State) {
+        begin_table_history_step(state, false, |state| {
+            tabs_host::restore_active(state, false)
+        });
+        assert!(state.pending_history_navigation.is_some());
+        assert_eq!(tabs_host::active_tab_id(state), "jump-tab-2");
     }
 
     #[test]
@@ -315,6 +355,73 @@ mod history_shortcut_tests {
             "c"
         );
         assert!(state.pending_history_navigation.is_none());
+    }
+
+    #[test]
+    fn cycling_with_a_pending_jump_clears_the_stale_rollback() {
+        let mut state = jump_scene();
+        arm_jump_to_second_tab(&mut state);
+
+        tabs_host::switch_by_cycle(&mut state, true);
+
+        assert!(
+            state.pending_history_navigation.is_none(),
+            "cycling must cancel the armed history jump"
+        );
+        assert_eq!(tabs_host::active_tab_id(&state), "jump-tab-2");
+        // The cancelled jump can no longer roll the workspace back to tab 1.
+        page_failed(&mut state, "jump-tab-2", "profile", "database", "b");
+        assert_eq!(tabs_host::active_tab_id(&state), "jump-tab-2");
+    }
+
+    #[test]
+    fn reordering_with_a_pending_jump_clears_the_stale_rollback() {
+        let mut state = jump_scene();
+        arm_jump_to_second_tab(&mut state);
+
+        tabs_host::reorder(&mut state, "jump-tab-2", 0);
+
+        assert!(
+            state.pending_history_navigation.is_none(),
+            "reordering must cancel the armed history jump"
+        );
+        assert_eq!(tabs_host::active_tab_id(&state), "jump-tab-2");
+        page_failed(&mut state, "jump-tab-2", "profile", "database", "b");
+        assert_eq!(tabs_host::active_tab_id(&state), "jump-tab-2");
+    }
+
+    #[test]
+    fn cancelling_a_pending_jump_preserves_the_destination_query_draft() {
+        let mut state = jump_scene();
+        // Tab 2's find/sort lives only in its runtime, not on the tab, so it is
+        // a reliable signal that the live query state was saved back correctly.
+        let _ = state.tabs.as_mut().unwrap().select_id("jump-tab-2");
+        state.query_find_text.replace_text("destination-find");
+        state.query_find_visible = true;
+        state.query_local_sort = Some(TableSortInput {
+            column: "email".into(),
+            direction: TableSortDirection::Ascending,
+        });
+        state.query_grid.set_local_sort_enabled(true);
+        // Leaving tab 2 snapshots its find/sort into runtime[tab2].
+        tabs_host::select(&mut state, "jump-tab-1");
+        assert!(!state.query_find_visible);
+
+        arm_jump_to_second_tab(&mut state);
+        assert_eq!(state.query_find_text.text, "destination-find");
+        assert!(state.query_find_visible);
+        assert!(state.query_grid.local_sort_enabled());
+
+        // A new tab cancels the pending jump. The destination's query context
+        // must be snapshotted back, not discarded with the consumed runtime.
+        tabs_host::add(&mut state);
+        assert!(state.pending_history_navigation.is_none());
+        tabs_host::select(&mut state, "jump-tab-1");
+        assert!(!state.query_find_visible);
+        tabs_host::select(&mut state, "jump-tab-2");
+        assert_eq!(state.query_find_text.text, "destination-find");
+        assert!(state.query_find_visible);
+        assert!(state.query_grid.local_sort_enabled());
     }
 }
 
