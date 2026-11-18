@@ -3611,44 +3611,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         } else {
             rune::el()
         };
-        let find_toolbar = row()
-            .key("browse-find-toolbar")
-            .w_full()
-            .min_w(0.0)
-            .h(36.0)
-            .scroll_x()
-            .scroll_edge_fade(12.0)
-            .gap(6.0)
-            .center_y()
-            .child(find_toggle)
-            .child(if s.loading {
-                text("Loading…")
-                    .key("browse-loading-indicator")
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-            } else {
-                rune::el()
-            })
-            .child(find_controls)
-            .child(page_refresh)
-            .child(page_stop)
-            .child(
-                text(if s.loading {
-                    String::new()
-                } else {
-                    browse_status.clone()
-                })
-                .font(k.ty.small)
-                .color(if browse_status_is_error {
-                    k.c.danger.fg
-                } else {
-                    k.c.text_muted
-                })
-                .truncate()
-                .max_w(160.0)
-                .help(browse_status),
-            );
-        browse = browse.child(find_toolbar).child(filter_editor);
+        browse = browse.child(filter_editor);
         let copy = Button::new("Copy rows")
             .variant(ButtonVariant::Neutral)
             .control_size(rune_kit::ControlSize::Small)
@@ -3880,6 +3843,29 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         } else {
             el()
         };
+        let loading_indicator = if s.loading {
+            text("Loading…")
+                .key("browse-loading-indicator")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+        } else {
+            el()
+        };
+        let status_segment = text(if s.loading {
+            String::new()
+        } else {
+            browse_status.clone()
+        })
+        .font(k.ty.small)
+        .color(if browse_status_is_error {
+            k.c.danger.fg
+        } else {
+            k.c.text_muted
+        })
+        .truncate()
+        .max_w(160.0)
+        .help(browse_status)
+        .key("browse-status-text");
         let footer = row()
             .key("browse-status-footer")
             .w_full()
@@ -3888,6 +3874,9 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .scroll_edge_fade(12.0)
             .center_y()
             .gap(4.0)
+            .child(find_toggle)
+            .child(loading_indicator)
+            .child(find_controls)
             .child(copy)
             .child(export)
             .child(export_full_table)
@@ -3902,6 +3891,8 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             )
             .child(scratchpad_toggle)
             .child(size_select)
+            .child(page_refresh)
+            .child(page_stop)
             .child(previous)
             .child(text(page_range).font(k.ty.small).color(k.c.text_muted))
             .child(next)
@@ -3913,7 +3904,8 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .child(filter_segment)
             .child(sort_segment)
             .child(freshness_segment)
-            .child(status_detail_segment);
+            .child(status_detail_segment)
+            .child(status_segment);
         content = content.child(footer);
     } else if let Some(table) = s.table.as_deref() {
         let slow_load = s.loading && s.table_load_elapsed_secs >= SLOW_LOAD_ESCAPE_SECS;
@@ -5841,20 +5833,19 @@ mod tests {
                     .unwrap_or_else(|| panic!("missing {key} at {width}x{height}"))
                     .rect
             };
-            let toolbar = rect("browse-find-toolbar");
+            let footer = rect("browse-status-footer");
             let context_toolbar = rect("start-context-toolbar");
             let heading = rect("browse-table-heading");
             let filter = rect("browse-filter-editor");
             let grid = rect("browse-grid");
-            assert_eq!(toolbar[3], 36.0, "toolbar must remain a single row");
             assert!(
                 heading[1] >= context_toolbar[1]
                     && heading[1] + heading[3] <= context_toolbar[1] + context_toolbar[3],
                 "table heading belongs to the context breadcrumb: {heading:?} / {context_toolbar:?}"
             );
             assert!(
-                heading[1] + heading[3] <= toolbar[1] + 1.0,
-                "table heading sits above the browse toolbar: {heading:?} / {toolbar:?}"
+                heading[1] + heading[3] <= filter[1] + 1.0,
+                "table heading sits above the filter editor: {heading:?} / {filter:?}"
             );
             for key in [
                 "browse-find-toggle",
@@ -5862,20 +5853,16 @@ mod tests {
                 "browse-find-previous",
                 "browse-find-next",
                 "browse-find-clear",
+                "browse-page-refresh",
+                "browse-stop-loading",
             ] {
                 let control = rect(key);
                 assert!(
-                    control[1] >= toolbar[1] && control[1] + control[3] <= toolbar[1] + toolbar[3],
-                    "{key} shares the toolbar row: {control:?} / {toolbar:?}"
+                    control[1] >= footer[1] && control[1] + control[3] <= footer[1] + footer[3],
+                    "{key} shares the status footer row: {control:?} / {footer:?}"
                 );
-                if width == 1280 {
-                    assert!(
-                        control[0] + control[2] <= width as f32 + 1.0,
-                        "{key} should fit without scrolling at 1280x800: {control:?}"
-                    );
-                }
             }
-            assert!(filter[1] >= toolbar[1] + toolbar[3]);
+            assert!(filter[1] >= heading[1] + heading[3]);
             assert!(grid[1] >= filter[1] + filter[3]);
             for key in [
                 "browse-grid",
@@ -5893,12 +5880,23 @@ mod tests {
                     .iter()
                     .find(|e| e.key.as_deref() == Some(key))
                     .unwrap_or_else(|| panic!("missing {key}"));
-                let horizontal_toolbar_control = matches!(key, "browse-grid-find");
+                let scroll_footer_control = matches!(
+                    key,
+                    "browse-find-toggle"
+                        | "browse-grid-find"
+                        | "browse-find-previous"
+                        | "browse-find-next"
+                        | "browse-find-clear"
+                        | "browse-page-refresh"
+                        | "browse-stop-loading"
+                        | "browse-export-open"
+                        | "browse-export-full-table"
+                        | "browse-copy-sql"
+                );
                 assert!(
                     e.rect[0] >= 0.0
                         && e.rect[1] >= 0.0
-                        && (horizontal_toolbar_control
-                            || e.rect[0] + e.rect[2] <= width as f32 + 1.0)
+                        && (scroll_footer_control || e.rect[0] + e.rect[2] <= width as f32 + 1.0)
                         && e.rect[1] + e.rect[3] <= height as f32 + 1.0,
                     "{key}: {:?}",
                     e.rect
@@ -10761,20 +10759,6 @@ mod tests {
                 ];
                 assert!(footer[0] >= 260.0, "footer overlaps sidebar: {footer:?}");
                 assert!(footer[3] <= 36.0, "footer must remain one row: {footer:?}");
-                if width == 1280 {
-                    for key in keys {
-                        let item = elements
-                            .iter()
-                            .find(|element| element.key.as_deref() == Some(key))
-                            .unwrap();
-                        assert!(
-                            item.rect[0] >= footer[0] - 1.0
-                                && item.rect[0] + item.rect[2] <= footer[0] + footer[2] + 1.0,
-                            "{key} should fit at 1280: {:?} / {footer:?}",
-                            item.rect
-                        );
-                    }
-                }
                 for key in keys {
                     // Scroll in both directions as needed; each control must be reachable
                     // within the viewport even when the window is narrow.

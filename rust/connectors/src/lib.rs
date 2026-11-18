@@ -2221,6 +2221,37 @@ const HEURISTIC_SORT_CANDIDATES: [&str; 6] = [
 /// the server accepts may run, except `USE`.
 const ALLOWED_QUERY_KEYWORDS: [&str; 6] = ["select", "with", "show", "describe", "desc", "explain"];
 
+/// Statement types that change schema, data, or server state at parenthesis
+/// depth zero. Shared by the `WITH` handoff check and the `EXPLAIN` target
+/// check: `EXPLAIN ANALYZE` really runs its target, so a write there is a write
+/// and must be judged by the same set.
+const WRITE_KEYWORDS: [&str; 24] = [
+    "insert",
+    "update",
+    "delete",
+    "replace",
+    "truncate",
+    "alter",
+    "drop",
+    "create",
+    "rename",
+    "grant",
+    "revoke",
+    "load",
+    "call",
+    "do",
+    "handler",
+    "prepare",
+    "execute",
+    "deallocate",
+    "import",
+    "lock",
+    "unlock",
+    "optimize",
+    "repair",
+    "set",
+];
+
 fn validate_query_request(
     request: &QueryRequest,
     access_mode: AccessMode,
@@ -2276,6 +2307,11 @@ fn validate_query_statement(sql: &str, access_mode: AccessMode) -> Result<(), Co
     if has_into_outfile(trimmed) {
         return Err(ConnectorError::InvalidQuery);
     }
+    // `EXPLAIN ANALYZE` executes its target, so an `EXPLAIN [ANALYZE] <write>`
+    // is a write despite beginning with a read keyword.
+    if explain_analysis_writes(trimmed) {
+        return Err(ConnectorError::InvalidQuery);
+    }
     // `WITH` may introduce the common table expressions and then hand the
     // statement off to any statement type, so a leading `WITH` alone proves
     // nothing about what runs.
@@ -2287,9 +2323,9 @@ fn validate_query_statement(sql: &str, access_mode: AccessMode) -> Result<(), Co
 
 /// Reports whether one validated statement may have changed schema or data,
 /// so callers can drop database-scoped caches after it succeeds. Anything
-/// outside the read shape — including a `WITH` body that hands off to a
-/// write — counts as a possible write. Unparseable text reports false: it
-/// can never have run successfully.
+/// outside the read shape — including a `WITH` body that hands off to a write,
+/// or an `EXPLAIN [ANALYZE]` whose target is a write — counts as a possible
+/// write. Unparseable text reports false: it can never have run successfully.
 #[must_use]
 pub fn query_may_write(sql: &str) -> bool {
     let Some(scanned) = scan_read_statement(sql) else {
@@ -2303,6 +2339,9 @@ pub fn query_may_write(sql: &str) -> bool {
         return false;
     };
     if !ALLOWED_QUERY_KEYWORDS.contains(&first_word.to_ascii_lowercase().as_str()) {
+        return true;
+    }
+    if explain_analysis_writes(trimmed) {
         return true;
     }
     first_word.eq_ignore_ascii_case("with") && has_top_level_write_statement(trimmed)
@@ -2327,35 +2366,27 @@ fn has_into_outfile(sql: &str) -> bool {
 /// hands control back to the statement's own leading keyword, so ordinary
 /// reads inside the CTEs are ignored while `WITH … UPDATE` is not.
 fn has_top_level_write_statement(sql: &str) -> bool {
-    const WRITE_KEYWORDS: [&str; 24] = [
-        "insert",
-        "update",
-        "delete",
-        "replace",
-        "truncate",
-        "alter",
-        "drop",
-        "create",
-        "rename",
-        "grant",
-        "revoke",
-        "load",
-        "call",
-        "do",
-        "handler",
-        "prepare",
-        "execute",
-        "deallocate",
-        "import",
-        "lock",
-        "unlock",
-        "optimize",
-        "repair",
-        "set",
-    ];
     outside_quote_words(sql)
         .into_iter()
         .any(|(word, depth)| depth == 0 && WRITE_KEYWORDS.contains(&word.as_str()))
+}
+
+/// Reports whether an `EXPLAIN [ANALYZE]` statement targets a write. Only the
+/// keyword directly after `EXPLAIN` (and the optional `ANALYZE`) decides this:
+/// write-shaped identifiers deeper in an otherwise read query must not turn
+/// that read into a write.
+fn explain_analysis_writes(sql: &str) -> bool {
+    let mut words = outside_quote_words(sql)
+        .into_iter()
+        .filter_map(|(word, depth)| (depth == 0).then_some(word));
+    if words.next().as_deref() != Some("explain") {
+        return false;
+    }
+    let mut target = words.next();
+    if target.as_deref() == Some("analyze") {
+        target = words.next();
+    }
+    target.is_some_and(|word| WRITE_KEYWORDS.contains(&word.as_str()))
 }
 
 /// Tokenizes `sql` into lowercase alphanumeric words and `(` / `)` markers,
@@ -4404,6 +4435,10 @@ mod tests {
             "DROP TABLE t",
             "ANALYZE TABLE t",
             "SET @x = 1",
+            "EXPLAIN UPDATE t SET a = 1",
+            "EXPLAIN ANALYZE UPDATE t SET a = 1",
+            "EXPLAIN ANALYZE DELETE FROM t",
+            "EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
         ] {
             assert!(super::query_may_write(sql), "expected write shape: {sql}");
         }
@@ -7171,6 +7206,44 @@ mod tests {
             assert!(
                 validate_query_statement(sql, AccessMode::ReadWrite).is_ok(),
                 "a read-write profile may run: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_profiles_reject_writes_under_explain() {
+        for sql in [
+            "EXPLAIN UPDATE t SET a = 1",
+            "EXPLAIN ANALYZE UPDATE t SET a = 1",
+            "EXPLAIN ANALYZE DELETE FROM t",
+            "EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
+            "explain analyze replace into t values (1)",
+            "EXPLAIN DROP TABLE t",
+        ] {
+            assert_eq!(
+                validate_query_statement(sql, AccessMode::ReadOnly),
+                Err(ConnectorError::InvalidQuery),
+                "expected read-only reject: {sql}"
+            );
+            assert!(
+                validate_query_statement(sql, AccessMode::ReadWrite).is_ok(),
+                "a read-write profile may run: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_profiles_keep_explain_reads_legal() {
+        for sql in [
+            "EXPLAIN SELECT * FROM t",
+            "EXPLAIN ANALYZE SELECT * FROM t",
+            "EXPLAIN FORMAT=JSON SELECT * FROM t",
+            "EXPLAIN ANALYZE SELECT * FROM t WHERE note = 'update'",
+            "EXPLAIN SELECT `update`, `set` FROM t",
+        ] {
+            assert!(
+                validate_query_statement(sql, AccessMode::ReadOnly).is_ok(),
+                "expected read-only accept: {sql}"
             );
         }
     }
