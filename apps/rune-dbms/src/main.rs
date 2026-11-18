@@ -4330,12 +4330,40 @@ fn finish_current_view_sql_copy(
     }
 }
 
+fn partial_export_path(destination: &std::path::Path) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let name = destination
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    destination.with_file_name(format!(
+        "{name}.{}.{}.partial",
+        std::process::id(),
+        sequence
+    ))
+}
+
 fn write_export_with(
     path: &std::path::Path,
     content: &str,
     writer: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    writer(path, content.as_bytes())
+    // Write to a sibling partial first so a failed or interrupted write can
+    // never truncate the destination (or follow a symlink placed there).
+    let partial = partial_export_path(path);
+    if let Err(error) = writer(&partial, content.as_bytes()) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(error);
+    }
+    match std::fs::rename(&partial, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&partial);
+            Err(error)
+        }
+    }
 }
 
 fn save_selected_export(
@@ -6355,18 +6383,83 @@ mod tests {
         assert_eq!(runtime.state.diagnostics.model.events[0].id, 41);
     }
 
+    fn unique_export_dir(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "mydbms-export-{}-{}-{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
     #[test]
-    fn selected_export_writer_receives_final_utf8_content_without_touching_the_filesystem() {
+    fn selected_export_writer_receives_final_utf8_and_atomically_replaces_destination() {
+        let dir = unique_export_dir("atomic");
+        std::fs::create_dir_all(&dir).unwrap();
+        let destination = dir.join("fixture.csv");
+        std::fs::write(&destination, "old bytes").unwrap();
+
         let mut received = None;
-        let path = std::path::Path::new("/tmp/mydbms-writer-fixture.csv");
-        write_export_with(path, "a,b\r\n1,2\r\n", |path, bytes| {
+        write_export_with(&destination, "a,b\r\n1,2\r\n", |path, bytes| {
             received = Some((path.to_owned(), bytes.to_vec()));
-            Ok(())
+            std::fs::write(path, bytes)
         })
         .unwrap();
+
         let (written_path, bytes) = received.expect("writer invocation");
-        assert_eq!(written_path, path);
         assert_eq!(bytes, b"a,b\r\n1,2\r\n");
+        assert_ne!(written_path, destination);
+        assert!(written_path.to_string_lossy().ends_with(".partial"));
+        assert_eq!(
+            std::fs::read_to_string(&destination).unwrap(),
+            "a,b\r\n1,2\r\n"
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn selected_export_write_failure_preserves_destination_and_removes_partial() {
+        let dir = unique_export_dir("write-failure");
+        std::fs::create_dir_all(&dir).unwrap();
+        let destination = dir.join("fixture.csv");
+        std::fs::write(&destination, "original bytes").unwrap();
+
+        let result = write_export_with(&destination, "replacement bytes", |path, bytes| {
+            std::fs::write(path, &bytes[..4])?;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "simulated mid-write failure",
+            ))
+        });
+
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&destination).unwrap(),
+            "original bytes"
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn selected_export_rename_failure_preserves_destination_and_removes_partial() {
+        let dir = unique_export_dir("rename-failure");
+        std::fs::create_dir_all(&dir).unwrap();
+        let destination = dir.join("fixture.csv");
+        std::fs::create_dir(&destination).unwrap();
+
+        let result = write_export_with(&destination, "replacement bytes", |path, bytes| {
+            std::fs::write(path, bytes)
+        });
+
+        assert!(result.is_err());
+        assert!(destination.is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

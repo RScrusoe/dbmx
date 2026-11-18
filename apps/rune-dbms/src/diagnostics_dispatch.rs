@@ -79,7 +79,6 @@ pub(super) fn drain(state: &mut State, tx: &mut Tx) {
             }
             work => {
                 let api = state.diagnostics_api();
-                let engine_available = state.engine.is_some();
                 let handle = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|x| x.clone()));
                 let Some(handle) = handle else {
                     state.diagnostics.restore_effect(token, work);
@@ -89,7 +88,7 @@ pub(super) fn drain(state: &mut State, tx: &mut Tx) {
                     let result = diagnostics_host::run_effect(api.as_ref(), work);
                     handle.update(move |state, tx| {
                         if let Some(result) = result {
-                            settle_work_result(state, token, result, engine_available);
+                            settle_work_result(state, token, result);
                         }
                         drain(state, tx);
                     });
@@ -104,7 +103,6 @@ fn settle_work_result(
     state: &mut State,
     token: diagnostics_host::WorkToken,
     result: diagnostics_host::WorkResult,
-    engine_available: bool,
 ) {
     let recorder_action = matches!(
         &result,
@@ -116,7 +114,7 @@ fn settle_work_result(
         )
     );
     let accepted = diagnostics_host::complete(&mut state.diagnostics, token, result);
-    if accepted && recorder_action && !engine_available {
+    if accepted && recorder_action && state.engine.is_none() {
         state.diagnostics.model.stop();
         state.diagnostics.model.error =
             Some("Diagnostics unavailable until the database engine is ready.".into());
@@ -176,6 +174,18 @@ mod tests {
     use super::*;
     use rune::{Key, KeyEvent};
 
+    fn test_engine(label: &str) -> Arc<ExplorerEngine> {
+        let dir = std::env::temp_dir().join(format!(
+            "mydbms-diag-dispatch-{}-{}",
+            label,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        ExplorerEngine::open(dir.join("state.sqlite").to_string_lossy().into_owned())
+            .expect("isolated test engine")
+    }
+
     fn shortcut_pause_toggle(state: &mut State) {
         let mut mods = KeyEvent {
             key: Key::Text("p".into()),
@@ -200,7 +210,8 @@ mod tests {
             .expect("shortcut queues one recorder effect");
         assert!(matches!(effect, diagnostics_host::Effect::Action(_)));
         let result = diagnostics_host::run_effect(&AbsentApi, effect).expect("worker result");
-        settle_work_result(state, token, result, engine_available);
+        state.engine = engine_available.then(|| test_engine("completion"));
+        settle_work_result(state, token, result);
     }
 
     #[test]
@@ -225,6 +236,32 @@ mod tests {
         state.diagnostics.model.error = None;
         shortcut_pause_toggle(&mut state);
         complete_queued_recorder_action(&mut state, true);
+        assert_eq!(
+            state.diagnostics.model.state,
+            diagnostics::CaptureState::Capturing
+        );
+        assert!(state.diagnostics.model.error.is_none());
+    }
+
+    #[test]
+    fn recorder_action_validated_against_engine_present_at_completion() {
+        let mut state = State::default();
+        state.diagnostics.open();
+
+        // Dispatch the accepted recorder action while no engine is available.
+        state.diagnostics.model.start();
+        state.diagnostics.model.pause();
+        shortcut_pause_toggle(&mut state);
+        let (token, effect) = state
+            .diagnostics
+            .take_effect()
+            .expect("shortcut queues one recorder effect");
+        let result = diagnostics_host::run_effect(&AbsentApi, effect).expect("worker result");
+
+        // Startup finishes during the FFI worker: engine is present at completion.
+        state.engine = Some(test_engine("late-engine"));
+
+        settle_work_result(&mut state, token, result);
         assert_eq!(
             state.diagnostics.model.state,
             diagnostics::CaptureState::Capturing
