@@ -3840,7 +3840,7 @@ impl SavedSnippetRepository<'_> {
             .execute(
                 "DELETE FROM saved_snippets WHERE snippet_id IN (
                      SELECT snippet_id FROM saved_snippets
-                     ORDER BY created_at ASC, snippet_id ASC
+                     ORDER BY created_at DESC, snippet_id DESC
                      LIMIT -1 OFFSET ?1
                  )",
                 [MAX_SAVED_SNIPPETS_SQL],
@@ -7356,6 +7356,43 @@ mod tests {
                 store.saved_snippets().save(id, name, sql),
                 Err(PersistenceError::InvalidSavedSnippet)
             ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn saved_snippets_evict_oldest_not_newest_when_cap_exceeded() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let overflow = 3;
+        let total = MAX_SAVED_SNIPPETS + overflow;
+        for i in 0..total {
+            let id = format!("snippet-{i:04}");
+            store
+                .saved_snippets()
+                .save(&id, &format!("Name {i:04}"), "SELECT 1;")?;
+            // The clock has second resolution, so pin an explicit, strictly
+            // increasing created_at to make "oldest" unambiguous here.
+            store.connection().execute(
+                "UPDATE saved_snippets SET created_at = ?1 WHERE snippet_id = ?2",
+                rusqlite::params![i as i64, id.as_str()],
+            )?;
+        }
+
+        let all = store.saved_snippets().list()?;
+        assert_eq!(all.len(), MAX_SAVED_SNIPPETS);
+        let surviving: std::collections::HashSet<&str> =
+            all.iter().map(|snippet| snippet.id.as_str()).collect();
+        for i in 0..overflow {
+            assert!(
+                !surviving.contains(format!("snippet-{i:04}").as_str()),
+                "oldest snippet {i} must be evicted"
+            );
+        }
+        for i in overflow..total {
+            assert!(
+                surviving.contains(format!("snippet-{i:04}").as_str()),
+                "newest snippet {i} must survive"
+            );
         }
         Ok(())
     }

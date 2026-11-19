@@ -28,21 +28,53 @@ pub fn build_explain_sql(sql: &str, analyze: bool) -> Result<String, ()> {
     })
 }
 
-/// Projects the first cell of a bounded `EXPLAIN FORMAT=JSON` result into the
-/// typed plan tree. The single JSON cell is the only supported shape; anything
-/// else is a redacted decode failure.
-pub fn plan_from_page(page: &TablePage, analyze: bool) -> Result<ExplainPlan, ExplorerError> {
+/// Rust-only failure modes for projecting an EXPLAIN page. Kept separate from
+/// `ExplorerError` so a truncated plan is never reported as malformed JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplainPlanError {
+    /// The cell was not a valid bounded JSON plan document.
+    Decode,
+    /// The connector truncated the plan cell before the FFI saw it. A partial
+    /// JSON document would fail strict validation, so parsing is not attempted.
+    TooLarge,
+}
+
+/// Check the cell's own truncation flag before strict parsing. Real plans often
+/// exceed the ordinary 1 KiB grid-cell preview, and a truncated document is
+/// never valid JSON; feeding it to `parse_explain_plan` produces a misleading
+/// generic decode error for most real plans.
+pub fn plan_from_page_detailed(
+    page: &TablePage,
+    analyze: bool,
+) -> Result<ExplainPlan, ExplainPlanError> {
     let cell = page
         .rows
         .first()
         .and_then(|row| row.first())
-        .ok_or(ExplorerError::QueryDecode)?;
-    let json = match cell {
-        TableCellValue::Json { value, .. } | TableCellValue::Text { value, .. } => value.as_str(),
+        .ok_or(ExplainPlanError::Decode)?;
+    let (json, truncated) = match cell {
+        TableCellValue::Json { value, truncated } | TableCellValue::Text { value, truncated } => {
+            (value.as_str(), *truncated)
+        }
         TableCellValue::Null => return Ok(ExplainPlan::default()),
-        _ => return Err(ExplorerError::QueryDecode),
+        _ => return Err(ExplainPlanError::Decode),
     };
-    my_dbms_connectors::parse_explain_plan(json, analyze).map_err(|_| ExplorerError::QueryDecode)
+    if truncated {
+        return Err(ExplainPlanError::TooLarge);
+    }
+    my_dbms_connectors::parse_explain_plan(json, analyze).map_err(|_| ExplainPlanError::Decode)
+}
+
+/// Projects the first cell of a bounded `EXPLAIN FORMAT=JSON` result into the
+/// typed plan tree. The single JSON cell is the only supported shape; anything
+/// else is a redacted decode failure. A truncated cell maps to `Explorer` so it
+/// is distinguishable from a malformed plan (`QueryDecode`) without changing
+/// the exported `ExplorerError` enum.
+pub fn plan_from_page(page: &TablePage, analyze: bool) -> Result<ExplainPlan, ExplorerError> {
+    plan_from_page_detailed(page, analyze).map_err(|error| match error {
+        ExplainPlanError::Decode => ExplorerError::QueryDecode,
+        ExplainPlanError::TooLarge => ExplorerError::Explorer,
+    })
 }
 
 #[cfg(test)]
@@ -113,6 +145,50 @@ mod tests {
             let plan = plan_from_page(&page_with_cell(cell), false).unwrap();
             assert!(plan.root.is_some());
         }
+    }
+
+    #[test]
+    fn truncated_plan_cells_are_reported_as_too_large_not_as_bad_json() {
+        let page = page_with_cell(TableCellValue::Json {
+            value: r#"{"query_block":{"table":{"table_name":"orders""#.into(),
+            truncated: true,
+        });
+        assert!(matches!(
+            plan_from_page_detailed(&page, false),
+            Err(ExplainPlanError::TooLarge)
+        ));
+        assert!(matches!(
+            plan_from_page(&page, false),
+            Err(ExplorerError::Explorer)
+        ));
+
+        let text = page_with_cell(TableCellValue::Text {
+            value: "{".into(),
+            truncated: true,
+        });
+        assert!(matches!(
+            plan_from_page_detailed(&text, false),
+            Err(ExplainPlanError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn a_complete_plan_cell_still_uses_strict_parsing() {
+        let json = r#"{"query_block":{"table":{"table_name":"t"}}}"#;
+        let good = page_with_cell(TableCellValue::Json {
+            value: json.into(),
+            truncated: false,
+        });
+        assert!(plan_from_page_detailed(&good, false).is_ok());
+
+        let bad = page_with_cell(TableCellValue::Json {
+            value: "{".into(),
+            truncated: false,
+        });
+        assert!(matches!(
+            plan_from_page_detailed(&bad, false),
+            Err(ExplainPlanError::Decode)
+        ));
     }
 
     #[test]

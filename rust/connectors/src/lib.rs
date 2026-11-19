@@ -41,6 +41,11 @@ pub const MAX_LIST_RESULTS: u32 = 5_000;
 const MAX_PAGE_ROWS: u32 = 500;
 const ALLOWED_PAGE_ROWS: [u32; 4] = [25, 50, 100, 200];
 const MAX_PREVIEW_CHARACTERS: u32 = 1_024;
+/// Preview bound for cells of `EXPLAIN FORMAT=JSON` result pages. Realistic
+/// plan JSON exceeds the ordinary grid cell bound, so the engine uses this
+/// wider — but still bounded — limit for EXPLAIN statements. `truncated` is
+/// still reported when a plan exceeds it, so callers can reject partial JSON.
+pub const MAX_EXPLAIN_PREVIEW_CHARACTERS: u32 = 64 * 1024;
 const MAX_FILTER_CHARACTERS: usize = 4_096;
 /// Upper bound on how many comma-separated values one `IN` / `NOT IN` filter
 /// may carry. Well beyond any hand-typed list, but small enough to keep one
@@ -1156,12 +1161,13 @@ impl MySqlExplorer {
         let mut rows: Vec<Vec<TableCellValue>> =
             Vec::with_capacity(usize::try_from(row_cap).unwrap_or(usize::MAX));
         let kinds = column_kinds(&columns);
+        let preview_limit = query_result_preview_limit(&request.sql);
         let mut has_more = false;
         let collect = async {
             let mut stream = sqlx_core::query::query_statement(&statement).fetch(&mut *connection);
             while let Some(row) = stream.next().await {
                 let row = row.map_err(|error| map_sqlx_error(&error, "run query"))?;
-                rows.push(decode_query_row_with_kinds(&row, &kinds)?);
+                rows.push(decode_query_row_with_limit(&row, &kinds, preview_limit)?);
                 if rows.len() >= fetch_limit as usize {
                     has_more = true;
                     break;
@@ -2001,6 +2007,17 @@ pub fn foreign_key_target<'a>(
     matches.next().is_none().then_some(first)
 }
 
+/// Foreign keys are only usable for a one-hop jump when the referenced table
+/// lives in the browse database: the caller has no schema context for a
+/// cross-schema target. Filtering here keeps `ForeignKeyDescription` unchanged
+/// and prevents an accidental jump into the wrong tenant schema.
+const FOREIGN_KEY_SQL: &str = "SELECT CAST(constraint_name AS CHAR), CAST(column_name AS CHAR), \
+       CAST(referenced_table_name AS CHAR), CAST(referenced_column_name AS CHAR) \
+       FROM information_schema.key_column_usage \
+       WHERE table_schema = ? AND table_name = ? AND referenced_table_schema = ? \
+       AND referenced_table_name IS NOT NULL AND referenced_column_name IS NOT NULL \
+       ORDER BY constraint_name, ordinal_position";
+
 async fn fetch_foreign_keys(
     pool: &MySqlPool,
     database: &str,
@@ -2008,12 +2025,7 @@ async fn fetch_foreign_keys(
     diagnostics: &DiagnosticsRecorder,
     query_timeout: Duration,
 ) -> Result<Vec<ForeignKeyDescription>, ConnectorError> {
-    let sql = "SELECT CAST(constraint_name AS CHAR), CAST(column_name AS CHAR), \
-               CAST(referenced_table_name AS CHAR), CAST(referenced_column_name AS CHAR) \
-               FROM information_schema.key_column_usage \
-               WHERE table_schema = ? AND table_name = ? \
-               AND referenced_table_name IS NOT NULL AND referenced_column_name IS NOT NULL \
-               ORDER BY constraint_name, ordinal_position";
+    let sql = FOREIGN_KEY_SQL;
     let mut span =
         diagnostics.begin_statement("describe foreign keys", Some(database), Some(table), sql, 2);
     if let Some(enabled_span) = span.as_mut() {
@@ -2024,6 +2036,7 @@ async fn fetch_foreign_keys(
         sqlx::query_as::<_, (String, String, String, String)>(sql)
             .bind(database)
             .bind(table)
+            .bind(database)
             .fetch_all(pool),
     )
     .await
@@ -2663,7 +2676,9 @@ const HEURISTIC_SORT_CANDIDATES: [&str; 6] = [
 /// rejected before any database work happens. Read-write profiles skip this
 /// allowlist entirely (see `validate_query_statement`): any single statement
 /// the server accepts may run, except `USE`.
-const ALLOWED_QUERY_KEYWORDS: [&str; 6] = ["select", "with", "show", "describe", "desc", "explain"];
+const ALLOWED_QUERY_KEYWORDS: [&str; 7] = [
+    "select", "with", "show", "describe", "desc", "explain", "table",
+];
 
 /// Statement types that change schema, data, or server state at parenthesis
 /// depth zero. Shared by the `WITH` handoff check and the `EXPLAIN`/`DESCRIBE`/
@@ -2822,6 +2837,24 @@ pub fn query_may_write(sql: &str) -> bool {
     first_word.eq_ignore_ascii_case("with") && has_top_level_write_statement(trimmed)
 }
 
+/// Preview bound for one ad-hoc statement's result cells.
+///
+/// `EXPLAIN FORMAT=JSON` emits one large JSON document per row; the ordinary
+/// grid cell bound would cut it mid-object and make strict plan parsing fail.
+/// Only statements whose first word is `explain` get the wider bounded preview,
+/// and `truncated` is still reported when the plan exceeds it.
+#[must_use]
+pub fn query_result_preview_limit(sql: &str) -> u32 {
+    let Some(scanned) = scan_read_statement(sql) else {
+        return MAX_PREVIEW_CHARACTERS;
+    };
+    if first_word_of(scanned.statement.trim()).as_deref() == Some("explain") {
+        MAX_EXPLAIN_PREVIEW_CHARACTERS
+    } else {
+        MAX_PREVIEW_CHARACTERS
+    }
+}
+
 /// The single table a statement certainly writes, when that can be proven from
 /// the statement text alone.
 ///
@@ -2840,15 +2873,16 @@ pub fn write_touched_tables(sql: &str) -> Option<Vec<String>> {
     }
     let mut tokens = scanned.statement.trim().split_whitespace();
     let verb = tokens.next()?.to_ascii_lowercase();
+    skip_dml_modifiers(&mut tokens);
     match verb.as_str() {
-        "insert" | "replace" => match tokens.next().map(str::to_ascii_lowercase).as_deref() {
-            Some("into") => {}
-            Some("ignore")
-                if tokens
-                    .next()
-                    .is_some_and(|next| next.eq_ignore_ascii_case("into")) => {}
-            _ => return None,
-        },
+        "insert" | "replace" => {
+            if !tokens
+                .next()
+                .is_some_and(|next| next.eq_ignore_ascii_case("into"))
+            {
+                return None;
+            }
+        }
         "update" => {}
         "delete" => {
             if !tokens
@@ -2876,6 +2910,27 @@ pub fn write_touched_tables(sql: &str) -> Option<Vec<String>> {
         return None;
     }
     Some(vec![table])
+}
+
+/// Recognized `MySQL` DML modifiers that may appear between the verb and the
+/// structural keyword or table name. Consuming them prevents a modifier such
+/// as `IGNORE` in `UPDATE IGNORE t` from being mistaken for the table name.
+const DML_MODIFIERS: [&str; 5] = [
+    "low_priority",
+    "ignore",
+    "high_priority",
+    "delayed",
+    "quick",
+];
+
+fn skip_dml_modifiers(tokens: &mut std::str::SplitWhitespace<'_>) {
+    while let Some(next) = tokens.clone().next() {
+        if DML_MODIFIERS.contains(&next.to_ascii_lowercase().as_str()) {
+            let _ = tokens.next();
+        } else {
+            break;
+        }
+    }
 }
 
 fn plain_table_name(token: &str) -> Option<String> {
@@ -4640,13 +4695,14 @@ fn decode_complete_json(row: &MySqlRow, index: usize) -> Result<TableCellValue, 
 /// Ad-hoc query variant of [`decode_row`] for one streamed row, tolerating
 /// unfaithful prepared-statement metadata through a per-cell fallback chain.
 /// Kinds must be parsed once per page by the caller, not once per cell.
-fn decode_query_row_with_kinds(
+fn decode_query_row_with_limit(
     row: &MySqlRow,
     kinds: &[ColumnKind],
+    limit: u32,
 ) -> Result<Vec<TableCellValue>, ConnectorError> {
     let mut cells = Vec::with_capacity(kinds.len());
     for (index, kind) in kinds.iter().enumerate() {
-        cells.push(decode_query_cell(row, index, *kind)?);
+        cells.push(decode_query_cell(row, index, *kind, limit)?);
     }
     Ok(cells)
 }
@@ -4655,6 +4711,15 @@ fn decode_cell(
     row: &MySqlRow,
     index: usize,
     kind: ColumnKind,
+) -> Result<TableCellValue, ConnectorError> {
+    decode_cell_with_limit(row, index, kind, MAX_PREVIEW_CHARACTERS)
+}
+
+fn decode_cell_with_limit(
+    row: &MySqlRow,
+    index: usize,
+    kind: ColumnKind,
+    limit: u32,
 ) -> Result<TableCellValue, ConnectorError> {
     match kind {
         ColumnKind::Boolean => decode_optional(row.try_get(index), TableCellValue::Boolean),
@@ -4669,11 +4734,11 @@ fn decode_cell(
         }
         ColumnKind::Decimal => decode_optional_unchecked(row, index, TableCellValue::Decimal),
         ColumnKind::Text => decode_optional(row.try_get(index), |value: String| {
-            let (value, truncated) = bounded_text_preview(value);
+            let (value, truncated) = bounded_text_preview_with_limit(value, limit);
             TableCellValue::Text { value, truncated }
         }),
         ColumnKind::Bytes => decode_optional(row.try_get(index), |value: Vec<u8>| {
-            let (value, truncated) = bounded_bytes_preview(value);
+            let (value, truncated) = bounded_bytes_preview_with_limit(value, limit);
             TableCellValue::Bytes { value, truncated }
         }),
         ColumnKind::Date => decode_temporal_bytes(row, index, TemporalKind::Date),
@@ -4687,11 +4752,15 @@ fn decode_cell(
         // MySQL wire payload is still UTF-8 JSON text, so bypass only that
         // compatibility check and decode the bytes without changing the SQL
         // expression or asking the server to cast the preview.
-        ColumnKind::Json => decode_json_preview(row, index),
+        ColumnKind::Json => decode_json_preview_with_limit(row, index, limit),
     }
 }
 
-fn decode_json_preview(row: &MySqlRow, index: usize) -> Result<TableCellValue, ConnectorError> {
+fn decode_json_preview_with_limit(
+    row: &MySqlRow,
+    index: usize,
+    limit: u32,
+) -> Result<TableCellValue, ConnectorError> {
     let value = row
         .try_get_unchecked::<Option<Vec<u8>>, _>(index)
         .map_err(|_| ConnectorError::CellDecode)?;
@@ -4699,7 +4768,7 @@ fn decode_json_preview(row: &MySqlRow, index: usize) -> Result<TableCellValue, C
         return Ok(TableCellValue::Null);
     };
     let value = String::from_utf8(value).map_err(|_| ConnectorError::CellDecode)?;
-    let (value, truncated) = bounded_text_preview(value);
+    let (value, truncated) = bounded_text_preview_with_limit(value, limit);
     Ok(TableCellValue::Json { value, truncated })
 }
 
@@ -4838,17 +4907,22 @@ where
         .map_err(|_| ConnectorError::CellDecode)
 }
 
+#[cfg(test)]
 fn bounded_text_preview(value: String) -> (String, bool) {
+    bounded_text_preview_with_limit(value, MAX_PREVIEW_CHARACTERS)
+}
+
+fn bounded_text_preview_with_limit(value: String, limit: u32) -> (String, bool) {
     // A byte length within the preview bound guarantees the character count
     // is too: every character occupies at least one byte. Only longer byte
     // payloads pay for the character walk. This also covers values already
     // bounded server-side by `LEFT(col, 1025)`: short cells skip re-truncation
     // while the at-most-one-char-overlong remainder still sets the flag.
-    if value.len() <= MAX_PREVIEW_CHARACTERS as usize {
+    if value.len() <= limit as usize {
         return (value, false);
     }
     let mut character_indices = value.char_indices();
-    if let Some((truncate_at, _)) = character_indices.nth(MAX_PREVIEW_CHARACTERS as usize) {
+    if let Some((truncate_at, _)) = character_indices.nth(limit as usize) {
         let mut value = value;
         value.truncate(truncate_at);
         (value, true)
@@ -4857,9 +4931,14 @@ fn bounded_text_preview(value: String) -> (String, bool) {
     }
 }
 
-fn bounded_bytes_preview(mut value: Vec<u8>) -> (Vec<u8>, bool) {
-    if value.len() > MAX_PREVIEW_CHARACTERS as usize {
-        value.truncate(MAX_PREVIEW_CHARACTERS as usize);
+#[cfg(test)]
+fn bounded_bytes_preview(value: Vec<u8>) -> (Vec<u8>, bool) {
+    bounded_bytes_preview_with_limit(value, MAX_PREVIEW_CHARACTERS)
+}
+
+fn bounded_bytes_preview_with_limit(mut value: Vec<u8>, limit: u32) -> (Vec<u8>, bool) {
+    if value.len() > limit as usize {
+        value.truncate(limit as usize);
         (value, true)
     } else {
         (value, false)
@@ -4878,22 +4957,28 @@ fn decode_query_cell(
     row: &MySqlRow,
     index: usize,
     kind: ColumnKind,
+    limit: u32,
 ) -> Result<TableCellValue, ConnectorError> {
-    match decode_cell(row, index, kind) {
+    match decode_cell_with_limit(row, index, kind, limit) {
         Ok(value) => Ok(value),
-        Err(_) => fallback_decode_query_cell(row, index),
+        Err(_) => fallback_decode_query_cell(row, index, limit),
     }
 }
 
 fn fallback_decode_query_cell(
     row: &MySqlRow,
     index: usize,
+    limit: u32,
 ) -> Result<TableCellValue, ConnectorError> {
     if let Ok(value) = row.try_get::<Option<String>, _>(index) {
-        return Ok(value.map_or(TableCellValue::Null, cell_value_from_text));
+        return Ok(value.map_or(TableCellValue::Null, |text| {
+            cell_value_from_text_with_limit(text, limit)
+        }));
     }
     if let Ok(value) = row.try_get::<Option<Vec<u8>>, _>(index) {
-        return Ok(value.map_or(TableCellValue::Null, cell_value_from_bytes));
+        return Ok(value.map_or(TableCellValue::Null, |bytes| {
+            cell_value_from_bytes_with_limit(bytes, limit)
+        }));
     }
     tracing::warn!(
         event = "query_cell_decode_fallback_failed",
@@ -4904,18 +4989,28 @@ fn fallback_decode_query_cell(
 
 /// Prefers human-readable text whenever the bytes are valid UTF-8, falling
 /// back to a bounded byte preview for genuinely binary values.
+#[cfg(test)]
 fn cell_value_from_bytes(bytes: Vec<u8>) -> TableCellValue {
+    cell_value_from_bytes_with_limit(bytes, MAX_PREVIEW_CHARACTERS)
+}
+
+fn cell_value_from_bytes_with_limit(bytes: Vec<u8>, limit: u32) -> TableCellValue {
     match String::from_utf8(bytes) {
-        Ok(text) => cell_value_from_text(text),
+        Ok(text) => cell_value_from_text_with_limit(text, limit),
         Err(error) => {
-            let (value, truncated) = bounded_bytes_preview(error.into_bytes());
+            let (value, truncated) = bounded_bytes_preview_with_limit(error.into_bytes(), limit);
             TableCellValue::Bytes { value, truncated }
         }
     }
 }
 
+#[cfg(test)]
 fn cell_value_from_text(value: String) -> TableCellValue {
-    let (value, truncated) = bounded_text_preview(value);
+    cell_value_from_text_with_limit(value, MAX_PREVIEW_CHARACTERS)
+}
+
+fn cell_value_from_text_with_limit(value: String, limit: u32) -> TableCellValue {
+    let (value, truncated) = bounded_text_preview_with_limit(value, limit);
     TableCellValue::Text { value, truncated }
 }
 
@@ -5384,6 +5479,13 @@ mod tests {
     }
 
     #[test]
+    fn foreign_key_query_excludes_cross_schema_targets() {
+        let sql = super::FOREIGN_KEY_SQL;
+        assert!(sql.contains("referenced_table_schema = ?"));
+        assert_eq!(sql.matches('?').count(), 3);
+    }
+
+    #[test]
     fn foreign_key_target_requires_one_matching_column() {
         let keys = vec![super::ForeignKeyDescription {
             column: "customer_id".into(),
@@ -5575,6 +5677,18 @@ mod tests {
             ("/* note */ UPDATE orders SET note = 'x'", "orders"),
             ("# trailing comment\nUPDATE orders SET note = 'x'", "orders"),
             ("UPDATE orders SET note = 'x';", "orders"),
+            ("UPDATE IGNORE orders SET note = 'x'", "orders"),
+            ("UPDATE LOW_PRIORITY orders SET note = 'x'", "orders"),
+            ("UPDATE LOW_PRIORITY IGNORE orders SET note = 'x'", "orders"),
+            ("INSERT LOW_PRIORITY INTO orders VALUES (1)", "orders"),
+            ("INSERT HIGH_PRIORITY INTO orders VALUES (1)", "orders"),
+            ("INSERT DELAYED INTO orders VALUES (1)", "orders"),
+            ("REPLACE LOW_PRIORITY INTO orders VALUES (1)", "orders"),
+            ("REPLACE DELAYED INTO orders VALUES (1)", "orders"),
+            ("DELETE LOW_PRIORITY FROM orders", "orders"),
+            ("DELETE QUICK FROM orders", "orders"),
+            ("DELETE IGNORE FROM orders", "orders"),
+            ("DELETE QUICK IGNORE FROM orders", "orders"),
         ] {
             assert_eq!(
                 super::write_touched_tables(sql).as_deref(),
@@ -5602,7 +5716,6 @@ mod tests {
             "UPDATE (SELECT 1) AS t SET note = 'x'",
             "DELETE t1 FROM orders t1 JOIN customers t2",
             "DELETE FROM orders, customers",
-            "DELETE LOW_PRIORITY FROM orders",
             "INSERT INTO orders VALUES (1); UPDATE customers SET note = 'x'",
             "/*!80000 UPDATE orders SET note = 'x' */",
             ";;;",
@@ -5775,6 +5888,39 @@ mod tests {
             TableCellValue::Text { truncated, .. } => assert!(truncated),
             other => panic!("expected text, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn explain_result_cells_use_the_wider_bounded_preview() {
+        assert_eq!(
+            super::query_result_preview_limit("EXPLAIN FORMAT=JSON SELECT 1"),
+            super::MAX_EXPLAIN_PREVIEW_CHARACTERS
+        );
+        assert_eq!(
+            super::query_result_preview_limit("EXPLAIN ANALYZE FORMAT=JSON SELECT 1"),
+            super::MAX_EXPLAIN_PREVIEW_CHARACTERS
+        );
+        for sql in ["SELECT 1", "UPDATE t SET a = 1", ";;;", "garbage"] {
+            assert_eq!(
+                super::query_result_preview_limit(sql),
+                super::MAX_PREVIEW_CHARACTERS,
+                "{sql}"
+            );
+        }
+
+        let limit = super::MAX_EXPLAIN_PREVIEW_CHARACTERS;
+        let (value, truncated) =
+            super::bounded_text_preview_with_limit("x".repeat(limit as usize), limit);
+        assert!(!truncated);
+        assert_eq!(value.len(), limit as usize);
+        let (_, truncated) =
+            super::bounded_text_preview_with_limit("x".repeat(limit as usize + 1), limit);
+        assert!(truncated);
+        let (_, truncated) = super::bounded_text_preview_with_limit(
+            "x".repeat(limit as usize + 1),
+            super::MAX_PREVIEW_CHARACTERS,
+        );
+        assert!(truncated);
     }
 
     #[test]
@@ -8657,6 +8803,14 @@ mod tests {
                 "classification must match the read-only policy: {sql}"
             );
         }
+    }
+
+    #[test]
+    fn table_statement_is_a_read_for_the_explain_analyze_gate() {
+        assert!(super::query_is_read_only("TABLE customers"));
+        assert!(super::query_is_read_only("table customers"));
+        assert!(!super::query_may_write("TABLE customers"));
+        assert!(validate_query_statement("TABLE customers", AccessMode::ReadOnly).is_ok());
     }
 
     #[test]

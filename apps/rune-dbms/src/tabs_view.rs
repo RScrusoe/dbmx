@@ -5,7 +5,8 @@
 //! view emits intent only: select, add, close, duplicate, and reorder.
 
 use rune::{
-    col, icon, row, text, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, TextStyle, Tx,
+    col, icon, row, text, Color, Cursor, Cx, Drag, Edge, El, Key, KeyEvent, Phase, Spring,
+    SpringPair, TextStyle, Transition, Tx,
 };
 use rune_kit::{Kit, Menu, MenuItem};
 
@@ -13,6 +14,34 @@ pub const MAX_VISIBLE_TABS: usize = 8;
 const TAB_MIN_WIDTH: f32 = 84.0;
 const TAB_MAX_WIDTH: f32 = 176.0;
 const TAB_HEIGHT: f32 = 30.0;
+
+/// Critically damped entrance shared by context tabs, the tab panel and the row
+/// inspector. A 160 ms spring with a 136 ms exit stays inside the 200 ms guardrail.
+const PANEL_SPRING: Spring = Spring::new(0.16, 0.0);
+
+/// Directional enter/exit for tab chrome, the tab panel and the row inspector.
+///
+/// A soft bottom-edge reveal never changes layout geometry, and springs stay
+/// critically damped. Reduce Motion drops motion entirely so content lands whole
+/// on the frame it mounts. This is the single motion policy for these surfaces;
+/// page installs, grid rows and find results must not use it.
+pub fn panel_transition(reduced_motion: bool) -> Transition {
+    if reduced_motion {
+        Transition::none()
+    } else {
+        Transition::reveal(Edge::Bottom).springs(SpringPair::with_exit_ratio(PANEL_SPRING, 0.85))
+    }
+}
+
+/// Attach the shared panel motion to one shell element. Under Reduce Motion the
+/// element also gets `Spring::NONE` so its own property springs cannot animate.
+pub fn with_panel_motion(el: El, reduced_motion: bool) -> El {
+    if reduced_motion {
+        el.transition(panel_transition(true)).motion(Spring::NONE)
+    } else {
+        el.transition(panel_transition(false))
+    }
+}
 
 /// Host-provided immutable data for one tab. `title` is the full Swift title
 /// (`profile · database › table`) so this view can retain its current label rule.
@@ -303,6 +332,7 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
         } else {
             active_mark
         });
+        tab = with_panel_motion(tab, cx.is_reduced_motion());
         contents = contents.child(tab);
     }
 
@@ -1071,6 +1101,68 @@ mod tests {
             let tree = std::fs::read_to_string(tree_path).expect("tab strip element tree");
             assert!(tree.contains("context-tab-one"), "{tree}");
             assert!(tree.contains("add-context-tab"), "{tree}");
+        }
+    }
+
+    #[test]
+    fn tabs_panel_transition_is_a_critical_sub_200ms_reveal() {
+        let transition = panel_transition(false);
+        let reveal = transition
+            .insertion
+            .reveal
+            .expect("tab enter uses a soft directional reveal");
+        assert_eq!(reveal.edge, Edge::Bottom);
+        assert!(transition.removal.reveal.is_some());
+        assert_eq!(transition.springs.enter.bounce, 0.0, "critically damped");
+        assert_eq!(transition.springs.exit.bounce, 0.0);
+        assert!(transition.springs.enter.duration <= 0.2);
+        assert!(transition.springs.exit.duration <= 0.2);
+        assert!(
+            transition.springs.exit.duration < transition.springs.enter.duration,
+            "exit is shorter than enter"
+        );
+        assert_eq!(transition.insertion.offset, rune::Vec2::ZERO);
+        assert_eq!(transition.insertion.offset_fraction, rune::Vec2::ZERO);
+        assert_eq!(transition.insertion.scale, 1.0, "no geometry change");
+    }
+
+    #[test]
+    fn tabs_panel_transition_is_none_under_reduced_motion() {
+        assert_eq!(panel_transition(true), Transition::none());
+        assert_eq!(panel_transition(true).springs, SpringPair::NONE);
+        assert_eq!(
+            panel_transition(true).insertion,
+            panel_transition(true).removal,
+            "no directional bias without motion"
+        );
+    }
+
+    #[test]
+    fn tabs_enter_animates_only_under_normal_motion() {
+        use rune::{Env, Runtime};
+        for reduced in [false, true] {
+            let host = Host {
+                items: vec![TabPresentation::new("one", "Local · db › a", true)],
+                active: "one".into(),
+                add_ok: true,
+                ..Host::default()
+            };
+            let mut runtime = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+            runtime.set_system_reduced_motion(reduced);
+            runtime.frame(0.0);
+            runtime.update(|host, _| {
+                host.items
+                    .push(TabPresentation::new("two", "Local · db › b", true));
+            });
+            runtime.frame(0.016);
+            let tab = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("context-tab-two"))
+                .expect("new tab is mounted");
+            assert_eq!(tab.moving, !reduced, "reduced motion lands the tab whole");
+            assert_eq!(tab.opacity, 1.0, "reveal is a mask, not a fade");
+            assert!(!tab.exiting);
         }
     }
 }

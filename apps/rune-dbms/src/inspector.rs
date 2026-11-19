@@ -17,6 +17,12 @@ pub mod value_host;
 #[path = "inspector_json.rs"]
 pub mod json;
 
+/// The row inspector shares the tab chrome's enter/exit motion: a restrained
+/// bottom-edge reveal under normal motion, and no motion at all under Reduce
+/// Motion. These are re-exported so the shell applies one policy to both panels.
+#[allow(unused_imports)]
+pub use crate::tabs_view::panel_transition as inspector_transition;
+
 /// Kind-aware presentation hint for an inspector value. Mirrors Swift's
 /// `RowDetailFieldTint` (boolean polarity) plus its monospaced-digit rule for
 /// numeric columns. Derived from the column's typed `ColumnKind`, never from
@@ -412,5 +418,15 @@ mod tests {
         let row = inspect_row(&grid, 0).unwrap();
         assert_eq!(row.cells[0].mode_label.as_deref(), Some("UTC"));
         assert!(row.cells[1].mode_label.is_none());
+    }
+
+    #[test]
+    fn inspector_motion_policy_is_static_under_reduced_motion() {
+        use rune::Transition;
+        let normal = inspector_transition(false);
+        assert_eq!(normal, crate::tabs_view::panel_transition(false));
+        assert!(normal.insertion.reveal.is_some());
+        assert_eq!(inspector_transition(true), Transition::none());
+        assert_eq!(inspector_transition(true).springs, rune::SpringPair::NONE);
     }
 }

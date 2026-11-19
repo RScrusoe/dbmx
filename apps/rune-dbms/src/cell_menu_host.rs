@@ -7,6 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_READ_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(test)]
+thread_local! {
+    static TEST_RELATED_TABLE: std::cell::RefCell<Option<RelatedTable>> =
+        std::cell::RefCell::new(None);
+}
+
 pub(super) struct PendingRead {
     model: cell_editor_view::CellEditorModel,
     target: CellTarget,
@@ -80,6 +86,10 @@ pub(super) fn related_table_for(state: &State, target: &CellTarget) -> Option<Re
         || !matches!(target.value, CellValue::Complete(_) | CellValue::Truncated)
     {
         return None;
+    }
+    #[cfg(test)]
+    if let Some(related) = TEST_RELATED_TABLE.with(|cell| cell.borrow().clone()) {
+        return Some(related);
     }
     let (Some(profile), Some(database), Some(table), Some(engine)) = (
         state.profile.clone(),
@@ -546,8 +556,16 @@ fn perform(
                 state
                     .filter_editor
                     .restore(&columns, &state.browse.filters, &[]);
-            } else if let (Some(profile), Some(database)) =
-                (state.profile.clone(), state.database.clone())
+                // A self-referential FK needs no table switch, so the ordinary
+                // filter path is the one that must refetch. Without this the
+                // grid keeps the unfiltered snapshot while the status claims
+                // the jump succeeded.
+                request_table_page(state, true, None);
+                state.status = format!("Opened referenced rows in {}", jump.table);
+                state.error = None;
+                return;
+            }
+            if let (Some(profile), Some(database)) = (state.profile.clone(), state.database.clone())
             {
                 let ui_key = tabs_host::contextual_ui_key(state, &profile, &database, &jump.table);
                 let mut destination = state.ui_sessions.get(&ui_key);
@@ -747,6 +765,56 @@ mod tests {
                 &cell_filter_actions::CanonicalCellValue::Truncated
             ),
             Err(RelatedRowError::TruncatedValue)
+        );
+    }
+
+    #[test]
+    fn self_referential_fk_jump_installs_the_filter_and_requests_a_page() {
+        let mut state = fixture();
+        let artifact_dir =
+            std::env::temp_dir().join(format!("mydbms-rune-self-fk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&artifact_dir);
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+        let engine = ExplorerEngine::open(
+            artifact_dir
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("isolated test engine");
+        state.engine = Some(engine);
+
+        let source_table = state.table.clone().expect("fixture table");
+        TEST_RELATED_TABLE.with(|cell| {
+            *cell.borrow_mut() = Some(RelatedTable {
+                table: source_table.clone(),
+                column: "id".into(),
+            });
+        });
+        let target = menu_target(&state.grid, 0, 0);
+        let value = canonical(&target.value);
+        let before_generation = state.page_generation;
+        perform(
+            &mut state,
+            &target,
+            Intent::OpenRelatedRow,
+            value,
+            &mut Tx::default(),
+        );
+        TEST_RELATED_TABLE.with(|cell| *cell.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&artifact_dir);
+
+        assert_eq!(state.browse.filters.len(), 1);
+        assert_eq!(state.browse.filters[0].column, "id");
+        assert_eq!(state.browse.filters[0].operator, TableFilterOperator::Equal);
+        assert_eq!(state.browse.offset, 0);
+        assert!(
+            state.page_generation > before_generation,
+            "a self-referential jump must request a fresh filtered page"
+        );
+        assert_eq!(
+            state.status,
+            format!("Opened referenced rows in {}", source_table)
         );
     }
 

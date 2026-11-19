@@ -101,15 +101,17 @@ pub async fn cancel_mysql_query(
     .await
     {
         Ok(Ok(_)) => Ok(MysqlCancelOutcome::Killed),
-        Ok(Err(error)) => match mysql_error_number(&error) {
+        Ok(Err(error)) => {
+            let code = mysql_error_number(&error);
             // `ER_NO_SUCH_THREAD`: the query finished before the command arrived.
-            Some(1094) => Ok(MysqlCancelOutcome::AlreadyFinished),
-            // Access denied variants: the account cannot administer sessions.
-            Some(1044 | 1045 | 1130 | 1142 | 1227 | 1370 | 3168) => {
+            if code == Some(1094) {
+                Ok(MysqlCancelOutcome::AlreadyFinished)
+            } else if is_cancel_permission_error(code) {
                 Ok(MysqlCancelOutcome::PermissionDenied)
+            } else {
+                Err(map_sqlx_error(&error, "kill query"))
             }
-            _ => Err(map_sqlx_error(&error, "kill query")),
-        },
+        }
         Err(_) => Err(ConnectorError::OperationTimedOut {
             operation: "kill query",
         }),
@@ -118,6 +120,16 @@ pub async fn cancel_mysql_query(
 
 pub(crate) fn valid_connection_id(connection_id: u64) -> bool {
     connection_id != 0 && connection_id <= u64::from(u32::MAX)
+}
+
+/// Server errors that mean this account cannot kill another session, including
+/// `ER_KILL_DENIED_ERROR` (1095). Callers use the typed permission outcome to
+/// hide the explicit Stop action instead of surfacing a confusing error.
+fn is_cancel_permission_error(code: Option<u16>) -> bool {
+    matches!(
+        code,
+        Some(1044 | 1045 | 1095 | 1130 | 1142 | 1227 | 1370 | 3168)
+    )
 }
 
 fn mysql_error_number(error: &sqlx::Error) -> Option<u16> {
@@ -132,7 +144,7 @@ fn mysql_error_number(error: &sqlx::Error) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_connection_id;
+    use super::{is_cancel_permission_error, valid_connection_id};
 
     #[test]
     fn connection_id_bounds_match_mysql_unsigned_32_bit_ids() {
@@ -141,5 +153,15 @@ mod tests {
         assert!(valid_connection_id(u64::from(u32::MAX)));
         assert!(!valid_connection_id(u64::from(u32::MAX) + 1));
         assert!(!valid_connection_id(u64::MAX));
+    }
+
+    #[test]
+    fn kill_denied_error_is_a_permission_denial() {
+        assert!(is_cancel_permission_error(Some(1095)));
+        for code in [1044, 1045, 1130, 1142, 1227, 1370, 3168] {
+            assert!(is_cancel_permission_error(Some(code)), "code {code}");
+        }
+        assert!(!is_cancel_permission_error(Some(1094)));
+        assert!(!is_cancel_permission_error(None));
     }
 }

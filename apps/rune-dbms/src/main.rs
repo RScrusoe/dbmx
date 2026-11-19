@@ -3823,7 +3823,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .w_full()
             .h_full()
             .child(tabs_view::view(s, cx, &kit, &mut tab_overlays))
-            .child(start_view::view(s, cx).grow(1.0).min_w(0.0).min_h(0.0))
+            .child(
+                tabs_view::with_panel_motion(start_view::view(s, cx), cx.is_reduced_motion())
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0),
+            )
     };
     let mut root = rune::el()
         .key("app-mounted-overlays")
@@ -4394,7 +4399,10 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         if let Some(inspector) = &s.inspector {
             workspace = workspace
                 .child(inspector_divider(s.inspector_width, &k))
-                .child(row_inspector(s, inspector, &k));
+                .child(tabs_view::with_panel_motion(
+                    row_inspector(s, inspector, &k),
+                    cx.is_reduced_motion(),
+                ));
         }
         content = content.child(workspace);
         let auto_paused = s.browse_refresh.pause_help();
