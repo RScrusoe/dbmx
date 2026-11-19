@@ -781,6 +781,14 @@ pub struct ExplorerEngine {
     /// database's catalog on every keystroke burst, so the `SQLite` read +
     /// JSON decode must not repeat per call.
     table_catalog_memo: Mutex<TableCatalogMemo>,
+    /// Bumped whenever schema or catalog data visible to completion may have
+    /// changed. Completion candidates are keyed by this generation so a
+    /// concurrent schema change can never mix old columns with new table names.
+    schema_generation: AtomicU64,
+    /// Process-lifetime completion result cache keyed by profile, database and
+    /// [`Self::schema_generation`]. Validated against the store version it was
+    /// built from so external writes are never masked by a cache hit.
+    completion_memo: Mutex<CompletionMemo>,
     /// Bumped while the store lock is held by every profile save or delete.
     /// A pool build that started before a mutation must never publish its
     /// explorer after the mutation: the config it read is already obsolete,
@@ -883,11 +891,122 @@ type SchemaMemoValue = Arc<Vec<ColumnDescription>>;
 struct SchemaMemo {
     data_version: i64,
     entries: HashMap<SchemaMemoKey, SchemaMemoValue>,
+    entry_versions: HashMap<SchemaMemoKey, i64>,
     primary_keys: HashMap<SchemaMemoKey, Arc<Vec<String>>>,
+    primary_key_versions: HashMap<SchemaMemoKey, i64>,
+    usage: HashMap<SchemaMemoKey, u64>,
+    usage_counter: u64,
 }
 
-/// Upper bound for the in-process column-metadata memo. Clearing wholesale on
-/// overflow keeps the code simple; entries are small and cheaply rebuilt.
+impl SchemaMemo {
+    /// Drops only entries stamped against a store version other than `current`.
+    /// Entries already rebuilt against `current` survive, so an unrelated
+    /// external write no longer forces every cached table to be resolved again.
+    fn sync_version(&mut self, current: i64) -> bool {
+        if self.data_version == current {
+            return false;
+        }
+        self.entries
+            .retain(|key, _| self.entry_versions.get(key) == Some(&current));
+        self.entry_versions.retain(|_, version| *version == current);
+        self.primary_keys
+            .retain(|key, _| self.primary_key_versions.get(key) == Some(&current));
+        self.primary_key_versions
+            .retain(|_, version| *version == current);
+        self.usage
+            .retain(|key, _| self.entries.contains_key(key) || self.primary_keys.contains_key(key));
+        self.data_version = current;
+        true
+    }
+
+    fn touch(&mut self, key: &SchemaMemoKey) {
+        self.usage_counter = self.usage_counter.wrapping_add(1);
+        self.usage.insert(key.clone(), self.usage_counter);
+    }
+
+    /// Evicts the single least-recently-used entry when the combined column and
+    /// primary-key memo has reached its cap, instead of discarding everything.
+    fn evict_if_full(&mut self) -> bool {
+        if self.entries.len() + self.primary_keys.len() < SCHEMA_MEMO_MAX_ENTRIES {
+            return false;
+        }
+        let Some(victim) = self
+            .usage
+            .iter()
+            .filter(|(key, _)| {
+                self.entries.contains_key(*key) || self.primary_keys.contains_key(*key)
+            })
+            .min_by_key(|(_, counter)| **counter)
+            .map(|(key, _)| (*key).clone())
+        else {
+            return false;
+        };
+        self.remove(&victim);
+        true
+    }
+
+    fn insert_columns(&mut self, key: SchemaMemoKey, value: SchemaMemoValue, version: i64) -> bool {
+        let evicted = if self.entries.contains_key(&key) {
+            false
+        } else {
+            self.evict_if_full()
+        };
+        self.entry_versions.insert(key.clone(), version);
+        self.entries.insert(key.clone(), value);
+        self.touch(&key);
+        evicted
+    }
+
+    fn insert_primary_keys(
+        &mut self,
+        key: SchemaMemoKey,
+        value: Arc<Vec<String>>,
+        version: i64,
+    ) -> bool {
+        let evicted = if self.primary_keys.contains_key(&key) {
+            false
+        } else {
+            self.evict_if_full()
+        };
+        self.primary_key_versions.insert(key.clone(), version);
+        self.primary_keys.insert(key.clone(), value);
+        self.touch(&key);
+        evicted
+    }
+
+    fn remove(&mut self, key: &SchemaMemoKey) {
+        self.entries.remove(key);
+        self.entry_versions.remove(key);
+        self.primary_keys.remove(key);
+        self.primary_key_versions.remove(key);
+        self.usage.remove(key);
+    }
+
+    fn retain_profile(&mut self, profile_id: &str) {
+        self.entries
+            .retain(|(profile, _, _), _| profile != profile_id);
+        self.entry_versions
+            .retain(|(profile, _, _), _| profile != profile_id);
+        self.primary_keys
+            .retain(|(profile, _, _), _| profile != profile_id);
+        self.primary_key_versions
+            .retain(|(profile, _, _), _| profile != profile_id);
+        self.usage
+            .retain(|(profile, _, _), _| profile != profile_id);
+    }
+
+    fn retain_database(&mut self, profile_id: &str, database: &str) {
+        let matches = |key: &SchemaMemoKey| key.0 == profile_id && key.1 == database;
+        self.entries.retain(|key, _| !matches(key));
+        self.entry_versions.retain(|key, _| !matches(key));
+        self.primary_keys.retain(|key, _| !matches(key));
+        self.primary_key_versions.retain(|key, _| !matches(key));
+        self.usage.retain(|key, _| !matches(key));
+    }
+}
+
+/// Upper bound for the in-process column-metadata memo. A bounded LRU evicts
+/// only the least-recently-used entry once the cap is reached.
 const SCHEMA_MEMO_MAX_ENTRIES: usize = 2048;
 
 type TableCatalogMemoKey = (String, String);
@@ -895,16 +1014,107 @@ type TableCatalogMemoValue = Arc<CachedTableCatalog>;
 
 /// In-process memo of decoded per-database table catalogs plus the store epoch
 /// it is valid for, mirroring [`SchemaMemo`]: a `PRAGMA data_version` mismatch
-/// from an external write drops every entry before it can mask fresher
-/// durable data, while this engine's own write-throughs update entries
-/// explicitly.
+/// from an external write drops every stale entry before it can mask fresher
+/// durable data, while entries already rebuilt against the new version survive.
 #[derive(Default)]
 struct TableCatalogMemo {
     data_version: i64,
     entries: HashMap<TableCatalogMemoKey, TableCatalogMemoValue>,
+    versions: HashMap<TableCatalogMemoKey, i64>,
+    usage: HashMap<TableCatalogMemoKey, u64>,
+    usage_counter: u64,
 }
 
+impl TableCatalogMemo {
+    fn sync_version(&mut self, current: i64) -> bool {
+        if self.data_version == current {
+            return false;
+        }
+        self.entries
+            .retain(|key, _| self.versions.get(key) == Some(&current));
+        self.versions.retain(|_, version| *version == current);
+        self.usage.retain(|key, _| self.entries.contains_key(key));
+        self.data_version = current;
+        true
+    }
+
+    fn touch(&mut self, key: &TableCatalogMemoKey) {
+        self.usage_counter = self.usage_counter.wrapping_add(1);
+        self.usage.insert(key.clone(), self.usage_counter);
+    }
+
+    fn insert(
+        &mut self,
+        key: TableCatalogMemoKey,
+        value: TableCatalogMemoValue,
+        version: i64,
+    ) -> bool {
+        let evicted = if self.entries.contains_key(&key) {
+            false
+        } else if self.entries.len() >= TABLE_CATALOG_MEMO_MAX_ENTRIES {
+            match self
+                .usage
+                .iter()
+                .filter(|(entry, _)| self.entries.contains_key(*entry))
+                .min_by_key(|(_, counter)| **counter)
+                .map(|(entry, _)| (*entry).clone())
+            {
+                Some(victim) => {
+                    self.remove(&victim);
+                    true
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        self.versions.insert(key.clone(), version);
+        self.entries.insert(key.clone(), value);
+        self.touch(&key);
+        evicted
+    }
+
+    fn remove(&mut self, key: &TableCatalogMemoKey) {
+        self.entries.remove(key);
+        self.versions.remove(key);
+        self.usage.remove(key);
+    }
+
+    fn retain_profile(&mut self, profile_id: &str) {
+        self.entries.retain(|(profile, _), _| profile != profile_id);
+        self.versions
+            .retain(|(profile, _), _| profile != profile_id);
+        self.usage.retain(|(profile, _), _| profile != profile_id);
+    }
+}
+
+/// One cached completion result, valid only for the exact store version and
+/// editor state it was computed from. A generation bump is the coarse fence;
+/// the store version closes the window where an external write is not yet
+/// reflected by the per-scope memos.
+struct CompletionCacheEntry {
+    data_version: i64,
+    sql_text: String,
+    caret: u64,
+    active_table: Option<String>,
+    result: Arc<Vec<SqlCompletionRecord>>,
+}
+
+/// Process-lifetime completion cache keyed by profile, database and schema
+/// generation. Entries whose generation is no longer current are dropped on the
+/// next bump so a completion cannot mix stale columns with fresh table names.
+#[derive(Default)]
+struct CompletionMemo {
+    entries: HashMap<(String, String, u64), CompletionCacheEntry>,
+}
+
+/// Upper bound for the process-lifetime table-catalog memo. A bounded LRU
+/// evicts only the least-recently-used entry once the cap is reached.
 const TABLE_CATALOG_MEMO_MAX_ENTRIES: usize = 256;
+
+/// Upper bound for the process-lifetime completion result cache. Results are
+/// cheap to recompute, so a whole-cache reset on overflow is sufficient.
+const COMPLETION_MEMO_MAX_ENTRIES: usize = 128;
 
 /// Completion resolves columns for at most this many referenced tables per
 /// request, keeping the worst case bounded for wide statements.
@@ -1261,6 +1471,8 @@ impl ExplorerEngine {
             profile_name_memo: Mutex::new(HashMap::new()),
             schema_memo: Mutex::new(SchemaMemo::default()),
             table_catalog_memo: Mutex::new(TableCatalogMemo::default()),
+            schema_generation: AtomicU64::new(0),
+            completion_memo: Mutex::new(CompletionMemo::default()),
             pool_epoch: AtomicU64::new(0),
             runtime,
         });
@@ -2129,10 +2341,9 @@ impl ExplorerEngine {
                 .schema_memo
                 .lock()
                 .map_err(|_| ExplorerError::Initialization)?;
-            let key = (profile_id, database, table);
-            memo.entries.remove(&key);
-            memo.primary_keys.remove(&key);
+            memo.remove(&(profile_id, database, table));
         }
+        self.bump_schema_generation();
         Ok(table_overview_record(overview))
     }
 
@@ -2211,48 +2422,71 @@ impl ExplorerEngine {
         active_table: Option<String>,
     ) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
         validate_profile_id(&profile_id)?;
-        let references = completion::referenced_tables(&sql_text, MAX_COMPLETION_REFERENCED_TABLES);
-        let table_names: Vec<String> = self
-            .table_catalog(profile_id.clone(), database.clone(), false)?
-            .tables;
-        let active_table = active_table.filter(|name| !name.is_empty());
-        let mut resolved: Vec<ReferencedTableColumns> = Vec::with_capacity(references.len());
-        let mut active: Option<ReferencedTableColumns> = None;
-        if !references.is_empty() || active_table.is_some() {
-            let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
-            for reference in references {
-                resolved.extend(self.completion_table_columns(
-                    &profile_id,
-                    &database,
-                    reference.table,
-                    reference.alias,
-                    &explorer,
-                ));
+        // A schema generation captured before the reads fences the whole
+        // candidate build: if it changes mid-flight the result is discarded and
+        // recomputed, so table names and column metadata never come from
+        // different schema versions.
+        for _ in 0..2 {
+            let generation = self.schema_generation.load(Ordering::Acquire);
+            let data_version = self.current_data_version()?;
+            let cache_key = (profile_id.clone(), database.clone(), generation);
+            let cached = {
+                let memo = self
+                    .completion_memo
+                    .lock()
+                    .map_err(|_| ExplorerError::Initialization)?;
+                memo.entries.get(&cache_key).and_then(|entry| {
+                    if entry.data_version == data_version
+                        && entry.sql_text == sql_text
+                        && entry.caret == caret
+                        && entry.active_table == active_table
+                    {
+                        Some(Arc::clone(&entry.result))
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(records) = cached {
+                return Ok((*records).clone());
             }
-            if let Some(table) = active_table {
-                active =
-                    self.completion_table_columns(&profile_id, &database, table, None, &explorer);
+            let result = Arc::new(self.build_completion_candidates(
+                &profile_id,
+                &database,
+                &sql_text,
+                caret,
+                active_table.as_deref(),
+            )?);
+            if self.schema_generation.load(Ordering::Acquire) == generation {
+                let mut memo = self
+                    .completion_memo
+                    .lock()
+                    .map_err(|_| ExplorerError::Initialization)?;
+                if memo.entries.len() >= COMPLETION_MEMO_MAX_ENTRIES {
+                    memo.entries.clear();
+                }
+                memo.entries.insert(
+                    cache_key,
+                    CompletionCacheEntry {
+                        data_version,
+                        sql_text: sql_text.clone(),
+                        caret,
+                        active_table: active_table.clone(),
+                        result: Arc::clone(&result),
+                    },
+                );
+                return Ok((*result).clone());
             }
+            // The schema changed while candidates were built. Retry once with a
+            // fresh generation; the stale result is never cached or returned.
         }
-        let caret = usize::try_from(caret).unwrap_or(0);
-        Ok(completion::complete_with_active_table(
+        self.build_completion_candidates(
+            &profile_id,
+            &database,
             &sql_text,
             caret,
-            &table_names,
-            &resolved,
-            active.as_ref(),
+            active_table.as_deref(),
         )
-        .into_iter()
-        .map(|item| SqlCompletionRecord {
-            kind: match item.kind {
-                CompletionKind::Keyword => SqlCompletionKind::Keyword,
-                CompletionKind::Table => SqlCompletionKind::Table,
-                CompletionKind::Column => SqlCompletionKind::Column,
-            },
-            label: item.label,
-            detail: item.detail,
-        })
-        .collect())
     }
 
     /// Fetches one bounded offset page with an optional validated sort and filter.
@@ -3151,17 +3385,31 @@ impl ExplorerEngine {
                 .schema_memo
                 .lock()
                 .map_err(|_| ExplorerError::Initialization)?;
-            memo.entries
-                .retain(|(memo_profile, _, _), _| memo_profile != profile_id);
-            memo.primary_keys
-                .retain(|(memo_profile, _, _), _| memo_profile != profile_id);
+            memo.retain_profile(profile_id);
         }
         self.table_catalog_memo
             .lock()
             .map_err(|_| ExplorerError::Initialization)?
-            .entries
-            .retain(|(memo_profile, _), _| memo_profile != profile_id);
+            .retain_profile(profile_id);
+        self.bump_schema_generation();
         Ok(())
+    }
+
+    /// Reads this engine connection's current `PRAGMA data_version`.
+    fn current_data_version(&self) -> Result<i64, ExplorerError> {
+        let store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        store.data_version().map_err(|_| ExplorerError::Persistence)
+    }
+
+    /// Bumps the completion generation and drops every cached result built
+    /// against an older one. Called from every path that can stale-date schema
+    /// or catalog data visible to completion.
+    fn bump_schema_generation(&self) {
+        let generation = self.schema_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut memo) = self.completion_memo.lock() {
+            memo.entries
+                .retain(|(_, _, entry_generation), _| *entry_generation == generation);
+        }
     }
 
     fn profile_target(&self, profile_id: &str) -> Result<ProfileTarget, ExplorerError> {
@@ -3199,6 +3447,66 @@ impl ExplorerEngine {
             .map_err(|_| ExplorerError::Persistence)?
             .ok_or(ExplorerError::ProfileNotFound)
             .map(|profile| profile.default_database().map(ToOwned::to_owned))
+    }
+
+    /// Builds one completion result from the current table-name and column
+    /// memos. Kept separate from the exported `complete_sql` so the generation
+    /// fence can wrap the whole read sequence.
+    fn build_completion_candidates(
+        &self,
+        profile_id: &str,
+        database: &str,
+        sql_text: &str,
+        caret: u64,
+        active_table: Option<&str>,
+    ) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
+        let references = completion::referenced_tables(sql_text, MAX_COMPLETION_REFERENCED_TABLES);
+        let table_names: Vec<String> = self
+            .table_catalog(profile_id.to_owned(), database.to_owned(), false)?
+            .tables;
+        let active_table = active_table.filter(|name| !name.is_empty());
+        let mut resolved: Vec<ReferencedTableColumns> = Vec::with_capacity(references.len());
+        let mut active: Option<ReferencedTableColumns> = None;
+        if !references.is_empty() || active_table.is_some() {
+            let (explorer, _, _) = self.explorer_for_profile(profile_id)?;
+            for reference in references {
+                resolved.extend(self.completion_table_columns(
+                    profile_id,
+                    database,
+                    reference.table,
+                    reference.alias,
+                    &explorer,
+                ));
+            }
+            if let Some(table) = active_table {
+                active = self.completion_table_columns(
+                    profile_id,
+                    database,
+                    table.to_owned(),
+                    None,
+                    &explorer,
+                );
+            }
+        }
+        let caret = usize::try_from(caret).unwrap_or(0);
+        Ok(completion::complete_with_active_table(
+            sql_text,
+            caret,
+            &table_names,
+            &resolved,
+            active.as_ref(),
+        )
+        .into_iter()
+        .map(|item| SqlCompletionRecord {
+            kind: match item.kind {
+                CompletionKind::Keyword => SqlCompletionKind::Keyword,
+                CompletionKind::Table => SqlCompletionKind::Table,
+                CompletionKind::Column => SqlCompletionKind::Column,
+            },
+            label: item.label,
+            detail: item.detail,
+        })
+        .collect())
     }
 
     /// Resolves one table's columns for completion. A table that cannot be
@@ -3288,7 +3596,11 @@ impl ExplorerEngine {
                 .lock()
                 .map_err(|_| ExplorerError::Initialization)?;
             self.refresh_schema_memo_epoch(&mut memo)?;
-            memo.entries.get(key).cloned()
+            let found = memo.entries.get(key).cloned();
+            if found.is_some() {
+                memo.touch(key);
+            }
+            found
         } {
             return Ok(Some(columns));
         }
@@ -3305,16 +3617,12 @@ impl ExplorerEngine {
         key: (String, String, String),
         columns: Arc<Vec<ColumnDescription>>,
     ) -> Result<(), ExplorerError> {
+        let data_version = self.current_data_version()?;
         let mut memo = self
             .schema_memo
             .lock()
             .map_err(|_| ExplorerError::Initialization)?;
-        let evicted = memo.entries.len() + memo.primary_keys.len() >= SCHEMA_MEMO_MAX_ENTRIES;
-        if evicted {
-            memo.entries.clear();
-            memo.primary_keys.clear();
-        }
-        memo.entries.insert(key, columns);
+        let evicted = memo.insert_columns(key, columns, data_version);
         drop(memo);
         if evicted {
             self.diagnostics.record_signal(
@@ -3331,22 +3639,15 @@ impl ExplorerEngine {
         Ok(())
     }
 
-    /// Discards every memoized schema entry when another connection has
-    /// committed to the shared store since the memo was last validated.
-    /// Own writes never bump this connection's `PRAGMA data_version`, so the
-    /// check is free of churn for this engine's own write-throughs; those are
-    /// handled by explicit invalidation instead.
+    /// Drops only memo entries stamped against a store version other than the
+    /// current one. Entries already rebuilt against the current version survive
+    /// instead of being cleared with the rest. Own writes never bump this
+    /// connection's `PRAGMA data_version`, so the check is free of churn for
+    /// this engine's own write-throughs; those use explicit invalidation.
     fn refresh_schema_memo_epoch(&self, memo: &mut SchemaMemo) -> Result<(), ExplorerError> {
-        let data_version = {
-            let store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-            store
-                .data_version()
-                .map_err(|_| ExplorerError::Persistence)?
-        };
-        if memo.data_version != data_version {
-            memo.entries.clear();
-            memo.primary_keys.clear();
-            memo.data_version = data_version;
+        let data_version = self.current_data_version()?;
+        if memo.sync_version(data_version) {
+            self.bump_schema_generation();
         }
         Ok(())
     }
@@ -3375,7 +3676,11 @@ impl ExplorerEngine {
                 .lock()
                 .map_err(|_| ExplorerError::Initialization)?;
             self.refresh_schema_memo_epoch(&mut memo)?;
-            memo.primary_keys.get(&key).cloned()
+            let found = memo.primary_keys.get(&key).cloned();
+            if found.is_some() {
+                memo.touch(&key);
+            }
+            found
         } {
             return Ok(cached);
         }
@@ -3393,16 +3698,12 @@ impl ExplorerEngine {
         key: (String, String, String),
         primary_keys: Arc<Vec<String>>,
     ) -> Result<(), ExplorerError> {
+        let data_version = self.current_data_version()?;
         let mut memo = self
             .schema_memo
             .lock()
             .map_err(|_| ExplorerError::Initialization)?;
-        let evicted = memo.entries.len() + memo.primary_keys.len() >= SCHEMA_MEMO_MAX_ENTRIES;
-        if evicted {
-            memo.entries.clear();
-            memo.primary_keys.clear();
-        }
-        memo.primary_keys.insert(key, primary_keys);
+        let evicted = memo.insert_primary_keys(key, primary_keys, data_version);
         drop(memo);
         if evicted {
             self.diagnostics.record_signal(
@@ -3427,25 +3728,24 @@ impl ExplorerEngine {
         profile_id: &str,
         database: &str,
     ) -> Result<Option<TableCatalogMemoValue>, ExplorerError> {
-        let data_version = {
-            let store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-            store
-                .data_version()
-                .map_err(|_| ExplorerError::Persistence)?
-        };
-        if let Some(cached) = {
+        let data_version = self.current_data_version()?;
+        let key = (profile_id.to_owned(), database.to_owned());
+        let (found, version_changed) = {
             let mut memo = self
                 .table_catalog_memo
                 .lock()
                 .map_err(|_| ExplorerError::Initialization)?;
-            if memo.data_version != data_version {
-                memo.entries.clear();
-                memo.data_version = data_version;
+            let changed = memo.sync_version(data_version);
+            let found = memo.entries.get(&key).cloned();
+            if found.is_some() {
+                memo.touch(&key);
             }
-            memo.entries
-                .get(&(profile_id.to_owned(), database.to_owned()))
-                .cloned()
-        } {
+            (found, changed)
+        };
+        if version_changed {
+            self.bump_schema_generation();
+        }
+        if let Some(cached) = found {
             return Ok(Some(cached));
         }
         if let Some(cached) = self.read_cached_table_catalog(profile_id, database)? {
@@ -3466,15 +3766,12 @@ impl ExplorerEngine {
         database: String,
         catalog: TableCatalogMemoValue,
     ) -> Result<(), ExplorerError> {
+        let data_version = self.current_data_version()?;
         let mut memo = self
             .table_catalog_memo
             .lock()
             .map_err(|_| ExplorerError::Initialization)?;
-        let evicted = memo.entries.len() >= TABLE_CATALOG_MEMO_MAX_ENTRIES;
-        if evicted {
-            memo.entries.clear();
-        }
-        memo.entries.insert((profile_id, database), catalog);
+        let evicted = memo.insert((profile_id, database), catalog, data_version);
         drop(memo);
         if evicted {
             self.diagnostics.record_signal(
@@ -3501,8 +3798,8 @@ impl ExplorerEngine {
         self.table_catalog_memo
             .lock()
             .map_err(|_| ExplorerError::Initialization)?
-            .entries
             .remove(&(profile_id.to_owned(), database.to_owned()));
+        self.bump_schema_generation();
         let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
         store
             .table_catalog_cache()
@@ -3580,14 +3877,9 @@ impl ExplorerEngine {
                 .schema_memo
                 .lock()
                 .map_err(|_| ExplorerError::Initialization)?;
-            memo.entries
-                .remove(&(profile_id.to_owned(), database.to_owned(), table.to_owned()));
-            memo.primary_keys.remove(&(
-                profile_id.to_owned(),
-                database.to_owned(),
-                table.to_owned(),
-            ));
+            memo.remove(&(profile_id.to_owned(), database.to_owned(), table.to_owned()));
         }
+        self.bump_schema_generation();
         let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
         store
             .table_schema_cache()
@@ -3610,11 +3902,9 @@ impl ExplorerEngine {
                 .schema_memo
                 .lock()
                 .map_err(|_| ExplorerError::Initialization)?;
-            memo.entries
-                .retain(|key, _| !(key.0 == profile_id && key.1 == database));
-            memo.primary_keys
-                .retain(|key, _| !(key.0 == profile_id && key.1 == database));
+            memo.retain_database(profile_id, database);
         }
+        self.bump_schema_generation();
         let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
         store
             .table_schema_cache()
@@ -7142,6 +7432,321 @@ mod tests {
             engine.table_catalog_memo.lock().unwrap().entries.len()
                 <= TABLE_CATALOG_MEMO_MAX_ENTRIES
         );
+    }
+
+    #[test]
+    fn schema_memo_keeps_entries_built_against_the_current_version() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let state_path = directory.path().join("state.sqlite");
+        let path_string = state_path.to_string_lossy().into_owned();
+        let engine1 = ExplorerEngine::open(path_string.clone()).expect("first engine should open");
+        let engine2 = ExplorerEngine::open(path_string).expect("second engine should open");
+        let profile = engine1.save_profile(input("")).expect("profile saves");
+        let key_a = (
+            profile.id.clone(),
+            "tenant_a".to_owned(),
+            "orders".to_owned(),
+        );
+        let key_b = (
+            profile.id.clone(),
+            "tenant_a".to_owned(),
+            "customers".to_owned(),
+        );
+
+        engine1
+            .write_cached_schema(
+                &profile.id,
+                "tenant_a",
+                "orders",
+                &fixture_columns(),
+                None,
+                &[],
+            )
+            .expect("cache write should succeed");
+        let a_before = engine1
+            .cached_columns(&key_a, &profile.id, "tenant_a", "orders")
+            .expect("first read should succeed")
+            .expect("durable cache should resolve columns");
+
+        // An external connection bumps data_version and writes a second table.
+        engine2
+            .write_cached_schema(
+                &profile.id,
+                "tenant_a",
+                "customers",
+                &fixture_columns(),
+                None,
+                &[],
+            )
+            .expect("external cache write should succeed");
+
+        // Build a second entry against the new version without a prior read, so
+        // the memo holds a mix of old and new stamps at once.
+        engine1
+            .remember_columns(key_b.clone(), Arc::new(fixture_columns()))
+            .expect("memo insert should succeed");
+        let b_before = engine1
+            .schema_memo
+            .lock()
+            .unwrap()
+            .entries
+            .get(&key_b)
+            .cloned()
+            .expect("customers entry should be present");
+
+        // The next read detects the version change. Only the stale orders entry
+        // is rebuilt; the entry already stamped with the new version survives.
+        engine1
+            .cached_columns(&key_a, &profile.id, "tenant_a", "orders")
+            .expect("post-bump read should succeed");
+        let memo = engine1.schema_memo.lock().unwrap();
+        let a_after = memo
+            .entries
+            .get(&key_a)
+            .expect("stale entry must be rebuilt")
+            .clone();
+        let b_after = memo
+            .entries
+            .get(&key_b)
+            .expect("fresh entry must survive")
+            .clone();
+        assert!(
+            !Arc::ptr_eq(&a_before, &a_after),
+            "stale entry must be rebuilt"
+        );
+        assert!(
+            Arc::ptr_eq(&b_before, &b_after),
+            "fresh entry must not be rebuilt"
+        );
+    }
+
+    #[test]
+    fn table_catalog_memo_keeps_entries_built_against_the_current_version() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let state_path = directory.path().join("state.sqlite");
+        let path_string = state_path.to_string_lossy().into_owned();
+        let engine1 = ExplorerEngine::open(path_string.clone()).expect("first engine should open");
+        let engine2 = ExplorerEngine::open(path_string).expect("second engine should open");
+        let profile = engine1.save_profile(input("")).expect("profile saves");
+        let key_a = (profile.id.clone(), "tenant_a".to_owned());
+        let key_b = (profile.id.clone(), "tenant_b".to_owned());
+
+        engine1
+            .write_cached_table_catalog(&profile.id, "tenant_a", &["orders".to_owned()], false)
+            .expect("cache write should succeed");
+        let a_before = engine1
+            .cached_table_catalog(&profile.id, "tenant_a")
+            .expect("first read should succeed")
+            .expect("durable cache should resolve catalog");
+
+        engine2
+            .write_cached_table_catalog(&profile.id, "tenant_b", &["customers".to_owned()], false)
+            .expect("external cache write should succeed");
+
+        engine1
+            .remember_table_catalog(
+                profile.id.clone(),
+                "tenant_b".to_owned(),
+                Arc::new(catalog_tables(&["customers"])),
+            )
+            .expect("memo insert should succeed");
+        let b_before = engine1
+            .table_catalog_memo
+            .lock()
+            .unwrap()
+            .entries
+            .get(&key_b)
+            .cloned()
+            .expect("tenant_b entry should be present");
+
+        engine1
+            .cached_table_catalog(&profile.id, "tenant_a")
+            .expect("post-bump read should succeed");
+        let memo = engine1.table_catalog_memo.lock().unwrap();
+        let a_after = memo
+            .entries
+            .get(&key_a)
+            .expect("stale entry must be rebuilt")
+            .clone();
+        let b_after = memo
+            .entries
+            .get(&key_b)
+            .expect("fresh entry must survive")
+            .clone();
+        assert!(
+            !Arc::ptr_eq(&a_before, &a_after),
+            "stale entry must be rebuilt"
+        );
+        assert!(
+            Arc::ptr_eq(&b_before, &b_after),
+            "fresh entry must not be rebuilt"
+        );
+    }
+
+    #[test]
+    fn completion_memo_drops_stale_generations_and_caches_current() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let profile = engine.save_profile(input("")).expect("profile saves");
+        engine
+            .write_cached_table_catalog(&profile.id, "tenant_a", &["orders".to_owned()], false)
+            .expect("catalog write should succeed");
+
+        let first = engine
+            .complete_sql(
+                profile.id.clone(),
+                "tenant_a".to_owned(),
+                String::new(),
+                0,
+                None,
+            )
+            .expect("completion should succeed");
+        assert_eq!(engine.completion_memo.lock().unwrap().entries.len(), 1);
+        let after_first = engine.schema_generation.load(Ordering::Acquire);
+
+        // A schema change bumps the generation; every completion built against
+        // the older generation is dropped so no stale candidate can be served.
+        engine.bump_schema_generation();
+        assert_eq!(
+            engine.schema_generation.load(Ordering::Acquire),
+            after_first + 1
+        );
+        assert!(engine.completion_memo.lock().unwrap().entries.is_empty());
+
+        let second = engine
+            .complete_sql(
+                profile.id.clone(),
+                "tenant_a".to_owned(),
+                String::new(),
+                0,
+                None,
+            )
+            .expect("completion should succeed");
+        assert_eq!(first, second, "completion result must be unchanged");
+        let memo = engine.completion_memo.lock().unwrap();
+        assert_eq!(memo.entries.len(), 1);
+        assert!(memo
+            .entries
+            .keys()
+            .any(|(_, _, generation)| *generation == after_first + 1));
+    }
+
+    #[test]
+    fn table_catalog_memo_evicts_least_recently_used_entry() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+
+        for index in 0..TABLE_CATALOG_MEMO_MAX_ENTRIES {
+            engine
+                .remember_table_catalog(
+                    format!("profile-{index}"),
+                    "tenant_a".to_owned(),
+                    Arc::new(catalog_tables(&["orders"])),
+                )
+                .expect("memo insert should succeed");
+        }
+        {
+            let mut memo = engine.table_catalog_memo.lock().unwrap();
+            memo.touch(&("profile-0".to_owned(), "tenant_a".to_owned()));
+        }
+        engine
+            .remember_table_catalog(
+                "profile-new".to_owned(),
+                "tenant_a".to_owned(),
+                Arc::new(catalog_tables(&["orders"])),
+            )
+            .expect("insert after full should succeed");
+
+        let memo = engine.table_catalog_memo.lock().unwrap();
+        assert_eq!(memo.entries.len(), TABLE_CATALOG_MEMO_MAX_ENTRIES);
+        assert!(
+            !memo
+                .entries
+                .contains_key(&("profile-1".to_owned(), "tenant_a".to_owned())),
+            "profile-1 was the least recently used and must be evicted"
+        );
+        assert!(memo
+            .entries
+            .contains_key(&("profile-0".to_owned(), "tenant_a".to_owned())));
+        assert!(memo
+            .entries
+            .contains_key(&("profile-new".to_owned(), "tenant_a".to_owned())));
+    }
+
+    #[test]
+    fn schema_memo_evicts_least_recently_used_entry() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+
+        for index in 0..SCHEMA_MEMO_MAX_ENTRIES {
+            engine
+                .remember_columns(
+                    (
+                        format!("profile-{index}"),
+                        "tenant_a".to_owned(),
+                        "orders".to_owned(),
+                    ),
+                    Arc::new(fixture_columns()),
+                )
+                .expect("memo insert should succeed");
+        }
+        {
+            let mut memo = engine.schema_memo.lock().unwrap();
+            memo.touch(&(
+                "profile-0".to_owned(),
+                "tenant_a".to_owned(),
+                "orders".to_owned(),
+            ));
+        }
+        engine
+            .remember_columns(
+                (
+                    "profile-new".to_owned(),
+                    "tenant_a".to_owned(),
+                    "orders".to_owned(),
+                ),
+                Arc::new(fixture_columns()),
+            )
+            .expect("insert after full should succeed");
+
+        let memo = engine.schema_memo.lock().unwrap();
+        assert_eq!(memo.entries.len(), SCHEMA_MEMO_MAX_ENTRIES);
+        assert!(!memo.entries.contains_key(&(
+            "profile-1".to_owned(),
+            "tenant_a".to_owned(),
+            "orders".to_owned()
+        )));
+        assert!(memo.entries.contains_key(&(
+            "profile-0".to_owned(),
+            "tenant_a".to_owned(),
+            "orders".to_owned()
+        )));
+        assert!(memo.entries.contains_key(&(
+            "profile-new".to_owned(),
+            "tenant_a".to_owned(),
+            "orders".to_owned()
+        )));
     }
 
     #[test]

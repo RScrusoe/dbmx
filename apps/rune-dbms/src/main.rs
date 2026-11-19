@@ -47,6 +47,7 @@ mod profile_editor;
 mod profile_form;
 #[allow(dead_code)]
 mod query;
+mod query_history;
 mod query_statement;
 mod row_count_host;
 mod row_delete_host;
@@ -340,6 +341,9 @@ struct State {
     query_inspector_filter: TextEdit,
     query_tab_runtime: std::collections::HashMap<String, tabs_runtime::QueryTabRuntime>,
     query_model: query::query_view::QueryConsoleModel,
+    /// Process-lifetime bounded ring of completed runs, keyed by profile+db.
+    query_history: query_history::QueryHistory,
+    query_history_open: bool,
     query_prepared: Option<grid::PreparedGridPage>,
     query_generation: u64,
     /// Page-local sort descriptor for the installed SQL result. Never a
@@ -674,6 +678,18 @@ impl query::query_view::QueryConsoleHost for State {
         });
     }
     fn stop_query_worker(&mut self, _generation: u64) { /* the FFI call is synchronous; token drops later work */
+    }
+    fn record_query_history(&mut self, entry: query_history::HistoryEntry) {
+        self.query_history.record(entry);
+    }
+    fn query_history(&self) -> Option<&query_history::QueryHistory> {
+        Some(&self.query_history)
+    }
+    fn query_history_open(&self) -> bool {
+        self.query_history_open
+    }
+    fn set_query_history_open(&mut self, open: bool) {
+        self.query_history_open = open;
     }
     fn install_query_page(&mut self, _page: TablePageRecord) {
         if let Some(prepared) = self.query_prepared.take() {
@@ -1246,6 +1262,9 @@ fn invalidate_query_context(s: &mut State) {
     s.cell_editor_session = s.cell_editor_session.wrapping_add(1);
     s.query_model.controller.cancel();
     s.query_model.active_token = None;
+    s.query_model.run_started_at = None;
+    s.query_model.last_run_context = None;
+    s.query_history_open = false;
     s.query_model.message = "Write a query and press Command-Return".into();
     s.query_model.error = None;
     s.query_context_key = None;
@@ -2806,6 +2825,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         || s.profile_editor.is_some()
         || s.database_select_open
         || s.palette_open
+        || s.query_history_open
         || s.export_open
         || s.diagnostics.confirmation.is_some();
     if table_sidebar_navigation::on_key(s, event, tx) {
@@ -3690,6 +3710,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let root = if s.palette_open {
         root.child(command_palette_view::view(s, cx, &kit).absolute(0.0, 0.0))
+    } else {
+        root
+    };
+    let root = if s.route == Route::Sql && s.query_history_open {
+        root.child(query::query_view::history_view(s, &kit).absolute(0.0, 0.0))
     } else {
         root
     };
@@ -13947,6 +13972,50 @@ mod query_tab_isolation_tests {
             "needle",
             "a re-armed generation must let typing filter the new tab's results"
         );
+    }
+
+    #[test]
+    fn query_history_survives_a_sql_tab_switch() {
+        use query::query_view::QueryConsoleHost;
+        use query_history::{HistoryEntry, HistoryStatus};
+
+        let mut state = two_sql_tabs();
+        QueryConsoleHost::record_query_history(
+            &mut state,
+            HistoryEntry {
+                sql: "SELECT 1".into(),
+                started_at: std::time::Duration::from_millis(1),
+                elapsed_ms: 3,
+                row_count: 1,
+                status: HistoryStatus::Success,
+                profile_id: "p1".into(),
+                database: "db_a".into(),
+            },
+        );
+
+        let target = second_tab_id(&state);
+        tabs_host::select(&mut state, &target);
+
+        QueryConsoleHost::record_query_history(
+            &mut state,
+            HistoryEntry {
+                sql: "SELECT 2".into(),
+                started_at: std::time::Duration::from_millis(2),
+                elapsed_ms: 4,
+                row_count: 2,
+                status: HistoryStatus::Success,
+                profile_id: "p1".into(),
+                database: "db_b".into(),
+            },
+        );
+
+        let history = QueryConsoleHost::query_history(&state).expect("host history");
+        assert_eq!(
+            history.len_for("p1", "db_a"),
+            1,
+            "the first tab's run survives the switch in process memory"
+        );
+        assert_eq!(history.len_for("p1", "db_b"), 1);
     }
 }
 

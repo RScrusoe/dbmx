@@ -25,8 +25,10 @@ use super::{
     QueryExecutionToken, QueryRunResult, StatementSelection, MAX_QUERY_ROWS,
 };
 use crate::grid::{inspector::InspectorValueStyle, GridState, HeaderSortScope};
+use crate::query_history::{HistoryEntry, HistoryStatus, QueryHistory};
 use rune::{col, el, row, text, Cx, El, Icon, ScrollSpec, TextEdit, TextStyle, Tx};
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
+use std::time::Duration;
 
 #[path = "sql_gutter.rs"]
 mod sql_gutter;
@@ -114,6 +116,12 @@ pub struct QueryConsoleModel {
     pub load_more_in_flight: bool,
     pub active_token: Option<QueryExecutionToken>,
     pub completion: CompletionState,
+    /// Monotonic instant the last run was dispatched. Consumed once when that
+    /// run completes to derive the history entry's elapsed time.
+    pub run_started_at: Option<Duration>,
+    /// Connection context captured at dispatch, so a database switch during a
+    /// run cannot file its history entry under the wrong database.
+    pub last_run_context: Option<(String, String)>,
 }
 
 impl Default for QueryConsoleModel {
@@ -130,6 +138,8 @@ impl Default for QueryConsoleModel {
             load_more_in_flight: false,
             active_token: None,
             completion: CompletionState::default(),
+            run_started_at: None,
+            last_run_context: None,
         }
     }
 }
@@ -144,6 +154,17 @@ pub trait QueryConsoleHost: 'static {
     fn dispatch_query(&mut self, request: QueryExecutionRequest);
     fn stop_query_worker(&mut self, generation: u64);
     fn install_query_page(&mut self, page: my_dbms_ffi::TablePageRecord);
+
+    // Process-lifetime history hooks. Defaults keep existing hosts/tests
+    // unchanged; the application host overrides them to own the bounded ring.
+    fn record_query_history(&mut self, _entry: HistoryEntry) {}
+    fn query_history(&self) -> Option<&QueryHistory> {
+        None
+    }
+    fn query_history_open(&self) -> bool {
+        false
+    }
+    fn set_query_history_open(&mut self, _open: bool) {}
 }
 
 /// Called by the host's worker completion trampoline on the Rune app thread.
@@ -173,6 +194,34 @@ pub fn query_completed<H: QueryConsoleHost>(
         .accept_result(generation, controller_result);
     if !accepted {
         return;
+    }
+    // Record exactly once, for a fresh run's terminal result only. A failed
+    // "Load more" already returned above; a successful one reuses the run's
+    // start/context (already consumed) and must not create a second entry.
+    if !was_load_more {
+        let model = host.query_model();
+        if let (Some(started), Some((profile_id, database))) =
+            (model.run_started_at, model.last_run_context.clone())
+        {
+            let elapsed_ms = crate::browse_refresh_host::monotonic_now()
+                .saturating_sub(started)
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            let (status, row_count) = match &completed {
+                Some(result) => (HistoryStatus::Success, result.page.row_count as usize),
+                None => (HistoryStatus::Failure, 0),
+            };
+            host.record_query_history(HistoryEntry {
+                sql: model.last_run_sql.clone(),
+                started_at: started,
+                elapsed_ms,
+                row_count,
+                status,
+                database,
+                profile_id,
+            });
+            host.query_model_mut().run_started_at = None;
+        }
     }
     let model = host.query_model_mut();
     model.active_token = None;
@@ -241,6 +290,15 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
         })
         .build(kit)
         .key("query-row-limit");
+    let history_button = Button::new("History")
+        .variant(ButtonVariant::Neutral)
+        .help("Recent queries for this profile and database")
+        .on_press(|host: &mut H| {
+            let open = host.query_history_open();
+            host.set_query_history_open(!open);
+        })
+        .build(kit)
+        .key("query-history-open");
     let t = &kit.c;
     let status_color = if model.error.is_some() {
         t.danger.fg
@@ -364,6 +422,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                 } else {
                     el().key("query-previous-run-hint-hidden").h(0.0)
                 })
+                .child(history_button)
                 .child(limit),
         )
         .child(
@@ -441,6 +500,192 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                 ),
         )
         .child(status)
+}
+
+/// Load a historical statement back into the editor without running it.
+pub(crate) fn insert_history_sql<H: QueryConsoleHost>(host: &mut H, sql: String) {
+    let mut editor = TextEdit::new(sql);
+    editor.focused = true;
+    host.query_model_mut().editor = editor;
+    host.set_query_history_open(false);
+}
+
+/// Re-run a historical statement through the exact same path as a manual Run:
+/// the editor is replaced with the stored SQL and `run` re-splits it with
+/// `query_statement::statements` before the engine's single-statement gate and
+/// statement policy are applied. Nothing is dispatched directly from history.
+pub(crate) fn rerun_history_sql<H: QueryConsoleHost>(host: &mut H, sql: String) {
+    host.query_model_mut().editor = TextEdit::new(sql);
+    host.set_query_history_open(false);
+    run(host, StatementSelection::All);
+}
+
+/// Mount as a full-window modal overlay above the workspace.
+pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
+    let c = &kit.c;
+    let context = host.query_context();
+    let entries: Vec<&HistoryEntry> = match &context {
+        Some(context) => host
+            .query_history()
+            .map(|history| {
+                history
+                    .recent(&context.profile_id, &context.database)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let context_label = context
+        .as_ref()
+        .map(|context| format!("{} · {}", context.profile_id, context.database))
+        .unwrap_or_else(|| "no active connection".into());
+
+    let close = Button::new("Close")
+        .variant(ButtonVariant::Ghost)
+        .on_press(|host: &mut H| host.set_query_history_open(false))
+        .build(kit)
+        .key("query-history-close");
+    let header = row()
+        .w_full()
+        .center_y()
+        .gap(10.0)
+        .child(
+            text("Query history")
+                .font(TextStyle::new(15.0, 620.0))
+                .color(c.text_base),
+        )
+        .child(
+            text(context_label)
+                .font(TextStyle::new(11.0, 450.0))
+                .color(c.text_muted),
+        )
+        .child(rune::spacer().grow(1.0))
+        .child(close);
+
+    let mut list = col()
+        .key("query-history-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(4.0)
+        .padding(2.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    if entries.is_empty() {
+        list = list.child(
+            col()
+                .key("query-history-empty")
+                .w_full()
+                .center()
+                .gap(6.0)
+                .child(
+                    text("No queries yet")
+                        .font(TextStyle::new(14.0, 620.0))
+                        .color(c.text_base),
+                )
+                .child(
+                    text("Completed queries appear here for this profile and database.")
+                        .font(TextStyle::new(11.0, 430.0))
+                        .color(c.text_muted),
+                ),
+        );
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        let preview = entry.preview(72);
+        let status_color = match entry.status {
+            HistoryStatus::Success => c.success.fg,
+            HistoryStatus::Failure => c.danger.fg,
+            HistoryStatus::Cancelled => c.warning.fg,
+        };
+        let meta = format!(
+            "{} · {} ms · {} {}",
+            entry.status.label(),
+            entry.elapsed_ms,
+            entry.row_count,
+            if entry.row_count == 1 { "row" } else { "rows" }
+        );
+        let insert_sql = entry.sql.clone();
+        let rerun_sql = entry.sql.clone();
+        let copy_sql = entry.copy_text().to_owned();
+        list = list.child(
+            row()
+                .key(format!("query-history-row-{index}"))
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .padding(8.0)
+                .radius(6.0)
+                .fill(c.layer_01)
+                .border(1.0, c.border_muted)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text(preview)
+                                .font(TextStyle::new(12.0, 450.0).mono())
+                                .color(c.text_base),
+                        )
+                        .child(
+                            text(meta)
+                                .font(TextStyle::new(11.0, 430.0))
+                                .color(status_color),
+                        ),
+                )
+                .child(
+                    Button::new("Insert")
+                        .variant(ButtonVariant::Ghost)
+                        .help("Load this SQL into the editor")
+                        .on_press(move |host: &mut H| insert_history_sql(host, insert_sql.clone()))
+                        .build(kit)
+                        .key(format!("query-history-insert-{index}")),
+                )
+                .child(
+                    Button::new("Run again")
+                        .variant(ButtonVariant::Ghost)
+                        .help("Validate and run this statement again")
+                        .on_press(move |host: &mut H| rerun_history_sql(host, rerun_sql.clone()))
+                        .build(kit)
+                        .key(format!("query-history-rerun-{index}")),
+                )
+                .child(
+                    Button::new("Copy")
+                        .variant(ButtonVariant::Ghost)
+                        .help("Copy the exact SQL")
+                        .on_press_tx(move |_: &mut H, tx: &mut Tx| tx.copy(copy_sql.clone()))
+                        .build(kit)
+                        .key(format!("query-history-copy-{index}")),
+                ),
+        );
+    }
+
+    let card = col()
+        .key("query-history-card")
+        .w(640.0)
+        .max_w(640.0)
+        .h(460.0)
+        .max_h(460.0)
+        .min_h(0.0)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_muted)
+        .shadow(18.0, 36.0, c.scrim.alpha(0.45))
+        .child(header)
+        .child(rune::el().w_full().h(1.0).fill(c.border_muted))
+        .child(list)
+        .modal(true, |host: &mut H| host.set_query_history_open(false));
+
+    col()
+        .key("query-history-overlay")
+        .w_full()
+        .h_full()
+        .center()
+        .padding(32.0)
+        .fill(c.scrim.alpha(0.42))
+        .child(card)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -582,6 +827,8 @@ fn run<H: QueryConsoleHost>(host: &mut H, selection: StatementSelection) {
                 model.editor.text.clone()
             };
             model.last_run_sql = display_sql;
+            model.run_started_at = Some(crate::browse_refresh_host::monotonic_now());
+            model.last_run_context = Some((context.profile_id.clone(), context.database.clone()));
             model.message = "Running query…".into();
             model.error = None;
             model.load_more_in_flight = false;
@@ -1277,6 +1524,8 @@ mod tests {
         context: Option<QueryContext>,
         dispatched: Vec<QueryExecutionRequest>,
         installed: Vec<TablePageRecord>,
+        history: QueryHistory,
+        history_open: bool,
     }
 
     impl QueryConsoleHost for QueryRunHost {
@@ -1295,6 +1544,18 @@ mod tests {
         fn stop_query_worker(&mut self, _generation: u64) {}
         fn install_query_page(&mut self, page: TablePageRecord) {
             self.installed.push(page);
+        }
+        fn record_query_history(&mut self, entry: HistoryEntry) {
+            self.history.record(entry);
+        }
+        fn query_history(&self) -> Option<&QueryHistory> {
+            Some(&self.history)
+        }
+        fn query_history_open(&self) -> bool {
+            self.history_open
+        }
+        fn set_query_history_open(&mut self, open: bool) {
+            self.history_open = open;
         }
     }
 
@@ -1328,6 +1589,7 @@ mod tests {
             context: Some(context),
             dispatched: Vec::new(),
             installed: Vec::new(),
+            ..QueryRunHost::default()
         };
 
         assert_eq!(previous_run_hint(&host.model), None);
@@ -1654,6 +1916,7 @@ mod tests {
             context: Some(context),
             dispatched: Vec::new(),
             installed: Vec::new(),
+            ..QueryRunHost::default()
         };
         host.model.editor = TextEdit::new("SELECT 1");
         run(&mut host, StatementSelection::Current);
@@ -1711,5 +1974,131 @@ mod tests {
             host.model.controller.state(),
             QueryConsoleState::Idle
         ));
+    }
+
+    fn history_host() -> QueryRunHost {
+        QueryRunHost {
+            context: Some(QueryContext {
+                profile_id: "p1".into(),
+                database: "db_a".into(),
+                access_mode: ProfileAccessMode::ReadOnly,
+            }),
+            ..QueryRunHost::default()
+        }
+    }
+
+    #[test]
+    fn completed_runs_are_recorded_once_with_status_and_metadata() {
+        let mut host = history_host();
+        host.model.editor = TextEdit::new("SELECT 1");
+        run(&mut host, StatementSelection::Current);
+        let generation = host.dispatched[0].generation;
+        query_completed(
+            &mut host,
+            generation,
+            Ok(QueryRunResult {
+                page: result_page(7, false),
+                statements_completed: 1,
+                continuation_guard: None,
+            }),
+        );
+
+        assert_eq!(host.history.len_for("p1", "db_a"), 1);
+        let entry = host.history.recent("p1", "db_a").next().unwrap();
+        assert_eq!(entry.sql, "SELECT 1");
+        assert_eq!(entry.status, HistoryStatus::Success);
+        assert_eq!(entry.row_count, 7);
+        assert_eq!(entry.profile_id, "p1");
+        assert_eq!(entry.database, "db_a");
+
+        // A repeated (stale) completion must not create a second entry.
+        query_completed(
+            &mut host,
+            generation,
+            Ok(QueryRunResult {
+                page: result_page(7, false),
+                statements_completed: 1,
+                continuation_guard: None,
+            }),
+        );
+        assert_eq!(host.history.len_for("p1", "db_a"), 1);
+
+        // A failed run is recorded too, with zero rows and failure status.
+        host.model.editor = TextEdit::new("SELECT bad");
+        run(&mut host, StatementSelection::Current);
+        let failed_generation = host.dispatched[1].generation;
+        query_completed(
+            &mut host,
+            failed_generation,
+            Err(my_dbms_ffi::ExplorerError::InvalidQuery),
+        );
+        assert_eq!(host.history.len_for("p1", "db_a"), 2);
+        let newest = host.history.recent("p1", "db_a").next().unwrap();
+        assert_eq!(newest.sql, "SELECT bad");
+        assert_eq!(newest.status, HistoryStatus::Failure);
+        assert_eq!(newest.row_count, 0);
+    }
+
+    #[test]
+    fn load_more_completion_does_not_add_a_second_history_entry() {
+        let mut host = history_host();
+        host.model.editor = TextEdit::new("SELECT 1");
+        run(&mut host, StatementSelection::Current);
+        let generation = host.dispatched[0].generation;
+        let store = std::sync::Arc::new(my_dbms_ffi::QueryContinuationStore::new());
+        query_completed(
+            &mut host,
+            generation,
+            Ok(QueryRunResult {
+                page: result_page(25, true),
+                statements_completed: 1,
+                continuation_guard: Some(store.guard(9)),
+            }),
+        );
+        assert_eq!(host.history.len_for("p1", "db_a"), 1);
+
+        load_more(&mut host);
+        query_completed(
+            &mut host,
+            generation,
+            Ok(QueryRunResult {
+                page: result_page(50, false),
+                statements_completed: 1,
+                continuation_guard: None,
+            }),
+        );
+        assert_eq!(
+            host.history.len_for("p1", "db_a"),
+            1,
+            "a continuation page is not a new run"
+        );
+    }
+
+    #[test]
+    fn rerun_from_history_goes_through_the_editor_validator_and_policy_path() {
+        let mut host = history_host();
+        host.set_query_history_open(true);
+        let sql = "SELECT 1; SELECT 2;";
+        rerun_history_sql(&mut host, sql.to_owned());
+
+        assert!(!host.query_history_open());
+        assert_eq!(host.model.editor.text, sql);
+        assert_eq!(host.dispatched.len(), 1);
+        assert_eq!(
+            host.dispatched[0].statements,
+            ["SELECT 1", "SELECT 2"],
+            "rerun must pass through the same statement splitter/validator as Run"
+        );
+        assert_eq!(host.model.last_run_sql, sql);
+    }
+
+    #[test]
+    fn insert_history_sql_loads_the_editor_without_dispatching() {
+        let mut host = history_host();
+        host.set_query_history_open(true);
+        insert_history_sql(&mut host, "SELECT 9".to_owned());
+        assert_eq!(host.model.editor.text, "SELECT 9");
+        assert!(host.dispatched.is_empty());
+        assert!(!host.query_history_open());
     }
 }
