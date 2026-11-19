@@ -245,10 +245,35 @@ pub(super) fn snapshot_active(state: &mut State) {
     }
 }
 
+/// Reconciles the process-global connection badge when the active tab changes.
+/// The badge describes a single connection, so switching tabs can otherwise
+/// leave it reporting the tab we just left. Reset only where the outcome is
+/// known: a blank tab has no connection, while a different profile with a
+/// fresh page request is about to fetch one whose completion settles
+/// Connected/Failed. A no-load restore must not claim Connecting because no
+/// completion will follow to resolve it.
+fn reconcile_connection_status_on_switch(
+    state: &mut State,
+    previous_profile: Option<&String>,
+    tab: &TabIdentity,
+    request_page: bool,
+) {
+    if tab.profile_id.is_none() {
+        state.set_connection_status(ConnectionStatus::Disconnected);
+    } else if request_page
+        && tab.database.is_some()
+        && tab.table.is_some()
+        && previous_profile != tab.profile_id.as_ref()
+    {
+        state.set_connection_status(ConnectionStatus::Connecting);
+    }
+}
+
 pub(super) fn restore_active(state: &mut State, request_page: bool) {
     let Some(tab) = state.tabs.as_ref().map(|tabs| tabs.active().clone()) else {
         return;
     };
+    let previous_profile = state.profile.clone();
     super::invalidate_query_context(state);
     if let Some(runtime) = state.query_tab_runtime.remove(&tab.id) {
         runtime.apply_query_context(state);
@@ -263,6 +288,12 @@ pub(super) fn restore_active(state: &mut State, request_page: bool) {
         state.query_model.has_more = false;
     }
     state.profile = tab.identity.profile_id.clone();
+    reconcile_connection_status_on_switch(
+        state,
+        previous_profile.as_ref(),
+        &tab.identity,
+        request_page,
+    );
     state.database = tab.identity.database.clone();
     state.table = tab.identity.table.clone();
     // Catalog arrays are presentation state shared by the current context.
@@ -967,6 +998,61 @@ mod tests {
             Some("email")
         );
         assert!(state.query_grid.local_sort_enabled());
+    }
+
+    #[test]
+    fn switching_to_blank_tab_resets_stale_connected_badge() {
+        let mut state = workspace(startup_session::SavedSessionTab {
+            profile_id: String::new(),
+            database_name: None,
+            table_name: None,
+        });
+        state.set_connection_status(ConnectionStatus::Connected);
+        assert_eq!(active_tab_id(&state), "rune-tab-1");
+
+        select(&mut state, "rune-tab-2");
+
+        assert_eq!(state.profile, None);
+        assert_eq!(state.connection_status, ConnectionStatus::Disconnected);
+    }
+
+    #[test]
+    fn switching_to_different_profile_with_fresh_load_shows_connecting_then_completion_fixes_it() {
+        let mut state = workspace(startup_session::SavedSessionTab {
+            profile_id: "second-profile".into(),
+            database_name: Some("second-db".into()),
+            table_name: Some("second-table".into()),
+        });
+        let target = state.tabs.as_ref().unwrap().tabs()[1].identity.clone();
+        let previous_profile = state.profile.clone();
+        state.set_connection_status(ConnectionStatus::Connected);
+
+        reconcile_connection_status_on_switch(&mut state, previous_profile.as_ref(), &target, true);
+        assert_eq!(state.connection_status, ConnectionStatus::Connecting);
+
+        state.set_connection_status(ConnectionStatus::Connected);
+        assert_eq!(state.connection_status, ConnectionStatus::Connected);
+    }
+
+    #[test]
+    fn no_load_switch_does_not_leave_connecting_badge() {
+        let mut state = workspace(startup_session::SavedSessionTab {
+            profile_id: "second-profile".into(),
+            database_name: Some("second-db".into()),
+            table_name: Some("second-table".into()),
+        });
+        let target = state.tabs.as_ref().unwrap().tabs()[1].identity.clone();
+        let previous_profile = state.profile.clone();
+        state.set_connection_status(ConnectionStatus::Connected);
+
+        reconcile_connection_status_on_switch(
+            &mut state,
+            previous_profile.as_ref(),
+            &target,
+            false,
+        );
+
+        assert_eq!(state.connection_status, ConnectionStatus::Connected);
     }
 }
 
