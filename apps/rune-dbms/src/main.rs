@@ -756,6 +756,10 @@ impl settings_view::SettingsHost for State {
     fn settings_state_mut(&mut self) -> &mut settings_view::SettingsViewState {
         &mut self.settings
     }
+    fn retry_settings_load(&mut self) {
+        self.settings_loaded = false;
+        settings_view::request_load(self);
+    }
     fn accent_changed(&mut self, intent: settings_view::AccentChangeIntent) {
         #[cfg(target_os = "macos")]
         settings_view::appearance::enqueue_native_accent(match intent {
@@ -783,7 +787,12 @@ impl settings_view::SettingsHost for State {
                     handle.update(move |state, _| {
                         let accepted = state.settings.accept_load(generation, result);
                         if accepted && succeeded {
+                            state.settings_loaded = true;
                             install_settings_shutdown(state, engine);
+                        } else if accepted {
+                            // A failed load leaves the default draft on screen. Keep
+                            // autosave and every save path disarmed until a retry.
+                            state.settings_loaded = false;
                         }
                         if accepted {
                             queue_timestamp_reformat(state, refresh_handle);

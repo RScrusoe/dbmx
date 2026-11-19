@@ -10,7 +10,7 @@ use crate::complete_table_export::{
     LARGE_TABLE_WARNING_THRESHOLD,
 };
 use my_dbms_ffi::ExplorerEngine;
-use rune::{col, row, text, Cx, El, Key, KeyEvent, TextStyle, Tx};
+use rune::{col, row, text, Cx, El, TextStyle, Tx};
 use rune_kit::{Button, ButtonVariant, Kit};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -373,6 +373,8 @@ pub struct Actions<H: 'static> {
     pub cancel: Option<fn(&mut H)>,
     pub confirm: Option<fn(&mut H, &mut Tx)>,
     pub dismiss: Option<fn(&mut H)>,
+    /// Distinct from `dismiss`: restarting keeps the dialog open for another export.
+    pub restart: Option<fn(&mut H)>,
     pub close: Option<fn(&mut H)>,
 }
 
@@ -478,7 +480,7 @@ pub fn section<H: Host>(host: &H, _: &mut Cx<H>, kit: &Kit, actions: Actions<H>)
                 .color(kit.c.success.fg),
             );
             let again = Button::new("Export another").variant(ButtonVariant::Neutral);
-            body = body.child(if let Some(f) = actions.dismiss {
+            body = body.child(if let Some(f) = actions.restart {
                 again.on_press(f).build(kit).key("complete-export-again")
             } else {
                 again.disabled(true).build(kit)
@@ -499,7 +501,7 @@ pub fn section<H: Host>(host: &H, _: &mut Cx<H>, kit: &Kit, actions: Actions<H>)
                     .color(kit.c.danger.fg),
             );
             let retry = Button::new("Try again").variant(ButtonVariant::Neutral);
-            body = body.child(if let Some(f) = actions.dismiss {
+            body = body.child(if let Some(f) = actions.restart {
                 retry.on_press(f).build(kit).key("complete-export-retry")
             } else {
                 retry.disabled(true).build(kit)
@@ -515,14 +517,14 @@ pub fn section<H: Host>(host: &H, _: &mut Cx<H>, kit: &Kit, actions: Actions<H>)
     } else {
         close.disabled(true).build(kit)
     });
-    body.key("complete-table-export-section")
-        .role("group")
-        .on_key(|host: &mut H, event, _tx| on_key(host, event))
+    body.key("complete-table-export-section").role("group")
 }
 
 fn host_complete_title(state: &HostState) -> String {
-    let _ = state;
-    "Large Table Export".into()
+    match state.phase {
+        Phase::AwaitingLargeTableConfirmation { .. } => "Large Table Export".into(),
+        _ => "Full table export".into(),
+    }
 }
 
 /// Wire to the shell's native `tx.save_file` callback. The callback must pass
@@ -618,25 +620,10 @@ pub fn run_export_with_loader(
     )
 }
 
-pub fn on_key<H: Host>(host: &mut H, event: &KeyEvent) -> bool {
-    if matches!(event.key, Key::Escape)
-        && matches!(
-            host.complete_table_export().phase,
-            Phase::AwaitingLargeTableConfirmation { .. }
-                | Phase::ChoosingDestination
-                | Phase::Running { .. }
-        )
-    {
-        host.complete_table_export_mut().cancel();
-        return true;
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Env, Runtime};
+    use rune::{Env, Key, KeyEvent, Runtime};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn context(rows: Option<u64>) -> ExportContext {
@@ -813,6 +800,9 @@ mod tests {
     fn dismiss_action<H: Host>(host: &mut H) {
         host.complete_table_export_mut().dismiss();
     }
+    fn restart_action<H: Host>(host: &mut H) {
+        host.complete_table_export_mut().close();
+    }
     fn runtime_view(host: &RuntimeHost, cx: &mut Cx<RuntimeHost>) -> El {
         let kit = rune_theme_opencode::kit(cx.system_dark());
         section(
@@ -824,6 +814,7 @@ mod tests {
                 cancel: Some(cancel_action::<RuntimeHost>),
                 confirm: Some(confirm_action::<RuntimeHost>),
                 dismiss: Some(dismiss_action::<RuntimeHost>),
+                restart: Some(restart_action::<RuntimeHost>),
                 close: None,
             },
         )
@@ -988,6 +979,12 @@ mod tests {
                     .as_deref()
                     .is_some_and(|text| text.contains("Exported 42 rows to orders.csv."))
             }));
+            assert!(complete_rt.elements().iter().any(|element| {
+                element
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.contains("Full table export"))
+            }));
             click(&mut complete_rt, "complete-export-again");
             assert_eq!(complete_rt.state.state.phase(), &Phase::Idle);
 
@@ -1013,29 +1010,6 @@ mod tests {
             click(&mut failed_rt, "complete-export-retry");
             assert_eq!(failed_rt.state.state.phase(), &Phase::Idle);
         }
-    }
-
-    #[test]
-    fn escape_rejects_a_pending_save_dialog_and_late_answer() {
-        let mut rt = Runtime::new(
-            runtime_host(None),
-            runtime_view,
-            (900.0, 620.0),
-            Env::new(true, 1.0),
-        );
-        // This is the same app-level key route the shell calls for global Escape
-        // while a native save panel owns focus.
-        rt.on_key = Some(|host, event, _tx| on_key(host, event));
-        rt.frame(1.0 / 60.0);
-        click(&mut rt, "complete-export-format-csv");
-        let stale = rt.state.selected.unwrap();
-        rt.key(KeyEvent {
-            key: Key::Escape,
-            mods: Default::default(),
-        });
-        rt.frame(1.0 / 60.0);
-        assert!(!rt.state.state.current(stale));
-        assert_eq!(rt.state.state.phase(), &Phase::Idle);
     }
 
     #[test]
@@ -1069,6 +1043,7 @@ mod tests {
             rune::tooling::headless(rune::App::new(spec), args);
             assert!(std::fs::metadata(&png).unwrap().len() > 1_000);
             let rendered = std::fs::read_to_string(tree).unwrap();
+            assert!(rendered.contains("Large Table Export"));
             assert!(rendered.contains("approximately 15,000 rows"));
             assert!(rendered.contains("Export 15,000 Rows"));
         }

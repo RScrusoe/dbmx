@@ -33,6 +33,9 @@ pub struct SettingsViewState {
     pub timestamp_select_open: bool,
     pub loading: bool,
     pub saving: bool,
+    /// Set only when a settings load failed. While true, every save path stays
+    /// disarmed so a default draft can never overwrite the user's stored settings.
+    pub load_failed: bool,
     pub message: String,
     pub error: Option<String>,
     pub accent_input: TextEdit,
@@ -61,6 +64,7 @@ impl Default for SettingsViewState {
             timestamp_select_open: false,
             loading: false,
             saving: false,
+            load_failed: false,
             message: "Settings are stored on this Mac.".into(),
             error: None,
             accent_input: TextEdit::new(""),
@@ -139,12 +143,16 @@ impl SettingsViewState {
         let generation = self.next_generation();
         self.loading = true;
         self.saving = false;
+        self.load_failed = false;
         self.pending_save = None;
         self.autosave_deadline = None;
         self.error = None;
         SettingsAction::Load { generation }
     }
     pub fn begin_save(&mut self) -> Result<SettingsAction, String> {
+        if self.load_failed {
+            return Err("Settings could not be loaded.".to_owned());
+        }
         let connect = parse_timeout(&self.connect_timeout.text)
             .map_err(|e| format!("Connection timeout {e}"))?
             .clamp(1, 600) as u32;
@@ -185,6 +193,7 @@ impl SettingsViewState {
         self.loading = false;
         match result {
             Ok(settings) => {
+                self.load_failed = false;
                 self.connect_timeout =
                     TextEdit::new(settings.effective_connect_timeout_seconds().to_string());
                 self.query_timeout =
@@ -196,6 +205,7 @@ impl SettingsViewState {
                 self.error = None;
             }
             Err(_) => {
+                self.load_failed = true;
                 self.message = "Settings could not be loaded.".into();
                 self.error = Some(self.message.clone());
                 // A failed load must not arm an autosave of the default draft:
@@ -213,7 +223,7 @@ impl SettingsViewState {
     /// an action only after the quiet period means idle windows still wake to
     /// flush edits, while text entry remains owned by TextEdit throughout.
     pub fn poll_autosave(&mut self, now: f64) -> Option<SettingsAction> {
-        if self.loading {
+        if self.loading || self.load_failed {
             return None;
         }
         let signature = self.draft_signature();
@@ -259,7 +269,7 @@ impl SettingsViewState {
     }
 
     pub fn autosave_wake_after(&self, now: f64) -> Option<std::time::Duration> {
-        (!self.loading && !self.saving)
+        (!self.loading && !self.saving && !self.load_failed)
             .then_some(self.autosave_deadline)
             .flatten()
             .map(|deadline| std::time::Duration::from_secs_f64((deadline - now).max(0.0)))
@@ -344,11 +354,24 @@ fn parse_timeout(raw: &str) -> Result<i64, &'static str> {
         .map_err(|_| "must be a whole number")
 }
 
+fn accent_preset_is_active(state: &SettingsViewState, name: &str, hex: &str) -> bool {
+    let applied = state.accent_applied.as_deref();
+    if name == "Teal" {
+        // The built-in teal is the absence of a custom accent, so it stays
+        // selected until another preset is picked or a custom hex is applied.
+        applied.map_or(true, |value| value.eq_ignore_ascii_case(hex))
+    } else {
+        applied.is_some_and(|value| value.eq_ignore_ascii_case(hex))
+    }
+}
+
 /// The host stores the model and queues actions for off-thread execution.
 pub trait SettingsHost: 'static {
     fn settings_state(&self) -> &SettingsViewState;
     fn settings_state_mut(&mut self) -> &mut SettingsViewState;
     fn dispatch_settings(&mut self, action: SettingsAction);
+    /// Clear a failed-load latch and re-issue the settings load.
+    fn retry_settings_load(&mut self);
     /// Persist one app-local accent change separately from engine settings.
     fn accent_changed(&mut self, intent: AccentChangeIntent) {
         #[cfg(target_os = "macos")]
@@ -405,13 +428,10 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
     .fold(
         row().key("accent-presets").gap(6.0),
         |presets, (name, hex)| {
-            let active_accent = state
-                .accent_applied
-                .as_deref()
-                .unwrap_or(appearance::DEFAULT_ACCENT_HEX);
+            let is_teal = name == "Teal";
             presets.child(
                 Button::new(name)
-                    .variant(if active_accent.eq_ignore_ascii_case(hex) {
+                    .variant(if accent_preset_is_active(state, name, hex) {
                         ButtonVariant::Submit
                     } else {
                         ButtonVariant::Neutral
@@ -426,6 +446,11 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
                             .child(text(name).font(font).color(ink))
                     })
                     .on_press(move |host: &mut H| {
+                        if is_teal {
+                            let intent = host.settings_state_mut().reset_accent();
+                            host.accent_changed(intent);
+                            return;
+                        }
                         let model = host.settings_state_mut();
                         model.accent_input = TextEdit::new(hex);
                         model.accent_applied = Some(hex.into());
@@ -531,25 +556,13 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
             }
         })
         .build(kit, layer);
-    let save = Button::new(if state.saving {
-        "Saving…"
-    } else {
-        "Save changes"
-    })
-    .variant(ButtonVariant::Submit)
-    .disabled(state.saving || state.loading)
-    .on_press(
-        |host: &mut H| match host.settings_state_mut().begin_save() {
-            Ok(action) => host.dispatch_settings(action),
-            Err(message) => {
-                let model = host.settings_state_mut();
-                model.error = Some(message.clone());
-                model.message = message;
-            }
-        },
-    )
-    .build(kit);
-    let save = row().key("save-settings").child(save);
+    let retry_load = Button::new("Retry")
+        .variant(ButtonVariant::Neutral)
+        .disabled(state.loading)
+        .on_press(|host: &mut H| host.retry_settings_load())
+        .build(kit)
+        .key("settings-retry-load");
+    let retry_load = row().key("settings-retry").child(retry_load);
     let status_message = if state.loading {
         "Loading settings…"
     } else {
@@ -563,7 +576,7 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
         } else {
             t.text_muted
         });
-    col()
+    let mut panel = col()
         .key("settings-panel")
         .w_full()
         .h_full()
@@ -583,7 +596,7 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
         )
         .child(status)
         .child(
-            text("Connection and query limits used by the database engine.")
+            text("Startup, display, accent, and connection preferences stored on this Mac.")
                 .font(TextStyle::new(13.0, 430.0))
                 .color(t.text_muted),
         )
@@ -652,6 +665,11 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
                 .child(apply_accent)
                 .child(reset_accent),
         )
+        .child(
+            text("Press Apply color to use this hex")
+                .font(TextStyle::new(11.0, 430.0))
+                .color(t.text_muted),
+        )
         .child(accent_swatches)
         .child(accent_status)
         .child(
@@ -667,8 +685,11 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
                 .font(TextStyle::new(12.0, 430.0))
                 .wrap()
                 .color(t.text_muted),
-        )
-        .child(row().gap(12.0).center_y().child(save))
+        );
+    if state.load_failed {
+        panel = panel.child(row().gap(8.0).center_y().child(retry_load));
+    }
+    panel
 }
 
 pub fn request_load<H: SettingsHost>(host: &mut H) {
@@ -720,6 +741,9 @@ mod tests {
         }
         fn dispatch_settings(&mut self, action: SettingsAction) {
             self.actions.push(action);
+        }
+        fn retry_settings_load(&mut self) {
+            request_load(self);
         }
         fn accent_changed(&mut self, intent: AccentChangeIntent) {
             self.accent_actions.push(intent.clone());
@@ -1039,6 +1063,10 @@ mod tests {
                     && tree.contains("Accent color")
                     && tree.contains("Apply color")
                     && tree.contains("Reset to default")
+                    && tree.contains("Press Apply color to use this hex")
+                    && tree.contains(
+                        "Startup, display, accent, and connection preferences stored on this Mac.",
+                    )
                     && tree.contains("Blue")
                     && tree.contains("Amber"),
                 "{tree}"
@@ -1103,21 +1131,19 @@ mod tests {
             runtime.state.state.settings.startup_mode,
             StartupMode::Resume
         );
-        click(&mut runtime, "save-settings");
-        let save = runtime
-            .state
-            .actions
-            .iter()
-            .find(|a| matches!(a, SettingsAction::Save { .. }))
-            .unwrap();
-        let SettingsAction::Save { settings, .. } = save else {
+        // Autosave is the sole persistence path: the selected startup mode must
+        // reach the emitted Save action once the quiet period elapses.
+        runtime.state.state.observed_draft = None;
+        assert!(runtime.state.state.poll_autosave(1.0).is_none());
+        let SettingsAction::Save { settings, .. } = runtime.state.state.poll_autosave(1.3).unwrap()
+        else {
             unreachable!()
         };
         assert_eq!(settings.startup_mode, StartupMode::Resume);
     }
 
     #[test]
-    fn save_action_is_reachable_after_wheel_at_compact_and_large_sizes() {
+    fn last_settings_section_is_reachable_after_wheel_at_compact_and_large_sizes() {
         for (width, height) in [(900.0, 620.0), (1280.0, 800.0)] {
             let mut state = crate::State::default();
             state.route = crate::Route::Settings;
@@ -1127,29 +1153,21 @@ mod tests {
             let before = runtime
                 .elements()
                 .into_iter()
-                .find(|element| element.key.as_deref() == Some("save-settings"))
-                .expect("Save action is mounted")
+                .find(|element| element.text.as_deref() == Some("Datetime display"))
+                .expect("Last settings section is mounted")
                 .rect;
             runtime.wheel(width * 0.65, height * 0.7, -1600.0);
             runtime.frame(1.0 / 60.0);
-            let save = runtime
+            let section = runtime
                 .elements()
                 .into_iter()
-                .find(|element| element.key.as_deref() == Some("save-settings"))
-                .expect("Save action remains mounted");
-            let after = save.rect;
+                .find(|element| element.text.as_deref() == Some("Datetime display"))
+                .expect("Last settings section remains mounted");
+            let after = section.rect;
             assert!(
-                save.visible[3] >= after[3] - 1.0,
-                "Save action should be fully visible after wheel at {width}x{height}: before={before:?}, after={after:?}, visible={:?}",
-                save.visible
-            );
-            let point = (after[0] + after[2] / 2.0, after[1] + after[3] / 2.0);
-            runtime.pointer_down(point.0, point.1);
-            runtime.pointer_up(point.0, point.1);
-            runtime.frame(1.0 / 60.0);
-            assert!(
-                runtime.state.settings.saving,
-                "Save click should begin a save at {width}x{height}"
+                section.visible[3] >= after[3] - 1.0,
+                "Last settings section should be fully visible after wheel at {width}x{height}: before={before:?}, after={after:?}, visible={:?}",
+                section.visible
             );
         }
     }
@@ -1244,6 +1262,119 @@ mod tests {
         click(&mut runtime, "accent-color-apply");
         assert_eq!(runtime.state.accent_actions.len(), 3);
         assert!(runtime.state.state.accent_error.is_some());
+    }
+
+    #[test]
+    fn failed_load_disarms_save_and_retry_reissues_the_load() {
+        let mut host = Host::default();
+        let SettingsAction::Load { generation } = host.state.begin_load() else {
+            unreachable!()
+        };
+        assert!(host
+            .state
+            .accept_load(generation, Err("settings store unreadable")));
+        host.actions.clear();
+
+        // The explicit save path is disarmed: no default draft can overwrite
+        // the user's real stored settings after a failed load.
+        assert!(host.state.begin_save().is_err());
+        assert!(host.actions.is_empty());
+        assert!(!host
+            .actions
+            .iter()
+            .any(|a| matches!(a, SettingsAction::Save { .. })));
+
+        // Autosave stays disarmed even if the visible draft is edited.
+        host.state.connect_timeout.text = "42".into();
+        assert!(host.state.poll_autosave(2.0).is_none());
+        assert!(host.state.poll_autosave(2.5).is_none());
+        assert!(host.state.autosave_wake_after(2.5).is_none());
+        assert!(host.actions.is_empty());
+
+        // Retry clears the failure latch and re-issues a fresh load.
+        host.retry_settings_load();
+        assert!(!host.state.load_failed);
+        assert!(host.state.loading);
+        assert!(host
+            .actions
+            .iter()
+            .any(|a| matches!(a, SettingsAction::Load { .. })));
+        assert!(host.state.begin_save().is_ok());
+    }
+
+    #[test]
+    fn retry_control_appears_only_after_failed_load() {
+        let mut clean = Runtime::new(
+            Host::default(),
+            runtime_view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        clean.frame(0.0);
+        assert!(!clean
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("settings-retry-load")));
+
+        let mut host = Host::default();
+        let SettingsAction::Load { generation } = host.state.begin_load() else {
+            unreachable!()
+        };
+        assert!(host.state.accept_load(generation, Err("unreadable")));
+        let mut runtime = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("settings-retry-load")));
+
+        click(&mut runtime, "settings-retry-load");
+        assert!(runtime
+            .state
+            .actions
+            .iter()
+            .any(|a| matches!(a, SettingsAction::Load { .. })));
+    }
+
+    #[test]
+    fn teal_preset_uses_builtin_default_and_is_active_without_custom_accent() {
+        let state = SettingsViewState::default();
+        assert!(accent_preset_is_active(&state, "Teal", "#0A7082"));
+        assert!(!accent_preset_is_active(&state, "Blue", "#1A73E8"));
+
+        let mut runtime = Runtime::new(
+            Host::default(),
+            runtime_view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        click(&mut runtime, "accent-preset-blue");
+        assert!(!accent_preset_is_active(
+            &runtime.state.state,
+            "Teal",
+            "#0A7082"
+        ));
+
+        // Clicking Teal clears the custom hex instead of writing #0A7082 as a
+        // custom accent, so the built-in adaptive teal remains in effect.
+        click(&mut runtime, "accent-preset-teal");
+        assert_eq!(
+            runtime.state.accent_actions.last(),
+            Some(&AccentChangeIntent::Reset)
+        );
+        assert_eq!(runtime.state.state.accent_applied, None);
+        assert!(!runtime.state.state.accent_customized);
+        assert!(runtime.state.state.accent_input.text.is_empty());
+        assert_eq!(
+            runtime.state.accent_preferences.stored_hex().as_deref(),
+            Some("")
+        );
+        assert!(accent_preset_is_active(
+            &runtime.state.state,
+            "Teal",
+            "#0A7082"
+        ));
     }
 }
 

@@ -603,7 +603,9 @@ impl RowDeleteError {
         match self {
             Self::ReadOnly => "Deleting rows is disabled for this read-only connection.",
             Self::InvalidTarget => "These rows cannot be safely targeted by primary key.",
-            Self::ApiFailure => "The delete failed. Refresh the table and try again.",
+            Self::ApiFailure => {
+                "The rows could not be deleted. Refresh the table to check its state, then try again."
+            }
         }
     }
 }
@@ -1166,6 +1168,10 @@ mod row_delete_api_tests {
         assert_eq!(
             RowDeleteError::ReadOnly.message(),
             "Deleting rows is disabled for this read-only connection."
+        );
+        assert_eq!(
+            RowDeleteError::ApiFailure.message(),
+            "The rows could not be deleted. Refresh the table to check its state, then try again."
         );
         assert!(!RowDeleteError::ApiFailure.message().contains("secret"));
     }

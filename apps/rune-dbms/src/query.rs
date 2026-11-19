@@ -13,10 +13,14 @@ use std::sync::{
 };
 
 /// Swift names the engine on connection failures so a D1 test never reads as a
-/// MySQL failure. These must stay verbatim to preserve Swift/Rune parity.
+/// MySQL failure. The connection copy stays verbatim for Swift/Rune parity;
+/// the query timeout copy is Rune's more actionable wording.
 const D1_CONNECTION_FAILED_MESSAGE: &str =
     "Cloudflare D1 could not connect. Check the D1 database name and that wrangler is installed and logged in.";
-const D1_CONNECTION_TIMED_OUT_MESSAGE: &str = "The Cloudflare D1 connection timed out.";
+/// A timeout while running SQL is a query problem, not a connection problem.
+/// Keep this separate from the connection-level copy used by Swift.
+const D1_QUERY_TIMED_OUT_MESSAGE: &str =
+    "The Cloudflare D1 query timed out. Narrow the query and try again.";
 
 #[path = "query_completion.rs"]
 pub mod query_completion;
@@ -373,14 +377,18 @@ pub fn safe_error_message(error: ExplorerError, engine: ProfileEngine) -> String
             D1_CONNECTION_FAILED_MESSAGE.into()
         }
         ExplorerError::OperationTimedOut if engine == ProfileEngine::D1 => {
-            D1_CONNECTION_TIMED_OUT_MESSAGE.into()
+            D1_QUERY_TIMED_OUT_MESSAGE.into()
         }
         ExplorerError::InvalidProfile => "Connection profile is invalid.".into(),
         ExplorerError::ProfileNotFound => "Connection profile was not found.".into(),
         ExplorerError::Persistence => "Application state could not be read.".into(),
         ExplorerError::Connection => "Database connection failed.".into(),
-        ExplorerError::Explorer => "Database operation failed.".into(),
-        ExplorerError::OperationTimedOut => "Database operation timed out.".into(),
+        ExplorerError::Explorer => {
+            "The query could not be run. Check the SQL and try again.".into()
+        }
+        ExplorerError::OperationTimedOut => {
+            "The query timed out. Narrow the query and try again.".into()
+        }
         ExplorerError::Initialization => "Database engine could not initialize.".into(),
         ExplorerError::ReadOnly => "This connection is read-only.".into(),
         ExplorerError::InvalidCellUpdate => "Cell update request is invalid.".into(),
@@ -547,10 +555,14 @@ mod tests {
     }
 
     #[test]
-    fn d1_timeout_uses_swift_message_and_non_connection_errors_are_unchanged() {
-        assert_eq!(
-            safe_error_message(ExplorerError::OperationTimedOut, ProfileEngine::D1),
-            D1_CONNECTION_TIMED_OUT_MESSAGE
+    fn d1_query_timeout_is_distinct_from_connection_failure() {
+        let timeout = safe_error_message(ExplorerError::OperationTimedOut, ProfileEngine::D1);
+        assert_eq!(timeout, D1_QUERY_TIMED_OUT_MESSAGE);
+        assert!(timeout.contains("query timed out"), "{timeout}");
+        assert!(!timeout.contains("connection"), "{timeout}");
+        assert_ne!(
+            timeout,
+            safe_error_message(ExplorerError::Connection, ProfileEngine::D1)
         );
         assert_eq!(
             safe_error_message(ExplorerError::InvalidQuery, ProfileEngine::D1),
@@ -559,14 +571,18 @@ mod tests {
     }
 
     #[test]
-    fn mysql_connection_failure_and_timeout_keep_existing_messages() {
+    fn mysql_connection_keeps_existing_copy_and_query_errors_are_actionable() {
         assert_eq!(
             safe_error_message(ExplorerError::Connection, ProfileEngine::MySql),
             "Database connection failed."
         );
         assert_eq!(
             safe_error_message(ExplorerError::OperationTimedOut, ProfileEngine::MySql),
-            "Database operation timed out."
+            "The query timed out. Narrow the query and try again."
+        );
+        assert_eq!(
+            safe_error_message(ExplorerError::Explorer, ProfileEngine::MySql),
+            "The query could not be run. Check the SQL and try again."
         );
     }
 

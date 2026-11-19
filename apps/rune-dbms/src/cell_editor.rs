@@ -146,7 +146,7 @@ impl CellEditorError {
             Self::InvalidConfirmation => {
                 "This confirmation is no longer current. Nothing was written."
             }
-            Self::ApiFailure => "The cell operation failed. Refresh the table and try again.",
+            Self::ApiFailure => "The cell could not be saved. Refresh the table and try again.",
         }
     }
 }
@@ -795,7 +795,7 @@ mod tests {
         ));
         assert_eq!(
             CellEditorError::ApiFailure.message(),
-            "The cell operation failed. Refresh the table and try again."
+            "The cell could not be saved. Refresh the table and try again."
         );
         assert!(!CellEditorError::ApiFailure.message().contains("sensitive"));
     }

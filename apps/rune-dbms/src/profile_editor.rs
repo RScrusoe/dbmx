@@ -21,8 +21,9 @@ const D1_TEST_CONNECTION_FAILED_MESSAGE: &str =
     "Cloudflare D1 could not connect. Check the D1 database name and that wrangler is installed and logged in.";
 
 /// Short, engine-neutral, redacted messages produced by the host completion
-/// handler. They contain no identifiers or paths and are safe to show for any
-/// engine, so D1 redaction must not rewrite them.
+/// handler. They contain no identifiers or paths. Most pass through D1
+/// redaction unchanged; connection and timeout copy is deliberately rewritten
+/// for D1 tests so a real failure never reads as a MySQL failure.
 pub mod profile_error_message {
     pub const INVALID_PROFILE: &str = "The connection profile is invalid.";
     pub const SAVED_PASSWORD_UNAVAILABLE: &str =
@@ -39,13 +40,12 @@ pub mod profile_error_message {
     pub const SAVE_FAILED: &str = "Profile could not be saved.";
 
     /// Distinct host copy that passes through D1 redaction unchanged. The
-    /// generic test/save fallback is deliberately absent so it still receives
-    /// engine-specific wording when a D1 test fails.
+    /// generic test fallback and the connection/timeout copy are deliberately
+    /// absent so a real D1 test failure still reaches `finish` and gets the
+    /// D1-specific message.
     pub const PASS_THROUGH: &[&str] = &[
         INVALID_PROFILE,
         SAVED_PASSWORD_UNAVAILABLE,
-        CONNECTION_FAILED,
-        TIMED_OUT,
         DEFAULT_DATABASE_UNVERIFIABLE,
         PERSISTENCE,
         INITIALIZATION,
@@ -781,10 +781,10 @@ mod tests {
     #[test]
     fn d1_distinct_test_errors_pass_through_without_engine_leakage() {
         for message in [
-            profile_error_message::TIMED_OUT,
-            profile_error_message::CONNECTION_FAILED,
             profile_error_message::DEFAULT_DATABASE_UNVERIFIABLE,
             profile_error_message::SAVED_PASSWORD_UNAVAILABLE,
+            profile_error_message::INVALID_TIMEOUT,
+            profile_error_message::OPERATION,
         ] {
             let mut editor = ProfileEditorState::new(ProfileForm {
                 engine: ProfileEngine::D1,
@@ -796,6 +796,30 @@ mod tests {
                 ProfileEditorStatus::Failed(actual) => {
                     assert_eq!(actual, message, "distinct copy must pass through for D1");
                     assert!(!actual.contains("MySQL"), "engine name leaked: {actual}");
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn d1_real_host_connection_and_timeout_failures_get_d1_message() {
+        for message in [
+            profile_error_message::CONNECTION_FAILED,
+            profile_error_message::TIMED_OUT,
+        ] {
+            let mut editor = ProfileEditorState::new(ProfileForm {
+                engine: ProfileEngine::D1,
+                ..ProfileForm::default()
+            });
+            let generation = editor.begin(ProfileEditorAction::Test);
+            assert!(editor.finish(generation, Err(message.into())));
+            match &editor.status {
+                ProfileEditorStatus::Failed(actual) => {
+                    assert_eq!(actual, D1_TEST_CONNECTION_FAILED_MESSAGE);
+                    assert!(actual.contains("Cloudflare D1"), "{actual}");
+                    assert!(actual.contains("wrangler"), "{actual}");
+                    assert!(!actual.contains("MySQL"), "{actual}");
                 }
                 other => panic!("unexpected: {other:?}"),
             }
@@ -825,14 +849,18 @@ mod tests {
 
     #[test]
     fn mysql_test_failure_keeps_the_host_message() {
-        let mut editor = ProfileEditorState::default();
-        let generation = editor.begin(ProfileEditorAction::Test);
-        assert!(editor.finish(generation, Err("Connection test failed.".into())));
-        match &editor.status {
-            ProfileEditorStatus::Failed(message) => {
-                assert_eq!(message, "Connection test failed.")
+        for message in [
+            "Connection test failed.",
+            profile_error_message::CONNECTION_FAILED,
+            profile_error_message::TIMED_OUT,
+        ] {
+            let mut editor = ProfileEditorState::default();
+            let generation = editor.begin(ProfileEditorAction::Test);
+            assert!(editor.finish(generation, Err(message.into())));
+            match &editor.status {
+                ProfileEditorStatus::Failed(actual) => assert_eq!(actual, message),
+                other => panic!("unexpected: {other:?}"),
             }
-            other => panic!("unexpected: {other:?}"),
         }
     }
 

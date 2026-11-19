@@ -243,6 +243,24 @@ fn dismiss(state: &mut State) {
     close(state);
 }
 
+/// Reset to the format picker while the dialog stays visible. Old worker and
+/// dialog callbacks carry tokens that `HostState::close` has already fenced.
+fn restart(state: &mut State) {
+    state.complete_table_export.close();
+    state.complete_table_export_ui.preflight = false;
+    state.complete_table_export_ui.generation =
+        state.complete_table_export_ui.generation.wrapping_add(1);
+}
+
+fn modal_key(state: &mut State, event: &rune::KeyEvent, _tx: &mut Tx) -> bool {
+    if matches!(event.key, rune::Key::Escape) {
+        close(state);
+        true
+    } else {
+        false
+    }
+}
+
 pub(super) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
     let content = if state.complete_table_export_ui.preflight {
         col()
@@ -270,6 +288,7 @@ pub(super) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
                 cancel: Some(cancel),
                 confirm: Some(confirm),
                 dismiss: Some(dismiss),
+                restart: Some(restart),
                 close: Some(close),
             },
         )
@@ -277,6 +296,7 @@ pub(super) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         .w(430.0)
         .max_w(430.0)
         .modal(true, |state: &mut State| close(state))
+        .on_key(modal_key)
     };
     let panel = if state.complete_table_export_ui.preflight {
         content.child(
@@ -400,6 +420,66 @@ fn ensure_context(state: &mut State) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use complete_table_export_host::Phase;
+    use rune::{Env, Key, KeyEvent, Runtime};
+
+    fn export_runtime_view(state: &State, cx: &mut Cx<State>) -> El {
+        let kit = rune_theme_opencode::kit(cx.system_dark());
+        view(state, cx, &kit)
+    }
+
+    #[test]
+    fn restart_from_completion_keeps_the_dialog_open_and_resets_the_flow() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state);
+        let token = state.complete_table_export.request().unwrap();
+        state.complete_table_export.begin_worker(token).unwrap();
+        state.complete_table_export.finish(token, Ok(5));
+        assert_eq!(
+            state.complete_table_export.phase(),
+            &Phase::Complete { rows: 5 }
+        );
+        restart(&mut state);
+        assert!(state.complete_table_export_ui.open);
+        assert_eq!(state.complete_table_export.phase(), &Phase::Idle);
+        assert!(!state.complete_table_export.current(token));
+        assert!(context_matches(&state));
+    }
+
+    #[test]
+    fn escape_closes_the_export_modal_like_cancel() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state);
+        let token = state.complete_table_export.request().unwrap();
+        state.complete_table_export.begin_worker(token).unwrap();
+        assert_eq!(
+            state.complete_table_export.phase(),
+            &Phase::Running { rows: 0 }
+        );
+
+        let mut rt = Runtime::new(
+            state,
+            export_runtime_view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_full_keyboard_access(true);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Default::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.complete_table_export_ui.open);
+        assert_eq!(rt.state.complete_table_export.phase(), &Phase::Idle);
+    }
 
     #[test]
     fn clicked_export_before_first_selection_preserves_target_on_format_retry() {

@@ -873,7 +873,7 @@ mod tests {
         assert_eq!(state.status, "Delete failed");
         assert_eq!(
             state.error.as_deref(),
-            Some("The delete failed. Refresh the table and try again.")
+            Some("The rows could not be deleted. Refresh the table to check its state, then try again.")
         );
         assert!(!state.error.as_deref().unwrap().contains("secret"));
         assert_eq!(status_before, "Fixture · synthetic rows only");
