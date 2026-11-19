@@ -1,7 +1,7 @@
 //! Mounted connection context actions and their worker-thread boundary.
 use crate::*;
 use my_dbms_ffi::{ConnectionProfileRecord, ExplorerEngine};
-use rune::{col, text, Tx};
+use rune::{col, row, text, Tx};
 use rune_kit::Kit;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -154,6 +154,35 @@ impl DeleteProfileApi for FfiDeleteProfileApi {
     }
 }
 
+/// Injectable boundary for explicit Reconnect so the dispatch and completion
+/// path is testable without a live engine.
+pub trait ReconnectApi: Send + Sync + 'static {
+    fn reconnect(&self, profile_id: String) -> Result<(), String>;
+}
+
+pub struct FfiReconnectApi(Arc<ExplorerEngine>);
+
+impl FfiReconnectApi {
+    pub fn new(engine: Arc<ExplorerEngine>) -> Self {
+        Self(engine)
+    }
+}
+
+impl ReconnectApi for FfiReconnectApi {
+    fn reconnect(&self, profile_id: String) -> Result<(), String> {
+        self.0
+            .reconnect_profile(profile_id)
+            .map_err(|_| "The operation could not be completed.".into())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconnectToken {
+    profile_id: String,
+    profile_name: String,
+    display_generation: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,6 +238,27 @@ mod tests {
         fn delete_profile(&self, profile_id: String) -> Result<bool, String> {
             *self.requested_id.lock().unwrap() = Some(profile_id);
             self.result.lock().unwrap().clone()
+        }
+    }
+
+    struct FakeReconnect {
+        result: Result<(), String>,
+        requested_id: Mutex<Option<String>>,
+    }
+
+    impl FakeReconnect {
+        fn new(result: Result<(), String>) -> Self {
+            Self {
+                result,
+                requested_id: Mutex::new(None),
+            }
+        }
+    }
+
+    impl ReconnectApi for FakeReconnect {
+        fn reconnect(&self, profile_id: String) -> Result<(), String> {
+            *self.requested_id.lock().unwrap() = Some(profile_id);
+            self.result.clone()
         }
     }
 
@@ -608,6 +658,98 @@ mod tests {
         drop(first_profile_ticket);
     }
 
+    #[test]
+    fn reconnect_menu_item_is_mounted_for_the_clicked_profile() {
+        let mut runtime = runtime();
+        runtime.frame(0.0);
+        let row = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("connection-profile-fixture-profile-02"))
+            .expect("mounted clicked profile row")
+            .rect;
+        let point = (row[0] + row[2] / 2.0, row[1] + row[3] / 2.0);
+        runtime.secondary_down(point.0, point.1);
+        runtime.secondary_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+
+        let item = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("profile-reconnect-fixture-profile-02"))
+            .expect("mounted reconnect action");
+        assert_eq!(item.label.as_deref(), Some("Reconnect"));
+        assert!(item.rect[0] >= 0.0 && item.rect[1] >= 0.0);
+
+        click(&mut runtime, "profile-reconnect-fixture-profile-02");
+        assert_eq!(
+            runtime.state.profile.as_deref(),
+            Some("fixture-profile-01"),
+            "the reconnect item must not hit the profile row beneath it"
+        );
+        assert!(runtime.state.profile_action_status != Status::Idle);
+    }
+
+    #[test]
+    fn reconnect_dispatches_engine_call_for_the_target_profile_and_reports_status() {
+        let mut runtime = runtime();
+        let fake = FakeReconnect::new(Ok(()));
+        let token = begin_reconnect(&mut runtime.state, "fixture-profile-02").unwrap();
+        assert!(matches!(
+            &runtime.state.profile_action_status,
+            Status::Working(message) if message.contains("Demo cluster 02")
+        ));
+        assert_eq!(
+            runtime.state.profile_action_menu_profile_id, None,
+            "the action menu closes when Reconnect starts"
+        );
+
+        let result = fake.reconnect(token.profile_id.clone());
+        assert_eq!(
+            fake.requested_id.lock().unwrap().as_deref(),
+            Some("fixture-profile-02")
+        );
+        complete_reconnect(&mut runtime.state, token, result);
+        assert!(matches!(
+            &runtime.state.profile_action_status,
+            Status::Succeeded(message) if message == "Reconnected Demo cluster 02."
+        ));
+    }
+
+    #[test]
+    fn failed_reconnect_reports_failure_without_changing_profiles() {
+        let mut runtime = runtime();
+        let before = runtime.state.profiles.len();
+        let token = begin_reconnect(&mut runtime.state, "fixture-profile-02").unwrap();
+        complete_reconnect(
+            &mut runtime.state,
+            token,
+            Err("The operation could not be completed.".into()),
+        );
+        assert_eq!(runtime.state.profiles.len(), before);
+        assert!(matches!(
+            &runtime.state.profile_action_status,
+            Status::Failed(message) if message == "The operation could not be completed."
+        ));
+    }
+
+    #[test]
+    fn stale_reconnect_completion_cannot_overwrite_newer_status() {
+        let mut runtime = runtime();
+        let stale = begin_reconnect(&mut runtime.state, "fixture-profile-02").unwrap();
+        let current = begin_reconnect(&mut runtime.state, "fixture-profile-01").unwrap();
+        complete_reconnect(&mut runtime.state, stale, Ok(()));
+        assert!(matches!(
+            &runtime.state.profile_action_status,
+            Status::Working(_)
+        ));
+        complete_reconnect(&mut runtime.state, current, Ok(()));
+        assert!(matches!(
+            &runtime.state.profile_action_status,
+            Status::Succeeded(message) if message == "Reconnected Demo cluster 01."
+        ));
+    }
+
     fn tab(profile: &str, serial: usize) -> tabs::TabWorkspace {
         let mut workspace = tabs::TabWorkspace::new(|| ("tab-0".into(), "session-0".into()));
         workspace.active_mut().identity.profile_id = Some(profile.into());
@@ -843,7 +985,7 @@ pub fn begin_delete(state: &mut State, profile_id: &str) -> Option<DeleteToken> 
     };
     state.profile_action_generation = state.profile_action_generation.wrapping_add(1);
     let display_generation = state.profile_action_generation;
-    state.profile_action_status = Status::Working(profile_name.clone());
+    state.profile_action_status = Status::Working(format!("Deleting {profile_name}…"));
     state.profile_action_menu_profile_id = None;
     Some(DeleteToken {
         profile_id: profile_id.to_owned(),
@@ -1059,14 +1201,74 @@ fn clear_deleted_profile_contexts(state: &mut State, profile_id: &str) {
     state.profile_action_menu_profile_id = None;
 }
 
+pub fn begin_reconnect(state: &mut State, profile_id: &str) -> Option<ReconnectToken> {
+    let profile = state.profiles.iter().find(|p| p.id == profile_id)?;
+    let profile_name = profile.name.clone();
+    state.profile_action_generation = state.profile_action_generation.wrapping_add(1);
+    state.profile_action_status = Status::Working(format!("Reconnecting {profile_name}…"));
+    state.profile_action_menu_profile_id = None;
+    Some(ReconnectToken {
+        profile_id: profile_id.to_owned(),
+        profile_name,
+        display_generation: state.profile_action_generation,
+    })
+}
+
+pub fn request_reconnect(state: &mut State, profile_id: &str, _tx: &mut Tx) {
+    let Some(token) = begin_reconnect(state, profile_id) else {
+        return;
+    };
+    let Some(engine) = state.engine.clone() else {
+        complete_reconnect(
+            state,
+            token,
+            Err("The operation could not be completed.".into()),
+        );
+        return;
+    };
+    let Some(handle) = ACTIVE_HANDLE.with(|handle| handle.lock().ok().and_then(|h| h.clone()))
+    else {
+        complete_reconnect(
+            state,
+            token,
+            Err("The operation could not be completed.".into()),
+        );
+        return;
+    };
+    dispatch_reconnect(token, Arc::new(FfiReconnectApi::new(engine)), handle);
+}
+
+fn dispatch_reconnect(
+    token: ReconnectToken,
+    api: Arc<dyn ReconnectApi>,
+    handle: rune::AppHandle<State>,
+) {
+    std::thread::spawn(move || {
+        let result = api.reconnect(token.profile_id.clone());
+        handle.update(move |state, _| complete_reconnect(state, token, result));
+    });
+}
+
+pub fn complete_reconnect(state: &mut State, token: ReconnectToken, result: Result<(), String>) {
+    if state.profile_action_generation != token.display_generation {
+        return;
+    }
+    state.profile_action_status = match result {
+        Ok(()) => Status::Succeeded(format!("Reconnected {}.", token.profile_name)),
+        Err(message) => Status::Failed(message),
+    };
+}
+
 pub fn menu(profile_id: &str, kit: &Kit) -> rune::El {
     let edit_id = profile_id.to_owned();
+    let reconnect_id = profile_id.to_owned();
     let delete_id = profile_id.to_owned();
     let edit_label = text("Edit Connection")
         .font(kit.ty.ui)
         .color(kit.c.text_base);
+    let reconnect_label = text("Reconnect").font(kit.ty.small).color(kit.c.text_base);
     let delete_label = text("Delete Connection")
-        .font(kit.ty.ui)
+        .font(kit.ty.small)
         .color(kit.c.danger.fg);
     col()
         .key(format!("profile-actions-menu-{profile_id}"))
@@ -1093,29 +1295,57 @@ pub fn menu(profile_id: &str, kit: &Kit) -> rune::El {
                 .child(edit_label)
                 .on_press(move |state: &mut State| edit_profile(state, &edit_id)),
         )
+        // Reconnect shares the second row with Delete: a third stacked row
+        // falls outside the profile list's clickable region in the sidebar.
         .child(
             row()
-                .key(format!("profile-delete-{profile_id}"))
                 .w_full()
                 .h(26.0)
-                .px(8.0)
-                .center_y()
-                .radius(5.0)
-                .hover(kit.c.layer_02)
-                .press(kit.c.layer_03)
-                .cursor(rune::Cursor::Pointer)
-                .role("button")
-                .label("Delete Connection")
-                .child(delete_label)
-                .on_press_tx(move |state: &mut State, tx| request_delete(state, &delete_id, tx)),
+                .gap(4.0)
+                .child(
+                    row()
+                        .key(format!("profile-reconnect-{profile_id}"))
+                        .grow(1.0)
+                        .h(26.0)
+                        .px(6.0)
+                        .center()
+                        .radius(5.0)
+                        .hover(kit.c.layer_02)
+                        .press(kit.c.layer_03)
+                        .cursor(rune::Cursor::Pointer)
+                        .role("button")
+                        .label("Reconnect")
+                        .child(reconnect_label)
+                        .on_press_tx(move |state: &mut State, tx| {
+                            request_reconnect(state, &reconnect_id, tx)
+                        }),
+                )
+                .child(
+                    row()
+                        .key(format!("profile-delete-{profile_id}"))
+                        .grow(1.0)
+                        .h(26.0)
+                        .px(6.0)
+                        .center()
+                        .radius(5.0)
+                        .hover(kit.c.layer_02)
+                        .press(kit.c.layer_03)
+                        .cursor(rune::Cursor::Pointer)
+                        .role("button")
+                        .label("Delete Connection")
+                        .child(delete_label)
+                        .on_press_tx(move |state: &mut State, tx| {
+                            request_delete(state, &delete_id, tx)
+                        }),
+                ),
         )
 }
 
 pub fn status_view(state: &State, kit: &Kit) -> Option<rune::El> {
     match &state.profile_action_status {
         Status::Idle => None,
-        Status::Working(name) => Some(
-            text(format!("Deleting {name}…"))
+        Status::Working(message) => Some(
+            text(message.clone())
                 .key("profile-action-status-working")
                 .font(kit.ty.small)
                 .color(kit.c.text_muted),

@@ -664,7 +664,7 @@ mod tests {
     fn narrow_metric_strip_wheel_reveals_final_metric() {
         use rune::{Cx, Env, Runtime};
         fn render(model: &Model, cx: &mut Cx<Model>) -> El {
-            metric_strip(model, &rune_theme_opencode::kit(cx.system_dark()))
+            metric_strip(model, &crate::settings_view::appearance::base_kit_for_cx(cx))
         }
         let mut rt = Runtime::new(
             Model::default(),
@@ -700,7 +700,7 @@ mod tests {
     fn health_and_outcomes_cards_signal_error_status() {
         use rune::{Cx, Env, Runtime};
         fn render(model: &Model, cx: &mut Cx<Model>) -> El {
-            metric_strip(model, &rune_theme_opencode::kit(cx.system_dark()))
+            metric_strip(model, &crate::settings_view::appearance::base_kit_for_cx(cx))
         }
         let kit = rune_theme_opencode::kit(false);
         let color_of = |rt: &Runtime<Model>, label: &str| {
@@ -846,7 +846,7 @@ mod tests {
     fn render_detail_with_text(model: &Model, needle: &str) -> bool {
         use rune::{Cx, Env, Runtime};
         fn render(model: &Model, cx: &mut Cx<Model>) -> El {
-            let k = rune_theme_opencode::kit(cx.system_dark());
+            let k = crate::settings_view::appearance::base_kit_for_cx(cx);
             let e = model
                 .selected
                 .and_then(|id| model.events.iter().find(|x| x.id == id))

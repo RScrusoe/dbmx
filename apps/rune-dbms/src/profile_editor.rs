@@ -8,11 +8,12 @@ use my_dbms_ffi::{
     ConnectionProfileInput, ConnectionProfileRecord, ProfileAccessMode as FfiAccessMode,
     ProfileEngine as FfiEngine, ProfileTlsMode as FfiTlsMode,
 };
-use rune::{col, row, spacer, text, El, ScrollSpec, TextEdit, Tx};
+use rune::{col, row, spacer, text, El, Key, ScrollSpec, TextEdit, Tx};
 use rune_kit::{
     Button, ButtonVariant, Field, Kit, RadioGroup, RadioItem, Select, SelectAppearance, TextInput,
 };
 
+use crate::connection_import::parse_url_form;
 use crate::profile_form::{ProfileAccessMode, ProfileEngine, ProfileForm, ProfileTlsMode};
 
 /// A D1 test failure must not read as a MySQL failure, matching Swift's
@@ -151,6 +152,10 @@ pub struct ProfileEditorState {
     /// dedicated app-state repository (never the shared profile record).
     pub color_tag: Option<String>,
     pub color_select_open: bool,
+    /// Inline DB-URL import field. A successful import replaces this draft with
+    /// a prefilled copy for review; it never saves or connects on its own.
+    pub url_import_open: bool,
+    pub url_import_text: TextEdit,
 }
 
 impl Default for ProfileEditorState {
@@ -210,6 +215,8 @@ impl ProfileEditorState {
             tls_select_open: false,
             color_tag: None,
             color_select_open: false,
+            url_import_open: false,
+            url_import_text: TextEdit::new(""),
         }
     }
 
@@ -334,6 +341,24 @@ impl ProfileEditorState {
         self.form.replace_saved_password = true;
         self.draft_changed();
     }
+
+    /// Parse the pasted DB URL into a fresh, prefilled draft. Invalid or
+    /// unsupported URLs are reported through the existing status line and
+    /// leave the current draft untouched. Credentials are redacted by the
+    /// importer's error mapping before they reach this status.
+    pub fn import_url_draft(&mut self) -> bool {
+        let text = self.url_import_text.text.clone();
+        match parse_url_form(&text) {
+            Ok(form) => {
+                *self = Self::new(form);
+                true
+            }
+            Err(error) => {
+                self.status = ProfileEditorStatus::Failed(error.to_string());
+                false
+            }
+        }
+    }
 }
 
 /// Host integration contract. The app owns threading and invokes `finish`
@@ -377,6 +402,52 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
             .font(kit.ty.ui_medium)
             .color(kit.c.text_base),
     );
+    body = body.child(
+        row().gap(8.0).center_y().child(
+            Button::new("Import from DB URL")
+                .variant(ButtonVariant::Ghost)
+                .help("Paste a mysql:// URL to prefill this form for review")
+                .disabled(saving)
+                .on_press(|s: &mut S| {
+                    let editor = s.profile_editor_mut();
+                    editor.url_import_open = !editor.url_import_open;
+                    editor.status = ProfileEditorStatus::Idle;
+                })
+                .build(kit),
+        ),
+    );
+    if editor.url_import_open {
+        let url_input = TextInput::new(&editor.url_import_text)
+            .label("MySQL connection URL")
+            .placeholder("mysql://user:password@host:3306/database")
+            .width(None)
+            .disabled(saving)
+            .on_edit(|s: &mut S| &mut s.profile_editor_mut().url_import_text)
+            .on_key(|s: &mut S, event, _| match event.key {
+                Key::Enter => {
+                    s.profile_editor_mut().import_url_draft();
+                    true
+                }
+                Key::Escape => {
+                    s.profile_editor_mut().url_import_open = false;
+                    true
+                }
+                _ => false,
+            })
+            .build(kit);
+        body = body.child(field("Connection URL", url_input, None, kit));
+        body = body.child(
+            row().gap(8.0).child(
+                Button::new("Import")
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(saving)
+                    .on_press(|s: &mut S| {
+                        s.profile_editor_mut().import_url_draft();
+                    })
+                    .build(kit),
+            ),
+        );
+    }
     body = body.child(field(
         "Name",
         input(
@@ -824,7 +895,7 @@ mod tests {
             }
         }
         fn render(host: &Host, cx: &mut Cx<Host>) -> El {
-            let kit = rune_theme_opencode::kit(cx.system_dark());
+            let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
             let mut overlays = Vec::new();
             let mut root = col()
                 .w_full()
@@ -1147,5 +1218,52 @@ mod tests {
         assert_eq!(editor.form.name, "Changed after test started");
         assert_eq!(editor.status, ProfileEditorStatus::Idle);
         assert!(!editor.finish(stale, Ok("old result".into())));
+    }
+
+    #[test]
+    fn url_import_prefills_a_fresh_draft_and_never_auto_saves() {
+        let mut editor = ProfileEditorState::default();
+        editor.url_import_open = true;
+        editor
+            .url_import_text
+            .replace_text("mysql://alice:s3cr3t@db.example:3307/app");
+        assert!(editor.import_url_draft());
+        assert_eq!(editor.form.name, "app");
+        assert_eq!(editor.form.host, "db.example");
+        assert_eq!(editor.form.port, "3307");
+        assert_eq!(editor.form.username, "alice");
+        assert_eq!(editor.form.password, "s3cr3t");
+        assert_eq!(editor.form.default_database, "app");
+        assert_eq!(editor.status, ProfileEditorStatus::Idle);
+        assert!(
+            !editor.url_import_open,
+            "a successful import closes the URL field"
+        );
+        assert_eq!(editor.generation, 0, "the imported draft starts unconsumed");
+    }
+
+    #[test]
+    fn url_import_rejects_invalid_urls_with_redacted_status() {
+        for url in [
+            "mysql://alice:s3cr3t@%20:3306/app",
+            "postgres://alice:s3cr3t@db.example/app",
+        ] {
+            let mut editor = ProfileEditorState::default();
+            editor.url_import_open = true;
+            editor.url_import_text.replace_text(url);
+            assert!(!editor.import_url_draft(), "url: {url}");
+            match &editor.status {
+                ProfileEditorStatus::Failed(message) => {
+                    assert!(!message.contains("s3cr3t"), "url: {url}");
+                    assert!(!format!("{message:?}").contains("s3cr3t"), "url: {url}");
+                }
+                other => panic!("unexpected status for {url}: {other:?}"),
+            }
+            assert!(
+                editor.url_import_open,
+                "a rejected URL keeps the field open"
+            );
+            assert!(editor.form.name.is_empty(), "no partial draft is created");
+        }
     }
 }

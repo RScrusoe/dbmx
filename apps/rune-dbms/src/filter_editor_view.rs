@@ -396,7 +396,7 @@ mod runtime_tests {
     }
     fn runtime_view(h: &Host, cx: &mut Cx<Host>) -> El {
         let kit = crate::settings_view::appearance::kit_with_accent(
-            &rune_theme_opencode::kit(cx.system_dark()),
+            &crate::settings_view::appearance::base_kit_for_cx(cx),
             None,
         );
         let mut overlays = Vec::new();

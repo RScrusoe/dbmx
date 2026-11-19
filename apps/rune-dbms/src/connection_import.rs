@@ -1,12 +1,16 @@
-//! Import Sequel Ace/Sequel Pro connection favorites from property lists.
+//! Import Sequel Ace/Sequel Pro connection favorites from property lists, or
+//! prefill a profile from a MySQL connection URL.
 //!
 //! This module deliberately mirrors the native Swift importer's accepted
 //! aliases, traversal, defaults, deduplication, and stable profile identity.
+//! Both import paths share one profile-input mapping. Credential values are
+//! never included in errors, logs, or debug output.
 
 use std::collections::HashSet;
 use std::fmt;
 use std::io::Cursor;
 
+use crate::profile_form::ProfileForm;
 use my_dbms_ffi::{ConnectionProfileInput, ProfileAccessMode, ProfileEngine, ProfileTlsMode};
 use plist::Value;
 use sha2::{Digest, Sha256};
@@ -31,6 +35,32 @@ impl fmt::Display for ImportError {
 }
 
 impl std::error::Error for ImportError {}
+
+/// Fixed, redacted failure from parsing a MySQL connection URL. Messages
+/// never include the source URL or any credential from it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UrlImportError {
+    /// The scheme was not MySQL. The offending scheme is not echoed.
+    UnsupportedScheme,
+    /// The URL was structurally invalid. No URL content is echoed.
+    Malformed,
+    /// The parsed fields failed the same validation the profile form applies.
+    Invalid(String),
+}
+
+impl fmt::Display for UrlImportError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedScheme => {
+                formatter.write_str("Only mysql:// connection URLs are supported.")
+            }
+            Self::Malformed => formatter.write_str("That MySQL connection URL is not valid."),
+            Self::Invalid(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for UrlImportError {}
 
 #[derive(Clone)]
 struct Record {
@@ -92,6 +122,210 @@ fn record_to_input(record: Record) -> ConnectionProfileInput {
         folder: record.folder,
         engine: ProfileEngine::MySql,
         d1_account_id: None,
+    }
+}
+
+/// Fields parsed from `mysql://[user[:password]@]host[:port][/database]`.
+/// Deliberately has no `Debug` implementation so credentials cannot leak
+/// through logging.
+struct MysqlUrl {
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    database: Option<String>,
+}
+
+impl MysqlUrl {
+    fn name(&self) -> String {
+        self.database
+            .as_deref()
+            .map_or_else(|| format!("{}:{}", self.host, self.port), str::to_owned)
+    }
+
+    fn form(&self) -> ProfileForm {
+        ProfileForm {
+            name: self.name(),
+            host: self.host.clone(),
+            port: self.port.to_string(),
+            username: self.username.clone(),
+            password: self.password.clone(),
+            default_database: self.database.clone().unwrap_or_default(),
+            ..ProfileForm::default()
+        }
+    }
+
+    #[allow(dead_code)] // shared plist/URL mapping contract; exercised by parse_url contract tests
+    fn profile_input(&self) -> ConnectionProfileInput {
+        record_to_input(Record {
+            name: self.name(),
+            host: self.host.clone(),
+            port: self.port,
+            username: self.username.clone(),
+            password: self.password.clone(),
+            database: self.database.clone(),
+            folder: None,
+            tls_mode: ProfileTlsMode::Preferred,
+        })
+    }
+}
+
+/// Parses a MySQL URL into the same profile input the plist importer produces,
+/// after applying the profile form's validation rules.
+///
+/// The UI imports through `parse_url_form` so a URL is always reviewed before
+/// anything is saved; this input-level path remains the mapping contract with
+/// the plist importer and is covered by its own tests.
+#[allow(dead_code)]
+pub fn parse_url(url: &str) -> Result<ConnectionProfileInput, UrlImportError> {
+    let parsed = parse_mysql_url(url)?;
+    let form = parsed.form();
+    form.validate()
+        .map_err(|message| invalid_message(message, &parsed.password))?;
+    Ok(parsed.profile_input())
+}
+
+/// Same parser, returned as a prefillable editor draft.
+pub fn parse_url_form(url: &str) -> Result<ProfileForm, UrlImportError> {
+    let parsed = parse_mysql_url(url)?;
+    let form = parsed.form();
+    form.validate()
+        .map_err(|message| invalid_message(message, &parsed.password))?;
+    Ok(form)
+}
+
+/// Removes credential text before a validation message can reach the UI.
+fn invalid_message(message: String, password: &str) -> UrlImportError {
+    if password.is_empty() {
+        UrlImportError::Invalid(message)
+    } else {
+        UrlImportError::Invalid(message.replace(password, "<redacted>"))
+    }
+}
+
+fn parse_mysql_url(url: &str) -> Result<MysqlUrl, UrlImportError> {
+    let trimmed = url.trim();
+    let scheme_end = trimmed.find("://").ok_or(UrlImportError::Malformed)?;
+    if !trimmed[..scheme_end].eq_ignore_ascii_case("mysql") {
+        return Err(UrlImportError::UnsupportedScheme);
+    }
+    let remainder = &trimmed[scheme_end + 3..];
+    if remainder.is_empty() {
+        return Err(UrlImportError::Malformed);
+    }
+    let (authority, database) = remainder.find('/').map_or((remainder, ""), |index| {
+        (&remainder[..index], &remainder[index + 1..])
+    });
+    if authority.is_empty()
+        || authority.contains('?')
+        || authority.contains('#')
+        || database.contains('/')
+        || database.contains('?')
+        || database.contains('#')
+    {
+        return Err(UrlImportError::Malformed);
+    }
+
+    let (userinfo, host_port) = match authority.rfind('@') {
+        Some(index) => {
+            let userinfo = &authority[..index];
+            if userinfo.is_empty() {
+                return Err(UrlImportError::Malformed);
+            }
+            (Some(userinfo), &authority[index + 1..])
+        }
+        None => (None, authority),
+    };
+    let (host, port) = split_host_port(host_port)?;
+    let host = percent_decode(&host).ok_or(UrlImportError::Malformed)?;
+    if host.is_empty() {
+        return Err(UrlImportError::Malformed);
+    }
+
+    let (username, password) = match userinfo {
+        Some(info) => {
+            let separator = info.find(':');
+            let (user, password) =
+                separator.map_or((info, ""), |index| (&info[..index], &info[index + 1..]));
+            (
+                percent_decode(user).ok_or(UrlImportError::Malformed)?,
+                percent_decode(password).ok_or(UrlImportError::Malformed)?,
+            )
+        }
+        None => (String::new(), String::new()),
+    };
+    let database = if database.is_empty() {
+        None
+    } else {
+        let decoded = percent_decode(database).ok_or(UrlImportError::Malformed)?;
+        nonempty_truncated(&decoded, 64)
+    };
+
+    Ok(MysqlUrl {
+        host: truncate_graphemes(&host, 255),
+        port,
+        username: truncate_graphemes(&username, 256),
+        password,
+        database,
+    })
+}
+
+fn split_host_port(host_port: &str) -> Result<(String, u16), UrlImportError> {
+    let (host, port_text, bracketed) = if let Some(remainder) = host_port.strip_prefix('[') {
+        let close = remainder.find(']').ok_or(UrlImportError::Malformed)?;
+        let tail = &remainder[close + 1..];
+        let port = if tail.is_empty() {
+            ""
+        } else {
+            tail.strip_prefix(':').ok_or(UrlImportError::Malformed)?
+        };
+        (&remainder[..close], port, true)
+    } else {
+        match host_port.rfind(':') {
+            Some(index) => (&host_port[..index], &host_port[index + 1..], false),
+            None => (host_port, "", false),
+        }
+    };
+    if host.is_empty() || (!bracketed && host.contains(':')) {
+        return Err(UrlImportError::Malformed);
+    }
+    let port = if port_text.is_empty() {
+        3306
+    } else {
+        port_text
+            .parse::<u16>()
+            .map_err(|_| UrlImportError::Malformed)?
+    };
+    if port == 0 {
+        return Err(UrlImportError::Malformed);
+    }
+    Ok((host.to_owned(), port))
+}
+
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = bytes.get(index + 1).copied().and_then(hex_digit)?;
+            let low = bytes.get(index + 2).copied().and_then(hex_digit)?;
+            decoded.push(high << 4 | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -329,7 +563,7 @@ fn stable_id(record: &Record) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, ImportError};
+    use super::{parse, parse_url, parse_url_form, ImportError, UrlImportError};
     use my_dbms_ffi::{ProfileAccessMode, ProfileEngine, ProfileTlsMode};
     use plist::{Dictionary, Value};
     use unicode_segmentation::UnicodeSegmentation;
@@ -580,5 +814,146 @@ mod tests {
 
         let parsed = parse(&plist_bytes(&root, false)).expect("nested favorite parses");
         assert_eq!(parsed[0].folder.as_deref(), Some("Work"));
+    }
+
+    fn assert_full_url_mapping(input: &my_dbms_ffi::ConnectionProfileInput) {
+        assert_eq!(input.name, "app");
+        assert_eq!(input.host, "db.example");
+        assert_eq!(input.port, 3307);
+        assert_eq!(input.username, "alice");
+        assert_eq!(input.password, "s3cr3t");
+        assert_eq!(input.default_database.as_deref(), Some("app"));
+        assert_eq!(input.access_mode, ProfileAccessMode::ReadOnly);
+        assert_eq!(input.tls_mode, ProfileTlsMode::Preferred);
+        assert_eq!(input.engine, ProfileEngine::MySql);
+        assert!(input.replace_saved_password);
+        assert!(input.d1_account_id.is_none());
+        assert!(!format!("{:?}", input).contains("s3cr3t"));
+    }
+
+    #[test]
+    fn parses_full_mysql_url_with_plist_import_mapping() {
+        let input = parse_url("mysql://alice:s3cr3t@db.example:3307/app").expect("url parses");
+        assert_full_url_mapping(&input);
+        let equivalent = dict([
+            ("host", string("db.example")),
+            ("connectionName", string("app")),
+            ("port", Value::Integer(3307.into())),
+            ("user", string("alice")),
+            ("pass", string("s3cr3t")),
+            ("database", string("app")),
+        ]);
+        let from_plist = &parse(&plist_bytes(&equivalent, false)).unwrap()[0];
+        assert_eq!(input.id, from_plist.id, "both paths share one mapping");
+    }
+
+    #[test]
+    fn parses_url_without_password_or_port() {
+        let input = parse_url("mysql://alice@db.example/app").expect("url parses");
+        assert_eq!(input.username, "alice");
+        assert_eq!(input.password, "");
+        assert_eq!(input.port, 3306);
+        assert_eq!(input.default_database.as_deref(), Some("app"));
+    }
+
+    #[test]
+    fn parses_url_without_userinfo_and_derives_name_without_database() {
+        let input = parse_url("mysql://db.example:3307").expect("url parses");
+        assert_eq!(input.username, "");
+        assert_eq!(input.password, "");
+        assert_eq!(input.name, "db.example:3307");
+        assert!(input.default_database.is_none());
+    }
+
+    #[test]
+    fn percent_decodes_credentials_and_database() {
+        let input = parse_url("mysql://a%40x:p%3A%40ss@db.example/app%2Dprod").expect("url parses");
+        assert_eq!(input.username, "a@x");
+        assert_eq!(input.password, "p:@ss");
+        assert_eq!(input.default_database.as_deref(), Some("app-prod"));
+    }
+
+    #[test]
+    fn supports_bracketed_ipv6_host() {
+        let input = parse_url("mysql://alice:pw@[::1]:3307/app").expect("url parses");
+        assert_eq!(input.host, "::1");
+        assert_eq!(input.port, 3307);
+    }
+
+    #[test]
+    fn rejects_unsupported_schemes_without_echoing_them() {
+        for url in ["sqlite://file.db", "https://db.example/app"] {
+            let error = parse_url(url).expect_err("unsupported scheme is rejected");
+            assert_eq!(error, UrlImportError::UnsupportedScheme);
+            assert!(!error.to_string().contains("sqlite"));
+            assert!(!error.to_string().contains("https"));
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_urls_with_fixed_errors() {
+        for url in [
+            "",
+            "mysql://",
+            "mysql:///app",
+            "mysql://alice@host:70000/app",
+            "mysql://alice@host:abc/app",
+            "mysql://alice@host:0/app",
+            "mysql://@host/app",
+            "mysql://alice@host/app?ssl=1",
+            "mysql://alice@host/app#fragment",
+            "mysql://alice@host/app/extra",
+            "mysql://alice:%ZZ@host/app",
+            "mysql://::1/app",
+            "mysql://alice@[::1]x/app",
+        ] {
+            assert_eq!(
+                parse_url(url).expect_err(url),
+                UrlImportError::Malformed,
+                "url: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn url_validation_matches_the_profile_form_and_redacts_credentials() {
+        let error = parse_url("mysql://alice:s3cr3t@%20:3306/app").expect_err("blank host");
+        let mut form = parse_url_form("mysql://alice:s3cr3t@db.example:3306/app").unwrap();
+        form.host.clear();
+        assert_eq!(error.to_string(), form.validation_message().unwrap());
+        assert!(!error.to_string().contains("s3cr3t"));
+        assert!(!format!("{error:?}").contains("s3cr3t"));
+        assert_eq!(form.validate().unwrap_err(), error.to_string());
+    }
+
+    #[test]
+    fn url_prefill_form_is_valid_and_ready_for_the_editor() {
+        let form = parse_url_form("mysql://alice:s3cr3t@db.example:3307/app").unwrap();
+        assert_eq!(form.validate(), Ok(()));
+        assert_eq!(form.name, "app");
+        assert_eq!(form.host, "db.example");
+        assert_eq!(form.port, "3307");
+        assert_eq!(form.username, "alice");
+        assert_eq!(form.password, "s3cr3t");
+        assert_eq!(form.default_database, "app");
+        assert_eq!(form.engine, crate::profile_form::ProfileEngine::MySql);
+        assert_eq!(
+            form.access_mode,
+            crate::profile_form::ProfileAccessMode::ReadOnly
+        );
+        assert!(!format!("{form:?}").contains("s3cr3t"));
+    }
+
+    #[test]
+    fn url_errors_never_echo_the_password() {
+        for url in [
+            "mysql://alice:s3cr3t@db.example:70000/app",
+            "mysql://alice:s3cr3t@%20:3306/app",
+            "sqlite://alice:s3cr3t@db.example/app",
+        ] {
+            let error = parse_url(url).expect_err(url);
+            assert!(!error.to_string().contains("s3cr3t"), "url: {url}");
+            assert!(!format!("{error:?}").contains("s3cr3t"), "url: {url}");
+        }
     }
 }

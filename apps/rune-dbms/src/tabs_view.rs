@@ -531,7 +531,7 @@ mod tests {
         }
     }
     fn runtime_view(host: &Host, cx: &mut Cx<Host>) -> El {
-        let kit = rune_theme_opencode::kit(cx.system_dark());
+        let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
         let mut overlays = Vec::new();
         let strip = view(host, cx, kit, &mut overlays);
         let mut root = row().child(strip);

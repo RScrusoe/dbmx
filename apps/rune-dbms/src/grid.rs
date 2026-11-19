@@ -3252,7 +3252,7 @@ mod tests {
         state: &TimestampHeaderState,
         cx: &mut rune::Cx<TimestampHeaderState>,
     ) -> El {
-        let kit = rune_theme_opencode::kit(cx.system_dark());
+        let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
         build_with_header_menu_actions_and_timestamps(
             state,
             &kit,
@@ -3268,7 +3268,7 @@ mod tests {
     }
 
     fn activation_view(state: &CellActivationState, cx: &mut rune::Cx<CellActivationState>) -> El {
-        let kit = rune_theme_opencode::kit(cx.system_dark());
+        let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
         build_with_header_menu_actions(
             state,
             &kit,
@@ -3306,7 +3306,7 @@ mod tests {
     }
 
     fn cell_menu_view(state: &CellMenuState, cx: &mut rune::Cx<CellMenuState>) -> El {
-        let kit = rune_theme_opencode::kit(cx.system_dark());
+        let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
         build_with_cell_menu_actions(
             state,
             &kit,
@@ -4971,7 +4971,7 @@ mod tests {
     #[test]
     fn legacy_grid_plain_header_click_still_sorts() {
         fn legacy_view(state: &CellActivationState, cx: &mut rune::Cx<CellActivationState>) -> El {
-            let kit = rune_theme_opencode::kit(cx.system_dark());
+            let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
             build_with_cell_actions(
                 state,
                 &kit,

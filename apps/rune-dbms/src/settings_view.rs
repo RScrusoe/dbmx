@@ -2,9 +2,9 @@
 //! the host; callbacks only emit bounded typed actions and completions are
 //! accepted by generation so a late load cannot overwrite a newer draft.
 
-use crate::settings::{AppSettings, StartupMode, TimestampDisplayMode};
-use rune::{col, row, text, Cx, El, TextEdit, TextStyle};
-use rune_kit::{Button, ButtonVariant, Kit, Select, SelectAppearance, TextInput};
+use crate::settings::{AppSettings, StartupMode, ThemeMode, TimestampDisplayMode};
+use rune::{col, row, text, Cx, El, TextEdit, TextStyle, Tx};
+use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl, Select, SelectAppearance, TextInput};
 
 #[path = "appearance.rs"]
 pub mod appearance;
@@ -30,6 +30,9 @@ pub struct SettingsViewState {
     pub settings: AppSettings,
     pub connect_timeout: TextEdit,
     pub query_timeout: TextEdit,
+    /// Segmented selection shown in the panel. Only `apply_theme` copies this
+    /// into `settings.theme_mode`, so an unsubmitted pick never recolors the app.
+    pub theme_input: ThemeMode,
     pub timestamp_select_open: bool,
     pub loading: bool,
     pub saving: bool,
@@ -61,6 +64,7 @@ impl Default for SettingsViewState {
             ),
             query_timeout: TextEdit::new(settings.effective_query_timeout_seconds().to_string()),
             settings,
+            theme_input: ThemeMode::DEFAULT,
             timestamp_select_open: false,
             loading: false,
             saving: false,
@@ -198,6 +202,7 @@ impl SettingsViewState {
                     TextEdit::new(settings.effective_connect_timeout_seconds().to_string());
                 self.query_timeout =
                     TextEdit::new(settings.effective_query_timeout_seconds().to_string());
+                self.theme_input = settings.theme_mode;
                 self.settings = settings;
                 self.observed_draft = Some(self.draft_signature());
                 self.autosave_deadline = None;
@@ -277,9 +282,10 @@ impl SettingsViewState {
 
     fn draft_signature(&self) -> String {
         format!(
-            "{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}",
             self.settings.startup_mode.as_str(),
             self.settings.default_timestamp_mode.as_str(),
+            self.settings.theme_mode.as_str(),
             self.connect_timeout.text,
             self.query_timeout.text
         )
@@ -304,6 +310,7 @@ impl SettingsViewState {
                     // Controls can change before the next observation poll.
                     settings.startup_mode = self.settings.startup_mode;
                     settings.default_timestamp_mode = self.settings.default_timestamp_mode;
+                    settings.theme_mode = self.settings.theme_mode;
                     self.settings = settings;
                 }
                 self.message = "Settings saved.".into();
@@ -325,6 +332,13 @@ impl SettingsViewState {
             }
         }
         true
+    }
+
+    /// Commit the segmented selection. The shared theme reads only the applied
+    /// value, so a stored-but-unconfirmed pick cannot recolor the application.
+    pub fn apply_theme(&mut self) -> ThemeMode {
+        self.settings.theme_mode = self.theme_input;
+        self.settings.theme_mode
     }
 
     pub fn accent_intent(&mut self) -> Result<AccentChangeIntent, &'static str> {
@@ -408,6 +422,38 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
         .disabled(state.loading)
         .on_edit(|host: &mut H| &mut host.settings_state_mut().query_timeout)
         .build(kit);
+    let theme_labels = ["System", "Light", "Dark"];
+    let theme_selected = match state.theme_input {
+        ThemeMode::System => 0,
+        ThemeMode::Light => 1,
+        ThemeMode::Dark => 2,
+    };
+    let mut theme_segment = SegmentedControl::new(&theme_labels, Some(theme_selected))
+        .label("Appearance")
+        .fit();
+    if state.loading || state.saving {
+        for i in 0..theme_labels.len() {
+            theme_segment = theme_segment.segment_state(i, rune_kit::State::Disabled);
+        }
+    }
+    let theme_segment = theme_segment
+        .on_pick(|host: &mut H, index: usize, _: &mut Tx| {
+            host.settings_state_mut().theme_input = match index {
+                1 => ThemeMode::Light,
+                2 => ThemeMode::Dark,
+                _ => ThemeMode::System,
+            };
+        })
+        .build(kit)
+        .key("theme-mode-segmented");
+    let theme_apply = Button::new("Apply theme")
+        .variant(ButtonVariant::Neutral)
+        .disabled(state.loading || state.saving)
+        .on_press(|host: &mut H| {
+            host.settings_state_mut().apply_theme();
+        })
+        .build(kit)
+        .key("theme-mode-apply");
     let accent_input = TextInput::new(&state.accent_input)
         .label("Accent color hex")
         .placeholder("#0A7082")
@@ -673,11 +719,18 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
         .child(accent_swatches)
         .child(accent_status)
         .child(
-            text("Datetime display")
-                .role("heading")
-                .level(2)
-                .font(TextStyle::new(15.0, 620.0))
-                .color(t.text_base),
+            row()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text("Datetime display")
+                        .role("heading")
+                        .level(2)
+                        .font(TextStyle::new(15.0, 620.0))
+                        .color(t.text_base),
+                )
+                .child(theme_segment)
+                .child(theme_apply),
         )
         .child(row().gap(10.0).center_y().child(timestamp))
         .child(
@@ -756,7 +809,7 @@ mod tests {
         }
     }
     fn runtime_view(host: &Host, cx: &mut Cx<Host>) -> El {
-        let base = rune_theme_opencode::kit(cx.system_dark());
+        let base = appearance::base_kit_for_cx(cx);
         let kit = appearance::kit_with_accent(&base, host.state.accent_applied.as_deref());
         let mut layer = Vec::new();
         view(host, cx, &kit, &mut layer)
@@ -850,6 +903,50 @@ mod tests {
         assert_eq!(state.reset_accent(), AccentChangeIntent::Reset);
         assert_eq!(state.accent_applied, None);
     }
+    #[test]
+    fn theme_selection_does_not_apply_until_confirmed() {
+        let mut state = SettingsViewState::default();
+        assert_eq!(state.settings.theme_mode, ThemeMode::System);
+        state.theme_input = ThemeMode::Dark;
+        assert_eq!(
+            state.settings.theme_mode,
+            ThemeMode::System,
+            "an unsubmitted segmented selection must not recolor the app"
+        );
+        assert_eq!(state.apply_theme(), ThemeMode::Dark);
+        assert_eq!(state.settings.theme_mode, ThemeMode::Dark);
+    }
+
+    #[test]
+    fn mounted_theme_segment_only_recolor_after_apply() {
+        let mut runtime = Runtime::new(
+            Host::default(),
+            runtime_view,
+            (900.0, 1400.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let dark = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "radio" && e.label.as_deref() == Some("Dark"))
+            .expect("Dark theme segment mounted")
+            .rect;
+        let (x, y) = (dark[0] + dark[2] / 2.0, dark[1] + dark[3] / 2.0);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.state.theme_input, ThemeMode::Dark);
+        assert_eq!(
+            runtime.state.state.settings.theme_mode,
+            ThemeMode::System,
+            "picking a segment alone must not change the applied theme"
+        );
+
+        click(&mut runtime, "theme-mode-apply");
+        assert_eq!(runtime.state.state.settings.theme_mode, ThemeMode::Dark);
+    }
+
     #[test]
     fn invalid_timeout_does_not_emit_save_action() {
         let mut s = SettingsViewState::default();

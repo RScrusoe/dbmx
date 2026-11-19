@@ -25,8 +25,8 @@ use my_dbms_connectors::{
     },
     foreign_key_target as connector_foreign_key_target, preview_cell_update_sql,
     preview_row_delete_sql, render_page_sql, ColumnDescription, ConnectorError, DatabaseExplorer,
-    ForeignKeyDescription, MySqlExplorer, TableCellValue, TableIndexDescription, TableOverview,
-    TablePage, TableStats, MAX_LIST_RESULTS, MAX_QUERY_CONTINUATION_ROWS,
+    ForeignKeyDescription, KeysetBrowsePage, MySqlExplorer, TableCellValue, TableIndexDescription,
+    TableOverview, TablePage, TableStats, MAX_LIST_RESULTS, MAX_QUERY_CONTINUATION_ROWS,
 };
 use my_dbms_domain::{
     AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, ConnectionEngine,
@@ -52,7 +52,10 @@ mod profile_explorer;
 mod query_continuation;
 
 pub use explain::{build_explain_sql, plan_from_page};
-pub use my_dbms_connectors::{query_is_read_only, ExplainPlan, ExplainPlanNode, MAX_EXPLAIN_NODES};
+pub use my_dbms_connectors::{
+    query_is_read_only, write_touched_tables, ExplainPlan, ExplainPlanNode, MysqlCancelOutcome,
+    MAX_EXPLAIN_NODES,
+};
 pub use preferences::{valid_color_tag, ColorTagRecord, PinnedTableRecord, SavedSnippetRecord};
 pub use query_continuation::{
     QueryContinuationGuard, QueryContinuationStart, QueryContinuationStore,
@@ -580,6 +583,16 @@ pub struct TablePageRecord {
     /// The sort actually applied: explicit, `default_sort` fallback, a
     /// detected heuristic timestamp sort, or `None`.
     pub effective_sort: Option<TableSortInput>,
+}
+
+/// A keyset-continuable grid page. Rust-only: the native app's exported page
+/// record is intentionally unchanged. A future app seam should add
+/// `next_primary_key` to `TablePageRecord` and `after_primary_key` to
+/// `TableBrowseInput`, then route through the keyset entry points here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeysetBrowsePageRecord {
+    pub page: TablePageRecord,
+    pub next_primary_key: Option<Vec<PrimaryKeyValueInput>>,
 }
 
 /// The last successful browse state for one table in one UI tab.
@@ -1186,6 +1199,12 @@ struct BufferedUsageEvent {
 
 struct TableSessionEntry {
     input: TableBrowseInput,
+    /// Request continuation cursor. Together with `input` it is the effective
+    /// cache key: two pages of the same table at different keyset positions
+    /// must not share a retained snapshot. `None` for ordinary OFFSET pages.
+    cursor: Option<Vec<PrimaryKeyValueInput>>,
+    /// Cursor the retained page hands back so a restored page can continue.
+    next_primary_key: Option<Vec<PrimaryKeyValueInput>>,
     page: Arc<TablePageRecord>,
     byte_count: usize,
     last_used: u64,
@@ -1204,13 +1223,26 @@ impl TableSessionCache {
         key: &TableSessionKey,
         input: &TableBrowseInput,
     ) -> Option<Arc<TablePageRecord>> {
+        self.matching_page_with_cursor(key, input, None)
+            .map(|(page, _)| page)
+    }
+
+    /// Cursor-aware hit path for Rust-only keyset callers. The cursor is part
+    /// of the identity, so returning to a visited keyset page reuses its
+    /// retained snapshot while a different cursor is a miss.
+    fn matching_page_with_cursor(
+        &mut self,
+        key: &TableSessionKey,
+        input: &TableBrowseInput,
+        cursor: Option<&[PrimaryKeyValueInput]>,
+    ) -> Option<(Arc<TablePageRecord>, Option<Vec<PrimaryKeyValueInput>>)> {
         let usage = self.next_usage();
         let entry = self.entries.get_mut(key)?;
-        if entry.input != *input {
+        if entry.input != *input || entry.cursor.as_deref() != cursor {
             return None;
         }
         entry.last_used = usage;
-        Some(Arc::clone(&entry.page))
+        Some((Arc::clone(&entry.page), entry.next_primary_key.clone()))
     }
 
     /// Refreshes recency and hands back the shared page so the caller can
@@ -1237,8 +1269,18 @@ impl TableSessionCache {
     /// Returns the stored page's schema generation only when the request is
     /// byte-identical, mirroring `matching_page`'s hit rule without cloning.
     fn probe(&self, key: &TableSessionKey, input: &TableBrowseInput) -> Option<u64> {
+        self.probe_with_cursor(key, input, None)
+    }
+
+    /// Generation probe matching `matching_page_with_cursor`'s hit rule.
+    fn probe_with_cursor(
+        &self,
+        key: &TableSessionKey,
+        input: &TableBrowseInput,
+        cursor: Option<&[PrimaryKeyValueInput]>,
+    ) -> Option<u64> {
         let entry = self.entries.get(key)?;
-        if entry.input != *input {
+        if entry.input != *input || entry.cursor.as_deref() != cursor {
             return None;
         }
         Some(entry.page.schema_generation)
@@ -1257,8 +1299,24 @@ impl TableSessionCache {
         input: TableBrowseInput,
         page: Arc<TablePageRecord>,
     ) -> usize {
+        self.insert_with_cursor(key, input, None, None, page)
+    }
+
+    /// Inserts a page together with the request cursor that produced it and
+    /// the cursor to continue past it. Both remain part of the retained entry
+    /// so hit detection and byte accounting stay correct.
+    fn insert_with_cursor(
+        &mut self,
+        key: TableSessionKey,
+        input: TableBrowseInput,
+        cursor: Option<Vec<PrimaryKeyValueInput>>,
+        next_primary_key: Option<Vec<PrimaryKeyValueInput>>,
+        page: Arc<TablePageRecord>,
+    ) -> usize {
         self.remove(&key);
-        let byte_count = estimate_table_session_bytes(&key, &input, &page);
+        let byte_count = estimate_table_session_bytes(&key, &input, &page).saturating_add(
+            estimate_continuation_bytes(cursor.as_deref(), next_primary_key.as_deref()),
+        );
         if byte_count > TABLE_SESSION_CACHE_MAX_BYTES {
             return 0;
         }
@@ -1280,6 +1338,8 @@ impl TableSessionCache {
             key,
             TableSessionEntry {
                 input,
+                cursor,
+                next_primary_key,
                 page,
                 byte_count,
                 last_used,
@@ -1313,6 +1373,25 @@ impl TableSessionCache {
             .keys()
             .filter(|key| {
                 key.profile_id == profile_id && key.database == database && key.table == table
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in keys {
+            self.remove(&key);
+        }
+    }
+
+    /// Drops retained snapshots for named tables in one database. Used after a
+    /// successful write whose statement certainly names a single table, so
+    /// unrelated open grids keep their snapshots and filters.
+    fn remove_tables(&mut self, profile_id: &str, database: &str, tables: &[String]) {
+        let keys = self
+            .entries
+            .keys()
+            .filter(|key| {
+                key.profile_id == profile_id
+                    && key.database == database
+                    && tables.iter().any(|table| table == &key.table)
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -1421,6 +1500,25 @@ fn estimate_table_session_bytes(
         bytes = bytes.saturating_add(string_bytes(&sort.column));
     }
     bytes
+}
+
+/// Extra bytes retained for a keyset continuation cursor and the cursor a
+/// cached page hands back. Kept separate from `estimate_table_session_bytes`
+/// so ordinary OFFSET sessions account for exactly what they did before.
+fn estimate_continuation_bytes(
+    cursor: Option<&[PrimaryKeyValueInput]>,
+    next_primary_key: Option<&[PrimaryKeyValueInput]>,
+) -> usize {
+    let measure = |values: Option<&[PrimaryKeyValueInput]>| -> usize {
+        values.map_or(0, |values| {
+            values.iter().fold(64, |bytes, value| {
+                bytes
+                    .saturating_add(value.column.len().saturating_add(32))
+                    .saturating_add(value.value.len().saturating_add(32))
+            })
+        })
+    };
+    measure(cursor).saturating_add(measure(next_primary_key))
 }
 
 #[uniffi::export]
@@ -2428,7 +2526,7 @@ impl ExplorerEngine {
         } else {
             None
         };
-        let may_write = my_dbms_connectors::query_may_write(&input.sql);
+        let invalidation = plan_write_invalidation(&input.sql);
         let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(&profile_id)?;
         let request = QueryRequest {
             sql: input.sql,
@@ -2441,8 +2539,14 @@ impl ExplorerEngine {
                 .map(|page| table_page_record(page, pool_reused, connection_ms))
                 .map_err(|error| map_query_error(&error))
         })?;
-        if may_write {
-            self.invalidate_database_scope(&profile_id, &database)?;
+        match invalidation {
+            WriteInvalidation::NotAWrite => {}
+            WriteInvalidation::Tables(tables) => {
+                self.invalidate_write_tables(&profile_id, &database, &tables)?;
+            }
+            WriteInvalidation::WholeDatabase => {
+                self.invalidate_database_scope(&profile_id, &database)?;
+            }
         }
         let observed = now_unix_seconds();
         let mut event = UsageEvent::minimal(observed, UsageEventKind::QueryRun);
@@ -3186,7 +3290,8 @@ impl ExplorerEngine {
         } else {
             None
         };
-        let may_write = my_dbms_connectors::query_may_write(&input.sql);
+        let invalidation = plan_write_invalidation(&input.sql);
+        let may_write = !matches!(invalidation, WriteInvalidation::NotAWrite);
         let display_row_limit = input.row_limit;
         let fetch_cap = if may_write {
             display_row_limit
@@ -3204,8 +3309,14 @@ impl ExplorerEngine {
                 .await
                 .map_err(|error| map_query_error(&error))
         })?;
-        if may_write {
-            self.invalidate_database_scope(&profile_id, &database)?;
+        match invalidation {
+            WriteInvalidation::NotAWrite => {}
+            WriteInvalidation::Tables(tables) => {
+                self.invalidate_write_tables(&profile_id, &database, &tables)?;
+            }
+            WriteInvalidation::WholeDatabase => {
+                self.invalidate_database_scope(&profile_id, &database)?;
+            }
         }
         let observed = now_unix_seconds();
         let mut event = UsageEvent::minimal(observed, UsageEventKind::QueryRun);
@@ -3274,6 +3385,123 @@ impl ExplorerEngine {
                 .map_err(|error| map_query_error(&error))
         })?;
         explain::plan_from_page(&page, analyze)
+    }
+}
+
+/// Rust-only connection lifecycle and server-side cancellation entry points.
+/// Intentionally outside every `#[uniffi::export] impl`: the Swift ABI is
+/// unchanged and only explicit user actions in the Rune app call these.
+impl ExplorerEngine {
+    /// Explicit Reconnect: drops this profile's cached pool and rebuilds it
+    /// from the profile as currently saved.
+    ///
+    /// The epoch is bumped while the store lock is held, so a pool build whose
+    /// configuration was read before this action can never publish afterwards:
+    /// the existing pool generation fence rejects it. The rebuild re-reads the
+    /// saved profile, including its access mode, so a reconnect can never widen
+    /// a read-only profile. Reconnect opens a connection eagerly; on failure no
+    /// pool is retained and the next ordinary operation rebuilds from config.
+    ///
+    /// # Errors
+    ///
+    /// Returns a profile or connection error when the profile cannot be read
+    /// or no connection can be re-established.
+    pub fn reconnect_profile(&self, profile_id: String) -> Result<(), ExplorerError> {
+        validate_profile_id(&profile_id)?;
+        {
+            let _store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+            self.pool_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        self.explorers
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?
+            .remove(&profile_id);
+        self.explorer_for_profile(&profile_id)?;
+        Ok(())
+    }
+
+    /// Returns the server connection id captured from the most recent ad-hoc
+    /// query on a `MySQL` profile, for use with [`Self::cancel_mysql_query`].
+    ///
+    /// The id is captured on the exact pooled connection that ran the query,
+    /// before the statement executes, so it is valid for cancelling the single
+    /// in-flight query the UI lets the user stop. It is a process-lifetime,
+    /// per-profile snapshot: `None` is returned (as `InvalidQuery`) until an
+    /// ad-hoc query has actually run, concurrent queries overwrite it
+    /// last-write-wins, and it can be stale once the query finishes. The id is
+    /// never placed in an exported query record, so the Swift ABI is unchanged.
+    ///
+    /// This call has no side effects: it neither opens a pool nor refetches the
+    /// catalog. It reads the saved profile only to reject D1 profiles and
+    /// unknown profiles before consulting the in-memory pool memo.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidQuery` for a D1 profile, an unknown profile, or a MySQL
+    /// profile whose ad-hoc query id has not been captured yet.
+    pub fn mysql_connection_id(&self, profile_id: String) -> Result<u64, ExplorerError> {
+        validate_profile_id(&profile_id)?;
+        if !matches!(self.profile_target(&profile_id)?, ProfileTarget::MySql(_)) {
+            return Err(ExplorerError::InvalidQuery);
+        }
+        let epoch = self.pool_epoch.load(Ordering::Acquire);
+        let captured = self
+            .explorers
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?
+            .get(&profile_id, epoch)
+            .and_then(|explorer| explorer.last_mysql_query_connection_id());
+        captured.ok_or(ExplorerError::InvalidQuery)
+    }
+
+    /// Cancels one tracked `MySQL` query with a server-side `KILL QUERY` on a
+    /// separate short-lived connection built from the profile's exact config.
+    ///
+    /// The caller must supply the bounded server connection id of the running
+    /// query. This is never automatic: the Rune app decides when to expose the
+    /// action, and hides it after [`MysqlCancelOutcome::PermissionDenied`].
+    /// The existing client-side timeout and Esc-cancel remain in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidQuery` for an out-of-range connection id or a non-MySQL
+    /// profile, and a connection/operation error when the command cannot run.
+    pub fn cancel_mysql_query(
+        &self,
+        profile_id: String,
+        connection_id: u64,
+    ) -> Result<MysqlCancelOutcome, ExplorerError> {
+        validate_profile_id(&profile_id)?;
+        let target = self.profile_target(&profile_id)?;
+        let config = match target {
+            ProfileTarget::MySql(config) => config,
+            ProfileTarget::D1 { .. } => return Err(ExplorerError::InvalidQuery),
+        };
+        self.runtime
+            .block_on(my_dbms_connectors::cancel_mysql_query(
+                &config,
+                connection_id,
+            ))
+            .map_err(|error| map_query_error(&error))
+    }
+}
+
+/// How one successful ad-hoc statement invalidates browse state. Kept as a
+/// pure decision so the conservative fallback is unit-testable without a DB.
+#[derive(Debug, Eq, PartialEq)]
+enum WriteInvalidation {
+    NotAWrite,
+    Tables(Vec<String>),
+    WholeDatabase,
+}
+
+fn plan_write_invalidation(sql: &str) -> WriteInvalidation {
+    if !my_dbms_connectors::query_may_write(sql) {
+        return WriteInvalidation::NotAWrite;
+    }
+    match my_dbms_connectors::write_touched_tables(sql) {
+        Some(tables) => WriteInvalidation::Tables(tables),
+        None => WriteInvalidation::WholeDatabase,
     }
 }
 
@@ -3349,6 +3577,228 @@ impl ExplorerEngine {
                 .map(|page| table_page_record(page, pool_reused, connection_ms))
                 .map_err(|error| map_connector_error(&error))
         })
+    }
+
+    /// Rust-only keyset fetch. Mirrors [`Self::fetch_browse_page`] — including
+    /// the stale-schema / dead-pool retry — with the continuation cursor passed
+    /// through to the connector.
+    fn fetch_keyset_browse_page(
+        &self,
+        profile_id: &str,
+        database: &str,
+        table: &str,
+        input: TableBrowseInput,
+        cursor: Option<Vec<PrimaryKeyValueInput>>,
+    ) -> Result<KeysetBrowsePageRecord, ExplorerError> {
+        let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(profile_id)?;
+        let columns = self.columns_for_table(profile_id, database, table, &explorer)?;
+        let request = browse_request(input.clone());
+        let domain_cursor = keyset_domain_cursor(cursor.as_deref());
+        let first = self.runtime.block_on(async {
+            explorer
+                .fetch_keyset_page_with_columns(
+                    database,
+                    table,
+                    columns.as_slice(),
+                    &request,
+                    domain_cursor.as_deref(),
+                )
+                .await
+        });
+        match first {
+            Ok(page) => Ok(keyset_browse_page_record(page, pool_reused, connection_ms)),
+            Err(error) if is_retryable_browse_error(&error) => self
+                .fetch_keyset_browse_page_with_fresh_state(
+                    profile_id, database, table, input, cursor,
+                ),
+            Err(error) => Err(map_connector_error(&error)),
+        }
+    }
+
+    /// Retry counterpart of [`Self::fetch_keyset_browse_page`].
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_keyset_browse_page_with_fresh_state(
+        &self,
+        profile_id: &str,
+        database: &str,
+        table: &str,
+        input: TableBrowseInput,
+        cursor: Option<Vec<PrimaryKeyValueInput>>,
+    ) -> Result<KeysetBrowsePageRecord, ExplorerError> {
+        if let Ok(mut explorers) = self.explorers.lock() {
+            explorers.remove(profile_id);
+        }
+        let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(profile_id)?;
+        let columns: Vec<ColumnDescription> = self
+            .runtime
+            .block_on(async { explorer.describe_table(database, table).await })
+            .map_err(|error| map_connector_error(&error))?;
+        self.write_cached_schema(profile_id, database, table, &columns, None, &[])?;
+        let key = (profile_id.to_owned(), database.to_owned(), table.to_owned());
+        let columns = Arc::new(columns);
+        self.remember_columns(key, Arc::clone(&columns))?;
+        let request = browse_request(input);
+        let domain_cursor = keyset_domain_cursor(cursor.as_deref());
+        self.runtime.block_on(async {
+            explorer
+                .fetch_keyset_page_with_columns(
+                    database,
+                    table,
+                    columns.as_slice(),
+                    &request,
+                    domain_cursor.as_deref(),
+                )
+                .await
+                .map(|page| keyset_browse_page_record(page, pool_reused, connection_ms))
+                .map_err(|error| map_connector_error(&error))
+        })
+    }
+
+    /// Rust-only keyset browse inside the same tab-scoped process cache as
+    /// [`Self::browse_page_in_session`]. The continuation cursor is part of the
+    /// cache identity and the 128 MiB byte accounting; schema generation
+    /// fencing and refresh bypass behave identically to the exported path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an engine error for an invalid session id, a poisoned cache
+    /// lock, a missing profile, or a connector fetch/timeout failure.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn browse_keyset_page_in_session(
+        &self,
+        session_id: String,
+        profile_id: String,
+        database: String,
+        table: String,
+        input: TableBrowseInput,
+        cursor: Option<Vec<PrimaryKeyValueInput>>,
+        refresh: bool,
+        known_schema_generation: Option<u64>,
+    ) -> Result<KeysetBrowsePageRecord, ExplorerError> {
+        validate_session_id(&session_id)?;
+        let key = TableSessionKey {
+            session_id,
+            profile_id: profile_id.clone(),
+            database: database.clone(),
+            table: table.clone(),
+        };
+        if !refresh {
+            let cache_started = Instant::now();
+            let hit = self
+                .table_sessions
+                .lock()
+                .map_err(|_| ExplorerError::Initialization)?
+                .matching_page_with_cursor(&key, &input, cursor.as_deref());
+            if let Some((page, next_primary_key)) = hit {
+                tracing::debug!(
+                    event = "table_page_cache",
+                    phase = "end",
+                    outcome = "hit",
+                    keyset = true,
+                    elapsed_us = elapsed_us(cache_started)
+                );
+                self.diagnostics.record_signal(
+                    "table_page_cache",
+                    Some(&database),
+                    Some(&table),
+                    ConnectorDiagnosticOutcome::Success,
+                    ConnectorDiagnosticDetails {
+                        cache_state: Some(ConnectorDiagnosticCacheState::Hit),
+                        rows: Some(u64::from(page.row_count)),
+                        columns: Some(u64::from(page.column_count)),
+                        ..ConnectorDiagnosticDetails::default()
+                    },
+                );
+                self.buffer_usage(Self::browse_usage_event(
+                    &profile_id,
+                    &database,
+                    &table,
+                    &input,
+                    false,
+                    true,
+                    page.effective_sort.as_ref(),
+                    None,
+                    Some(elapsed_ms_u64(cache_started)),
+                ));
+                return Ok(KeysetBrowsePageRecord {
+                    page: shared_page_for_known_schema(page, known_schema_generation),
+                    next_primary_key,
+                });
+            }
+            self.diagnostics.record_signal(
+                "table_page_cache",
+                Some(&database),
+                Some(&table),
+                ConnectorDiagnosticOutcome::Success,
+                ConnectorDiagnosticDetails {
+                    cache_state: Some(ConnectorDiagnosticCacheState::Miss),
+                    ..ConnectorDiagnosticDetails::default()
+                },
+            );
+        }
+
+        let started = Instant::now();
+        tracing::info!(event = "table_page_keyset", phase = "start");
+        let prior = self
+            .table_sessions
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?
+            .prior_input(&key);
+        let fetched = self.fetch_keyset_browse_page(
+            &profile_id,
+            &database,
+            &table,
+            input.clone(),
+            cursor.clone(),
+        );
+        let result = fetched.and_then(|record| {
+            let next_primary_key = record.next_primary_key.clone();
+            let shared = Arc::new(record.page);
+            let evictions = self
+                .table_sessions
+                .lock()
+                .map_err(|_| ExplorerError::Initialization)?
+                .insert_with_cursor(
+                    key.clone(),
+                    input.clone(),
+                    cursor.clone(),
+                    next_primary_key.clone(),
+                    Arc::clone(&shared),
+                );
+            self.record_browse_miss(
+                &profile_id,
+                &database,
+                &table,
+                &input,
+                refresh,
+                prior.as_ref(),
+                &shared,
+                elapsed_ms_u64(started),
+            );
+            if evictions > 0 {
+                self.diagnostics.record_signal(
+                    "table_page_cache",
+                    Some(&database),
+                    Some(&table),
+                    ConnectorDiagnosticOutcome::Success,
+                    ConnectorDiagnosticDetails {
+                        cache_state: Some(ConnectorDiagnosticCacheState::Eviction),
+                        ..ConnectorDiagnosticDetails::default()
+                    },
+                );
+            }
+            Ok(KeysetBrowsePageRecord {
+                page: shared_page_for_known_schema(shared, known_schema_generation),
+                next_primary_key,
+            })
+        });
+        tracing::debug!(
+            event = "table_page_keyset",
+            phase = "end",
+            outcome = if result.is_ok() { "success" } else { "error" },
+            elapsed_us = elapsed_us(started)
+        );
+        result
     }
 
     fn explorer_for_profile(
@@ -4052,6 +4502,24 @@ impl ExplorerEngine {
             .table_schema_cache()
             .invalidate_database(&ConnectionProfileId::new(profile_id), database)
             .map_err(|_| ExplorerError::Persistence)
+    }
+
+    /// Drops only the retained table sessions for a certainly named single
+    /// table after a successful DML write. Column metadata and the table
+    /// catalog are untouched because single-table DML cannot change them, so
+    /// unrelated grids and their filters survive unchanged. Called only when
+    /// [`write_touched_tables`] proved the statement's single target.
+    fn invalidate_write_tables(
+        &self,
+        profile_id: &str,
+        database: &str,
+        tables: &[String],
+    ) -> Result<(), ExplorerError> {
+        self.table_sessions
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?
+            .remove_tables(profile_id, database, tables);
+        Ok(())
     }
 
     /// Drops every cached artifact a write statement may have stale-dated for
@@ -5163,6 +5631,39 @@ fn unsigned_from_wire_bits(wire: i64) -> u64 {
     u64::from_be_bytes(wire.to_be_bytes())
 }
 
+/// Converts the Rust-only wire cursor into the connector's cursor type.
+fn keyset_domain_cursor(cursor: Option<&[PrimaryKeyValueInput]>) -> Option<Vec<PrimaryKeyValue>> {
+    cursor.map(|values| {
+        values
+            .iter()
+            .map(|value| PrimaryKeyValue {
+                column: value.column.clone(),
+                value: value.value.clone(),
+            })
+            .collect()
+    })
+}
+
+/// Lowers a connector keyset page to the Rust-only FFI record.
+fn keyset_browse_page_record(
+    page: KeysetBrowsePage,
+    pool_reused: bool,
+    connection_ms: u64,
+) -> KeysetBrowsePageRecord {
+    KeysetBrowsePageRecord {
+        page: table_page_record(page.page, pool_reused, connection_ms),
+        next_primary_key: page.next_primary_key.map(|values| {
+            values
+                .into_iter()
+                .map(|value| PrimaryKeyValueInput {
+                    column: value.column,
+                    value: value.value,
+                })
+                .collect()
+        }),
+    }
+}
+
 fn table_page_record(page: TablePage, pool_reused: bool, connection_ms: u64) -> TablePageRecord {
     let started = Instant::now();
     let row_count = u32::try_from(page.rows.len()).unwrap_or(u32::MAX);
@@ -5895,20 +6396,21 @@ mod tests {
     use super::{
         browse_page_size_value, browse_request, cell_read_request, cell_update_request,
         column_chunks, column_record, diagnostics_snapshot_record, engine_health_for_version,
-        estimate_table_session_bytes, explorer_error_kind, filter_database_catalog,
-        filter_summary_json, offset_bucket, page_for_known_schema, profile_from_input,
-        profile_record, sanitize_usage_event, table_filter_operator, table_overview_record,
-        table_page_record, table_schema_generation, table_sort_from_input, test_draft_connection,
-        truncate_to, usage_transition_kinds, validate_app_setting, validate_database_name,
-        validate_profile_id, validate_session_id, BrowsePageSize, BufferedUsageEvent,
-        CachedDatabaseCatalog, CachedTableCatalog, CellReadInput, CellUpdateInput, ColumnChunk,
-        ColumnDescription, ColumnKind, ConnectionProfileInput, ConnectorError, EngineHealth,
-        EngineHealthError, EngineStatus, ExplorerEngine, ExplorerError, ForeignKeyDescription,
-        PoolMemo, PrimaryKeyValueInput, ProfileAccessMode, ProfileEngine, ProfileTarget,
-        ProfileTlsMode, QueryInput, RecentQuickConnectRecord, RecentVisitedTableRecord,
-        RowDeleteInput, RowDeleteRowInput, TableBrowseInput, TableBrowsePreferenceRecord,
-        TableColumnRecord, TableFilterInput, TableFilterOperator, TablePageRecord,
-        TableSessionCache, TableSessionKey, TableSortDirection, TableSortInput, UsageEventKind,
+        estimate_continuation_bytes, estimate_table_session_bytes, explorer_error_kind,
+        filter_database_catalog, filter_summary_json, offset_bucket, page_for_known_schema,
+        plan_write_invalidation, profile_from_input, profile_record, sanitize_usage_event,
+        table_filter_operator, table_overview_record, table_page_record, table_schema_generation,
+        table_sort_from_input, test_draft_connection, truncate_to, usage_transition_kinds,
+        validate_app_setting, validate_database_name, validate_profile_id, validate_session_id,
+        BrowsePageSize, BufferedUsageEvent, CachedDatabaseCatalog, CachedTableCatalog,
+        CellReadInput, CellUpdateInput, ColumnChunk, ColumnDescription, ColumnKind,
+        ConnectionProfileInput, ConnectorError, EngineHealth, EngineHealthError, EngineStatus,
+        ExplorerEngine, ExplorerError, ForeignKeyDescription, PoolMemo, PrimaryKeyValueInput,
+        ProfileAccessMode, ProfileEngine, ProfileTarget, ProfileTlsMode, QueryInput,
+        RecentQuickConnectRecord, RecentVisitedTableRecord, RowDeleteInput, RowDeleteRowInput,
+        TableBrowseInput, TableBrowsePreferenceRecord, TableColumnRecord, TableFilterInput,
+        TableFilterOperator, TablePageRecord, TableSessionCache, TableSessionKey,
+        TableSortDirection, TableSortInput, UsageEventKind, WriteInvalidation,
         MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES, MAX_USAGE_BUFFER_EVENTS,
         SCHEMA_MEMO_MAX_ENTRIES, TABLE_CATALOG_MEMO_MAX_ENTRIES, TABLE_SESSION_CACHE_MAX_BYTES,
     };
@@ -9085,6 +9587,245 @@ mod tests {
     }
 
     #[test]
+    fn remove_tables_clears_only_named_tables_across_sessions() {
+        let mut cache = TableSessionCache::default();
+        let orders_a = session_key_parts("tab-a", "p1", "tenant_a", "orders");
+        let orders_b = session_key_parts("tab-b", "p1", "tenant_a", "orders");
+        let customers = session_key_parts("tab-c", "p1", "tenant_a", "customers");
+        let other_database = session_key_parts("tab-d", "p1", "tenant_b", "orders");
+        let other_profile = session_key_parts("tab-e", "p2", "tenant_a", "orders");
+        let input = bare_browse_input(0);
+        for (generation, key) in [
+            (1_u64, &orders_a),
+            (2, &orders_b),
+            (3, &customers),
+            (4, &other_database),
+            (5, &other_profile),
+        ] {
+            cache.insert(key.clone(), input.clone(), Arc::new(tiny_page(generation)));
+        }
+
+        cache.remove_tables("p1", "tenant_a", &["orders".to_owned()]);
+
+        assert_eq!(cache.probe(&orders_a, &input), None);
+        assert_eq!(cache.probe(&orders_b, &input), None);
+        for (generation, key) in [(3, &customers), (4, &other_database), (5, &other_profile)] {
+            assert_eq!(cache.probe(key, &input), Some(generation));
+        }
+
+        cache.remove_tables("p1", "tenant_a", &["customers".to_owned()]);
+        assert_eq!(cache.probe(&customers, &input), None);
+        assert_eq!(cache.probe(&other_database, &input), Some(4));
+    }
+
+    #[test]
+    fn write_invalidation_only_narrows_for_certain_single_table_dml() {
+        for sql in [
+            "SELECT * FROM orders",
+            "UPDATE orders SET note = 'x'; DROP TABLE customers",
+            ";;;",
+        ] {
+            assert_eq!(
+                plan_write_invalidation(sql),
+                WriteInvalidation::NotAWrite,
+                "{sql}"
+            );
+        }
+        for (sql, table) in [
+            ("UPDATE orders SET note = 'x'", "orders"),
+            ("INSERT INTO customers (id) VALUES (1)", "customers"),
+            ("DELETE FROM orders WHERE id = 1", "orders"),
+        ] {
+            assert_eq!(
+                plan_write_invalidation(sql),
+                WriteInvalidation::Tables(vec![table.to_owned()]),
+                "{sql}"
+            );
+        }
+        // A wrong single-table guess here would retain a stale grid, so every
+        // uncertain shape must keep the whole-database invalidation path.
+        for sql in [
+            "ALTER TABLE orders ADD COLUMN c INT",
+            "CREATE TABLE orders (id INT)",
+            "UPDATE orders JOIN customers SET orders.note = 'x'",
+            "DELETE t1 FROM orders t1 JOIN customers t2",
+            "WITH c AS (SELECT 1) DELETE FROM orders",
+            "UPDATE db.orders SET note = 'x'",
+            "EXPLAIN ANALYZE UPDATE orders SET note = 'x'",
+        ] {
+            assert_eq!(
+                plan_write_invalidation(sql),
+                WriteInvalidation::WholeDatabase,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn reconnect_profile_bumps_epoch_drops_pool_and_rebuilds() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let profile = engine
+            .save_profile(d1_input(Some("shop1")))
+            .expect("d1 profile saves");
+        engine
+            .explorer_for_profile(&profile.id)
+            .expect("d1 explorer builds without network");
+        let before = engine.pool_epoch.load(Ordering::Acquire);
+
+        engine
+            .reconnect_profile(profile.id.clone())
+            .expect("reconnect rebuilds the current profile");
+
+        assert_eq!(engine.pool_epoch.load(Ordering::Acquire), before + 1);
+        let epoch = engine.pool_epoch.load(Ordering::Acquire);
+        assert!(engine
+            .explorers
+            .lock()
+            .expect("pool lock")
+            .get(&profile.id, epoch)
+            .is_some());
+    }
+
+    #[test]
+    fn failed_reconnect_bumps_epoch_and_leaves_no_cached_pool() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let profile = engine
+            .save_profile(d1_input(Some("shop1")))
+            .expect("d1 profile saves");
+        engine
+            .explorer_for_profile(&profile.id)
+            .expect("d1 explorer builds without network");
+        let epoch = engine.pool_epoch.load(Ordering::Acquire);
+        let explorer = engine
+            .explorers
+            .lock()
+            .expect("pool lock")
+            .get(&profile.id, epoch)
+            .expect("pool is cached");
+        engine.explorers.lock().expect("pool lock").publish(
+            "missing".to_owned(),
+            explorer,
+            epoch,
+            epoch,
+        );
+
+        let error = engine
+            .reconnect_profile("missing".to_owned())
+            .expect_err("unknown profile cannot reconnect");
+        assert!(matches!(error, ExplorerError::ProfileNotFound));
+        let new_epoch = engine.pool_epoch.load(Ordering::Acquire);
+        assert_eq!(new_epoch, epoch + 1);
+        assert!(engine
+            .explorers
+            .lock()
+            .expect("pool lock")
+            .get("missing", new_epoch)
+            .is_none());
+    }
+
+    #[test]
+    fn cancel_mysql_query_rejects_out_of_range_ids_and_non_mysql_profiles() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let mysql = engine.save_profile(input("")).expect("mysql profile saves");
+        for id in [0_u64, u64::from(u32::MAX) + 1, u64::MAX] {
+            assert!(
+                matches!(
+                    engine.cancel_mysql_query(mysql.id.clone(), id),
+                    Err(ExplorerError::InvalidQuery)
+                ),
+                "id {id} must be rejected before any connection is opened"
+            );
+        }
+        let d1 = engine
+            .save_profile(d1_input(Some("shop1")))
+            .expect("d1 profile saves");
+        assert!(matches!(
+            engine.cancel_mysql_query(d1.id, 42),
+            Err(ExplorerError::InvalidQuery)
+        ));
+    }
+
+    #[test]
+    fn mysql_connection_id_rejects_d1_profiles() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let d1 = engine
+            .save_profile(d1_input(Some("shop1")))
+            .expect("d1 profile saves");
+        engine
+            .explorer_for_profile(&d1.id)
+            .expect("d1 explorer builds without network");
+        assert!(matches!(
+            engine.mysql_connection_id(d1.id),
+            Err(ExplorerError::InvalidQuery)
+        ));
+    }
+
+    #[test]
+    fn mysql_connection_id_requires_a_prior_query_and_opens_no_pool() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let mysql = engine.save_profile(input("")).expect("mysql profile saves");
+
+        // No ad-hoc query has run, so there is no captured id. The call must
+        // reject without trying to open a pool (the test host has no MySQL).
+        assert!(matches!(
+            engine.mysql_connection_id(mysql.id.clone()),
+            Err(ExplorerError::InvalidQuery)
+        ));
+        let epoch = engine.pool_epoch.load(Ordering::Acquire);
+        assert!(engine
+            .explorers
+            .lock()
+            .expect("pool lock")
+            .get(&mysql.id, epoch)
+            .is_none());
+
+        assert!(matches!(
+            engine.mysql_connection_id("does-not-exist".to_owned()),
+            Err(ExplorerError::ProfileNotFound)
+        ));
+    }
+
+    #[test]
     fn removing_table_clears_it_across_sessions_but_keeps_other_tables_and_profiles() {
         let mut cache = TableSessionCache::default();
         let orders_tab_a = session_key_parts("tab-a", "p1", "tenant_a", "orders");
@@ -10288,5 +11029,84 @@ mod tests {
             .expect("flag on with cached columns must render SQL");
         assert!(sql.contains("SELECT"));
         assert!(!sql.contains("s3cret"));
+    }
+
+    fn keyset_cursor(value: &str) -> Vec<PrimaryKeyValueInput> {
+        vec![PrimaryKeyValueInput {
+            column: "id".to_owned(),
+            value: value.to_owned(),
+        }]
+    }
+
+    #[test]
+    fn keyset_cursor_is_part_of_table_session_cache_identity_and_bytes() {
+        let mut cache = TableSessionCache::default();
+        let key = plain_key("tab-keyset");
+        let input = bare_browse_input(0);
+        let page = tiny_page(9);
+        let cursor_a = keyset_cursor("60");
+        let cursor_b = keyset_cursor("35");
+        let next = keyset_cursor("35");
+
+        let plain_bytes = estimate_table_session_bytes(&key, &input, &page);
+        let extra = estimate_continuation_bytes(Some(&cursor_a), Some(&next));
+        assert!(extra > 0);
+        let evictions = cache.insert_with_cursor(
+            key.clone(),
+            input.clone(),
+            Some(cursor_a.clone()),
+            Some(next.clone()),
+            Arc::new(page.clone()),
+        );
+        assert_eq!(evictions, 0);
+
+        // The ordinary OFFSET path must not mistake a keyset page for its hit.
+        assert!(cache.matching_page(&key, &input).is_none());
+        assert_eq!(cache.probe(&key, &input), None);
+
+        // Same input and same cursor hit; a different cursor is a miss.
+        let hit = cache
+            .matching_page_with_cursor(&key, &input, Some(&cursor_a))
+            .expect("same cursor hits");
+        assert_eq!(hit.0.as_ref(), &page);
+        assert_eq!(hit.1, Some(next.clone()));
+        assert!(cache
+            .matching_page_with_cursor(&key, &input, Some(&cursor_b))
+            .is_none());
+        assert_eq!(
+            cache.probe_with_cursor(&key, &input, Some(&cursor_a)),
+            Some(9)
+        );
+        assert_eq!(cache.probe_with_cursor(&key, &input, Some(&cursor_b)), None);
+        assert_eq!(cache.stored_bytes, plain_bytes + extra);
+    }
+
+    #[test]
+    fn keyset_and_offset_pages_with_same_input_do_not_share_a_snapshot() {
+        let mut cache = TableSessionCache::default();
+        let key = plain_key("tab-mixed");
+        let input = bare_browse_input(0);
+        let offset_page = tiny_page(3);
+        cache.insert(key.clone(), input.clone(), Arc::new(offset_page));
+        let cursor = keyset_cursor("25");
+        assert!(cache
+            .matching_page_with_cursor(&key, &input, Some(&cursor))
+            .is_none());
+
+        let keyset_page = tiny_page(4);
+        cache.insert_with_cursor(
+            key.clone(),
+            input.clone(),
+            Some(cursor.clone()),
+            None,
+            Arc::new(keyset_page.clone()),
+        );
+        assert!(cache.matching_page(&key, &input).is_none());
+        assert_eq!(
+            cache
+                .matching_page_with_cursor(&key, &input, Some(&cursor))
+                .map(|(page, next)| (page.as_ref().clone(), next)),
+            Some((keyset_page, None))
+        );
     }
 }

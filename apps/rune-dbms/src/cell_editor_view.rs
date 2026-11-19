@@ -41,6 +41,86 @@ fn automatic_copy_payload(text: &str, incomplete: bool, is_null: bool) -> Option
         .then(|| text.to_owned())
 }
 
+/// Advisory warning for the write-confirmation sheet. Pure, side-effect free,
+/// and only ever displayed: it never blocks a save or alters access policy.
+pub fn where_clause_warning(sql: &str) -> Option<&'static str> {
+    const MESSAGE: &str =
+        "Advisory: this UPDATE/DELETE has no WHERE clause and may affect many rows.";
+    let keywords = sql_keywords(sql);
+    if !matches!(
+        keywords.first().map(String::as_str),
+        Some("UPDATE" | "DELETE")
+    ) {
+        return None;
+    }
+    if keywords.iter().any(|keyword| keyword == "WHERE") {
+        return None;
+    }
+    Some(MESSAGE)
+}
+
+/// Uppercase word tokens of the first statement, ignoring quoted text and
+/// SQL line/block comments so words inside them cannot suppress the warning.
+fn sql_keywords(sql: &str) -> Vec<String> {
+    let bytes = sql.as_bytes();
+    let mut keywords = Vec::new();
+    let mut token = String::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if (byte == b'-' && bytes.get(index + 1) == Some(&b'-')) || byte == b'#' {
+            index += 1;
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            index += 2;
+            while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
+                index += 1;
+            }
+            index = (index + 2).min(bytes.len());
+            continue;
+        }
+        if matches!(byte, b'\'' | b'"' | b'`') {
+            let quote = byte;
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' && index + 1 < bytes.len() {
+                    index += 2;
+                } else if bytes[index] == quote {
+                    if bytes.get(index + 1) == Some(&quote) {
+                        index += 2;
+                    } else {
+                        index += 1;
+                        break;
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
+            token.push((byte as char).to_ascii_uppercase());
+            index += 1;
+            continue;
+        }
+        if !token.is_empty() {
+            keywords.push(std::mem::take(&mut token));
+        }
+        if byte == b';' {
+            break;
+        }
+        index += 1;
+    }
+    if !token.is_empty() {
+        keywords.push(token);
+    }
+    keywords
+}
+
 thread_local! {
     // Rune's `Highlighter` caches highlights by source; the derived `Vec<Span>` is
     // rebuilt on each call, so keep the last (source, theme) result as well.
@@ -1125,6 +1205,15 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
         );
 
     if let Some(confirmation) = &model.confirmation {
+        if let Some(warning) = where_clause_warning(&confirmation.sql) {
+            body = body.child(
+                text(warning)
+                    .key("cell-editor-where-warning")
+                    .font(TextStyle::new(12.0, 600.0))
+                    .color(t.warning.fg)
+                    .w_full(),
+            );
+        }
         body = body.child(
             col()
                 .key("cell-editor-confirmation")
@@ -2840,5 +2929,143 @@ mod tests {
         );
         assert_eq!(host.model.message, "Updated body.");
         assert!(host.model.closed);
+    }
+
+    #[test]
+    fn where_clause_warning_detects_update_and_delete_without_where() {
+        for sql in [
+            "UPDATE records SET body = 'x'",
+            "  delete   from records  ",
+            "/* leading note */ UPDATE records SET x = 1 -- trailing",
+            "/* WHERE in a comment */ DELETE FROM records",
+            "update records set body = 'WHERE'",
+            "DELETE FROM records WHERE_ELSE = 1",
+            "DELETE FROM records; SELECT 1 WHERE id = 2",
+        ] {
+            assert!(
+                where_clause_warning(sql).is_some(),
+                "expected advisory warning for: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn where_clause_warning_ignores_reads_where_clauses_comments_and_strings() {
+        for sql in [
+            "SELECT * FROM records",
+            "UPDATE records SET x = 1 WHERE id = 2",
+            "delete from records where id = 2",
+            "-- WHERE id = 2\nUPDATE records SET x = 1 WHERE id = 2",
+            "UPDATE records SET note = 'WHERE' WHERE id = 2",
+            "SELECT 1 WHERE 1; DELETE FROM records",
+            "",
+        ] {
+            assert_eq!(where_clause_warning(sql), None, "no warning for: {sql}");
+        }
+    }
+
+    struct WhereLessApi;
+
+    impl CellEditorApi for WhereLessApi {
+        fn read_cell(&self, _target: &CellTarget) -> Result<Option<String>, CellEditorError> {
+            Ok(Some("complete value".into()))
+        }
+
+        fn preview_cell_update(
+            &self,
+            _target: &CellTarget,
+            _input: CellUpdateInput,
+        ) -> Result<String, CellEditorError> {
+            Ok("DELETE FROM `records`".into())
+        }
+
+        fn update_cell(
+            &self,
+            _target: &CellTarget,
+            _input: CellUpdateInput,
+        ) -> Result<(), CellEditorError> {
+            Ok(())
+        }
+    }
+
+    fn warning_click_host() -> ClickHost {
+        let mut model = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Text("old value".into()),
+            false,
+            false,
+        );
+        model.editor.replace_text("new value");
+        let request = model.begin_preview().unwrap();
+        let preview = CellEditorController::run_preview(&WhereLessApi, request);
+        let mut host = ClickHost {
+            model,
+            updates: Vec::new(),
+            close_requested: false,
+        };
+        preview_completed(&mut host, preview);
+        assert!(host.model.confirmation.is_some());
+        host
+    }
+
+    fn normal_confirmation_runtime() -> rune::Runtime<Host> {
+        let mut model = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Text("old".into()),
+            false,
+            false,
+        );
+        model.editor.replace_text("new");
+        let preview = model.begin_preview().unwrap();
+        let mut host = Host { model };
+        preview_completed(
+            &mut host,
+            CellEditorController::run_preview(&SuccessApi, preview),
+        );
+        let mut runtime = rune::Runtime::new(
+            host,
+            tree_test_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        runtime
+    }
+
+    #[test]
+    fn where_warning_renders_in_confirmation_sheet_without_blocking_save() {
+        let mut runtime = rune::Runtime::new(
+            warning_click_host(),
+            click_test_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let warning = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("cell-editor-where-warning"))
+            .expect("advisory warning inside the confirmation sheet");
+        assert_eq!(
+            warning.text.as_deref(),
+            where_clause_warning("DELETE FROM t")
+        );
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("cell-editor-confirmation")));
+
+        click_button(&mut runtime, "Save");
+        assert!(runtime.state.model.saving, "warning never blocks the save");
+        assert_eq!(runtime.state.updates.len(), 1);
+    }
+
+    #[test]
+    fn normal_write_confirmation_has_no_where_warning() {
+        let runtime = normal_confirmation_runtime();
+        assert!(runtime
+            .elements()
+            .iter()
+            .all(|element| element.key.as_deref() != Some("cell-editor-where-warning")));
     }
 }

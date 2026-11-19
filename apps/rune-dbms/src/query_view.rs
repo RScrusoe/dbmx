@@ -117,6 +117,9 @@ pub struct QueryConsoleModel {
     /// True while a "Load more" page request is in flight. Keeps the action
     /// disabled and distinguishes its result from a fresh run's completion.
     pub load_more_in_flight: bool,
+    /// Set when the server refuses a stop request (missing privilege or an
+    /// invalid target). Hides the action until a new run resets it.
+    pub server_cancel_unavailable: bool,
     pub active_token: Option<QueryExecutionToken>,
     pub completion: CompletionState,
     /// Monotonic instant the last run was dispatched. Consumed once when that
@@ -144,6 +147,7 @@ impl Default for QueryConsoleModel {
             result_rows: 0,
             has_more: false,
             load_more_in_flight: false,
+            server_cancel_unavailable: false,
             active_token: None,
             completion: CompletionState::default(),
             run_started_at: None,
@@ -171,6 +175,12 @@ pub trait QueryConsoleHost: 'static {
     /// existing hosts compile unchanged; a host that mounts the plan view
     /// overrides this with the same worker pattern it uses for `dispatch_query`.
     fn dispatch_explain(&mut self, _request: super::ExplainExecutionRequest) {}
+
+    /// Explicit MySQL server-side stop for the active run. The host discovers
+    /// the server connection id and issues the engine-owned KILL QUERY on a
+    /// worker, then calls [`server_cancel_completed`]. The default no-op keeps
+    /// existing hosts and tests unchanged.
+    fn dispatch_stop_server_query(&mut self, _profile_id: String, _generation: u64) {}
 
     // Process-lifetime history hooks. Defaults keep existing hosts/tests
     // unchanged; the application host overrides them to own the bounded ring.
@@ -285,6 +295,37 @@ pub fn explain_completed<H: QueryConsoleHost>(
         .accept_explain_result(generation, result);
 }
 
+/// Called by the host's server-stop worker on the Rune app thread. Stale
+/// completions are ignored. A permission refusal or an invalid target hides
+/// the action; neither path touches the token, the existing Cancel logic, or
+/// the installed page.
+pub fn server_cancel_completed<H: QueryConsoleHost>(
+    host: &mut H,
+    generation: u64,
+    result: Result<my_dbms_ffi::MysqlCancelOutcome, my_dbms_ffi::ExplorerError>,
+) {
+    if generation != host.query_model().controller.generation() {
+        return;
+    }
+    match result {
+        Ok(my_dbms_ffi::MysqlCancelOutcome::PermissionDenied)
+        | Err(my_dbms_ffi::ExplorerError::InvalidQuery) => {
+            let model = host.query_model_mut();
+            model.server_cancel_unavailable = true;
+            model.message = "Server-side stop is unavailable for this connection.".into();
+        }
+        Ok(my_dbms_ffi::MysqlCancelOutcome::Killed) => {
+            host.query_model_mut().message = "Stop on server was sent.".into();
+        }
+        Ok(my_dbms_ffi::MysqlCancelOutcome::AlreadyFinished) => {
+            host.query_model_mut().message = "The query had already finished on the server.".into();
+        }
+        Err(_) => {
+            host.query_model_mut().message = "Could not stop the query on the server.".into();
+        }
+    }
+}
+
 /// Mount inside the host's existing editor/results splitter.
 pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
     let model = host.query_model();
@@ -334,6 +375,20 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
         .on_press(|host: &mut H| stop(host))
         .build(kit)
         .key("query-stop");
+    // Server-side stop is MySQL-only and exists only for a running query. It is
+    // hidden entirely for other engines and after a permission/target refusal.
+    let server_stop = (running
+        && model.controller.active_engine() == my_dbms_ffi::ProfileEngine::MySql
+        && !model.server_cancel_unavailable
+        && host.query_context().is_some())
+    .then(|| {
+        Button::new("Stop on server")
+            .variant(ButtonVariant::Neutral)
+            .help("Ask MySQL to kill the running query on the server")
+            .on_press(|host: &mut H| stop_server(host))
+            .build(kit)
+            .key("query-stop-server")
+    });
     let format = Button::new("Format")
         .variant(ButtonVariant::Neutral)
         .help("Format the SQL in the editor")
@@ -485,6 +540,29 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
 
     let gutter = sql_gutter::view(cx, t.text_faint);
 
+    let mut toolbar = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(run_current)
+        .child(run_all)
+        .child(run_selection_button)
+        .child(stop);
+    if let Some(server_stop) = server_stop {
+        toolbar = toolbar.child(server_stop);
+    }
+    toolbar = toolbar
+        .child(format)
+        .child(explain)
+        .child(analyze)
+        .child(plan_toggle)
+        .child(rune::spacer().grow(1.0))
+        .child(
+            text(format!("{} rows max", model.row_limit))
+                .font(TextStyle::new(11.0, 450.0))
+                .color(t.text_faint),
+        );
+
     col()
         .key("query-console")
         .w_full()
@@ -550,7 +628,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                             )
                             .key("sql-editor")
                             .w_full()
-                            .spans(sql_highlighter::spans(&model.editor.text, cx.system_dark()))
+                            .spans(sql_highlighter::spans(&model.editor.text, kit.dark))
                             .color(t.text_base)
                             .caret(t.text_base, kit.selection())
                             .placeholder(
@@ -572,7 +650,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                     if let Some(placement) =
                         completion_position.filter(|p| p.width > 0.0 && p.height > 0.0)
                     {
-                        completion_popup(host, kit, cx.system_dark())
+                        completion_popup(host, kit, kit.dark)
                             .w(placement.width)
                             .max_h(placement.height)
                             .absolute(placement.x, placement.y)
@@ -581,26 +659,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                     },
                 ),
         )
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(run_current)
-                .child(run_all)
-                .child(run_selection_button)
-                .child(stop)
-                .child(format)
-                .child(explain)
-                .child(analyze)
-                .child(plan_toggle)
-                .child(rune::spacer().grow(1.0))
-                .child(
-                    text(format!("{} rows max", model.row_limit))
-                        .font(TextStyle::new(11.0, 450.0))
-                        .color(t.text_faint),
-                ),
-        )
+        .child(toolbar)
         .child(status)
         .child(super::explain_view::plan_view::<H>(host, kit))
 }
@@ -664,6 +723,7 @@ pub(crate) fn run_snippet_sql<H: QueryConsoleHost>(host: &mut H, sql: String) {
             model.message = "Running query…".into();
             model.error = None;
             model.load_more_in_flight = false;
+            model.server_cancel_unavailable = false;
             host.dispatch_query(request);
         }
     }
@@ -1110,6 +1170,7 @@ fn run<H: QueryConsoleHost>(host: &mut H, selection: StatementSelection) {
             model.message = "Running query…".into();
             model.error = None;
             model.load_more_in_flight = false;
+            model.server_cancel_unavailable = false;
             host.dispatch_query(request);
         }
     }
@@ -1160,6 +1221,7 @@ pub fn run_selection<H: QueryConsoleHost>(host: &mut H) {
             model.message = "Running query…".into();
             model.error = None;
             model.load_more_in_flight = false;
+            model.server_cancel_unavailable = false;
             host.dispatch_query(request);
         }
     }
@@ -1222,6 +1284,17 @@ fn stop<H: QueryConsoleHost>(host: &mut H) {
     model.message = "Stop requested; an active database call may finish in the background.".into();
     model.error = None;
     host.stop_query_worker(generation);
+}
+
+/// Explicit server-side stop. The token and the existing Cancel path are left
+/// untouched: this only asks the host to dispatch the engine-owned KILL QUERY
+/// for the profile backing the current run, with a generation for fencing.
+fn stop_server<H: QueryConsoleHost>(host: &mut H) {
+    let Some(context) = host.query_context() else {
+        return;
+    };
+    let generation = host.query_model().controller.generation();
+    host.dispatch_stop_server_query(context.profile_id, generation);
 }
 
 /// Request the next page from the run's live Rust continuation. This reuses the
@@ -2867,5 +2940,207 @@ mod tests {
             .elements()
             .iter()
             .any(|element| element.key.as_deref() == Some("snippet-name-card")));
+    }
+
+    #[derive(Default)]
+    struct StopHost {
+        model: QueryConsoleModel,
+        context: Option<QueryContext>,
+        dispatched: Vec<(String, u64)>,
+    }
+
+    impl QueryConsoleHost for StopHost {
+        fn query_model(&self) -> &QueryConsoleModel {
+            &self.model
+        }
+        fn query_model_mut(&mut self) -> &mut QueryConsoleModel {
+            &mut self.model
+        }
+        fn query_context(&self) -> Option<QueryContext> {
+            self.context.clone()
+        }
+        fn dispatch_query(&mut self, _: QueryExecutionRequest) {}
+        fn stop_query_worker(&mut self, _: u64) {}
+        fn install_query_page(&mut self, _: my_dbms_ffi::TablePageRecord) {}
+        fn dispatch_stop_server_query(&mut self, profile_id: String, generation: u64) {
+            self.dispatched.push((profile_id, generation));
+        }
+    }
+
+    impl CompletionHost for StopHost {
+        fn completion_state(&self) -> &CompletionState {
+            &self.model.completion
+        }
+        fn completion_state_mut(&mut self) -> &mut CompletionState {
+            &mut self.model.completion
+        }
+        fn completion_snapshot(
+            &self,
+        ) -> Option<crate::query::query_completion::CompletionSnapshot> {
+            None
+        }
+        fn dispatch_completion(&mut self, _: crate::query::QueryCompletionRequest) {}
+    }
+
+    fn stop_host(engine: my_dbms_ffi::ProfileEngine) -> StopHost {
+        let mut host = StopHost {
+            context: Some(QueryContext {
+                profile_id: "profile-1".into(),
+                database: "tenant".into(),
+                access_mode: ProfileAccessMode::ReadOnly,
+            }),
+            ..Default::default()
+        };
+        host.model.controller.set_engine(engine);
+        host.model.editor = TextEdit::new("SELECT 1");
+        host
+    }
+
+    fn start_run(host: &mut StopHost) -> u64 {
+        let context = host.context.clone().unwrap();
+        match host.model.controller.prepare(
+            &context,
+            "SELECT 1",
+            0,
+            StatementSelection::Current,
+            25,
+        ) {
+            PrepareQuery::Dispatch(request) => request.generation,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    fn server_stop_mounted(
+        engine: my_dbms_ffi::ProfileEngine,
+        running: bool,
+        unavailable: bool,
+    ) -> bool {
+        let mut host = stop_host(engine);
+        if running {
+            start_run(&mut host);
+        }
+        host.model.server_cancel_unavailable = unavailable;
+        let mut runtime = Runtime::new(
+            host,
+            |state, cx| {
+                let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+                view(state, cx, &kit)
+            },
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        runtime
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("query-stop-server"))
+    }
+
+    #[test]
+    fn server_stop_is_mysql_only_and_only_while_running() {
+        assert!(
+            !server_stop_mounted(my_dbms_ffi::ProfileEngine::MySql, false, false),
+            "idle hides the action"
+        );
+        assert!(
+            server_stop_mounted(my_dbms_ffi::ProfileEngine::MySql, true, false),
+            "running MySQL shows the action"
+        );
+        assert!(
+            !server_stop_mounted(my_dbms_ffi::ProfileEngine::D1, true, false),
+            "a running D1 query has no KILL action"
+        );
+    }
+
+    #[test]
+    fn server_stop_dispatch_uses_the_active_profile_id_and_generation() {
+        let mut host = stop_host(my_dbms_ffi::ProfileEngine::MySql);
+        let generation = start_run(&mut host);
+        let mut runtime = Runtime::new(
+            host,
+            |state, cx| {
+                let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+                view(state, cx, &kit)
+            },
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("query-stop-server"))
+            .expect("mounted server stop action")
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_move(point.0, point.1);
+        runtime.frame(0.1);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            runtime.state.dispatched,
+            vec![("profile-1".to_owned(), generation)]
+        );
+        assert!(
+            matches!(
+                runtime.state.model.controller.state(),
+                QueryConsoleState::Running { .. }
+            ),
+            "server stop does not cancel the local run"
+        );
+    }
+
+    #[test]
+    fn server_stop_hides_after_permission_denied_or_invalid_query_and_resets_on_new_run() {
+        for result in [
+            Ok(my_dbms_ffi::MysqlCancelOutcome::PermissionDenied),
+            Err(my_dbms_ffi::ExplorerError::InvalidQuery),
+        ] {
+            let mut host = stop_host(my_dbms_ffi::ProfileEngine::MySql);
+            let generation = start_run(&mut host);
+            server_cancel_completed(&mut host, generation, result);
+            assert!(host.model.server_cancel_unavailable);
+            assert!(!server_stop_mounted(
+                my_dbms_ffi::ProfileEngine::MySql,
+                true,
+                true
+            ));
+
+            run(&mut host, StatementSelection::Current);
+            assert!(!host.model.server_cancel_unavailable);
+            assert!(server_stop_mounted(
+                my_dbms_ffi::ProfileEngine::MySql,
+                true,
+                false
+            ));
+        }
+    }
+
+    #[test]
+    fn stale_server_cancel_completion_is_ignored() {
+        let mut host = stop_host(my_dbms_ffi::ProfileEngine::MySql);
+        let generation = start_run(&mut host);
+        server_cancel_completed(
+            &mut host,
+            generation.wrapping_sub(1),
+            Ok(my_dbms_ffi::MysqlCancelOutcome::PermissionDenied),
+        );
+        assert!(!host.model.server_cancel_unavailable);
+    }
+
+    #[test]
+    fn existing_cancel_path_is_unchanged() {
+        let mut host = stop_host(my_dbms_ffi::ProfileEngine::MySql);
+        start_run(&mut host);
+        stop(&mut host);
+        assert!(matches!(
+            host.model.controller.state(),
+            QueryConsoleState::Cancelled { .. }
+        ));
+        assert_eq!(
+            host.model.message,
+            "Stop requested; an active database call may finish in the background."
+        );
     }
 }

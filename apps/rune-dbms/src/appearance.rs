@@ -3,11 +3,37 @@
 //! The host supplies the stored value at its platform boundary. Keeping the preference store
 //! small and injected lets the palette logic run without reading connection or profile state.
 
+use crate::settings::ThemeMode;
 use rune::{
     theme::{hex as rune_hex, srgb_decode, srgb_encode},
-    Color,
+    Color, Cx,
 };
 use rune_kit::Kit;
+
+thread_local! {
+    static ACTIVE_THEME_MODE: std::cell::Cell<ThemeMode> =
+        const { std::cell::Cell::new(ThemeMode::System) };
+}
+
+/// Keep the render-time accessor in sync with the persisted preference.
+pub fn set_active_theme_mode(mode: ThemeMode) {
+    ACTIVE_THEME_MODE.with(|cell| cell.set(mode));
+}
+
+pub fn active_theme_mode() -> ThemeMode {
+    ACTIVE_THEME_MODE.with(|cell| cell.get())
+}
+
+/// Resolve the concrete light/dark choice for a context and user preference.
+pub fn effective_dark<C>(cx: &Cx<C>, mode: ThemeMode) -> bool {
+    mode.resolve(cx.system_dark())
+}
+
+/// Unaccented kit at the effective mode. Isolated component hosts use this so
+/// their rendering follows the same theme decision as the main application.
+pub fn base_kit_for_cx<C>(cx: &Cx<C>) -> &'static Kit {
+    rune_theme_opencode::kit(effective_dark(cx, active_theme_mode()))
+}
 
 /// Existing SwiftUI preference key. Empty and missing values mean reset to the built-in teal.
 pub const ACCENT_DEFAULTS_KEY: &str = "mydbms.accentColorHex";
@@ -345,6 +371,26 @@ mod tests {
                 .borrow_mut()
                 .insert((domain.into(), key.into()), value.into());
         }
+    }
+
+    #[test]
+    fn theme_mode_resolution_selects_the_kit_darkness() {
+        for system_dark in [false, true] {
+            assert_eq!(ThemeMode::System.resolve(system_dark), system_dark);
+            assert!(!rune_theme_opencode::kit(ThemeMode::Light.resolve(system_dark)).dark);
+            assert!(rune_theme_opencode::kit(ThemeMode::Dark.resolve(system_dark)).dark);
+        }
+    }
+
+    #[test]
+    fn active_theme_mode_accessor_defaults_to_system_and_tracks_updates() {
+        assert_eq!(active_theme_mode(), ThemeMode::System);
+        set_active_theme_mode(ThemeMode::Dark);
+        assert_eq!(active_theme_mode(), ThemeMode::Dark);
+        set_active_theme_mode(ThemeMode::Light);
+        assert_eq!(active_theme_mode(), ThemeMode::Light);
+        set_active_theme_mode(ThemeMode::System);
+        assert_eq!(active_theme_mode(), ThemeMode::System);
     }
 
     #[test]

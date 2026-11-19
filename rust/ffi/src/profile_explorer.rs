@@ -4,7 +4,8 @@
 
 use my_dbms_connectors::{
     d1::D1Explorer, CatalogPage, ColumnDescription, ConnectorError, DatabaseExplorer, DatabaseName,
-    MySqlExplorer, TableExportPage, TableName, TableOverview, TablePage, TableRowCount,
+    KeysetBrowsePage, MySqlExplorer, TableExportPage, TableName, TableOverview, TablePage,
+    TableRowCount,
 };
 use my_dbms_domain::{
     CellReadRequest, CellUpdateRequest, QueryRequest, RowDeleteRequest, TableBrowseRequest,
@@ -37,6 +38,42 @@ impl ProfileExplorer {
         match self {
             Self::MySql(explorer) => explorer.table_overview(database, table).await,
             Self::D1(explorer) => explorer.table_overview(database, table).await,
+        }
+    }
+
+    /// Rust-only: the server connection id captured from the most recent
+    /// ad-hoc query. `None` for D1, which has no MySQL `KILL QUERY` analogue.
+    #[must_use]
+    pub(crate) fn last_mysql_query_connection_id(&self) -> Option<u64> {
+        match self {
+            Self::MySql(explorer) => explorer.last_query_connection_id(),
+            Self::D1(_) => None,
+        }
+    }
+
+    /// Rust-only keyset browse entry point. `MySQL` uses a primary-key range;
+    /// D1 keeps its existing OFFSET page and reports no continuation cursor.
+    pub(crate) async fn fetch_keyset_page_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &TableBrowseRequest,
+        cursor: Option<&[my_dbms_domain::PrimaryKeyValue]>,
+    ) -> Result<KeysetBrowsePage, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => {
+                explorer
+                    .fetch_keyset_page_with_columns(database, table, columns, request, cursor)
+                    .await
+            }
+            Self::D1(explorer) => explorer
+                .fetch_page_with_columns(database, table, columns, request)
+                .await
+                .map(|page| KeysetBrowsePage {
+                    page,
+                    next_primary_key: None,
+                }),
         }
     }
 

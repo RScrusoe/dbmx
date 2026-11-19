@@ -14,6 +14,7 @@ pub mod keys {
     pub const SAVED_SESSION: &str = "session.tabs";
     pub const RECENT_TABLES: &str = "navigation.recentTables";
     pub const DEFAULT_TIMESTAMP_MODE: &str = "display.defaultTimestampMode";
+    pub const THEME_MODE: &str = "display.themeMode";
 }
 
 /// Startup behavior chosen in Settings.
@@ -43,6 +44,50 @@ impl StartupMode {
 }
 
 impl fmt::Display for StartupMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Appearance preference. `System` follows the operating system setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub const DEFAULT: Self = Self::System;
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    /// Resolve a concrete dark/light choice. Only `System` reads the OS value.
+    pub fn resolve(self, system_dark: bool) -> bool {
+        match self {
+            Self::System => system_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+}
+
+impl fmt::Display for ThemeMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -94,6 +139,7 @@ pub const MAX_TIMEOUT_SECONDS: u32 = 600;
 pub enum SettingsError {
     InvalidStartupMode(String),
     InvalidTimestampMode(String),
+    InvalidThemeMode(String),
     TimeoutOutOfRange(u32),
 }
 
@@ -105,6 +151,9 @@ impl fmt::Display for SettingsError {
             }
             Self::InvalidTimestampMode(value) => {
                 write!(f, "invalid timestamp display mode: {value}")
+            }
+            Self::InvalidThemeMode(value) => {
+                write!(f, "invalid theme mode: {value}")
             }
             Self::TimeoutOutOfRange(value) => {
                 write!(f, "timeout out of range (1..=600): {value}")
@@ -128,6 +177,7 @@ pub fn validate_timeout(seconds: u32) -> Result<(), SettingsError> {
 pub struct AppSettings {
     pub startup_mode: StartupMode,
     pub default_timestamp_mode: TimestampDisplayMode,
+    pub theme_mode: ThemeMode,
     pub connect_timeout_seconds: Option<u32>,
     pub query_timeout_seconds: Option<u32>,
 }
@@ -137,6 +187,7 @@ impl Default for AppSettings {
         Self {
             startup_mode: StartupMode::STANDARD,
             default_timestamp_mode: TimestampDisplayMode::DEFAULT,
+            theme_mode: ThemeMode::DEFAULT,
             connect_timeout_seconds: None,
             query_timeout_seconds: None,
         }
@@ -196,6 +247,10 @@ pub fn decode_timestamp_mode(value: Option<&str>) -> Option<TimestampDisplayMode
     value.and_then(TimestampDisplayMode::parse)
 }
 
+pub fn decode_theme_mode(value: Option<&str>) -> Option<ThemeMode> {
+    value.and_then(ThemeMode::parse)
+}
+
 pub fn decode_timeout(value: Option<&str>) -> Option<u32> {
     value
         .and_then(|raw| raw.parse::<u32>().ok())
@@ -214,11 +269,17 @@ pub fn load_settings<S: SettingsStore>(store: &S) -> Result<AppSettings, S::Erro
         .as_deref()
         .and_then(TimestampDisplayMode::parse)
         .unwrap_or(TimestampDisplayMode::DEFAULT);
+    let theme = store
+        .read_app_setting(keys::THEME_MODE)?
+        .as_deref()
+        .and_then(ThemeMode::parse)
+        .unwrap_or(ThemeMode::DEFAULT);
     let connect = store.read_connect_timeout_secs()?;
     let query = store.read_query_timeout_secs()?;
     Ok(AppSettings {
         startup_mode: startup,
         default_timestamp_mode: timestamp,
+        theme_mode: theme,
         connect_timeout_seconds: connect,
         query_timeout_seconds: query,
     })
@@ -234,6 +295,10 @@ pub fn save_timestamp_mode<S: SettingsStore>(
     mode: TimestampDisplayMode,
 ) -> Result<(), S::Error> {
     store.write_app_setting(keys::DEFAULT_TIMESTAMP_MODE, mode.as_str())
+}
+
+pub fn save_theme_mode<S: SettingsStore>(store: &S, mode: ThemeMode) -> Result<(), S::Error> {
+    store.write_app_setting(keys::THEME_MODE, mode.as_str())
 }
 
 #[derive(Debug)]
@@ -321,11 +386,13 @@ mod tests {
         let store = FakeStore::new();
         save_startup_mode(&store, StartupMode::Fresh).unwrap();
         save_timestamp_mode(&store, TimestampDisplayMode::Utc).unwrap();
+        save_theme_mode(&store, ThemeMode::Dark).unwrap();
         save_connect_timeout(&store, 45).unwrap();
         save_query_timeout(&store, 90).unwrap();
         let settings = load_settings(&store).unwrap();
         assert_eq!(settings.startup_mode, StartupMode::Fresh);
         assert_eq!(settings.default_timestamp_mode, TimestampDisplayMode::Utc);
+        assert_eq!(settings.theme_mode, ThemeMode::Dark);
         assert_eq!(settings.connect_timeout_seconds, Some(45));
         assert_eq!(settings.query_timeout_seconds, Some(90));
     }
@@ -337,6 +404,7 @@ mod tests {
         store
             .write_app_setting(keys::DEFAULT_TIMESTAMP_MODE, "nope")
             .unwrap();
+        store.write_app_setting(keys::THEME_MODE, "nope").unwrap();
         store.write_app_setting("typed-connect", "0").unwrap();
         store.write_app_setting("typed-query", "9999").unwrap();
         let settings = load_settings(&store).unwrap();
@@ -345,8 +413,40 @@ mod tests {
             settings.default_timestamp_mode,
             TimestampDisplayMode::DEFAULT
         );
+        assert_eq!(settings.theme_mode, ThemeMode::DEFAULT);
         assert_eq!(settings.connect_timeout_seconds, None);
         assert_eq!(settings.query_timeout_seconds, None);
+    }
+
+    #[test]
+    fn theme_mode_round_trips_every_value() {
+        for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+            let store = FakeStore::new();
+            assert_eq!(load_settings(&store).unwrap().theme_mode, ThemeMode::System);
+            save_theme_mode(&store, mode).unwrap();
+            assert_eq!(load_settings(&store).unwrap().theme_mode, mode);
+            assert_eq!(
+                store
+                    .data
+                    .borrow()
+                    .get(keys::THEME_MODE)
+                    .map(String::as_str),
+                Some(mode.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn theme_mode_resolution_overrides_only_when_not_system() {
+        for system_dark in [false, true] {
+            assert_eq!(ThemeMode::System.resolve(system_dark), system_dark);
+            assert!(!ThemeMode::Light.resolve(system_dark));
+            assert!(ThemeMode::Dark.resolve(system_dark));
+        }
+        assert_eq!(ThemeMode::parse("light"), Some(ThemeMode::Light));
+        assert_eq!(ThemeMode::parse("dark"), Some(ThemeMode::Dark));
+        assert_eq!(ThemeMode::parse("system"), Some(ThemeMode::System));
+        assert_eq!(ThemeMode::parse("auto"), None);
     }
 
     #[test]

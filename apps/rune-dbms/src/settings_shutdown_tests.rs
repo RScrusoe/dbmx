@@ -13,6 +13,7 @@ fn shutdown_persists_latest_draft_after_inflight_save() {
         let old = settings::AppSettings {
             startup_mode: settings::StartupMode::Resume,
             default_timestamp_mode: settings::TimestampDisplayMode::Raw,
+            theme_mode: settings::ThemeMode::System,
             connect_timeout_seconds: Some(10),
             query_timeout_seconds: Some(20),
         };
@@ -52,6 +53,7 @@ fn shutdown_persists_latest_draft_after_inflight_save() {
             settings::AppSettings {
                 startup_mode: settings::StartupMode::Fresh,
                 default_timestamp_mode: settings::TimestampDisplayMode::Utc,
+                theme_mode: settings::ThemeMode::System,
                 connect_timeout_seconds: Some(37),
                 query_timeout_seconds: Some(143),
             }

@@ -1273,7 +1273,7 @@ mod table_sidebar_tests {
     }
 
     fn sidebar_view(state: &State, cx: &mut Cx<State>) -> El {
-        let kit = rune_theme_opencode::kit(cx.system_dark());
+        let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
         let c = &kit.c;
         let max_width = cx
             .layout_with("synthetic-shell", |rect| sidebar_max_width(rect[2]))

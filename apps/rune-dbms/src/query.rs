@@ -402,6 +402,12 @@ impl QueryConsoleController {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+    /// Engine of the profile backing the active run. Set on every dispatch so
+    /// the console can expose engine-specific actions (server-side MySQL stop)
+    /// only while that engine is actually running a query.
+    pub fn active_engine(&self) -> ProfileEngine {
+        self.active_engine
+    }
     /// True while this run still owns a live Rust continuation buffer.
     pub fn has_continuation(&self) -> bool {
         self.continuation_guard.is_some()

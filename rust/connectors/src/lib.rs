@@ -3,14 +3,15 @@
 use std::{
     fmt::Write as _,
     io::ErrorKind,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
 use futures_util::StreamExt;
 use my_dbms_domain::{
-    AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator, QueryRequest,
-    RowDeleteRequest, SortDirection, TableBrowseRequest, TableExportRequest, TableFilter,
-    TableSort, TlsMode,
+    AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
+    PrimaryKeyValue, QueryRequest, RowDeleteRequest, SortDirection, TableBrowseRequest,
+    TableExportRequest, TableFilter, TableSort, TlsMode,
 };
 use sqlx::{
     mysql::{
@@ -25,6 +26,9 @@ use thiserror::Error;
 pub mod completion;
 pub mod d1;
 pub mod diagnostics;
+pub mod query_cancel;
+
+pub use query_cancel::{cancel_mysql_query, MysqlCancelOutcome};
 
 use diagnostics::{DiagnosticDetails, DiagnosticOutcome, DiagnosticsRecorder};
 
@@ -89,6 +93,11 @@ const EXACT_COUNT_ROW_LIMIT: u64 = 1_000_000;
 /// A row count is an enrichment, not the page. It degrades to nothing rather
 /// than holding a connection for as long as an ordinary query may.
 const COUNT_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Capturing the server connection id of an in-flight ad-hoc query is an
+/// enrichment for `KILL QUERY`, never a correctness dependency. A short bound
+/// keeps a slow metadata round-trip from adding meaningful latency to every
+/// query; on timeout the id is simply left unset.
+const CONNECTION_ID_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const POOL_MAX_LIFETIME: Duration = Duration::from_secs(1_800);
 const STATEMENT_CACHE_CAPACITY: usize = 300;
 
@@ -224,6 +233,20 @@ pub struct TableExportPage {
     /// exhausted.
     pub next_primary_key: Option<Vec<my_dbms_domain::PrimaryKeyValue>>,
     pub metrics: TableLoadMetrics,
+}
+
+/// One bounded grid page that can continue by primary key instead of by row
+/// offset. Rust-only: it is deliberately not a `UniFFI` record so the native app
+/// contract stays unchanged until a future product decision wires the cursor
+/// through the exported browse request and page records.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeysetBrowsePage {
+    /// The ordinary bounded grid page, identical in shape to an OFFSET page.
+    pub page: TablePage,
+    /// Exclusive lower bound for the following page. `None` when the table has
+    /// no usable key, a custom sort is active, this is an explicit page jump,
+    /// or the table is exhausted.
+    pub next_primary_key: Option<Vec<PrimaryKeyValue>>,
 }
 
 /// How many rows the current browse request matches in total.
@@ -480,6 +503,11 @@ pub struct MySqlExplorer {
     access_mode: AccessMode,
     diagnostics: std::sync::Arc<DiagnosticsRecorder>,
     query_timeout: Duration,
+    /// Server connection id of the pooled connection most recently used by an
+    /// ad-hoc query on this profile. Shared across clones of this explorer and
+    /// kept only for the lifetime of the process; never persisted. Captured so
+    /// an explicit `KILL QUERY` can target the connection running a query.
+    query_connection_id: std::sync::Arc<Mutex<Option<u64>>>,
 }
 
 impl MySqlExplorer {
@@ -538,16 +566,7 @@ impl MySqlExplorer {
             return Err(ConnectorError::InvalidIdentifier { kind: "host" });
         }
 
-        let options = MySqlConnectOptions::new()
-            .host(&config.host)
-            .port(config.port)
-            .username(&config.username)
-            .password(&config.password)
-            .ssl_mode(to_sqlx_tls_mode(config.tls_mode))
-            .statement_cache_capacity(STATEMENT_CACHE_CAPACITY)
-            // Pin the session clock so TIMESTAMP values arrive as
-            // deterministic UTC regardless of server defaults.
-            .timezone(Some("+00:00".to_string()));
+        let options = mysql_connect_options(config);
         let connect_timeout = Duration::from_secs(u64::from(
             config
                 .connect_timeout_secs
@@ -618,6 +637,7 @@ impl MySqlExplorer {
             access_mode: config.access_mode,
             diagnostics,
             query_timeout,
+            query_connection_id: std::sync::Arc::new(Mutex::new(None)),
         })
     }
 
@@ -629,6 +649,7 @@ impl MySqlExplorer {
             access_mode: AccessMode::ReadWrite,
             diagnostics: std::sync::Arc::new(DiagnosticsRecorder::new()),
             query_timeout: Duration::from_secs(u64::from(DEFAULT_QUERY_TIMEOUT_SECS)),
+            query_connection_id: std::sync::Arc::new(Mutex::new(None)),
         }
     }
 
@@ -640,7 +661,36 @@ impl MySqlExplorer {
             access_mode,
             diagnostics: std::sync::Arc::new(DiagnosticsRecorder::new()),
             query_timeout: Duration::from_secs(u64::from(DEFAULT_QUERY_TIMEOUT_SECS)),
+            query_connection_id: std::sync::Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Records the server connection id of the pooled connection that is about
+    /// to run an ad-hoc query. Only ids in the non-zero `u32` range accepted by
+    /// `KILL QUERY` are stored; a poisoned lock is ignored rather than failing
+    /// the query. Shared across clones of this explorer.
+    fn remember_query_connection_id(&self, connection_id: u64) {
+        if crate::query_cancel::valid_connection_id(connection_id) {
+            if let Ok(mut guard) = self.query_connection_id.lock() {
+                *guard = Some(connection_id);
+            }
+        }
+    }
+
+    /// Server connection id of the most recent ad-hoc query's connection, or
+    /// `None` when no ad-hoc query has run yet (or its id could not be read).
+    ///
+    /// This is a point-in-time snapshot of the last query's connection, not a
+    /// live handle: with concurrent ad-hoc queries on one profile the last
+    /// capture wins, and after a query completes the pool may reuse its id for
+    /// unrelated work. It is intended for the single in-flight query the UI
+    /// lets the user cancel.
+    #[must_use]
+    pub fn last_query_connection_id(&self) -> Option<u64> {
+        self.query_connection_id
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
     }
 
     /// Reads the optimizer's estimate for how many rows the count query will
@@ -967,6 +1017,21 @@ impl MySqlExplorer {
             .await
     }
 
+    /// Reads the server connection id from the connection this ad-hoc query
+    /// already checked out of the pool. No extra pool checkout or connection is
+    /// created, so this cannot leak or grow the pool. It is best-effort: any
+    /// failure leaves the id unset and never fails the caller's query.
+    async fn capture_query_connection_id(&self, connection: &mut PoolConnection<MySql>) {
+        let id = tokio::time::timeout(
+            CONNECTION_ID_QUERY_TIMEOUT,
+            sqlx::query_scalar::<_, u64>("SELECT CONNECTION_ID()").fetch_one(&mut **connection),
+        )
+        .await;
+        if let Ok(Ok(id)) = id {
+            self.remember_query_connection_id(id);
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn execute_query_inner(
         &self,
@@ -984,6 +1049,11 @@ impl MySqlExplorer {
             })?
             .map_err(|error| map_sqlx_error(&error, "acquire connection"))?;
         let connection_acquire_ms = elapsed_ms(acquire_started);
+
+        // Capture the exact connection that will run this statement so the
+        // caller can cancel a long-running query with KILL QUERY. This runs on
+        // the already-acquired connection and is best-effort.
+        self.capture_query_connection_id(&mut connection).await;
 
         let metadata_started = Instant::now();
         let use_database = format!("USE {}", quote_identifier(database));
@@ -1133,6 +1203,58 @@ impl MySqlExplorer {
             },
             effective_sort: None,
         })
+    }
+
+    /// Fetches one bounded grid page that can continue by primary key instead
+    /// of by row offset. Rust-only: the exported browse surface is unchanged.
+    ///
+    /// Keyset paging is used only for a default key ordering (a sole primary
+    /// key or a non-null unique column) with no explicit custom sort. Every
+    /// other case — custom sorts, key-less tables, non-comparable keys, and
+    /// explicit page jumps — falls back byte-for-byte to the ordinary OFFSET
+    /// path and reports no continuation cursor.
+    ///
+    /// # Errors
+    ///
+    /// Returns the connector error for an invalid identifier or request, a
+    /// malformed cursor, a failed/cancelled query, or a timeout.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_keyset_page_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &TableBrowseRequest,
+        cursor: Option<&[PrimaryKeyValue]>,
+    ) -> Result<KeysetBrowsePage, ConnectorError> {
+        validate_identifier(database, "database")?;
+        validate_identifier(table, "table")?;
+        validate_page_request(request)?;
+        let acquire_started = Instant::now();
+        let mut connection = tokio::time::timeout(self.query_timeout, self.pool.acquire())
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "acquire connection",
+            })?
+            .map_err(|error| map_sqlx_error(&error, "acquire connection"))?;
+        let connection_acquire_ms = elapsed_ms(acquire_started);
+
+        fetch_keyset_page_rows(
+            &mut connection,
+            database,
+            table,
+            columns,
+            request,
+            cursor,
+            FetchedMetadataTiming {
+                connection_acquire_ms,
+                metadata_ms: 0,
+                metadata_query_count: 0,
+            },
+            &self.diagnostics,
+            self.query_timeout,
+        )
+        .await
     }
 }
 
@@ -2022,6 +2144,142 @@ async fn fetch_page_rows(
     })
 }
 
+/// Runs the keyset browse query and decode step. Ineligible requests delegate
+/// to [`fetch_page_rows`] so OFFSET remains the single source of truth for the
+/// fallback cases (custom sorts, key-less or non-comparable keys, page jumps).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn fetch_keyset_page_rows(
+    connection: &mut PoolConnection<MySql>,
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    request: &TableBrowseRequest,
+    cursor: Option<&[PrimaryKeyValue]>,
+    timing: FetchedMetadataTiming,
+    diagnostics: &DiagnosticsRecorder,
+    query_timeout: Duration,
+) -> Result<KeysetBrowsePage, ConnectorError> {
+    validate_visible_columns(columns)?;
+    let projections = preview_projections(columns);
+    let Some(plan) =
+        build_keyset_page_query(database, table, columns, request, &projections, cursor)?
+    else {
+        return fetch_page_rows(
+            connection,
+            database,
+            table,
+            columns.to_vec(),
+            request,
+            timing,
+            diagnostics,
+            query_timeout,
+        )
+        .await
+        .map(|page| KeysetBrowsePage {
+            page,
+            next_primary_key: None,
+        });
+    };
+
+    let query_started = Instant::now();
+    let mut query = sqlx::query(&plan.sql);
+    for value in &plan.filter_values {
+        query = query.bind(*value);
+    }
+    for value in &plan.cursor_values {
+        query = query.bind(*value);
+    }
+    let fetch_limit = request.page_size.saturating_add(1);
+    let mut statement = diagnostics.begin_statement(
+        "fetch table page (keyset)",
+        Some(database),
+        Some(table),
+        &plan.sql,
+        plan.filter_values
+            .len()
+            .saturating_add(plan.cursor_values.len())
+            .saturating_add(2),
+    );
+    if let Some(enabled_span) = statement.as_mut() {
+        let mut values: Vec<String> = plan
+            .filter_values
+            .iter()
+            .chain(plan.cursor_values.iter())
+            .map(|value| (*value).to_owned())
+            .collect();
+        values.push(fetch_limit.to_string());
+        values.push(request.offset.to_string());
+        diagnostics.set_parameters(enabled_span, values);
+    }
+
+    let kinds = column_kinds(columns);
+    let row_capacity = usize::try_from(request.page_size).unwrap_or(usize::MAX);
+    let collect = async {
+        let mut stream = query
+            .bind(i64::from(fetch_limit))
+            .bind(i64::try_from(request.offset).map_err(|_| ConnectorError::InvalidBrowseRequest)?)
+            .fetch(&mut **connection);
+        let mut rows: Vec<Vec<TableCellValue>> = Vec::with_capacity(row_capacity);
+        let mut has_more = false;
+        while let Some(row) = stream.next().await {
+            let row = row.map_err(|error| map_sqlx_error(&error, "fetch table page"))?;
+            rows.push(decode_row(&row, &kinds)?);
+            if rows.len() >= fetch_limit as usize {
+                has_more = true;
+                break;
+            }
+        }
+        Ok::<(Vec<Vec<TableCellValue>>, bool), ConnectorError>((rows, has_more))
+    };
+    let query_result =
+        tokio::time::timeout(table_page_query_timeout(request, query_timeout), collect)
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "fetch table page",
+            })
+            .and_then(|result| result);
+    let (mut rows, has_more) =
+        complete_diagnostic(diagnostics, statement, query_result, |(rows, _)| {
+            DiagnosticDetails {
+                rows: Some(rows.len() as u64),
+                columns: Some(columns.len() as u64),
+                ..DiagnosticDetails::default()
+            }
+        })?;
+    rows.truncate(request.page_size as usize);
+    let query_decode_ms = elapsed_ms(query_started);
+    let next_primary_key = if has_more {
+        let cell = rows
+            .last()
+            .and_then(|row| row.get(plan.key.projection_index))
+            .ok_or(ConnectorError::InvalidBrowseRequest)?;
+        Some(vec![PrimaryKeyValue {
+            column: plan.key.column_name.clone(),
+            value: cell_cursor_text(cell)?,
+        }])
+    } else {
+        None
+    };
+    Ok(KeysetBrowsePage {
+        page: TablePage {
+            columns: columns.to_vec(),
+            rows,
+            offset: request.offset,
+            page_size: request.page_size,
+            has_more,
+            metrics: TableLoadMetrics {
+                connection_acquire_ms: timing.connection_acquire_ms,
+                metadata_ms: timing.metadata_ms,
+                query_decode_ms,
+                metadata_query_count: timing.metadata_query_count,
+                data_query_count: 1,
+            },
+            effective_sort: plan.effective_sort,
+        },
+        next_primary_key,
+    })
+}
+
 /// Runs the export query and decode step shared by every complete-table export
 /// call.
 ///
@@ -2306,6 +2564,22 @@ fn to_sqlx_tls_mode(mode: TlsMode) -> MySqlSslMode {
     }
 }
 
+/// Builds the exact `MySQL` connection options a profile pool uses. The
+/// one-off cancellation connection must share these options, or a server that
+/// required TLS or timezone pinning for the pool would reject the cancellation.
+pub(crate) fn mysql_connect_options(config: &ConnectionConfig) -> MySqlConnectOptions {
+    MySqlConnectOptions::new()
+        .host(&config.host)
+        .port(config.port)
+        .username(&config.username)
+        .password(&config.password)
+        .ssl_mode(to_sqlx_tls_mode(config.tls_mode))
+        .statement_cache_capacity(STATEMENT_CACHE_CAPACITY)
+        // Pin the session clock so TIMESTAMP values arrive as deterministic
+        // UTC regardless of server defaults.
+        .timezone(Some("+00:00".to_string()))
+}
+
 fn validate_bound(kind: &'static str, value: u32, maximum: u32) -> Result<(), ConnectorError> {
     if value == 0 || value > maximum {
         return Err(ConnectorError::BoundExceeded { kind, maximum });
@@ -2546,6 +2820,78 @@ pub fn query_may_write(sql: &str) -> bool {
         return true;
     }
     first_word.eq_ignore_ascii_case("with") && has_top_level_write_statement(trimmed)
+}
+
+/// The single table a statement certainly writes, when that can be proven from
+/// the statement text alone.
+///
+/// Only the plain single-target DML forms are recognized: `INSERT [IGNORE]
+/// INTO t`, `REPLACE [IGNORE] INTO t`, `UPDATE t` and `DELETE FROM t`. A bare
+/// unqualified table name is required. Everything else — DDL, `WITH`,
+/// multi-table `UPDATE`/`DELETE`, qualified names, executable comments,
+/// multi-statement text, or anything unparsed — returns `None` so the caller
+/// falls back to whole-database invalidation. Returning a wrong table would
+/// leave a retained grid stale, which is worse than one extra reload.
+#[must_use]
+pub fn write_touched_tables(sql: &str) -> Option<Vec<String>> {
+    let scanned = scan_read_statement(sql)?;
+    if scanned.has_executable_comment {
+        return None;
+    }
+    let mut tokens = scanned.statement.trim().split_whitespace();
+    let verb = tokens.next()?.to_ascii_lowercase();
+    match verb.as_str() {
+        "insert" | "replace" => match tokens.next().map(str::to_ascii_lowercase).as_deref() {
+            Some("into") => {}
+            Some("ignore")
+                if tokens
+                    .next()
+                    .is_some_and(|next| next.eq_ignore_ascii_case("into")) => {}
+            _ => return None,
+        },
+        "update" => {}
+        "delete" => {
+            if !tokens
+                .next()
+                .is_some_and(|next| next.eq_ignore_ascii_case("from"))
+            {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let table = plain_table_name(tokens.next()?)?;
+    // `UPDATE t1 JOIN t2 ...` writes more than `t1`; `DELETE FROM t1 USING ...`
+    // still has a single target, so `USING` is not a multi-table write here.
+    if verb == "update"
+        && tokens.next().is_some_and(|next| {
+            let next = next.to_ascii_lowercase();
+            next.starts_with(',')
+                || matches!(
+                    next.as_str(),
+                    "join" | "inner" | "left" | "right" | "cross" | "natural" | "straight_join"
+                )
+        })
+    {
+        return None;
+    }
+    Some(vec![table])
+}
+
+fn plain_table_name(token: &str) -> Option<String> {
+    if token.starts_with('`') && token.ends_with('`') && token.len() > 2 {
+        let inner = &token[1..token.len() - 1];
+        return (is_plain_identifier(inner)).then(|| inner.to_owned());
+    }
+    is_plain_identifier(token).then(|| token.to_owned())
+}
+
+fn is_plain_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
 // ---------------------------------------------------------------------------
@@ -3825,6 +4171,148 @@ fn build_page_query<'a>(
     })
 }
 
+/// The single-column key a keyset browse page can page by.
+#[derive(Clone, Debug)]
+struct KeysetBrowseKey {
+    /// Position of the key column in the browse projection, used to read the
+    /// next cursor straight out of a decoded row without a second query.
+    projection_index: usize,
+    column_name: String,
+    direction: SortDirection,
+}
+
+/// Decides whether a browse request is eligible for keyset paging.
+///
+/// Keyset paging is restricted to the *default* key ordering so it is a pure
+/// latency optimization: the first page is byte-for-byte the OFFSET page and
+/// later pages continue from the same row the OFFSET page would have started
+/// at. An explicit custom sort, a key-less table, a nullable or composite key,
+/// a key whose value the grid would truncate, or a binary key (which cannot be
+/// compared through the text cursor binding) all fall back to OFFSET.
+fn keyset_browse_key(
+    columns: &[ColumnDescription],
+    request: &TableBrowseRequest,
+) -> Option<KeysetBrowseKey> {
+    if request.sort.is_some() {
+        return None;
+    }
+    let effective_sort = resolve_effective_sort(columns, request)?;
+    let column = columns
+        .iter()
+        .find(|candidate| candidate.name == effective_sort.column)?;
+    let is_sole_primary_key = column.column_key == "PRI"
+        && columns
+            .iter()
+            .filter(|candidate| candidate.column_key == "PRI")
+            .count()
+            == 1;
+    if !is_sole_primary_key && column.column_key != "UNI" {
+        return None;
+    }
+    if column.nullable
+        || needs_bounded_preview(column)
+        || mysql_column_kind(&column.data_type) == ColumnKind::Bytes
+    {
+        return None;
+    }
+    let projection_index = columns
+        .iter()
+        .position(|candidate| candidate.name == column.name)?;
+    Some(KeysetBrowseKey {
+        projection_index,
+        column_name: column.name.clone(),
+        direction: effective_sort.direction,
+    })
+}
+
+/// The keyset variant of [`PageQueryPlan`]. `None` from its builder means the
+/// caller must use the ordinary OFFSET plan instead.
+#[derive(Debug)]
+struct KeysetPagePlan<'a> {
+    sql: String,
+    filter_values: Vec<&'a str>,
+    cursor_values: Vec<&'a str>,
+    effective_sort: Option<TableSort>,
+    key: KeysetBrowseKey,
+}
+
+/// Builds a keyset browse query whose first page (no cursor) has exactly the
+/// same rows and order as [`build_page_query`] at offset zero. Later pages add
+/// only an exclusive key predicate and keep the identical ORDER BY and LIMIT.
+fn build_keyset_page_query<'a>(
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    request: &'a TableBrowseRequest,
+    projections: &str,
+    cursor: Option<&'a [PrimaryKeyValue]>,
+) -> Result<Option<KeysetPagePlan<'a>>, ConnectorError> {
+    validate_page_request(request)?;
+    // A request with a non-zero offset and no cursor is an explicit page jump,
+    // which a key range cannot express. Keep the existing OFFSET semantics.
+    if cursor.is_none() && request.offset != 0 {
+        return Ok(None);
+    }
+    let Some(key) = keyset_browse_key(columns, request) else {
+        return Ok(None);
+    };
+
+    let mut sql = format!(
+        "SELECT {projections} FROM {}.{}",
+        quote_identifier(database),
+        quote_identifier(table)
+    );
+    let (where_clause, filter_values) = build_filter_clause(columns, &request.filters)?;
+    sql.push_str(&where_clause);
+
+    let qualified_key = format!(
+        "{}.{}",
+        quote_identifier(table),
+        quote_identifier(&key.column_name)
+    );
+    let mut cursor_values: Vec<&'a str> = Vec::new();
+    if let Some(cursor) = cursor {
+        if cursor.len() != 1 || cursor[0].column != key.column_name {
+            return Err(ConnectorError::InvalidBrowseRequest);
+        }
+        if cursor[0].value.len() > MAX_CELL_UPDATE_VALUE_BYTES as usize {
+            return Err(ConnectorError::BoundExceeded {
+                kind: "cell identity value",
+                maximum: MAX_CELL_UPDATE_VALUE_BYTES,
+            });
+        }
+        let comparison = match key.direction {
+            SortDirection::Ascending => ">",
+            SortDirection::Descending => "<",
+        };
+        if where_clause.is_empty() {
+            write!(&mut sql, " WHERE {qualified_key} {comparison} ?")
+                .expect("writing to a String cannot fail");
+        } else {
+            write!(&mut sql, " AND {qualified_key} {comparison} ?")
+                .expect("writing to a String cannot fail");
+        }
+        cursor_values.push(cursor[0].value.as_str());
+    }
+
+    let direction = match key.direction {
+        SortDirection::Ascending => "ASC",
+        SortDirection::Descending => "DESC",
+    };
+    write!(
+        &mut sql,
+        " ORDER BY {qualified_key} {direction} LIMIT ? OFFSET ?"
+    )
+    .expect("writing to a String cannot fail");
+    Ok(Some(KeysetPagePlan {
+        sql,
+        filter_values,
+        cursor_values,
+        effective_sort: resolve_effective_sort(columns, request),
+        key,
+    }))
+}
+
 /// Renders the same bounded browse query used for a page, with its bound
 /// values inlined for a user-requested clipboard copy.
 ///
@@ -4809,17 +5297,17 @@ mod tests {
     use super::{
         bounded_bytes_preview, bounded_text_preview, build_cell_read_query,
         build_cell_update_query, build_create_table_sql_query, build_export_query,
-        build_page_query, build_row_delete_statements, cell_cursor_text, foreign_key_target,
-        full_projections, group_index_rows, guard_row_delete, mysql_column_kind,
-        preview_cell_update_sql, preview_projections, preview_row_delete_sql,
-        projection_for_column, quote_identifier, render_page_sql, render_statement_preview,
-        require_single_row_affected, single_column_foreign_keys, sql_literal, validate_bound,
-        validate_cell_read_request, validate_cell_update_request, validate_export_request,
-        validate_page_request, validate_query_request, validate_query_statement,
-        validate_row_delete_request, validate_visible_columns, ColumnDescription, ConnectorError,
-        DatabaseExplorer, MySqlExplorer, ALLOWED_EXPORT_ROWS, ALLOWED_PAGE_ROWS,
-        COUNT_QUERY_TIMEOUT, EXACT_COUNT_ROW_LIMIT, MAX_EXPORT_ROWS, MAX_PAGE_ROWS, MAX_QUERY_ROWS,
-        MAX_ROW_DELETE_COUNT,
+        build_keyset_page_query, build_page_query, build_row_delete_statements, cell_cursor_text,
+        foreign_key_target, full_projections, group_index_rows, guard_row_delete,
+        keyset_browse_key, mysql_column_kind, preview_cell_update_sql, preview_projections,
+        preview_row_delete_sql, projection_for_column, quote_identifier, render_page_sql,
+        render_statement_preview, require_single_row_affected, single_column_foreign_keys,
+        sql_literal, validate_bound, validate_cell_read_request, validate_cell_update_request,
+        validate_export_request, validate_page_request, validate_query_request,
+        validate_query_statement, validate_row_delete_request, validate_visible_columns,
+        ColumnDescription, ConnectorError, DatabaseExplorer, MySqlExplorer, ALLOWED_EXPORT_ROWS,
+        ALLOWED_PAGE_ROWS, COUNT_QUERY_TIMEOUT, EXACT_COUNT_ROW_LIMIT, MAX_EXPORT_ROWS,
+        MAX_PAGE_ROWS, MAX_QUERY_ROWS, MAX_ROW_DELETE_COUNT,
     };
 
     fn query_request(sql: &str) -> my_dbms_domain::QueryRequest {
@@ -5068,6 +5556,64 @@ mod tests {
             assert!(super::query_may_write(sql), "expected write shape: {sql}");
         }
         assert!(!super::query_may_write(";;;"));
+    }
+
+    #[test]
+    fn write_touched_tables_only_names_certain_single_table_dml() {
+        for (sql, table) in [
+            ("UPDATE orders SET note = 'x' WHERE id = 1", "orders"),
+            ("update `orders` set note = 'x'", "orders"),
+            ("INSERT INTO orders (id) VALUES (1)", "orders"),
+            ("INSERT IGNORE INTO orders SET id = 1", "orders"),
+            ("REPLACE INTO orders VALUES (1)", "orders"),
+            ("REPLACE IGNORE INTO orders VALUES (1)", "orders"),
+            ("DELETE FROM orders WHERE id = 1", "orders"),
+            (
+                "DELETE FROM orders USE INDEX (primary) WHERE id = 1",
+                "orders",
+            ),
+            ("/* note */ UPDATE orders SET note = 'x'", "orders"),
+            ("# trailing comment\nUPDATE orders SET note = 'x'", "orders"),
+            ("UPDATE orders SET note = 'x';", "orders"),
+        ] {
+            assert_eq!(
+                super::write_touched_tables(sql).as_deref(),
+                Some([table.to_owned()].as_slice()),
+                "expected only {table}: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_touched_tables_falls_back_for_uncertain_statements() {
+        // Each of these must leave the whole-database invalidation path in
+        // place: a wrong single-table guess would retain a stale grid.
+        for sql in [
+            "ALTER TABLE orders ADD COLUMN c INT",
+            "CREATE TABLE orders (id INT)",
+            "DROP TABLE orders",
+            "TRUNCATE TABLE orders",
+            "ANALYZE TABLE orders",
+            "WITH c AS (SELECT 1) UPDATE orders SET note = 'x'",
+            "UPDATE orders JOIN customers SET orders.note = 'x'",
+            "UPDATE orders, customers SET orders.note = 'x'",
+            "UPDATE db.orders SET note = 'x'",
+            "UPDATE `db`.`orders` SET note = 'x'",
+            "UPDATE (SELECT 1) AS t SET note = 'x'",
+            "DELETE t1 FROM orders t1 JOIN customers t2",
+            "DELETE FROM orders, customers",
+            "DELETE LOW_PRIORITY FROM orders",
+            "INSERT INTO orders VALUES (1); UPDATE customers SET note = 'x'",
+            "/*!80000 UPDATE orders SET note = 'x' */",
+            ";;;",
+            "garbage",
+        ] {
+            assert_eq!(
+                super::write_touched_tables(sql),
+                None,
+                "expected conservative fallback: {sql}"
+            );
+        }
     }
 
     #[test]
@@ -6105,6 +6651,87 @@ mod tests {
             .await
             .expect_err("read-only policy must reject writes");
         assert_eq!(error, ConnectorError::ReadOnly);
+    }
+
+    fn lazy_explorer() -> MySqlExplorer {
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .connect_lazy("mysql://invalid:invalid@127.0.0.1:1/unused")
+            .expect("lazy pool should parse without connecting");
+        MySqlExplorer::from_pool(pool)
+    }
+
+    #[tokio::test]
+    async fn mysql_query_connection_id_stores_only_kill_query_range_ids() {
+        let explorer = lazy_explorer();
+        assert_eq!(explorer.last_query_connection_id(), None);
+
+        explorer.remember_query_connection_id(1);
+        assert_eq!(explorer.last_query_connection_id(), Some(1));
+        explorer.remember_query_connection_id(u64::from(u32::MAX));
+        assert_eq!(
+            explorer.last_query_connection_id(),
+            Some(u64::from(u32::MAX))
+        );
+
+        // Zero and values above the unsigned 32-bit range are never stored;
+        // the previous good id is left intact.
+        for invalid in [0_u64, u64::from(u32::MAX) + 1, u64::MAX] {
+            explorer.remember_query_connection_id(invalid);
+            assert_eq!(
+                explorer.last_query_connection_id(),
+                Some(u64::from(u32::MAX)),
+                "id {invalid} must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mysql_query_connection_id_is_shared_across_explorer_clones() {
+        let explorer = lazy_explorer();
+        let clone = explorer.clone();
+        explorer.remember_query_connection_id(4242);
+        assert_eq!(clone.last_query_connection_id(), Some(4242));
+        clone.remember_query_connection_id(4343);
+        assert_eq!(explorer.last_query_connection_id(), Some(4343));
+    }
+
+    #[tokio::test]
+    async fn remembering_connection_id_does_not_check_out_a_pool_connection() {
+        let explorer = lazy_explorer();
+        assert_eq!(explorer.open_connection_count(), 0);
+        explorer.remember_query_connection_id(7);
+        // The capture stores a scalar only; it never acquires or holds a pool
+        // connection. The live capture path reuses the connection already
+        // acquired by `execute_query_inner`, so neither path leaks the pool.
+        assert_eq!(explorer.open_connection_count(), 0);
+        assert_eq!(explorer.last_query_connection_id(), Some(7));
+    }
+
+    /// Documents the guarantee and limitation of the capture approach.
+    ///
+    /// Guarantee: after an ad-hoc query runs, the stored id is the server
+    /// connection id of the exact pooled connection that executed it, so a
+    /// single in-flight query can be cancelled with KILL QUERY.
+    /// Limitation: the id is a last-writer-wins snapshot per profile. It is
+    /// only populated once a query has run, concurrent queries can overwrite
+    /// it, and after completion the pool may reuse the id for other work. It
+    /// is deliberately not returned in any exported query record (Swift ABI).
+    #[tokio::test]
+    async fn mysql_query_connection_id_capture_guarantee_and_limitation() {
+        let explorer = lazy_explorer();
+        assert_eq!(
+            explorer.last_query_connection_id(),
+            None,
+            "no id exists before the first ad-hoc query"
+        );
+        explorer.remember_query_connection_id(101);
+        assert_eq!(explorer.last_query_connection_id(), Some(101));
+        explorer.remember_query_connection_id(202);
+        assert_eq!(
+            explorer.last_query_connection_id(),
+            Some(202),
+            "the most recent query's connection wins"
+        );
     }
 
     #[test]
@@ -8969,5 +9596,353 @@ mod tests {
             super::to_sqlx_tls_mode(TlsMode::Required),
             sqlx::mysql::MySqlSslMode::Required
         ));
+    }
+
+    fn auto_pk_columns() -> Vec<ColumnDescription> {
+        vec![
+            ColumnDescription {
+                name: "id".to_owned(),
+                data_type: "bigint unsigned".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: true,
+            },
+            ColumnDescription {
+                name: "label".to_owned(),
+                data_type: "varchar(64)".to_owned(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ]
+    }
+
+    fn plain_browse(page_size: u32) -> TableBrowseRequest {
+        TableBrowseRequest {
+            offset: 0,
+            page_size,
+            sort: None,
+            filters: Vec::new(),
+            default_sort: None,
+        }
+    }
+
+    #[test]
+    fn keyset_first_page_sql_is_identical_to_offset_first_page_sql() {
+        let columns = auto_pk_columns();
+        let request = plain_browse(25);
+        let projection = preview_projections(&columns);
+        let offset = build_page_query("tenant", "people", &columns, &request, &projection)
+            .expect("offset plan builds");
+        let keyset =
+            build_keyset_page_query("tenant", "people", &columns, &request, &projection, None)
+                .expect("keyset plan builds")
+                .expect("auto-increment PK default is keyset eligible");
+        assert_eq!(keyset.sql, offset.sql);
+        assert_eq!(keyset.effective_sort, offset.effective_sort);
+        assert!(keyset.cursor_values.is_empty());
+        assert!(keyset
+            .sql
+            .contains("ORDER BY `people`.`id` DESC LIMIT ? OFFSET ?"));
+    }
+
+    #[test]
+    fn keyset_later_pages_add_only_an_exclusive_key_predicate() {
+        let columns = auto_pk_columns();
+        let request = plain_browse(25);
+        let projection = preview_projections(&columns);
+        let cursor = [PrimaryKeyValue {
+            column: "id".to_owned(),
+            value: "42".to_owned(),
+        }];
+        let plan = build_keyset_page_query(
+            "tenant",
+            "people",
+            &columns,
+            &request,
+            &projection,
+            Some(&cursor),
+        )
+        .expect("keyset plan builds")
+        .expect("keyset eligible");
+        assert!(plan
+            .sql
+            .contains("WHERE `people`.`id` < ? ORDER BY `people`.`id` DESC"));
+        assert!(plan
+            .sql
+            .contains("ORDER BY `people`.`id` DESC LIMIT ? OFFSET ?"));
+        assert_eq!(plan.cursor_values, ["42"]);
+    }
+
+    #[test]
+    fn keyset_ascending_unique_default_sort_uses_greater_than() {
+        let columns = vec![
+            ColumnDescription {
+                name: "email".to_owned(),
+                data_type: "varchar(128)".to_owned(),
+                nullable: false,
+                column_key: "UNI".to_owned(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "id".to_owned(),
+                data_type: "int".to_owned(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ];
+        let mut request = plain_browse(25);
+        request.default_sort = Some(TableSort {
+            column: "email".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        let projection = preview_projections(&columns);
+        let cursor = [PrimaryKeyValue {
+            column: "email".to_owned(),
+            value: "beta@example.test".to_owned(),
+        }];
+        let plan = build_keyset_page_query(
+            "tenant",
+            "people",
+            &columns,
+            &request,
+            &projection,
+            Some(&cursor),
+        )
+        .expect("keyset plan builds")
+        .expect("non-null unique default sort is eligible");
+        assert!(plan
+            .sql
+            .contains("WHERE `people`.`email` > ? ORDER BY `people`.`email` ASC"));
+        assert_eq!(plan.cursor_values, ["beta@example.test"]);
+    }
+
+    #[test]
+    fn keyset_falls_back_to_offset_for_custom_sort_keyless_and_uncomparable_keys() {
+        let columns = auto_pk_columns();
+        let mut custom = plain_browse(25);
+        custom.sort = Some(TableSort {
+            column: "label".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        assert!(keyset_browse_key(&columns, &custom).is_none());
+
+        let keyless = vec![ColumnDescription {
+            name: "label".to_owned(),
+            data_type: "varchar(64)".to_owned(),
+            nullable: false,
+            column_key: String::new(),
+            is_auto_increment: false,
+        }];
+        assert!(keyset_browse_key(&keyless, &plain_browse(25)).is_none());
+
+        let composite = vec![
+            ColumnDescription {
+                name: "tenant".to_owned(),
+                data_type: "int".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "id".to_owned(),
+                data_type: "int".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: false,
+            },
+        ];
+        assert!(keyset_browse_key(&composite, &plain_browse(25)).is_none());
+
+        let nullable_unique = vec![ColumnDescription {
+            name: "code".to_owned(),
+            data_type: "varchar(32)".to_owned(),
+            nullable: true,
+            column_key: "UNI".to_owned(),
+            is_auto_increment: false,
+        }];
+        let mut request = plain_browse(25);
+        request.default_sort = Some(TableSort {
+            column: "code".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        assert!(keyset_browse_key(&nullable_unique, &request).is_none());
+
+        let binary_key = vec![ColumnDescription {
+            name: "token".to_owned(),
+            data_type: "varbinary(64)".to_owned(),
+            nullable: false,
+            column_key: "PRI".to_owned(),
+            is_auto_increment: false,
+        }];
+        let mut binary_request = plain_browse(25);
+        binary_request.default_sort = Some(TableSort {
+            column: "token".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        assert!(keyset_browse_key(&binary_key, &binary_request).is_none());
+
+        let long_key = vec![ColumnDescription {
+            name: "body".to_owned(),
+            data_type: "text".to_owned(),
+            nullable: false,
+            column_key: "UNI".to_owned(),
+            is_auto_increment: false,
+        }];
+        let mut long_request = plain_browse(25);
+        long_request.default_sort = Some(TableSort {
+            column: "body".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        assert!(keyset_browse_key(&long_key, &long_request).is_none());
+    }
+
+    #[test]
+    fn keyset_explicit_page_jump_falls_back_to_offset() {
+        let columns = auto_pk_columns();
+        let mut request = plain_browse(25);
+        request.offset = 75;
+        let projection = preview_projections(&columns);
+        let plan =
+            build_keyset_page_query("tenant", "people", &columns, &request, &projection, None)
+                .expect("no cursor for a page jump is valid");
+        assert!(plan.is_none());
+    }
+
+    #[test]
+    fn keyset_rejects_a_cursor_for_the_wrong_key_column() {
+        let columns = auto_pk_columns();
+        let request = plain_browse(25);
+        let cursor = [PrimaryKeyValue {
+            column: "label".to_owned(),
+            value: "x".to_owned(),
+        }];
+        assert_eq!(
+            build_keyset_page_query(
+                "tenant",
+                "people",
+                &columns,
+                &request,
+                &preview_projections(&columns),
+                Some(&cursor),
+            )
+            .err(),
+            Some(ConnectorError::InvalidBrowseRequest)
+        );
+        let eligible = keyset_browse_key(&columns, &request).expect("eligible");
+        assert_eq!(eligible.projection_index, 0);
+        assert_eq!(eligible.column_name, "id");
+        assert_eq!(eligible.direction, SortDirection::Descending);
+    }
+
+    fn live_config() -> ConnectionConfig {
+        let env_or = |name: &str, fallback: &str| {
+            std::env::var(name).unwrap_or_else(|_| fallback.to_owned())
+        };
+        let port = std::env::var("MYSQL_TEST_PORT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(13_306);
+        ConnectionConfig {
+            host: env_or("MYSQL_TEST_HOST", "127.0.0.1"),
+            port,
+            username: env_or("MYSQL_TEST_USERNAME", "root"),
+            password: env_or("MYSQL_TEST_PASSWORD", "mydbms-test"),
+            access_mode: AccessMode::ReadWrite,
+            tls_mode: TlsMode::Disabled,
+            connect_timeout_secs: None,
+            query_timeout_secs: None,
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "live MySQL fixture parity; run via make test-integration"]
+    async fn keyset_browse_matches_offset_over_seeded_fixtures() {
+        let explorer = MySqlExplorer::connect(&live_config())
+            .await
+            .expect("integration database should connect");
+        let columns = explorer
+            .describe_table("mydbms_it", "wide_rows")
+            .await
+            .expect("describe wide_rows");
+
+        let mut cursor: Option<Vec<PrimaryKeyValue>> = None;
+        let mut offset = 0u64;
+        loop {
+            let mut offset_request = plain_browse(25);
+            offset_request.offset = offset;
+            let offset_page = explorer
+                .fetch_page_with_columns("mydbms_it", "wide_rows", &columns, &offset_request)
+                .await
+                .expect("offset page");
+
+            let keyset_request = plain_browse(25);
+            let keyset_page = explorer
+                .fetch_keyset_page_with_columns(
+                    "mydbms_it",
+                    "wide_rows",
+                    &columns,
+                    &keyset_request,
+                    cursor.as_deref(),
+                )
+                .await
+                .expect("keyset page");
+            assert_eq!(keyset_page.page.rows, offset_page.rows);
+            assert_eq!(keyset_page.page.has_more, offset_page.has_more);
+            assert_eq!(keyset_page.page.effective_sort, offset_page.effective_sort);
+            assert_eq!(keyset_page.next_primary_key.is_some(), offset_page.has_more);
+
+            if !offset_page.has_more {
+                break;
+            }
+            offset += 25;
+            cursor = keyset_page.next_primary_key;
+        }
+        assert_eq!(
+            offset, 50,
+            "60 seeded rows -> 25 + 25 + 10, last page partial"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "live MySQL fixture parity; run via make test-integration"]
+    async fn keyset_fallbacks_match_offset_over_seeded_fixtures() {
+        let explorer = MySqlExplorer::connect(&live_config())
+            .await
+            .expect("integration database should connect");
+
+        let mut custom_sort = plain_browse(25);
+        custom_sort.sort = Some(TableSort {
+            column: "name".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        let mut page_jump = plain_browse(25);
+        page_jump.offset = 30;
+        let cases = [
+            ("wide_rows", custom_sort),
+            ("no_pk", plain_browse(25)),
+            ("wide_rows", page_jump),
+        ];
+        for (table, request) in cases {
+            let columns = explorer
+                .describe_table("mydbms_it", table)
+                .await
+                .expect("describe table");
+            let offset_page = explorer
+                .fetch_page_with_columns("mydbms_it", table, &columns, &request)
+                .await
+                .expect("offset page");
+            let keyset_page = explorer
+                .fetch_keyset_page_with_columns("mydbms_it", table, &columns, &request, None)
+                .await
+                .expect("keyset page");
+            assert_eq!(keyset_page.page.rows, offset_page.rows, "table {table}");
+            assert_eq!(
+                keyset_page.page.has_more, offset_page.has_more,
+                "table {table}"
+            );
+            assert!(keyset_page.next_primary_key.is_none(), "table {table}");
+        }
     }
 }

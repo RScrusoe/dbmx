@@ -761,6 +761,23 @@ impl query::query_view::QueryConsoleHost for State {
             });
         });
     }
+    fn dispatch_stop_server_query(&mut self, profile_id: String, generation: u64) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let result = (|| {
+                let connection_id = engine.mysql_connection_id(profile_id.clone())?;
+                engine.cancel_mysql_query(profile_id, connection_id)
+            })();
+            handle.update(move |state, _| {
+                query::query_view::server_cancel_completed(state, generation, result);
+            });
+        });
+    }
     fn stop_query_worker(&mut self, _generation: u64) { /* the FFI call is synchronous; token drops later work */
     }
     fn record_query_history(&mut self, entry: query_history::HistoryEntry) {
@@ -949,7 +966,9 @@ fn persist_settings(
     let store = engine::FfiSettingsStore::new(engine);
     engine::save_settings(&store, settings).and_then(|()| {
         settings::save_timestamp_mode(&store, settings.default_timestamp_mode)
-            .map_err(|_| "Timestamp display could not be saved.".to_owned())
+            .map_err(|_| "Timestamp display could not be saved.".to_owned())?;
+        settings::save_theme_mode(&store, settings.theme_mode)
+            .map_err(|_| "Appearance preference could not be saved.".to_owned())
     })
 }
 
@@ -3760,9 +3779,11 @@ const APP_SCENES: &[(&str, fn(&mut State))] = &[
 #[cfg(not(debug_assertions))]
 const APP_SCENES: &[(&str, fn(&mut State))] = &[];
 
-fn app_kit(s: &State, dark: bool) -> rune_kit::Kit {
+fn app_kit(s: &State, system_dark: bool) -> rune_kit::Kit {
+    let theme_mode = s.settings.settings.theme_mode;
+    settings_view::appearance::set_active_theme_mode(theme_mode);
     settings_view::appearance::kit_with_accent(
-        &rune_theme_opencode::kit(dark),
+        &rune_theme_opencode::kit(theme_mode.resolve(system_dark)),
         s.settings.accent_applied.as_deref(),
     )
 }

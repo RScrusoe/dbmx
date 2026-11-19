@@ -804,7 +804,7 @@ mod tests {
         host.complete_table_export_mut().close();
     }
     fn runtime_view(host: &RuntimeHost, cx: &mut Cx<RuntimeHost>) -> El {
-        let kit = rune_theme_opencode::kit(cx.system_dark());
+        let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
         section(
             host,
             cx,

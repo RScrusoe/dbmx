@@ -424,7 +424,7 @@ mod tests {
     use rune::{Env, Key, KeyEvent, Runtime};
 
     fn export_runtime_view(state: &State, cx: &mut Cx<State>) -> El {
-        let kit = rune_theme_opencode::kit(cx.system_dark());
+        let kit = crate::app_kit(state, cx.system_dark());
         view(state, cx, &kit)
     }
 

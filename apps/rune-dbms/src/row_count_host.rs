@@ -654,7 +654,7 @@ mod tests {
     }
 
     fn count_control_view(host: &CountControlHost, cx: &mut Cx<CountControlHost>) -> El {
-        let kit = rune_theme_opencode::kit(cx.system_dark());
+        let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
         col().padding(8.0).child(control(host, &kit))
     }
 

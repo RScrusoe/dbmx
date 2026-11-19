@@ -76,6 +76,7 @@ fn state_settings_populated() -> State {
     let settings = crate::settings::AppSettings {
         startup_mode: crate::settings::StartupMode::Resume,
         default_timestamp_mode: crate::settings::TimestampDisplayMode::Local,
+        theme_mode: crate::settings::ThemeMode::System,
         connect_timeout_seconds: Some(15),
         query_timeout_seconds: Some(120),
     };
