@@ -731,21 +731,39 @@ fn load_database_catalog(state: &mut State, profile_id: String, refresh: bool) {
         let result = engine::database_catalog(engine, profile_id);
         handle.update(move |state, _| {
             if state.palette_open && state.palette_generation == generation && matches!(state.palette_layer, Layer::BrowseDatabases { ref profile_id } if profile_id == &profile_check) {
-                state.palette_loading = false;
-                match result {
-                    Ok(databases) => {
-                        state.palette_database_catalogs.insert(profile_check.clone(), databases.clone());
-                        if state.profile.as_deref() == Some(profile_check.as_str()) {
-                            state.databases = databases;
-                        }
-                        state.palette_error = None;
-                    }
-                    Err(error) => state.palette_error = Some(error),
-                }
-                rerank(state);
+                apply_database_catalog_result(state, &profile_check, result);
             }
         });
     });
+}
+
+/// Install a palette catalog result and reconcile the browse chooser's shared
+/// navigation state. Kept separate from the generation/layer fence so the
+/// reconciliation can be exercised without a worker thread or live engine.
+fn apply_database_catalog_result(
+    state: &mut State,
+    profile_id: &str,
+    result: Result<Vec<String>, String>,
+) {
+    state.palette_loading = false;
+    match result {
+        Ok(databases) => {
+            state
+                .palette_database_catalogs
+                .insert(profile_id.to_owned(), databases.clone());
+            if state.profile.as_deref() == Some(profile_id) {
+                state.databases = databases;
+                // The chooser error banner and connection health belong to the
+                // active profile. A refreshed catalog verifies that connection,
+                // so clear a stale failure left by the browse load path.
+                state.database_catalog_error = None;
+                state.set_connection_status(ConnectionStatus::Connected);
+            }
+            state.palette_error = None;
+        }
+        Err(error) => state.palette_error = Some(error),
+    }
+    rerank(state);
 }
 
 fn load_table_catalog(state: &mut State, database: Database, refresh: bool) {
@@ -1378,6 +1396,71 @@ pub(super) fn capture_inspector_cell(state: &mut State, row: usize, column: usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_catalog_success_clears_stale_browse_error_and_restores_connection_health() {
+        let mut state = State::default();
+        state.palette_layer = Layer::Default;
+        state.profile = Some("fixture-profile".into());
+        state.database_catalog_error = Some("stale browse chooser error".into());
+        state.set_connection_status(ConnectionStatus::Failed);
+        state.palette_loading = true;
+        state.palette_error = Some("stale palette error".into());
+
+        apply_database_catalog_result(&mut state, "fixture-profile", Ok(vec!["db_one".into()]));
+
+        assert!(
+            state.database_catalog_error.is_none(),
+            "a palette catalog success clears the stale browse chooser banner"
+        );
+        assert_eq!(state.connection_status, ConnectionStatus::Connected);
+        assert!(state.palette_error.is_none());
+        assert!(!state.palette_loading);
+        assert_eq!(state.databases, vec!["db_one".to_owned()]);
+    }
+
+    #[test]
+    fn palette_catalog_for_another_profile_leaves_active_connection_state_untouched() {
+        let mut state = State::default();
+        state.palette_layer = Layer::Default;
+        state.profile = Some("active-profile".into());
+        state.database_catalog_error = Some("active chooser error".into());
+        state.set_connection_status(ConnectionStatus::Failed);
+        state.palette_loading = true;
+
+        apply_database_catalog_result(&mut state, "other-profile", Ok(vec!["db".into()]));
+
+        assert_eq!(
+            state.database_catalog_error.as_deref(),
+            Some("active chooser error"),
+            "another profile's catalog must not clear the active chooser banner"
+        );
+        assert_eq!(state.connection_status, ConnectionStatus::Failed);
+        assert!(state
+            .palette_database_catalogs
+            .contains_key("other-profile"));
+        assert!(!state.palette_loading);
+    }
+
+    #[test]
+    fn palette_catalog_failure_keeps_browse_error_and_connection_health() {
+        let mut state = State::default();
+        state.palette_layer = Layer::Default;
+        state.profile = Some("fixture-profile".into());
+        state.database_catalog_error = Some("browse chooser error".into());
+        state.set_connection_status(ConnectionStatus::Failed);
+        state.palette_loading = true;
+
+        apply_database_catalog_result(&mut state, "fixture-profile", Err("catalog failed".into()));
+
+        assert_eq!(state.palette_error.as_deref(), Some("catalog failed"));
+        assert_eq!(
+            state.database_catalog_error.as_deref(),
+            Some("browse chooser error")
+        );
+        assert_eq!(state.connection_status, ConnectionStatus::Failed);
+        assert!(!state.palette_loading);
+    }
 
     fn resolved_inspector(state: &mut State, value: Option<&str>) {
         super::super::fixture_inspector_scene(state);

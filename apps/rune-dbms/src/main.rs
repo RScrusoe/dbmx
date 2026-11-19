@@ -5263,7 +5263,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
         .build(kit);
     let close = Button::new("Close")
         .variant(ButtonVariant::Ghost)
-        .on_press(|state: &mut State| state.inspector = None)
+        .on_press(reset_row_detail_state)
         .build(kit);
     panel = panel.child(
         row()
@@ -5569,16 +5569,12 @@ fn canonicalize_copy_value(raw: &str) -> String {
     }
 }
 
-/// Clipboard payload for a fully resolved inspector field. Swift's row-detail
-/// copy canonicalizes tree-eligible JSON with `compactJSONForSave`, so copying
-/// the raw database bytes here would paste a different string on each platform.
+/// Clipboard payload for a fully resolved inspector field. Every value that
+/// parses as JSON is compacted to the bytes Swift pastes via
+/// `compactJSONForSave`, regardless of tree eligibility, so copying the raw
+/// database bytes here would paste a different string on each platform.
 fn inspector_field_copy_value(cell: &grid::inspector::InspectorCell) -> Option<String> {
-    if cell.cached_json_tree.is_some() {
-        if let Some(raw) = cell.value.as_deref() {
-            return Some(canonicalize_copy_value(raw));
-        }
-    }
-    cell.value.clone()
+    cell.value.as_deref().map(canonicalize_copy_value)
 }
 
 fn copy_inspector_field(s: &mut State, row: usize, column: usize, tx: &mut Tx) {
@@ -7516,6 +7512,36 @@ mod tests {
     }
 
     #[test]
+    fn mounted_copy_field_canonicalizes_non_tree_json() {
+        fn inspector_fixture() -> State {
+            let mut state = State::default();
+            fixture_grid_scene(&mut state);
+            let mut inspected = grid::inspector::inspect_row(&state.grid, 0).unwrap();
+            let cell = &mut inspected.cells[4];
+            cell.value = Some(" { \"a\" : [ 1, 2 ], \"b\" : 2 } ".into());
+            cell.rendered_value = cell.value.clone();
+            cell.truncated = false;
+            cell.cached_json_tree = None;
+            state.inspector = Some(inspected);
+            state
+        }
+
+        let mut runtime = Runtime::new(
+            inspector_fixture(),
+            view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        click_element(&mut runtime, "row-inspector-copy-0-4");
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some(r#"{"a":[1,2],"b":2}"#)
+        );
+    }
+
+    #[test]
     fn canonicalize_copy_value_compacts_json_and_preserves_plain_bytes() {
         assert_eq!(
             canonicalize_copy_value(" { \"a\" : [ 1, 2 ], \"b\" : 2 } "),
@@ -8453,6 +8479,35 @@ mod tests {
         assert!(state.inspector.is_some());
 
         choose_table(&mut state, "another_table".into(), false);
+
+        assert!(state.inspector.is_none());
+        assert!(state.inspector_filter.text.is_empty());
+    }
+
+    #[test]
+    fn closing_row_inspector_clears_stale_column_filter() {
+        let mut state = State::default();
+        fixture_inspector_scene(&mut state);
+        state.inspector_filter = TextEdit::new("payload");
+        assert!(state.inspector.is_some());
+
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+        click_labeled_in(&mut runtime, "Close", "row-inspector");
+
+        assert!(runtime.state.inspector.is_none());
+        assert!(runtime.state.inspector_filter.text.is_empty());
+    }
+
+    #[test]
+    fn tab_switch_clears_stale_inspector_and_column_filter() {
+        let mut state = State::default();
+        tabs_host::initialize(&mut state, None);
+        fixture_grid_scene(&mut state);
+        state.inspector = grid::inspector::inspect_row(&state.grid, 0);
+        state.inspector_filter = TextEdit::new("payload");
+        assert!(state.inspector.is_some());
+
+        tabs_host::restore_active(&mut state, false);
 
         assert!(state.inspector.is_none());
         assert!(state.inspector_filter.text.is_empty());

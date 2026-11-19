@@ -291,7 +291,7 @@ fn perform(
                         .replace_text(added.value.unwrap_or_default());
                     state.filter_column = Some(added.column);
                     request_table_page(state, true, None);
-                    state.status = "Cell filter applied".into();
+                    state.status = crate::filter_host::FILTER_APPLIED_STATUS.into();
                     state.error = None;
                 }
                 Ok(None) => state.error = Some("This value cannot be used by that filter.".into()),

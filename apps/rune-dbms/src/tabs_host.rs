@@ -328,7 +328,7 @@ pub(super) fn restore_active(state: &mut State, request_page: bool) {
     state.grid_has_more = false;
     state.grid_key = None;
     state.grid = grid::GridState::default();
-    state.inspector = None;
+    reset_row_detail_state(state);
     state.loading = false;
     state.error = None;
     if let (Some(profile), Some(database), Some(table)) =

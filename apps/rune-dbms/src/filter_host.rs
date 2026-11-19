@@ -3,6 +3,9 @@ use crate::{filter_editor::FilterEditorEffect, filter_editor_view::FilterEditorH
 use crate::{timestamp_formatter as formatter, timestamp_host};
 use my_dbms_ffi::TableColumnRecord;
 
+/// Shared confirmation for applying filters from the editor or the cell menu.
+pub(crate) const FILTER_APPLIED_STATUS: &str = "Filters applied";
+
 /// Datetime filter input is always canonicalized for the executed predicate;
 /// display mode only affects how stored values are rendered.
 fn canonicalize_with_zone(
@@ -97,10 +100,16 @@ impl FilterEditorHost for State {
     }
 
     fn filter_editor_effect(&mut self, effect: FilterEditorEffect) {
-        match effect {
-            FilterEditorEffect::Apply(filters) => self.browse.filters = filters,
-            FilterEditorEffect::Clear => self.browse.filters.clear(),
-        }
+        let applied = match effect {
+            FilterEditorEffect::Apply(filters) => {
+                self.browse.filters = filters;
+                true
+            }
+            FilterEditorEffect::Clear => {
+                self.browse.filters.clear();
+                false
+            }
+        };
         self.browse.filter_draft = self.filter_editor.draft_rows();
         self.browse.offset = 0;
         self.filter_value.replace_text(
@@ -117,6 +126,12 @@ impl FilterEditorHost for State {
             .map(|filter| filter.column.clone());
         if self.table.is_some() {
             crate::request_table_page(self, true, None);
+        }
+        if applied {
+            // Set after the page request so the confirmation is not overwritten
+            // by the request's own "Engine unavailable" status.
+            self.status = FILTER_APPLIED_STATUS.into();
+            self.error = None;
         }
     }
 }
@@ -320,6 +335,7 @@ mod tests {
 
         // Positive control: a valid draft applies and does request a page,
         // proving the unchanged status above reflects a suppressed request.
+        runtime.state.error = Some("stale filter error".into());
         runtime.state.filter_editor.rows[0].value = "5".into();
         click_apply(&mut runtime);
         assert_eq!(
@@ -328,8 +344,12 @@ mod tests {
             "a valid draft applies"
         );
         assert_eq!(
-            runtime.state.status, "Engine unavailable",
-            "a valid draft reaches request_table_page with no engine attached"
+            runtime.state.status, FILTER_APPLIED_STATUS,
+            "filter apply reports the shared confirmation even without an engine"
+        );
+        assert!(
+            runtime.state.error.is_none(),
+            "a valid apply clears a stale error"
         );
     }
 }
