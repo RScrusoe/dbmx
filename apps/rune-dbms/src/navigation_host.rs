@@ -494,6 +494,19 @@ fn action_candidates() -> Vec<Item> {
         .collect()
 }
 
+fn pinned_table_ids(state: &State) -> HashSet<String> {
+    state
+        .pinned_tables
+        .iter()
+        .map(|pin| {
+            format!(
+                "table:{}:{}:{}",
+                pin.profile_id, pin.database_name, pin.table_name
+            )
+        })
+        .collect()
+}
+
 fn rerank(state: &mut State) {
     let query = state.palette_ui.query.text.clone();
     let parsed = Query::parse(&query, &state.palette_layer);
@@ -504,7 +517,8 @@ fn rerank(state: &mut State) {
         state.palette_ui.query.focused = focused;
     }
     let items = candidates(state);
-    state.palette_results = Model.rank(&items, &parsed.text);
+    let pinned_ids = pinned_table_ids(state);
+    state.palette_results = Model.rank_promoting_pins(&items, &parsed.text, &pinned_ids);
     state.palette_ui.highlight.reset();
 }
 
@@ -530,6 +544,25 @@ fn candidates(state: &State) -> Vec<Item> {
     match &state.palette_layer {
         Layer::Default => {
             items.extend(action_candidates());
+            for snippet in &state.saved_snippets {
+                items.push(Item {
+                    id: format!("snippet:{}", snippet.id),
+                    title: snippet.name.clone(),
+                    subtitle: Some(format!(
+                        "Saved snippet · {}",
+                        crate::query_history::preview_sql(&snippet.sql, 42)
+                    )),
+                    destination: Destination::SavedSnippet {
+                        id: snippet.id.clone(),
+                        name: snippet.name.clone(),
+                        sql: snippet.sql.clone(),
+                    },
+                    recency_rank: None,
+                    frequency: None,
+                    // Name-only lookup: no keyword/abbreviation binding (F-092).
+                    search_text: Some(snippet.name.clone()),
+                });
+            }
             for profile in profiles() {
                 items.push(Item {
                     id: format!("connection:{}", profile.id),
@@ -1012,6 +1045,11 @@ impl CommandPaletteHost for State {
                     self.palette_dismiss();
                 }
             }
+            Destination::SavedSnippet { sql, .. } => {
+                self.palette_dismiss();
+                super::show_sql(self);
+                crate::query::query_view::run_snippet_sql(self, sql);
+            }
             Destination::LoadDatabaseCatalog { profile_id } => {
                 load_database_catalog(self, profile_id, false)
             }
@@ -1440,6 +1478,41 @@ mod tests {
             .palette_database_catalogs
             .contains_key("other-profile"));
         assert!(!state.palette_loading);
+    }
+
+    #[test]
+    fn palette_finds_a_snippet_by_name_and_selecting_it_uses_the_validated_path() {
+        let mut state = State::default();
+        super::super::fixture_sql_scene(&mut state);
+        state.palette_layer = Layer::Default;
+        state.saved_snippets = vec![my_dbms_ffi::SavedSnippetRecord {
+            id: "s1".into(),
+            name: "Slow orders".into(),
+            sql: "SELECT * FROM orders WHERE total > 1000;".into(),
+        }];
+        state.palette_ui.query.text = "slow ord".into();
+        rerank(&mut state);
+        let item = state
+            .palette_results
+            .items
+            .iter()
+            .find(|item| matches!(item.destination, Destination::SavedSnippet { .. }))
+            .expect("snippet candidate")
+            .clone();
+        assert_eq!(item.title, "Slow orders");
+        assert_eq!(item.id, "snippet:s1");
+
+        CommandPaletteHost::palette_select(&mut state, item, false);
+        assert!(!state.palette_open);
+        assert_eq!(state.route, super::super::Route::Sql);
+        assert_eq!(
+            state.query_model.editor.text, "SELECT * FROM orders WHERE total > 1000;",
+            "exact snippet SQL is loaded into the console"
+        );
+        assert_eq!(
+            state.query_model.last_run_sql, "SELECT * FROM orders WHERE total > 1000",
+            "only the validated single statement is dispatched"
+        );
     }
 
     #[test]

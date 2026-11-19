@@ -991,6 +991,8 @@ fn destination_uses_profile(destination: &command_palette::Destination, profile_
         }
         Destination::LoadDatabaseCatalog { profile_id: id } => id == profile_id,
         Destination::LoadTableCatalog(database) => database.profile_id == profile_id,
+        // Snippets are user-authored preferences, not bound to one connection.
+        Destination::SavedSnippet { .. } => false,
         Destination::Tab { .. } | Destination::Action(_) => false,
     }
 }

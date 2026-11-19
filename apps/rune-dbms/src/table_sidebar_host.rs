@@ -47,6 +47,7 @@ pub(super) fn menu() -> PopupMenu {
             "forget-saved-filters",
             "Forget saved filters",
         ))
+        .item(PopupItem::new("toggle-pin-table", "Pin/Unpin table"))
         .item(PopupItem::new("export-csv", "Export CSV…"))
         .item(PopupItem::new("export-json", "Export JSON…"))
         .item(PopupItem::new("export-jsonl", "Export JSON Lines…"))
@@ -76,6 +77,7 @@ pub(super) fn dispatch(state: &mut State, target: Target, picked: Option<&str>, 
         Some("copy-create-table-sql") => copy_create_sql(state, target.clone()),
         Some("open-without-saved-filters") => open_without_filters(state, &target),
         Some("forget-saved-filters") => forget_saved_filters(state, target.clone()),
+        Some("toggle-pin-table") => toggle_pin(state, &target),
         Some(action) if export_format(action).is_some() => {
             complete_table_export_dispatch::open_for_target(
                 state,
@@ -159,6 +161,71 @@ pub(super) fn apply_create_sql_result<E>(
         }
     }
     true
+}
+
+fn toggle_pin(state: &mut State, target: &Target) {
+    state.table_sidebar.generation = state.table_sidebar.generation.wrapping_add(1);
+    let generation = state.table_sidebar.generation;
+    let Some(engine) = state.engine.clone() else {
+        state.status = "Unavailable: the database engine is not ready.".into();
+        return;
+    };
+    let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+        state.status = "Unavailable: the app is not ready.".into();
+        return;
+    };
+    let is_pinned = state.pinned_tables.iter().any(|pin| {
+        pin.profile_id == target.profile_id
+            && pin.database_name == target.database
+            && pin.table_name == target.table
+    });
+    let target = target.clone();
+    std::thread::spawn(move || {
+        let result = if is_pinned {
+            engine
+                .remove_pinned_table(
+                    target.profile_id.clone(),
+                    target.database.clone(),
+                    target.table.clone(),
+                )
+                .map(|_| ())
+        } else {
+            engine.add_pinned_table(
+                target.profile_id.clone(),
+                target.database.clone(),
+                target.table.clone(),
+            )
+        };
+        let pins = engine.pinned_tables(target.profile_id.clone(), target.database.clone());
+        handle.update(move |state, _| {
+            if !target_current(state, &target, generation) {
+                return;
+            }
+            match result {
+                Ok(()) => {
+                    state.status = if is_pinned {
+                        "Table unpinned".into()
+                    } else {
+                        "Table pinned".into()
+                    };
+                    state.error = None;
+                }
+                Err(_) => {
+                    state.status = "Could not update pinned tables".into();
+                    state.error = Some("The pinned table preference could not be updated.".into());
+                }
+            }
+            if let Ok(pins) = pins {
+                let pinned_names: std::collections::HashSet<String> =
+                    pins.iter().map(|pin| pin.table_name.clone()).collect();
+                state.tables = table_sidebar_navigation::order_tables_with_pins(
+                    std::mem::take(&mut state.tables),
+                    &pinned_names,
+                );
+                state.pinned_tables = pins;
+            }
+        });
+    });
 }
 
 fn forget_saved_filters(state: &mut State, target: Target) {

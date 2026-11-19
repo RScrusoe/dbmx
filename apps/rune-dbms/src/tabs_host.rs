@@ -138,11 +138,19 @@ pub(super) fn refresh_presentations(state: &mut State) {
                 (None, Some(profile)) => format!("{} · Choose database", profile.name),
                 (None, None) => "New Tab".to_owned(),
             };
+            let color_token = tab
+                .identity
+                .profile_id
+                .as_deref()
+                .and_then(|id| state.color_tags.get(id))
+                .filter(|token| crate::profile_editor::color_tag_hex(token).is_some())
+                .cloned();
             TabPresentation::new(
                 tab.id.clone(),
                 title,
                 tab.identity.profile_id.is_some() && tab.identity.database.is_some(),
             )
+            .with_color_token(color_token)
         })
         .collect();
 }
@@ -813,6 +821,27 @@ mod tests {
         state.settings.reset_accent();
         let kit = app_kit(&state, true);
         assert_eq!(state.tabs_view_accent(&kit).color, kit.c.text_accent);
+    }
+
+    #[test]
+    fn tab_presentations_carry_only_valid_color_tokens() {
+        let mut state = workspace(startup_session::SavedSessionTab {
+            profile_id: "second-profile".into(),
+            database_name: Some("second-db".into()),
+            table_name: Some("second-table".into()),
+        });
+        state
+            .color_tags
+            .insert("first-profile".into(), "red".into());
+        state
+            .color_tags
+            .insert("second-profile".into(), "not-a-color".into());
+        refresh_presentations(&mut state);
+        assert_eq!(state.tab_items[0].color_token.as_deref(), Some("red"));
+        assert!(
+            state.tab_items[1].color_token.is_none(),
+            "unknown tokens must not decorate a tab"
+        );
     }
 
     #[test]

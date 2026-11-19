@@ -27,6 +27,7 @@ mod visual_qa_workspace;
 #[rustfmt::skip]
 mod diagnostics_view;
 mod auto_refresh;
+mod cheat_sheet;
 mod complete_table_export;
 mod complete_table_export_dispatch;
 mod complete_table_export_host;
@@ -39,6 +40,7 @@ mod filter_host;
 #[cfg(test)]
 mod inspector_acceptance_tests;
 mod inspector_dispatch;
+mod keybind_catalog;
 mod local_page_sort;
 mod navigation_host;
 mod overview;
@@ -424,6 +426,11 @@ struct State {
     profile_delete_generation: HashMap<String, u64>,
     profile_mutations: Arc<profile_actions_host::ProfileMutationCoordinator>,
     palette_open: bool,
+    cheat_sheet_open: bool,
+    pinned_tables: Vec<my_dbms_ffi::PinnedTableRecord>,
+    saved_snippets: Vec<my_dbms_ffi::SavedSnippetRecord>,
+    snippet_id_sequence: u64,
+    color_tags: HashMap<String, String>,
     palette_ui: command_palette_view::CommandPaletteViewState,
     palette_layer: command_palette::Layer,
     palette_results: command_palette::RankedResults,
@@ -537,10 +544,18 @@ impl profile_editor::ProfileEditorHost for State {
         } else {
             None
         };
+        let color_tag = if action == profile_editor::ProfileEditorAction::Save {
+            self.profile_editor
+                .as_ref()
+                .and_then(|editor| editor.color_tag().map(str::to_owned))
+        } else {
+            None
+        };
         let mutation_generation = mutation
             .as_ref()
             .map(|(id, ticket)| (id.clone(), ticket.id()));
         std::thread::spawn(move || {
+            let tag_engine = engine.clone();
             let api = engine::FfiProfileEditorApi::new(engine);
             let result = match mutation {
                 Some((_, ticket)) => {
@@ -548,7 +563,33 @@ impl profile_editor::ProfileEditorHost for State {
                 }
                 None => engine::profile_editor_action(&api, action, input),
             };
+            let applied_tag = if action == profile_editor::ProfileEditorAction::Save {
+                match &result {
+                    Ok(engine::ProfileEditorResult::Saved(saved)) => {
+                        let persisted = match color_tag.as_deref() {
+                            Some(color) => tag_engine
+                                .set_color_tag(saved.id.clone(), color.to_owned())
+                                .is_ok(),
+                            None => tag_engine.remove_color_tag(saved.id.clone()).is_ok(),
+                        };
+                        persisted.then(|| (saved.id.clone(), color_tag.clone()))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             handle.update(move |state, _| {
+                if let Some((id, tag)) = applied_tag {
+                    match tag {
+                        Some(color) => {
+                            state.color_tags.insert(id, color);
+                        }
+                        None => {
+                            state.color_tags.remove(&id);
+                        }
+                    }
+                }
                 complete_profile_editor_action(
                     state,
                     session_id,
@@ -733,6 +774,24 @@ impl query::query_view::QueryConsoleHost for State {
     }
     fn set_query_history_open(&mut self, open: bool) {
         self.query_history_open = open;
+    }
+    fn save_snippet(&mut self, draft: query_history::SnippetDraft) -> Result<(), String> {
+        if let Some(error) = draft.validation_error() {
+            return Err(error.to_owned());
+        }
+        let Some(engine) = self.engine.clone() else {
+            return Err("Application state is not ready.".to_owned());
+        };
+        self.snippet_id_sequence = self.snippet_id_sequence.wrapping_add(1);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let id = format!("rune-snippet-{nanos}-{}", self.snippet_id_sequence);
+        engine
+            .save_snippet(id, draft.name, draft.sql)
+            .map_err(|_| "Could not save the snippet.".to_owned())?;
+        self.saved_snippets = engine.saved_snippets().unwrap_or_default();
+        Ok(())
     }
     fn install_query_page(&mut self, _page: TablePageRecord) {
         if let Some(prepared) = self.query_prepared.take() {
@@ -1430,6 +1489,13 @@ fn open_edit_profile(s: &mut State) {
     s.profile_editor = Some(profile_editor::ProfileEditorState::from_saved_profile(
         &profile,
     ));
+    let tag = match s.engine.as_ref() {
+        Some(engine) => engine.color_tag(profile.id.clone()).ok().flatten(),
+        None => s.color_tags.get(&profile.id).cloned(),
+    };
+    if let Some(editor) = s.profile_editor.as_mut() {
+        editor.set_color_tag(tag);
+    }
 }
 
 fn upsert_profile(profiles: &mut Vec<ConnectionProfileRecord>, saved: ConnectionProfileRecord) {
@@ -1704,6 +1770,13 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64, recent_revisio
                         profiles.len(),
                         if profiles.len() == 1 { "" } else { "s" }
                     );
+                    state.saved_snippets = engine.saved_snippets().unwrap_or_default();
+                    state.color_tags = engine
+                        .all_color_tags()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|tag| (tag.profile_id, tag.color))
+                        .collect();
                     state.engine = Some(engine);
                     state.settings.settings.default_timestamp_mode = timestamp_mode;
                     state.profiles = profiles;
@@ -2002,6 +2075,11 @@ fn choose_database(s: &mut State, name: String) {
         s.set_connection_status(ConnectionStatus::Failed);
         return;
     };
+    let pins = engine
+        .pinned_tables(profile.clone(), name.clone())
+        .unwrap_or_default();
+    let pinned_names: HashSet<String> = pins.iter().map(|pin| pin.table_name.clone()).collect();
+    s.pinned_tables = pins;
     let handle = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|x| x.clone()));
     if let Some(handle) = handle {
         std::thread::spawn(move || {
@@ -2018,7 +2096,10 @@ fn choose_database(s: &mut State, name: String) {
                         Ok(tables) => {
                             s.palette_table_catalogs
                                 .insert((profile.clone(), name.clone()), tables.clone());
-                            s.tables = tables;
+                            s.tables = table_sidebar_navigation::order_tables_with_pins(
+                                tables,
+                                &pinned_names,
+                            );
                             s.status = "Choose a table".into();
                             s.loading = false;
                             s.error = None;
@@ -2052,6 +2133,12 @@ fn refresh_table_catalog(s: &mut State) {
     s.error = None;
     s.loading = true;
     s.set_connection_status(ConnectionStatus::Connecting);
+    let pinned_names: HashSet<String> = s
+        .pinned_tables
+        .iter()
+        .filter(|pin| pin.profile_id == profile && pin.database_name == database)
+        .map(|pin| pin.table_name.clone())
+        .collect();
     let handle = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|x| x.clone()));
     if let Some(handle) = handle {
         std::thread::spawn(move || {
@@ -2067,7 +2154,10 @@ fn refresh_table_catalog(s: &mut State) {
                         Ok(tables) => {
                             s.palette_table_catalogs
                                 .insert((profile.clone(), database.clone()), tables.clone());
-                            s.tables = tables;
+                            s.tables = table_sidebar_navigation::order_tables_with_pins(
+                                tables,
+                                &pinned_names,
+                            );
                             s.status = "Table catalog refreshed".into();
                             s.error = None;
                             s.set_connection_status(ConnectionStatus::Connected);
@@ -2881,6 +2971,10 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         || s.query_history_open
         || s.export_open
         || s.diagnostics.confirmation.is_some();
+    let can_open_sheet = !text_input_owns_focus(s, tx) && !modal_open;
+    if cheat_sheet::handle_key(&mut s.cheat_sheet_open, event, can_open_sheet) {
+        return true;
+    }
     if table_sidebar_navigation::on_key(s, event, tx) {
         return true;
     }
@@ -3776,8 +3870,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         root
     };
-    if let Some(toasts) = toast_host::view(s, &kit, cx.is_reduced_motion()) {
+    let root = if let Some(toasts) = toast_host::view(s, &kit, cx.is_reduced_motion()) {
         root.child(toasts)
+    } else {
+        root
+    };
+    if let Some(sheet) = cheat_sheet::view(s.cheat_sheet_open, &kit, |st: &mut State| {
+        st.cheat_sheet_open = false
+    }) {
+        root.child(sheet)
     } else {
         root
     }
@@ -9302,6 +9403,30 @@ mod tests {
                 .into_owned(),
         )
         .expect("isolated test engine")
+    }
+
+    #[test]
+    fn saved_snippet_persists_name_and_sql_and_refreshes_state() {
+        let mut state = State::default();
+        state.engine = Some(isolated_test_engine("save-snippet"));
+        let sql = "SELECT  'a' \nFROM t;  ";
+        state
+            .save_snippet(query_history::SnippetDraft {
+                name: "Orders".into(),
+                sql: sql.to_owned(),
+            })
+            .expect("snippet saved");
+        assert_eq!(state.saved_snippets.len(), 1);
+        assert_eq!(state.saved_snippets[0].name, "Orders");
+        assert_eq!(state.saved_snippets[0].sql, sql);
+        let persisted = state
+            .engine
+            .as_ref()
+            .unwrap()
+            .saved_snippets()
+            .expect("read back");
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].sql, sql, "exact SQL bytes reach persistence");
     }
 
     #[test]

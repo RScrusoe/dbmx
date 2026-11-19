@@ -58,16 +58,79 @@ impl HistoryEntry {
     /// Single-line, bounded preview for the history list. Newlines become
     /// spaces and long statements get a trailing ellipsis.
     pub fn preview(&self, max_chars: usize) -> String {
-        let flat: String = self
-            .sql
-            .chars()
-            .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
-            .collect();
-        if flat.chars().count() <= max_chars {
-            return flat;
+        preview_sql(&self.sql, max_chars)
+    }
+}
+
+/// Single-line, bounded preview shared by history rows and saved snippets.
+pub fn preview_sql(sql: &str, max_chars: usize) -> String {
+    let flat: String = sql
+        .chars()
+        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+        .collect();
+    if flat.chars().count() <= max_chars {
+        return flat;
+    }
+    let prefix: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{prefix}…")
+}
+
+/// A user-authored saved SQL snippet, mirrored from the persistence record.
+/// Only a name and SQL text are ever held here; no keyword/abbreviation binding.
+#[allow(dead_code)] // wiring API: the history/palette host in main.rs builds these from engine records
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SavedSnippet {
+    pub id: String,
+    pub name: String,
+    pub sql: String,
+}
+
+#[allow(dead_code)] // wiring API: consume from the history/palette host
+impl SavedSnippet {
+    pub fn from_record(record: my_dbms_ffi::SavedSnippetRecord) -> Self {
+        Self {
+            id: record.id,
+            name: record.name,
+            sql: record.sql,
         }
-        let prefix: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{prefix}…")
+    }
+
+    pub fn preview(&self, max_chars: usize) -> String {
+        preview_sql(&self.sql, max_chars)
+    }
+}
+
+/// Draft for the "Save from history" flow: the user names a statement that is
+/// already visible in history. Pure data — the host owns threading and the
+/// engine call.
+#[allow(dead_code)] // wiring API: the "save from history" flow in main.rs uses this draft
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SnippetDraft {
+    pub name: String,
+    pub sql: String,
+}
+
+#[allow(dead_code)] // wiring API: consume from the "save from history" host
+impl SnippetDraft {
+    pub fn new(sql: impl Into<String>) -> Self {
+        Self {
+            name: String::new(),
+            sql: sql.into(),
+        }
+    }
+
+    /// First blocking problem, or `None` when the draft can be saved.
+    pub fn validation_error(&self) -> Option<&'static str> {
+        if self.sql.trim().is_empty() {
+            return Some("There is no statement to save.");
+        }
+        if self.name.trim().is_empty() {
+            return Some("Enter a name for this snippet.");
+        }
+        if self.name.trim().chars().count() > 120 {
+            return Some("Snippet names must be 120 characters or fewer.");
+        }
+        None
     }
 }
 
@@ -203,5 +266,56 @@ mod tests {
         let mut entry = entry("SELECT 1", "p1", "db_a", 1);
         entry.status = HistoryStatus::Cancelled;
         assert_eq!(entry.status.label(), "Cancelled");
+    }
+
+    #[test]
+    fn saved_snippet_mirrors_the_engine_record() {
+        let snippet = SavedSnippet::from_record(my_dbms_ffi::SavedSnippetRecord {
+            id: "s7".into(),
+            name: "Slow orders".into(),
+            sql: "SELECT * FROM orders WHERE total > 1000;".into(),
+        });
+        assert_eq!(snippet.id, "s7");
+        assert_eq!(snippet.name, "Slow orders");
+        assert_eq!(snippet.sql, "SELECT * FROM orders WHERE total > 1000;");
+    }
+
+    #[test]
+    fn saved_snippet_uses_the_same_bounded_preview() {
+        let snippet = SavedSnippet {
+            id: "s1".into(),
+            name: "Active".into(),
+            sql: "SELECT 'a' \nFROM t;  ".into(),
+        };
+        let preview = snippet.preview(8);
+        assert!(preview.chars().count() <= 8);
+        assert!(!preview.contains('\n'));
+        assert!(preview.ends_with('…'));
+    }
+
+    #[test]
+    fn snippet_draft_requires_name_and_sql() {
+        let mut draft = SnippetDraft::new("SELECT 1;");
+        assert_eq!(
+            draft.validation_error(),
+            Some("Enter a name for this snippet.")
+        );
+        draft.name = " One ".into();
+        assert_eq!(
+            draft.validation_error(),
+            None,
+            "surrounding space is trimmed only for validation"
+        );
+        draft.sql = "   ".into();
+        assert_eq!(
+            draft.validation_error(),
+            Some("There is no statement to save.")
+        );
+        draft.sql = "SELECT 1;".into();
+        draft.name = "x".repeat(121);
+        assert_eq!(
+            draft.validation_error(),
+            Some("Snippet names must be 120 characters or fewer.")
+        );
     }
 }

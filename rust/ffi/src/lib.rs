@@ -47,11 +47,13 @@ use tracing_subscriber::{
 
 mod explain;
 mod foreign_key_queries;
+mod preferences;
 mod profile_explorer;
 mod query_continuation;
 
 pub use explain::{build_explain_sql, plan_from_page};
 pub use my_dbms_connectors::{query_is_read_only, ExplainPlan, ExplainPlanNode, MAX_EXPLAIN_NODES};
+pub use preferences::{valid_color_tag, ColorTagRecord, PinnedTableRecord, SavedSnippetRecord};
 pub use query_continuation::{
     QueryContinuationGuard, QueryContinuationStart, QueryContinuationStore,
 };

@@ -18,7 +18,7 @@ use thiserror::Error;
 pub const COMPONENT_NAME: &str = "persistence";
 
 /// Latest schema owned by this crate.
-pub const CURRENT_SCHEMA_VERSION: u32 = 14;
+pub const CURRENT_SCHEMA_VERSION: u32 = 17;
 pub const MAX_RECENT_DATABASES_PER_PROFILE: usize = 5;
 const MAX_RECENT_DATABASES_PER_PROFILE_SQL: i64 = 5;
 pub const MAX_RECENT_QUICK_CONNECTS: usize = 10;
@@ -27,6 +27,23 @@ const MAX_RECENT_QUICK_CONNECTS_SQL: i64 = 10;
 /// Tables route. One entry per profile/database/table triple.
 pub const MAX_RECENT_VISITED_TABLES: usize = 50;
 const MAX_RECENT_VISITED_TABLES_SQL: i64 = 50;
+
+/// Cap on user-authored pinned tables per profile/database. Pins are durable
+/// preferences, not a data cache; the cap only bounds accidental unbounded
+/// growth and prunes the least-recently-added pin first.
+pub const MAX_PINNED_TABLES_PER_SCOPE: usize = 200;
+const MAX_PINNED_TABLES_PER_SCOPE_SQL: i64 = 200;
+/// Cap on user-authored saved SQL snippets. Snippets are durable preferences;
+/// the cap bounds the store and prunes the oldest first.
+pub const MAX_SAVED_SNIPPETS: usize = 200;
+const MAX_SAVED_SNIPPETS_SQL: i64 = 200;
+
+/// Rune-only color tags for connection profiles. Stored in a dedicated table
+/// keyed by profile ID; the shared UniFFI `ConnectionProfile` record is never
+/// extended (the Swift app stays protected).
+pub const COLOR_TAG_PALETTE: [&str; 8] = [
+    "red", "orange", "yellow", "green", "blue", "purple", "pink", "gray",
+];
 
 /// Page-size presets the table grid allows, mirrored from
 /// `my_dbms_connectors::ALLOWED_PAGE_ROWS` since persistence must not depend
@@ -114,6 +131,12 @@ pub enum PersistenceError {
     InvalidTableCatalogCache,
     #[error("usage event is invalid")]
     InvalidUsageEvent,
+    #[error("pinned table is invalid")]
+    InvalidPinnedTable,
+    #[error("saved snippet is invalid")]
+    InvalidSavedSnippet,
+    #[error("color tag is invalid")]
+    InvalidColorTag,
 }
 
 impl From<rusqlite::Error> for PersistenceError {
@@ -316,6 +339,40 @@ pub const APP_MIGRATIONS: &[Migration] = &[
         sql: "ALTER TABLE connection_profiles ADD COLUMN engine TEXT NOT NULL DEFAULT 'mysql'
                   CHECK(engine IN ('mysql', 'd1'));
               ALTER TABLE connection_profiles ADD COLUMN d1_account_id TEXT;",
+    },
+    Migration {
+        version: 15,
+        name: "create per-profile pinned tables",
+        sql: "CREATE TABLE pinned_tables (
+                  profile_id TEXT NOT NULL REFERENCES connection_profiles(profile_id) ON DELETE CASCADE,
+                  database_name TEXT NOT NULL CHECK(length(database_name) BETWEEN 1 AND 64),
+                  table_name TEXT NOT NULL CHECK(length(table_name) BETWEEN 1 AND 64),
+                  position INTEGER NOT NULL,
+                  PRIMARY KEY(profile_id, database_name, table_name)
+              );
+              CREATE INDEX pinned_tables_order
+                  ON pinned_tables(profile_id, database_name, position ASC, table_name ASC);",
+    },
+    Migration {
+        version: 16,
+        name: "create saved SQL snippets",
+        sql: "CREATE TABLE saved_snippets (
+                  snippet_id TEXT PRIMARY KEY NOT NULL,
+                  name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 120),
+                  sql TEXT NOT NULL CHECK(length(sql) BETWEEN 1 AND 1000000),
+                  created_at INTEGER NOT NULL
+              );
+              CREATE INDEX saved_snippets_name ON saved_snippets(name ASC);",
+    },
+    Migration {
+        version: 17,
+        name: "create Rune-only connection color tags",
+        sql: "CREATE TABLE connection_color_tags (
+                  profile_id TEXT PRIMARY KEY NOT NULL REFERENCES connection_profiles(profile_id) ON DELETE CASCADE,
+                  color TEXT NOT NULL CHECK(color IN (
+                      'red', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'gray'
+                  ))
+              );",
     },
 ];
 
@@ -2800,6 +2857,24 @@ impl PersistentStore {
     pub const fn usage_events(&mut self) -> UsageEventRepository<'_> {
         UsageEventRepository { store: self }
     }
+
+    /// Creates a typed repository for user-authored pinned tables.
+    #[must_use]
+    pub const fn pinned_tables(&mut self) -> PinnedTableRepository<'_> {
+        PinnedTableRepository { store: self }
+    }
+
+    /// Creates a typed repository for user-authored saved SQL snippets.
+    #[must_use]
+    pub const fn saved_snippets(&mut self) -> SavedSnippetRepository<'_> {
+        SavedSnippetRepository { store: self }
+    }
+
+    /// Creates a typed repository for Rune-only connection color tags.
+    #[must_use]
+    pub const fn connection_color_tags(&mut self) -> ConnectionColorTagRepository<'_> {
+        ConnectionColorTagRepository { store: self }
+    }
 }
 
 /// Combines a row count and its measured text bytes into the size estimate the
@@ -3574,6 +3649,392 @@ impl<'a> JsonReader<'a> {
     }
 }
 
+/// A user-authored pinned table. Pins are durable navigation preferences, not
+/// a data cache: they rank first in the palette and the table list.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct PinnedTable {
+    pub profile_id: ConnectionProfileId,
+    pub database_name: String,
+    pub table_name: String,
+}
+
+/// Typed repository for per-profile/per-database pinned tables.
+pub struct PinnedTableRepository<'a> {
+    store: &'a mut PersistentStore,
+}
+
+impl PinnedTableRepository<'_> {
+    /// Pins a table, assigning it the last position in its scope. Repeated pins
+    /// of the same triple are a no-op and never change ordering.
+    ///
+    /// # Errors
+    /// Returns a redacted error on invalid names or a failed atomic update.
+    pub fn add(
+        &mut self,
+        profile_id: &ConnectionProfileId,
+        database_name: &str,
+        table_name: &str,
+    ) -> Result<(), PersistenceError> {
+        validate_pinned_table(profile_id, database_name, table_name)?;
+        let transaction = self
+            .store
+            .connection
+            .transaction()
+            .map_err(PersistenceError::OperationFailed)?;
+        transaction
+            .execute(
+                "INSERT INTO pinned_tables(profile_id, database_name, table_name, position)
+                 VALUES (?1, ?2, ?3, COALESCE((
+                     SELECT MAX(position) + 1 FROM pinned_tables
+                     WHERE profile_id = ?1 AND database_name = ?2
+                 ), 1))
+                 ON CONFLICT(profile_id, database_name, table_name) DO NOTHING",
+                (profile_id.as_str(), database_name, table_name),
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        transaction
+            .execute(
+                "DELETE FROM pinned_tables
+                 WHERE profile_id = ?1 AND database_name = ?2
+                   AND (profile_id, database_name, table_name) NOT IN (
+                       SELECT profile_id, database_name, table_name FROM pinned_tables
+                       WHERE profile_id = ?1 AND database_name = ?2
+                       ORDER BY position DESC, table_name ASC
+                       LIMIT ?3
+                   )",
+                (
+                    profile_id.as_str(),
+                    database_name,
+                    MAX_PINNED_TABLES_PER_SCOPE_SQL,
+                ),
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        transaction
+            .commit()
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Removes a pin and reports whether it existed.
+    ///
+    /// # Errors
+    /// Returns a redacted error on invalid names or a failed deletion.
+    pub fn remove(
+        &mut self,
+        profile_id: &ConnectionProfileId,
+        database_name: &str,
+        table_name: &str,
+    ) -> Result<bool, PersistenceError> {
+        validate_pinned_table(profile_id, database_name, table_name)?;
+        self.store
+            .connection
+            .execute(
+                "DELETE FROM pinned_tables
+                 WHERE profile_id = ?1 AND database_name = ?2 AND table_name = ?3",
+                (profile_id.as_str(), database_name, table_name),
+            )
+            .map(|changed| changed != 0)
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Lists a scope's pins in explicit (oldest-added-first) order.
+    ///
+    /// # Errors
+    /// Returns a redacted error on invalid names or a failed query.
+    pub fn list(
+        &self,
+        profile_id: &ConnectionProfileId,
+        database_name: &str,
+    ) -> Result<Vec<PinnedTable>, PersistenceError> {
+        validate_pinned_table(profile_id, database_name, "probe")?;
+        let mut statement = self
+            .store
+            .connection
+            .prepare_cached(
+                "SELECT profile_id, database_name, table_name FROM pinned_tables
+                 WHERE profile_id = ?1 AND database_name = ?2
+                 ORDER BY position ASC, table_name ASC LIMIT ?3",
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        let pins = statement
+            .query_map(
+                (
+                    profile_id.as_str(),
+                    database_name,
+                    MAX_PINNED_TABLES_PER_SCOPE_SQL,
+                ),
+                |row| {
+                    Ok(PinnedTable {
+                        profile_id: ConnectionProfileId::new(row.get::<_, String>(0)?),
+                        database_name: row.get(1)?,
+                        table_name: row.get(2)?,
+                    })
+                },
+            )
+            .map_err(PersistenceError::OperationFailed)?
+            .collect::<Result<_, _>>()
+            .map_err(PersistenceError::OperationFailed)?;
+        Ok(pins)
+    }
+}
+
+fn validate_pinned_table(
+    profile_id: &ConnectionProfileId,
+    database_name: &str,
+    table_name: &str,
+) -> Result<(), PersistenceError> {
+    let valid_profile = !profile_id.as_str().is_empty()
+        && profile_id.as_str().len() <= 128
+        && !profile_id.as_str().contains('\0');
+    let valid_database = !database_name.is_empty()
+        && database_name.len() <= 64
+        && !database_name.contains('\0')
+        && database_name.trim() == database_name;
+    let valid_table = !table_name.is_empty()
+        && table_name.len() <= 64
+        && !table_name.contains('\0')
+        && table_name.trim() == table_name;
+    if valid_profile && valid_database && valid_table {
+        Ok(())
+    } else {
+        Err(PersistenceError::InvalidPinnedTable)
+    }
+}
+
+/// A user-authored saved SQL snippet. Only the name and SQL are stored;
+/// keyword/abbreviation binding is intentionally out of scope.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct SavedSnippet {
+    pub id: String,
+    pub name: String,
+    pub sql: String,
+}
+
+/// Typed repository for saved SQL snippets.
+pub struct SavedSnippetRepository<'a> {
+    store: &'a mut PersistentStore,
+}
+
+impl SavedSnippetRepository<'_> {
+    /// Inserts or updates a snippet by stable ID. The original creation time is
+    /// preserved so pruning always removes the oldest entries first.
+    ///
+    /// # Errors
+    /// Returns a redacted error on invalid input or a failed atomic update.
+    pub fn save(&mut self, id: &str, name: &str, sql: &str) -> Result<(), PersistenceError> {
+        validate_saved_snippet(id, name, sql)?;
+        let transaction = self
+            .store
+            .connection
+            .transaction()
+            .map_err(PersistenceError::OperationFailed)?;
+        transaction
+            .execute(
+                "INSERT INTO saved_snippets(snippet_id, name, sql, created_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(snippet_id) DO UPDATE SET
+                     name = excluded.name, sql = excluded.sql",
+                (id, name, sql, now_unix_seconds()),
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        transaction
+            .execute(
+                "DELETE FROM saved_snippets WHERE snippet_id IN (
+                     SELECT snippet_id FROM saved_snippets
+                     ORDER BY created_at ASC, snippet_id ASC
+                     LIMIT -1 OFFSET ?1
+                 )",
+                [MAX_SAVED_SNIPPETS_SQL],
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        transaction
+            .commit()
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Removes a snippet and reports whether it existed.
+    ///
+    /// # Errors
+    /// Returns a redacted error on invalid input or a failed deletion.
+    pub fn delete(&mut self, id: &str) -> Result<bool, PersistenceError> {
+        validate_snippet_id(id)?;
+        self.store
+            .connection
+            .execute("DELETE FROM saved_snippets WHERE snippet_id = ?1", [id])
+            .map(|changed| changed != 0)
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Lists all snippets in stable name order.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the query cannot be completed.
+    pub fn list(&self) -> Result<Vec<SavedSnippet>, PersistenceError> {
+        let mut statement = self
+            .store
+            .connection
+            .prepare_cached(
+                "SELECT snippet_id, name, sql FROM saved_snippets
+                 ORDER BY name ASC, snippet_id ASC LIMIT ?1",
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        let snippets = statement
+            .query_map([MAX_SAVED_SNIPPETS_SQL], |row| {
+                Ok(SavedSnippet {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    sql: row.get(2)?,
+                })
+            })
+            .map_err(PersistenceError::OperationFailed)?
+            .collect::<Result<_, _>>()
+            .map_err(PersistenceError::OperationFailed)?;
+        Ok(snippets)
+    }
+}
+
+fn validate_snippet_id(id: &str) -> Result<(), PersistenceError> {
+    if !id.is_empty() && id.len() <= 128 && !id.contains('\0') {
+        Ok(())
+    } else {
+        Err(PersistenceError::InvalidSavedSnippet)
+    }
+}
+
+fn validate_saved_snippet(id: &str, name: &str, sql: &str) -> Result<(), PersistenceError> {
+    let valid_name =
+        !name.is_empty() && name.len() <= 120 && !name.contains('\0') && name.trim() == name;
+    let valid_sql = !sql.is_empty() && sql.len() <= 1_000_000 && !sql.contains('\0');
+    if validate_snippet_id(id).is_ok() && valid_name && valid_sql {
+        Ok(())
+    } else {
+        Err(PersistenceError::InvalidSavedSnippet)
+    }
+}
+
+/// A Rune-only color tag assignment for a connection profile.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ColorTagAssignment {
+    pub profile_id: ConnectionProfileId,
+    pub color: String,
+}
+
+/// Typed repository for Rune-only per-profile color tags.
+pub struct ConnectionColorTagRepository<'a> {
+    store: &'a mut PersistentStore,
+}
+
+impl ConnectionColorTagRepository<'_> {
+    /// Sets (or replaces) a profile's color tag.
+    ///
+    /// # Errors
+    /// Returns [`PersistenceError::InvalidColorTag`] for an invalid profile ID
+    /// or a color outside [`COLOR_TAG_PALETTE`], or a redacted write error.
+    pub fn set(
+        &mut self,
+        profile_id: &ConnectionProfileId,
+        color: &str,
+    ) -> Result<(), PersistenceError> {
+        validate_color_tag(profile_id, color)?;
+        self.store
+            .connection
+            .execute(
+                "INSERT INTO connection_color_tags(profile_id, color) VALUES (?1, ?2)
+                 ON CONFLICT(profile_id) DO UPDATE SET color = excluded.color",
+                (profile_id.as_str(), color),
+            )
+            .map(|_| ())
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Reads a profile's color tag, if one has been set.
+    ///
+    /// # Errors
+    /// Returns [`PersistenceError::InvalidColorTag`] for an invalid profile ID
+    /// or a redacted query error.
+    pub fn get(
+        &self,
+        profile_id: &ConnectionProfileId,
+    ) -> Result<Option<String>, PersistenceError> {
+        validate_color_tag(profile_id, "red")?;
+        let mut statement = self
+            .store
+            .connection
+            .prepare_cached("SELECT color FROM connection_color_tags WHERE profile_id = ?1")
+            .map_err(PersistenceError::OperationFailed)?;
+        let mut rows = statement
+            .query([profile_id.as_str()])
+            .map_err(PersistenceError::OperationFailed)?;
+        rows.next()
+            .map_err(PersistenceError::OperationFailed)?
+            .map(|row| {
+                row.get::<_, String>(0)
+                    .map_err(PersistenceError::OperationFailed)
+            })
+            .transpose()
+    }
+
+    /// Removes a profile's color tag and reports whether it existed.
+    ///
+    /// # Errors
+    /// Returns a redacted error on invalid input or a failed deletion.
+    pub fn remove(&mut self, profile_id: &ConnectionProfileId) -> Result<bool, PersistenceError> {
+        validate_color_tag(profile_id, "red")?;
+        self.store
+            .connection
+            .execute(
+                "DELETE FROM connection_color_tags WHERE profile_id = ?1",
+                [profile_id.as_str()],
+            )
+            .map(|changed| changed != 0)
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Lists every assigned color tag in one bounded read for the tab strip.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the query cannot be completed.
+    pub fn list_all(&self) -> Result<Vec<ColorTagAssignment>, PersistenceError> {
+        let mut statement = self
+            .store
+            .connection
+            .prepare_cached(
+                "SELECT profile_id, color FROM connection_color_tags ORDER BY profile_id ASC",
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        let assignments = statement
+            .query_map([], |row| {
+                Ok(ColorTagAssignment {
+                    profile_id: ConnectionProfileId::new(row.get::<_, String>(0)?),
+                    color: row.get(1)?,
+                })
+            })
+            .map_err(PersistenceError::OperationFailed)?
+            .collect::<Result<_, _>>()
+            .map_err(PersistenceError::OperationFailed)?;
+        Ok(assignments)
+    }
+}
+
+/// Returns whether `color` is one of the approved Rune-only palette tokens.
+#[must_use]
+pub fn is_valid_color_tag(color: &str) -> bool {
+    COLOR_TAG_PALETTE.contains(&color)
+}
+
+fn validate_color_tag(
+    profile_id: &ConnectionProfileId,
+    color: &str,
+) -> Result<(), PersistenceError> {
+    let valid_profile = !profile_id.as_str().is_empty()
+        && profile_id.as_str().len() <= 128
+        && !profile_id.as_str().contains('\0');
+    if valid_profile && is_valid_color_tag(color) {
+        Ok(())
+    } else {
+        Err(PersistenceError::InvalidColorTag)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -3819,12 +4280,15 @@ mod tests {
             names,
             [
                 "app_settings",
+                "connection_color_tags",
                 "connection_profiles",
                 "credentials",
                 "database_catalog_cache",
+                "pinned_tables",
                 "recent_databases",
                 "recent_quick_connects",
                 "recent_visited_tables",
+                "saved_snippets",
                 "sqlite_sequence",
                 "table_browse_preferences",
                 "table_catalog_cache",
@@ -6773,6 +7237,217 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(note, "keep me");
+        Ok(())
+    }
+
+    fn seed_profile(store: &mut PersistentStore, id: &str) -> Result<(), PersistenceError> {
+        store
+            .connection_profiles()
+            .save(&recent_profile(id), &CleartextCredential::new(""))
+    }
+
+    #[test]
+    fn pinned_tables_are_ordered_idempotent_scoped_and_cascade() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        seed_profile(&mut store, "profile-a")?;
+        seed_profile(&mut store, "profile-b")?;
+        let a = ConnectionProfileId::new("profile-a");
+        let b = ConnectionProfileId::new("profile-b");
+
+        store.pinned_tables().add(&a, "tenant", "candidates")?;
+        store.pinned_tables().add(&a, "tenant", "placements")?;
+        store.pinned_tables().add(&a, "tenant", "candidates")?;
+        store.pinned_tables().add(&a, "other", "jobs")?;
+        store.pinned_tables().add(&b, "tenant", "invoices")?;
+
+        let pins = store.pinned_tables().list(&a, "tenant")?;
+        assert_eq!(
+            pins.iter()
+                .map(|pin| pin.table_name.as_str())
+                .collect::<Vec<_>>(),
+            ["candidates", "placements"],
+            "pins keep insertion order and re-pinning is a no-op"
+        );
+        assert_eq!(store.pinned_tables().list(&a, "other")?.len(), 1);
+        assert_eq!(store.pinned_tables().list(&b, "tenant")?.len(), 1);
+        assert_eq!(store.pinned_tables().list(&a, "missing")?.len(), 0);
+
+        assert!(store.pinned_tables().remove(&a, "tenant", "candidates")?);
+        assert!(!store.pinned_tables().remove(&a, "tenant", "candidates")?);
+        assert_eq!(store.pinned_tables().list(&a, "tenant")?.len(), 1);
+
+        store.connection_profiles().delete(&a)?;
+        assert!(store.pinned_tables().list(&a, "tenant")?.is_empty());
+        assert!(store.pinned_tables().list(&a, "other")?.is_empty());
+        assert_eq!(store.pinned_tables().list(&b, "tenant")?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_tables_reject_invalid_names_and_survive_reopen() -> Result<(), PersistenceError> {
+        let directory = tempfile::tempdir().map_err(|_| PersistenceError::InvalidMigrationPlan)?;
+        let path = directory.path().join("state.sqlite");
+        let a = ConnectionProfileId::new("profile-a");
+        {
+            let mut store = PersistentStore::open_file(&path)?;
+            seed_profile(&mut store, "profile-a")?;
+            for (db, table) in [
+                ("", "t"),
+                (" db", "t"),
+                ("db", ""),
+                ("db", " t "),
+                ("db\0x", "t"),
+            ] {
+                assert!(matches!(
+                    store.pinned_tables().add(&a, db, table),
+                    Err(PersistenceError::InvalidPinnedTable)
+                ));
+            }
+            store.pinned_tables().add(&a, "tenant", "candidates")?;
+            assert_eq!(store.pinned_tables().list(&a, "tenant")?.len(), 1);
+        }
+        let mut reopened = PersistentStore::open_file(&path)?;
+        assert_eq!(
+            reopened.pinned_tables().list(&a, "tenant")?.len(),
+            1,
+            "pins persist across reopen"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn saved_snippets_round_trip_upsert_delete_and_validate() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        store.saved_snippets().save(
+            "s1",
+            "Active candidates",
+            "SELECT * FROM candidates WHERE active = 1;",
+        )?;
+        store
+            .saved_snippets()
+            .save("s2", "Placements", "SELECT 1;")?;
+        let all = store.saved_snippets().list()?;
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].name, "Active candidates");
+        assert_eq!(all[1].id, "s2");
+
+        store.saved_snippets().save("s1", "Renamed", "SELECT 2;")?;
+        let all = store.saved_snippets().list()?;
+        assert_eq!(all.len(), 2, "upsert does not duplicate");
+        let renamed = all
+            .iter()
+            .find(|snippet| snippet.id == "s1")
+            .expect("s1 exists");
+        assert_eq!(renamed.name, "Renamed");
+        assert_eq!(renamed.sql, "SELECT 2;");
+
+        assert!(store.saved_snippets().delete("s2")?);
+        assert!(!store.saved_snippets().delete("s2")?);
+        assert_eq!(store.saved_snippets().list()?.len(), 1);
+
+        for (id, name, sql) in [
+            ("", "n", "SELECT 1;"),
+            ("s", "", "SELECT 1;"),
+            ("s", " n", "SELECT 1;"),
+            ("s", "n", ""),
+            ("s\0x", "n", "SELECT 1;"),
+        ] {
+            assert!(matches!(
+                store.saved_snippets().save(id, name, sql),
+                Err(PersistenceError::InvalidSavedSnippet)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn color_tags_validate_persist_and_cascade() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        seed_profile(&mut store, "prod")?;
+        seed_profile(&mut store, "preprod")?;
+        let prod = ConnectionProfileId::new("prod");
+        let preprod = ConnectionProfileId::new("preprod");
+
+        assert!(is_valid_color_tag("red"));
+        assert!(!is_valid_color_tag("neon-laser"));
+
+        assert_eq!(store.connection_color_tags().get(&prod)?, None);
+        store.connection_color_tags().set(&prod, "red")?;
+        store.connection_color_tags().set(&preprod, "green")?;
+        assert_eq!(
+            store.connection_color_tags().get(&prod)?.as_deref(),
+            Some("red")
+        );
+        store.connection_color_tags().set(&prod, "blue")?;
+        assert_eq!(
+            store.connection_color_tags().get(&prod)?.as_deref(),
+            Some("blue")
+        );
+
+        let all = store.connection_color_tags().list_all()?;
+        assert_eq!(all.len(), 2);
+        assert!(all.contains(&ColorTagAssignment {
+            profile_id: prod.clone(),
+            color: "blue".into(),
+        }));
+        assert!(all.contains(&ColorTagAssignment {
+            profile_id: preprod.clone(),
+            color: "green".into(),
+        }));
+
+        assert!(matches!(
+            store.connection_color_tags().set(&prod, "neon-laser"),
+            Err(PersistenceError::InvalidColorTag)
+        ));
+
+        assert!(store.connection_color_tags().remove(&prod)?);
+        assert_eq!(store.connection_color_tags().get(&prod)?, None);
+        store.connection_color_tags().set(&preprod, "green")?;
+        store.connection_profiles().delete(&preprod)?;
+        assert_eq!(store.connection_color_tags().list_all()?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_15_to_17_preserves_existing_profile_data() -> Result<(), PersistenceError> {
+        let connection =
+            rusqlite::Connection::open_in_memory().map_err(PersistenceError::OpenFailed)?;
+        for migration in &APP_MIGRATIONS[..14] {
+            connection.execute_batch(migration.sql)?;
+        }
+        connection.pragma_update(None, "user_version", 14)?;
+        connection.execute_batch(
+            "INSERT INTO connection_profiles(
+                 profile_id, name, host, port, username, access_mode, tls_mode,
+                 default_database, folder, engine, d1_account_id
+             ) VALUES ('legacy', 'Legacy', 'db.internal', 3306, 'reader',
+                       'read_only', 'required', 'tenant', NULL, 'mysql', NULL);",
+        )?;
+        let mut store = PersistentStore { connection };
+        store.migrate(APP_MIGRATIONS)?;
+        assert_eq!(store.schema_version()?, CURRENT_SCHEMA_VERSION);
+
+        let profile = store
+            .connection_profiles()
+            .read(&ConnectionProfileId::new("legacy"))?
+            .expect("legacy profile survived migration");
+        assert_eq!(profile.name(), "Legacy");
+        store
+            .pinned_tables()
+            .add(&ConnectionProfileId::new("legacy"), "tenant", "candidates")?;
+        store.saved_snippets().save("s1", "Q", "SELECT 1;")?;
+        store
+            .connection_color_tags()
+            .set(&ConnectionProfileId::new("legacy"), "purple")?;
+        assert_eq!(
+            store
+                .pinned_tables()
+                .list(&ConnectionProfileId::new("legacy"), "tenant")?
+                .len(),
+            1
+        );
+        assert_eq!(store.saved_snippets().list()?.len(), 1);
+        assert_eq!(store.connection_color_tags().list_all()?.len(), 1);
         Ok(())
     }
 }

@@ -346,6 +346,7 @@ fn result_row<H: CommandPaletteHost>(
         Destination::LoadDatabaseCatalog { .. } | Destination::LoadTableCatalog(_) => "↓",
         Destination::Tab { .. } => "▣",
         Destination::RecentDestination { .. } => "◷",
+        Destination::SavedSnippet { .. } => "✎",
         Destination::Action(_) => "ϟ",
     };
     let mut item_row = row()
@@ -495,6 +496,7 @@ fn row_kind(item: &Item) -> &'static str {
         }
         Destination::Tab { .. } => "Open tab",
         Destination::RecentDestination { .. } => "Recent table",
+        Destination::SavedSnippet { .. } => "Saved snippet",
         Destination::Action(_) => "Action",
     }
 }
@@ -564,6 +566,50 @@ mod tests {
             profile_id: "p".into(),
             name: "tenant".into(),
         };
+    }
+
+    #[test]
+    fn saved_snippet_row_renders_with_the_existing_row_style() {
+        let snippet = Item {
+            id: "snippet:s1".into(),
+            title: "Slow orders".into(),
+            subtitle: Some("Saved snippet".into()),
+            destination: Destination::SavedSnippet {
+                id: "s1".into(),
+                name: "Slow orders".into(),
+                sql: "SELECT 1".into(),
+            },
+            recency_rank: None,
+            frequency: None,
+            search_text: None,
+        };
+        assert_eq!(row_kind(&snippet), "Saved snippet");
+        let host = TestHost {
+            ui: CommandPaletteViewState::default(),
+            layer: Layer::Default,
+            results: RankedResults {
+                items: vec![snippet],
+                is_truncated: false,
+            },
+            selected: vec![],
+            dismissed: false,
+            back_handled: false,
+            query_changed_calls: 0,
+        };
+        let mut runtime = rune::Runtime::new(
+            host,
+            |host, cx| view(host, cx, &Kit::neutral(true)),
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        assert!(elements
+            .iter()
+            .any(|element| element.text.as_deref() == Some("Slow orders")));
+        assert!(elements
+            .iter()
+            .any(|element| element.text.as_deref() == Some("✎")));
     }
 
     struct TestHost {

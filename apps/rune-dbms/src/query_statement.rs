@@ -165,6 +165,19 @@ pub fn statements(source: &str) -> Vec<SqlStatement> {
     output
 }
 
+/// Validate a candidate "run selection" snippet. Returns the one trimmed
+/// statement only when the text holds exactly one executable statement; `None`
+/// for empty, whitespace/comment-only, or multi-statement selections. This
+/// reuses the editor's own splitter so a selection cannot bypass the
+/// single-statement gate that the engine's policy path assumes.
+pub fn single_statement(selection: &str) -> Option<String> {
+    let mut parts = statements(selection);
+    if parts.len() != 1 {
+        return None;
+    }
+    Some(parts.remove(0).text)
+}
+
 /// Select the statement at a Swift-compatible UTF-16 caret offset. Separator
 /// characters belong to the preceding statement; blank gaps choose the next.
 pub fn statement_at_utf16(
@@ -292,6 +305,36 @@ mod tests {
                 .map(|s| s.text.as_str())
                 .collect::<Vec<_>>(),
             ["SELECT 1", "DELIMITER //\nSELECT 2 //"]
+        );
+    }
+
+    #[test]
+    fn single_statement_accepts_exactly_one_executable_statement() {
+        assert_eq!(
+            single_statement("  SELECT 1;  ").as_deref(),
+            Some("SELECT 1")
+        );
+        assert_eq!(
+            single_statement("SELECT 'a;b' -- keep").as_deref(),
+            Some("SELECT 'a;b' -- keep")
+        );
+        assert_eq!(
+            single_statement("UPDATE t SET x = 1").as_deref(),
+            Some("UPDATE t SET x = 1")
+        );
+    }
+
+    #[test]
+    fn single_statement_rejects_empty_comment_only_and_multi_statement_text() {
+        assert_eq!(single_statement(""), None);
+        assert_eq!(single_statement("   \n\t "), None);
+        assert_eq!(single_statement("-- only a comment"), None);
+        assert_eq!(single_statement("/* only a comment */"), None);
+        assert_eq!(single_statement("SELECT 1; SELECT 2"), None);
+        assert_eq!(single_statement("SELECT 1;\nSELECT 2;"), None);
+        assert_eq!(
+            single_statement("DELIMITER //\nSELECT 1 //\nSELECT 2 //"),
+            None
         );
     }
 }

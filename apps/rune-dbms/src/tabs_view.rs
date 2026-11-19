@@ -21,6 +21,8 @@ pub struct TabPresentation {
     pub id: String,
     pub title: String,
     pub can_duplicate: bool,
+    /// Stored color-token for the profile behind this tab, when one exists.
+    pub color_token: Option<String>,
 }
 
 impl TabPresentation {
@@ -29,7 +31,13 @@ impl TabPresentation {
             id: id.into(),
             title: title.into(),
             can_duplicate,
+            color_token: None,
         }
+    }
+
+    pub fn with_color_token(mut self, token: Option<String>) -> Self {
+        self.color_token = token;
+        self
     }
 
     /// Swift shows the table name as the compact label, keeping the full path in its tooltip.
@@ -256,6 +264,40 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
             } else {
                 Color::TRANSPARENT
             });
+        // F-093: a short tag-colored leading segment on the existing 2px rule.
+        // Untagged tabs keep the mark exactly as before and no geometry moves.
+        let active_mark = match item
+            .color_token
+            .as_deref()
+            .and_then(crate::profile_editor::color_tag_hex)
+            .and_then(|hex| rune::color::hex(hex))
+        {
+            Some(tag_color) => row()
+                .key(format!("context-tab-tag-mark-{}", item.id))
+                .label(format!(
+                    "{} connection tag",
+                    crate::profile_editor::color_tag_name(
+                        item.color_token.as_deref().unwrap_or("")
+                    )
+                ))
+                .w_full()
+                .h(2.0)
+                .radius(1.0)
+                .child(
+                    row()
+                        .key(format!("context-tab-tag-dot-{}", item.id))
+                        .w(14.0)
+                        .h(2.0)
+                        .radius(1.0)
+                        .fill(tag_color),
+                )
+                .child(row().grow(1.0).h(2.0).fill(if active {
+                    accent.color
+                } else {
+                    Color::TRANSPARENT
+                })),
+            None => active_mark,
+        };
         tab = tab.child(body).child(if active {
             active_mark.matched("active-tab-rule")
         } else {
@@ -538,6 +580,53 @@ mod tests {
                 tab.rect[0] < 88.0,
                 "fullscreen should release reserved space"
             );
+        }
+    }
+
+    #[test]
+    fn color_tag_decorates_the_rule_without_moving_tabs_at_either_size() {
+        use rune::{Env, Runtime};
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let untagged = Host {
+                items: vec![TabPresentation::new("one", "Prod · tenant › orders", true)],
+                active: "one".into(),
+                add_ok: true,
+                ..Host::default()
+            };
+            let tagged = Host {
+                items: vec![TabPresentation::new("one", "Prod · tenant › orders", true)
+                    .with_color_token(Some("red".into()))],
+                active: "one".into(),
+                add_ok: true,
+                ..Host::default()
+            };
+            let mut plain = Runtime::new(untagged, runtime_view, size, Env::new(true, 1.0));
+            plain.frame(0.0);
+            let mut decorated = Runtime::new(tagged, runtime_view, size, Env::new(true, 1.0));
+            decorated.frame(0.0);
+            assert!(!plain
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("context-tab-tag-mark-one")));
+            let decorated_elements = decorated.elements();
+            let mark = decorated_elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some("context-tab-tag-dot-one"))
+                .expect("tagged tab shows a color segment");
+            assert_eq!(mark.fill, rune::color::hex("#E5484D").unwrap());
+            let plain_tab = plain
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("context-tab-one"))
+                .unwrap()
+                .rect;
+            let tagged_tab = decorated
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("context-tab-one"))
+                .unwrap()
+                .rect;
+            assert_eq!(plain_tab, tagged_tab, "tag must not change tab geometry");
         }
     }
 

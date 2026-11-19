@@ -26,8 +26,8 @@ use super::{
     MAX_QUERY_ROWS,
 };
 use crate::grid::{inspector::InspectorValueStyle, GridState, HeaderSortScope};
-use crate::query_history::{HistoryEntry, HistoryStatus, QueryHistory};
-use rune::{col, el, row, text, Cx, El, Icon, ScrollSpec, TextEdit, TextStyle, Tx};
+use crate::query_history::{HistoryEntry, HistoryStatus, QueryHistory, SnippetDraft};
+use rune::{col, el, row, text, Cx, El, Icon, Key, ScrollSpec, TextEdit, TextStyle, Tx};
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 use std::time::Duration;
 
@@ -125,6 +125,11 @@ pub struct QueryConsoleModel {
     /// Connection context captured at dispatch, so a database switch during a
     /// run cannot file its history entry under the wrong database.
     pub last_run_context: Option<(String, String)>,
+    /// Pending "save from history" flow. Holds the exact SQL bytes of the run
+    /// the user chose; only the name is still missing.
+    pub snippet_draft: Option<SnippetDraft>,
+    pub snippet_name: TextEdit,
+    pub snippet_error: Option<String>,
 }
 
 impl Default for QueryConsoleModel {
@@ -143,6 +148,9 @@ impl Default for QueryConsoleModel {
             completion: CompletionState::default(),
             run_started_at: None,
             last_run_context: None,
+            snippet_draft: None,
+            snippet_name: TextEdit::default(),
+            snippet_error: None,
         }
     }
 }
@@ -174,6 +182,13 @@ pub trait QueryConsoleHost: 'static {
         false
     }
     fn set_query_history_open(&mut self, _open: bool) {}
+
+    /// Persist a user-authored snippet. The default keeps existing hosts and
+    /// tests unchanged; the application host routes this to the engine and
+    /// refreshes its in-memory snippet catalog. SQL is never logged here.
+    fn save_snippet(&mut self, _draft: SnippetDraft) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Called by the host's worker completion trampoline on the Rune app thread.
@@ -277,6 +292,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
     let current_enabled =
         !running && !model.editor.text.trim().is_empty() && host.query_context().is_some();
     let all_enabled = current_enabled;
+    let selection_enabled = current_enabled && model.editor.anchor != model.editor.focus;
     let explain_sql = {
         let caret_utf16 = caret_utf16(&model.editor);
         explain_target(&model.editor.text, caret_utf16, StatementSelection::Current)
@@ -303,6 +319,15 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
         .on_press(|host: &mut H| run(host, StatementSelection::All))
         .build(kit)
         .key("query-run-all");
+    let run_selection_button = Button::new("Run selection")
+        .variant(ButtonVariant::Neutral)
+        .icon(&RUN_ICON)
+        .help("Run the selected SQL as one validated statement")
+        .shortcut("cmd+shift+return")
+        .disabled(!selection_enabled)
+        .on_press(|host: &mut H| run_selection(host))
+        .build(kit)
+        .key("query-run-selection");
     let stop = Button::new("Cancel")
         .variant(ButtonVariant::Neutral)
         .disabled(!running)
@@ -563,6 +588,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                 .gap(8.0)
                 .child(run_current)
                 .child(run_all)
+                .child(run_selection_button)
                 .child(stop)
                 .child(format)
                 .child(explain)
@@ -595,6 +621,167 @@ pub(crate) fn rerun_history_sql<H: QueryConsoleHost>(host: &mut H, sql: String) 
     host.query_model_mut().editor = TextEdit::new(sql);
     host.set_query_history_open(false);
     run(host, StatementSelection::All);
+}
+
+/// Load a saved snippet into the console and run it through the exact same
+/// single-statement gate and controller/policy path as a manual Run. The SQL
+/// bytes are validated before anything reaches `dispatch_query`; a multi-line
+/// snippet is still one statement, and a multi-statement snippet is refused.
+pub(crate) fn run_snippet_sql<H: QueryConsoleHost>(host: &mut H, sql: String) {
+    let Some(statement) = crate::query_statement::single_statement(&sql) else {
+        let model = host.query_model_mut();
+        model.error = Some("Snippets must contain exactly one statement.".into());
+        model.message = "Snippet was not run.".into();
+        return;
+    };
+    let mut editor = TextEdit::new(sql);
+    editor.focused = true;
+    host.query_model_mut().editor = editor;
+    host.set_query_history_open(false);
+    let Some(context) = host.query_context() else {
+        let model = host.query_model_mut();
+        model.error = Some("Choose a connected profile and database first.".into());
+        return;
+    };
+    let row_limit = host.query_model().row_limit;
+    match host.query_model_mut().controller.prepare(
+        &context,
+        &statement,
+        0,
+        StatementSelection::All,
+        row_limit,
+    ) {
+        PrepareQuery::NoStatements => {
+            host.query_model_mut().error =
+                Some("Snippets must contain exactly one statement.".into());
+        }
+        PrepareQuery::Dispatch(request) => {
+            let model = host.query_model_mut();
+            model.active_token = Some(request.token.clone());
+            model.last_run_sql = statement;
+            model.run_started_at = Some(crate::browse_refresh_host::monotonic_now());
+            model.last_run_context = Some((context.profile_id.clone(), context.database.clone()));
+            model.message = "Running query…".into();
+            model.error = None;
+            model.load_more_in_flight = false;
+            host.dispatch_query(request);
+        }
+    }
+}
+
+/// Open the naming prompt for a statement already visible in history. The SQL
+/// is carried over as the exact stored bytes, never normalized or logged.
+pub(crate) fn begin_save_snippet<H: QueryConsoleHost>(host: &mut H, sql: &str) {
+    let model = host.query_model_mut();
+    model.snippet_draft = Some(SnippetDraft::new(sql.to_owned()));
+    model.snippet_name = TextEdit::default();
+    model.snippet_name.focused = true;
+    model.snippet_error = None;
+}
+
+fn commit_save_snippet<H: QueryConsoleHost>(host: &mut H) {
+    let Some(mut draft) = host.query_model().snippet_draft.clone() else {
+        return;
+    };
+    draft.name = host.query_model().snippet_name.text.clone();
+    if let Some(error) = draft.validation_error() {
+        host.query_model_mut().snippet_error = Some(error.into());
+        return;
+    }
+    match host.save_snippet(draft) {
+        Ok(()) => {
+            let model = host.query_model_mut();
+            model.snippet_draft = None;
+            model.snippet_error = None;
+        }
+        Err(message) => host.query_model_mut().snippet_error = Some(message),
+    }
+}
+
+fn cancel_save_snippet<H: QueryConsoleHost>(host: &mut H) {
+    let model = host.query_model_mut();
+    model.snippet_draft = None;
+    model.snippet_error = None;
+}
+
+/// Small naming prompt layered over the history modal. This is the same
+/// text-input + modal pattern used elsewhere in the shell; the stored SQL is
+/// already fixed in the draft and is never rendered or logged here.
+fn snippet_name_modal<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
+    let c = &kit.c;
+    let input = TextInput::new(&host.query_model().snippet_name)
+        .label("Snippet name")
+        .placeholder("Name this snippet")
+        .height(40.0)
+        .width(None)
+        .plain()
+        .on_edit(|host: &mut H| &mut host.query_model_mut().snippet_name)
+        .on_key(|host: &mut H, event, _tx| match event.key {
+            Key::Enter => {
+                commit_save_snippet(host);
+                true
+            }
+            Key::Escape => {
+                cancel_save_snippet(host);
+                true
+            }
+            _ => false,
+        })
+        .build(kit)
+        .key("snippet-name-input");
+
+    let mut card = col()
+        .key("snippet-name-card")
+        .role("dialog")
+        .label("Save as snippet")
+        .w(380.0)
+        .max_w(420.0)
+        .padding(16.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_muted)
+        .shadow(18.0, 36.0, c.scrim.alpha(0.45))
+        .child(
+            text("Save as snippet")
+                .font(TextStyle::new(15.0, 620.0))
+                .color(c.text_base),
+        )
+        .child(
+            text("Only the name and the exact SQL from history are stored.")
+                .font(TextStyle::new(11.0, 430.0))
+                .color(c.text_muted),
+        )
+        .child(input);
+    if let Some(error) = host.query_model().snippet_error.clone() {
+        card = card.child(
+            text(error)
+                .font(TextStyle::new(11.0, 430.0))
+                .color(c.danger.fg)
+                .label("Snippet was not saved"),
+        );
+    }
+    let actions = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(rune::spacer().grow(1.0))
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|host: &mut H| cancel_save_snippet(host))
+                .build(kit)
+                .key("snippet-name-cancel"),
+        )
+        .child(
+            Button::new("Save snippet")
+                .variant(ButtonVariant::Submit)
+                .on_press(|host: &mut H| commit_save_snippet(host))
+                .build(kit)
+                .key("snippet-name-save"),
+        );
+    card.child(actions)
+        .modal(true, |host: &mut H| cancel_save_snippet(host))
 }
 
 /// Mount as a full-window modal overlay above the workspace.
@@ -685,6 +872,7 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
         let insert_sql = entry.sql.clone();
         let rerun_sql = entry.sql.clone();
         let copy_sql = entry.copy_text().to_owned();
+        let save_sql = entry.sql.clone();
         list = list.child(
             row()
                 .key(format!("query-history-row-{index}"))
@@ -733,6 +921,14 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
                         .on_press_tx(move |_: &mut H, tx: &mut Tx| tx.copy(copy_sql.clone()))
                         .build(kit)
                         .key(format!("query-history-copy-{index}")),
+                )
+                .child(
+                    Button::new("Save as snippet…")
+                        .variant(ButtonVariant::Ghost)
+                        .help("Save this exact SQL as a named snippet")
+                        .on_press(move |host: &mut H| begin_save_snippet(host, &save_sql))
+                        .build(kit)
+                        .key(format!("query-history-save-{index}")),
                 ),
         );
     }
@@ -755,14 +951,19 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
         .child(list)
         .modal(true, |host: &mut H| host.set_query_history_open(false));
 
-    col()
+    let overlay = col()
         .key("query-history-overlay")
         .w_full()
         .h_full()
         .center()
         .padding(32.0)
         .fill(c.scrim.alpha(0.42))
-        .child(card)
+        .child(card);
+    if host.query_model().snippet_draft.is_some() {
+        overlay.child(snippet_name_modal::<H>(host, kit))
+    } else {
+        overlay
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -914,6 +1115,56 @@ fn run<H: QueryConsoleHost>(host: &mut H, selection: StatementSelection) {
     }
 }
 
+/// Byte range of the editor's current selection, clamped to the buffer. Rune
+/// stores `anchor`/`focus` as byte offsets at grapheme boundaries.
+fn selected_text(model: &QueryConsoleModel) -> String {
+    let editor = &model.editor;
+    let start = editor.anchor.min(editor.focus).min(editor.text.len());
+    let end = editor.anchor.max(editor.focus).min(editor.text.len());
+    editor.text.get(start..end).unwrap_or("").to_owned()
+}
+
+/// Run the current editor selection as exactly one validated statement. The
+/// selected text is re-split by `query_statement::single_statement` (the same
+/// gate a normal Run uses) and dispatched through the controller's `prepare`,
+/// so the engine's single-statement check and statement policy still apply: no
+/// SQL reaches `dispatch_query` that a normal Run would not. An empty or
+/// multi-statement selection falls back to the existing Run (current statement)
+/// behavior and its message.
+pub fn run_selection<H: QueryConsoleHost>(host: &mut H) {
+    let selected = selected_text(host.query_model());
+    let Some(sql) = crate::query_statement::single_statement(&selected) else {
+        run(host, StatementSelection::Current);
+        return;
+    };
+    let Some(context) = host.query_context() else {
+        let model = host.query_model_mut();
+        model.error = Some("Choose a connected profile and database first.".into());
+        return;
+    };
+    let row_limit = host.query_model().row_limit;
+    match host.query_model_mut().controller.prepare(
+        &context,
+        &sql,
+        0,
+        StatementSelection::All,
+        row_limit,
+    ) {
+        PrepareQuery::NoStatements => run(host, StatementSelection::Current),
+        PrepareQuery::Dispatch(request) => {
+            let model = host.query_model_mut();
+            model.active_token = Some(request.token.clone());
+            model.last_run_sql = sql;
+            model.run_started_at = Some(crate::browse_refresh_host::monotonic_now());
+            model.last_run_context = Some((context.profile_id.clone(), context.database.clone()));
+            model.message = "Running query…".into();
+            model.error = None;
+            model.load_more_in_flight = false;
+            host.dispatch_query(request);
+        }
+    }
+}
+
 /// Dispatch an EXPLAIN plan request for the single statement under the caret.
 /// The Analyze toggle is a request only: the engine refuses ANALYZE for a
 /// statement the policy does not classify as a read, whatever the profile mode.
@@ -1023,6 +1274,12 @@ fn handle_editor_key<H: QueryConsoleHost + CompletionHost>(
     host: &mut H,
     event: &rune::KeyEvent,
 ) -> bool {
+    // Check the selection chord before the plain one: Command–Return also
+    // matches Command–Shift–Return unless the shift case is handled first.
+    if event.mods.cmd && event.mods.shift && matches!(&event.key, rune::Key::Enter) {
+        run_selection(host);
+        return true;
+    }
     if event.mods.cmd && matches!(&event.key, rune::Key::Enter) {
         run(host, StatementSelection::Current);
         return true;
@@ -1784,6 +2041,8 @@ mod tests {
         installed: Vec<TablePageRecord>,
         history: QueryHistory,
         history_open: bool,
+        saved: Vec<SnippetDraft>,
+        save_error: Option<String>,
     }
 
     impl QueryConsoleHost for QueryRunHost {
@@ -1815,6 +2074,28 @@ mod tests {
         fn set_query_history_open(&mut self, open: bool) {
             self.history_open = open;
         }
+        fn save_snippet(&mut self, draft: SnippetDraft) -> Result<(), String> {
+            if let Some(error) = &self.save_error {
+                return Err(error.clone());
+            }
+            self.saved.push(draft);
+            Ok(())
+        }
+    }
+
+    impl CompletionHost for QueryRunHost {
+        fn completion_state(&self) -> &CompletionState {
+            &self.model.completion
+        }
+        fn completion_state_mut(&mut self) -> &mut CompletionState {
+            &mut self.model.completion
+        }
+        fn completion_snapshot(
+            &self,
+        ) -> Option<crate::query::query_completion::CompletionSnapshot> {
+            None
+        }
+        fn dispatch_completion(&mut self, _: crate::query::QueryCompletionRequest) {}
     }
 
     #[test]
@@ -1872,6 +2153,115 @@ mod tests {
         assert_eq!(host.model.last_run_sql, source);
         host.model.editor = TextEdit::new("");
         assert_eq!(previous_run_hint(&host.model), Some("previous run"));
+    }
+
+    fn selection_context() -> QueryContext {
+        QueryContext {
+            profile_id: "fixture-profile".into(),
+            database: "fixture-db".into(),
+            access_mode: ProfileAccessMode::ReadOnly,
+        }
+    }
+
+    fn host_with_selection(source: &str, needle: &str) -> QueryRunHost {
+        let mut host = QueryRunHost {
+            context: Some(selection_context()),
+            ..QueryRunHost::default()
+        };
+        host.model.editor = TextEdit::new(source);
+        let start = source.find(needle).unwrap();
+        host.model.editor.set_selection(start, start + needle.len());
+        host
+    }
+
+    #[test]
+    fn run_selection_dispatches_only_the_validated_selected_statement() {
+        let source = "SELECT 1;\nSELECT 2;\nUPDATE t SET x = 1;";
+        let mut host = host_with_selection(source, "SELECT 2");
+        run_selection(&mut host);
+        assert_eq!(host.dispatched.len(), 1);
+        assert_eq!(host.dispatched[0].statements, ["SELECT 2"]);
+        assert_eq!(host.model.last_run_sql, "SELECT 2");
+        assert_eq!(host.model.message, "Running query…");
+        assert!(host.model.active_token.is_some());
+        assert_eq!(source, "SELECT 1;\nSELECT 2;\nUPDATE t SET x = 1;");
+    }
+
+    #[test]
+    fn run_selection_rejects_multi_statement_and_empty_selections_by_falling_back() {
+        for (source, needle) in [
+            ("SELECT 1; SELECT 2;\nSELECT 3;", "SELECT 1; SELECT 2;"),
+            ("SELECT 1;\nSELECT 2;", ""),
+        ] {
+            let mut actual = host_with_selection(source, needle);
+            let mut expected = QueryRunHost {
+                context: Some(selection_context()),
+                ..QueryRunHost::default()
+            };
+            expected.model.editor = actual.model.editor.clone();
+
+            run_selection(&mut actual);
+            run(&mut expected, StatementSelection::Current);
+
+            assert_eq!(
+                actual.dispatched.len(),
+                1,
+                "fallback dispatches exactly once"
+            );
+            assert_eq!(
+                actual.dispatched[0].statements, expected.dispatched[0].statements,
+                "invalid selection must fall back to the existing Run behavior"
+            );
+            assert_eq!(actual.dispatched[0].statements.len(), 1);
+        }
+    }
+
+    #[test]
+    fn run_selection_without_a_context_reports_the_existing_error() {
+        let mut host = QueryRunHost::default();
+        host.model.editor = TextEdit::new("SELECT 1");
+        host.model.editor.set_selection(0, 8);
+        run_selection(&mut host);
+        assert!(host.dispatched.is_empty());
+        assert_eq!(
+            host.model.error.as_deref(),
+            Some("Choose a connected profile and database first.")
+        );
+    }
+
+    #[test]
+    fn selection_chord_runs_the_selection_and_command_return_still_runs_current() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let source = "SELECT 1;\nSELECT 2;";
+        let mut selection_host = host_with_selection(source, "SELECT 2");
+        assert!(handle_editor_key(
+            &mut selection_host,
+            &KeyEvent {
+                key: Key::Enter,
+                mods: Mods {
+                    cmd: true,
+                    shift: true,
+                    ..Mods::default()
+                },
+            }
+        ));
+        assert_eq!(selection_host.dispatched[0].statements, ["SELECT 2"]);
+
+        // The plain chord keeps its original current-statement behavior.
+        let mut current_host = host_with_selection(source, "SELECT 2");
+        current_host.model.editor.set_caret(0);
+        assert!(handle_editor_key(
+            &mut current_host,
+            &KeyEvent {
+                key: Key::Enter,
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            }
+        ));
+        assert_eq!(current_host.dispatched[0].statements, ["SELECT 1"]);
     }
 
     #[test]
@@ -2358,5 +2748,124 @@ mod tests {
         assert_eq!(host.model.editor.text, "SELECT 9");
         assert!(host.dispatched.is_empty());
         assert!(!host.query_history_open());
+    }
+
+    #[test]
+    fn running_a_snippet_goes_through_the_single_statement_validator() {
+        let mut host = history_host();
+        let stored = "  SELECT * FROM orders\n WHERE total > 1000;  ";
+        run_snippet_sql(&mut host, stored.to_owned());
+        assert_eq!(
+            host.model.editor.text, stored,
+            "exact SQL is loaded for review"
+        );
+        assert_eq!(host.dispatched.len(), 1);
+        assert_eq!(
+            host.dispatched[0].statements,
+            ["SELECT * FROM orders\n WHERE total > 1000"],
+            "the validated statement, not a raw bypass, is dispatched"
+        );
+        assert_eq!(
+            host.model.last_run_sql,
+            "SELECT * FROM orders\n WHERE total > 1000"
+        );
+    }
+
+    #[test]
+    fn multi_statement_snippet_is_refused_before_dispatch() {
+        let mut host = history_host();
+        run_snippet_sql(&mut host, "SELECT 1; SELECT 2".to_owned());
+        assert!(host.dispatched.is_empty());
+        assert_eq!(
+            host.model.error.as_deref(),
+            Some("Snippets must contain exactly one statement.")
+        );
+    }
+
+    #[test]
+    fn save_from_history_uses_exact_sql_and_persists_the_name() {
+        let mut host = history_host();
+        let sql = "SELECT  'a' \nFROM t;  ";
+        begin_save_snippet(&mut host, sql);
+        let draft = host.model.snippet_draft.clone().expect("draft is open");
+        assert_eq!(draft.sql, sql, "exact stored bytes, never normalized");
+
+        commit_save_snippet(&mut host);
+        assert!(host.saved.is_empty(), "a name is required");
+        assert_eq!(
+            host.model.snippet_error.as_deref(),
+            Some("Enter a name for this snippet.")
+        );
+
+        host.model.snippet_name = TextEdit::new("Orders");
+        commit_save_snippet(&mut host);
+        assert_eq!(host.saved.len(), 1);
+        assert_eq!(host.saved[0].name, "Orders");
+        assert_eq!(host.saved[0].sql, sql);
+        assert!(host.model.snippet_draft.is_none());
+        assert!(host.model.snippet_error.is_none());
+    }
+
+    #[test]
+    fn save_from_history_cancel_and_persistence_error_keep_sql_out_of_messages() {
+        let mut host = history_host();
+        begin_save_snippet(&mut host, "SELECT 1");
+        cancel_save_snippet(&mut host);
+        assert!(host.model.snippet_draft.is_none());
+        assert!(host.saved.is_empty());
+
+        host.save_error = Some("Could not save the snippet.".into());
+        begin_save_snippet(&mut host, "SELECT secret_hash FROM users");
+        host.model.snippet_name = TextEdit::new("Secrets");
+        commit_save_snippet(&mut host);
+        assert!(
+            host.model.snippet_draft.is_some(),
+            "a failed save keeps the prompt open"
+        );
+        assert_eq!(
+            host.model.snippet_error.as_deref(),
+            Some("Could not save the snippet.")
+        );
+        assert!(host.saved.is_empty());
+    }
+
+    #[test]
+    fn history_save_button_opens_the_naming_modal() {
+        let mut host = history_host();
+        host.history.record(HistoryEntry {
+            sql: "SELECT  'a' \nFROM t;  ".to_owned(),
+            started_at: Duration::from_millis(1),
+            elapsed_ms: 2,
+            row_count: 1,
+            status: HistoryStatus::Success,
+            database: "db_a".into(),
+            profile_id: "p1".into(),
+        });
+        host.set_query_history_open(true);
+        let mut runtime = rune::Runtime::new(
+            host,
+            |host, _cx| history_view(host, &Kit::neutral(true)),
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let button = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("query-history-save-0"))
+            .expect("save from history button")
+            .rect;
+        let (x, y) = (button[0] + button[2] / 2.0, button[1] + button[3] / 2.0);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.05);
+        assert_eq!(
+            runtime.state.model.snippet_draft.as_ref().unwrap().sql,
+            "SELECT  'a' \nFROM t;  "
+        );
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("snippet-name-card")));
     }
 }

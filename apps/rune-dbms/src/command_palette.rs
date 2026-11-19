@@ -5,6 +5,7 @@
 //! bounded host inputs and table catalogs are not prewarmed here.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub const MAXIMUM_RESULTS: usize = 50;
@@ -153,6 +154,14 @@ pub enum Destination {
     RecentDestination {
         table: Table,
         context_id: String,
+    },
+    /// A user-authored saved SQL snippet (F-092). Its SQL is never dispatched
+    /// directly from here: the host feeds it through the console's validated
+    /// single-statement and policy path.
+    SavedSnippet {
+        id: String,
+        name: String,
+        sql: String,
     },
     Action(Action),
 }
@@ -445,6 +454,36 @@ impl Model {
         }
     }
 
+    /// Ranks as usual, then promotes pinned destinations to the front while
+    /// preserving their relative order and the order of everything else.
+    /// Pinned identities are the stable item ids produced by [`Item::table`]
+    /// (and the matching recent-destination ids). An empty set makes this
+    /// behave exactly like [`Self::rank`].
+    #[allow(dead_code)] // wiring API: pin-aware ranking is supplied by the host in main.rs
+    pub fn rank_promoting_pins(
+        &self,
+        items: &[Item],
+        query: &str,
+        pinned_ids: &HashSet<String>,
+    ) -> RankedResults {
+        let mut ranked = self.rank(items, query);
+        if pinned_ids.is_empty() || ranked.items.is_empty() {
+            return ranked;
+        }
+        let mut pinned = Vec::new();
+        let mut rest = Vec::with_capacity(ranked.items.len());
+        for item in ranked.items.drain(..) {
+            if pinned_ids.contains(&item.id) {
+                pinned.push(item);
+            } else {
+                rest.push(item);
+            }
+        }
+        pinned.extend(rest);
+        ranked.items = pinned;
+        ranked
+    }
+
     fn rank_recency(&self, items: &[Item]) -> RankedResults {
         let mut indexes: Vec<usize> = (0..items.len()).collect();
         // Stable ordering intentionally preserves input order when rank/frequency tie.
@@ -734,5 +773,51 @@ mod tests {
                 ("table_10", "dup-0"),
             ]
         );
+    }
+
+    #[test]
+    fn pinned_promote_to_front_without_reordering_the_rest() {
+        let model = Model;
+        let tables = [
+            ("zebra", "table:profile:db:zebra"),
+            ("alpha", "table:profile:db:alpha"),
+            ("middle", "table:profile:db:middle"),
+        ];
+        let items = tables.map(|(name, id)| Item {
+            id: id.into(),
+            title: name.into(),
+            subtitle: None,
+            destination: Destination::Table(Table {
+                database: Database {
+                    profile_id: "profile".into(),
+                    name: "db".into(),
+                },
+                name: name.into(),
+            }),
+            recency_rank: None,
+            frequency: None,
+            search_text: None,
+        });
+
+        let plain = model.rank(&items, "");
+        let pinned: HashSet<String> = ["table:profile:db:middle".to_owned()].into_iter().collect();
+        let promoted = model.rank_promoting_pins(&items, "", &pinned);
+        assert_eq!(promoted.items.len(), plain.items.len());
+        assert_eq!(promoted.items[0].id, "table:profile:db:middle");
+        assert_eq!(
+            promoted.items[1..]
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            plain
+                .items
+                .iter()
+                .filter(|i| !pinned.contains(&i.id))
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        let none: HashSet<String> = HashSet::new();
+        assert_eq!(model.rank_promoting_pins(&items, "", &none), plain);
     }
 }

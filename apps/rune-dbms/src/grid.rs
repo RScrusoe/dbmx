@@ -104,6 +104,9 @@ pub struct GridState {
     menu_origin: (f32, f32),
     selected_columns: std::collections::BTreeSet<usize>,
     column_anchor: Option<usize>,
+    /// Per-tab, process-lifetime names hidden from the grid presentation only.
+    /// Copy/export/inspector keep reading every column from `columns`/`rows`.
+    hidden_columns: HashSet<String>,
     cell_menu: Option<(cell_menu::CellTarget, (f32, f32))>,
     local_sort_error: Option<String>,
     /// Width overrides observed by the last view build. Rune's header resize
@@ -726,6 +729,29 @@ impl GridState {
     }
     pub fn export_column_scope(&self) -> Option<Vec<usize>> {
         (!self.selected_columns.is_empty()).then(|| self.selected_columns.iter().copied().collect())
+    }
+
+    /// Presentation-only hidden columns. These affect only which columns the
+    /// grid renders; raw values, copy/export and the inspector stay complete.
+    pub fn is_column_hidden(&self, column_name: &str) -> bool {
+        self.hidden_columns.contains(column_name)
+    }
+    pub fn hidden_column_count(&self) -> usize {
+        self.hidden_columns.len()
+    }
+    pub fn visible_column_count(&self) -> usize {
+        self.columns
+            .iter()
+            .filter(|column| !self.hidden_columns.contains(&column.name))
+            .count()
+    }
+    pub fn toggle_column_hidden(&mut self, column_name: &str) {
+        if !self.hidden_columns.remove(column_name) {
+            self.hidden_columns.insert(column_name.to_owned());
+        }
+    }
+    pub fn show_all_columns(&mut self) {
+        self.hidden_columns.clear();
     }
 
     /// Rune's stable identity for the row at a current page index.
@@ -1382,6 +1408,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
         .grid_state()
         .columns
         .iter()
+        .filter(|column| !state.grid_state().hidden_columns.contains(&column.name))
         .map(|column| {
             let numeric = is_numeric_type(&column.data_type);
             let table_column = TableColumn::new(column.id.clone(), column.name.clone())
@@ -1552,11 +1579,9 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
     if on_header_sort.is_some() {
         table = table.selected_columns(state.grid_state().selected_columns.iter().filter_map(
             |&index| {
-                state
-                    .grid_state()
-                    .columns
-                    .get(index)
-                    .map(|column| column.id.clone())
+                let grid = state.grid_state();
+                let column = grid.columns.get(index)?;
+                (!grid.hidden_columns.contains(&column.name)).then(|| column.id.clone())
             },
         ));
     }
@@ -1634,6 +1659,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
             let header_sort_name3 = copied_name.clone();
             let header_sort_name4 = copied_name.clone();
             let header_sort_name5 = copied_name.clone();
+            let hide_name = column_name.clone();
             let can_sort_locally = state
                 .grid_state()
                 .rows
@@ -1829,6 +1855,23 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                         .disabled(state.grid_state().selected_column().is_none())
                         .on_select_tx(|state: &mut S, _tx| {
                             state.grid_state_mut().clear_column_selection();
+                            state.grid_state_mut().header_menu = None;
+                        }),
+                )
+                .separator()
+                .item(
+                    MenuItem::new("Hide Column")
+                        .disabled(state.grid_state().visible_column_count() <= 1)
+                        .on_select_tx(move |state: &mut S, _tx| {
+                            state.grid_state_mut().toggle_column_hidden(&hide_name);
+                            state.grid_state_mut().header_menu = None;
+                        }),
+                )
+                .item(
+                    MenuItem::new("Show All Columns")
+                        .disabled(state.grid_state().hidden_column_count() == 0)
+                        .on_select_tx(|state: &mut S, _tx| {
+                            state.grid_state_mut().show_all_columns();
                             state.grid_state_mut().header_menu = None;
                         }),
                 );
@@ -3418,6 +3461,65 @@ mod tests {
         );
         state.toggle_column(1);
         assert_eq!(state.selected_rows_json().unwrap(), r#"[{"id":29}]"#);
+    }
+
+    #[test]
+    fn hidden_columns_are_per_grid_process_lifetime_and_reset_on_a_new_grid() {
+        let mut first = GridState::default();
+        first.install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+        let mut second = GridState::default();
+        second.install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+
+        assert_eq!(first.visible_column_count(), 2);
+        assert!(!first.is_column_hidden("note"));
+        first.toggle_column_hidden("note");
+        assert!(first.is_column_hidden("note"));
+        assert_eq!(first.hidden_column_count(), 1);
+        assert_eq!(first.visible_column_count(), 1);
+
+        // Another tab's grid is unaffected; a fresh grid starts wide open.
+        assert!(!second.is_column_hidden("note"));
+        assert_eq!(second.visible_column_count(), 2);
+        let fresh = GridState::default();
+        assert_eq!(fresh.hidden_column_count(), 0);
+
+        // Hiding is idempotent per toggle and survives a page refresh in place.
+        first.toggle_column_hidden("note");
+        assert!(!first.is_column_hidden("note"));
+        first.toggle_column_hidden("note");
+        first.install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+        assert!(first.is_column_hidden("note"));
+        first.show_all_columns();
+        assert_eq!(first.hidden_column_count(), 0);
+        assert_eq!(first.visible_column_count(), 2);
+    }
+
+    #[test]
+    fn hidden_columns_stay_in_copy_export_and_inspector() {
+        let mut state = GridState::default();
+        state.install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+        let row = state.row_identity_at(0).unwrap().to_owned();
+        state.table_state_mut().select(row);
+        state.toggle_column_hidden("note");
+        assert!(state.is_column_hidden("note"));
+
+        assert_eq!(
+            state.selected_rows_csv().unwrap(),
+            "id,note\r\n11,first row\r\n"
+        );
+        assert_eq!(
+            state.selected_rows_json().unwrap(),
+            r#"[{"id":11,"note":"first row"}]"#
+        );
+        let snapshot = state.selected_export_snapshot("table").unwrap().0;
+        assert_eq!(snapshot.columns.len(), 2);
+
+        let inspected = inspector::inspect_row(&state, 0).unwrap();
+        assert_eq!(inspected.cells.len(), 2);
+        assert!(inspected
+            .cells
+            .iter()
+            .any(|cell| cell.column_name == "note"));
     }
 
     #[test]

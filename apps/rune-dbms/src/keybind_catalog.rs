@@ -1,0 +1,539 @@
+//! Typed catalog of every keyboard shortcut the Rune app dispatches.
+//!
+//! This is the single source for the `?` cheat-sheet and for shortcut hints.
+//! Each record carries the literal probe used by `catalog_entries_match_real_dispatch_sites`
+//! to detect drift when a dispatch site changes without updating this catalog.
+//!
+//! Dispatch sites still hold their own key literals. Until they are migrated to
+//! read from `CATALOG` directly, the drift test is the guard that keeps the two
+//! from diverging silently.
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct Chord {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub cmd: bool,
+    pub key: &'static str,
+}
+
+impl Chord {
+    pub const fn plain(key: &'static str) -> Self {
+        Self {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            cmd: false,
+            key,
+        }
+    }
+
+    pub const fn cmd(key: &'static str) -> Self {
+        Self {
+            cmd: true,
+            ..Self::plain(key)
+        }
+    }
+
+    pub const fn cmd_shift(key: &'static str) -> Self {
+        Self {
+            shift: true,
+            ..Self::cmd(key)
+        }
+    }
+
+    pub const fn ctrl(key: &'static str) -> Self {
+        Self {
+            ctrl: true,
+            ..Self::plain(key)
+        }
+    }
+
+    pub const fn ctrl_shift(key: &'static str) -> Self {
+        Self {
+            ctrl: true,
+            shift: true,
+            ..Self::plain(key)
+        }
+    }
+
+    pub fn display(self) -> String {
+        let mut rendered = String::new();
+        if self.cmd {
+            rendered.push('⌘');
+        }
+        if self.shift {
+            rendered.push('⇧');
+        }
+        if self.alt {
+            rendered.push('⌥');
+        }
+        if self.ctrl {
+            rendered.push('⌃');
+        }
+        rendered.push_str(&display_key(self.key));
+        rendered
+    }
+}
+
+fn display_key(key: &str) -> String {
+    match key {
+        "enter" => "↵".into(),
+        "tab" => "⇥".into(),
+        "escape" => "Esc".into(),
+        "backspace" => "⌫".into(),
+        "space" => "Space".into(),
+        "up" => "↑".into(),
+        "down" => "↓".into(),
+        "-" => "−".into(),
+        single if single.len() == 1 && single.as_bytes()[0].is_ascii_alphabetic() => {
+            (single.as_bytes()[0] as char)
+                .to_ascii_uppercase()
+                .to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
+pub enum Route {
+    Global,
+    TableBrowse,
+    SqlConsole,
+    Palette,
+    Modals,
+}
+
+impl Route {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Global => "Global",
+            Self::TableBrowse => "Table browse",
+            Self::SqlConsole => "SQL console",
+            Self::Palette => "Command palette",
+            Self::Modals => "Dialogs & modals",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::TableBrowse => "table-browse",
+            Self::SqlConsole => "sql-console",
+            Self::Palette => "palette",
+            Self::Modals => "modals",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Keybind {
+    pub action: &'static str,
+    pub chords: &'static [Chord],
+    pub route: Route,
+    pub detail: &'static str,
+    /// Dispatch source that must keep containing `probe`. Read by drift tests.
+    #[allow(dead_code)]
+    pub source: &'static str,
+    #[allow(dead_code)]
+    pub probe: &'static str,
+}
+
+impl Keybind {
+    pub fn chord_label(&self) -> String {
+        self.chords
+            .iter()
+            .map(|chord| chord.display())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+}
+
+pub static CATALOG: &[Keybind] = &[
+    // Global
+    Keybind {
+        action: "Show keyboard shortcuts",
+        chords: &[Chord::plain("?")],
+        route: Route::Global,
+        detail: "Open this read-only cheat sheet.",
+        source: "cheat_sheet.rs",
+        probe: "fn is_open_chord",
+    },
+    Keybind {
+        action: "Command palette",
+        chords: &[Chord::cmd("k")],
+        route: Route::Global,
+        detail: "Search cached destinations and actions.",
+        source: "main.rs",
+        probe: "event.is_command('k')",
+    },
+    Keybind {
+        action: "New tab",
+        chords: &[Chord::cmd("t")],
+        route: Route::Global,
+        detail: "Open a blank workspace tab.",
+        source: "main.rs",
+        probe: "tabs_host::add(s)",
+    },
+    Keybind {
+        action: "Duplicate tab",
+        chords: &[Chord::cmd("d")],
+        route: Route::Global,
+        detail: "Copy the current tab context.",
+        source: "main.rs",
+        probe: "tabs_host::duplicate(s)",
+    },
+    Keybind {
+        action: "Close tab",
+        chords: &[Chord::cmd("w")],
+        route: Route::Global,
+        detail: "Close the active workspace tab.",
+        source: "main.rs",
+        probe: "tabs_host::close(s, &id)",
+    },
+    Keybind {
+        action: "Select tab 1 through 8",
+        chords: &[Chord::cmd("1")],
+        route: Route::Global,
+        detail: "Jump directly to a tab by position.",
+        source: "main.rs",
+        probe: "char::from(b'0' + index as u8)",
+    },
+    Keybind {
+        action: "Cycle tabs",
+        chords: &[Chord::ctrl("tab"), Chord::ctrl_shift("tab")],
+        route: Route::Global,
+        detail: "Move to the next or previous tab.",
+        source: "main.rs",
+        probe: "tabs_host::switch_by_cycle",
+    },
+    Keybind {
+        action: "Toggle scratchpad",
+        chords: &[Chord::cmd_shift("y")],
+        route: Route::Global,
+        detail: "Show or hide the investigation scratchpad.",
+        source: "main.rs",
+        probe: "s.scratchpad_open = !s.scratchpad_open",
+    },
+    Keybind {
+        action: "Toggle diagnostics",
+        chords: &[Chord::cmd_shift("d")],
+        route: Route::Global,
+        detail: "Open the session query and performance trace.",
+        source: "main.rs",
+        probe: "open_diagnostics(s);",
+    },
+    Keybind {
+        action: "Diagnostics: pause or resume",
+        chords: &[Chord::cmd_shift("p")],
+        route: Route::Global,
+        detail: "Toggle capture while Diagnostics is open.",
+        source: "diagnostics_host.rs",
+        probe: "\"p\" => ShortcutIntent::TogglePause",
+    },
+    Keybind {
+        action: "Diagnostics: clear capture",
+        chords: &[Chord::cmd_shift("k")],
+        route: Route::Global,
+        detail: "Request clear confirmation while Diagnostics is open.",
+        source: "diagnostics_host.rs",
+        probe: "\"k\" => ShortcutIntent::RequestClearConfirmation",
+    },
+    // Table browse
+    Keybind {
+        action: "Refresh table",
+        chords: &[Chord::cmd("r")],
+        route: Route::TableBrowse,
+        detail: "Explicitly refetch the open table page.",
+        source: "main.rs",
+        probe: "is_command('r')",
+    },
+    Keybind {
+        action: "Find in results",
+        chords: &[Chord::cmd("f")],
+        route: Route::TableBrowse,
+        detail: "Focus the grid find field.",
+        source: "main.rs",
+        probe: "is_command('f')",
+    },
+    Keybind {
+        action: "Back / forward through table history",
+        chords: &[Chord::ctrl("-"), Chord::ctrl("+")],
+        route: Route::TableBrowse,
+        detail: "Step through recently visited tables.",
+        source: "navigation_host.rs",
+        probe: "key == \"-\" || key == \"+\"",
+    },
+    Keybind {
+        action: "Copy selected rows",
+        chords: &[Chord::cmd("c")],
+        route: Route::TableBrowse,
+        detail: "Copy the focused grid selection.",
+        source: "main.rs",
+        probe: "copy_grid_selection(s, tx)",
+    },
+    Keybind {
+        action: "Move table selection",
+        chords: &[Chord::plain("up"), Chord::plain("down")],
+        route: Route::TableBrowse,
+        detail: "Walk the table sidebar list.",
+        source: "table_sidebar_navigation.rs",
+        probe: "Key::Up | Key::Down",
+    },
+    Keybind {
+        action: "Open highlighted table",
+        chords: &[Chord::plain("enter")],
+        route: Route::TableBrowse,
+        detail: "Activate the selected sidebar table.",
+        source: "table_sidebar_navigation.rs",
+        probe: "Key::Enter",
+    },
+    // SQL console
+    Keybind {
+        action: "Run statement",
+        chords: &[Chord::cmd("enter")],
+        route: Route::SqlConsole,
+        detail: "Run the statement at the caret.",
+        source: "query_view.rs",
+        probe: "StatementSelection::Current",
+    },
+    Keybind {
+        action: "Format SQL",
+        chords: &[Chord::cmd_shift("f")],
+        route: Route::SqlConsole,
+        detail: "Format the whole draft as one undoable edit.",
+        source: "query_view.rs",
+        probe: "format_editor(host)",
+    },
+    Keybind {
+        action: "Manual completion",
+        chords: &[Chord::ctrl("space")],
+        route: Route::SqlConsole,
+        detail: "Open SQL completions explicitly.",
+        source: "query_completion.rs",
+        probe: "let manual = event.mods.ctrl",
+    },
+    Keybind {
+        action: "Completion: navigate",
+        chords: &[Chord::plain("up"), Chord::plain("down")],
+        route: Route::SqlConsole,
+        detail: "Move the completion highlight.",
+        source: "query_completion.rs",
+        probe: "Key::Up | Key::Down",
+    },
+    Keybind {
+        action: "Completion: accept",
+        chords: &[Chord::plain("tab"), Chord::plain("enter")],
+        route: Route::SqlConsole,
+        detail: "Insert the highlighted completion.",
+        source: "query_completion.rs",
+        probe: "Key::Tab",
+    },
+    Keybind {
+        action: "Cancel running query",
+        chords: &[Chord::plain("escape")],
+        route: Route::SqlConsole,
+        detail: "Stop the query when no popup owns Escape.",
+        source: "query_view.rs",
+        probe: "QueryConsoleState::Running",
+    },
+    // Command palette
+    Keybind {
+        action: "Navigate results",
+        chords: &[Chord::plain("up"), Chord::plain("down")],
+        route: Route::Palette,
+        detail: "Move the result highlight.",
+        source: "command_palette_view.rs",
+        probe: "Key::Down => Some(PaletteKey::Down)",
+    },
+    Keybind {
+        action: "Select result",
+        chords: &[Chord::plain("enter")],
+        route: Route::Palette,
+        detail: "Commit the highlighted result.",
+        source: "command_palette_view.rs",
+        probe: "Key::Enter => Some(PaletteKey::Select)",
+    },
+    Keybind {
+        action: "Keep palette open",
+        chords: &[Chord::plain("tab")],
+        route: Route::Palette,
+        detail: "Chain another palette action.",
+        source: "command_palette_view.rs",
+        probe: "Key::Tab => Some(PaletteKey::KeepOpen)",
+    },
+    Keybind {
+        action: "Back a palette layer",
+        chords: &[Chord::plain("backspace")],
+        route: Route::Palette,
+        detail: "Leave the current layer on an empty field.",
+        source: "command_palette_view.rs",
+        probe: "Key::Backspace if query_empty",
+    },
+    Keybind {
+        action: "Close palette",
+        chords: &[Chord::plain("escape")],
+        route: Route::Palette,
+        detail: "Dismiss the command palette.",
+        source: "command_palette_view.rs",
+        probe: "Key::Escape => Some(PaletteKey::Dismiss)",
+    },
+    // Dialogs & modals
+    Keybind {
+        action: "Dismiss topmost layer",
+        chords: &[Chord::plain("escape")],
+        route: Route::Modals,
+        detail: "Close the highest-priority app-owned layer.",
+        source: "escape_routing.rs",
+        probe: "pub fn resolve",
+    },
+    Keybind {
+        action: "Cancel a write confirmation",
+        chords: &[Chord::plain("escape")],
+        route: Route::Modals,
+        detail: "Back out of a pending cell update.",
+        source: "escape_routing.rs",
+        probe: "Action::CancelWrite",
+    },
+    Keybind {
+        action: "Close export panel",
+        chords: &[Chord::plain("escape")],
+        route: Route::Modals,
+        detail: "Dismiss the full-table export panel.",
+        source: "complete_table_export_dispatch.rs",
+        probe: "rune::Key::Escape",
+    },
+    Keybind {
+        action: "Database chooser",
+        chords: &[
+            Chord::plain("up"),
+            Chord::plain("down"),
+            Chord::plain("enter"),
+        ],
+        route: Route::Modals,
+        detail: "Navigate and confirm a database; Escape closes.",
+        source: "start_view.rs",
+        probe: "fn database_chooser_key",
+    },
+];
+
+pub fn all() -> &'static [Keybind] {
+    CATALOG
+}
+
+pub fn grouped() -> Vec<(Route, Vec<&'static Keybind>)> {
+    [
+        Route::Global,
+        Route::TableBrowse,
+        Route::SqlConsole,
+        Route::Palette,
+        Route::Modals,
+    ]
+    .into_iter()
+    .filter_map(|route| {
+        let entries = all()
+            .iter()
+            .filter(|entry| entry.route == route)
+            .collect::<Vec<_>>();
+        (!entries.is_empty()).then_some((route, entries))
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source_text(file: &str) -> &'static str {
+        match file {
+            "main.rs" => include_str!("main.rs"),
+            "navigation_host.rs" => include_str!("navigation_host.rs"),
+            "diagnostics_host.rs" => include_str!("diagnostics_host.rs"),
+            "table_sidebar_navigation.rs" => include_str!("table_sidebar_navigation.rs"),
+            "query_view.rs" => include_str!("query_view.rs"),
+            "query_completion.rs" => include_str!("query_completion.rs"),
+            "command_palette_view.rs" => include_str!("command_palette_view.rs"),
+            "complete_table_export_dispatch.rs" => {
+                include_str!("complete_table_export_dispatch.rs")
+            }
+            "start_view.rs" => include_str!("start_view.rs"),
+            "escape_routing.rs" => include_str!("escape_routing.rs"),
+            "cheat_sheet.rs" => include_str!("cheat_sheet.rs"),
+            other => panic!("catalog references unknown source file: {other}"),
+        }
+    }
+
+    #[test]
+    fn catalog_covers_the_major_shortcuts() {
+        let actions = all().iter().map(|entry| entry.action).collect::<Vec<_>>();
+        for expected in [
+            "Show keyboard shortcuts",
+            "Command palette",
+            "New tab",
+            "Duplicate tab",
+            "Close tab",
+            "Toggle scratchpad",
+            "Refresh table",
+            "Find in results",
+            "Copy selected rows",
+            "Run statement",
+            "Format SQL",
+            "Select result",
+            "Dismiss topmost layer",
+        ] {
+            assert!(actions.contains(&expected), "catalog missing {expected}");
+        }
+        assert!(all().len() >= 25);
+    }
+
+    #[test]
+    fn grouping_is_ordered_complete_and_route_pure() {
+        let groups = grouped();
+        let expected = [
+            Route::Global,
+            Route::TableBrowse,
+            Route::SqlConsole,
+            Route::Palette,
+            Route::Modals,
+        ];
+        assert_eq!(groups.len(), expected.len());
+        let mut total = 0;
+        for ((route, entries), wanted) in groups.iter().zip(expected) {
+            assert_eq!(*route, wanted);
+            assert!(!entries.is_empty());
+            assert!(entries.iter().all(|entry| entry.route == *route));
+            total += entries.len();
+        }
+        assert_eq!(total, all().len());
+    }
+
+    #[test]
+    fn catalog_entries_match_real_dispatch_sites() {
+        for entry in all() {
+            assert!(
+                !entry.probe.is_empty(),
+                "missing probe for {}",
+                entry.action
+            );
+            let source = source_text(entry.source);
+            assert!(
+                source.contains(entry.probe),
+                "drift: {}: no longer contains {:?} for {:?}",
+                entry.source,
+                entry.probe,
+                entry.action
+            );
+        }
+    }
+
+    #[test]
+    fn chord_display_uses_mac_glyphs() {
+        assert_eq!(Chord::cmd("k").display(), "⌘K");
+        assert_eq!(Chord::cmd_shift("d").display(), "⌘⇧D");
+        assert_eq!(Chord::ctrl("tab").display(), "⌃⇥");
+        assert_eq!(Chord::ctrl("-").display(), "⌃−");
+        assert_eq!(Chord::plain("enter").display(), "↵");
+        assert_eq!(Chord::plain("escape").display(), "Esc");
+        assert_eq!(Chord::plain("?").display(), "?");
+    }
+}

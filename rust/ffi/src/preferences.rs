@@ -1,0 +1,290 @@
+//! Rust-only durable preference entry points for the Rune app.
+//!
+//! Pinned tables, saved SQL snippets, and per-profile color tags are
+//! user-authored preferences persisted in `state.sqlite`. These methods are
+//! intentionally outside the `#[uniffi::export] impl ExplorerEngine` block: the
+//! Swift ABI is untouched and only the native Rune console calls them.
+
+use crate::{ExplorerEngine, ExplorerError};
+use my_dbms_persistence::{
+    is_valid_color_tag, ColorTagAssignment, ConnectionProfileId, PersistenceError,
+};
+
+/// A user-authored pinned table exposed to the Rune app.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PinnedTableRecord {
+    pub profile_id: String,
+    pub database_name: String,
+    pub table_name: String,
+}
+
+/// A user-authored saved SQL snippet exposed to the Rune app.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SavedSnippetRecord {
+    pub id: String,
+    pub name: String,
+    pub sql: String,
+}
+
+/// A per-profile color tag exposed to the Rune app for tab/title decoration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ColorTagRecord {
+    pub profile_id: String,
+    pub color: String,
+}
+
+fn map_error(error: PersistenceError, invalid: ExplorerError) -> ExplorerError {
+    match error {
+        PersistenceError::InvalidPinnedTable
+        | PersistenceError::InvalidSavedSnippet
+        | PersistenceError::InvalidColorTag => invalid,
+        _ => ExplorerError::Persistence,
+    }
+}
+
+impl ExplorerEngine {
+    // ----- F-091: pinned tables -------------------------------------------
+
+    /// Lists a scope's pins in explicit order (pins rank first in consumers).
+    pub fn pinned_tables(
+        &self,
+        profile_id: String,
+        database: String,
+    ) -> Result<Vec<PinnedTableRecord>, ExplorerError> {
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        let id = ConnectionProfileId::new(profile_id);
+        let pins = store
+            .pinned_tables()
+            .list(&id, &database)
+            .map_err(|error| map_error(error, ExplorerError::InvalidProfile))?;
+        Ok(pins
+            .into_iter()
+            .map(|pin| PinnedTableRecord {
+                profile_id: pin.profile_id.as_str().to_owned(),
+                database_name: pin.database_name,
+                table_name: pin.table_name,
+            })
+            .collect())
+    }
+
+    /// Pins a table. Re-pinning the same triple is a no-op.
+    pub fn add_pinned_table(
+        &self,
+        profile_id: String,
+        database: String,
+        table: String,
+    ) -> Result<(), ExplorerError> {
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        let id = ConnectionProfileId::new(profile_id);
+        store
+            .pinned_tables()
+            .add(&id, &database, &table)
+            .map_err(|error| map_error(error, ExplorerError::InvalidProfile))
+    }
+
+    /// Removes a pin and reports whether it existed.
+    pub fn remove_pinned_table(
+        &self,
+        profile_id: String,
+        database: String,
+        table: String,
+    ) -> Result<bool, ExplorerError> {
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        let id = ConnectionProfileId::new(profile_id);
+        store
+            .pinned_tables()
+            .remove(&id, &database, &table)
+            .map_err(|error| map_error(error, ExplorerError::InvalidProfile))
+    }
+
+    // ----- F-092: saved SQL snippets --------------------------------------
+
+    /// Lists all saved snippets in stable name order.
+    pub fn saved_snippets(&self) -> Result<Vec<SavedSnippetRecord>, ExplorerError> {
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        let snippets = store
+            .saved_snippets()
+            .list()
+            .map_err(|error| map_error(error, ExplorerError::InvalidQuery))?;
+        Ok(snippets
+            .into_iter()
+            .map(|snippet| SavedSnippetRecord {
+                id: snippet.id,
+                name: snippet.name,
+                sql: snippet.sql,
+            })
+            .collect())
+    }
+
+    /// Inserts or updates a snippet by stable ID. Only name and SQL are stored.
+    pub fn save_snippet(&self, id: String, name: String, sql: String) -> Result<(), ExplorerError> {
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        store
+            .saved_snippets()
+            .save(&id, &name, &sql)
+            .map_err(|error| map_error(error, ExplorerError::InvalidQuery))
+    }
+
+    /// Removes a snippet and reports whether it existed.
+    pub fn delete_snippet(&self, id: String) -> Result<bool, ExplorerError> {
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        store
+            .saved_snippets()
+            .delete(&id)
+            .map_err(|error| map_error(error, ExplorerError::InvalidQuery))
+    }
+
+    // ----- F-093: per-connection color tags --------------------------------
+
+    /// Reads one profile's color tag, if set.
+    pub fn color_tag(&self, profile_id: String) -> Result<Option<String>, ExplorerError> {
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        let id = ConnectionProfileId::new(profile_id);
+        store
+            .connection_color_tags()
+            .get(&id)
+            .map_err(|error| map_error(error, ExplorerError::InvalidProfile))
+    }
+
+    /// Sets or replaces a profile's color tag from the Rune-only palette.
+    pub fn set_color_tag(&self, profile_id: String, color: String) -> Result<(), ExplorerError> {
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        let id = ConnectionProfileId::new(profile_id);
+        store
+            .connection_color_tags()
+            .set(&id, &color)
+            .map_err(|error| map_error(error, ExplorerError::InvalidProfile))
+    }
+
+    /// Removes a profile's color tag and reports whether it existed.
+    pub fn remove_color_tag(&self, profile_id: String) -> Result<bool, ExplorerError> {
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        let id = ConnectionProfileId::new(profile_id);
+        store
+            .connection_color_tags()
+            .remove(&id)
+            .map_err(|error| map_error(error, ExplorerError::InvalidProfile))
+    }
+
+    /// Loads every color tag in one bounded read, for decorating the tab strip
+    /// and title bar.
+    pub fn all_color_tags(&self) -> Result<Vec<ColorTagRecord>, ExplorerError> {
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        let tags = store
+            .connection_color_tags()
+            .list_all()
+            .map_err(|_| ExplorerError::Persistence)?;
+        Ok(tags
+            .into_iter()
+            .map(|tag: ColorTagAssignment| ColorTagRecord {
+                profile_id: tag.profile_id.as_str().to_owned(),
+                color: tag.color,
+            })
+            .collect())
+    }
+}
+
+/// Rune-only helper: true when `color` is an approved palette token. The tab
+/// strip can call this before applying a color to a view.
+#[must_use]
+pub fn valid_color_tag(color: &str) -> bool {
+    is_valid_color_tag(color)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ConnectionProfileInput;
+
+    fn engine() -> (tempfile::TempDir, std::sync::Arc<ExplorerEngine>) {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let state = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine opens");
+        (directory, state)
+    }
+
+    fn profile(engine: &ExplorerEngine, id: &str) -> String {
+        engine
+            .save_profile(ConnectionProfileInput {
+                id: format!("profile-{id}"),
+                name: format!("Profile {id}"),
+                host: "127.0.0.1".into(),
+                port: 3306,
+                username: String::new(),
+                password: String::new(),
+                replace_saved_password: true,
+                access_mode: crate::ProfileAccessMode::ReadOnly,
+                tls_mode: crate::ProfileTlsMode::Disabled,
+                default_database: None,
+                folder: None,
+                engine: crate::ProfileEngine::MySql,
+                d1_account_id: None,
+            })
+            .expect("profile saves")
+            .id
+    }
+
+    #[test]
+    fn pinned_table_round_trip_through_engine() {
+        let (_dir, state) = engine();
+        let id = profile(&state, "a");
+        state
+            .add_pinned_table(id.clone(), "tenant".into(), "candidates".into())
+            .unwrap();
+        state
+            .add_pinned_table(id.clone(), "tenant".into(), "placements".into())
+            .unwrap();
+        let pins = state.pinned_tables(id.clone(), "tenant".into()).unwrap();
+        assert_eq!(
+            pins.iter()
+                .map(|pin| pin.table_name.as_str())
+                .collect::<Vec<_>>(),
+            ["candidates", "placements"]
+        );
+        assert!(state
+            .remove_pinned_table(id.clone(), "tenant".into(), "candidates".into())
+            .unwrap());
+        assert_eq!(state.pinned_tables(id, "tenant".into()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn snippet_round_trip_through_engine() {
+        let (_dir, state) = engine();
+        state
+            .save_snippet("s1".into(), "Q".into(), "SELECT 1;".into())
+            .unwrap();
+        let snippets = state.saved_snippets().unwrap();
+        assert_eq!(snippets.len(), 1);
+        assert_eq!(snippets[0].sql, "SELECT 1;");
+        assert!(state.delete_snippet("s1".into()).unwrap());
+        assert!(state.saved_snippets().unwrap().is_empty());
+    }
+
+    #[test]
+    fn color_tag_round_trip_through_engine() {
+        let (_dir, state) = engine();
+        let id = profile(&state, "prod");
+        assert_eq!(state.color_tag(id.clone()).unwrap(), None);
+        state.set_color_tag(id.clone(), "red".into()).unwrap();
+        assert_eq!(state.color_tag(id.clone()).unwrap().as_deref(), Some("red"));
+        let all = state.all_color_tags().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(
+            all[0],
+            ColorTagRecord {
+                profile_id: id.clone(),
+                color: "red".into()
+            }
+        );
+        assert!(state.remove_color_tag(id.clone()).unwrap());
+        assert_eq!(state.color_tag(id).unwrap(), None);
+        assert!(valid_color_tag("blue"));
+        assert!(!valid_color_tag("chartreuse"));
+    }
+}

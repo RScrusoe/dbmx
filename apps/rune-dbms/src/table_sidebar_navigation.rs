@@ -115,6 +115,27 @@ impl RecentContextHistory {
     }
 }
 
+/// Orders a table catalog for the sidebar with pinned tables first, keeping
+/// both the pinned group and the remaining tables in their original order.
+/// Pins are user-authored preferences, never a catalog cache.
+#[allow(dead_code)] // wiring API: the host in main.rs orders the sidebar catalog with this
+pub fn order_tables_with_pins(tables: Vec<String>, pinned: &HashSet<String>) -> Vec<String> {
+    if pinned.is_empty() {
+        return tables;
+    }
+    let mut pinned_tables = Vec::new();
+    let mut rest = Vec::with_capacity(tables.len());
+    for table in tables {
+        if pinned.contains(&table) {
+            pinned_tables.push(table);
+        } else {
+            rest.push(table);
+        }
+    }
+    pinned_tables.extend(rest);
+    pinned_tables
+}
+
 type SaveJob = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 struct SaveState {
@@ -419,5 +440,30 @@ fn handle_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod pin_order_tests {
+    use super::order_tables_with_pins;
+    use std::collections::HashSet;
+
+    #[test]
+    fn pins_come_first_and_keep_relative_order() {
+        let tables = vec![
+            "zebra".into(),
+            "alpha".into(),
+            "middle".into(),
+            "beta".into(),
+        ];
+        let pinned: HashSet<String> = ["middle".into(), "zebra".into()].into_iter().collect();
+        assert_eq!(
+            order_tables_with_pins(tables.clone(), &pinned),
+            ["zebra", "middle", "alpha", "beta"]
+        );
+        assert_eq!(
+            order_tables_with_pins(tables.clone(), &HashSet::new()),
+            tables
+        );
     }
 }

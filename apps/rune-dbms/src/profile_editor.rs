@@ -20,6 +20,61 @@ use crate::profile_form::{ProfileAccessMode, ProfileEngine, ProfileForm, Profile
 const D1_TEST_CONNECTION_FAILED_MESSAGE: &str =
     "Cloudflare D1 could not connect. Check the D1 database name and that wrangler is installed and logged in.";
 
+/// Rune-only color tag palette. Tags are stored per profile in the app state
+/// (never on the shared UniFFI `ConnectionProfile` record) and decorate the tab
+/// strip and title bar so prod/preprod are obvious at a glance.
+pub const COLOR_TAG_LABELS: [&str; 9] = [
+    "None", "Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Pink", "Gray",
+];
+const COLOR_TAG_TOKENS: [&str; 8] = [
+    "red", "orange", "yellow", "green", "blue", "purple", "pink", "gray",
+];
+#[allow(dead_code)] // wiring API: tab strip reads swatches via color_tag_hex
+const COLOR_TAG_HEX: [&str; 8] = [
+    "#E5484D", "#F76B15", "#F5D90A", "#30A46C", "#0090FF", "#8E4EC6", "#D6409F", "#8B8D98",
+];
+
+/// Stable label for a stored token (or "None" when untagged/unknown).
+pub fn color_tag_label(token: Option<&str>) -> &'static str {
+    token
+        .and_then(|token| {
+            COLOR_TAG_TOKENS
+                .iter()
+                .position(|candidate| *candidate == token)
+        })
+        .map_or("None", |index| COLOR_TAG_LABELS[index + 1])
+}
+
+/// Resolve a selector label into a stored token: `None` means no tag, an
+/// unrecognized label yields `None` from the outer option.
+pub fn color_tag_token(label: &str) -> Option<Option<&'static str>> {
+    COLOR_TAG_LABELS
+        .iter()
+        .position(|candidate| *candidate == label)
+        .map(|index| {
+            if index == 0 {
+                None
+            } else {
+                Some(COLOR_TAG_TOKENS[index - 1])
+            }
+        })
+}
+
+/// Hex swatch for a stored token, for decorating tabs and the title bar.
+#[allow(dead_code)] // wiring API: consumed by the tab strip in main.rs / tabs_view.rs
+pub fn color_tag_hex(token: &str) -> Option<&'static str> {
+    COLOR_TAG_TOKENS
+        .iter()
+        .position(|candidate| *candidate == token)
+        .map(|index| COLOR_TAG_HEX[index])
+}
+
+/// Human-readable tag name for tooltips and accessibility labels.
+#[allow(dead_code)] // wiring API: consumed by the tab strip for accessibility labels
+pub fn color_tag_name(token: &str) -> &'static str {
+    color_tag_label(Some(token))
+}
+
 /// Short, engine-neutral, redacted messages produced by the host completion
 /// handler. They contain no identifiers or paths. Most pass through D1
 /// redaction unchanged; connection and timeout copy is deliberately rewritten
@@ -92,6 +147,10 @@ pub struct ProfileEditorState {
     pub d1_account_id: TextEdit,
     pub engine_select_open: bool,
     pub tls_select_open: bool,
+    /// Rune-only color tag for this profile, loaded from and saved to the
+    /// dedicated app-state repository (never the shared profile record).
+    pub color_tag: Option<String>,
+    pub color_select_open: bool,
 }
 
 impl Default for ProfileEditorState {
@@ -149,7 +208,19 @@ impl ProfileEditorState {
             generation: 0,
             engine_select_open: false,
             tls_select_open: false,
+            color_tag: None,
+            color_select_open: false,
         }
+    }
+
+    /// Set when opening the editor from a saved profile with an existing tag.
+    #[allow(dead_code)] // wiring API: the host loads/saves tags around profile edits
+    pub fn set_color_tag(&mut self, tag: Option<String>) {
+        self.color_tag = tag.filter(|tag| COLOR_TAG_TOKENS.iter().any(|token| *token == tag));
+    }
+
+    pub fn color_tag(&self) -> Option<&str> {
+        self.color_tag.as_deref()
     }
 
     pub fn sync_form(&mut self) {
@@ -317,6 +388,32 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
             |s: &mut S| &mut s.profile_editor_mut().name,
         ),
         None,
+        kit,
+    ));
+    body = body.child(field(
+        "Color tag",
+        Select::new("profile-color-tag", &COLOR_TAG_LABELS)
+            .current(Some(color_tag_label(editor.color_tag())))
+            .appearance(SelectAppearance::Field)
+            .width(320.0)
+            .disabled(saving)
+            .label("Tab color tag")
+            .open(editor.color_select_open)
+            .on_toggle(|s: &mut S| {
+                let editor = s.profile_editor_mut();
+                editor.color_select_open = !editor.color_select_open;
+            })
+            .on_close(|s: &mut S| s.profile_editor_mut().color_select_open = false)
+            .on_choose(|s: &mut S, value, _| {
+                let editor = s.profile_editor_mut();
+                if let Some(token) = color_tag_token(value) {
+                    editor.color_tag = token.map(str::to_owned);
+                }
+                editor.color_select_open = false;
+                editor.draft_changed();
+            })
+            .build(kit, layer),
+        Some("Makes this connection's tabs easy to spot (for example prod vs preprod)."),
         kit,
     ));
     body = body.child(field(
@@ -681,6 +778,26 @@ fn field(label: &str, control: El, suffix: Option<&str>, kit: &Kit) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn color_tag_helpers_round_trip_and_reject_unknown() {
+        assert_eq!(color_tag_label(None), "None");
+        assert_eq!(color_tag_label(Some("prod")), "None");
+        assert_eq!(color_tag_label(Some("red")), "Red");
+        assert_eq!(color_tag_token("None"), Some(None));
+        assert_eq!(color_tag_token("Green"), Some(Some("green")));
+        assert_eq!(color_tag_token("chartreuse"), None);
+        assert!(color_tag_hex("blue").is_some());
+        assert_eq!(color_tag_hex("not-a-color"), None);
+        assert_eq!(color_tag_name("purple"), "Purple");
+
+        let mut editor = ProfileEditorState::default();
+        assert_eq!(editor.color_tag(), None);
+        editor.set_color_tag(Some("gray".into()));
+        assert_eq!(editor.color_tag(), Some("gray"));
+        editor.set_color_tag(Some("invalid".into()));
+        assert_eq!(editor.color_tag(), None, "unknown tokens are dropped");
+    }
 
     #[test]
     fn validation_feedback_stays_visible_with_actions_and_test_status() {
