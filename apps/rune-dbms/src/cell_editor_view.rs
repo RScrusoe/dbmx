@@ -27,6 +27,48 @@ use std::rc::Rc;
 /// non-datetime cells, or when the value cannot be converted to local time.
 pub type TimestampPreview = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+/// Stable shared-element id pairing the edited grid cell with the full-value editor.
+/// `None` without a captured target or under Reduce Motion, so a morph only ever
+/// comes from a user open of one specific, addressable cell — never a data install.
+pub fn cell_morph_key(target: Option<&CellTarget>, reduced_motion: bool) -> Option<String> {
+    if reduced_motion {
+        return None;
+    }
+    let target = target?;
+    Some(format!(
+        "cell-morph:{}:{}",
+        target.row_identity, target.target_column
+    ))
+}
+
+/// Apply the shared-element id to the arriving editor element. The critically
+/// damped spring gives a plain position/radius move with no scale bounce.
+pub fn with_cell_morph(el: El, target: Option<&CellTarget>, reduced_motion: bool) -> El {
+    match cell_morph_key(target, reduced_motion) {
+        Some(key) => el.matched(key).motion(crate::tabs_view::PANEL_SPRING),
+        None => el,
+    }
+}
+
+/// Apply the same id to the departing grid cell. Only the cell matching the open
+/// editor gets it, so grid scrolling, filtering and page installs stay static.
+#[allow(dead_code)]
+pub fn with_source_cell_morph(
+    el: El,
+    row_identity: &str,
+    column: &str,
+    target: Option<&CellTarget>,
+    reduced_motion: bool,
+) -> El {
+    if target
+        .is_some_and(|target| target.row_identity == row_identity && target.target_column == column)
+    {
+        with_cell_morph(el, target, reduced_motion)
+    } else {
+        el
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CellEditorMode {
     #[default]
@@ -1267,7 +1309,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                 ),
         );
     }
-    body
+    with_cell_morph(body, model.target.as_ref(), cx.is_reduced_motion())
 }
 
 #[cfg(test)]
@@ -2538,6 +2580,24 @@ mod tests {
             }],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn cell_morph_key_is_stable_and_absent_under_reduced_motion() {
+        let opened = target(ProfileAccessMode::ReadWrite);
+        let key = cell_morph_key(Some(&opened), false).expect("an open cell has a morph key");
+        assert_eq!(key, "cell-morph:row:body");
+        assert_eq!(cell_morph_key(Some(&opened), false), Some(key.clone()));
+        assert_eq!(
+            cell_morph_key(Some(&opened), true),
+            None,
+            "Reduce Motion has no morph key"
+        );
+        assert_eq!(cell_morph_key(None, false), None, "no target, no morph");
+        let mut other_column = target(ProfileAccessMode::ReadWrite);
+        other_column.target_column = "other".into();
+        assert_ne!(cell_morph_key(Some(&other_column), false), Some(key));
+        assert_eq!(crate::tabs_view::PANEL_SPRING.bounce, 0.0);
     }
 
     #[test]

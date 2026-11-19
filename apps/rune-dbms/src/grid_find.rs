@@ -31,6 +31,25 @@ pub fn matches_rows<'a>(
     rows: impl IntoIterator<Item = &'a [String]>,
     query: &str,
 ) -> Vec<GridFindMatch> {
+    matched_rows(rows, query, None)
+}
+
+/// Matching restricted to visible source columns. Hit coordinates stay in source
+/// space so grid highlighting, copy/export and inspector indices keep agreeing.
+/// `visible_columns` is expected in ascending source order.
+pub fn matches_rows_visible<'a>(
+    rows: impl IntoIterator<Item = &'a [String]>,
+    query: &str,
+    visible_columns: &[usize],
+) -> Vec<GridFindMatch> {
+    matched_rows(rows, query, Some(visible_columns))
+}
+
+fn matched_rows<'a>(
+    rows: impl IntoIterator<Item = &'a [String]>,
+    query: &str,
+    visible_columns: Option<&[usize]>,
+) -> Vec<GridFindMatch> {
     let needle = query.trim_matches(char::is_whitespace);
     if needle.is_empty() {
         return Vec::new();
@@ -39,18 +58,44 @@ pub fn matches_rows<'a>(
     if needle.is_ascii() {
         let folded = needle.to_ascii_lowercase();
         for (row, cells) in rows.into_iter().enumerate() {
-            for (column, text) in cells.iter().enumerate() {
-                if ascii_contains(text, &folded) {
-                    hits.push(GridFindMatch { row, column });
+            match visible_columns {
+                None => {
+                    for (column, text) in cells.iter().enumerate() {
+                        if ascii_contains(text, &folded) {
+                            hits.push(GridFindMatch { row, column });
+                        }
+                    }
+                }
+                Some(columns) => {
+                    for &column in columns {
+                        if let Some(text) = cells.get(column) {
+                            if ascii_contains(text, &folded) {
+                                hits.push(GridFindMatch { row, column });
+                            }
+                        }
+                    }
                 }
             }
         }
     } else {
         let folded = lowercase(needle);
         for (row, cells) in rows.into_iter().enumerate() {
-            for (column, text) in cells.iter().enumerate() {
-                if lowercase(text).contains(folded.as_str()) {
-                    hits.push(GridFindMatch { row, column });
+            match visible_columns {
+                None => {
+                    for (column, text) in cells.iter().enumerate() {
+                        if lowercase(text).contains(folded.as_str()) {
+                            hits.push(GridFindMatch { row, column });
+                        }
+                    }
+                }
+                Some(columns) => {
+                    for &column in columns {
+                        if let Some(text) = cells.get(column) {
+                            if lowercase(text).contains(folded.as_str()) {
+                                hits.push(GridFindMatch { row, column });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -225,6 +270,41 @@ mod tests {
                 matches_rows(borrowed.clone(), query)
             );
         }
+    }
+
+    #[test]
+    fn visible_column_matching_keeps_source_coordinates_and_hides_excluded_hits() {
+        let rows = vec![
+            vec!["Apple".to_owned(), "red".to_owned(), "green".to_owned()],
+            vec![
+                "banana".to_owned(),
+                "Yellow".to_owned(),
+                "red delicious".to_owned(),
+            ],
+        ];
+        let borrowed = || rows.iter().map(Vec::as_slice);
+        let visible = [0usize, 2usize];
+        assert_eq!(
+            matches_rows_visible(borrowed(), "red", &visible),
+            vec![GridFindMatch { row: 1, column: 2 }],
+            "the hit keeps its source column, not its visible position",
+        );
+        assert_eq!(
+            matches_rows_visible(borrowed(), "RED", &visible),
+            matches_rows_visible(borrowed(), "red", &visible),
+        );
+        assert!(matches_rows_visible(borrowed(), "yellow", &visible).is_empty());
+        assert!(matches_rows_visible(borrowed(), "red", &[]).is_empty());
+        assert_eq!(
+            matches_rows_visible(borrowed(), "red", &[0, 1, 2]),
+            matches(&rows, "red"),
+        );
+        let unicode = vec!["İSTANBUL".to_owned(), "x".to_owned()];
+        assert_eq!(
+            matches_rows_visible(std::iter::once(unicode.as_slice()), "stan", &[0]),
+            vec![GridFindMatch { row: 0, column: 0 }],
+        );
+        assert!(matches_rows_visible(std::iter::once(unicode.as_slice()), "stan", &[1]).is_empty());
     }
 
     #[test]

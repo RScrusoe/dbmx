@@ -3,14 +3,11 @@
 //! The plain string is one of three forms written to a single pasteboard item,
 //! so a plain-text paste stays byte-identical while spreadsheet apps can pick
 //! the tabular or HTML form. Formats are written HTML, tabular text, plain
-//! string last, then the item is committed in one `clearContents`/`writeObjects`
-//! pair. The OS work is done on a worker thread; callers only wait for its
-//! bounded result.
-//!
-//! Keeping the write behind [`PasteboardSink`] lets the orchestration and its
-//! failure path be tested without touching the real pasteboard.
+//! string last. A worker builds the item off the UI thread; only a build whose
+//! result the caller accepted within the bound may commit it. A build that
+//! times out is abandoned and can never reach `clearContents`/`writeObjects`.
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 /// The three representations of one bounded grid copy.
@@ -31,68 +28,120 @@ enum PasteboardType {
     String,
 }
 
-/// One pasteboard type on one item. Implementations own their item and commit.
-trait PasteboardSink {
+/// One pasteboard type on an item, independent of commit.
+trait PasteboardTypes {
     fn set(&self, kind: PasteboardType, value: &str) -> Result<(), String>;
-    fn commit(&self) -> Result<(), String>;
 }
 
-/// Write every form in compatibility order, then commit.
-fn write_all<S: PasteboardSink>(forms: &PasteboardForms, sink: &S) -> Result<(), String> {
-    let ordered = [
+fn ordered_forms(forms: &PasteboardForms) -> [(PasteboardType, &str); 3] {
+    [
         (PasteboardType::Html, forms.html.as_str()),
         (PasteboardType::TabularText, forms.tabular_text.as_str()),
         (PasteboardType::String, forms.string.as_str()),
-    ];
-    for (kind, value) in ordered {
-        sink.set(kind, value)?;
+    ]
+}
+
+fn write_types<T: PasteboardTypes>(forms: &PasteboardForms, target: &T) -> Result<(), String> {
+    for (kind, value) in ordered_forms(forms) {
+        target.set(kind, value)?;
     }
-    sink.commit()
+    Ok(())
+}
+
+/// Serializes commits: AppKit pasteboard writes from different copies must
+/// never overlap.
+static COMMIT_GATE: Mutex<()> = Mutex::new(());
+
+enum Decision {
+    Commit,
+    Abandon,
+}
+
+/// Build on a worker; commit only if the caller accepted the result in time.
+///
+/// The build and the commit both run on the worker because the AppKit item is
+/// not thread-safe and cannot be moved back to the caller. The caller's accept
+/// is the only path to `commit`, so a timed-out build cannot clobber the
+/// single-type fallback written by the caller.
+fn write_bounded<T, B, C>(build: B, commit: C, timeout: Duration) -> Result<(), String>
+where
+    B: FnOnce() -> Result<T, String> + Send + 'static,
+    C: FnOnce(T) -> Result<(), String> + Send + 'static,
+{
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+    let (decision_tx, decision_rx) = mpsc::channel::<Decision>();
+    std::thread::Builder::new()
+        .name("mydbms-pasteboard".into())
+        .spawn(move || {
+            let item = match build() {
+                Ok(item) => item,
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                    return;
+                }
+            };
+            if ready_tx.send(Ok(())).is_err() {
+                return;
+            }
+            let Ok(Decision::Commit) = decision_rx.recv() else {
+                return;
+            };
+            let _guard = COMMIT_GATE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let _ = commit(item);
+        })
+        .map_err(|error| format!("pasteboard worker: {error}"))?;
+
+    match ready_rx.recv_timeout(timeout) {
+        Ok(Ok(())) => {
+            let _ = decision_tx.send(Decision::Commit);
+            Ok(())
+        }
+        Ok(Err(error)) => {
+            let _ = decision_tx.send(Decision::Abandon);
+            Err(error)
+        }
+        Err(error) => {
+            let _ = decision_tx.send(Decision::Abandon);
+            Err(format!("pasteboard worker: {error}"))
+        }
+    }
 }
 
 /// Write all three representations to the system pasteboard in one item.
 ///
-/// Returns `Err` on any OS refusal or worker failure so callers can fall back
-/// to the original single-type `Tx::copy` write.
+/// Returns `Err` on any OS refusal, build error or worker timeout so callers
+/// can fall back to the original single-type `Tx::copy` write.
 pub fn write_system_pasteboard(forms: &PasteboardForms) -> Result<(), String> {
     let forms = forms.clone();
-    let (reply_tx, reply_rx) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("mydbms-pasteboard".into())
-        .spawn(move || {
-            let result = write_to_system(&forms);
-            let _ = reply_tx.send(result);
-        })
-        .map_err(|e| format!("pasteboard worker: {e}"))?;
-    reply_rx
-        .recv_timeout(Duration::from_secs(2))
-        .map_err(|e| format!("pasteboard worker: {e}"))?
+    write_bounded(
+        move || build_item(&forms),
+        |item| commit_item(&item),
+        Duration::from_secs(2),
+    )
 }
 
 #[cfg(target_os = "macos")]
-fn write_to_system(forms: &PasteboardForms) -> Result<(), String> {
+fn build_item(
+    forms: &PasteboardForms,
+) -> Result<objc2::rc::Retained<objc2_app_kit::NSPasteboardItem>, String> {
     use objc2::rc::autoreleasepool;
 
     autoreleasepool(|_| unsafe {
-        let board = objc2_app_kit::NSPasteboard::generalPasteboard();
         let item = objc2_app_kit::NSPasteboardItem::new();
-        write_all(forms, &SystemSink { board, item })
+        write_types(forms, &ItemWriter { item: &item })?;
+        Ok(item)
     })
 }
 
-#[cfg(not(target_os = "macos"))]
-fn write_to_system(_forms: &PasteboardForms) -> Result<(), String> {
-    Err("multi-representation pasteboard is macOS only".into())
+#[cfg(target_os = "macos")]
+struct ItemWriter<'a> {
+    item: &'a objc2_app_kit::NSPasteboardItem,
 }
 
 #[cfg(target_os = "macos")]
-struct SystemSink {
-    board: objc2::rc::Retained<objc2_app_kit::NSPasteboard>,
-    item: objc2::rc::Retained<objc2_app_kit::NSPasteboardItem>,
-}
-
-#[cfg(target_os = "macos")]
-impl PasteboardSink for SystemSink {
+impl PasteboardTypes for ItemWriter<'_> {
     fn set(&self, kind: PasteboardType, value: &str) -> Result<(), String> {
         use objc2_foundation::NSString;
 
@@ -111,21 +160,34 @@ impl PasteboardSink for SystemSink {
             Err(format!("the pasteboard refused the {kind:?} form"))
         }
     }
+}
 
-    fn commit(&self) -> Result<(), String> {
-        use objc2::runtime::ProtocolObject;
-        use objc2_foundation::NSArray;
+#[cfg(target_os = "macos")]
+fn commit_item(item: &objc2::rc::Retained<objc2_app_kit::NSPasteboardItem>) -> Result<(), String> {
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::ProtocolObject;
+    use objc2_foundation::NSArray;
 
-        unsafe {
-            self.board.clearContents();
-            let items = NSArray::from_vec(vec![ProtocolObject::from_retained(self.item.clone())]);
-            if self.board.writeObjects(&items) {
-                Ok(())
-            } else {
-                Err("the pasteboard refused the content".into())
-            }
+    autoreleasepool(|_| unsafe {
+        let board = objc2_app_kit::NSPasteboard::generalPasteboard();
+        board.clearContents();
+        let items = NSArray::from_vec(vec![ProtocolObject::from_retained(item.clone())]);
+        if board.writeObjects(&items) {
+            Ok(())
+        } else {
+            Err("the pasteboard refused the content".into())
         }
-    }
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn build_item(_forms: &PasteboardForms) -> Result<(), String> {
+    Err("multi-representation pasteboard is macOS only".into())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn commit_item(_item: &()) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -135,19 +197,17 @@ mod tests {
 
     struct Recorder {
         calls: RefCell<Vec<(String, String)>>,
-        committed: RefCell<bool>,
     }
 
     impl Recorder {
         fn new() -> Self {
             Self {
                 calls: RefCell::new(Vec::new()),
-                committed: RefCell::new(false),
             }
         }
     }
 
-    impl PasteboardSink for Recorder {
+    impl PasteboardTypes for Recorder {
         fn set(&self, kind: PasteboardType, value: &str) -> Result<(), String> {
             let label = match kind {
                 PasteboardType::Html => "html",
@@ -157,10 +217,6 @@ mod tests {
             self.calls
                 .borrow_mut()
                 .push((label.into(), value.to_owned()));
-            Ok(())
-        }
-        fn commit(&self) -> Result<(), String> {
-            *self.committed.borrow_mut() = true;
             Ok(())
         }
     }
@@ -174,9 +230,9 @@ mod tests {
     }
 
     #[test]
-    fn write_all_sets_every_type_and_commits() {
+    fn write_types_sets_every_form_with_plain_string_last() {
         let recorder = Recorder::new();
-        write_all(&forms(), &recorder).expect("all forms written");
+        write_types(&forms(), &recorder).expect("all forms written");
         assert_eq!(
             *recorder.calls.borrow(),
             vec![
@@ -185,21 +241,73 @@ mod tests {
                 ("string".into(), "id,name\r\n7,Ada\r\n".into()),
             ]
         );
-        assert!(*recorder.committed.borrow());
     }
 
     #[test]
-    fn write_all_stops_before_commit_when_a_type_is_refused() {
+    fn write_types_stops_on_first_refusal() {
         struct RefusingSink;
-        impl PasteboardSink for RefusingSink {
+        impl PasteboardTypes for RefusingSink {
             fn set(&self, kind: PasteboardType, _value: &str) -> Result<(), String> {
                 Err(format!("refused {kind:?}"))
             }
-            fn commit(&self) -> Result<(), String> {
-                panic!("commit must not run after a refused form")
-            }
         }
-        assert!(write_all(&forms(), &RefusingSink).is_err());
+        assert!(write_types(&forms(), &RefusingSink).is_err());
+    }
+
+    #[test]
+    fn write_bounded_commits_only_an_accepted_build() {
+        let committed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = committed.clone();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let result = write_bounded(
+            || Ok(9u64),
+            move |value| {
+                seen.lock().unwrap().push(value);
+                let _ = done_tx.send(());
+                Ok(())
+            },
+            Duration::from_secs(2),
+        );
+        assert!(result.is_ok());
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the accepted worker must commit");
+        assert_eq!(*committed.lock().unwrap(), vec![9]);
+    }
+
+    #[test]
+    fn timed_out_worker_never_commits_over_the_fallback() {
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let committed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = committed.clone();
+        let result = write_bounded(
+            move || {
+                let _ = release_rx.recv();
+                Ok(7u64)
+            },
+            move |value| {
+                seen.lock().unwrap().push(value);
+                Ok(())
+            },
+            Duration::from_millis(20),
+        );
+        assert!(result.is_err(), "the stalled build must time out");
+        let _ = release_tx.send(());
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            committed.lock().unwrap().is_empty(),
+            "a timed-out worker must never commit and erase the fallback"
+        );
+    }
+
+    #[test]
+    fn build_failure_propagates_without_committing() {
+        let result = write_bounded(
+            || Err::<u64, String>("boom".into()),
+            |_| panic!("a failed build must not commit"),
+            Duration::from_secs(2),
+        );
+        assert_eq!(result.unwrap_err(), "boom");
     }
 
     #[test]

@@ -15,9 +15,9 @@ const TAB_MIN_WIDTH: f32 = 84.0;
 const TAB_MAX_WIDTH: f32 = 176.0;
 const TAB_HEIGHT: f32 = 30.0;
 
-/// Critically damped entrance shared by context tabs, the tab panel and the row
-/// inspector. A 160 ms spring with a 136 ms exit stays inside the 200 ms guardrail.
-const PANEL_SPRING: Spring = Spring::new(0.16, 0.0);
+/// Critically damped spring shared by the G10 panel reveal and the G11 shared-element
+/// morphs. 160 ms, zero bounce: no scale overshoot, inside the 200 ms guardrail.
+pub const PANEL_SPRING: Spring = Spring::new(0.16, 0.0);
 
 /// Directional enter/exit for tab chrome, the tab panel and the row inspector.
 ///

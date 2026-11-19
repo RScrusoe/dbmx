@@ -41,6 +41,30 @@ impl ProfileExplorer {
         }
     }
 
+    /// Rust-only: executes one ad-hoc query and writes its server connection id
+    /// into `capture_slot` as soon as the pooled connection is acquired. Each
+    /// caller owns a private slot, so a concurrent query cannot overwrite it.
+    /// D1 has no `KILL QUERY` analogue and leaves the slot empty.
+    pub(crate) async fn execute_query_with_connection_id(
+        &self,
+        database: &str,
+        request: &QueryRequest,
+        row_cap: u32,
+        capture_slot: Option<&std::sync::Arc<std::sync::Mutex<Option<u64>>>>,
+    ) -> Result<TablePage, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => {
+                explorer
+                    .execute_query_with_connection_id(database, request, row_cap, capture_slot)
+                    .await
+            }
+            Self::D1(_) => {
+                self.execute_query_buffered(database, request, row_cap)
+                    .await
+            }
+        }
+    }
+
     /// Rust-only: the server connection id captured from the most recent
     /// ad-hoc query. `None` for D1, which has no MySQL `KILL QUERY` analogue.
     #[must_use]

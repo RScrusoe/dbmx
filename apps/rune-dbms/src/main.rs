@@ -770,7 +770,8 @@ impl query::query_view::QueryConsoleHost for State {
         };
         std::thread::spawn(move || {
             let result = (|| {
-                let connection_id = engine.mysql_connection_id(profile_id.clone())?;
+                let connection_id =
+                    engine.mysql_connection_id_for_run(profile_id.clone(), generation)?;
                 engine.cancel_mysql_query(profile_id, connection_id)
             })();
             handle.update(move |state, _| {
@@ -4400,7 +4401,11 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             workspace = workspace
                 .child(inspector_divider(s.inspector_width, &k))
                 .child(tabs_view::with_panel_motion(
-                    row_inspector(s, inspector, &k),
+                    grid::inspector::with_row_inspector_morph(
+                        row_inspector(s, inspector, &k),
+                        s.inspector.as_ref().map(|row| row.row_identity.as_str()),
+                        cx.is_reduced_motion(),
+                    ),
                     cx.is_reduced_motion(),
                 ));
         }

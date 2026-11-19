@@ -208,6 +208,20 @@ pub trait QueryApi: Send + Sync {
         Ok(QueryContinuationStart { page, guard: None })
     }
 
+    /// Run-token-tracked continuation boundary. The token lets the engine map
+    /// the captured MySQL connection id to one specific run, so a later Stop
+    /// cannot target a connection another query has since reused. The default
+    /// delegates to the untyped boundary so existing fakes stay unchanged.
+    fn execute_query_continuation_with_run_token(
+        &self,
+        profile_id: String,
+        database: String,
+        input: QueryInput,
+        _run_token: u64,
+    ) -> Result<QueryContinuationStart, ExplorerError> {
+        self.execute_query_continuation(profile_id, database, input)
+    }
+
     /// Rust-only continuation page request. Unsupported by default.
     fn fetch_query_more(
         &self,
@@ -258,6 +272,16 @@ impl QueryApi for FfiQueryApi<'_> {
     ) -> Result<QueryContinuationStart, ExplorerError> {
         self.engine
             .execute_query_continuation(profile_id, database, input)
+    }
+    fn execute_query_continuation_with_run_token(
+        &self,
+        profile_id: String,
+        database: String,
+        input: QueryInput,
+        run_token: u64,
+    ) -> Result<QueryContinuationStart, ExplorerError> {
+        self.engine
+            .execute_query_continuation_with_run_token(profile_id, database, input, run_token)
     }
     fn fetch_query_more(
         &self,
@@ -690,13 +714,14 @@ pub fn execute_request(
         if request.token.is_cancelled() {
             return Ok(None);
         }
-        let start = api.execute_query_continuation(
+        let start = api.execute_query_continuation_with_run_token(
             request.profile_id.clone(),
             request.database.clone(),
             QueryInput {
                 sql: sql.clone(),
                 row_limit: request.row_limit,
             },
+            request.generation,
         )?;
         if let Some(guard) = start.guard {
             continuation_guard = Some(guard);

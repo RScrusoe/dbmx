@@ -79,6 +79,17 @@ pub const USAGE_LOG_RAW_SQL: bool = true;
 /// them. Oldest events are dropped with a counter when the saver falls behind.
 const MAX_USAGE_BUFFER_EVENTS: usize = 2048;
 
+/// Consecutive flush failures after which a requeued usage batch is counted as
+/// dropped instead of being retried again, so a persistently broken store
+/// cannot pin a batch in the bounded buffer forever.
+const MAX_USAGE_FLUSH_ATTEMPTS: u64 = 3;
+
+/// Hard cap on concurrent in-flight query-run → connection-id mappings. A run
+/// registers exactly one entry and its guard removes it on completion, so the
+/// map only needs to hold the runs actually outstanding at one instant. The
+/// cap is a defensive bound, not an expected operating size.
+const MAX_TRACKED_QUERY_RUNS: usize = 256;
+
 /// Initializes the process-global macOS Unified Logging subscriber once.
 ///
 /// Events deliberately use only fixed event names, timings, counts, booleans,
@@ -777,11 +788,21 @@ pub struct ExplorerEngine {
     table_sessions: Mutex<TableSessionCache>,
     /// Bounded, process-lifetime SQL result continuations. Never persisted.
     query_continuations: Arc<query_continuation::QueryContinuationStore>,
+    /// Maps an app-owned query-run token (profile id + generation) to the
+    /// server connection id of the query currently in flight for that run.
+    /// Entries are inserted when a tracked query captures its id and removed by
+    /// a guard when that query finishes, so a stale run can never resolve to a
+    /// connection that the pool has since reused. Never persisted.
+    query_run_connection_ids: Arc<Mutex<HashMap<(String, u64), Arc<Mutex<Option<u64>>>>>>,
     /// In-memory usage-event buffer. Browse/query/probe hooks push small
     /// structs here (string clones plus integers, no I/O); the debounced
     /// saver path (`write_app_setting`) flushes them to `SQLite`. Never flushed
     /// on the decode or query path.
     usage_buffer: Mutex<VecDeque<BufferedUsageEvent>>,
+    /// Consecutive failed flush attempts. A requeued batch is counted as
+    /// dropped only after this many failures, so a transient `SQLITE_BUSY`
+    /// cannot silently lose a whole batch.
+    usage_flush_failures: AtomicU64,
     /// Events dropped because the saver fell behind a full buffer.
     usage_dropped: AtomicU64,
     /// Memo of profile display names for usage enrichment, filled at flush
@@ -851,6 +872,26 @@ impl<E> PoolMemo<E> {
 struct PoolEntry<E> {
     value: E,
     epoch: u64,
+}
+
+/// Removes one run's connection-id mapping when the tracked query finishes.
+///
+/// Holding this guard for exactly the in-flight window makes the mapping mean
+/// "this connection is running this run right now", not "a query once ran
+/// here". Dropping it on every completion path (including errors and client
+/// cancellation) prevents a later Stop click from killing a connection the
+/// pool has already reused for unrelated work.
+struct QueryRunConnectionGuard {
+    map: Arc<Mutex<HashMap<(String, u64), Arc<Mutex<Option<u64>>>>>>,
+    key: (String, u64),
+}
+
+impl Drop for QueryRunConnectionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.map.lock() {
+            map.remove(&self.key);
+        }
+    }
 }
 
 impl<E: Clone> PoolMemo<E> {
@@ -1612,7 +1653,9 @@ impl ExplorerEngine {
             explorers: Mutex::new(PoolMemo::default()),
             table_sessions: Mutex::new(TableSessionCache::default()),
             query_continuations: Arc::new(query_continuation::QueryContinuationStore::new()),
+            query_run_connection_ids: Arc::new(Mutex::new(HashMap::new())),
             usage_buffer: Mutex::new(VecDeque::new()),
+            usage_flush_failures: AtomicU64::new(0),
             usage_dropped: AtomicU64::new(0),
             profile_name_memo: Mutex::new(HashMap::new()),
             schema_memo: Mutex::new(SchemaMemo::default()),
@@ -2520,43 +2563,7 @@ impl ExplorerEngine {
         database: String,
         input: QueryInput,
     ) -> Result<TablePageRecord, ExplorerError> {
-        validate_profile_id(&profile_id)?;
-        let sql_for_usage = if USAGE_LOG_RAW_SQL {
-            Some(truncate_to(&input.sql, 8192))
-        } else {
-            None
-        };
-        let invalidation = plan_write_invalidation(&input.sql);
-        let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(&profile_id)?;
-        let request = QueryRequest {
-            sql: input.sql,
-            row_limit: input.row_limit,
-        };
-        let page = self.runtime.block_on(async {
-            explorer
-                .execute_query(&database, &request)
-                .await
-                .map(|page| table_page_record(page, pool_reused, connection_ms))
-                .map_err(|error| map_query_error(&error))
-        })?;
-        match invalidation {
-            WriteInvalidation::NotAWrite => {}
-            WriteInvalidation::Tables(tables) => {
-                self.invalidate_write_tables(&profile_id, &database, &tables)?;
-            }
-            WriteInvalidation::WholeDatabase => {
-                self.invalidate_database_scope(&profile_id, &database)?;
-            }
-        }
-        let observed = now_unix_seconds();
-        let mut event = UsageEvent::minimal(observed, UsageEventKind::QueryRun);
-        event.database_name = Some(database);
-        event.sql_text = sql_for_usage;
-        self.buffer_usage(BufferedUsageEvent {
-            event,
-            profile_id: Some(profile_id),
-        });
-        Ok(page)
+        self.execute_query_tracked(profile_id, database, input, None)
     }
 
     /// Computes Tier-2 autocomplete suggestions for the SQL editor: keywords,
@@ -3284,6 +3291,31 @@ impl ExplorerEngine {
         database: String,
         input: QueryInput,
     ) -> Result<QueryContinuationStart, ExplorerError> {
+        self.execute_query_continuation_tracked(profile_id, database, input, None)
+    }
+
+    /// Rust-only cancellable counterpart of `execute_query_continuation`, used
+    /// by the Rune SQL console. `run_token` is the query controller's
+    /// `generation`; the captured connection id is mapped to that run only
+    /// while this query is in flight, so a later Stop click cannot target a
+    /// connection another query has since reused. Exported types are unchanged.
+    pub fn execute_query_continuation_with_run_token(
+        &self,
+        profile_id: String,
+        database: String,
+        input: QueryInput,
+        run_token: u64,
+    ) -> Result<QueryContinuationStart, ExplorerError> {
+        self.execute_query_continuation_tracked(profile_id, database, input, Some(run_token))
+    }
+
+    fn execute_query_continuation_tracked(
+        &self,
+        profile_id: String,
+        database: String,
+        input: QueryInput,
+        run_token: Option<u64>,
+    ) -> Result<QueryContinuationStart, ExplorerError> {
         validate_profile_id(&profile_id)?;
         let sql_for_usage = if USAGE_LOG_RAW_SQL {
             Some(truncate_to(&input.sql, 8192))
@@ -3303,12 +3335,16 @@ impl ExplorerEngine {
             sql: input.sql,
             row_limit: display_row_limit,
         };
+        let registered =
+            run_token.and_then(|token| self.register_query_run_connection_id(&profile_id, token));
+        let slot = registered.as_ref().map(|(slot, _)| Arc::clone(slot));
         let page = self.runtime.block_on(async {
             explorer
-                .execute_query_buffered(&database, &request, fetch_cap)
+                .execute_query_with_connection_id(&database, &request, fetch_cap, slot.as_ref())
                 .await
                 .map_err(|error| map_query_error(&error))
         })?;
+        let _run_id_guard = registered.map(|(_, guard)| guard);
         match invalidation {
             WriteInvalidation::NotAWrite => {}
             WriteInvalidation::Tables(tables) => {
@@ -3420,20 +3456,153 @@ impl ExplorerEngine {
         Ok(())
     }
 
-    /// Returns the server connection id captured from the most recent ad-hoc
-    /// query on a `MySQL` profile, for use with [`Self::cancel_mysql_query`].
+    /// Registers one in-flight run and returns its private capture slot plus
+    /// the guard that removes the mapping when the run finishes. The slot is
+    /// empty until the connector captures the connection id, which happens
+    /// before the statement executes; a Stop click during the query can read
+    /// it. The map is a bounded process-lifetime cache, never persisted.
+    fn register_query_run_connection_id(
+        &self,
+        profile_id: &str,
+        run_token: u64,
+    ) -> Option<(Arc<Mutex<Option<u64>>>, QueryRunConnectionGuard)> {
+        let key = (profile_id.to_owned(), run_token);
+        let map = Arc::clone(&self.query_run_connection_ids);
+        let mut map = map.lock().ok()?;
+        if map.len() >= MAX_TRACKED_QUERY_RUNS {
+            map.clear();
+        }
+        let slot = Arc::new(Mutex::new(None));
+        map.insert(key.clone(), Arc::clone(&slot));
+        let guard = QueryRunConnectionGuard {
+            map: Arc::clone(&self.query_run_connection_ids),
+            key,
+        };
+        Some((slot, guard))
+    }
+
+    /// Shared implementation for the plain ad-hoc query path. When `run_token`
+    /// is present, the per-call connection id is mapped to that run for exactly
+    /// the in-flight window; the guard removes it on every completion path.
+    fn execute_query_tracked(
+        &self,
+        profile_id: String,
+        database: String,
+        input: QueryInput,
+        run_token: Option<u64>,
+    ) -> Result<TablePageRecord, ExplorerError> {
+        validate_profile_id(&profile_id)?;
+        let sql_for_usage = if USAGE_LOG_RAW_SQL {
+            Some(truncate_to(&input.sql, 8192))
+        } else {
+            None
+        };
+        let invalidation = plan_write_invalidation(&input.sql);
+        let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(&profile_id)?;
+        let request = QueryRequest {
+            sql: input.sql,
+            row_limit: input.row_limit,
+        };
+        // Register the slot BEFORE the query starts: the connector writes the
+        // captured id into it while the statement is still running, which is
+        // when the app's Stop action needs to resolve it. The guard removes the
+        // mapping on every completion path, including errors and cancellation.
+        let registered =
+            run_token.and_then(|token| self.register_query_run_connection_id(&profile_id, token));
+        let slot = registered.as_ref().map(|(slot, _)| Arc::clone(slot));
+        let page = self.runtime.block_on(async {
+            explorer
+                .execute_query_with_connection_id(
+                    &database,
+                    &request,
+                    request.row_limit,
+                    slot.as_ref(),
+                )
+                .await
+                .map(|page| table_page_record(page, pool_reused, connection_ms))
+                .map_err(|error| map_query_error(&error))
+        })?;
+        let _run_id_guard = registered.map(|(_, guard)| guard);
+        match invalidation {
+            WriteInvalidation::NotAWrite => {}
+            WriteInvalidation::Tables(tables) => {
+                self.invalidate_write_tables(&profile_id, &database, &tables)?;
+            }
+            WriteInvalidation::WholeDatabase => {
+                self.invalidate_database_scope(&profile_id, &database)?;
+            }
+        }
+        let observed = now_unix_seconds();
+        let mut event = UsageEvent::minimal(observed, UsageEventKind::QueryRun);
+        event.database_name = Some(database);
+        event.sql_text = sql_for_usage;
+        self.buffer_usage(BufferedUsageEvent {
+            event,
+            profile_id: Some(profile_id),
+        });
+        Ok(page)
+    }
+
+    /// Rust-only: the cancellable counterpart of `execute_query`. Pass the
+    /// query controller's `generation` for this run so a later Stop click can
+    /// resolve exactly this query's connection via
+    /// [`Self::mysql_connection_id_for_run`]. Exported signatures are unchanged.
+    pub fn execute_query_with_run_token(
+        &self,
+        profile_id: String,
+        database: String,
+        input: QueryInput,
+        run_token: u64,
+    ) -> Result<TablePageRecord, ExplorerError> {
+        self.execute_query_tracked(profile_id, database, input, Some(run_token))
+    }
+
+    /// Returns the server connection id of the query currently in flight for a
+    /// specific app-owned run token, for use with [`Self::cancel_mysql_query`].
     ///
-    /// The id is captured on the exact pooled connection that ran the query,
-    /// before the statement executes, so it is valid for cancelling the single
-    /// in-flight query the UI lets the user stop. It is a process-lifetime,
-    /// per-profile snapshot: `None` is returned (as `InvalidQuery`) until an
-    /// ad-hoc query has actually run, concurrent queries overwrite it
-    /// last-write-wins, and it can be stale once the query finishes. The id is
-    /// never placed in an exported query record, so the Swift ABI is unchanged.
+    /// The token is the query controller's `generation`, which the app already
+    /// carries on the request and passes to the Stop action. The mapping is
+    /// created only while that exact query runs (the id comes from a per-call
+    /// sink on the pooled connection that executed it) and is removed when the
+    /// query completes. A later query — including EXPLAIN or a different tab —
+    /// cannot overwrite it: distinct tokens map to distinct ids, and a completed
+    /// run's id is gone before the pool can reuse that connection. This is the
+    /// precise fix for the last-writer-wins race; no exported type changed.
     ///
-    /// This call has no side effects: it neither opens a pool nor refetches the
-    /// catalog. It reads the saved profile only to reject D1 profiles and
-    /// unknown profiles before consulting the in-memory pool memo.
+    /// # Errors
+    ///
+    /// Returns `InvalidQuery` for a D1 profile, an unknown profile, a token with
+    /// no in-flight tracked query, or a query whose id could not be captured.
+    pub fn mysql_connection_id_for_run(
+        &self,
+        profile_id: String,
+        run_token: u64,
+    ) -> Result<u64, ExplorerError> {
+        validate_profile_id(&profile_id)?;
+        if !matches!(self.profile_target(&profile_id)?, ProfileTarget::MySql(_)) {
+            return Err(ExplorerError::InvalidQuery);
+        }
+        let slot = self
+            .query_run_connection_ids
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?
+            .get(&(profile_id, run_token))
+            .map(Arc::clone)
+            .ok_or(ExplorerError::InvalidQuery)?;
+        let captured = slot
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?
+            .ok_or(ExplorerError::InvalidQuery);
+        captured
+    }
+
+    /// Legacy, per-profile last captured id, kept for existing callers.
+    ///
+    /// Prefer [`Self::mysql_connection_id_for_run`]: this older method is a
+    /// best-effort, last-writer-wins snapshot and can be overwritten by a later
+    /// query (including EXPLAIN or another tab) before a Stop click reads it.
+    /// The id is captured on the exact pooled connection that ran the query; it
+    /// is never placed in an exported record, so the Swift ABI is unchanged.
     ///
     /// # Errors
     ///
@@ -4119,6 +4288,11 @@ impl ExplorerEngine {
         database: &str,
         table: &str,
     ) -> Result<Option<Arc<Vec<ColumnDescription>>>, ExplorerError> {
+        // Capture the store version before reading the durable row. Another
+        // engine may commit a newer row between the read and the memo insert;
+        // stamping with that older version makes the next epoch check drop the
+        // stale entry instead of serving it indefinitely.
+        let data_version = self.current_data_version()?;
         if let Some(columns) = {
             let mut memo = self
                 .schema_memo
@@ -4135,7 +4309,7 @@ impl ExplorerEngine {
         }
         if let Some(columns) = self.read_cached_columns(profile_id, database, table)? {
             let columns = Arc::new(columns);
-            self.remember_columns(key.clone(), Arc::clone(&columns))?;
+            self.remember_columns_stamped(key.clone(), Arc::clone(&columns), data_version)?;
             return Ok(Some(columns));
         }
         Ok(None)
@@ -4147,6 +4321,19 @@ impl ExplorerEngine {
         columns: Arc<Vec<ColumnDescription>>,
     ) -> Result<(), ExplorerError> {
         let data_version = self.current_data_version()?;
+        self.remember_columns_stamped(key, columns, data_version)
+    }
+
+    /// Same as [`Self::remember_columns`] but stamps the entry with the version
+    /// the caller captured *before* it read the payload. Stamping with a later
+    /// version would let a payload read before another engine's commit
+    /// masquerade as current and never be revalidated.
+    fn remember_columns_stamped(
+        &self,
+        key: (String, String, String),
+        columns: Arc<Vec<ColumnDescription>>,
+        data_version: i64,
+    ) -> Result<(), ExplorerError> {
         let mut memo = self
             .schema_memo
             .lock()
@@ -4276,21 +4463,34 @@ impl ExplorerEngine {
         } {
             return Ok(cached);
         }
+        // Capture before the fetch so a concurrent commit is not mistaken for
+        // the version the fetched metadata belongs to.
+        let data_version = self.current_data_version()?;
         let fetched = self
             .runtime
             .block_on(async { explorer.describe_primary_key(database, table).await })
             .map_err(|error| map_error(&error))?;
         let cached = Arc::new(fetched);
-        self.remember_primary_keys(key, Arc::clone(&cached))?;
+        self.remember_primary_keys_stamped(key, Arc::clone(&cached), data_version)?;
         Ok(cached)
     }
 
+    #[cfg(test)]
     fn remember_primary_keys(
         &self,
         key: (String, String, String),
         primary_keys: Arc<Vec<String>>,
     ) -> Result<(), ExplorerError> {
         let data_version = self.current_data_version()?;
+        self.remember_primary_keys_stamped(key, primary_keys, data_version)
+    }
+
+    fn remember_primary_keys_stamped(
+        &self,
+        key: (String, String, String),
+        primary_keys: Arc<Vec<String>>,
+        data_version: i64,
+    ) -> Result<(), ExplorerError> {
         let mut memo = self
             .schema_memo
             .lock()
@@ -4342,10 +4542,14 @@ impl ExplorerEngine {
         }
         if let Some(cached) = self.read_cached_table_catalog(profile_id, database)? {
             let cached = Arc::new(cached);
-            self.remember_table_catalog(
+            // Reuse the version captured before the durable read: a commit
+            // between the read and this insert must leave the entry stale so
+            // the next epoch check refreshes it.
+            self.remember_table_catalog_stamped(
                 profile_id.to_owned(),
                 database.to_owned(),
                 Arc::clone(&cached),
+                data_version,
             )?;
             return Ok(Some(cached));
         }
@@ -4359,6 +4563,16 @@ impl ExplorerEngine {
         catalog: TableCatalogMemoValue,
     ) -> Result<(), ExplorerError> {
         let data_version = self.current_data_version()?;
+        self.remember_table_catalog_stamped(profile_id, database, catalog, data_version)
+    }
+
+    fn remember_table_catalog_stamped(
+        &self,
+        profile_id: String,
+        database: String,
+        catalog: TableCatalogMemoValue,
+        data_version: i64,
+    ) -> Result<(), ExplorerError> {
         let mut memo = self
             .table_catalog_memo
             .lock()
@@ -4689,14 +4903,14 @@ impl ExplorerEngine {
             }
         }
         let mut events: Vec<UsageEvent> = Vec::with_capacity(pending.len());
-        for item in pending {
-            let mut event = item.event;
-            if let Some(profile_id) = item.profile_id {
+        for item in &pending {
+            let mut event = item.event.clone();
+            if let Some(profile_id) = &item.profile_id {
                 if event.profile_name.is_none() {
-                    event.profile_name = names.remove(&profile_id).flatten();
+                    event.profile_name = names.get(profile_id).cloned().flatten();
                 }
                 if event.sort_column.is_some() && event.sort_indexed.is_none() {
-                    event.sort_indexed = self.cached_sort_indexed(&event, &profile_id);
+                    event.sort_indexed = self.cached_sort_indexed(&event, profile_id);
                 }
             }
             events.push(event);
@@ -4704,25 +4918,68 @@ impl ExplorerEngine {
         let stored = if let Ok(mut store) = self.store.lock() {
             store.usage_events().record_batch(&events)
         } else {
-            tracing::error!(
-                event = "usage_flush",
-                phase = "end",
-                outcome = "failure",
-                error_kind = "initialization",
-                pending_events = reported
-            );
+            self.requeue_usage_events(pending, reported, "initialization");
             return;
         };
         if stored.is_err() {
+            self.requeue_usage_events(pending, reported, "persistence");
+        } else {
+            self.usage_flush_failures.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Re-prepends a failed batch to the FRONT of the bounded buffer so a later
+    /// flush retries it. Events are counted as dropped only after repeated
+    /// failures or when the bounded buffer cannot hold them; a transient busy
+    /// store therefore loses nothing and the caller is never blocked.
+    fn requeue_usage_events(
+        &self,
+        pending: Vec<BufferedUsageEvent>,
+        reported: u64,
+        error_kind: &str,
+    ) {
+        let failures = self.usage_flush_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if failures >= MAX_USAGE_FLUSH_ATTEMPTS {
             self.usage_dropped.fetch_add(reported, Ordering::Relaxed);
             tracing::error!(
                 event = "usage_flush",
                 phase = "end",
                 outcome = "failure",
-                error_kind = "persistence",
-                pending_events = reported
+                error_kind,
+                pending_events = reported,
+                failures
             );
+            return;
         }
+        if let Ok(mut buffer) = self.usage_buffer.lock() {
+            if buffer.len() + pending.len() <= MAX_USAGE_BUFFER_EVENTS {
+                for item in pending.into_iter().rev() {
+                    buffer.push_front(item);
+                }
+            } else {
+                // Requeuing would exceed the bound: keep the newest events of
+                // the batch, drop the overflow, and count it as dropped.
+                let overflow = buffer.len() + pending.len() - MAX_USAGE_BUFFER_EVENTS;
+                self.usage_dropped.fetch_add(
+                    u64::try_from(overflow).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
+                let keep = pending.len() - overflow;
+                for item in pending.into_iter().rev().take(keep) {
+                    buffer.push_front(item);
+                }
+            }
+        } else {
+            self.usage_dropped.fetch_add(reported, Ordering::Relaxed);
+        }
+        tracing::error!(
+            event = "usage_flush",
+            phase = "end",
+            outcome = "failure",
+            error_kind,
+            pending_events = reported,
+            failures
+        );
     }
 
     /// Resolves a profile display name for usage enrichment, memo-first so
@@ -6412,7 +6669,8 @@ mod tests {
         TableFilterOperator, TablePageRecord, TableSessionCache, TableSessionKey,
         TableSortDirection, TableSortInput, UsageEventKind, WriteInvalidation,
         MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES, MAX_USAGE_BUFFER_EVENTS,
-        SCHEMA_MEMO_MAX_ENTRIES, TABLE_CATALOG_MEMO_MAX_ENTRIES, TABLE_SESSION_CACHE_MAX_BYTES,
+        MAX_USAGE_FLUSH_ATTEMPTS, SCHEMA_MEMO_MAX_ENTRIES, TABLE_CATALOG_MEMO_MAX_ENTRIES,
+        TABLE_SESSION_CACHE_MAX_BYTES,
     };
     use my_dbms_persistence::{CachedTableSchema, ConnectionProfileId, UsageEvent};
     use std::sync::{atomic::Ordering, Arc};
@@ -8489,6 +8747,95 @@ mod tests {
     }
 
     #[test]
+    fn stale_stamped_memo_entries_are_revalidated_not_served_forever() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let state_path = directory.path().join("state.sqlite");
+        let path_string = state_path.to_string_lossy().into_owned();
+        let engine1 = ExplorerEngine::open(path_string.clone()).expect("first engine should open");
+        let engine2 = ExplorerEngine::open(path_string).expect("second engine should open");
+        let profile = engine1.save_profile(input("")).expect("profile saves");
+        let key = (
+            profile.id.clone(),
+            "tenant_a".to_owned(),
+            "orders".to_owned(),
+        );
+
+        // Capture the version before the durable read, as the fixed code does.
+        let read_version = engine1.current_data_version().expect("version should read");
+        let mut stale_columns = fixture_columns();
+        stale_columns[0].data_type = "stale-type".to_owned();
+        engine1
+            .remember_columns_stamped(key.clone(), Arc::new(stale_columns.clone()), read_version)
+            .expect("stamped insert should succeed");
+        engine1
+            .remember_primary_keys_stamped(
+                key.clone(),
+                Arc::new(vec!["stale-pk".to_owned()]),
+                read_version,
+            )
+            .expect("stamped insert should succeed");
+
+        // Another engine commits a newer version of the same row.
+        let mut fresh_columns = fixture_columns();
+        fresh_columns[0].data_type = "fresh-type".to_owned();
+        engine2
+            .write_cached_schema(&profile.id, "tenant_a", "orders", &fresh_columns, None, &[])
+            .expect("external write should succeed");
+
+        // A stale-stamped entry must be dropped, not served indefinitely.
+        let resolved = engine1
+            .cached_columns(&key, &profile.id, "tenant_a", "orders")
+            .expect("read should succeed")
+            .expect("durable cache should resolve columns");
+        assert_eq!(resolved.as_slice(), &fresh_columns);
+        assert!(engine1
+            .schema_memo
+            .lock()
+            .unwrap()
+            .primary_keys
+            .get(&key)
+            .is_none_or(|keys| keys.as_slice() != ["stale-pk"]));
+    }
+
+    #[test]
+    fn stale_stamped_table_catalog_entry_is_revalidated_not_served_forever() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let state_path = directory.path().join("state.sqlite");
+        let path_string = state_path.to_string_lossy().into_owned();
+        let engine1 = ExplorerEngine::open(path_string.clone()).expect("first engine should open");
+        let engine2 = ExplorerEngine::open(path_string).expect("second engine should open");
+        let profile = engine1.save_profile(input("")).expect("profile saves");
+        let key = (profile.id.clone(), "tenant_a".to_owned());
+
+        let read_version = engine1.current_data_version().expect("version should read");
+        engine1
+            .remember_table_catalog_stamped(
+                profile.id.clone(),
+                "tenant_a".to_owned(),
+                Arc::new(catalog_tables(&["stale-table"])),
+                read_version,
+            )
+            .expect("stamped insert should succeed");
+
+        engine2
+            .write_cached_table_catalog(&profile.id, "tenant_a", &["fresh-table".to_owned()], false)
+            .expect("external write should succeed");
+
+        let resolved = engine1
+            .cached_table_catalog(&profile.id, "tenant_a")
+            .expect("read should succeed")
+            .expect("durable cache should resolve catalog");
+        assert_eq!(resolved.tables, vec!["fresh-table".to_owned()]);
+        assert!(engine1
+            .table_catalog_memo
+            .lock()
+            .unwrap()
+            .entries
+            .get(&key)
+            .is_some_and(|catalog| catalog.tables == vec!["fresh-table".to_owned()]));
+    }
+
+    #[test]
     fn session_cache_hit_and_restore_preserve_page_bytes() {
         let mut cache = TableSessionCache::default();
         let key = plain_key("tab-a");
@@ -9826,6 +10173,126 @@ mod tests {
     }
 
     #[test]
+    fn run_token_mapping_survives_a_later_query_overwriting_the_legacy_id() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let mysql = engine.save_profile(input("")).expect("mysql profile saves");
+
+        // Run A starts and captures connection 100; a later run B (e.g. a
+        // different tab, or an EXPLAIN that also ran a query) captures 200.
+        let (slot_a, guard_a) = engine
+            .register_query_run_connection_id(&mysql.id, 41)
+            .expect("run A registers");
+        let (slot_b, guard_b) = engine
+            .register_query_run_connection_id(&mysql.id, 42)
+            .expect("run B registers");
+        assert!(matches!(
+            engine.mysql_connection_id_for_run(mysql.id.clone(), 41),
+            Err(ExplorerError::InvalidQuery)
+        ));
+        *slot_a.lock().expect("slot lock") = Some(100);
+        *slot_b.lock().expect("slot lock") = Some(200);
+        assert_eq!(
+            engine
+                .mysql_connection_id_for_run(mysql.id.clone(), 41)
+                .expect("A keeps its own id"),
+            100
+        );
+        assert_eq!(
+            engine
+                .mysql_connection_id_for_run(mysql.id.clone(), 42)
+                .expect("B has its own id"),
+            200
+        );
+
+        // A completes; its id is removed without disturbing the still-running B.
+        drop(guard_a);
+        assert!(matches!(
+            engine.mysql_connection_id_for_run(mysql.id.clone(), 41),
+            Err(ExplorerError::InvalidQuery)
+        ));
+        assert_eq!(
+            engine
+                .mysql_connection_id_for_run(mysql.id.clone(), 42)
+                .expect("B is unaffected by A's completion"),
+            200
+        );
+        drop(guard_b);
+        assert!(matches!(
+            engine.mysql_connection_id_for_run(mysql.id.clone(), 42),
+            Err(ExplorerError::InvalidQuery)
+        ));
+    }
+
+    #[test]
+    fn run_token_mapping_is_scoped_to_profile_and_rejects_d1() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let mysql = engine.save_profile(input("")).expect("mysql profile saves");
+        let d1 = engine
+            .save_profile(d1_input(Some("shop1")))
+            .expect("d1 profile saves");
+        let (slot, _guard) = engine
+            .register_query_run_connection_id(&mysql.id, 7)
+            .expect("register");
+        *slot.lock().expect("slot lock") = Some(55);
+
+        assert!(matches!(
+            engine.mysql_connection_id_for_run(d1.id, 7),
+            Err(ExplorerError::InvalidQuery)
+        ));
+        assert!(matches!(
+            engine.mysql_connection_id_for_run(mysql.id.clone(), 8),
+            Err(ExplorerError::InvalidQuery)
+        ));
+        assert_eq!(
+            engine
+                .mysql_connection_id_for_run(mysql.id, 7)
+                .expect("same profile and token resolves"),
+            55
+        );
+    }
+
+    #[test]
+    fn run_token_mapping_is_bounded() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        for token in 0..(super::MAX_TRACKED_QUERY_RUNS as u64 + 5) {
+            let (_slot, guard) = engine
+                .register_query_run_connection_id("profile-a", token)
+                .expect("register");
+            std::mem::forget(guard);
+        }
+        let retained = engine
+            .query_run_connection_ids
+            .lock()
+            .expect("map lock")
+            .len();
+        assert!(retained <= super::MAX_TRACKED_QUERY_RUNS);
+    }
+
+    #[test]
     fn removing_table_clears_it_across_sessions_but_keeps_other_tables_and_profiles() {
         let mut cache = TableSessionCache::default();
         let orders_tab_a = session_key_parts("tab-a", "p1", "tenant_a", "orders");
@@ -10980,6 +11447,99 @@ mod tests {
             engine.usage_dropped.load(Ordering::Relaxed),
             5,
             "overflow must be counted, never block the caller"
+        );
+    }
+
+    #[test]
+    fn usage_failed_flush_requeues_batch_for_retry() {
+        let (_directory, engine) = open_usage_engine();
+        for recorded_at in 1..=3 {
+            engine.buffer_usage(BufferedUsageEvent {
+                event: UsageEvent::minimal(recorded_at, UsageEventKind::QueryRun),
+                profile_id: None,
+            });
+        }
+        // Simulate a transient SQLITE_BUSY by draining exactly as the real
+        // flush does, then failing the batch and requeueing it.
+        let pending: Vec<BufferedUsageEvent> = engine
+            .usage_buffer
+            .lock()
+            .expect("buffer should unlock")
+            .drain(..)
+            .collect();
+        engine.requeue_usage_events(pending, 3, "persistence");
+
+        assert_eq!(
+            usage_buffer_len(&engine),
+            3,
+            "failed batch must be preserved"
+        );
+        assert_eq!(engine.usage_dropped.load(Ordering::Relaxed), 0);
+        let front: Vec<i64> = engine
+            .usage_buffer
+            .lock()
+            .expect("buffer should unlock")
+            .iter()
+            .map(|item| item.event.recorded_at)
+            .collect();
+        assert_eq!(front, vec![1, 2, 3], "requeued order must be preserved");
+
+        // A later successful flush retries and persists all three events.
+        engine.flush_usage_buffer();
+        assert_eq!(usage_buffer_len(&engine), 0);
+        assert_eq!(usage_row_count(&engine), 3);
+        assert_eq!(engine.usage_dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(engine.usage_flush_failures.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn usage_requeue_respects_buffer_bound_and_counts_drops() {
+        let (_directory, engine) = open_usage_engine();
+        for recorded_at in 0..MAX_USAGE_BUFFER_EVENTS - 1 {
+            engine.buffer_usage(BufferedUsageEvent {
+                event: UsageEvent::minimal(recorded_at as i64, UsageEventKind::QueryRun),
+                profile_id: None,
+            });
+        }
+        let pending: Vec<BufferedUsageEvent> = (0..3)
+            .map(|recorded_at| BufferedUsageEvent {
+                event: UsageEvent::minimal(recorded_at, UsageEventKind::QueryRun),
+                profile_id: None,
+            })
+            .collect();
+        engine.requeue_usage_events(pending, 3, "persistence");
+
+        assert_eq!(usage_buffer_len(&engine), MAX_USAGE_BUFFER_EVENTS);
+        assert_eq!(
+            engine.usage_dropped.load(Ordering::Relaxed),
+            2,
+            "only the overflow beyond the bound is counted as dropped"
+        );
+    }
+
+    #[test]
+    fn usage_requeue_drops_batch_after_repeated_failures() {
+        let (_directory, engine) = open_usage_engine();
+        for attempt in 0..MAX_USAGE_FLUSH_ATTEMPTS {
+            let batch = vec![BufferedUsageEvent {
+                event: UsageEvent::minimal(attempt as i64, UsageEventKind::QueryRun),
+                profile_id: None,
+            }];
+            engine.requeue_usage_events(batch, 1, "persistence");
+        }
+        assert_eq!(
+            engine.usage_flush_failures.load(Ordering::Relaxed),
+            MAX_USAGE_FLUSH_ATTEMPTS
+        );
+        assert_eq!(
+            engine.usage_dropped.load(Ordering::Relaxed),
+            1,
+            "the finally-failed batch is counted once as dropped"
+        );
+        assert_eq!(
+            usage_buffer_len(&engine),
+            2,
+            "earlier retries are still buffered"
         );
     }
 

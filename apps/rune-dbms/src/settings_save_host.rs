@@ -25,6 +25,9 @@ impl SettingsWriter {
             let writer = Arc::clone(self);
             std::thread::spawn(move || writer.run());
         }
+        // A flush that is already waiting must recheck: a final save can be
+        // queued after the worker signalled idle but before that flush returns.
+        self.idle.notify_all();
     }
 
     fn run(&self) {
@@ -45,13 +48,27 @@ impl SettingsWriter {
         }
     }
 
-    fn flush(&self) {
+    fn flush(self: &Arc<Self>) {
         // Shutdown can spare only ~2s for a save before terminating (see Swift's
         // applicationShouldTerminate), so stop waiting instead of hanging forever.
         const DEADLINE: Duration = Duration::from_secs(2);
         let deadline = Instant::now() + DEADLINE;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while state.running {
+        loop {
+            // A pending job with no worker is exactly the final-save race: the
+            // previous worker signalled idle before this job was enqueued. Drive
+            // it here so shutdown cannot leave a detached write behind.
+            if !state.running && state.pending.is_some() {
+                state.running = true;
+                let writer = Arc::clone(self);
+                drop(state);
+                std::thread::spawn(move || writer.run());
+                state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            if !state.running && state.pending.is_none() {
+                break;
+            }
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -112,6 +129,48 @@ mod tests {
         flushed_rx.recv().unwrap();
         thread.join().unwrap();
         assert_eq!(*values.lock().unwrap(), [1, 3]);
+    }
+
+    #[test]
+    fn flush_drains_a_final_pending_save_left_without_a_worker() {
+        let writer = Arc::new(SettingsWriter::default());
+        let (done_tx, done_rx) = mpsc::channel();
+        {
+            let mut state = writer.state.lock().unwrap();
+            // Simulates a job enqueued after the worker signalled idle but
+            // before the lock was released: pending is set, no worker remains.
+            state.pending = Some(Box::new(move || done_tx.send(()).unwrap()));
+        }
+        writer.flush();
+        done_rx.try_recv().expect("the final pending save ran");
+        let state = writer.state.lock().unwrap();
+        assert!(!state.running);
+        assert!(state.pending.is_none());
+    }
+
+    #[test]
+    fn flush_waits_for_a_save_queued_while_it_is_waiting() {
+        let writer = Arc::new(SettingsWriter::default());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer_for_job = writer.clone();
+        writer.schedule(Box::new(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            let (late_tx, late_rx) = mpsc::channel();
+            writer_for_job.schedule(Box::new(move || late_tx.send(()).unwrap()));
+            late_rx.recv().unwrap();
+        }));
+        started_rx.recv().unwrap();
+        let waiter = writer.clone();
+        let (flushed_tx, flushed_rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            waiter.flush();
+            flushed_tx.send(()).unwrap();
+        });
+        release_tx.send(()).unwrap();
+        flushed_rx.recv().unwrap();
+        thread.join().unwrap();
     }
 
     #[test]

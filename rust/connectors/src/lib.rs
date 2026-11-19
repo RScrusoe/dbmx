@@ -1018,7 +1018,30 @@ impl MySqlExplorer {
         request: &QueryRequest,
         row_cap: u32,
     ) -> Result<TablePage, ConnectorError> {
-        self.execute_query_inner(database, request, row_cap.min(MAX_QUERY_CONTINUATION_ROWS))
+        self.execute_query_inner(
+            database,
+            request,
+            row_cap.min(MAX_QUERY_CONTINUATION_ROWS),
+            None,
+        )
+        .await
+    }
+
+    /// Runs one ad-hoc query, writing the captured connection id into `capture_slot`
+    /// at the moment the pooled connection is acquired — before the statement
+    /// executes — so a caller monitoring that slot can target a live query.
+    ///
+    /// The slot is private to this one call: concurrent queries have separate
+    /// slots, so one cannot overwrite another. This is Rust-only; no exported
+    /// type changes.
+    pub async fn execute_query_with_connection_id(
+        &self,
+        database: &str,
+        request: &QueryRequest,
+        row_cap: u32,
+        capture_slot: Option<&std::sync::Arc<std::sync::Mutex<Option<u64>>>>,
+    ) -> Result<TablePage, ConnectorError> {
+        self.execute_query_inner(database, request, row_cap, capture_slot)
             .await
     }
 
@@ -1026,14 +1049,22 @@ impl MySqlExplorer {
     /// already checked out of the pool. No extra pool checkout or connection is
     /// created, so this cannot leak or grow the pool. It is best-effort: any
     /// failure leaves the id unset and never fails the caller's query.
-    async fn capture_query_connection_id(&self, connection: &mut PoolConnection<MySql>) {
+    async fn capture_query_connection_id(
+        &self,
+        connection: &mut PoolConnection<MySql>,
+    ) -> Option<u64> {
         let id = tokio::time::timeout(
             CONNECTION_ID_QUERY_TIMEOUT,
             sqlx::query_scalar::<_, u64>("SELECT CONNECTION_ID()").fetch_one(&mut **connection),
         )
         .await;
-        if let Ok(Ok(id)) = id {
-            self.remember_query_connection_id(id);
+        match id {
+            Ok(Ok(id)) if crate::query_cancel::valid_connection_id(id) => {
+                // Keep the legacy last-id slot for existing callers.
+                self.remember_query_connection_id(id);
+                Some(id)
+            }
+            _ => None,
         }
     }
 
@@ -1043,6 +1074,7 @@ impl MySqlExplorer {
         database: &str,
         request: &QueryRequest,
         row_cap: u32,
+        capture_slot: Option<&std::sync::Arc<std::sync::Mutex<Option<u64>>>>,
     ) -> Result<TablePage, ConnectorError> {
         validate_identifier(database, "database")?;
         validate_query_request(request, self.access_mode)?;
@@ -1057,8 +1089,15 @@ impl MySqlExplorer {
 
         // Capture the exact connection that will run this statement so the
         // caller can cancel a long-running query with KILL QUERY. This runs on
-        // the already-acquired connection and is best-effort.
-        self.capture_query_connection_id(&mut connection).await;
+        // the already-acquired connection and is best-effort. The caller's
+        // private slot (when present) receives the id now, before the statement
+        // executes, so a Stop click during the query can resolve it.
+        let captured_id = self.capture_query_connection_id(&mut connection).await;
+        if let (Some(id), Some(slot)) = (captured_id, capture_slot) {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(id);
+            }
+        }
 
         let metadata_started = Instant::now();
         let use_database = format!("USE {}", quote_identifier(database));
@@ -1330,7 +1369,7 @@ impl DatabaseExplorer for MySqlExplorer {
         database: &str,
         request: &QueryRequest,
     ) -> Result<TablePage, ConnectorError> {
-        self.execute_query_inner(database, request, request.row_limit)
+        self.execute_query_inner(database, request, request.row_limit, None)
             .await
     }
 

@@ -10,18 +10,32 @@ use rune::{
 };
 use rune_kit::Kit;
 
-thread_local! {
-    static ACTIVE_THEME_MODE: std::cell::Cell<ThemeMode> =
-        const { std::cell::Cell::new(ThemeMode::System) };
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// Render-time theme preference. Process-wide so a second AppHandle, window or
+/// worker thread resolves the same mode as the UI thread that set it.
+/// 0 = System, 1 = Light, 2 = Dark.
+static ACTIVE_THEME_MODE: AtomicU8 = AtomicU8::new(0);
+
+fn theme_mode_code(mode: ThemeMode) -> u8 {
+    match mode {
+        ThemeMode::System => 0,
+        ThemeMode::Light => 1,
+        ThemeMode::Dark => 2,
+    }
 }
 
 /// Keep the render-time accessor in sync with the persisted preference.
 pub fn set_active_theme_mode(mode: ThemeMode) {
-    ACTIVE_THEME_MODE.with(|cell| cell.set(mode));
+    ACTIVE_THEME_MODE.store(theme_mode_code(mode), Ordering::Release);
 }
 
 pub fn active_theme_mode() -> ThemeMode {
-    ACTIVE_THEME_MODE.with(|cell| cell.get())
+    match ACTIVE_THEME_MODE.load(Ordering::Acquire) {
+        1 => ThemeMode::Light,
+        2 => ThemeMode::Dark,
+        _ => ThemeMode::System,
+    }
 }
 
 /// Resolve the concrete light/dark choice for a context and user preference.
@@ -382,8 +396,13 @@ mod tests {
         }
     }
 
+    #[cfg(test)]
+    static THEME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn active_theme_mode_accessor_defaults_to_system_and_tracks_updates() {
+        let _guard = THEME_TEST_LOCK.lock().unwrap();
+        set_active_theme_mode(ThemeMode::System);
         assert_eq!(active_theme_mode(), ThemeMode::System);
         set_active_theme_mode(ThemeMode::Dark);
         assert_eq!(active_theme_mode(), ThemeMode::Dark);
@@ -391,6 +410,23 @@ mod tests {
         assert_eq!(active_theme_mode(), ThemeMode::Light);
         set_active_theme_mode(ThemeMode::System);
         assert_eq!(active_theme_mode(), ThemeMode::System);
+    }
+
+    #[test]
+    fn active_theme_mode_is_process_wide_across_threads() {
+        let _guard = THEME_TEST_LOCK.lock().unwrap();
+        set_active_theme_mode(ThemeMode::System);
+        std::thread::spawn(|| set_active_theme_mode(ThemeMode::Dark))
+            .join()
+            .unwrap();
+        assert_eq!(active_theme_mode(), ThemeMode::Dark);
+
+        std::thread::spawn(|| {
+            assert_eq!(active_theme_mode(), ThemeMode::Dark);
+        })
+        .join()
+        .unwrap();
+        set_active_theme_mode(ThemeMode::System);
     }
 
     #[test]

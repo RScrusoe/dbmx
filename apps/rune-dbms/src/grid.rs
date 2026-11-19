@@ -576,7 +576,29 @@ impl GridState {
         true
     }
 
+    /// Source column indices still presented in the grid, in ascending order.
+    /// Hidden columns stay in copy/export/inspector; only find and rendering use this.
+    fn visible_find_columns(&self) -> Vec<usize> {
+        self.columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| !self.hidden_columns.contains(&column.name))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Find hits over the presented columns only. Hit coordinates stay in source
+    /// space so grid highlighting, copy/export and inspector indices keep agreeing.
+    fn visible_find_matches(&self) -> Vec<grid_find::GridFindMatch> {
+        grid_find::matches_rows_visible(
+            self.rows.iter().map(|row| row.values.as_slice()),
+            &self.find_query,
+            &self.visible_find_columns(),
+        )
+    }
+
     fn reorder_find_matches(&mut self) {
+        self.find_matches = self.visible_find_matches();
         if let Some(order) = &self.local_order {
             let mut rank = vec![usize::MAX; self.rows.len()];
             for (position, source) in order.iter().copied().enumerate() {
@@ -628,11 +650,6 @@ impl GridState {
             return;
         }
         self.find_query = trimmed.to_owned();
-        self.find_matches = grid_find::matches_rows(
-            self.rows.iter().map(|row| row.values.as_slice()),
-            &self.find_query,
-        );
-        self.find_current = 0;
         self.reorder_find_matches();
     }
 
@@ -749,9 +766,11 @@ impl GridState {
         if !self.hidden_columns.remove(column_name) {
             self.hidden_columns.insert(column_name.to_owned());
         }
+        self.reorder_find_matches();
     }
     pub fn show_all_columns(&mut self) {
         self.hidden_columns.clear();
+        self.reorder_find_matches();
     }
 
     /// Rune's stable identity for the row at a current page index.
@@ -870,10 +889,7 @@ impl GridState {
         for (row, values) in self.rows.iter_mut().zip(values) {
             row.values = values;
         }
-        self.find_matches = grid_find::matches_rows(
-            self.rows.iter().map(|row| row.values.as_slice()),
-            &self.find_query,
-        );
+        self.find_matches = self.visible_find_matches();
         self.find_current = 0;
         self.refresh_find_indexes();
         true
@@ -3520,6 +3536,54 @@ mod tests {
             .cells
             .iter()
             .any(|cell| cell.column_name == "note"));
+    }
+
+    #[test]
+    fn hiding_the_only_hit_column_clears_find_and_showing_it_restores() {
+        let mut state = GridState::default();
+        state.install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+        state.set_find_query("first".into());
+        assert_eq!(state.find_count(), 1);
+        assert_eq!(state.visible_row_count(), 1);
+        assert!(state.find_hit(0, 1));
+        assert_eq!(state.find_count_text(), "1 of 1");
+
+        state.toggle_column_hidden("note");
+        assert_eq!(state.find_count(), 0);
+        assert_eq!(state.visible_row_count(), 0);
+        assert!(!state.find_hit(0, 1), "a hidden cell cannot be highlighted");
+        assert_eq!(state.find_count_text(), "No matches");
+        assert!(state.visible_to_source.is_empty());
+
+        state.show_all_columns();
+        assert_eq!(state.find_count(), 1);
+        assert_eq!(state.visible_row_count(), 1);
+        assert!(state.find_hit(0, 1));
+        assert_eq!(state.find_count_text(), "1 of 1");
+    }
+
+    #[test]
+    fn find_query_while_a_column_is_hidden_ignores_its_cells_but_copy_does_not() {
+        let mut state = GridState::default();
+        state.install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+        state.toggle_column_hidden("note");
+
+        state.set_find_query("first".into());
+        assert_eq!(
+            state.find_count(),
+            0,
+            "the sole hit lives in a hidden column"
+        );
+        state.set_find_query("11".into());
+        assert_eq!(state.find_count(), 1);
+        assert!(state.find_hit(0, 0));
+
+        let row = state.row_identity_at(0).unwrap().to_owned();
+        state.table_state_mut().select(row);
+        assert!(
+            state.selected_rows_csv().unwrap().contains("first row"),
+            "hiding is presentation-only for copy/export"
+        );
     }
 
     #[test]

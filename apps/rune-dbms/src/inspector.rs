@@ -10,6 +10,7 @@
 use super::GridState;
 use crate::timestamp_formatter::TimestampKind;
 use my_dbms_ffi::ColumnKind;
+use rune::El;
 
 #[path = "inspector_value_host.rs"]
 pub mod value_host;
@@ -22,6 +23,44 @@ pub mod json;
 /// Motion. These are re-exported so the shell applies one policy to both panels.
 #[allow(unused_imports)]
 pub use crate::tabs_view::panel_transition as inspector_transition;
+
+/// Stable shared-element id pairing the clicked grid row with the row inspector.
+/// `None` without an addressable source or under Reduce Motion, so a morph only
+/// exists for a user open of one specific row — never for a data install.
+pub fn row_inspector_morph_key(row_identity: Option<&str>, reduced_motion: bool) -> Option<String> {
+    if reduced_motion {
+        return None;
+    }
+    let identity = row_identity?;
+    (!identity.is_empty()).then(|| format!("row-inspector-morph:{identity}"))
+}
+
+/// Apply the shared-element id to the arriving inspector panel. The critically
+/// damped spring keeps the morph a plain position/radius move with no bounce.
+#[allow(dead_code)]
+pub fn with_row_inspector_morph(el: El, row_identity: Option<&str>, reduced_motion: bool) -> El {
+    match row_inspector_morph_key(row_identity, reduced_motion) {
+        Some(key) => el.matched(key).motion(crate::tabs_view::PANEL_SPRING),
+        None => el,
+    }
+}
+
+/// Apply the same id to the departing grid row. Only the row whose identity is
+/// currently inspected receives it, so scrolling, filtering and page installs
+/// never carry a morph key.
+#[allow(dead_code)]
+pub fn with_source_row_morph(
+    el: El,
+    row_identity: &str,
+    active_identity: Option<&str>,
+    reduced_motion: bool,
+) -> El {
+    if active_identity == Some(row_identity) {
+        with_row_inspector_morph(el, Some(row_identity), reduced_motion)
+    } else {
+        el
+    }
+}
 
 /// Kind-aware presentation hint for an inspector value. Mirrors Swift's
 /// `RowDetailFieldTint` (boolean polarity) plus its monospaced-digit rule for
@@ -428,5 +467,27 @@ mod tests {
         assert!(normal.insertion.reveal.is_some());
         assert_eq!(inspector_transition(true), Transition::none());
         assert_eq!(inspector_transition(true).springs, rune::SpringPair::NONE);
+    }
+
+    #[test]
+    fn inspector_row_morph_key_is_stable_and_absent_under_reduced_motion() {
+        let identity = "profile/db/table:row:abc123";
+        assert_eq!(
+            row_inspector_morph_key(Some(identity), false).as_deref(),
+            Some("row-inspector-morph:profile/db/table:row:abc123")
+        );
+        assert_eq!(
+            row_inspector_morph_key(Some(identity), false),
+            row_inspector_morph_key(Some(identity), false),
+            "the same row always yields the same key"
+        );
+        assert_ne!(
+            row_inspector_morph_key(Some("a"), false),
+            row_inspector_morph_key(Some("b"), false)
+        );
+        assert_eq!(row_inspector_morph_key(Some(identity), true), None);
+        assert_eq!(row_inspector_morph_key(None, false), None);
+        assert_eq!(row_inspector_morph_key(Some(""), false), None);
+        assert_eq!(crate::tabs_view::PANEL_SPRING.bounce, 0.0);
     }
 }
