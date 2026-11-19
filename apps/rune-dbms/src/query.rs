@@ -4,8 +4,8 @@
 
 use crate::query_statement::{self, SqlStatement};
 use my_dbms_ffi::{
-    ExplorerEngine, ExplorerError, ProfileAccessMode, ProfileEngine, QueryInput,
-    SqlCompletionRecord, TablePageRecord,
+    ExplorerEngine, ExplorerError, ProfileAccessMode, ProfileEngine, QueryContinuationGuard,
+    QueryContinuationStart, QueryInput, SqlCompletionRecord, TablePageRecord,
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -61,6 +61,15 @@ impl QueryExecutionToken {
     }
 }
 
+/// One "Load more" request. It carries the generation of the run that produced
+/// the continuation so a rerun can fence off stale page requests.
+#[derive(Clone, Debug)]
+pub struct QueryContinuationFetch {
+    pub continuation_id: u64,
+    pub loaded_rows: u64,
+    pub statements_completed: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct QueryExecutionRequest {
     pub generation: u64,
@@ -69,13 +78,20 @@ pub struct QueryExecutionRequest {
     pub statements: Vec<String>,
     pub row_limit: u32,
     pub token: QueryExecutionToken,
+    /// `Some` for a continuation page request; `None` for a fresh statement run.
+    pub continuation: Option<QueryContinuationFetch>,
 }
 
 #[derive(Clone, Debug)]
 pub struct QueryRunResult {
     /// The existing Swift behavior displays the last statement's bounded page.
+    /// For a continuation page this is the accumulated snapshot through the new
+    /// page boundary, so the host can replace the grid in one bounded install.
     pub page: TablePageRecord,
     pub statements_completed: usize,
+    /// Present only on the first page of a buffered result. Dropping the last
+    /// clone releases the Rust continuation (rerun, cancel, or teardown).
+    pub continuation_guard: Option<QueryContinuationGuard>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -122,6 +138,28 @@ pub trait QueryApi: Send + Sync {
         caret_utf8: u64,
         active_table: Option<String>,
     ) -> Result<Vec<SqlCompletionRecord>, ExplorerError>;
+
+    /// Rust-only continuation boundary. The default keeps existing API fakes
+    /// (and the unsplit Swift parity path) unchanged: one bounded page, no
+    /// continuation handle.
+    fn execute_query_continuation(
+        &self,
+        profile_id: String,
+        database: String,
+        input: QueryInput,
+    ) -> Result<QueryContinuationStart, ExplorerError> {
+        let page = self.execute_query(profile_id, database, input)?;
+        Ok(QueryContinuationStart { page, guard: None })
+    }
+
+    /// Rust-only continuation page request. Unsupported by default.
+    fn fetch_query_more(
+        &self,
+        _continuation_id: u64,
+        _loaded_rows: u64,
+    ) -> Result<TablePageRecord, ExplorerError> {
+        Err(ExplorerError::InvalidQuery)
+    }
 }
 
 pub struct FfiQueryApi<'a> {
@@ -142,6 +180,22 @@ impl QueryApi for FfiQueryApi<'_> {
         input: QueryInput,
     ) -> Result<TablePageRecord, ExplorerError> {
         self.engine.execute_query(profile_id, database, input)
+    }
+    fn execute_query_continuation(
+        &self,
+        profile_id: String,
+        database: String,
+        input: QueryInput,
+    ) -> Result<QueryContinuationStart, ExplorerError> {
+        self.engine
+            .execute_query_continuation(profile_id, database, input)
+    }
+    fn fetch_query_more(
+        &self,
+        continuation_id: u64,
+        loaded_rows: u64,
+    ) -> Result<TablePageRecord, ExplorerError> {
+        self.engine.fetch_query_more(continuation_id, loaded_rows)
     }
     fn complete_sql(
         &self,
@@ -209,6 +263,12 @@ pub struct QueryConsoleController {
     state: QueryConsoleState,
     active_access_mode: Option<ProfileAccessMode>,
     active_engine: ProfileEngine,
+    /// Context of the last run, reused verbatim by "Load more" so it never
+    /// re-derives or re-validates a different statement.
+    last_context: Option<QueryContext>,
+    continuation_guard: Option<QueryContinuationGuard>,
+    last_loaded_rows: u64,
+    last_statements_completed: usize,
 }
 
 impl Default for QueryConsoleController {
@@ -225,6 +285,10 @@ impl QueryConsoleController {
             state: QueryConsoleState::Idle,
             active_access_mode: None,
             active_engine: ProfileEngine::MySql,
+            last_context: None,
+            continuation_guard: None,
+            last_loaded_rows: 0,
+            last_statements_completed: 0,
         }
     }
 
@@ -239,6 +303,10 @@ impl QueryConsoleController {
     }
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+    /// True while this run still owns a live Rust continuation buffer.
+    pub fn has_continuation(&self) -> bool {
+        self.continuation_guard.is_some()
     }
 
     pub fn prepare(
@@ -272,9 +340,11 @@ impl QueryConsoleController {
             statements: statements.clone(),
             row_limit: row_limit.clamp(1, MAX_QUERY_ROWS),
             token: QueryExecutionToken::new(),
+            continuation: None,
         };
         self.active_token = Some(request.token.clone());
         self.active_access_mode = Some(context.access_mode);
+        self.last_context = Some(context.clone());
 
         // Preserve the console's explicit Run action for both access modes.
         // The engine remains responsible for SQL and connection policy.
@@ -292,6 +362,7 @@ impl QueryConsoleController {
         }
         self.active_token = None;
         self.generation = self.generation.wrapping_add(1);
+        self.continuation_guard = None;
         self.state = QueryConsoleState::Cancelled {
             generation: cancelled_generation,
         };
@@ -313,10 +384,17 @@ impl QueryConsoleController {
         }
         self.active_token = None;
         self.state = match result {
-            Ok(value) => QueryConsoleState::Succeeded {
-                generation,
-                statements_completed: value.statements_completed,
-            },
+            Ok(value) => {
+                if let Some(guard) = value.continuation_guard {
+                    self.continuation_guard = Some(guard);
+                }
+                self.last_loaded_rows = u64::from(value.page.row_count);
+                self.last_statements_completed = value.statements_completed;
+                QueryConsoleState::Succeeded {
+                    generation,
+                    statements_completed: value.statements_completed,
+                }
+            }
             Err(error) => QueryConsoleState::Failed {
                 generation,
                 message: query_error_message(error, self.active_access_mode, self.active_engine),
@@ -325,29 +403,72 @@ impl QueryConsoleController {
         true
     }
 
+    /// Build the next continuation page request for the current run. Returns
+    /// `None` when there is no live continuation or the run is not successful.
+    pub fn prepare_load_more(&mut self) -> Option<QueryExecutionRequest> {
+        let guard = self.continuation_guard.as_ref()?;
+        let context = self.last_context.as_ref()?;
+        if !matches!(self.state, QueryConsoleState::Succeeded { .. }) {
+            return None;
+        }
+        let request = QueryExecutionRequest {
+            generation: self.generation,
+            profile_id: context.profile_id.clone(),
+            database: context.database.clone(),
+            statements: Vec::new(),
+            row_limit: 0,
+            token: QueryExecutionToken::new(),
+            continuation: Some(QueryContinuationFetch {
+                continuation_id: guard.id(),
+                loaded_rows: self.last_loaded_rows,
+                statements_completed: self.last_statements_completed,
+            }),
+        };
+        // Arm the one-shot result gate so this page can be accepted, and so a
+        // rerun's `supersede` fences it off by cancelling the same token.
+        self.active_token = Some(request.token.clone());
+        Some(request)
+    }
+
     fn supersede(&mut self) {
         if let Some(token) = &self.active_token {
             token.cancel();
         }
         self.active_token = None;
         self.generation = self.generation.wrapping_add(1);
+        self.continuation_guard = None;
     }
 }
 
 /// Executes serially and returns only the final bounded page, matching the
 /// existing editor workflow. The token prevents starting subsequent segments
 /// and lets hosts drop stale results; current FFI calls cannot be interrupted.
+/// A continuation request skips execution entirely and reads the next page from
+/// the buffered Rust snapshot.
 pub fn execute_request(
     api: &dyn QueryApi,
     request: &QueryExecutionRequest,
 ) -> Result<Option<QueryRunResult>, ExplorerError> {
+    if let Some(fetch) = &request.continuation {
+        if request.token.is_cancelled() {
+            return Ok(None);
+        }
+        let page = api.fetch_query_more(fetch.continuation_id, fetch.loaded_rows)?;
+        return Ok(Some(QueryRunResult {
+            page,
+            statements_completed: fetch.statements_completed,
+            continuation_guard: None,
+        }));
+    }
+
     let mut page = None;
     let mut count = 0;
+    let mut continuation_guard = None;
     for sql in &request.statements {
         if request.token.is_cancelled() {
             return Ok(None);
         }
-        let next = api.execute_query(
+        let start = api.execute_query_continuation(
             request.profile_id.clone(),
             request.database.clone(),
             QueryInput {
@@ -355,8 +476,11 @@ pub fn execute_request(
                 row_limit: request.row_limit,
             },
         )?;
+        if let Some(guard) = start.guard {
+            continuation_guard = Some(guard);
+        }
         count += 1;
-        page = Some(next);
+        page = Some(start.page);
     }
     if request.token.is_cancelled() {
         return Ok(None);
@@ -365,6 +489,7 @@ pub fn execute_request(
     Ok(Some(QueryRunResult {
         page,
         statements_completed: count,
+        continuation_guard,
     }))
 }
 
@@ -464,6 +589,86 @@ mod tests {
             profile_id: "local-test".into(),
             database: "fixture".into(),
             access_mode: mode,
+        }
+    }
+
+    fn bounded_page(row_count: u32, has_more: bool) -> TablePageRecord {
+        TablePageRecord {
+            columns: None,
+            column_chunks: vec![],
+            offset: 0,
+            page_size: 25,
+            has_more,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: true,
+            row_count,
+            column_count: 0,
+            schema_generation: 0,
+            effective_sort: None,
+        }
+    }
+
+    /// Continuation fake that never executes twice: it tracks requests and
+    /// serves larger accumulated snapshots from its own counters.
+    struct ContinuingApi {
+        store: Arc<my_dbms_ffi::QueryContinuationStore>,
+        executions: Mutex<Vec<String>>,
+        more: Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl ContinuingApi {
+        fn new() -> Self {
+            Self {
+                store: Arc::new(my_dbms_ffi::QueryContinuationStore::new()),
+                executions: Mutex::new(vec![]),
+                more: Mutex::new(vec![]),
+            }
+        }
+    }
+
+    impl QueryApi for ContinuingApi {
+        fn execute_query(
+            &self,
+            _: String,
+            _: String,
+            _: QueryInput,
+        ) -> Result<TablePageRecord, ExplorerError> {
+            panic!("continuation path must not call plain execute_query")
+        }
+        fn execute_query_continuation(
+            &self,
+            _: String,
+            _: String,
+            input: QueryInput,
+        ) -> Result<QueryContinuationStart, ExplorerError> {
+            self.executions.lock().unwrap().push(input.sql.clone());
+            Ok(QueryContinuationStart {
+                page: bounded_page(input.row_limit, true),
+                guard: Some(self.store.guard(7)),
+            })
+        }
+        fn fetch_query_more(
+            &self,
+            continuation_id: u64,
+            loaded_rows: u64,
+        ) -> Result<TablePageRecord, ExplorerError> {
+            self.more
+                .lock()
+                .unwrap()
+                .push((continuation_id, loaded_rows));
+            Ok(bounded_page((loaded_rows + 25) as u32, true))
+        }
+        fn complete_sql(
+            &self,
+            _: String,
+            _: String,
+            _: String,
+            _: u64,
+            _: Option<String>,
+        ) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
+            Ok(vec![])
         }
     }
 
@@ -607,5 +812,97 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    fn first_continuation_run(
+        controller: &mut QueryConsoleController,
+        api: &ContinuingApi,
+    ) -> QueryExecutionRequest {
+        let request = match controller.prepare(
+            &context(ProfileAccessMode::ReadOnly),
+            "SELECT 1",
+            0,
+            StatementSelection::Current,
+            25,
+        ) {
+            PrepareQuery::Dispatch(request) => request,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let result = execute_request(api, &request).unwrap().unwrap();
+        assert!(controller.accept_result(request.generation, Ok(result)));
+        request
+    }
+
+    #[test]
+    fn load_more_reads_the_buffered_snapshot_without_reexecuting() {
+        let mut controller = QueryConsoleController::new();
+        let api = ContinuingApi::new();
+        let first = first_continuation_run(&mut controller, &api);
+        assert!(controller.has_continuation());
+        assert_eq!(*api.executions.lock().unwrap(), ["SELECT 1"]);
+
+        let more_request = controller
+            .prepare_load_more()
+            .expect("a successful buffered run has a continuation");
+        assert_eq!(more_request.generation, first.generation);
+        let fetch = more_request.continuation.as_ref().unwrap();
+        assert_eq!(fetch.continuation_id, 7);
+        assert_eq!(fetch.loaded_rows, 25);
+        assert_eq!(fetch.statements_completed, 1);
+        assert!(more_request.statements.is_empty());
+
+        let more = execute_request(&api, &more_request).unwrap().unwrap();
+        assert_eq!(more.page.row_count, 50);
+        assert!(more.continuation_guard.is_none());
+        assert_eq!(*api.executions.lock().unwrap(), ["SELECT 1"]);
+        assert_eq!(*api.more.lock().unwrap(), [(7, 25)]);
+
+        // A continuation page keeps the original buffer alive.
+        assert!(controller.accept_result(more_request.generation, Ok(more)));
+        assert!(controller.has_continuation());
+    }
+
+    #[test]
+    fn rerun_releases_the_previous_continuation_and_fences_its_page() {
+        let mut controller = QueryConsoleController::new();
+        let api = ContinuingApi::new();
+        let first = first_continuation_run(&mut controller, &api);
+        let stale = controller.prepare_load_more().unwrap();
+
+        let second = match controller.prepare(
+            &context(ProfileAccessMode::ReadOnly),
+            "SELECT 2",
+            0,
+            StatementSelection::Current,
+            25,
+        ) {
+            PrepareQuery::Dispatch(request) => request,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_ne!(second.generation, first.generation);
+        assert!(!controller.has_continuation(), "rerun released the buffer");
+        assert!(controller.prepare_load_more().is_none());
+
+        // The rerun cancelled the stale request's token before any work ran.
+        assert!(execute_request(&api, &stale).unwrap().is_none());
+        assert!(!controller.accept_result(
+            stale.generation,
+            Ok(QueryRunResult {
+                page: bounded_page(50, false),
+                statements_completed: 1,
+                continuation_guard: None,
+            })
+        ));
+    }
+
+    #[test]
+    fn cancel_releases_the_live_continuation() {
+        let mut controller = QueryConsoleController::new();
+        let api = ContinuingApi::new();
+        first_continuation_run(&mut controller, &api);
+        assert!(controller.has_continuation());
+        controller.cancel();
+        assert!(!controller.has_continuation());
+        assert!(controller.prepare_load_more().is_none());
     }
 }

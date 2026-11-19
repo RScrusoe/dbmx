@@ -116,23 +116,21 @@ pub fn export_typed_page(
         TypedExportFormat::Csv => {
             let mut out = String::new();
             if options.include_column_headers {
-                out.push_str(
-                    &columns
-                        .iter()
-                        .map(|&i| csv_field(Some(&page.columns[i].name)))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                );
+                for (index, &ci) in columns.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    write_csv_field(&mut out, Some(&page.columns[ci].name));
+                }
                 out.push_str("\r\n");
             }
             for &ri in &rows {
-                out.push_str(
-                    &columns
-                        .iter()
-                        .map(|&i| csv_field(page.rows[ri][i].as_ref()))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                );
+                for (index, &ci) in columns.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    write_csv_field(&mut out, page.rows[ri][ci].as_ref());
+                }
                 out.push_str("\r\n");
             }
             Ok(out)
@@ -352,20 +350,21 @@ pub fn export_tsv(
     let (resolved_rows, resolved_cols) = validate(headers, rows, selected_rows, selected_columns)?;
 
     let mut out = String::new();
-    // header
-    let header_fields: Vec<String> = resolved_cols
-        .iter()
-        .map(|&c| tsv_field(Some(&headers[c])))
-        .collect();
-    out.push_str(&header_fields.join("\t"));
+    for (index, &c) in resolved_cols.iter().enumerate() {
+        if index > 0 {
+            out.push('\t');
+        }
+        write_tsv_field(&mut out, Some(&headers[c]));
+    }
     out.push_str("\r\n");
     for &ri in &resolved_rows {
         let row = &rows[ri];
-        let fields: Vec<String> = resolved_cols
-            .iter()
-            .map(|&c| tsv_field(row[c].as_ref()))
-            .collect();
-        out.push_str(&fields.join("\t"));
+        for (index, &c) in resolved_cols.iter().enumerate() {
+            if index > 0 {
+                out.push('\t');
+            }
+            write_tsv_field(&mut out, row[c].as_ref());
+        }
         out.push_str("\r\n");
     }
     Ok(out)
@@ -411,44 +410,60 @@ pub fn export_csv(
         return Ok(String::new());
     }
 
-    let mut lines: Vec<String> = Vec::with_capacity(resolved_rows.len() + 1);
-    let header_fields: Vec<String> = resolved_cols
-        .iter()
-        .map(|&c| csv_field(Some(&headers[c])))
-        .collect();
-    lines.push(header_fields.join(","));
+    let mut out = String::new();
+    for (index, &c) in resolved_cols.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        write_csv_field(&mut out, Some(&headers[c]));
+    }
+    out.push_str("\r\n");
     for &ri in &resolved_rows {
         let row = &rows[ri];
-        let fields: Vec<String> = resolved_cols
-            .iter()
-            .map(|&c| csv_field(row[c].as_ref()))
-            .collect();
-        lines.push(fields.join(","));
+        for (index, &c) in resolved_cols.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            write_csv_field(&mut out, row[c].as_ref());
+        }
+        out.push_str("\r\n");
     }
-    Ok(lines.join("\r\n") + "\r\n")
+    Ok(out)
 }
 
-fn csv_field(value: Option<&String>) -> String {
+fn write_csv_field(out: &mut String, value: Option<&String>) {
     let Some(v) = value else {
-        return String::new();
+        return;
     };
     if v.contains(',') || v.contains('"') || v.contains('\n') || v.contains('\r') {
-        let escaped = v.replace('"', "\"\"");
-        format!("\"{}\"", escaped)
+        out.push('"');
+        for ch in v.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
     } else {
-        v.clone()
+        out.push_str(v);
     }
 }
 
-fn tsv_field(value: Option<&String>) -> String {
+fn write_tsv_field(out: &mut String, value: Option<&String>) {
     let Some(v) = value else {
-        return String::new();
+        return;
     };
     if v.contains('\t') || v.contains('\n') || v.contains('\r') || v.contains('"') {
-        let escaped = v.replace('"', "\"\"");
-        format!("\"{}\"", escaped)
+        out.push('"');
+        for ch in v.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
     } else {
-        v.clone()
+        out.push_str(v);
     }
 }
 
@@ -1002,6 +1017,70 @@ mod tests {
     fn csv_empty_columns_returns_empty() {
         let out = export_csv(&h(), &rows(), &[0], Some(&[])).unwrap();
         assert_eq!(out, "");
+    }
+
+    #[test]
+    fn write_joined_fields_match_legacy_vec_join_bytes() {
+        fn legacy_csv_field(value: Option<&String>) -> String {
+            let Some(v) = value else {
+                return String::new();
+            };
+            if v.contains(',') || v.contains('"') || v.contains('\n') || v.contains('\r') {
+                format!("\"{}\"", v.replace('"', "\"\""))
+            } else {
+                v.clone()
+            }
+        }
+        fn legacy_tsv_field(value: Option<&String>) -> String {
+            let Some(v) = value else {
+                return String::new();
+            };
+            if v.contains('\t') || v.contains('\n') || v.contains('\r') || v.contains('"') {
+                format!("\"{}\"", v.replace('"', "\"\""))
+            } else {
+                v.clone()
+            }
+        }
+
+        let cells: Vec<Option<String>> = vec![
+            None,
+            Some(String::new()),
+            Some("plain".into()),
+            Some("a,b".into()),
+            Some("q\"q".into()),
+            Some("a\tb".into()),
+            Some("line1\r\nline2".into()),
+            Some("naïve, café \"日本語\"\r\n😊".into()),
+        ];
+        let refs: Vec<Option<&String>> = cells.iter().map(Option::as_ref).collect();
+
+        let expected_csv = refs
+            .iter()
+            .map(|v| legacy_csv_field(*v))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut actual_csv = String::new();
+        for (index, &v) in refs.iter().enumerate() {
+            if index > 0 {
+                actual_csv.push(',');
+            }
+            write_csv_field(&mut actual_csv, v);
+        }
+        assert_eq!(actual_csv, expected_csv);
+
+        let expected_tsv = refs
+            .iter()
+            .map(|v| legacy_tsv_field(*v))
+            .collect::<Vec<_>>()
+            .join("\t");
+        let mut actual_tsv = String::new();
+        for (index, &v) in refs.iter().enumerate() {
+            if index > 0 {
+                actual_tsv.push('\t');
+            }
+            write_tsv_field(&mut actual_tsv, v);
+        }
+        assert_eq!(actual_tsv, expected_tsv);
     }
 
     #[test]

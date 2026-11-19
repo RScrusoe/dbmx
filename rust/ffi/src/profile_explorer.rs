@@ -39,6 +39,28 @@ impl ProfileExplorer {
             Self::D1(explorer) => explorer.table_overview(database, table).await,
         }
     }
+
+    /// Rust-only continuation path: one execution buffers up to `row_cap`
+    /// rows. Both engines reuse the same statement policy as `execute_query`.
+    pub(crate) async fn execute_query_buffered(
+        &self,
+        database: &str,
+        request: &QueryRequest,
+        row_cap: u32,
+    ) -> Result<TablePage, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => {
+                explorer
+                    .execute_query_buffered(database, request, row_cap)
+                    .await
+            }
+            Self::D1(explorer) => {
+                explorer
+                    .execute_query_buffered(database, request, row_cap)
+                    .await
+            }
+        }
+    }
 }
 
 impl DatabaseExplorer for ProfileExplorer {

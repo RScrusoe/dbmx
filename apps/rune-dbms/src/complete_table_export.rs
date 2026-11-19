@@ -558,19 +558,17 @@ fn write_csv_field<W: Write>(
     let Some(value) = value else {
         return Ok(());
     };
-    if value.contains([',', '"', '\n', '\r']) {
-        write_bytes(file, b"\"")?;
-        for byte in value.bytes() {
-            if byte == b'"' {
-                write_bytes(file, b"\"\"")?;
-            } else {
-                write_bytes(file, &[byte])?;
-            }
-        }
-        write_bytes(file, b"\"")
-    } else {
-        write_bytes(file, value.as_bytes())
+    if !value.contains([',', '"', '\n', '\r']) {
+        return write_bytes(file, value.as_bytes());
     }
+    write_bytes(file, b"\"")?;
+    let mut parts = value.as_bytes().split(|&byte| byte == b'"');
+    write_bytes(file, parts.next().unwrap_or_default())?;
+    for part in parts {
+        write_bytes(file, b"\"\"")?;
+        write_bytes(file, part)?;
+    }
+    write_bytes(file, b"\"")
 }
 
 fn write_json_row<W: Write>(
@@ -1243,6 +1241,52 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), expected, "bool {value}");
         }
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn csv_field_bulk_write_is_byte_identical_to_per_byte_reference() {
+        fn reference(value: Option<&str>, out: &mut Vec<u8>) {
+            let Some(value) = value else {
+                return;
+            };
+            if value.contains([',', '"', '\n', '\r']) {
+                out.extend_from_slice(b"\"");
+                for byte in value.bytes() {
+                    if byte == b'"' {
+                        out.extend_from_slice(b"\"\"");
+                    } else {
+                        out.push(byte);
+                    }
+                }
+                out.extend_from_slice(b"\"");
+            } else {
+                out.extend_from_slice(value.as_bytes());
+            }
+        }
+
+        let cases: Vec<Option<&str>> = vec![
+            None,
+            Some(""),
+            Some("plain"),
+            Some("a,b"),
+            Some("a\"b"),
+            Some("\"\""),
+            Some("\""),
+            Some("\"leading"),
+            Some("trailing\""),
+            Some("line1\r\nline2"),
+            Some("cr\ronly"),
+            Some("lf\nonly"),
+            Some("a,b\"c\r\nd"),
+            Some("naïve, café \"日本語\"\r\n😊"),
+        ];
+        for value in cases {
+            let mut expected = Vec::new();
+            reference(value, &mut expected);
+            let mut actual = Vec::new();
+            write_csv_field(&mut actual, value).unwrap();
+            assert_eq!(actual, expected, "value {value:?}");
+        }
     }
 
     #[test]

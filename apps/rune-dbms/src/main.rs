@@ -73,6 +73,7 @@ mod theme;
 mod timestamp_controls_host;
 mod timestamp_formatter;
 mod timestamp_host;
+mod toast_host;
 // The adapter exposes typed raw cells/identities for the next clipboard and inspector slices.
 #[allow(dead_code)]
 mod grid;
@@ -433,6 +434,8 @@ struct State {
     sidebar_bypass_target: Option<(String, String, String)>,
     table_sidebar_highlight: Option<String>,
     sidebar_width: f32,
+    /// Bounded, process-lifetime toast stack. Supplementary to the footer status.
+    toasts: toast_host::Host,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -877,6 +880,24 @@ const EXPORT_WRITE_FAILURE_MESSAGE: &str =
 const CURRENT_VIEW_SQL_COPY_TITLE: &str = "Current-view SQL copied";
 const CURRENT_VIEW_SQL_COPY_DETAIL: &str =
     "Copied the SQL for the current table view to the clipboard.";
+
+/// Supplementary toast for a selected-rows export that finished away from the
+/// user's attention. The footer status set beside it remains the source of truth.
+fn toast_export_succeeded(state: &mut State) {
+    state.toasts.push(
+        "Selected rows exported",
+        None,
+        browse_refresh_host::monotonic_now(),
+    );
+}
+
+fn toast_export_failed(state: &mut State) {
+    state.toasts.push(
+        "Export failed",
+        Some(EXPORT_WRITE_FAILURE_MESSAGE.to_owned()),
+        browse_refresh_host::monotonic_now(),
+    );
+}
 
 fn freshness_label_for(age: Duration) -> String {
     let secs = age.as_secs();
@@ -3672,8 +3693,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         root
     };
-    if s.complete_table_export_ui.open {
+    let root = if s.complete_table_export_ui.open {
         root.child(complete_table_export_dispatch::view(s, cx, &kit).absolute(0.0, 0.0))
+    } else {
+        root
+    };
+    if let Some(toasts) = toast_host::view(s, &kit, cx.is_reduced_motion()) {
+        root.child(toasts)
     } else {
         root
     }
@@ -5000,9 +5026,11 @@ fn save_selected_export(
                     Ok(()) if current => {
                         state.status = "Selected rows exported".into();
                         state.export_open = false;
+                        toast_export_succeeded(state);
                     }
                     Err(_) if current => {
-                        set_selected_export_error(state, EXPORT_WRITE_FAILURE_MESSAGE.into())
+                        set_selected_export_error(state, EXPORT_WRITE_FAILURE_MESSAGE.into());
+                        toast_export_failed(state);
                     }
                     _ => {}
                 },
@@ -5064,11 +5092,15 @@ fn save_selected_export(
                                         Ok(()) => {
                                             state.status = "Selected rows exported".into();
                                             state.export_open = false;
+                                            toast_export_succeeded(state);
                                         }
-                                        Err(_) => set_selected_export_error(
-                                            state,
-                                            EXPORT_WRITE_FAILURE_MESSAGE.into(),
-                                        ),
+                                        Err(_) => {
+                                            set_selected_export_error(
+                                                state,
+                                                EXPORT_WRITE_FAILURE_MESSAGE.into(),
+                                            );
+                                            toast_export_failed(state);
+                                        }
                                     }
                                 }
                             });
@@ -5767,6 +5799,7 @@ fn shell_poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
 
     let monotonic = browse_refresh_host::monotonic_now();
+    let toasts = state.toasts.poll(monotonic, tx);
     let mut timing_changed = false;
     if state.loading {
         if let Some(started) = state.table_load_started_at {
@@ -5798,6 +5831,7 @@ fn shell_poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         || settings_changed
         || query_completion
         || timing_changed
+        || toasts
 }
 
 #[cfg(test)]
@@ -8942,6 +8976,119 @@ mod tests {
             .wake_deadline()
             .expect("settings autosave arms a monotonic wake");
         assert!(wake > 0.19 && wake <= 0.2, "unexpected wake delay: {wake}");
+    }
+
+    #[test]
+    fn export_completion_mounts_a_supplementary_toast_without_replacing_footer_status() {
+        let mut state = State::default();
+        state.status = "Selected rows exported".into();
+        toast_export_succeeded(&mut state);
+        assert_eq!(state.status, "Selected rows exported");
+        assert_eq!(state.toasts.records.len(), 1);
+        assert_eq!(state.toasts.records[0].title, "Selected rows exported");
+        assert!(state.toasts.records[0].description.is_none());
+
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("toast-region")),
+            "toast region mounted in the root overlay"
+        );
+        assert!(
+            elements.iter().any(|e| {
+                e.role == "status" && e.label.as_deref() == Some("Selected rows exported")
+            }),
+            "toast title is exposed through accessibility"
+        );
+    }
+
+    #[test]
+    fn toast_host_caps_the_stack_at_three_evicting_the_oldest() {
+        let mut state = State::default();
+        let now = browse_refresh_host::monotonic_now();
+        let first = state.toasts.push("first", None, now);
+        state.toasts.push("second", None, now);
+        state.toasts.push("third", None, now);
+        let fourth = state.toasts.push("fourth", None, now);
+        assert_eq!(state.toasts.records.len(), 3);
+        assert_eq!(state.toasts.records.front().unwrap().sequence, first + 1);
+        assert_eq!(state.toasts.records.back().unwrap().sequence, fourth);
+        assert!(state.toasts.records.iter().all(|r| r.title != "first"));
+    }
+
+    #[test]
+    fn shell_poll_dismisses_expired_toasts_and_arms_the_next_deadline() {
+        let mut state = State::default();
+        let now = browse_refresh_host::monotonic_now();
+        state.toasts.push("live", None, now);
+        state.toasts.records.push_front(toast_host::ToastRecord {
+            sequence: 999,
+            key: "toast-expired".into(),
+            title: "expired".into(),
+            description: None,
+            deadline: now,
+        });
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.poll = Some(shell_poll);
+        runtime.frame(0.0);
+        assert_eq!(runtime.state.toasts.records.len(), 1);
+        assert_eq!(runtime.state.toasts.records[0].title, "live");
+        let wake = runtime
+            .wake_deadline()
+            .expect("the remaining toast arms a native wake");
+        assert!(wake > 2.8 && wake <= 3.0, "unexpected toast wake: {wake}");
+    }
+
+    #[test]
+    fn synchronous_actions_do_not_raise_toasts() {
+        let mut state = State::default();
+        state.export_include_headers = !state.export_include_headers;
+        assert!(state.toasts.records.is_empty());
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(
+            !runtime.elements().iter().any(|e| e
+                .key
+                .as_deref()
+                .is_some_and(|key| { key.starts_with("toast-") && key != "toast-region" })),
+            "a synchronous-only change mounts no toast"
+        );
+    }
+
+    #[test]
+    fn toast_motion_is_disabled_under_reduced_motion() {
+        assert_eq!(
+            toast_host::motion_for(false),
+            toast_host::ToastMotion::Entrance
+        );
+        assert_eq!(
+            toast_host::motion_for(true),
+            toast_host::ToastMotion::Immediate
+        );
+
+        // The root view reads the environment's preference and still mounts the toast.
+        fn reduced_view(s: &State, cx: &mut Cx<State>) -> El {
+            cx.reduced_motion(true);
+            view(s, cx)
+        }
+        let mut state = State::default();
+        toast_export_succeeded(&mut state);
+        let mut reduced = Runtime::new(state, reduced_view, (900.0, 620.0), Env::new(true, 1.0));
+        reduced.frame(0.0);
+        assert!(
+            reduced.reduced_motion,
+            "the environment's reduced-motion flag reaches the runtime"
+        );
+        assert!(
+            reduced
+                .elements()
+                .iter()
+                .any(|e| e.label.as_deref() == Some("Selected rows exported")),
+            "the toast still mounts under reduced motion"
+        );
     }
 
     #[test]

@@ -33,7 +33,8 @@ use crate::{
     parse_in_list, query_may_write, validate_bound, CatalogPage, ColumnDescription, ConnectorError,
     DatabaseExplorer, DatabaseName, TableCellValue, TableExportPage, TableIndexDescription,
     TableLoadMetrics, TableName, TableOverview, TablePage, TableRowCount, TableStats,
-    MAX_CELL_UPDATE_VALUE_BYTES, MAX_CREATE_TABLE_SQL_BYTES, MAX_PAGE_ROWS, MAX_QUERY_ROWS,
+    MAX_CELL_UPDATE_VALUE_BYTES, MAX_CREATE_TABLE_SQL_BYTES, MAX_PAGE_ROWS,
+    MAX_QUERY_CONTINUATION_ROWS, MAX_QUERY_ROWS,
 };
 
 /// Upper bound for one wrangler round trip, which includes the Cloudflare request.
@@ -308,6 +309,34 @@ impl D1Explorer {
     async fn run_read_only(&self, sql: &str) -> Result<Vec<D1Row>, ConnectorError> {
         validate_statement_shape(sql)?;
         self.execute_statement(sql).await
+    }
+
+    /// Decode up to `row_cap` rows in one execution. The display `row_limit`
+    /// is still bounded and the read-only statement gate still applies; only
+    /// the buffered row count differs from `execute_query`.
+    pub async fn execute_query_buffered(
+        &self,
+        database: &str,
+        request: &QueryRequest,
+        row_cap: u32,
+    ) -> Result<TablePage, ConnectorError> {
+        self.validate_database(database)?;
+        validate_bound("query rows", request.row_limit, MAX_QUERY_ROWS)?;
+        validate_read_only_query(&request.sql)?;
+        let mut rows = self.execute_statement(&request.sql).await?;
+        let row_cap = row_cap.min(MAX_QUERY_CONTINUATION_ROWS) as usize;
+        let has_more = rows.len() > row_cap;
+        rows.truncate(row_cap);
+        let columns = rows.first().map_or_else(Vec::new, columns_from_row);
+        Ok(TablePage {
+            rows: rows.iter().map(|row| row_cells(row, &columns)).collect(),
+            columns,
+            offset: 0,
+            page_size: row_cap as u32,
+            has_more,
+            metrics: TableLoadMetrics::default(),
+            effective_sort: None,
+        })
     }
 }
 

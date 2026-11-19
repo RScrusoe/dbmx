@@ -22,7 +22,7 @@
 use super::query_completion::{accept_selected, handle_key, CompletionHost, CompletionState};
 use super::{
     PrepareQuery, QueryConsoleController, QueryConsoleState, QueryContext, QueryExecutionRequest,
-    QueryExecutionToken, StatementSelection, MAX_QUERY_ROWS,
+    QueryExecutionToken, QueryRunResult, StatementSelection, MAX_QUERY_ROWS,
 };
 use crate::grid::{inspector::InspectorValueStyle, GridState, HeaderSortScope};
 use rune::{col, el, row, text, Cx, El, Icon, ScrollSpec, TextEdit, TextStyle, Tx};
@@ -64,6 +64,21 @@ fn completion_message(statements: usize, rows: usize, has_more: bool) -> String 
         if has_more { " shown" } else { "" }
     )
 }
+
+/// Append the engine-measured elapsed time when a query result carries timing.
+/// The three page metrics are the bounded timing the FFI exposes; their sum is
+/// the elapsed time for the query. A result with no measured time stays unchanged.
+fn completion_message_with_timing(message: String, page: &my_dbms_ffi::TablePageRecord) -> String {
+    let elapsed_ms = page
+        .connection_acquire_ms
+        .saturating_add(page.metadata_ms)
+        .saturating_add(page.query_decode_ms);
+    if elapsed_ms == 0 {
+        message
+    } else {
+        format!("{message} · {elapsed_ms} ms")
+    }
+}
 static RUN_ICON: Icon = Icon {
     name: "query-run",
     view: 16.0,
@@ -94,6 +109,9 @@ pub struct QueryConsoleModel {
     pub error: Option<String>,
     pub result_rows: usize,
     pub has_more: bool,
+    /// True while a "Load more" page request is in flight. Keeps the action
+    /// disabled and distinguishes its result from a fresh run's completion.
+    pub load_more_in_flight: bool,
     pub active_token: Option<QueryExecutionToken>,
     pub completion: CompletionState,
 }
@@ -109,6 +127,7 @@ impl Default for QueryConsoleModel {
             error: None,
             result_rows: 0,
             has_more: false,
+            load_more_in_flight: false,
             active_token: None,
             completion: CompletionState::default(),
         }
@@ -132,12 +151,22 @@ pub trait QueryConsoleHost: 'static {
 pub fn query_completed<H: QueryConsoleHost>(
     host: &mut H,
     generation: u64,
-    result: Result<super::QueryRunResult, my_dbms_ffi::ExplorerError>,
+    result: Result<QueryRunResult, my_dbms_ffi::ExplorerError>,
 ) {
+    let was_load_more = host.query_model().load_more_in_flight;
+    host.query_model_mut().load_more_in_flight = false;
     let (controller_result, completed) = match result {
         Ok(value) => (Ok(value.clone()), Some(value)),
         Err(error) => (Err(error), None),
     };
+    if was_load_more && completed.is_none() {
+        // A failed page request must not mark the successful run as failed or
+        // discard the page already installed in the grid.
+        let model = host.query_model_mut();
+        model.error = Some("Could not load more rows.".into());
+        model.message = "Could not load more rows.".into();
+        return;
+    }
     let accepted = host
         .query_model_mut()
         .controller
@@ -151,10 +180,13 @@ pub fn query_completed<H: QueryConsoleHost>(
         Some(result) => {
             model.result_rows = result.page.row_count as usize;
             model.has_more = result.page.has_more;
-            model.message = completion_message(
-                result.statements_completed,
-                model.result_rows,
-                model.has_more,
+            model.message = completion_message_with_timing(
+                completion_message(
+                    result.statements_completed,
+                    model.result_rows,
+                    model.has_more,
+                ),
+                &result.page,
             );
             model.error = None;
             host.install_query_page(result.page);
@@ -226,6 +258,18 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
             format!("{} · {access}", context.database)
         })
         .unwrap_or_else(|| "Choose a profile and database".into());
+    let load_more_button = Button::new("Load more")
+        .variant(ButtonVariant::Neutral)
+        .help("Fetch the next page of this query result")
+        .disabled(
+            !model.has_more
+                || running
+                || model.load_more_in_flight
+                || !model.controller.has_continuation(),
+        )
+        .on_press(|host: &mut H| load_more(host))
+        .build(kit)
+        .key("query-load-more");
     let status = if idle_prompt(model, running) {
         row()
             .key("query-idle-prompt")
@@ -259,6 +303,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                     .color(status_color)
                     .w_full(),
             )
+            .child(load_more_button)
     };
 
     let completion_position = match (
@@ -363,14 +408,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                             .on_submit(|host: &mut H, _| {
                                 host.query_model_mut().editor.insert("\n");
                             })
-                            .on_input_key(|host: &mut H, event, _| {
-                                if event.mods.cmd && matches!(&event.key, rune::Key::Enter) {
-                                    run(host, StatementSelection::Current);
-                                    true
-                                } else {
-                                    handle_key(host, event)
-                                }
-                            }),
+                            .on_input_key(|host: &mut H, event, _| handle_editor_key(host, event)),
                         ),
                 )
                 .child(gutter)
@@ -546,6 +584,7 @@ fn run<H: QueryConsoleHost>(host: &mut H, selection: StatementSelection) {
             model.last_run_sql = display_sql;
             model.message = "Running query…".into();
             model.error = None;
+            model.load_more_in_flight = false;
             host.dispatch_query(request);
         }
     }
@@ -556,9 +595,57 @@ fn stop<H: QueryConsoleHost>(host: &mut H) {
     let generation = model.controller.generation();
     model.controller.cancel();
     model.active_token = None;
+    model.load_more_in_flight = false;
     model.message = "Stop requested; an active database call may finish in the background.".into();
     model.error = None;
     host.stop_query_worker(generation);
+}
+
+/// Request the next page from the run's live Rust continuation. This reuses the
+/// host's existing worker dispatch: `execute_request` recognizes the
+/// continuation request and never re-runs the user's SQL.
+fn load_more<H: QueryConsoleHost>(host: &mut H) {
+    let request = {
+        let model = host.query_model_mut();
+        if !model.has_more || model.load_more_in_flight {
+            return;
+        }
+        if matches!(model.controller.state(), QueryConsoleState::Running { .. }) {
+            return;
+        }
+        let Some(request) = model.controller.prepare_load_more() else {
+            return;
+        };
+        model.load_more_in_flight = true;
+        request
+    };
+    host.dispatch_query(request);
+}
+
+/// Route editor keys before native text editing. Command-Return runs the current
+/// statement; the completion popup gets first refusal on every other key. Escape
+/// cancels a running query only when the popup (or another layer) did not consume
+/// it, so dismissing suggestions never stops the query behind them.
+fn handle_editor_key<H: QueryConsoleHost + CompletionHost>(
+    host: &mut H,
+    event: &rune::KeyEvent,
+) -> bool {
+    if event.mods.cmd && matches!(&event.key, rune::Key::Enter) {
+        run(host, StatementSelection::Current);
+        return true;
+    }
+    let consumed = handle_key(host, event);
+    if !consumed
+        && matches!(&event.key, rune::Key::Escape)
+        && matches!(
+            host.query_model().controller.state(),
+            QueryConsoleState::Running { .. }
+        )
+    {
+        stop(host);
+        return true;
+    }
+    consumed
 }
 
 /// Convert Rune's UTF-8 byte caret (its native edit model) to the UTF-16 unit
@@ -1189,6 +1276,7 @@ mod tests {
         model: QueryConsoleModel,
         context: Option<QueryContext>,
         dispatched: Vec<QueryExecutionRequest>,
+        installed: Vec<TablePageRecord>,
     }
 
     impl QueryConsoleHost for QueryRunHost {
@@ -1205,7 +1293,9 @@ mod tests {
             self.dispatched.push(request);
         }
         fn stop_query_worker(&mut self, _generation: u64) {}
-        fn install_query_page(&mut self, _page: TablePageRecord) {}
+        fn install_query_page(&mut self, page: TablePageRecord) {
+            self.installed.push(page);
+        }
     }
 
     #[test]
@@ -1237,6 +1327,7 @@ mod tests {
             model: QueryConsoleModel::default(),
             context: Some(context),
             dispatched: Vec::new(),
+            installed: Vec::new(),
         };
 
         assert_eq!(previous_run_hint(&host.model), None);
@@ -1531,5 +1622,94 @@ mod tests {
         // A browse grid holding identical rows is still a different context.
         let browse_grid = query_grid_at("p/db/table", 1, 0, columns, chunks);
         assert!(!query_inspector_is_current(&model, &browse_grid));
+    }
+
+    fn result_page(row_count: u32, has_more: bool) -> TablePageRecord {
+        TablePageRecord {
+            columns: None,
+            column_chunks: vec![],
+            offset: 0,
+            page_size: 25,
+            has_more,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: true,
+            row_count,
+            column_count: 0,
+            schema_generation: 0,
+            effective_sort: None,
+        }
+    }
+
+    #[test]
+    fn load_more_dispatches_a_continuation_request_and_installs_the_accumulated_page() {
+        let context = QueryContext {
+            profile_id: "fixture-profile".into(),
+            database: "fixture-db".into(),
+            access_mode: ProfileAccessMode::ReadOnly,
+        };
+        let mut host = QueryRunHost {
+            model: QueryConsoleModel::default(),
+            context: Some(context),
+            dispatched: Vec::new(),
+            installed: Vec::new(),
+        };
+        host.model.editor = TextEdit::new("SELECT 1");
+        run(&mut host, StatementSelection::Current);
+        let generation = host.dispatched[0].generation;
+
+        let store = std::sync::Arc::new(my_dbms_ffi::QueryContinuationStore::new());
+        query_completed(
+            &mut host,
+            generation,
+            Ok(QueryRunResult {
+                page: result_page(25, true),
+                statements_completed: 1,
+                continuation_guard: Some(store.guard(3)),
+            }),
+        );
+        assert_eq!(host.model.result_rows, 25);
+        assert!(host.model.has_more);
+        assert_eq!(host.installed.len(), 1);
+
+        load_more(&mut host);
+        assert_eq!(host.dispatched.len(), 2);
+        let more_request = &host.dispatched[1];
+        assert_eq!(more_request.generation, generation);
+        let fetch = more_request.continuation.as_ref().unwrap();
+        assert_eq!(fetch.continuation_id, 3);
+        assert_eq!(fetch.loaded_rows, 25);
+        assert!(host.model.load_more_in_flight);
+
+        query_completed(
+            &mut host,
+            generation,
+            Ok(QueryRunResult {
+                page: result_page(50, false),
+                statements_completed: 1,
+                continuation_guard: None,
+            }),
+        );
+        assert!(!host.model.load_more_in_flight);
+        assert_eq!(host.model.result_rows, 50);
+        assert!(!host.model.has_more);
+        assert_eq!(host.installed.len(), 2);
+        assert_eq!(host.installed[1].row_count, 50);
+    }
+
+    #[test]
+    fn a_failed_load_more_keeps_the_successful_run_and_its_page() {
+        let mut host = QueryRunHost::default();
+        host.model.has_more = true;
+        host.model.load_more_in_flight = true;
+        query_completed(&mut host, 0, Err(my_dbms_ffi::ExplorerError::InvalidQuery));
+        assert!(!host.model.load_more_in_flight);
+        assert!(host.model.has_more);
+        assert!(host.model.error.is_some());
+        assert!(matches!(
+            host.model.controller.state(),
+            QueryConsoleState::Idle
+        ));
     }
 }

@@ -62,6 +62,10 @@ pub const MAX_QUERY_TEXT_CHARACTERS: usize = 32_768;
 /// Ad-hoc queries reuse the browse page bound so one result page can never
 /// exhaust memory.
 pub const MAX_QUERY_ROWS: u32 = MAX_PAGE_ROWS;
+/// Hard cap on rows buffered in memory for one ad-hoc query continuation. A
+/// continuation decodes this many rows once and serves later pages from that
+/// bounded snapshot; it never re-executes or rewrites the user's SQL.
+pub const MAX_QUERY_CONTINUATION_ROWS: u32 = 5_000;
 /// Default connect timeout, used when a [`ConnectionConfig`] does not carry
 /// an explicit override.
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u32 = 10;
@@ -906,72 +910,29 @@ impl MySqlExplorer {
     }
 }
 
-impl DatabaseExplorer for MySqlExplorer {
-    async fn test_connection(&self) -> Result<(), ConnectorError> {
-        let sql = "SELECT 1";
-        let span = self
-            .diagnostics
-            .begin_statement("test connection", None, None, sql, 0);
-        let result = tokio::time::timeout(
-            self.query_timeout,
-            sqlx::query_scalar::<_, i32>(sql).fetch_one(&self.pool),
-        )
-        .await
-        .map_err(|_| ConnectorError::OperationTimedOut {
-            operation: "test connection",
-        })
-        .and_then(|value| value.map_err(|error| map_sqlx_error(&error, "test connection")));
-        complete_diagnostic(&self.diagnostics, span, result, |_| DiagnosticDetails {
-            rows: Some(1),
-            columns: Some(1),
-            ..DiagnosticDetails::default()
-        })
-        .map(|_| ())
-    }
-
-    async fn create_table_sql(
-        &self,
-        database: &str,
-        table: &str,
-    ) -> Result<String, ConnectorError> {
-        let query = build_create_table_sql_query(database, table)?;
-        let span = self.diagnostics.begin_statement(
-            "show create table",
-            Some(database),
-            Some(table),
-            &query,
-            0,
-        );
-        let result = tokio::time::timeout(
-            self.query_timeout,
-            sqlx::query_as::<_, (String, String)>(&query).fetch_one(&self.pool),
-        )
-        .await
-        .map_err(|_| ConnectorError::OperationTimedOut {
-            operation: "show create table",
-        })
-        .and_then(|row| row.map_err(|error| map_sqlx_error(&error, "show create table")));
-        let (_, create_sql) =
-            complete_diagnostic(&self.diagnostics, span, result, |_| DiagnosticDetails {
-                rows: Some(1),
-                columns: Some(2),
-                ..DiagnosticDetails::default()
-            })?;
-
-        if create_sql.len() > MAX_CREATE_TABLE_SQL_BYTES as usize {
-            return Err(ConnectorError::BoundExceeded {
-                kind: "CREATE TABLE SQL",
-                maximum: MAX_CREATE_TABLE_SQL_BYTES,
-            });
-        }
-        Ok(create_sql)
-    }
-
-    #[allow(clippy::too_many_lines)]
-    async fn execute_query(
+/// Streaming helpers for `MySQL` query execution. `execute_query_buffered`
+/// shares the exact validation path with the trait's `execute_query`.
+impl MySqlExplorer {
+    /// Decode up to `row_cap` rows in one statement execution. The caller's
+    /// display `row_limit` is still validated through [`validate_query_request`],
+    /// so the access-mode policy and single-statement gate are identical to
+    /// [`Self::execute_query`]; only the number of buffered rows changes.
+    pub async fn execute_query_buffered(
         &self,
         database: &str,
         request: &QueryRequest,
+        row_cap: u32,
+    ) -> Result<TablePage, ConnectorError> {
+        self.execute_query_inner(database, request, row_cap.min(MAX_QUERY_CONTINUATION_ROWS))
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn execute_query_inner(
+        &self,
+        database: &str,
+        request: &QueryRequest,
+        row_cap: u32,
     ) -> Result<TablePage, ConnectorError> {
         validate_identifier(database, "database")?;
         validate_query_request(request, self.access_mode)?;
@@ -1081,9 +1042,9 @@ impl DatabaseExplorer for MySqlExplorer {
         // decoded, and each raw row is converted to bounded cell values before
         // the next one is pulled, so oversized TEXT/BLOB payloads can never
         // accumulate across the page.
-        let fetch_limit = request.row_limit.saturating_add(1);
+        let fetch_limit = row_cap.saturating_add(1);
         let mut rows: Vec<Vec<TableCellValue>> =
-            Vec::with_capacity(usize::try_from(request.row_limit).unwrap_or(usize::MAX));
+            Vec::with_capacity(usize::try_from(row_cap).unwrap_or(usize::MAX));
         let kinds = column_kinds(&columns);
         let mut has_more = false;
         let collect = async {
@@ -1115,13 +1076,13 @@ impl DatabaseExplorer for MySqlExplorer {
             }
         })?;
         drop(connection);
-        rows.truncate(request.row_limit as usize);
+        rows.truncate(row_cap as usize);
         let query_decode_ms = elapsed_ms(query_started);
         Ok(TablePage {
             columns,
             rows,
             offset: 0,
-            page_size: request.row_limit,
+            page_size: row_cap,
             has_more,
             metrics: TableLoadMetrics {
                 connection_acquire_ms,
@@ -1132,6 +1093,77 @@ impl DatabaseExplorer for MySqlExplorer {
             },
             effective_sort: None,
         })
+    }
+}
+
+impl DatabaseExplorer for MySqlExplorer {
+    async fn test_connection(&self) -> Result<(), ConnectorError> {
+        let sql = "SELECT 1";
+        let span = self
+            .diagnostics
+            .begin_statement("test connection", None, None, sql, 0);
+        let result = tokio::time::timeout(
+            self.query_timeout,
+            sqlx::query_scalar::<_, i32>(sql).fetch_one(&self.pool),
+        )
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "test connection",
+        })
+        .and_then(|value| value.map_err(|error| map_sqlx_error(&error, "test connection")));
+        complete_diagnostic(&self.diagnostics, span, result, |_| DiagnosticDetails {
+            rows: Some(1),
+            columns: Some(1),
+            ..DiagnosticDetails::default()
+        })
+        .map(|_| ())
+    }
+
+    async fn create_table_sql(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<String, ConnectorError> {
+        let query = build_create_table_sql_query(database, table)?;
+        let span = self.diagnostics.begin_statement(
+            "show create table",
+            Some(database),
+            Some(table),
+            &query,
+            0,
+        );
+        let result = tokio::time::timeout(
+            self.query_timeout,
+            sqlx::query_as::<_, (String, String)>(&query).fetch_one(&self.pool),
+        )
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "show create table",
+        })
+        .and_then(|row| row.map_err(|error| map_sqlx_error(&error, "show create table")));
+        let (_, create_sql) =
+            complete_diagnostic(&self.diagnostics, span, result, |_| DiagnosticDetails {
+                rows: Some(1),
+                columns: Some(2),
+                ..DiagnosticDetails::default()
+            })?;
+
+        if create_sql.len() > MAX_CREATE_TABLE_SQL_BYTES as usize {
+            return Err(ConnectorError::BoundExceeded {
+                kind: "CREATE TABLE SQL",
+                maximum: MAX_CREATE_TABLE_SQL_BYTES,
+            });
+        }
+        Ok(create_sql)
+    }
+
+    async fn execute_query(
+        &self,
+        database: &str,
+        request: &QueryRequest,
+    ) -> Result<TablePage, ConnectorError> {
+        self.execute_query_inner(database, request, request.row_limit)
+            .await
     }
 
     async fn list_databases(
@@ -4377,6 +4409,30 @@ mod tests {
             sql: sql.to_owned(),
             row_limit: 25,
         }
+    }
+
+    #[test]
+    fn continuation_buffer_reuses_the_single_statement_and_access_mode_gate() {
+        use my_dbms_domain::AccessMode;
+
+        let read = query_request("SELECT 1");
+        assert!(validate_query_request(&read, AccessMode::ReadOnly).is_ok());
+        assert!(validate_query_request(&read, AccessMode::ReadWrite).is_ok());
+
+        let with = query_request("WITH x AS (SELECT 1) SELECT * FROM x");
+        assert!(validate_query_request(&with, AccessMode::ReadOnly).is_ok());
+
+        let two = query_request("SELECT 1; SELECT 2");
+        assert_eq!(
+            validate_query_request(&two, AccessMode::ReadWrite),
+            Err(ConnectorError::InvalidQuery)
+        );
+
+        let write = query_request("DELETE FROM t");
+        assert_eq!(
+            validate_query_request(&write, AccessMode::ReadOnly),
+            Err(ConnectorError::InvalidQuery)
+        );
     }
 
     #[test]

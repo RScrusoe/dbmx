@@ -9,7 +9,7 @@ use crate::query::{
     complete_request, QueryApi, QueryCompletionRequest, QueryContext, MAX_COMPLETIONS,
     MAX_COMPLETION_SQL_BYTES,
 };
-use my_dbms_ffi::{ExplorerError, SqlCompletionRecord};
+use my_dbms_ffi::{ExplorerError, SqlCompletionKind, SqlCompletionRecord};
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
 pub const DEBOUNCE_SECONDS: f64 = 0.120;
@@ -187,6 +187,42 @@ pub fn poll<H: CompletionHost>(host: &mut H, now: f64, tx: &mut Tx) -> bool {
     did_dispatch
 }
 
+/// The partial identifier immediately before the caret, used as the ranking
+/// prefix. Mirrors the engine's `current_prefix` so the client tier agrees with
+/// the filter the engine already applied.
+fn completion_prefix(sql: &str, caret_utf8: usize) -> String {
+    let caret = clamp_char_boundary(sql, caret_utf8.min(sql.len()));
+    sql[..caret]
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+/// Defense-in-depth relevance ordering over the engine's candidates:
+/// prefix matches before substring matches, then Table before Column for
+/// equal relevance, preserving the engine's order for ties. `sort_by` is
+/// stable, so equal-rank items stay in the order the engine supplied them.
+fn rank_completions(items: &mut [SqlCompletionRecord], prefix: &str) {
+    let lowered = prefix.to_ascii_lowercase();
+    let is_prefix = |item: &SqlCompletionRecord| {
+        lowered.is_empty() || item.label.to_ascii_lowercase().starts_with(&lowered)
+    };
+    let kind_tier = |item: &SqlCompletionRecord| match item.kind {
+        SqlCompletionKind::Table => 0u8,
+        SqlCompletionKind::Column => 1,
+        SqlCompletionKind::Keyword => 2,
+    };
+    items.sort_by(|a, b| {
+        is_prefix(b)
+            .cmp(&is_prefix(a))
+            .then_with(|| kind_tier(a).cmp(&kind_tier(b)))
+    });
+}
+
 pub fn completion_completed<H: CompletionHost>(
     host: &mut H,
     request: QueryCompletionRequest,
@@ -205,6 +241,8 @@ pub fn completion_completed<H: CompletionHost>(
         state.dismiss();
         return;
     };
+    let prefix = completion_prefix(&request.sql, request.caret_utf8);
+    rank_completions(&mut items, &prefix);
     items.truncate(MAX_COMPLETIONS);
     if items.is_empty()
         || (!request.manual && !should_auto_trigger(&request.sql, request.caret_utf8))
@@ -429,6 +467,44 @@ mod tests {
             label: label.into(),
             detail: String::new(),
         }
+    }
+
+    fn ranked(kind: SqlCompletionKind, label: &str) -> SqlCompletionRecord {
+        SqlCompletionRecord {
+            kind,
+            label: label.into(),
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn rank_completions_prefers_prefix_then_tables_with_stable_ties() {
+        let mut items = vec![
+            ranked(SqlCompletionKind::Column, "contact_us"), // substring column
+            ranked(SqlCompletionKind::Table, "users"),       // prefix table
+            ranked(SqlCompletionKind::Column, "usage"),      // prefix column
+            ranked(SqlCompletionKind::Column, "user_id"),    // prefix column (ties with usage)
+            ranked(SqlCompletionKind::Table, "bus_us"),      // substring table
+        ];
+        rank_completions(&mut items, "us");
+        let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["users", "usage", "user_id", "bus_us", "contact_us"]
+        );
+    }
+
+    #[test]
+    fn rank_completions_applies_kind_tier_when_every_candidate_is_a_prefix_match() {
+        let mut items = vec![
+            ranked(SqlCompletionKind::Column, "usage"),
+            ranked(SqlCompletionKind::Table, "users"),
+            ranked(SqlCompletionKind::Column, "user_id"),
+            ranked(SqlCompletionKind::Table, "users_archive"),
+        ];
+        rank_completions(&mut items, "us");
+        let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["users", "users_archive", "usage", "user_id"]);
     }
 
     #[test]

@@ -25,7 +25,7 @@ use my_dbms_connectors::{
     },
     preview_cell_update_sql, preview_row_delete_sql, render_page_sql, ColumnDescription,
     ConnectorError, DatabaseExplorer, MySqlExplorer, TableCellValue, TableIndexDescription,
-    TableOverview, TablePage, TableStats, MAX_LIST_RESULTS,
+    TableOverview, TablePage, TableStats, MAX_LIST_RESULTS, MAX_QUERY_CONTINUATION_ROWS,
 };
 use my_dbms_domain::{
     AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, ConnectionEngine,
@@ -45,6 +45,11 @@ use tracing_subscriber::{
 };
 
 mod profile_explorer;
+mod query_continuation;
+
+pub use query_continuation::{
+    QueryContinuationGuard, QueryContinuationStart, QueryContinuationStore,
+};
 
 /// Stable identifier for this workspace component.
 pub const COMPONENT_NAME: &str = "ffi";
@@ -750,6 +755,8 @@ pub struct ExplorerEngine {
     /// profile-mutation epoch it was built from (see [`Self::pool_epoch`]).
     explorers: Mutex<PoolMemo<ProfileExplorer>>,
     table_sessions: Mutex<TableSessionCache>,
+    /// Bounded, process-lifetime SQL result continuations. Never persisted.
+    query_continuations: Arc<query_continuation::QueryContinuationStore>,
     /// In-memory usage-event buffer. Browse/query/probe hooks push small
     /// structs here (string clones plus integers, no I/O); the debounced
     /// saver path (`write_app_setting`) flushes them to `SQLite`. Never flushed
@@ -1248,6 +1255,7 @@ impl ExplorerEngine {
             diagnostics: Arc::new(DiagnosticsRecorder::new()),
             explorers: Mutex::new(PoolMemo::default()),
             table_sessions: Mutex::new(TableSessionCache::default()),
+            query_continuations: Arc::new(query_continuation::QueryContinuationStore::new()),
             usage_buffer: Mutex::new(VecDeque::new()),
             usage_dropped: AtomicU64::new(0),
             profile_name_memo: Mutex::new(HashMap::new()),
@@ -2873,6 +2881,86 @@ impl ExplorerEngine {
             ),
         }
         .map_err(|error| map_row_delete_error(&error))
+    }
+}
+
+/// Rust-only SQL continuation entry points. These are intentionally outside the
+/// `#[uniffi::export] impl ExplorerEngine` block: the Swift ABI is untouched and
+/// only the Rune console calls them.
+impl ExplorerEngine {
+    /// Execute once, buffer a bounded row snapshot, and return the first display
+    /// page plus a guard for later pages. Statement validation, access mode, and
+    /// single-statement policy are the exact same connector path as
+    /// [`Self::execute_query`]; only the number of buffered rows differs.
+    pub fn execute_query_continuation(
+        &self,
+        profile_id: String,
+        database: String,
+        input: QueryInput,
+    ) -> Result<QueryContinuationStart, ExplorerError> {
+        validate_profile_id(&profile_id)?;
+        let sql_for_usage = if USAGE_LOG_RAW_SQL {
+            Some(truncate_to(&input.sql, 8192))
+        } else {
+            None
+        };
+        let may_write = my_dbms_connectors::query_may_write(&input.sql);
+        let display_row_limit = input.row_limit;
+        let fetch_cap = if may_write {
+            display_row_limit
+        } else {
+            MAX_QUERY_CONTINUATION_ROWS.min(display_row_limit.saturating_mul(8).max(500))
+        };
+        let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(&profile_id)?;
+        let request = QueryRequest {
+            sql: input.sql,
+            row_limit: display_row_limit,
+        };
+        let page = self.runtime.block_on(async {
+            explorer
+                .execute_query_buffered(&database, &request, fetch_cap)
+                .await
+                .map_err(|error| map_query_error(&error))
+        })?;
+        if may_write {
+            self.invalidate_database_scope(&profile_id, &database)?;
+        }
+        let observed = now_unix_seconds();
+        let mut event = UsageEvent::minimal(observed, UsageEventKind::QueryRun);
+        event.database_name = Some(database);
+        event.sql_text = sql_for_usage;
+        self.buffer_usage(BufferedUsageEvent {
+            event,
+            profile_id: Some(profile_id),
+        });
+
+        if may_write {
+            return Ok(QueryContinuationStart {
+                page: table_page_record(page, pool_reused, connection_ms),
+                guard: None,
+            });
+        }
+        let (guard_id, first_page) =
+            self.query_continuations
+                .start(page, display_row_limit, connection_ms, pool_reused);
+        let guard =
+            guard_id.map(|id| QueryContinuationGuard::new(self.query_continuations.clone(), id));
+        Ok(QueryContinuationStart {
+            page: first_page,
+            guard,
+        })
+    }
+
+    /// Return the accumulated snapshot through the next page boundary. An
+    /// unknown, released, or timed-out continuation is a stale request.
+    pub fn fetch_query_more(
+        &self,
+        continuation_id: u64,
+        loaded_rows: u64,
+    ) -> Result<TablePageRecord, ExplorerError> {
+        self.query_continuations
+            .fetch_more(continuation_id, loaded_rows)
+            .ok_or(ExplorerError::InvalidQuery)
     }
 }
 
