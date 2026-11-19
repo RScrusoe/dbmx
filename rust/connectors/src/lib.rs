@@ -118,6 +118,18 @@ pub struct ColumnDescription {
     pub is_auto_increment: bool,
 }
 
+/// One single-column foreign key from the in-memory schema catalog.
+///
+/// Composite constraints are deliberately omitted: a related-row jump needs an
+/// unambiguous column-to-column mapping, so only keys with exactly one source
+/// column and one referencing constraint are retained by extraction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForeignKeyDescription {
+    pub column: String,
+    pub referenced_table: String,
+    pub referenced_column: String,
+}
+
 /// A typed, bounded value returned for one visible table cell.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TableCellValue {
@@ -752,6 +764,34 @@ impl MySqlExplorer {
         validate_identifier(database, "database")?;
         validate_identifier(table, "table")?;
         fetch_primary_key_columns(
+            &self.pool,
+            database,
+            table,
+            &self.diagnostics,
+            self.query_timeout,
+        )
+        .await
+    }
+
+    /// Fetches the table's unambiguous single-column foreign keys.
+    ///
+    /// The result belongs to the in-memory schema tier only: it is never
+    /// written to durable state. Composite constraints and columns referenced
+    /// by more than one constraint are dropped so a related-row jump can never
+    /// guess which target table to open.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable connector error for an invalid identifier or a failed
+    /// or timed-out metadata query.
+    pub async fn foreign_keys(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<Vec<ForeignKeyDescription>, ConnectorError> {
+        validate_identifier(database, "database")?;
+        validate_identifier(table, "table")?;
+        fetch_foreign_keys(
             &self.pool,
             database,
             table,
@@ -1785,6 +1825,98 @@ async fn fetch_primary_key_columns(
     Ok(columns)
 }
 
+/// Extracts only single-column, unambiguous foreign keys from one table's
+/// `key_column_usage` rows. Each row is `(constraint, column, referenced table,
+/// referenced column)`. Constraints spanning several columns and columns that
+/// participate in more than one single-column constraint are skipped rather
+/// than guessed at.
+fn single_column_foreign_keys(
+    rows: Vec<(String, String, String, String)>,
+) -> Vec<ForeignKeyDescription> {
+    let mut by_constraint: std::collections::HashMap<String, Vec<(String, String, String)>> =
+        std::collections::HashMap::new();
+    for (constraint, column, referenced_table, referenced_column) in rows {
+        by_constraint.entry(constraint).or_default().push((
+            column,
+            referenced_table,
+            referenced_column,
+        ));
+    }
+    let mut by_column: std::collections::HashMap<String, ForeignKeyDescription> =
+        std::collections::HashMap::new();
+    let mut ambiguous = std::collections::HashSet::new();
+    for columns in by_constraint.into_values() {
+        let [(column, referenced_table, referenced_column)] = columns.as_slice() else {
+            continue;
+        };
+        let key = ForeignKeyDescription {
+            column: column.clone(),
+            referenced_table: referenced_table.clone(),
+            referenced_column: referenced_column.clone(),
+        };
+        if by_column.insert(column.clone(), key).is_some() {
+            ambiguous.insert(column.clone());
+        }
+    }
+    let mut keys: Vec<ForeignKeyDescription> = by_column
+        .into_iter()
+        .filter(|(column, _)| !ambiguous.contains(column))
+        .map(|(_, key)| key)
+        .collect();
+    keys.sort_by(|left, right| left.column.cmp(&right.column));
+    keys
+}
+
+/// Returns the jump target for `column` only when the catalog has exactly one
+/// unambiguous foreign key for it.
+#[must_use]
+pub fn foreign_key_target<'a>(
+    keys: &'a [ForeignKeyDescription],
+    column: &str,
+) -> Option<&'a ForeignKeyDescription> {
+    let mut matches = keys.iter().filter(|key| key.column == column);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+async fn fetch_foreign_keys(
+    pool: &MySqlPool,
+    database: &str,
+    table: &str,
+    diagnostics: &DiagnosticsRecorder,
+    query_timeout: Duration,
+) -> Result<Vec<ForeignKeyDescription>, ConnectorError> {
+    let sql = "SELECT CAST(constraint_name AS CHAR), CAST(column_name AS CHAR), \
+               CAST(referenced_table_name AS CHAR), CAST(referenced_column_name AS CHAR) \
+               FROM information_schema.key_column_usage \
+               WHERE table_schema = ? AND table_name = ? \
+               AND referenced_table_name IS NOT NULL AND referenced_column_name IS NOT NULL \
+               ORDER BY constraint_name, ordinal_position";
+    let mut span =
+        diagnostics.begin_statement("describe foreign keys", Some(database), Some(table), sql, 2);
+    if let Some(enabled_span) = span.as_mut() {
+        diagnostics.set_parameters(enabled_span, [database, table]);
+    }
+    let rows = tokio::time::timeout(
+        query_timeout,
+        sqlx::query_as::<_, (String, String, String, String)>(sql)
+            .bind(database)
+            .bind(table)
+            .fetch_all(pool),
+    )
+    .await
+    .map_err(|_| ConnectorError::OperationTimedOut {
+        operation: "describe foreign keys",
+    })
+    .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "describe foreign keys")));
+    let rows = complete_diagnostic(diagnostics, span, rows, |rows| DiagnosticDetails {
+        rows: Some(rows.len() as u64),
+        columns: Some(4),
+        ..DiagnosticDetails::default()
+    })?;
+    Ok(single_column_foreign_keys(rows))
+}
+
 /// Timing and contract counters for however `columns` was obtained, shared
 /// between a fresh `information_schema.columns` lookup and a cache hit.
 struct FetchedMetadataTiming {
@@ -2318,45 +2450,76 @@ fn validate_query_request(
 /// boundary in both modes.
 fn validate_query_statement(sql: &str, access_mode: AccessMode) -> Result<(), ConnectorError> {
     let scanned = scan_read_statement(sql).ok_or(ConnectorError::InvalidQuery)?;
-    let trimmed = scanned.statement.trim();
-    let first_word = trimmed
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .find(|word| !word.is_empty())
-        .ok_or(ConnectorError::InvalidQuery)?
-        .to_ascii_lowercase();
     if access_mode != AccessMode::ReadOnly {
+        let first_word =
+            first_word_of(scanned.statement.trim()).ok_or(ConnectorError::InvalidQuery)?;
         if first_word == "use" {
             return Err(ConnectorError::InvalidQuery);
         }
         return Ok(());
     }
-    if !ALLOWED_QUERY_KEYWORDS.contains(&first_word.as_str()) {
+    if !read_only_statement_shape_ok(&scanned) {
         return Err(ConnectorError::InvalidQuery);
+    }
+    Ok(())
+}
+
+/// Extracts the leading ASCII-alphabetic word of an already trimmed statement.
+fn first_word_of(trimmed: &str) -> Option<String> {
+    trimmed
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .find(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+/// The statement-shape half of the read-only policy, shared verbatim by
+/// [`validate_query_statement`] and [`query_is_read_only`] so the two can never
+/// disagree about which statements count as reads.
+fn read_only_statement_shape_ok(scanned: &ScannedStatement) -> bool {
+    let trimmed = scanned.statement.trim();
+    let Some(first_word) = first_word_of(trimmed) else {
+        return false;
+    };
+    if !ALLOWED_QUERY_KEYWORDS.contains(&first_word.as_str()) {
+        return false;
     }
     // `/*! … */` is a version comment: stripping it would leave the checker
     // reading text the server never sees, so the statement it approves is not
     // the statement that runs. Refuse the comment instead of guessing.
     if scanned.has_executable_comment {
-        return Err(ConnectorError::InvalidQuery);
+        return false;
     }
     // `SELECT … INTO OUTFILE` / `INTO DUMPFILE` writes a server-side file. The
     // statement is otherwise a legitimate read, so only the export tail is
     // refused.
     if has_into_outfile(trimmed) {
-        return Err(ConnectorError::InvalidQuery);
+        return false;
     }
     // `EXPLAIN ANALYZE` executes its target, so an `EXPLAIN [ANALYZE] <write>`
     // is a write despite beginning with a read keyword.
     if explain_analysis_writes(trimmed) {
-        return Err(ConnectorError::InvalidQuery);
+        return false;
     }
     // `WITH` may introduce the common table expressions and then hand the
     // statement off to any statement type, so a leading `WITH` alone proves
     // nothing about what runs.
     if first_word == "with" && has_top_level_write_statement(trimmed) {
-        return Err(ConnectorError::InvalidQuery);
+        return false;
     }
-    Ok(())
+    true
+}
+
+/// Reports whether one statement is a read by the exact same single-statement
+/// policy used for read-only profiles, independent of the profile's own access
+/// mode. `EXPLAIN ANALYZE` is offered only for these statements: `MySQL` executes
+/// the target of `ANALYZE`, so a read-write profile is not permission to analyze
+/// a `UPDATE`/`DELETE`. Unparseable or multi-statement text reports false.
+#[must_use]
+pub fn query_is_read_only(sql: &str) -> bool {
+    let Some(scanned) = scan_read_statement(sql) else {
+        return false;
+    };
+    read_only_statement_shape_ok(&scanned)
 }
 
 /// Reports whether one validated statement may have changed schema or data,
@@ -2383,6 +2546,260 @@ pub fn query_may_write(sql: &str) -> bool {
         return true;
     }
     first_word.eq_ignore_ascii_case("with") && has_top_level_write_statement(trimmed)
+}
+
+// ---------------------------------------------------------------------------
+// EXPLAIN FORMAT=JSON plan model.
+//
+// A bounded, typed projection of MySQL's JSON plan for the collapsible plan
+// view. Parsing lives here (not in the FFI) because serde_json is already a
+// connector dependency. Nothing here is durable; the plan is rebuilt on every
+// explicit Explain action.
+// ---------------------------------------------------------------------------
+
+/// Hard ceiling on projected plan nodes. Deep or pathological plans are
+/// truncated rather than rendering an unbounded tree.
+pub const MAX_EXPLAIN_NODES: usize = 256;
+
+/// One node of an EXPLAIN plan. `estimated_*` come from the optimizer;
+/// `actual_*` are present only for `EXPLAIN ANALYZE`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExplainPlanNode {
+    pub id: u64,
+    pub operation: String,
+    /// Table name, access type, index, and other short qualifiers.
+    pub detail: Option<String>,
+    pub estimated_cost: Option<f64>,
+    pub estimated_rows: Option<f64>,
+    pub actual_rows: Option<u64>,
+    pub actual_time_ms: Option<f64>,
+    pub children: Vec<ExplainPlanNode>,
+}
+
+/// A bounded plan tree. `truncated` reports that [`MAX_EXPLAIN_NODES`] was hit.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExplainPlan {
+    pub root: Option<ExplainPlanNode>,
+    pub node_count: usize,
+    pub truncated: bool,
+    pub analyze: bool,
+}
+
+/// JSON object keys that carry a nested plan step. Other keys are metadata and
+/// are read by [`describe_explain_node`] instead of becoming child nodes.
+const EXPLAIN_CHILD_KEYS: [&str; 18] = [
+    "query_block",
+    "table",
+    "nested_loop",
+    "ordering_operation",
+    "grouping_operation",
+    "duplicates_removal",
+    "union_result",
+    "query_specification",
+    "subqueries",
+    "subquery",
+    "materialized_from_subquery",
+    "derived",
+    "table_function",
+    "window_clause",
+    "insert",
+    "update",
+    "delete",
+    "replace",
+];
+
+struct ExplainCursor {
+    next_id: u64,
+    count: usize,
+    truncated: bool,
+    analyze: bool,
+}
+
+/// Parses one bounded `EXPLAIN FORMAT=JSON` document into a typed tree.
+/// Valid JSON with an unexpected shape yields an empty plan.
+///
+/// # Errors
+///
+/// Returns the `serde_json` error text when `json` is malformed or truncated.
+pub fn parse_explain_plan(json: &str, analyze: bool) -> Result<ExplainPlan, String> {
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|error| error.to_string())?;
+    let mut cursor = ExplainCursor {
+        next_id: 1,
+        count: 0,
+        truncated: false,
+        analyze,
+    };
+    let root = cursor.node_from(None, &value);
+    Ok(ExplainPlan {
+        root,
+        node_count: cursor.count,
+        truncated: cursor.truncated,
+        analyze,
+    })
+}
+
+impl ExplainCursor {
+    fn node_from(
+        &mut self,
+        key_hint: Option<&str>,
+        value: &serde_json::Value,
+    ) -> Option<ExplainPlanNode> {
+        if self.count >= MAX_EXPLAIN_NODES {
+            self.truncated = true;
+            return None;
+        }
+        match value {
+            serde_json::Value::Object(object) => {
+                self.count += 1;
+                let id = self.next_id;
+                self.next_id += 1;
+                let (operation, detail) = describe_explain_node(key_hint, object);
+                let mut node = ExplainPlanNode {
+                    id,
+                    operation,
+                    detail,
+                    estimated_cost: explain_cost(object),
+                    estimated_rows: explain_rows(object),
+                    actual_rows: if self.analyze {
+                        explain_actual_rows(object)
+                    } else {
+                        None
+                    },
+                    actual_time_ms: if self.analyze {
+                        explain_actual_time(object)
+                    } else {
+                        None
+                    },
+                    children: Vec::new(),
+                };
+                for (key, child) in object {
+                    if EXPLAIN_CHILD_KEYS.contains(&key.as_str()) {
+                        if let Some(child) = self.node_from(Some(key), child) {
+                            node.children.push(child);
+                        }
+                    }
+                }
+                Some(node)
+            }
+            serde_json::Value::Array(items) => {
+                self.count += 1;
+                let id = self.next_id;
+                self.next_id += 1;
+                let mut node = ExplainPlanNode {
+                    id,
+                    operation: explain_operation_label(key_hint),
+                    ..ExplainPlanNode::default()
+                };
+                for item in items {
+                    // Array elements such as `nested_loop: [{ table: {...} }]`
+                    // are usually single-key wrappers. Unwrap them so the tree
+                    // shows the TABLE directly under the NESTED LOOP node.
+                    let unwrapped = match item.as_object() {
+                        Some(object) if object.len() == 1 => {
+                            let (key, value) = object.iter().next().expect("single key");
+                            if EXPLAIN_CHILD_KEYS.contains(&key.as_str()) {
+                                self.node_from(Some(key), value)
+                            } else {
+                                self.node_from(key_hint, item)
+                            }
+                        }
+                        _ => self.node_from(key_hint, item),
+                    };
+                    if let Some(child) = unwrapped {
+                        node.children.push(child);
+                    }
+                }
+                Some(node)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn explain_operation_label(key_hint: Option<&str>) -> String {
+    key_hint.map_or_else(
+        || "PLAN".into(),
+        |key| key.replace('_', " ").to_ascii_uppercase(),
+    )
+}
+
+fn describe_explain_node(
+    key_hint: Option<&str>,
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> (String, Option<String>) {
+    let operation = explain_operation_label(key_hint);
+    let mut qualifiers = Vec::new();
+    for key in ["table_name", "access_type", "key", "id", "select_id"] {
+        if let Some(value) = object.get(key) {
+            let text = match value {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            if !text.is_empty() {
+                qualifiers.push(text);
+            }
+        }
+    }
+    let detail = (!qualifiers.is_empty()).then(|| qualifiers.join(" · "));
+    (operation, detail)
+}
+
+fn explain_number(value: &serde_json::Value) -> Option<f64> {
+    match value {
+        serde_json::Value::Number(number) => number.as_f64(),
+        serde_json::Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn explain_cost(object: &serde_json::Map<String, serde_json::Value>) -> Option<f64> {
+    object
+        .get("cost_info")
+        .and_then(|cost| {
+            cost.get("query_cost")
+                .or_else(|| cost.get("prefix_cost"))
+                .or_else(|| cost.get("read_cost"))
+        })
+        .and_then(explain_number)
+}
+
+fn explain_rows(object: &serde_json::Map<String, serde_json::Value>) -> Option<f64> {
+    for key in ["rows_produced_per_join", "rows", "estimated_rows"] {
+        if let Some(rows) = object.get(key).and_then(explain_number) {
+            return Some(rows);
+        }
+    }
+    None
+}
+
+fn explain_actual_rows(object: &serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+    match object.get("actual_rows")? {
+        serde_json::Value::Number(number) => number.as_u64(),
+        serde_json::Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn explain_actual_time(object: &serde_json::Map<String, serde_json::Value>) -> Option<f64> {
+    let Some(value) = object.get("actual_time") else {
+        return object.get("actual_time_ms").and_then(explain_number);
+    };
+    let text = match value {
+        serde_json::Value::String(text) => text.trim().to_ascii_lowercase(),
+        other => return explain_number(other),
+    };
+    let split = text
+        .find(|character: char| character.is_alphabetic() || character.is_whitespace())
+        .unwrap_or(text.len());
+    let amount: f64 = text[..split].trim().parse().ok()?;
+    let unit = text[split..].trim();
+    let milliseconds = match unit {
+        "s" | "sec" | "secs" | "second" | "seconds" => amount * 1000.0,
+        "us" | "µs" | "microsecond" | "microseconds" => amount / 1000.0,
+        _ => amount,
+    };
+    Some(milliseconds)
 }
 
 /// Detects `INTO OUTFILE` / `INTO DUMPFILE` outside quotes, which `MySQL`
@@ -4392,16 +4809,17 @@ mod tests {
     use super::{
         bounded_bytes_preview, bounded_text_preview, build_cell_read_query,
         build_cell_update_query, build_create_table_sql_query, build_export_query,
-        build_page_query, build_row_delete_statements, cell_cursor_text, full_projections,
-        group_index_rows, guard_row_delete, mysql_column_kind, preview_cell_update_sql,
-        preview_projections, preview_row_delete_sql, projection_for_column, quote_identifier,
-        render_page_sql, render_statement_preview, require_single_row_affected, sql_literal,
-        validate_bound, validate_cell_read_request, validate_cell_update_request,
-        validate_export_request, validate_page_request, validate_query_request,
-        validate_query_statement, validate_row_delete_request, validate_visible_columns,
-        ColumnDescription, ConnectorError, DatabaseExplorer, MySqlExplorer, ALLOWED_EXPORT_ROWS,
-        ALLOWED_PAGE_ROWS, COUNT_QUERY_TIMEOUT, EXACT_COUNT_ROW_LIMIT, MAX_EXPORT_ROWS,
-        MAX_PAGE_ROWS, MAX_QUERY_ROWS, MAX_ROW_DELETE_COUNT,
+        build_page_query, build_row_delete_statements, cell_cursor_text, foreign_key_target,
+        full_projections, group_index_rows, guard_row_delete, mysql_column_kind,
+        preview_cell_update_sql, preview_projections, preview_row_delete_sql,
+        projection_for_column, quote_identifier, render_page_sql, render_statement_preview,
+        require_single_row_affected, single_column_foreign_keys, sql_literal, validate_bound,
+        validate_cell_read_request, validate_cell_update_request, validate_export_request,
+        validate_page_request, validate_query_request, validate_query_statement,
+        validate_row_delete_request, validate_visible_columns, ColumnDescription, ConnectorError,
+        DatabaseExplorer, MySqlExplorer, ALLOWED_EXPORT_ROWS, ALLOWED_PAGE_ROWS,
+        COUNT_QUERY_TIMEOUT, EXACT_COUNT_ROW_LIMIT, MAX_EXPORT_ROWS, MAX_PAGE_ROWS, MAX_QUERY_ROWS,
+        MAX_ROW_DELETE_COUNT,
     };
 
     fn query_request(sql: &str) -> my_dbms_domain::QueryRequest {
@@ -4409,6 +4827,94 @@ mod tests {
             sql: sql.to_owned(),
             row_limit: 25,
         }
+    }
+
+    #[test]
+    fn foreign_key_extraction_keeps_only_unambiguous_single_column_keys() {
+        let keys = single_column_foreign_keys(vec![
+            (
+                "fk_customer".into(),
+                "customer_id".into(),
+                "customers".into(),
+                "id".into(),
+            ),
+            (
+                "fk_composite".into(),
+                "tenant_id".into(),
+                "tenants".into(),
+                "id".into(),
+            ),
+            (
+                "fk_composite".into(),
+                "tenant_seq".into(),
+                "tenants".into(),
+                "seq".into(),
+            ),
+            (
+                "fk_status_primary".into(),
+                "status_id".into(),
+                "statuses".into(),
+                "id".into(),
+            ),
+            (
+                "fk_status_archive".into(),
+                "status_id".into(),
+                "archived_statuses".into(),
+                "id".into(),
+            ),
+        ]);
+        assert_eq!(
+            keys.len(),
+            1,
+            "composite and duplicated columns are dropped"
+        );
+        assert_eq!(keys[0].column, "customer_id");
+        assert_eq!(keys[0].referenced_table, "customers");
+        assert_eq!(keys[0].referenced_column, "id");
+        assert!(single_column_foreign_keys(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn foreign_key_extraction_is_ordered_and_self_references_are_allowed() {
+        let keys = single_column_foreign_keys(vec![
+            (
+                "fk_parent".into(),
+                "parent_id".into(),
+                "nodes".into(),
+                "id".into(),
+            ),
+            (
+                "fk_owner".into(),
+                "owner_id".into(),
+                "users".into(),
+                "id".into(),
+            ),
+        ]);
+        assert_eq!(keys[0].column, "owner_id");
+        assert_eq!(keys[1].column, "parent_id");
+        assert_eq!(keys[1].referenced_table, "nodes");
+    }
+
+    #[test]
+    fn foreign_key_target_requires_one_matching_column() {
+        let keys = vec![super::ForeignKeyDescription {
+            column: "customer_id".into(),
+            referenced_table: "customers".into(),
+            referenced_column: "id".into(),
+        }];
+        let target = foreign_key_target(&keys, "customer_id").expect("single FK column");
+        assert_eq!(target.referenced_table, "customers");
+        assert_eq!(target.referenced_column, "id");
+        assert!(foreign_key_target(&keys, "missing").is_none());
+        let ambiguous = vec![
+            keys[0].clone(),
+            super::ForeignKeyDescription {
+                column: "customer_id".into(),
+                referenced_table: "archived_customers".into(),
+                referenced_column: "id".into(),
+            },
+        ];
+        assert!(foreign_key_target(&ambiguous, "customer_id").is_none());
     }
 
     #[test]
@@ -5132,13 +5638,7 @@ mod tests {
         };
 
         assert_eq!(
-            render_page_sql(
-                "tenant`archive",
-                "order`items",
-                &columns,
-                &request
-            )
-            .unwrap(),
+            render_page_sql("tenant`archive", "order`items", &columns, &request).unwrap(),
             "SELECT `id`, `display?``name` FROM `tenant``archive`.`order``items` WHERE LOCATE('O''Reilly\\\\path\\n', `display?``name`) > 0 AND `id` > '7' ORDER BY `order``items`.`display?``name` ASC LIMIT 25 OFFSET 50"
         );
     }
@@ -7506,6 +8006,134 @@ mod tests {
                 "expected read-only accept: {sql}"
             );
         }
+    }
+
+    #[test]
+    fn query_is_read_only_matches_the_read_only_policy_regardless_of_access_mode() {
+        for sql in [
+            "SELECT 1",
+            "SELECT * FROM customers WHERE id = 42",
+            "TABLE customers",
+            "WITH c AS (SELECT 1) SELECT * FROM c",
+            "WITH RECURSIVE c AS (SELECT 1 UNION ALL SELECT 1 FROM c) SELECT * FROM c",
+            "SHOW TABLES",
+            "DESCRIBE customers",
+            "EXPLAIN SELECT * FROM customers",
+            "EXPLAIN ANALYZE SELECT * FROM customers",
+            "EXPLAIN FORMAT=JSON SELECT * FROM customers",
+            "EXPLAIN ANALYZE WITH c AS (SELECT 1) SELECT * FROM c",
+        ] {
+            let expected = validate_query_statement(sql, AccessMode::ReadOnly).is_ok();
+            assert_eq!(
+                super::query_is_read_only(sql),
+                expected,
+                "classification must match the read-only policy: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_is_read_only_rejects_writes_and_unparseable_statements() {
+        for sql in [
+            "UPDATE customers SET name = 'x'",
+            "DELETE FROM customers WHERE id = 1",
+            "INSERT INTO t VALUES (1)",
+            "WITH c AS (SELECT 1) UPDATE t SET x = 1",
+            "EXPLAIN ANALYZE UPDATE t SET x = 1",
+            "EXPLAIN ANALYZE DELETE FROM t",
+            "SELECT 1; SELECT 2",
+            "",
+            "   ",
+        ] {
+            assert!(
+                !super::query_is_read_only(sql),
+                "DML/multi-statement/empty text is not a read-only statement: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_explain_plan_builds_a_bounded_typed_tree() {
+        let json = r#"{
+            "query_block": {
+                "select_id": 1,
+                "cost_info": { "query_cost": "2.40" },
+                "table": {
+                    "table_name": "customers",
+                    "access_type": "ALL",
+                    "key": null,
+                    "rows_produced_per_join": 137,
+                    "cost_info": { "read_cost": "1.10", "prefix_cost": "2.40" },
+                    "nested_loop": [
+                        { "table": { "table_name": "orders", "access_type": "ref",
+                                     "rows_produced_per_join": 3,
+                                     "cost_info": { "query_cost": "0.50" } } }
+                    ]
+                }
+            }
+        }"#;
+        let plan = super::parse_explain_plan(json, false).expect("valid JSON plan");
+        assert!(!plan.truncated);
+        assert!(plan.node_count >= 3);
+        let root = plan.root.expect("plan has a root");
+        assert_eq!(root.operation, "PLAN");
+        let block = &root.children[0];
+        assert_eq!(block.operation, "QUERY BLOCK");
+        assert_eq!(block.estimated_cost, Some(2.4));
+        let table = &block.children[0];
+        assert_eq!(table.operation, "TABLE");
+        assert!(table.detail.as_deref().unwrap_or("").contains("customers"));
+        assert_eq!(table.estimated_rows, Some(137.0));
+        assert_eq!(table.children.len(), 1);
+        assert_eq!(
+            table.children[0].children[0]
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("orders"),
+            true
+        );
+    }
+
+    #[test]
+    fn parse_explain_plan_reads_analyze_actuals_only_when_requested() {
+        let json = r#"{"query_block":{"table":{"table_name":"t","actual_rows":12,"actual_time":"1.5 ms"}}}"#;
+        let planned = super::parse_explain_plan(json, false).unwrap();
+        let analyzed = super::parse_explain_plan(json, true).unwrap();
+        let planned_table = &planned.root.unwrap().children[0].children[0];
+        let analyzed_table = &analyzed.root.unwrap().children[0].children[0];
+        assert_eq!(planned_table.actual_rows, None);
+        assert_eq!(planned_table.actual_time_ms, None);
+        assert_eq!(analyzed_table.actual_rows, Some(12));
+        assert_eq!(analyzed_table.actual_time_ms, Some(1.5));
+    }
+
+    #[test]
+    fn parse_explain_plan_rejects_malformed_and_truncated_json() {
+        for json in ["", "{", "{\"query_block\":", "not json", "[1, 2,]"] {
+            assert!(
+                super::parse_explain_plan(json, false).is_err(),
+                "malformed JSON must fail: {json}"
+            );
+        }
+        // Valid JSON with no recognizable plan shape yields an empty plan.
+        let empty = super::parse_explain_plan("{\"unexpected\":1}", false).unwrap();
+        assert!(empty.root.is_some());
+        assert_eq!(empty.node_count, 1);
+    }
+
+    #[test]
+    fn parse_explain_plan_caps_pathological_node_counts() {
+        // A wide plan keeps JSON nesting shallow (serde's own recursion limit
+        // stays out of the way) while far exceeding our node cap.
+        let tables = (0..(super::MAX_EXPLAIN_NODES + 50))
+            .map(|n| format!("{{\"table\":{{\"table_name\":\"t{n}\"}}}}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!("{{\"query_block\":{{\"nested_loop\":[{tables}]}}}}");
+        let plan = super::parse_explain_plan(&json, false).unwrap();
+        assert!(plan.truncated);
+        assert!(plan.node_count <= super::MAX_EXPLAIN_NODES);
     }
 
     #[test]

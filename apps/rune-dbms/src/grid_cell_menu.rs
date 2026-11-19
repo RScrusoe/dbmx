@@ -29,6 +29,14 @@ pub struct CellTarget {
     pub value: CellValue,
 }
 
+/// One-hop FK target resolved from the in-memory schema catalog. Composite or
+/// ambiguous keys never produce one of these, so the pair is unambiguous.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RelatedTable {
+    pub table: String,
+    pub column: String,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CellMenuIntent {
     CopyValue,
@@ -37,6 +45,7 @@ pub enum CellMenuIntent {
     AddToScratchpad,
     CopyLocalIso,
     Open,
+    OpenRelatedRow,
     DeleteRow(usize),
 }
 
@@ -53,6 +62,7 @@ impl CellMenuIntent {
             Self::AddToScratchpad => "Add to scratchpad".into(),
             Self::CopyLocalIso => "Copy as local ISO".into(),
             Self::Open => "Open".into(),
+            Self::OpenRelatedRow => "Open referenced row".into(),
             Self::DeleteRow(1) => "Delete Row".into(),
             Self::DeleteRow(count) => format!("Delete {count} Rows"),
         }
@@ -121,8 +131,23 @@ pub(super) fn target_at(grid: &GridState, row: usize, column: usize) -> Option<C
     })
 }
 
+/// Backward-compatible menu for callers with no FK metadata seam.
 pub(super) fn actions_for_target(target: &CellTarget) -> Vec<CellMenuIntent> {
+    actions_for_target_with_related(target, None)
+}
+
+/// Adds the one-hop jump only when the column has an unambiguous FK and the
+/// cell carries (or can resolve) a complete value. NULL cells fall back to the
+/// existing menu; truncated previews are included because the host resolves the
+/// full value before any action runs.
+pub(super) fn actions_for_target_with_related(
+    target: &CellTarget,
+    related: Option<&RelatedTable>,
+) -> Vec<CellMenuIntent> {
     let mut actions = vec![CellMenuIntent::Open];
+    if related.is_some() && !matches!(target.value, CellValue::Null) {
+        actions.push(CellMenuIntent::OpenRelatedRow);
+    }
     match target.value {
         CellValue::Null => {
             actions.push(CellMenuIntent::Filter(FilterOperator::IsNull));
@@ -180,5 +205,51 @@ mod tests {
             };
             assert!(actions_for_target(&target).contains(&CellMenuIntent::Open));
         }
+    }
+
+    fn related() -> RelatedTable {
+        RelatedTable {
+            table: "customers".into(),
+            column: "id".into(),
+        }
+    }
+
+    #[test]
+    fn related_row_action_is_available_only_for_fk_columns_with_values() {
+        let mut target = CellTarget {
+            table_key: "table".into(),
+            schema_generation: 1,
+            source_row: 0,
+            schema_column: 0,
+            column_identity: "column".into(),
+            column_name: "customer_id".into(),
+            data_type: "BIGINT".into(),
+            value: CellValue::Complete("42".into()),
+        };
+        assert!(!actions_for_target(&target).contains(&CellMenuIntent::OpenRelatedRow));
+        let with_fk = actions_for_target_with_related(&target, Some(&related()));
+        assert_eq!(
+            with_fk
+                .iter()
+                .filter(|action| **action == CellMenuIntent::OpenRelatedRow)
+                .count(),
+            1,
+            "one hop only: a single jump action"
+        );
+        assert!(with_fk.contains(&CellMenuIntent::Filter(FilterOperator::Equal)));
+        target.value = CellValue::Null;
+        assert!(!actions_for_target_with_related(&target, Some(&related()))
+            .contains(&CellMenuIntent::OpenRelatedRow));
+        target.value = CellValue::Truncated;
+        assert!(actions_for_target_with_related(&target, Some(&related()))
+            .contains(&CellMenuIntent::OpenRelatedRow));
+    }
+
+    #[test]
+    fn related_row_action_label_is_stable() {
+        assert_eq!(
+            CellMenuIntent::OpenRelatedRow.label(),
+            "Open referenced row"
+        );
     }
 }

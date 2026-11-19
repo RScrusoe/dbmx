@@ -257,6 +257,16 @@ pub trait GridStateAccess {
     fn can_delete_rows(&self) -> bool {
         false
     }
+
+    /// Hosts that have FK metadata in the in-memory schema tier opt in here.
+    /// The default keeps every existing grid embedding (including SQL results
+    /// and test scenes) unchanged: no FK action is offered.
+    fn related_table_for(
+        &self,
+        _target: &cell_menu::CellTarget,
+    ) -> Option<cell_menu::RelatedTable> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -898,6 +908,52 @@ impl GridState {
             .map(|row| row.raw_values.clone())
             .collect::<Vec<_>>();
         clipboard_export::export_csv(&headers, &rows, &selected, scope.as_deref())
+    }
+
+    /// Build every clipboard representation of the selected rows from one
+    /// snapshot. The `string` form is produced by the same CSV serializer as
+    /// [`Self::selected_rows_csv`], so the existing plain-text bytes do not
+    /// change when the richer forms are added.
+    pub fn selected_rows_pasteboard_forms(
+        &self,
+    ) -> Result<crate::clipboard_pasteboard::PasteboardForms, ExportError> {
+        let selected = self.selected_row_indices();
+        if selected.is_empty() {
+            return Err(ExportError::EmptySelection);
+        }
+        let scope = self.export_column_scope();
+        let checked_columns = scope
+            .as_deref()
+            .map(<[usize]>::to_vec)
+            .unwrap_or_else(|| (0..self.column_count()).collect());
+        for &row in &selected {
+            if checked_columns
+                .iter()
+                .any(|&column| self.cell_is_truncated(row, column))
+            {
+                return Err(ExportError::TruncatedPreview);
+            }
+        }
+        let headers = self
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
+        let rows = self
+            .rows
+            .iter()
+            .map(|row| row.raw_values.clone())
+            .collect::<Vec<_>>();
+        Ok(crate::clipboard_pasteboard::PasteboardForms {
+            string: clipboard_export::export_csv(&headers, &rows, &selected, scope.as_deref())?,
+            tabular_text: clipboard_export::export_tsv(
+                &headers,
+                &rows,
+                &selected,
+                scope.as_deref(),
+            )?,
+            html: clipboard_export::export_html(&headers, &rows, &selected, scope.as_deref())?,
+        })
     }
 
     /// Export the selected bounded page rows as typed JSON in schema order.
@@ -1800,7 +1856,8 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                 .trigger(el())
                 .open(true)
                 .gutter(0.0);
-            let mut actions = cell_menu::actions_for_target(&target);
+            let related = state.related_table_for(&target);
+            let mut actions = cell_menu::actions_for_target_with_related(&target, related.as_ref());
             if state.can_delete_rows() {
                 let count = state.grid_state().selected_row_indices().len().max(1);
                 actions.push(cell_menu::CellMenuIntent::DeleteRow(count));
@@ -3361,6 +3418,45 @@ mod tests {
         );
         state.toggle_column(1);
         assert_eq!(state.selected_rows_json().unwrap(), r#"[{"id":29}]"#);
+    }
+
+    #[test]
+    fn pasteboard_forms_keep_plain_csv_bytes_and_add_tsv_and_html() {
+        let mut fixture = activation_page();
+        fixture.column_chunks[1].null_bitmap = vec![0b10];
+        fixture.column_chunks[1].string_values = vec!["first row".into()];
+        let mut state = GridState::default();
+        state.install_page(prepare_page("profile/db/table", &fixture, None).unwrap());
+        let row = state.row_identity_at(1).unwrap().to_owned();
+        state.table_state_mut().select(row);
+
+        let forms = state.selected_rows_pasteboard_forms().unwrap();
+        assert_eq!(forms.string, state.selected_rows_csv().unwrap());
+        assert_eq!(forms.tabular_text, "id\tnote\r\n29\t\r\n");
+        assert_eq!(
+            forms.html,
+            "<table><tr><th>id</th><th>note</th></tr><tr><td>29</td><td></td></tr></table>"
+        );
+    }
+
+    #[test]
+    fn pasteboard_forms_reject_empty_selection_and_truncated_preview() {
+        let state = GridState::default();
+        assert_eq!(
+            state.selected_rows_pasteboard_forms().unwrap_err(),
+            ExportError::EmptySelection
+        );
+
+        let mut fixture = activation_page();
+        fixture.column_chunks[0].truncated_bitmap = vec![0b10];
+        let mut state = GridState::default();
+        state.install_page(prepare_page("profile/db/table", &fixture, None).unwrap());
+        let row = state.row_identity_at(1).unwrap().to_owned();
+        state.table_state_mut().select(row);
+        assert_eq!(
+            state.selected_rows_pasteboard_forms().unwrap_err(),
+            ExportError::TruncatedPreview
+        );
     }
 
     #[test]

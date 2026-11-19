@@ -8,6 +8,7 @@ mod cell_editor_view;
 mod cell_filter_actions;
 mod cell_host;
 mod cell_menu_host;
+mod clipboard_pasteboard;
 mod command_palette;
 mod command_palette_view;
 mod connection_import;
@@ -278,9 +279,20 @@ impl<'a, K: Eq + Hash + Clone> PaletteCatalogEntry<'a, K> {
     }
 }
 
+/// Where grid copies go. Tests install a memory clipboard on the runtime and
+/// observe `Tx::copy`; the native app writes all representations to the OS
+/// pasteboard directly so one item carries every form.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ClipboardMode {
+    #[default]
+    Memory,
+    System,
+}
+
 #[derive(Default)]
 struct State {
     route: Route,
+    clipboard_mode: ClipboardMode,
     overview: overview::OverviewState,
     cell_editor: Option<cell_editor_view::CellEditorModel>,
     cell_editor_session: u64,
@@ -579,6 +591,13 @@ impl grid::GridStateAccess for State {
             &mut self.grid
         }
     }
+
+    fn related_table_for(
+        &self,
+        target: &grid::cell_menu::CellTarget,
+    ) -> Option<grid::cell_menu::RelatedTable> {
+        cell_menu_host::related_table_for(self, target)
+    }
 }
 
 impl row_count_host::Host for State {
@@ -674,6 +693,30 @@ impl query::query_view::QueryConsoleHost for State {
                         query::query_view::query_completed(state, generation, Err(error));
                     }
                 }
+            });
+        });
+    }
+    fn dispatch_explain(&mut self, request: query::ExplainExecutionRequest) {
+        if let Some(profile) = self.profiles.iter().find(|p| p.id == request.profile_id) {
+            self.query_model.controller.set_engine(profile.engine);
+        }
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+            return;
+        };
+        let generation = request.generation;
+        std::thread::spawn(move || {
+            let api = query::FfiQueryApi::new(&engine);
+            let result = query::execute_explain_request(&api, &request);
+            let plan = match result {
+                Ok(Some(plan)) => Ok(plan),
+                Ok(None) => return,
+                Err(error) => Err(error),
+            };
+            handle.update(move |state, _| {
+                query::query_view::explain_completed(state, generation, plan);
             });
         });
     }
@@ -1560,6 +1603,11 @@ fn initial_state() -> State {
         status: "Loading profiles".into(),
         startup_generation: 1,
         query_editor_height: 340.0,
+        clipboard_mode: if cfg!(test) {
+            ClipboardMode::Memory
+        } else {
+            ClipboardMode::System
+        },
         ..State::default()
     };
     tabs_host::initialize(&mut state, None);
@@ -2182,6 +2230,7 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
     let handle = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|x| x.clone()));
     if let Some(handle) = handle {
         std::thread::spawn(move || {
+            let _ = engine.ensure_foreign_keys(&profile, &database, &table);
             let page_api = engine::FfiBrowsePageApi::new(engine);
             let diff_request = TableBrowseInput {
                 offset: browse_state.offset,
@@ -2703,9 +2752,13 @@ fn previous_page(s: &mut State) {
 }
 
 fn copy_grid_selection(s: &mut State, tx: &mut Tx) {
-    match grid::GridStateAccess::grid_state(s).selected_rows_csv() {
-        Ok(csv) => {
-            tx.copy(csv);
+    match grid::GridStateAccess::grid_state(s).selected_rows_pasteboard_forms() {
+        Ok(forms) => {
+            if s.clipboard_mode != ClipboardMode::System
+                || clipboard_pasteboard::write_system_pasteboard(&forms).is_err()
+            {
+                tx.copy(forms.string);
+            }
             s.status = "Selected rows copied".into();
             s.error = None;
         }
@@ -8718,6 +8771,66 @@ mod tests {
     }
 
     #[test]
+    fn explain_dispatch_records_profile_engine_for_error_copy() {
+        fn dispatched_explain_error(engine: ProfileEngine) -> String {
+            let mut state = State::default();
+            state.profiles.push(ConnectionProfileRecord {
+                id: "wired-profile".into(),
+                name: "Synthetic".into(),
+                host: String::new(),
+                port: 0,
+                username: String::new(),
+                access_mode: ProfileAccessMode::ReadOnly,
+                tls_mode: ProfileTlsMode::Required,
+                default_database: None,
+                folder: None,
+                engine,
+                d1_account_id: None,
+            });
+            state.profile = Some("wired-profile".into());
+            state.database = Some("tenant".into());
+
+            let request = match state.query_model.controller.prepare_explain(
+                &query::QueryContext {
+                    profile_id: "wired-profile".into(),
+                    database: "tenant".into(),
+                    access_mode: ProfileAccessMode::ReadOnly,
+                },
+                "SELECT 1".into(),
+                false,
+            ) {
+                query::PrepareExplain::Dispatch(request) => request,
+                _ => unreachable!(),
+            };
+            // No engine is installed, so dispatch only records the profile's
+            // engine on the controller before returning.
+            state.dispatch_explain(request.clone());
+            query::query_view::explain_completed(
+                &mut state,
+                request.generation,
+                Err(my_dbms_ffi::ExplorerError::Connection),
+            );
+            state
+                .query_model
+                .controller
+                .explain_error()
+                .unwrap_or_default()
+                .to_owned()
+        }
+
+        let d1 = dispatched_explain_error(ProfileEngine::D1);
+        assert!(
+            d1.contains("Cloudflare D1"),
+            "expected Cloudflare D1 error copy, got {d1:?}"
+        );
+        let mysql = dispatched_explain_error(ProfileEngine::MySql);
+        assert!(
+            !mysql.contains("Cloudflare D1") && mysql.contains("connection"),
+            "MySQL must keep the generic connection copy, got {mysql:?}"
+        );
+    }
+
+    #[test]
     fn same_context_tab_switch_rejects_late_query_without_dropping_saved_result() {
         let mut state = State::default();
         state.profiles.push(ConnectionProfileRecord {
@@ -10574,6 +10687,25 @@ mod tests {
             .elements()
             .iter()
             .any(|element| element.key.as_deref() == Some("browse-grid-inspector")));
+    }
+
+    #[test]
+    fn grid_copy_in_memory_mode_keeps_the_existing_plain_csv_bytes() {
+        let clipboard = rune::clipboard::memory();
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let row = state.grid.row_identity_at(1).unwrap().to_owned();
+        state.grid.table_state_mut().select(row);
+        let expected = state.grid.selected_rows_csv().unwrap();
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
+        runtime.use_clipboard(&clipboard);
+        click_element(&mut runtime, "browse-copy-selected");
+        settle_worker(&mut runtime);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some(expected.as_str()),
+            "the plain-text clipboard form must stay byte-identical"
+        );
     }
 
     #[test]

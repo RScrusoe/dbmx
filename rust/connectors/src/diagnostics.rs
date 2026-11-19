@@ -770,10 +770,12 @@ mod tests {
         }
         let snapshot = recorder.snapshot(MAX_DIAGNOSTIC_EVENTS);
         assert!(snapshot.stats.retained_bytes <= MAX_DIAGNOSTIC_BYTES as u64);
-        assert!(snapshot.events.iter().all(|event| event
-            .sql
-            .as_deref()
-            .is_some_and(|sql| sql.contains("truncated"))));
+        assert!(snapshot.events.iter().all(|event| {
+            event
+                .sql
+                .as_deref()
+                .is_some_and(|sql| sql.contains("truncated"))
+        }));
     }
 
     #[test]

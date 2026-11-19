@@ -21,8 +21,9 @@
 
 use super::query_completion::{accept_selected, handle_key, CompletionHost, CompletionState};
 use super::{
-    PrepareQuery, QueryConsoleController, QueryConsoleState, QueryContext, QueryExecutionRequest,
-    QueryExecutionToken, QueryRunResult, StatementSelection, MAX_QUERY_ROWS,
+    explain_target, PrepareExplain, PrepareQuery, QueryConsoleController, QueryConsoleState,
+    QueryContext, QueryExecutionRequest, QueryExecutionToken, QueryRunResult, StatementSelection,
+    MAX_QUERY_ROWS,
 };
 use crate::grid::{inspector::InspectorValueStyle, GridState, HeaderSortScope};
 use crate::query_history::{HistoryEntry, HistoryStatus, QueryHistory};
@@ -30,6 +31,8 @@ use rune::{col, el, row, text, Cx, El, Icon, ScrollSpec, TextEdit, TextStyle, Tx
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 use std::time::Duration;
 
+#[path = "sql_formatter.rs"]
+mod sql_formatter;
 #[path = "sql_gutter.rs"]
 mod sql_gutter;
 #[path = "sql_highlighter.rs"]
@@ -155,6 +158,12 @@ pub trait QueryConsoleHost: 'static {
     fn stop_query_worker(&mut self, generation: u64);
     fn install_query_page(&mut self, page: my_dbms_ffi::TablePageRecord);
 
+    /// Dispatch an EXPLAIN request off the UI thread, then call
+    /// [`explain_completed`] on the Rune app thread. The default is a no-op so
+    /// existing hosts compile unchanged; a host that mounts the plan view
+    /// overrides this with the same worker pattern it uses for `dispatch_query`.
+    fn dispatch_explain(&mut self, _request: super::ExplainExecutionRequest) {}
+
     // Process-lifetime history hooks. Defaults keep existing hosts/tests
     // unchanged; the application host overrides them to own the bounded ring.
     fn record_query_history(&mut self, _entry: HistoryEntry) {}
@@ -249,6 +258,18 @@ pub fn query_completed<H: QueryConsoleHost>(
     }
 }
 
+/// Called by the host's Explain worker on the Rune app thread. Stale/cancelled
+/// plans are ignored by the controller; the plan is installed in memory only.
+pub fn explain_completed<H: QueryConsoleHost>(
+    host: &mut H,
+    generation: u64,
+    result: Result<my_dbms_ffi::ExplainPlan, my_dbms_ffi::ExplorerError>,
+) {
+    host.query_model_mut()
+        .controller
+        .accept_explain_result(generation, result);
+}
+
 /// Mount inside the host's existing editor/results splitter.
 pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
     let model = host.query_model();
@@ -256,6 +277,17 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
     let current_enabled =
         !running && !model.editor.text.trim().is_empty() && host.query_context().is_some();
     let all_enabled = current_enabled;
+    let explain_sql = {
+        let caret_utf16 = caret_utf16(&model.editor);
+        explain_target(&model.editor.text, caret_utf16, StatementSelection::Current)
+    };
+    // The Analyze toggle follows the same statement policy the engine enforces:
+    // only policy-classified reads may be analyzed, in either profile mode.
+    let analyze_enabled = explain_sql
+        .as_deref()
+        .is_some_and(my_dbms_ffi::query_is_read_only);
+    let explain_enabled =
+        current_enabled && explain_sql.is_some() && !model.controller.explain_running();
     let run_current = Button::new("Run Statement")
         .variant(ButtonVariant::Submit)
         .icon(&RUN_ICON)
@@ -277,6 +309,14 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
         .on_press(|host: &mut H| stop(host))
         .build(kit)
         .key("query-stop");
+    let format = Button::new("Format")
+        .variant(ButtonVariant::Neutral)
+        .help("Format the SQL in the editor")
+        .shortcut("cmd+shift+f")
+        .disabled(model.editor.text.trim().is_empty() || running)
+        .on_press(|host: &mut H| format_editor(host))
+        .build(kit)
+        .key("query-format");
     let limit = Button::new(format!("Limit {}", model.row_limit))
         .variant(ButtonVariant::Neutral)
         .help("Cycle the maximum rows returned by a query")
@@ -299,6 +339,38 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
         })
         .build(kit)
         .key("query-history-open");
+    let explain = Button::new("Explain")
+        .variant(ButtonVariant::Neutral)
+        .help("Show the query plan for the current statement")
+        .disabled(!explain_enabled)
+        .on_press(|host: &mut H| run_explain(host))
+        .build(kit)
+        .key("query-explain");
+    let analyze = Button::new(format!(
+        "Analyze {}",
+        if model.controller.explain_analyze() {
+            "on"
+        } else {
+            "off"
+        }
+    ))
+    .variant(ButtonVariant::Neutral)
+    .help("EXPLAIN ANALYZE — read-only statements only, in any profile mode")
+    .disabled(!explain_enabled || !analyze_enabled)
+    .on_press(|host: &mut H| toggle_explain_analyze(host))
+    .build(kit)
+    .key("query-explain-analyze");
+    let plan_toggle = Button::new(if model.controller.explain_visible() {
+        "Hide plan"
+    } else {
+        "Show plan"
+    })
+    .variant(ButtonVariant::Neutral)
+    .help("Toggle the EXPLAIN plan section")
+    .disabled(model.controller.explain_plan().is_none())
+    .on_press(|host: &mut H| toggle_plan_visible(host))
+    .build(kit)
+    .key("query-plan-toggle");
     let t = &kit.c;
     let status_color = if model.error.is_some() {
         t.danger.fg
@@ -492,6 +564,10 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                 .child(run_current)
                 .child(run_all)
                 .child(stop)
+                .child(format)
+                .child(explain)
+                .child(analyze)
+                .child(plan_toggle)
                 .child(rune::spacer().grow(1.0))
                 .child(
                     text(format!("{} rows max", model.row_limit))
@@ -500,6 +576,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                 ),
         )
         .child(status)
+        .child(super::explain_view::plan_view::<H>(host, kit))
 }
 
 /// Load a historical statement back into the editor without running it.
@@ -837,6 +914,54 @@ fn run<H: QueryConsoleHost>(host: &mut H, selection: StatementSelection) {
     }
 }
 
+/// Dispatch an EXPLAIN plan request for the single statement under the caret.
+/// The Analyze toggle is a request only: the engine refuses ANALYZE for a
+/// statement the policy does not classify as a read, whatever the profile mode.
+fn run_explain<H: QueryConsoleHost>(host: &mut H) {
+    let Some(context) = host.query_context() else {
+        let model = host.query_model_mut();
+        model.error = Some("Choose a connected profile and database first.".into());
+        return;
+    };
+    let (sql, analyze) = {
+        let model = host.query_model();
+        let caret_utf16 = caret_utf16(&model.editor);
+        let Some(sql) =
+            explain_target(&model.editor.text, caret_utf16, StatementSelection::Current)
+        else {
+            return;
+        };
+        (sql, model.controller.explain_analyze())
+    };
+    let model = host.query_model_mut();
+    match model.controller.prepare_explain(&context, sql, analyze) {
+        PrepareExplain::NoStatement => {}
+        PrepareExplain::Dispatch(request) => {
+            model.message = if analyze {
+                "Analyzing query plan…".into()
+            } else {
+                "Building query plan…".into()
+            };
+            model.error = None;
+            host.dispatch_explain(request);
+        }
+    }
+}
+
+fn toggle_explain_analyze<H: QueryConsoleHost>(host: &mut H) {
+    let analyze = !host.query_model().controller.explain_analyze();
+    host.query_model_mut()
+        .controller
+        .set_explain_analyze(analyze);
+}
+
+fn toggle_plan_visible<H: QueryConsoleHost>(host: &mut H) {
+    let visible = !host.query_model().controller.explain_visible();
+    host.query_model_mut()
+        .controller
+        .set_explain_visible(visible);
+}
+
 fn stop<H: QueryConsoleHost>(host: &mut H) {
     let model = host.query_model_mut();
     let generation = model.controller.generation();
@@ -869,16 +994,41 @@ fn load_more<H: QueryConsoleHost>(host: &mut H) {
     host.dispatch_query(request);
 }
 
+/// Apply the opt-in formatter to the whole editor as ONE undoable edit.
+/// Formatting is never automatic: this is reached only from the toolbar button
+/// or the explicit Command-Shift-F chord. An already-formatted draft is left
+/// untouched so a no-op Format never pollutes undo history. The caret is kept
+/// at the same byte offset (clamped) so the jump is predictable.
+pub fn format_editor<H: QueryConsoleHost>(host: &mut H) {
+    let original = host.query_model().editor.text.clone();
+    let formatted = sql_formatter::format_sql(&original);
+    if formatted == original {
+        return;
+    }
+    let editor = &mut host.query_model_mut().editor;
+    let caret = editor.focus.min(formatted.len());
+    editor.undo_group(|editor| {
+        editor.set_selection(0, editor.text.len());
+        editor.insert(&formatted);
+        editor.set_caret(caret);
+    });
+}
+
 /// Route editor keys before native text editing. Command-Return runs the current
-/// statement; the completion popup gets first refusal on every other key. Escape
-/// cancels a running query only when the popup (or another layer) did not consume
-/// it, so dismissing suggestions never stops the query behind them.
+/// statement, Command-Shift-F formats the whole draft; the completion popup gets
+/// first refusal on every other key. Escape cancels a running query only when
+/// the popup (or another layer) did not consume it, so dismissing suggestions
+/// never stops the query behind them.
 fn handle_editor_key<H: QueryConsoleHost + CompletionHost>(
     host: &mut H,
     event: &rune::KeyEvent,
 ) -> bool {
     if event.mods.cmd && matches!(&event.key, rune::Key::Enter) {
         run(host, StatementSelection::Current);
+        return true;
+    }
+    if event.mods.cmd && event.mods.shift && matches!(&event.key, rune::Key::Command('f')) {
+        format_editor(host);
         return true;
     }
     let consumed = handle_key(host, event);
@@ -1311,6 +1461,114 @@ mod tests {
         let mut edit = TextEdit::new("SELECT '😀'; SELECT 2");
         edit.set_caret("SELECT '😀';".len());
         assert_eq!(caret_utf16(&edit), "SELECT '😀';".encode_utf16().count());
+    }
+
+    #[derive(Default)]
+    struct FormatHost {
+        model: QueryConsoleModel,
+    }
+
+    impl QueryConsoleHost for FormatHost {
+        fn query_model(&self) -> &QueryConsoleModel {
+            &self.model
+        }
+        fn query_model_mut(&mut self) -> &mut QueryConsoleModel {
+            &mut self.model
+        }
+        fn query_context(&self) -> Option<QueryContext> {
+            None
+        }
+        fn dispatch_query(&mut self, _: QueryExecutionRequest) {}
+        fn stop_query_worker(&mut self, _: u64) {}
+        fn install_query_page(&mut self, _: my_dbms_ffi::TablePageRecord) {}
+    }
+
+    impl CompletionHost for FormatHost {
+        fn completion_state(&self) -> &CompletionState {
+            &self.model.completion
+        }
+        fn completion_state_mut(&mut self) -> &mut CompletionState {
+            &mut self.model.completion
+        }
+        fn completion_snapshot(
+            &self,
+        ) -> Option<crate::query::query_completion::CompletionSnapshot> {
+            None
+        }
+        fn dispatch_completion(&mut self, _: crate::query::QueryCompletionRequest) {}
+    }
+
+    #[test]
+    fn format_editor_is_one_undoable_edit() {
+        let mut host = FormatHost::default();
+        host.model.editor = TextEdit::new("select a from t where x = 1");
+        host.model.editor.set_caret(9);
+
+        format_editor(&mut host);
+        assert_eq!(host.model.editor.text, "SELECT a\nFROM t\nWHERE x = 1");
+
+        host.model.editor.undo();
+        assert_eq!(
+            host.model.editor.text, "select a from t where x = 1",
+            "one undo must restore the whole original draft"
+        );
+        host.model.editor.redo();
+        assert_eq!(
+            host.model.editor.text, "SELECT a\nFROM t\nWHERE x = 1",
+            "one redo must restore the whole formatted draft"
+        );
+    }
+
+    #[test]
+    fn formatting_is_opt_in_only() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let mut host = FormatHost::default();
+        host.model.editor = TextEdit::new("select a from t");
+
+        // Rendering and ordinary/unrelated keys never format the draft.
+        assert!(!handle_editor_key(
+            &mut host,
+            &KeyEvent::from(Key::Text("x".into()))
+        ));
+        assert!(!handle_editor_key(
+            &mut host,
+            &KeyEvent {
+                key: Key::Command('f'),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            }
+        ));
+        assert_eq!(host.model.editor.text, "select a from t");
+
+        // Only the explicit Command-Shift-F chord formats.
+        assert!(handle_editor_key(
+            &mut host,
+            &KeyEvent {
+                key: Key::Command('f'),
+                mods: Mods {
+                    cmd: true,
+                    shift: true,
+                    ..Mods::default()
+                },
+            }
+        ));
+        assert_eq!(host.model.editor.text, "SELECT a\nFROM t");
+    }
+
+    #[test]
+    fn format_editor_noop_does_not_create_undo_history() {
+        let mut host = FormatHost::default();
+        host.model.editor = TextEdit::new("SELECT a\nFROM t");
+        format_editor(&mut host);
+        assert_eq!(host.model.editor.text, "SELECT a\nFROM t");
+        host.model.editor.undo();
+        assert_eq!(
+            host.model.editor.text, "SELECT a\nFROM t",
+            "a no-op Format must not enter undo history"
+        );
     }
 
     #[test]

@@ -4,12 +4,16 @@
 
 use crate::query_statement::{self, SqlStatement};
 use my_dbms_ffi::{
-    ExplorerEngine, ExplorerError, ProfileAccessMode, ProfileEngine, QueryContinuationGuard,
-    QueryContinuationStart, QueryInput, SqlCompletionRecord, TablePageRecord,
+    ExplainPlan, ExplorerEngine, ExplorerError, ProfileAccessMode, ProfileEngine,
+    QueryContinuationGuard, QueryContinuationStart, QueryInput, SqlCompletionRecord,
+    TablePageRecord,
 };
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use std::{
+    collections::HashSet,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 /// Swift names the engine on connection failures so a D1 test never reads as a
@@ -28,6 +32,12 @@ pub mod query_completion;
 /// split layout without moving query execution into the window shell.
 #[path = "query_view.rs"]
 pub mod query_view;
+
+/// Collapsible EXPLAIN plan view. Owns no engine or I/O; it renders the bounded
+/// plan snapshot held by [`QueryConsoleController`] and toggles UI-only expand
+/// state. Process-lifetime only, never durable.
+#[path = "explain_view.rs"]
+pub mod explain_view;
 
 /// Current connector/FFI query bound (`MAX_PAGE_ROWS` in connectors). Keep the
 /// request within that contract; the engine validates it independently too.
@@ -92,6 +102,52 @@ pub struct QueryRunResult {
     /// Present only on the first page of a buffered result. Dropping the last
     /// clone releases the Rust continuation (rerun, cancel, or teardown).
     pub continuation_guard: Option<QueryContinuationGuard>,
+}
+
+/// One "Explain" request. It carries the generation of the plan so a rerun can
+/// fence off a stale plan result. `analyze` is a request, not a permission: the
+/// engine re-checks the statement policy before MySQL runs anything.
+#[derive(Clone, Debug)]
+pub struct ExplainExecutionRequest {
+    pub generation: u64,
+    pub profile_id: String,
+    pub database: String,
+    pub sql: String,
+    pub analyze: bool,
+    pub token: QueryExecutionToken,
+}
+
+/// Outcome of preparing an Explain action: either nothing to explain, or a
+/// request for the host's worker to dispatch.
+#[derive(Clone, Debug)]
+pub enum PrepareExplain {
+    NoStatement,
+    Dispatch(ExplainExecutionRequest),
+}
+
+/// Returns the single statement an Explain/Analyze action should target, or
+/// `None` when the selection is empty or spans more than one statement. The plan
+/// view is always for exactly one statement.
+pub fn explain_target(
+    source: &str,
+    caret_utf16: usize,
+    selection: StatementSelection,
+) -> Option<String> {
+    let segments = query_statement::statements(source);
+    let selected: Vec<SqlStatement> = match selection {
+        StatementSelection::All => segments,
+        StatementSelection::Current => {
+            query_statement::statement_at_utf16(source, &segments, caret_utf16)
+                .into_iter()
+                .collect()
+        }
+    };
+    let mut statements = selected.into_iter();
+    let first = statements.next()?;
+    if statements.next().is_some() {
+        return None;
+    }
+    Some(first.text)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -160,6 +216,19 @@ pub trait QueryApi: Send + Sync {
     ) -> Result<TablePageRecord, ExplorerError> {
         Err(ExplorerError::InvalidQuery)
     }
+
+    /// Rust-only EXPLAIN entry point. Defaults to unsupported so existing API
+    /// fakes (and the unsplit Swift parity path) keep their behavior; the real
+    /// engine implementation is the only place that prefixes and runs SQL.
+    fn execute_explain(
+        &self,
+        _profile_id: String,
+        _database: String,
+        _sql: String,
+        _analyze: bool,
+    ) -> Result<ExplainPlan, ExplorerError> {
+        Err(ExplorerError::Explorer)
+    }
 }
 
 pub struct FfiQueryApi<'a> {
@@ -196,6 +265,16 @@ impl QueryApi for FfiQueryApi<'_> {
         loaded_rows: u64,
     ) -> Result<TablePageRecord, ExplorerError> {
         self.engine.fetch_query_more(continuation_id, loaded_rows)
+    }
+    fn execute_explain(
+        &self,
+        profile_id: String,
+        database: String,
+        sql: String,
+        analyze: bool,
+    ) -> Result<ExplainPlan, ExplorerError> {
+        self.engine
+            .execute_explain(profile_id, database, sql, analyze)
     }
     fn complete_sql(
         &self,
@@ -269,6 +348,17 @@ pub struct QueryConsoleController {
     continuation_guard: Option<QueryContinuationGuard>,
     last_loaded_rows: u64,
     last_statements_completed: usize,
+    /// Process-lifetime EXPLAIN plan for the most recent Explain action. A rerun,
+    /// cancel, or a new Explain clears it; it is never persisted.
+    explain_plan: Option<ExplainPlan>,
+    explain_generation: u64,
+    explain_token: Option<QueryExecutionToken>,
+    explain_analyze: bool,
+    explain_running: bool,
+    explain_error: Option<String>,
+    explain_visible: bool,
+    /// Node ids expanded in the collapsible tree. UI-only, cleared with the plan.
+    explain_expanded: HashSet<u64>,
 }
 
 impl Default for QueryConsoleController {
@@ -289,6 +379,14 @@ impl QueryConsoleController {
             continuation_guard: None,
             last_loaded_rows: 0,
             last_statements_completed: 0,
+            explain_plan: None,
+            explain_generation: 0,
+            explain_token: None,
+            explain_analyze: false,
+            explain_running: false,
+            explain_error: None,
+            explain_visible: false,
+            explain_expanded: HashSet::new(),
         }
     }
 
@@ -307,6 +405,115 @@ impl QueryConsoleController {
     /// True while this run still owns a live Rust continuation buffer.
     pub fn has_continuation(&self) -> bool {
         self.continuation_guard.is_some()
+    }
+
+    // -- Explain plan state (process-lifetime, generation-fenced) ------------
+
+    pub fn explain_plan(&self) -> Option<&ExplainPlan> {
+        self.explain_plan.as_ref()
+    }
+    pub fn explain_analyze(&self) -> bool {
+        self.explain_analyze
+    }
+    pub fn set_explain_analyze(&mut self, analyze: bool) {
+        self.explain_analyze = analyze;
+    }
+    pub fn explain_visible(&self) -> bool {
+        self.explain_visible
+    }
+    pub fn set_explain_visible(&mut self, visible: bool) {
+        self.explain_visible = visible;
+    }
+    pub fn explain_running(&self) -> bool {
+        self.explain_running
+    }
+    pub fn explain_error(&self) -> Option<&str> {
+        self.explain_error.as_deref()
+    }
+    pub fn explain_expanded(&self, id: u64) -> bool {
+        self.explain_expanded.contains(&id)
+    }
+    pub fn toggle_explain_node(&mut self, id: u64) {
+        if !self.explain_expanded.remove(&id) {
+            self.explain_expanded.insert(id);
+        }
+    }
+
+    /// Prepare an Explain action for the single statement under the cursor. Any
+    /// rerun supersedes the current generation, which fences an older plan.
+    pub fn prepare_explain(
+        &mut self,
+        context: &QueryContext,
+        sql: String,
+        analyze: bool,
+    ) -> PrepareExplain {
+        self.supersede();
+        self.clear_explain();
+        let generation = self.generation;
+        self.explain_generation = generation;
+        self.explain_analyze = analyze;
+        self.explain_visible = true;
+        self.explain_running = true;
+        let token = QueryExecutionToken::new();
+        self.explain_token = Some(token.clone());
+        self.active_access_mode = Some(context.access_mode);
+        PrepareExplain::Dispatch(ExplainExecutionRequest {
+            generation,
+            profile_id: context.profile_id.clone(),
+            database: context.database.clone(),
+            sql,
+            analyze,
+            token,
+        })
+    }
+
+    /// Accept a plan only while its generation is current and its token is not
+    /// cancelled. A rerun or a new Explain bumps the generation and fences it.
+    pub fn accept_explain_result(
+        &mut self,
+        generation: u64,
+        result: Result<ExplainPlan, ExplorerError>,
+    ) -> bool {
+        if generation != self.generation
+            || generation != self.explain_generation
+            || self
+                .explain_token
+                .as_ref()
+                .is_none_or(QueryExecutionToken::is_cancelled)
+        {
+            return false;
+        }
+        self.explain_token = None;
+        self.explain_running = false;
+        match result {
+            Ok(plan) => {
+                self.explain_error = None;
+                self.explain_plan = Some(plan.clone());
+                self.explain_expanded.clear();
+                if let Some(root) = &plan.root {
+                    self.explain_expanded.insert(root.id);
+                }
+            }
+            Err(error) => {
+                self.explain_plan = None;
+                self.explain_error = Some(query_error_message(
+                    error,
+                    self.active_access_mode,
+                    self.active_engine,
+                ));
+            }
+        }
+        true
+    }
+
+    fn clear_explain(&mut self) {
+        self.explain_plan = None;
+        self.explain_generation = 0;
+        self.explain_token = None;
+        self.explain_running = false;
+        self.explain_error = None;
+        self.explain_visible = false;
+        self.explain_expanded.clear();
     }
 
     pub fn prepare(
@@ -360,9 +567,13 @@ impl QueryConsoleController {
         if let Some(token) = &self.active_token {
             token.cancel();
         }
+        if let Some(token) = &self.explain_token {
+            token.cancel();
+        }
         self.active_token = None;
         self.generation = self.generation.wrapping_add(1);
         self.continuation_guard = None;
+        self.clear_explain();
         self.state = QueryConsoleState::Cancelled {
             generation: cancelled_generation,
         };
@@ -434,9 +645,14 @@ impl QueryConsoleController {
         if let Some(token) = &self.active_token {
             token.cancel();
         }
+        if let Some(token) = &self.explain_token {
+            token.cancel();
+        }
         self.active_token = None;
         self.generation = self.generation.wrapping_add(1);
         self.continuation_guard = None;
+        // A rerun invalidates any earlier plan; a new Explain rebuilds it.
+        self.clear_explain();
     }
 }
 
@@ -491,6 +707,27 @@ pub fn execute_request(
         statements_completed: count,
         continuation_guard,
     }))
+}
+
+/// Executes one Explain request on a worker. The result is a bounded typed plan
+/// (or `None` when cancelled); no grid page is produced or installed here.
+pub fn execute_explain_request(
+    api: &dyn QueryApi,
+    request: &ExplainExecutionRequest,
+) -> Result<Option<ExplainPlan>, ExplorerError> {
+    if request.token.is_cancelled() {
+        return Ok(None);
+    }
+    let plan = api.execute_explain(
+        request.profile_id.clone(),
+        request.database.clone(),
+        request.sql.clone(),
+        request.analyze,
+    )?;
+    if request.token.is_cancelled() {
+        return Ok(None);
+    }
+    Ok(Some(plan))
 }
 
 /// Keep UI errors independent of SQL/server detail. The FFI currently returns
@@ -904,5 +1141,189 @@ mod tests {
         controller.cancel();
         assert!(!controller.has_continuation());
         assert!(controller.prepare_load_more().is_none());
+    }
+
+    fn sample_plan(analyze: bool) -> ExplainPlan {
+        ExplainPlan {
+            root: Some(my_dbms_ffi::ExplainPlanNode {
+                id: 1,
+                operation: "QUERY BLOCK".into(),
+                detail: None,
+                estimated_cost: Some(2.4),
+                estimated_rows: Some(10.0),
+                actual_rows: analyze.then_some(12),
+                actual_time_ms: analyze.then_some(1.5),
+                children: vec![my_dbms_ffi::ExplainPlanNode {
+                    id: 2,
+                    operation: "TABLE".into(),
+                    detail: Some("customers".into()),
+                    ..Default::default()
+                }],
+            }),
+            node_count: 2,
+            truncated: false,
+            analyze,
+        }
+    }
+
+    struct ExplainApi {
+        calls: Mutex<Vec<(String, bool)>>,
+        fail: bool,
+    }
+    impl QueryApi for ExplainApi {
+        fn execute_query(
+            &self,
+            _: String,
+            _: String,
+            _: QueryInput,
+        ) -> Result<TablePageRecord, ExplorerError> {
+            panic!("explain path must not call execute_query")
+        }
+        fn execute_explain(
+            &self,
+            _: String,
+            _: String,
+            sql: String,
+            analyze: bool,
+        ) -> Result<ExplainPlan, ExplorerError> {
+            self.calls.lock().unwrap().push((sql, analyze));
+            if self.fail {
+                Err(ExplorerError::InvalidQuery)
+            } else {
+                Ok(sample_plan(analyze))
+            }
+        }
+        fn complete_sql(
+            &self,
+            _: String,
+            _: String,
+            _: String,
+            _: u64,
+            _: Option<String>,
+        ) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn explain_target_requires_exactly_one_statement() {
+        assert_eq!(
+            explain_target("SELECT 1; SELECT 2", 0, StatementSelection::All),
+            None
+        );
+        assert_eq!(
+            explain_target("SELECT 1", 0, StatementSelection::All).as_deref(),
+            Some("SELECT 1")
+        );
+    }
+
+    #[test]
+    fn prepare_explain_dispatches_with_analyze_flag_and_installs_plan() {
+        let mut controller = QueryConsoleController::new();
+        let request = match controller.prepare_explain(
+            &context(ProfileAccessMode::ReadOnly),
+            "SELECT * FROM customers".into(),
+            true,
+        ) {
+            PrepareExplain::Dispatch(r) => r,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert!(request.analyze);
+        let api = ExplainApi {
+            calls: Mutex::new(vec![]),
+            fail: false,
+        };
+        let plan = execute_explain_request(&api, &request).unwrap().unwrap();
+        assert!(plan.analyze);
+        assert!(controller.accept_explain_result(request.generation, Ok(plan)));
+        assert_eq!(controller.explain_plan().unwrap().node_count, 2);
+        assert!(controller.explain_visible());
+        assert!(controller.explain_expanded(1));
+        assert_eq!(
+            *api.calls.lock().unwrap(),
+            vec![("SELECT * FROM customers".into(), true)]
+        );
+    }
+
+    #[test]
+    fn a_rerun_or_new_explain_fences_the_previous_plan() {
+        let mut controller = QueryConsoleController::new();
+        let first = match controller.prepare_explain(
+            &context(ProfileAccessMode::ReadWrite),
+            "SELECT 1".into(),
+            false,
+        ) {
+            PrepareExplain::Dispatch(r) => r,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let api = ExplainApi {
+            calls: Mutex::new(vec![]),
+            fail: false,
+        };
+        let plan = execute_explain_request(&api, &first).unwrap().unwrap();
+        assert!(controller.accept_explain_result(first.generation, Ok(plan)));
+
+        // A normal rerun supersedes the generation and clears the plan.
+        let request = match controller.prepare(
+            &context(ProfileAccessMode::ReadWrite),
+            "SELECT 2",
+            0,
+            StatementSelection::Current,
+            25,
+        ) {
+            PrepareQuery::Dispatch(r) => r,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert!(controller.explain_plan().is_none());
+        assert!(!controller.explain_visible());
+        assert!(!controller.accept_explain_result(first.generation, Ok(sample_plan(false))));
+        assert_eq!(request.statements, vec!["SELECT 2".to_string()]);
+
+        // An in-flight Explain is cancelled by a rerun, so its worker result is
+        // never produced even if the host raced to call the API.
+        let in_flight = match controller.prepare_explain(
+            &context(ProfileAccessMode::ReadWrite),
+            "SELECT 3".into(),
+            false,
+        ) {
+            PrepareExplain::Dispatch(r) => r,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let _rerun = match controller.prepare(
+            &context(ProfileAccessMode::ReadWrite),
+            "SELECT 4",
+            0,
+            StatementSelection::Current,
+            25,
+        ) {
+            PrepareQuery::Dispatch(r) => r,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert!(execute_explain_request(&api, &in_flight).unwrap().is_none());
+    }
+
+    #[test]
+    fn stale_explain_result_is_ignored_and_errors_are_redacted() {
+        let mut controller = QueryConsoleController::new();
+        let request = match controller.prepare_explain(
+            &context(ProfileAccessMode::ReadWrite),
+            "UPDATE t SET x = 1".into(),
+            true,
+        ) {
+            PrepareExplain::Dispatch(r) => r,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let api = ExplainApi {
+            calls: Mutex::new(vec![]),
+            fail: true,
+        };
+        assert!(execute_explain_request(&api, &request).is_err());
+        assert!(
+            controller.accept_explain_result(request.generation, Err(ExplorerError::InvalidQuery))
+        );
+        assert!(controller.explain_plan().is_none());
+        assert!(controller.explain_error().is_some());
+        assert!(!controller
+            .accept_explain_result(request.generation.wrapping_sub(1), Ok(sample_plan(true))));
     }
 }

@@ -1,7 +1,7 @@
 //! Mounts typed grid cell intents onto the existing Browse and SQL workspaces.
 use super::*;
 use crate::cell_editor::{CellEditorController, CellReadResult};
-use crate::grid::cell_menu::{CellMenuIntent as Intent, CellTarget, CellValue};
+use crate::grid::cell_menu::{CellMenuIntent as Intent, CellTarget, CellValue, RelatedTable};
 use crate::grid::GridStateAccess;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -70,6 +70,70 @@ fn canonical(value: &CellValue) -> cell_filter_actions::CanonicalCellValue {
         CellValue::Complete(v) => C::Complete(v.clone()),
         CellValue::Truncated => C::Truncated,
     }
+}
+
+/// Resolves one FK target for the current browse cell from the in-memory
+/// schema tier. This is the seam `GridStateAccess::related_table_for` delegates
+/// to; the default grid behavior stays unchanged for every other host.
+pub(super) fn related_table_for(state: &State, target: &CellTarget) -> Option<RelatedTable> {
+    if state.route == Route::Sql
+        || !matches!(target.value, CellValue::Complete(_) | CellValue::Truncated)
+    {
+        return None;
+    }
+    let (Some(profile), Some(database), Some(table), Some(engine)) = (
+        state.profile.clone(),
+        state.database.clone(),
+        state.table.clone(),
+        state.engine.clone(),
+    ) else {
+        return None;
+    };
+    if target.table_key != grid_table_key(&profile, &database, &table) {
+        return None;
+    }
+    let fk = engine.cached_foreign_key(&profile, &database, &table, &target.column_name)?;
+    Some(RelatedTable {
+        table: fk.referenced_table,
+        column: fk.referenced_column,
+    })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct RelatedRowJump {
+    pub table: String,
+    pub filter: TableFilterInput,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RelatedRowError {
+    NullValue,
+    TruncatedValue,
+}
+
+/// Builds the equality filter for a one-hop jump. The filter uses the engine's
+/// existing `TableFilterInput` shape, so it travels through the same validated
+/// server-side filter pushdown as a user-typed filter — never a new SQL path.
+pub(super) fn related_row_jump(
+    related: &RelatedTable,
+    value: &cell_filter_actions::CanonicalCellValue,
+) -> Result<RelatedRowJump, RelatedRowError> {
+    let value = match value {
+        cell_filter_actions::CanonicalCellValue::Complete(value) => value.clone(),
+        cell_filter_actions::CanonicalCellValue::Null => return Err(RelatedRowError::NullValue),
+        cell_filter_actions::CanonicalCellValue::Truncated => {
+            return Err(RelatedRowError::TruncatedValue);
+        }
+    };
+    Ok(RelatedRowJump {
+        table: related.table.clone(),
+        filter: TableFilterInput {
+            column: related.column.clone(),
+            operator: TableFilterOperator::Equal,
+            value: Some(value),
+            second_value: None,
+        },
+    })
 }
 
 fn resolve_truncated(
@@ -449,6 +513,56 @@ fn perform(
         Intent::Open => {
             state.error = Some("SQL result cells cannot be opened as editable table cells.".into())
         }
+        Intent::OpenRelatedRow if sql_route => {
+            state.error = Some("Foreign-key jumps cannot be applied to SQL result cells.".into());
+        }
+        Intent::OpenRelatedRow => {
+            let Some(related) = related_table_for(state, target) else {
+                state.error = Some("This column has no cached foreign-key target.".into());
+                return;
+            };
+            let jump = match related_row_jump(&related, &value) {
+                Ok(jump) => jump,
+                Err(RelatedRowError::NullValue) => {
+                    state.error = Some("A NULL value has no referenced row to open.".into());
+                    return;
+                }
+                Err(RelatedRowError::TruncatedValue) => {
+                    state.error = Some("Load the complete cell value before jumping.".into());
+                    return;
+                }
+            };
+            let same_table = state.table.as_deref() == Some(jump.table.as_str());
+            if same_table {
+                state.browse.filters = vec![jump.filter.clone()];
+                state.browse.filter_draft.clear();
+                state.browse.offset = 0;
+                state.filter_editor_key = None;
+                state
+                    .filter_value
+                    .replace_text(jump.filter.value.clone().unwrap_or_default());
+                state.filter_column = Some(jump.filter.column.clone());
+                let columns = state.grid.column_metadata();
+                state
+                    .filter_editor
+                    .restore(&columns, &state.browse.filters, &[]);
+            } else if let (Some(profile), Some(database)) =
+                (state.profile.clone(), state.database.clone())
+            {
+                let ui_key = tabs_host::contextual_ui_key(state, &profile, &database, &jump.table);
+                let mut destination = state.ui_sessions.get(&ui_key);
+                destination.filters = vec![jump.filter.clone()];
+                destination.filter_draft.clear();
+                destination.offset = 0;
+                state.ui_sessions.save(ui_key, destination);
+            }
+            // The normal table-switch path restores that table's UI session,
+            // including the equality filter injected above, and issues exactly
+            // one page request through the regular server-side filter path.
+            crate::choose_table(state, jump.table.clone(), false);
+            state.status = format!("Opened referenced rows in {}", jump.table);
+            state.error = None;
+        }
         Intent::DeleteRow(_) => {
             state.error = Some("Row deletion must be requested before value resolution.".into())
         }
@@ -597,6 +711,54 @@ mod tests {
         request: cell_editor::CellReadRequest,
     ) -> CellReadResult {
         CellEditorController::run_read(&FakeApi(api_result), request)
+    }
+
+    #[test]
+    fn related_row_jump_builds_one_equality_filter_on_the_referenced_column() {
+        let related = RelatedTable {
+            table: "customers".into(),
+            column: "id".into(),
+        };
+        let jump = related_row_jump(
+            &related,
+            &cell_filter_actions::CanonicalCellValue::Complete("42".into()),
+        )
+        .expect("complete value produces a jump");
+        assert_eq!(jump.table, "customers");
+        assert_eq!(jump.filter.column, "id");
+        assert_eq!(jump.filter.operator, TableFilterOperator::Equal);
+        assert_eq!(jump.filter.value.as_deref(), Some("42"));
+        assert_eq!(jump.filter.second_value, None);
+    }
+
+    #[test]
+    fn related_row_jump_rejects_null_and_truncated_values() {
+        let related = RelatedTable {
+            table: "customers".into(),
+            column: "id".into(),
+        };
+        assert_eq!(
+            related_row_jump(&related, &cell_filter_actions::CanonicalCellValue::Null),
+            Err(RelatedRowError::NullValue)
+        );
+        assert_eq!(
+            related_row_jump(
+                &related,
+                &cell_filter_actions::CanonicalCellValue::Truncated
+            ),
+            Err(RelatedRowError::TruncatedValue)
+        );
+    }
+
+    #[test]
+    fn related_table_for_is_absent_without_an_engine_or_fk_metadata() {
+        let mut state = fixture();
+        let target = menu_target(&state.grid, 0, 0);
+        assert!(related_table_for(&state, &target).is_none());
+        state.engine = None;
+        assert!(related_table_for(&state, &target).is_none());
+        state.route = Route::Sql;
+        assert!(related_table_for(&state, &target).is_none());
     }
 
     #[test]

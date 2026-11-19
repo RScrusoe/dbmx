@@ -32,6 +32,11 @@ unicode-segmentation = "1.13.3"
 jiff = "=0.2.40"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Same versions already pinned in Cargo.lock (used by Rune's own pasteboard
+# writer): no new crate or version, only a direct path to multi-type writes.
+objc2 = "0.5.2"
+objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem"] }
+objc2-foundation = { version = "0.2.2", default-features = false, features = ["std", "NSArray", "NSString"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFPreferences", "CFPropertyList", "CFString"] }
 
 [dev-dependencies]

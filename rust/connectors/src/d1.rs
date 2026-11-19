@@ -2289,7 +2289,9 @@ mod tests {
         // by semicolons, because D1 executes a batch as one transaction.
         let captured = read_capture(&capture);
         assert!(
-            captured.contains("DELETE FROM \"shops\" WHERE \"id\" = '1'; DELETE FROM \"shops\" WHERE \"id\" = '2'"),
+            captured.contains(
+                "DELETE FROM \"shops\" WHERE \"id\" = '1'; DELETE FROM \"shops\" WHERE \"id\" = '2'"
+            ),
             "{captured}"
         );
         fs::remove_dir_all(&root).expect("remove scratch dir");

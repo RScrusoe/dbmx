@@ -3652,7 +3652,10 @@ version = "0.1.0"
 dependencies = [
  "jiff",
  "my-dbms-ffi",
+ "objc2 0.5.3",
+ "objc2-app-kit 0.2.2",
  "objc2-core-foundation",
+ "objc2-foundation 0.2.2",
  "plist",
  "png 0.18.1",
  "rune",

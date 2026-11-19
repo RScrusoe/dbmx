@@ -23,9 +23,10 @@ use my_dbms_connectors::{
         DiagnosticSnapshot as ConnectorDiagnosticSnapshot,
         DiagnosticStats as ConnectorDiagnosticStats, DiagnosticsRecorder,
     },
-    preview_cell_update_sql, preview_row_delete_sql, render_page_sql, ColumnDescription,
-    ConnectorError, DatabaseExplorer, MySqlExplorer, TableCellValue, TableIndexDescription,
-    TableOverview, TablePage, TableStats, MAX_LIST_RESULTS, MAX_QUERY_CONTINUATION_ROWS,
+    foreign_key_target as connector_foreign_key_target, preview_cell_update_sql,
+    preview_row_delete_sql, render_page_sql, ColumnDescription, ConnectorError, DatabaseExplorer,
+    ForeignKeyDescription, MySqlExplorer, TableCellValue, TableIndexDescription, TableOverview,
+    TablePage, TableStats, MAX_LIST_RESULTS, MAX_QUERY_CONTINUATION_ROWS,
 };
 use my_dbms_domain::{
     AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, ConnectionEngine,
@@ -44,9 +45,13 @@ use tracing_subscriber::{
     layer::{Layer, SubscriberExt},
 };
 
+mod explain;
+mod foreign_key_queries;
 mod profile_explorer;
 mod query_continuation;
 
+pub use explain::{build_explain_sql, plan_from_page};
+pub use my_dbms_connectors::{query_is_read_only, ExplainPlan, ExplainPlanNode, MAX_EXPLAIN_NODES};
 pub use query_continuation::{
     QueryContinuationGuard, QueryContinuationStart, QueryContinuationStore,
 };
@@ -894,6 +899,10 @@ struct SchemaMemo {
     entry_versions: HashMap<SchemaMemoKey, i64>,
     primary_keys: HashMap<SchemaMemoKey, Arc<Vec<String>>>,
     primary_key_versions: HashMap<SchemaMemoKey, i64>,
+    /// Single-column foreign keys, fetched once per table and kept only in
+    /// process memory. Never written to the durable schema cache.
+    foreign_keys: HashMap<SchemaMemoKey, Arc<Vec<ForeignKeyDescription>>>,
+    foreign_key_versions: HashMap<SchemaMemoKey, i64>,
     usage: HashMap<SchemaMemoKey, u64>,
     usage_counter: u64,
 }
@@ -913,8 +922,15 @@ impl SchemaMemo {
             .retain(|key, _| self.primary_key_versions.get(key) == Some(&current));
         self.primary_key_versions
             .retain(|_, version| *version == current);
-        self.usage
-            .retain(|key, _| self.entries.contains_key(key) || self.primary_keys.contains_key(key));
+        self.foreign_keys
+            .retain(|key, _| self.foreign_key_versions.get(key) == Some(&current));
+        self.foreign_key_versions
+            .retain(|_, version| *version == current);
+        self.usage.retain(|key, _| {
+            self.entries.contains_key(key)
+                || self.primary_keys.contains_key(key)
+                || self.foreign_keys.contains_key(key)
+        });
         self.data_version = current;
         true
     }
@@ -924,17 +940,22 @@ impl SchemaMemo {
         self.usage.insert(key.clone(), self.usage_counter);
     }
 
-    /// Evicts the single least-recently-used entry when the combined column and
-    /// primary-key memo has reached its cap, instead of discarding everything.
+    /// Evicts the single least-recently-used entry when the combined column,
+    /// primary-key and foreign-key memo has reached its cap, instead of
+    /// discarding everything.
     fn evict_if_full(&mut self) -> bool {
-        if self.entries.len() + self.primary_keys.len() < SCHEMA_MEMO_MAX_ENTRIES {
+        if self.entries.len() + self.primary_keys.len() + self.foreign_keys.len()
+            < SCHEMA_MEMO_MAX_ENTRIES
+        {
             return false;
         }
         let Some(victim) = self
             .usage
             .iter()
             .filter(|(key, _)| {
-                self.entries.contains_key(*key) || self.primary_keys.contains_key(*key)
+                self.entries.contains_key(*key)
+                    || self.primary_keys.contains_key(*key)
+                    || self.foreign_keys.contains_key(*key)
             })
             .min_by_key(|(_, counter)| **counter)
             .map(|(key, _)| (*key).clone())
@@ -974,11 +995,30 @@ impl SchemaMemo {
         evicted
     }
 
+    fn insert_foreign_keys(
+        &mut self,
+        key: SchemaMemoKey,
+        value: Arc<Vec<ForeignKeyDescription>>,
+        version: i64,
+    ) -> bool {
+        let evicted = if self.foreign_keys.contains_key(&key) {
+            false
+        } else {
+            self.evict_if_full()
+        };
+        self.foreign_key_versions.insert(key.clone(), version);
+        self.foreign_keys.insert(key.clone(), value);
+        self.touch(&key);
+        evicted
+    }
+
     fn remove(&mut self, key: &SchemaMemoKey) {
         self.entries.remove(key);
         self.entry_versions.remove(key);
         self.primary_keys.remove(key);
         self.primary_key_versions.remove(key);
+        self.foreign_keys.remove(key);
+        self.foreign_key_versions.remove(key);
         self.usage.remove(key);
     }
 
@@ -991,6 +1031,10 @@ impl SchemaMemo {
             .retain(|(profile, _, _), _| profile != profile_id);
         self.primary_key_versions
             .retain(|(profile, _, _), _| profile != profile_id);
+        self.foreign_keys
+            .retain(|(profile, _, _), _| profile != profile_id);
+        self.foreign_key_versions
+            .retain(|(profile, _, _), _| profile != profile_id);
         self.usage
             .retain(|(profile, _, _), _| profile != profile_id);
     }
@@ -1001,6 +1045,8 @@ impl SchemaMemo {
         self.entry_versions.retain(|key, _| !matches(key));
         self.primary_keys.retain(|key, _| !matches(key));
         self.primary_key_versions.retain(|key, _| !matches(key));
+        self.foreign_keys.retain(|key, _| !matches(key));
+        self.foreign_key_versions.retain(|key, _| !matches(key));
         self.usage.retain(|key, _| !matches(key));
     }
 }
@@ -3196,6 +3242,37 @@ impl ExplorerEngine {
             .fetch_more(continuation_id, loaded_rows)
             .ok_or(ExplorerError::InvalidQuery)
     }
+
+    /// Explain one already-validated statement into a bounded typed plan tree.
+    ///
+    /// This is Rust-only (outside the `#[uniffi::export] impl`); the Swift ABI is
+    /// untouched. The prefix, validation, access-mode policy, and bounded query
+    /// path are the exact same connector path as `execute_query`. A request for
+    /// ANALYZE on a statement the policy does not classify as a read is refused
+    /// before any database work, regardless of the profile's access mode.
+    pub fn execute_explain(
+        &self,
+        profile_id: String,
+        database: String,
+        sql: String,
+        analyze: bool,
+    ) -> Result<ExplainPlan, ExplorerError> {
+        validate_profile_id(&profile_id)?;
+        let prefixed =
+            build_explain_sql(&sql, analyze).map_err(|()| ExplorerError::InvalidQuery)?;
+        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+        let request = QueryRequest {
+            sql: prefixed,
+            row_limit: 1,
+        };
+        let page = self.runtime.block_on(async {
+            explorer
+                .execute_query(&database, &request)
+                .await
+                .map_err(|error| map_query_error(&error))
+        })?;
+        explain::plan_from_page(&page, analyze)
+    }
 }
 
 impl ExplorerEngine {
@@ -3637,6 +3714,69 @@ impl ExplorerEngine {
             );
         }
         Ok(())
+    }
+
+    /// Rust-only read of one table's foreign-key metadata from the in-memory
+    /// schema tier. Never exported to `UniFFI` so existing Swift signatures stay
+    /// untouched. Returns `None` when the column has no unambiguous FK or the
+    /// metadata has not been fetched for this table yet.
+    pub fn cached_foreign_key(
+        &self,
+        profile_id: &str,
+        database: &str,
+        table: &str,
+        column: &str,
+    ) -> Option<ForeignKeyDescription> {
+        let key = (profile_id.to_owned(), database.to_owned(), table.to_owned());
+        let keys = {
+            let mut memo = self.schema_memo.lock().ok()?;
+            self.refresh_schema_memo_epoch(&mut memo).ok()?;
+            memo.foreign_keys.get(&key).cloned()
+        }?;
+        connector_foreign_key_target(&keys, column).cloned()
+    }
+
+    /// Rust-only population of the in-memory foreign-key tier. A table is
+    /// fetched at most once per store epoch; nothing is written to durable
+    /// state. Callers must invoke this on the worker thread before a synchronous
+    /// UI menu build needs [`Self::cached_foreign_key`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an explorer error when the profile is invalid, no pool can be
+    /// opened, or the metadata query fails. Browse callers treat this as
+    /// best-effort and leave the menu action unavailable on failure.
+    pub fn ensure_foreign_keys(
+        &self,
+        profile_id: &str,
+        database: &str,
+        table: &str,
+    ) -> Result<Vec<ForeignKeyDescription>, ExplorerError> {
+        let key = (profile_id.to_owned(), database.to_owned(), table.to_owned());
+        if let Some(cached) = {
+            let mut memo = self
+                .schema_memo
+                .lock()
+                .map_err(|_| ExplorerError::Initialization)?;
+            self.refresh_schema_memo_epoch(&mut memo)?;
+            memo.foreign_keys.get(&key).cloned()
+        } {
+            return Ok((*cached).clone());
+        }
+        let (explorer, _, _) = self.explorer_for_profile(profile_id)?;
+        let fetched = self
+            .runtime
+            .block_on(foreign_key_queries::fetch_foreign_keys(
+                &explorer, database, table,
+            ))
+            .map_err(|error| map_connector_error(&error))?;
+        let data_version = self.current_data_version()?;
+        let mut memo = self
+            .schema_memo
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?;
+        memo.insert_foreign_keys(key, Arc::new(fetched.clone()), data_version);
+        Ok(fetched)
     }
 
     /// Drops only memo entries stamped against a store version other than the
@@ -5761,14 +5901,14 @@ mod tests {
         validate_profile_id, validate_session_id, BrowsePageSize, BufferedUsageEvent,
         CachedDatabaseCatalog, CachedTableCatalog, CellReadInput, CellUpdateInput, ColumnChunk,
         ColumnDescription, ColumnKind, ConnectionProfileInput, ConnectorError, EngineHealth,
-        EngineHealthError, EngineStatus, ExplorerEngine, ExplorerError, PoolMemo,
-        PrimaryKeyValueInput, ProfileAccessMode, ProfileEngine, ProfileTarget, ProfileTlsMode,
-        QueryInput, RecentQuickConnectRecord, RecentVisitedTableRecord, RowDeleteInput,
-        RowDeleteRowInput, TableBrowseInput, TableBrowsePreferenceRecord, TableColumnRecord,
-        TableFilterInput, TableFilterOperator, TablePageRecord, TableSessionCache, TableSessionKey,
-        TableSortDirection, TableSortInput, UsageEventKind, MAX_APP_SETTING_KEY_BYTES,
-        MAX_APP_SETTING_VALUE_BYTES, MAX_USAGE_BUFFER_EVENTS, SCHEMA_MEMO_MAX_ENTRIES,
-        TABLE_CATALOG_MEMO_MAX_ENTRIES, TABLE_SESSION_CACHE_MAX_BYTES,
+        EngineHealthError, EngineStatus, ExplorerEngine, ExplorerError, ForeignKeyDescription,
+        PoolMemo, PrimaryKeyValueInput, ProfileAccessMode, ProfileEngine, ProfileTarget,
+        ProfileTlsMode, QueryInput, RecentQuickConnectRecord, RecentVisitedTableRecord,
+        RowDeleteInput, RowDeleteRowInput, TableBrowseInput, TableBrowsePreferenceRecord,
+        TableColumnRecord, TableFilterInput, TableFilterOperator, TablePageRecord,
+        TableSessionCache, TableSessionKey, TableSortDirection, TableSortInput, UsageEventKind,
+        MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES, MAX_USAGE_BUFFER_EVENTS,
+        SCHEMA_MEMO_MAX_ENTRIES, TABLE_CATALOG_MEMO_MAX_ENTRIES, TABLE_SESSION_CACHE_MAX_BYTES,
     };
     use my_dbms_persistence::{CachedTableSchema, ConnectionProfileId, UsageEvent};
     use std::sync::{atomic::Ordering, Arc};
@@ -7120,6 +7260,101 @@ mod tests {
                 .expect("post-invalidation read should succeed"),
             None
         );
+    }
+
+    #[test]
+    fn foreign_key_memo_serves_cached_targets_and_drops_unknown_columns() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let profile = engine.save_profile(input("")).expect("profile saves");
+        let key = (
+            profile.id.clone(),
+            "tenant_a".to_owned(),
+            "orders".to_owned(),
+        );
+        let keys = vec![ForeignKeyDescription {
+            column: "customer_id".to_owned(),
+            referenced_table: "customers".to_owned(),
+            referenced_column: "id".to_owned(),
+        }];
+        let version = engine.current_data_version().expect("data version");
+        engine.schema_memo.lock().unwrap().insert_foreign_keys(
+            key,
+            Arc::new(keys.clone()),
+            version,
+        );
+
+        let found = engine
+            .cached_foreign_key(&profile.id, "tenant_a", "orders", "customer_id")
+            .expect("cached FK target");
+        assert_eq!(found.referenced_table, "customers");
+        assert_eq!(found.referenced_column, "id");
+        assert!(engine
+            .cached_foreign_key(&profile.id, "tenant_a", "orders", "notes")
+            .is_none());
+        assert!(engine
+            .cached_foreign_key(&profile.id, "tenant_a", "other", "customer_id")
+            .is_none());
+        assert!(engine
+            .cached_foreign_key("other-profile", "tenant_a", "orders", "customer_id")
+            .is_none());
+    }
+
+    #[test]
+    fn foreign_key_memo_invalidates_with_the_schema_tier() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let state_path = directory.path().join("state.sqlite");
+        let path_string = state_path.to_string_lossy().into_owned();
+        let engine1 = ExplorerEngine::open(path_string.clone()).expect("first engine opens");
+        let engine2 = ExplorerEngine::open(path_string).expect("second engine opens");
+        let profile = engine1.save_profile(input("")).expect("profile saves");
+        let key = (
+            profile.id.clone(),
+            "tenant_a".to_owned(),
+            "orders".to_owned(),
+        );
+        let version = engine1.current_data_version().expect("data version");
+        engine1.schema_memo.lock().unwrap().insert_foreign_keys(
+            key.clone(),
+            Arc::new(vec![ForeignKeyDescription {
+                column: "customer_id".to_owned(),
+                referenced_table: "customers".to_owned(),
+                referenced_column: "id".to_owned(),
+            }]),
+            version,
+        );
+        assert!(engine1
+            .cached_foreign_key(&profile.id, "tenant_a", "orders", "customer_id")
+            .is_some());
+
+        let columns = fixture_columns();
+        engine2
+            .write_cached_schema(&profile.id, "tenant_a", "orders", &columns, None, &[])
+            .expect("second engine writes schema");
+        assert!(
+            engine1
+                .cached_foreign_key(&profile.id, "tenant_a", "orders", "customer_id")
+                .is_none(),
+            "external write must drop stale FK metadata"
+        );
+
+        engine1
+            .schema_memo
+            .lock()
+            .unwrap()
+            .retain_profile(&profile.id);
+        engine1
+            .schema_memo
+            .lock()
+            .unwrap()
+            .retain_database(&profile.id, "tenant_a");
     }
 
     #[test]

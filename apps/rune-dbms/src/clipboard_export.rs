@@ -370,6 +370,80 @@ pub fn export_tsv(
     Ok(out)
 }
 
+/// Serialize selected rows/columns as an HTML `<table>` for spreadsheet pastes.
+///
+/// Mirrors [`export_csv`] layout: header row in `<th>` cells, followed by the
+/// selected rows in `<td>` cells, NULL as an empty cell, and the same scope and
+/// ordering rules. The markup is a compact fragment with no insignificant
+/// whitespace, and every value is HTML-entity escaped.
+pub fn export_html(
+    headers: &[String],
+    rows: &[Vec<Cell>],
+    selected_rows: &[usize],
+    selected_columns: Option<&[usize]>,
+) -> Result<String, ExportError> {
+    if headers.is_empty() || rows.iter().any(|r| r.len() != headers.len()) {
+        return Err(ExportError::InvalidSnapshot);
+    }
+    let mut resolved_rows: Vec<usize> = selected_rows
+        .iter()
+        .copied()
+        .filter(|&i| i < rows.len())
+        .collect();
+    resolved_rows.sort_unstable();
+    resolved_rows.dedup();
+    let mut resolved_cols: Vec<usize> = match selected_columns {
+        None => (0..headers.len()).collect(),
+        Some(cols) => cols
+            .iter()
+            .copied()
+            .filter(|&c| c < headers.len())
+            .collect(),
+    };
+    resolved_cols.sort_unstable();
+    resolved_cols.dedup();
+    if resolved_rows.is_empty() || resolved_cols.is_empty() {
+        return Ok(String::new());
+    }
+
+    let mut out = String::from("<table>");
+    out.push_str("<tr>");
+    for &c in &resolved_cols {
+        write_html_cell(&mut out, "th", Some(&headers[c]));
+    }
+    out.push_str("</tr>");
+    for &ri in &resolved_rows {
+        out.push_str("<tr>");
+        for &c in &resolved_cols {
+            write_html_cell(&mut out, "td", rows[ri][c].as_ref());
+        }
+        out.push_str("</tr>");
+    }
+    out.push_str("</table>");
+    Ok(out)
+}
+
+fn write_html_cell(out: &mut String, tag: &str, value: Option<&String>) {
+    out.push('<');
+    out.push_str(tag);
+    out.push('>');
+    if let Some(v) = value {
+        for ch in v.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&#39;"),
+                c => out.push(c),
+            }
+        }
+    }
+    out.push_str("</");
+    out.push_str(tag);
+    out.push('>');
+}
+
 /// Serialize selected rows/columns as CSV, matching `TableGridClipboard.csv` in
 /// `Sources/DBMSUI/FixtureTableView.swift`: header + rows in table order, CRLF
 /// line endings with a trailing CRLF, NULL cells become empty fields, and RFC-4180
@@ -771,6 +845,57 @@ mod tests {
         assert_eq!(
             out,
             "id\tname\tnote\r\n\"a\tb\"\t\"line1\nline2\"\t\"q\"\"q\"\r\n"
+        );
+    }
+
+    #[test]
+    fn html_basic() {
+        let out = export_html(&h(), &rows(), &[0, 1], None).unwrap();
+        assert_eq!(
+            out,
+            "<table><tr><th>id</th><th>name</th><th>note</th></tr>\
+             <tr><td>7</td><td>Ada</td><td>first</td></tr>\
+             <tr><td>8</td><td>Grace</td><td>second</td></tr></table>"
+        );
+    }
+
+    #[test]
+    fn html_escapes_entities_and_keeps_unicode() {
+        let r = vec![vec![
+            Some("A & B <x> \"q\" 's' 日本語 😊".into()),
+            None,
+            None,
+        ]];
+        let out = export_html(&h(), &r, &[0], None).unwrap();
+        assert_eq!(
+            out,
+            "<table><tr><th>id</th><th>name</th><th>note</th></tr>\
+             <tr><td>A &amp; B &lt;x&gt; &quot;q&quot; &#39;s&#39; 日本語 😊</td><td></td><td></td></tr></table>"
+        );
+    }
+
+    #[test]
+    fn html_null_is_empty_and_scope_selects_columns() {
+        let r = vec![vec![Some("1".into()), None, Some("x".into())]];
+        let out = export_html(&h(), &r, &[0], Some(&[0, 2])).unwrap();
+        assert_eq!(
+            out,
+            "<table><tr><th>id</th><th>note</th></tr><tr><td>1</td><td>x</td></tr></table>"
+        );
+        let all = export_html(&h(), &r, &[0], None).unwrap();
+        assert!(
+            all.contains("<td></td>"),
+            "NULL must be an empty cell: {all}"
+        );
+    }
+
+    #[test]
+    fn html_empty_selection_and_bad_snapshot() {
+        assert_eq!(export_html(&h(), &rows(), &[], None).unwrap(), "");
+        assert_eq!(export_html(&h(), &rows(), &[0], Some(&[])).unwrap(), "");
+        assert_eq!(
+            export_html(&h(), &[vec![Some("1".into())]], &[0], None).unwrap_err(),
+            ExportError::InvalidSnapshot
         );
     }
 
