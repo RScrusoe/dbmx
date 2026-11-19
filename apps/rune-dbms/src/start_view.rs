@@ -55,7 +55,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                         text(profile.name.clone())
                             .font(k.ty.small)
                             .color(k.c.text_muted)
-                            .truncate()
+                            .truncate_fade()
                             .max_w(150.0),
                     )
                     .child(
@@ -98,7 +98,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .level(1)
                     .font(k.ty.ui_medium)
                     .color(k.c.text_base)
-                    .truncate()
+                    .truncate_fade()
                     .max_w(180.0)
                     .help(table_help)
                     .key("browse-table-heading"),
@@ -1847,6 +1847,55 @@ mod table_sidebar_tests {
         let separator = rect_for(&runtime, "table-section-separator");
         let other = rect_for(&runtime, "table-section-all");
         assert!(recent[1] < separator[1] && separator[1] + separator[3] <= other[1]);
+    }
+
+    #[test]
+    fn faded_breadcrumb_stays_bounded_and_keeps_full_text_at_both_sizes() {
+        let long_name = "tenant_with_an_extremely_long_name_that_must_truncate_safely";
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut state = State::default();
+            state.profiles = vec![my_dbms_ffi::ConnectionProfileRecord {
+                id: "p".into(),
+                name: long_name.into(),
+                host: "db.invalid".into(),
+                port: 3306,
+                username: "test".into(),
+                access_mode: my_dbms_ffi::ProfileAccessMode::ReadOnly,
+                tls_mode: my_dbms_ffi::ProfileTlsMode::Required,
+                default_database: None,
+                folder: None,
+                engine: my_dbms_ffi::ProfileEngine::MySql,
+                d1_account_id: None,
+            }];
+            state.profile = Some("p".into());
+            state.database = Some("tenant".into());
+            state.table = Some(long_name.into());
+            let mut rt = Runtime::new(state, crate::view, size, Env::new(true, 1.0));
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let heading = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("browse-table-heading"))
+                .unwrap();
+            assert_eq!(heading.text.as_deref(), Some(long_name));
+            assert!(
+                heading.rect[2] <= 180.0 + 0.1,
+                "faded table heading escaped max width: {:?}",
+                heading.rect
+            );
+            let connection = elements
+                .iter()
+                .find(|e| {
+                    e.text.as_deref() == Some(long_name)
+                        && e.path.contains("start-context-controls")
+                })
+                .expect("faded breadcrumb keeps the full connection name");
+            assert!(
+                connection.rect[2] <= 150.0 + 0.1,
+                "faded connection name escaped max width: {:?}",
+                connection.rect
+            );
+        }
     }
 
     #[test]

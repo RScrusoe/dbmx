@@ -101,6 +101,23 @@ fn idle_prompt(model: &QueryConsoleModel, running: bool) -> bool {
     !running && model.error.is_none() && model.message == IDLE_PROMPT
 }
 
+/// Small renderer-owned activity indicator mounted beside an existing loading
+/// label. The label remains the source of truth; this only shows while a
+/// user-triggered operation is in flight. Under Reduce Motion a static ring is
+/// rendered instead, with no loop registered on the animation clock.
+pub(crate) fn activity_spinner(kit: &Kit, reduced: bool, key: &str) -> El {
+    if reduced {
+        el().key(format!("{key}-static"))
+            .role("progressbar")
+            .label("Loading")
+            .size(12.0, 12.0)
+            .radius(6.0)
+            .border(1.5, kit.c.icon_muted)
+    } else {
+        rune_kit::Loader::new().size(12.0).build(kit).key(key)
+    }
+}
+
 /// State a host embeds in its Rune application state. Keep this value alive
 /// while switching destinations to preserve the user's draft and caret.
 pub struct QueryConsoleModel {
@@ -492,21 +509,25 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                     .color(t.text_muted),
             )
     } else {
-        row()
-            .w_full()
-            .center_y()
-            .gap(8.0)
-            .child(
-                text(if running {
-                    "◌"
-                } else if model.error.is_some() {
-                    "!"
-                } else {
-                    "●"
-                })
-                .font(TextStyle::new(12.0, 650.0))
-                .color(if running { t.text_accent } else { status_color }),
-            )
+        let mut status_row = row().w_full().center_y().gap(8.0).child(
+            text(if running {
+                "◌"
+            } else if model.error.is_some() {
+                "!"
+            } else {
+                "●"
+            })
+            .font(TextStyle::new(12.0, 650.0))
+            .color(if running { t.text_accent } else { status_color }),
+        );
+        if running {
+            status_row = status_row.child(activity_spinner(
+                kit,
+                cx.is_reduced_motion(),
+                "query-running-spinner",
+            ));
+        }
+        status_row
             .child(
                 text(model.error.as_deref().unwrap_or(&model.message))
                     .font(TextStyle::new(12.0, 430.0))
@@ -3142,5 +3163,103 @@ mod tests {
             host.model.message,
             "Stop requested; an active database call may finish in the background."
         );
+    }
+
+    fn running_query_host() -> QueryRunHost {
+        let mut host = QueryRunHost {
+            context: Some(selection_context()),
+            ..QueryRunHost::default()
+        };
+        host.model.editor = TextEdit::new("SELECT 1");
+        run(&mut host, StatementSelection::Current);
+        host
+    }
+
+    fn query_console_runtime(
+        host: QueryRunHost,
+        size: (f32, f32),
+        reduced: bool,
+    ) -> Runtime<QueryRunHost> {
+        let mut runtime = Runtime::new(
+            host,
+            |state, cx| {
+                let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+                view(state, cx, &kit)
+            },
+            size,
+            Env::new(true, 1.0),
+        );
+        if reduced {
+            runtime.set_system_reduced_motion(true);
+        }
+        runtime.frame(0.0);
+        runtime
+    }
+
+    fn mounted_keys<H: 'static>(runtime: &Runtime<H>) -> Vec<String> {
+        runtime
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.key)
+            .collect()
+    }
+
+    #[test]
+    fn running_query_mounts_a_spinner_beside_the_unchanged_loading_text() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let runtime = query_console_runtime(running_query_host(), size, false);
+            assert!(
+                mounted_keys(&runtime)
+                    .iter()
+                    .any(|key| key == "query-running-spinner"),
+                "spinner mounted at {size:?}"
+            );
+            let visible = runtime
+                .elements()
+                .iter()
+                .filter_map(|element| element.text.as_deref())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(visible.contains("Running query…"));
+        }
+    }
+
+    #[test]
+    fn query_spinner_is_removed_on_completion_and_on_failure() {
+        let mut completed = running_query_host();
+        let generation = completed.dispatched[0].generation;
+        query_completed(
+            &mut completed,
+            generation,
+            Ok(QueryRunResult {
+                page: result_page(1, false),
+                statements_completed: 1,
+                continuation_guard: None,
+            }),
+        );
+        let runtime = query_console_runtime(completed, (900.0, 620.0), false);
+        assert!(!mounted_keys(&runtime)
+            .iter()
+            .any(|key| key.starts_with("query-running-spinner")));
+
+        let mut failed = running_query_host();
+        let generation = failed.dispatched[0].generation;
+        query_completed(
+            &mut failed,
+            generation,
+            Err(my_dbms_ffi::ExplorerError::InvalidQuery),
+        );
+        let runtime = query_console_runtime(failed, (1280.0, 800.0), false);
+        assert!(!mounted_keys(&runtime)
+            .iter()
+            .any(|key| key.starts_with("query-running-spinner")));
+    }
+
+    #[test]
+    fn reduced_motion_query_spinner_is_static_without_an_animated_loop() {
+        let runtime = query_console_runtime(running_query_host(), (900.0, 620.0), true);
+        let keys = mounted_keys(&runtime);
+        assert!(keys.iter().any(|key| key == "query-running-spinner-static"));
+        assert!(!keys.iter().any(|key| key == "query-running-spinner"));
     }
 }

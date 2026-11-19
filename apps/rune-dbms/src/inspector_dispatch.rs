@@ -1,9 +1,12 @@
 //! Selected-row full values are private to the inspector, never installed into
 //! the immutable browse page. The poll hook reconciles every ownership change.
 use crate::*;
+use grid::inspector::json::{build_json_tree_model, JsonTreeNode};
 use grid::inspector::value_host::{
     self, InspectorValueCancellation, InspectorValueCompletion, InspectorValueContext,
 };
+use rune_kit::TreeModel;
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct HostState {
@@ -11,6 +14,59 @@ pub struct HostState {
     cancellation: InspectorValueCancellation,
     generation: u64,
     values: Vec<(usize, Option<String>)>,
+    /// Per-column virtualized JSON trees. Kept here so no FFI or `State` layout change
+    /// is needed: the row detail already owns this host for full-value reads.
+    pub json_trees: HashMap<usize, TreeModel<JsonTreeNode>>,
+    json_tree_signatures: HashMap<usize, String>,
+}
+
+/// Mirrors the presentation rule in the shell so the tree and raw views cannot
+/// disagree without depending on a private helper there.
+fn shows_raw(s: &State, column: &str) -> bool {
+    let presentation = &s.inspector_presentation;
+    presentation
+        .row_identity
+        .as_deref()
+        .zip(s.inspector.as_ref().map(|row| row.row_identity.as_str()))
+        .is_some_and(|(owner, current)| owner == current)
+        && presentation.raw_columns.contains(column)
+}
+
+/// Rebuild only trees whose source cell changed. Row identity, raw toggle, data type,
+/// truncation, value and column all take part in the signature, so a stale row or a
+/// resolved full value can never leave an old tree mounted. Closing the inspector or
+/// switching rows clears the trees with the rest of the row-scoped presentation state.
+pub fn sync_json_trees(s: &mut State) {
+    let Some(inspector) = s.inspector.as_ref() else {
+        s.inspector_values.json_trees.clear();
+        s.inspector_values.json_tree_signatures.clear();
+        return;
+    };
+    let row_identity = inspector.row_identity.as_str();
+    let mut trees = HashMap::new();
+    let mut signatures = HashMap::new();
+    for (column, cell) in inspector.cells.iter().enumerate() {
+        let tree = cell.cached_json_tree.as_ref();
+        let raw = shows_raw(s, &cell.column_name);
+        if tree.is_none() || raw {
+            continue;
+        }
+        let signature = format!(
+            "{row_identity}|{column}|{raw}|{}|{}|{:?}",
+            cell.data_type, cell.truncated, cell.value
+        );
+        if s.inspector_values.json_tree_signatures.get(&column) == Some(&signature) {
+            if let Some(model) = s.inspector_values.json_trees.remove(&column) {
+                trees.insert(column, model);
+            }
+        } else {
+            let key = format!("row-inspector-json-tree-{column}");
+            trees.insert(column, build_json_tree_model(tree.unwrap(), key));
+        }
+        signatures.insert(column, signature);
+    }
+    s.inspector_values.json_trees = trees;
+    s.inspector_values.json_tree_signatures = signatures;
 }
 
 fn context(s: &State) -> Option<InspectorValueContext> {
@@ -71,6 +127,7 @@ pub fn complete(s: &mut State, completion: InspectorValueCompletion) -> bool {
 }
 
 pub fn poll(s: &mut State) -> bool {
+    sync_json_trees(s);
     let next = context(s);
     if next == s.inspector_values.context {
         apply_values(s);

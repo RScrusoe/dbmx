@@ -378,7 +378,7 @@ pub struct Actions<H: 'static> {
     pub close: Option<fn(&mut H)>,
 }
 
-pub fn section<H: Host>(host: &H, _: &mut Cx<H>, kit: &Kit, actions: Actions<H>) -> El {
+pub fn section<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit, actions: Actions<H>) -> El {
     let state = host.complete_table_export();
     let title = host_complete_title(state);
     let mut body = col()
@@ -456,11 +456,22 @@ pub fn section<H: Host>(host: &H, _: &mut Cx<H>, kit: &Kit, actions: Actions<H>)
         }
         Phase::Running { rows } => {
             body = body.child(
-                text(format!(
-                    "Exporting · {} rows written",
-                    grouped_count(*rows as u64)
-                ))
-                .color(kit.c.text_muted),
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(crate::query::query_view::activity_spinner(
+                        kit,
+                        cx.is_reduced_motion(),
+                        "complete-export-spinner",
+                    ))
+                    .child(
+                        text(format!(
+                            "Exporting · {} rows written",
+                            grouped_count(*rows as u64)
+                        ))
+                        .color(kit.c.text_muted),
+                    ),
             );
             let cancel = Button::new("Cancel export").variant(ButtonVariant::Neutral);
             body = body.child(if let Some(f) = actions.cancel {
@@ -1047,6 +1058,74 @@ mod tests {
             assert!(rendered.contains("approximately 15,000 rows"));
             assert!(rendered.contains("Export 15,000 Rows"));
         }
+    }
+
+    fn running_export_runtime(host: RuntimeHost, reduced: bool) -> Runtime<RuntimeHost> {
+        let mut rt = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        if reduced {
+            rt.set_system_reduced_motion(true);
+        }
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    fn export_spinner_mounted(rt: &Runtime<RuntimeHost>) -> bool {
+        rt.elements().into_iter().any(|element| {
+            element
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("complete-export-spinner"))
+        })
+    }
+
+    fn export_host_with_result(
+        result: Option<Result<usize, CompleteTableExportError>>,
+    ) -> RuntimeHost {
+        let mut host = runtime_host(None);
+        let token = host.state.request().unwrap();
+        host.state.begin_worker(token).unwrap();
+        if let Some(result) = result {
+            host.state.finish(token, result);
+        }
+        host
+    }
+
+    #[test]
+    fn export_spinner_mounts_while_running_and_clears_on_completion_and_failure() {
+        let running = running_export_runtime(export_host_with_result(None), false);
+        assert!(export_spinner_mounted(&running));
+        assert!(running.elements().iter().any(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("rows written"))
+        }));
+
+        let complete = running_export_runtime(export_host_with_result(Some(Ok(3))), false);
+        assert!(!export_spinner_mounted(&complete));
+
+        let failed = running_export_runtime(
+            export_host_with_result(Some(Err(CompleteTableExportError::ReadFailed))),
+            false,
+        );
+        assert!(!export_spinner_mounted(&failed));
+    }
+
+    #[test]
+    fn reduced_motion_export_spinner_is_static_without_an_animated_loop() {
+        let mut host = runtime_host(None);
+        let token = host.state.request().unwrap();
+        host.state.begin_worker(token).unwrap();
+        let rt = running_export_runtime(host, true);
+        let keys: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.key)
+            .collect();
+        assert!(keys
+            .iter()
+            .any(|key| key == "complete-export-spinner-static"));
+        assert!(!keys.iter().any(|key| key == "complete-export-spinner"));
     }
 
     #[test]

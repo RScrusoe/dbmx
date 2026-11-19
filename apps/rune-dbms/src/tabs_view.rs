@@ -250,7 +250,7 @@ pub fn view<H: TabsViewHost>(host: &H, cx: &mut Cx<H>, kit: &Kit, overlays: &mut
                 text(label)
                     .font(TextStyle::new(11.0, if active { 500.0 } else { 400.0 }))
                     .color(kit.c.text_base)
-                    .truncate_middle()
+                    .truncate_fade()
                     .grow(1.0),
             )
             .child(close);
@@ -986,6 +986,43 @@ mod tests {
         runtime.pointer_up(x, y);
         runtime.frame(0.1);
         assert!(runtime.state.actions.is_empty());
+    }
+
+    #[test]
+    fn faded_tab_title_stays_bounded_and_keeps_full_text_at_both_sizes() {
+        use rune::{Env, Runtime};
+        let long_table = "an_extremely_long_table_name_that_cannot_fit_a_tab";
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let host = Host {
+                items: vec![TabPresentation::new(
+                    "one",
+                    format!("Local · tenant › {long_table}"),
+                    true,
+                )],
+                active: "one".into(),
+                add_ok: true,
+                ..Host::default()
+            };
+            let mut runtime = Runtime::new(host, runtime_view, size, Env::new(true, 1.0));
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+            let tab = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("context-tab-one"))
+                .unwrap()
+                .rect;
+            let label = elements
+                .iter()
+                .find(|e| e.text.as_deref() == Some(long_table))
+                .expect("a faded tab keeps its whole title");
+            assert!(
+                label.rect[0] >= tab[0] - 0.1
+                    && label.rect[0] + label.rect[2] <= tab[0] + tab[2] + 0.1,
+                "faded tab title escaped its tab: {:?} / {:?}",
+                label.rect,
+                tab
+            );
+        }
     }
 
     #[test]

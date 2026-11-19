@@ -1,7 +1,7 @@
 //! Mount and dispatch the bounded whole-table export flow in the Rune shell.
 use super::*;
 use complete_table_export_host::{Actions, ExportContext, Format, Host, Token};
-use rune::{col, text, Cx, El, Tx};
+use rune::{col, row, text, Cx, El, Tx};
 use rune_kit::{Button, ButtonVariant, Kit};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -277,7 +277,20 @@ pub(super) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
                     .font(kit.ty.ui_medium)
                     .color(kit.c.text_base),
             )
-            .child(text("Checking the table’s estimated row count…").color(kit.c.text_muted))
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(crate::query::query_view::activity_spinner(
+                        kit,
+                        cx.is_reduced_motion(),
+                        "complete-export-preflight-spinner",
+                    ))
+                    .child(
+                        text("Checking the table’s estimated row count…").color(kit.c.text_muted),
+                    ),
+            )
     } else {
         complete_table_export_host::section(
             state,
@@ -426,6 +439,37 @@ mod tests {
     fn export_runtime_view(state: &State, cx: &mut Cx<State>) -> El {
         let kit = crate::app_kit(state, cx.system_dark());
         view(state, cx, &kit)
+    }
+
+    fn export_modal_runtime(preflight: bool, size: (f32, f32)) -> Runtime<State> {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state);
+        state.complete_table_export_ui.preflight = preflight;
+        let mut rt = Runtime::new(state, export_runtime_view, size, Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    #[test]
+    fn preflight_spinner_mounts_only_while_the_table_is_being_checked() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let checking = export_modal_runtime(true, size);
+            assert!(
+                checking.elements().iter().any(|element| {
+                    element.key.as_deref() == Some("complete-export-preflight-spinner")
+                }),
+                "preflight spinner at {size:?}"
+            );
+
+            let idle = export_modal_runtime(false, size);
+            assert!(!idle.elements().iter().any(|element| {
+                element
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("complete-export-preflight-spinner"))
+            }));
+        }
     }
 
     #[test]

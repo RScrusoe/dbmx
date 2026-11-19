@@ -385,14 +385,14 @@ fn result_row<H: CommandPaletteHost>(
         text(title)
             .font(TextStyle::new(13.0, 470.0))
             .color(c.text_base)
-            .truncate(),
+            .truncate_fade(),
     );
     if !subtitle.is_empty() {
         copy = copy.child(
             text(subtitle)
                 .font(TextStyle::new(11.0, 430.0))
                 .color(c.text_muted)
-                .truncate(),
+                .truncate_fade(),
         );
     }
     item_row = item_row.child(copy);
@@ -610,6 +610,78 @@ mod tests {
         assert!(elements
             .iter()
             .any(|element| element.text.as_deref() == Some("✎")));
+    }
+
+    #[test]
+    fn faded_result_row_overflow_stays_bounded_and_remains_selectable() {
+        let long_title = "an_extremely_long_command_title_that_cannot_fit_one_palette_row";
+        let long_subtitle = "an_even_longer_subtitle_that_also_cannot_fit_the_same_row";
+        let item = Item {
+            id: "long:1".into(),
+            title: long_title.into(),
+            subtitle: Some(long_subtitle.into()),
+            destination: Destination::Action(Action::NewTab),
+            recency_rank: None,
+            frequency: None,
+            search_text: None,
+        };
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut ui = CommandPaletteViewState::default();
+            ui.query.focused = true;
+            let host = TestHost {
+                ui,
+                layer: Layer::Default,
+                results: RankedResults {
+                    items: vec![item.clone()],
+                    is_truncated: false,
+                },
+                selected: vec![],
+                dismissed: false,
+                back_handled: false,
+                query_changed_calls: 0,
+            };
+            let mut runtime = rune::Runtime::new(
+                host,
+                |host, cx| view(host, cx, &Kit::neutral(true)),
+                size,
+                rune::Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+            let row_rect = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(&row_key("long:1", 0)))
+                .unwrap()
+                .rect;
+            for text in [long_title, long_subtitle] {
+                let element = elements
+                    .iter()
+                    .find(|e| e.text.as_deref() == Some(text))
+                    .expect("a faded palette row keeps its whole text");
+                assert!(
+                    element.rect[0] >= row_rect[0] - 0.1
+                        && element.rect[0] + element.rect[2] <= row_rect[0] + row_rect[2] + 0.1,
+                    "faded palette text escaped its row: {:?} / {:?}",
+                    element.rect,
+                    row_rect
+                );
+            }
+            runtime.key(rune::KeyEvent {
+                key: Key::Down,
+                mods: Default::default(),
+            });
+            runtime.frame(0.1);
+            runtime.key(rune::KeyEvent {
+                key: Key::Enter,
+                mods: Default::default(),
+            });
+            runtime.frame(0.2);
+            assert_eq!(
+                runtime.state.selected,
+                vec![("long:1".into(), false)],
+                "a faded row must remain selectable"
+            );
+        }
     }
 
     struct TestHost {

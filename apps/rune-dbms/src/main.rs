@@ -5353,6 +5353,7 @@ fn inspector_divider(width: f32, kit: &rune_kit::Kit) -> El {
         })
 }
 
+#[allow(dead_code)] // legacy eager renderer replaced by the virtualized tree; kept for reference
 fn inspector_json_node(
     value: &grid::inspector::json::JsonValue,
     label: &str,
@@ -5606,23 +5607,8 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             InspectorValueStyle::BooleanFalse => Some(kit.c.danger.fg),
             _ => None,
         };
-        let presentation = if let (Some(tree), false) = (json_tree, shows_raw) {
-            let tree_key = format!("row-inspector-json-tree-{column}");
-            rune::memo(
-                tree_key.clone(),
-                (
-                    inspector.row_identity.as_str(),
-                    column,
-                    shows_raw,
-                    cell.data_type.as_str(),
-                    cell.truncated,
-                    cell.value.as_deref(),
-                ),
-                || {
-                    let mut rendered_nodes = 0;
-                    inspector_json_node(tree, "$", "$", 0, &mut rendered_nodes, kit).key(tree_key)
-                },
-            )
+        let presentation = if let (Some(_tree), false) = (json_tree, shows_raw) {
+            grid::inspector::json::virtualized_json_tree(s, column, kit)
         } else {
             let dot = tint_dot.map(|color| el().w(7.0).h(7.0).radius(4.0).fill(color));
             let mut value_row = row().w_full().gap(6.0).center_y();
@@ -7486,6 +7472,7 @@ mod tests {
             cell.refresh_caches();
         }
         state.inspector = Some(inspected);
+        inspector_dispatch::sync_json_trees(&mut state);
         state.inspector_filter = TextEdit::new("payload");
         state.inspector_width = 320.0;
         state
@@ -7907,6 +7894,7 @@ mod tests {
             let mut state = State::default();
             fixture_grid_scene(&mut state);
             state.inspector = grid::inspector::inspect_row(&state.grid, 0);
+            inspector_dispatch::sync_json_trees(&mut state);
             state.inspector_filter = TextEdit::new("payload");
             state
         }
@@ -8031,6 +8019,7 @@ mod tests {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
         state.inspector = grid::inspector::inspect_row(&state.grid, 0);
+        inspector_dispatch::sync_json_trees(&mut state);
         let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
         let toggle_label = |rt: &Runtime<State>, row: usize| {
