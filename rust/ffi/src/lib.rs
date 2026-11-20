@@ -45,6 +45,7 @@ use tracing_subscriber::{
     layer::{Layer, SubscriberExt},
 };
 
+pub mod cross_tenant_compare;
 mod explain;
 mod foreign_key_queries;
 mod preferences;

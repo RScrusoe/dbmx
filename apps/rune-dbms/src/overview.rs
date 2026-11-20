@@ -2,6 +2,10 @@
 use crate::*;
 use rune::Icon;
 
+#[path = "cross_tenant_compare.rs"]
+pub(crate) mod cross_tenant_compare;
+#[path = "cross_tenant_compare_view.rs"]
+pub(crate) mod cross_tenant_compare_view;
 #[path = "schema_diagnostics.rs"]
 pub(crate) mod schema_diagnostics;
 #[path = "schema_diagnostics_view.rs"]
@@ -67,6 +71,7 @@ pub(crate) fn invalidate_overview(s: &mut State) {
     s.overview.identity = None;
     next_generation(&mut s.overview.generation);
     schema_diagnostics::invalidate(&mut s.overview.scan);
+    cross_tenant_compare::invalidate(s);
 }
 
 fn complete_request(
@@ -218,6 +223,9 @@ fn cancel(s: &mut State) {
 fn scan_request(s: &mut State) {
     schema_diagnostics::request(s, schema_diagnostics::ScanIntent::from_user_action());
 }
+fn compare_request(s: &mut State) {
+    cross_tenant_compare::open(s, cross_tenant_compare::CompareIntent::from_user_action());
+}
 fn section_header(
     title: &str,
     subtitle: Option<&str>,
@@ -294,6 +302,13 @@ pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
                     .on_press(scan_request)
                     .build(k)
                     .key("scan-schema-metadata"),
+            )
+            .child(
+                Button::new("Compare databases…")
+                    .disabled(s.database.is_none() || s.databases.len() < 2)
+                    .on_press(compare_request)
+                    .build(k)
+                    .key("compare-databases-trigger"),
             ),
     );
     if !overview_is_current(s) {

@@ -24,6 +24,7 @@ use sqlx::{
 use thiserror::Error;
 
 pub mod completion;
+pub mod cross_tenant_compare;
 pub mod d1;
 pub mod diagnostics;
 pub mod query_cancel;

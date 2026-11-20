@@ -3,14 +3,18 @@
 //! [`DatabaseExplorer`] surface regardless of which database is behind it.
 
 use my_dbms_connectors::{
-    d1::D1Explorer, schema_diagnostics::SchemaScan, CatalogPage, ColumnDescription, ConnectorError,
-    DatabaseExplorer, DatabaseName, KeysetBrowsePage, MySqlExplorer, TableExportPage, TableName,
-    TableOverview, TablePage, TableRowCount,
+    cross_tenant_compare::{RowComparison, StructureComparison},
+    d1::D1Explorer,
+    schema_diagnostics::SchemaScan,
+    CatalogPage, ColumnDescription, ConnectorError, DatabaseExplorer, DatabaseName,
+    KeysetBrowsePage, MySqlExplorer, TableExportPage, TableName, TableOverview, TablePage,
+    TableRowCount,
 };
 use my_dbms_domain::{
     CellReadRequest, CellUpdateRequest, QueryRequest, RowDeleteRequest, TableBrowseRequest,
     TableExportRequest,
 };
+use std::sync::atomic::AtomicBool;
 
 #[derive(Clone)]
 pub(crate) enum ProfileExplorer {
@@ -49,6 +53,48 @@ impl ProfileExplorer {
             Self::MySql(explorer) => explorer.scan_schema(database).await,
             Self::D1(_) => Err(ConnectorError::UnsupportedOperation {
                 operation: "schema diagnostics scan",
+            }),
+        }
+    }
+
+    /// Rust-only explicit structure comparison of two databases on this one
+    /// profile. D1 has no cross-database metadata catalog and reports it as
+    /// unsupported rather than guessing.
+    pub(crate) async fn compare_structure(
+        &self,
+        left_database: &str,
+        right_database: &str,
+    ) -> Result<StructureComparison, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => {
+                explorer
+                    .compare_structure(left_database, right_database)
+                    .await
+            }
+            Self::D1(_) => Err(ConnectorError::UnsupportedOperation {
+                operation: "cross-database structure comparison",
+            }),
+        }
+    }
+
+    /// Rust-only explicit row comparison of one table in two databases on this
+    /// one profile. Cancellation is checked between bounded pages.
+    pub(crate) async fn compare_table_rows(
+        &self,
+        left_database: &str,
+        right_database: &str,
+        table: &str,
+        page_size: u32,
+        cancelled: &AtomicBool,
+    ) -> Result<RowComparison, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => {
+                explorer
+                    .compare_table_rows(left_database, right_database, table, page_size, cancelled)
+                    .await
+            }
+            Self::D1(_) => Err(ConnectorError::UnsupportedOperation {
+                operation: "cross-database row comparison",
             }),
         }
     }

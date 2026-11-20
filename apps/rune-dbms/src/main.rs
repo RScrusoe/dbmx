@@ -296,6 +296,11 @@ struct State {
     route: Route,
     clipboard_mode: ClipboardMode,
     overview: overview::OverviewState,
+    /// Explicit cross-database comparison sheet. Memory-only, user-opened.
+    compare_open: bool,
+    compare: overview::cross_tenant_compare::CompareState,
+    compare_left_filter: TextEdit,
+    compare_right_filter: TextEdit,
     cell_editor: Option<cell_editor_view::CellEditorModel>,
     cell_editor_session: u64,
     pending_cell_menu_read: Option<cell_menu_host::PendingRead>,
@@ -3099,6 +3104,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         || s.palette_open
         || s.query_history_open
         || s.export_open
+        || s.compare_open
         || s.diagnostics.confirmation.is_some();
     let can_open_sheet = !text_input_owns_focus(s, tx) && !modal_open;
     if cheat_sheet::handle_key(&mut s.cheat_sheet_open, event, can_open_sheet) {
@@ -3265,6 +3271,11 @@ fn escape_state(state: &State, focused: Option<&str>) -> escape_routing::State {
 
 fn route_escape(state: &mut State, focused: Option<&str>) -> bool {
     use escape_routing::Action;
+
+    if state.compare_open {
+        overview::cross_tenant_compare::close(state);
+        return true;
+    }
 
     // Rune dialogs and its native popup/menu key paths own Escape. In
     // particular, a diagnostics confirmation must not close a layer behind it.
@@ -4053,6 +4064,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let root = if s.complete_table_export_ui.open {
         root.child(complete_table_export_dispatch::view(s, cx, &kit).absolute(0.0, 0.0))
+    } else {
+        root
+    };
+    let root = if s.compare_open {
+        root.child(overview::cross_tenant_compare_view::view(s, cx, &kit).absolute(0.0, 0.0))
     } else {
         root
     };
