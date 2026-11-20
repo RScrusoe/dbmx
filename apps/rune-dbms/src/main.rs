@@ -1072,6 +1072,16 @@ fn toast_export_failed(state: &mut State) {
     );
 }
 
+/// Cmd/Ctrl-Shift-' — the N15 keybinding. `key_base` also catches the shifted
+/// quote an OS layout may deliver instead of the apostrophe.
+fn toast_focus_chord(event: &rune::KeyEvent) -> bool {
+    event.mods.cmd
+        && event.mods.shift
+        && !event.mods.alt
+        && !event.mods.ctrl
+        && (event.is_command('\'') || matches!(&event.key, rune::Key::Command(c) if *c == '"'))
+}
+
 fn freshness_label_for(age: Duration) -> String {
     let secs = age.as_secs();
     if secs < FRESHNESS_JUST_NOW_SECS {
@@ -3021,7 +3031,17 @@ fn apply_query_find(s: &mut State, query: String) {
 
 fn route_escape_with_focus(state: &mut State, tx: &mut Tx) -> bool {
     let focused = tx.focused().map(str::to_owned);
-    let handled = route_escape(state, focused.as_deref());
+    let focused_key = focused.as_deref();
+    // Toast focus is scoped: existing modal/editor/cancel priority wins first.
+    if state.toasts.focus_within(focused_key)
+        && matches!(
+            escape_state(state, focused_key).resolve(),
+            escape_routing::Action::None
+        )
+    {
+        return state.toasts.release(tx);
+    }
+    let handled = route_escape(state, focused_key);
     if handled
         && matches!(
             focused.as_deref(),
@@ -3083,6 +3103,21 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     let can_open_sheet = !text_input_owns_focus(s, tx) && !modal_open;
     if cheat_sheet::handle_key(&mut s.cheat_sheet_open, event, can_open_sheet) {
         return true;
+    }
+    if toast_focus_chord(event) && !modal_open && !text_input_owns_focus(s, tx) {
+        if s.toasts.focus_newest(tx.focused().map(str::to_owned)) {
+            return true;
+        }
+    }
+    if s.toasts.focus_within(tx.focused()) && !event.mods.cmd && !event.mods.alt {
+        if matches!(event.key, rune::Key::Tab) {
+            if s.toasts.cycle(!event.mods.shift) {
+                return true;
+            }
+        }
+        if matches!(event.key, rune::Key::Escape) && s.toasts.release(tx) {
+            return true;
+        }
     }
     if table_sidebar_navigation::on_key(s, event, tx) {
         return true;
@@ -9586,6 +9621,182 @@ mod tests {
                 .any(|e| e.label.as_deref() == Some("Selected rows exported")),
             "the toast still mounts under reduced motion"
         );
+    }
+
+    fn toast_chord_event() -> rune::KeyEvent {
+        let mut mods = rune::Mods::default();
+        mods.cmd = true;
+        mods.shift = true;
+        rune::KeyEvent {
+            key: rune::Key::Command('\''),
+            mods,
+        }
+    }
+
+    #[test]
+    fn toast_focus_chord_is_the_single_catalog_entry() {
+        let chord = keybind_catalog::Chord::cmd_shift("'");
+        assert_eq!(
+            keybind_catalog::all()
+                .iter()
+                .filter(|entry| entry.chords.contains(&chord))
+                .count(),
+            1,
+            "Cmd+Shift+' must appear exactly once in the single keybinding table"
+        );
+        assert!(toast_focus_chord(&toast_chord_event()));
+    }
+
+    #[test]
+    fn toast_focus_chord_focuses_newest_and_tab_cycles() {
+        let mut state = State::default();
+        let now = browse_refresh_host::monotonic_now();
+        state.toasts.push("older", None, now);
+        state.toasts.push("newest", None, now);
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        runtime.key(toast_chord_event());
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.toasts.focus.active);
+        assert_eq!(runtime.state.toasts.focus.index, 1);
+        let anchor = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("toast-focus-anchor"))
+            .expect("focus anchor mounted on the newest toast");
+        assert!(anchor.focused, "the newest toast owns keyboard focus");
+        assert_eq!(anchor.label.as_deref(), Some("Notification: newest"));
+
+        // Headless Rune consumes synthetic Tab in native focus navigation before
+        // app key handlers; exercise the same cycle entry point the anchor uses.
+        assert!(runtime.state.toasts.cycle(true));
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            runtime.state.toasts.focus.index, 0,
+            "Tab wraps to the oldest toast"
+        );
+    }
+
+    #[test]
+    fn toast_focus_chord_is_a_noop_without_toasts() {
+        let mut runtime = Runtime::new(State::default(), view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        runtime.key(toast_chord_event());
+        runtime.frame(1.0 / 60.0);
+        assert!(!runtime.state.toasts.focus.active);
+        assert!(!runtime
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("toast-focus-anchor")));
+    }
+
+    #[test]
+    fn toast_focus_chord_does_not_steal_from_text_input() {
+        let mut state = State::default();
+        state.grid_find_text.focused = true;
+        state
+            .toasts
+            .push("note", None, browse_refresh_host::monotonic_now());
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        runtime.key(toast_chord_event());
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            !runtime.state.toasts.focus.active,
+            "the find field keeps focus"
+        );
+    }
+
+    #[test]
+    fn shift_tab_cycles_back_and_escape_returns_origin() {
+        let mut state = State::default();
+        let now = browse_refresh_host::monotonic_now();
+        for title in ["one", "two", "three"] {
+            state.toasts.push(title, None, now);
+        }
+        assert!(state.toasts.focus_newest(Some("browse-grid".into())));
+        assert_eq!(state.toasts.focus.index, 2);
+        assert!(state.toasts.cycle(true));
+        assert_eq!(state.toasts.focus.index, 0, "forward wraps to oldest");
+        assert!(state.toasts.cycle(false));
+        assert_eq!(state.toasts.focus.index, 2, "backward wraps to newest");
+        assert!(state.toasts.focus_within(Some("toast-focus-anchor")));
+
+        let mut tx = Tx::default();
+        assert!(state.toasts.release(&mut tx));
+        assert!(!state.toasts.focus.active);
+        assert!(state.toasts.focus.origin.is_none());
+        assert!(!state.toasts.cycle(true), "released focus cannot cycle");
+    }
+
+    #[test]
+    fn toast_escape_preserves_modal_priority() {
+        let mut state = State::default();
+        state
+            .toasts
+            .push("note", None, browse_refresh_host::monotonic_now());
+        state.toasts.focus_newest(Some("browse-grid".into()));
+        assert!(matches!(
+            escape_state(&state, Some("toast-focus-anchor")).resolve(),
+            escape_routing::Action::None
+        ));
+        state.palette_open = true;
+        assert!(
+            !matches!(
+                escape_state(&state, Some("toast-focus-anchor")).resolve(),
+                escape_routing::Action::None
+            ),
+            "an open command palette keeps its Escape priority over toast focus"
+        );
+    }
+
+    #[test]
+    fn focused_toast_pauses_auto_dismiss() {
+        let mut state = State::default();
+        let now = browse_refresh_host::monotonic_now();
+        state.toasts.push("note", None, now);
+        state.toasts.focus_newest(None);
+        let mut tx = Tx::default();
+        let after_ttl = now + Duration::from_secs(4);
+        assert!(!state.toasts.poll(after_ttl, &mut tx));
+        assert_eq!(state.toasts.records.len(), 1, "focused toast stays put");
+        assert!(state.toasts.release(&mut tx));
+        assert!(state.toasts.poll(after_ttl, &mut tx));
+        assert!(
+            state.toasts.records.is_empty(),
+            "expiry resumes after release"
+        );
+    }
+
+    #[test]
+    fn toast_close_and_anchor_expose_accessibility_labels() {
+        let mut state = State::default();
+        state
+            .toasts
+            .push("Saved", None, browse_refresh_host::monotonic_now());
+        state.toasts.focus_newest(None);
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.role == "status" && e.label.as_deref() == Some("Saved")),
+            "the toast keeps its accessible name"
+        );
+        let close = elements
+            .iter()
+            .find(|e| e.role == "button" && e.label.as_deref() == Some("Close"))
+            .expect("the close button carries a VoiceOver label");
+        assert!(close.focusable);
+        let anchor = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("toast-focus-anchor"))
+            .expect("focus anchor is mounted");
+        assert_eq!(anchor.label.as_deref(), Some("Notification: Saved"));
     }
 
     #[test]

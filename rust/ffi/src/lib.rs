@@ -50,6 +50,7 @@ mod foreign_key_queries;
 mod preferences;
 mod profile_explorer;
 mod query_continuation;
+mod schema_diagnostics;
 
 pub use explain::{build_explain_sql, plan_from_page};
 pub use my_dbms_connectors::{
@@ -60,6 +61,7 @@ pub use preferences::{valid_color_tag, ColorTagRecord, PinnedTableRecord, SavedS
 pub use query_continuation::{
     QueryContinuationGuard, QueryContinuationStart, QueryContinuationStore,
 };
+pub use schema_diagnostics::{SchemaFindingRecord, SchemaFindingSeverity, SchemaScanRecord};
 
 /// Stable identifier for this workspace component.
 pub const COMPONENT_NAME: &str = "ffi";

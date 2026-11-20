@@ -3,9 +3,9 @@
 //! [`DatabaseExplorer`] surface regardless of which database is behind it.
 
 use my_dbms_connectors::{
-    d1::D1Explorer, CatalogPage, ColumnDescription, ConnectorError, DatabaseExplorer, DatabaseName,
-    KeysetBrowsePage, MySqlExplorer, TableExportPage, TableName, TableOverview, TablePage,
-    TableRowCount,
+    d1::D1Explorer, schema_diagnostics::SchemaScan, CatalogPage, ColumnDescription, ConnectorError,
+    DatabaseExplorer, DatabaseName, KeysetBrowsePage, MySqlExplorer, TableExportPage, TableName,
+    TableOverview, TablePage, TableRowCount,
 };
 use my_dbms_domain::{
     CellReadRequest, CellUpdateRequest, QueryRequest, RowDeleteRequest, TableBrowseRequest,
@@ -38,6 +38,18 @@ impl ProfileExplorer {
         match self {
             Self::MySql(explorer) => explorer.table_overview(database, table).await,
             Self::D1(explorer) => explorer.table_overview(database, table).await,
+        }
+    }
+
+    /// Rust-only: explicit metadata-only schema scan. D1 has no
+    /// `information_schema` catalog, so it reports an unsupported operation
+    /// rather than guessing at SQLite metadata.
+    pub(crate) async fn scan_schema(&self, database: &str) -> Result<SchemaScan, ConnectorError> {
+        match self {
+            Self::MySql(explorer) => explorer.scan_schema(database).await,
+            Self::D1(_) => Err(ConnectorError::UnsupportedOperation {
+                operation: "schema diagnostics scan",
+            }),
         }
     }
 

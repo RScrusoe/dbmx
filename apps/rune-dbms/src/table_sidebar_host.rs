@@ -14,6 +14,23 @@ pub(super) struct Target {
 #[derive(Default)]
 pub(super) struct HostState {
     pub(super) generation: u64,
+    /// F-104: presentation-only grouping toggle. Defaults to flat, lives only
+    /// for this process, and is never written to application settings.
+    group_by_prefix: bool,
+}
+
+pub(super) fn grouping_enabled(state: &State) -> bool {
+    state.table_sidebar.group_by_prefix
+}
+
+pub(super) fn toggle_grouping(state: &mut State) {
+    let enabled = !state.table_sidebar.group_by_prefix;
+    state.table_sidebar.group_by_prefix = enabled;
+    state.status = if enabled {
+        "Table names grouped by prefix".into()
+    } else {
+        "Flat table list restored".into()
+    };
 }
 
 pub(super) fn target(state: &State, table: &str) -> Option<Target> {
@@ -48,6 +65,10 @@ pub(super) fn menu() -> PopupMenu {
             "Forget saved filters",
         ))
         .item(PopupItem::new("toggle-pin-table", "Pin/Unpin table"))
+        .item(PopupItem::new(
+            "toggle-table-grouping",
+            "Group/Ungroup Table Names",
+        ))
         .item(PopupItem::new("export-csv", "Export CSV…"))
         .item(PopupItem::new("export-json", "Export JSON…"))
         .item(PopupItem::new("export-jsonl", "Export JSON Lines…"))
@@ -78,6 +99,7 @@ pub(super) fn dispatch(state: &mut State, target: Target, picked: Option<&str>, 
         Some("open-without-saved-filters") => open_without_filters(state, &target),
         Some("forget-saved-filters") => forget_saved_filters(state, target.clone()),
         Some("toggle-pin-table") => toggle_pin(state, &target),
+        Some("toggle-table-grouping") => toggle_grouping(state),
         Some(action) if export_format(action).is_some() => {
             complete_table_export_dispatch::open_for_target(
                 state,
@@ -272,4 +294,41 @@ pub(super) fn apply_forget_result<E>(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grouping_toggle_is_reachable_in_the_context_menu_and_defaults_off() {
+        let popup = menu();
+        let item = popup.find("toggle-table-grouping").expect("menu item");
+        assert_eq!(item.title(), "Group/Ungroup Table Names");
+
+        let mut state = State::default();
+        assert!(!grouping_enabled(&state));
+        let target = Target {
+            profile_id: "p".into(),
+            database: "d".into(),
+            table: "t".into(),
+            tab_id: "tab".into(),
+        };
+        dispatch(
+            &mut state,
+            target.clone(),
+            Some("toggle-table-grouping"),
+            &mut Tx::default(),
+        );
+        assert!(grouping_enabled(&state));
+        assert!(state.status.contains("grouped"));
+        dispatch(
+            &mut state,
+            target,
+            Some("toggle-table-grouping"),
+            &mut Tx::default(),
+        );
+        assert!(!grouping_enabled(&state));
+        assert!(state.status.contains("Flat"));
+    }
 }

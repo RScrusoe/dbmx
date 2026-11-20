@@ -27,6 +27,7 @@ pub mod completion;
 pub mod d1;
 pub mod diagnostics;
 pub mod query_cancel;
+pub mod schema_diagnostics;
 
 pub use query_cancel::{cancel_mysql_query, MysqlCancelOutcome};
 

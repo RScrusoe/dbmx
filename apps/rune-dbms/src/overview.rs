@@ -2,6 +2,11 @@
 use crate::*;
 use rune::Icon;
 
+#[path = "schema_diagnostics.rs"]
+pub(crate) mod schema_diagnostics;
+#[path = "schema_diagnostics_view.rs"]
+pub(crate) mod schema_diagnostics_view;
+
 static KEY_ICON: Icon = Icon {
     name: "overview-key",
     view: 16.0,
@@ -40,6 +45,8 @@ pub(crate) struct OverviewState {
     /// Context the stored data (or in-flight request) belongs to. A mismatch
     /// with the active context means every field here belongs to another table.
     pub identity: Option<(String, String, String)>,
+    /// Explicit, read-only schema scan. Never started automatically.
+    pub scan: schema_diagnostics::ScanState,
 }
 
 pub(crate) fn overview_identity(s: &State) -> Option<(String, String, String)> {
@@ -59,6 +66,7 @@ pub(crate) fn invalidate_overview(s: &mut State) {
     s.overview.loading = false;
     s.overview.identity = None;
     next_generation(&mut s.overview.generation);
+    schema_diagnostics::invalidate(&mut s.overview.scan);
 }
 
 fn complete_request(
@@ -207,6 +215,9 @@ fn state_message(title: &str, description: String, k: &rune_kit::Kit) -> El {
 fn cancel(s: &mut State) {
     invalidate_overview(s);
 }
+fn scan_request(s: &mut State) {
+    schema_diagnostics::request(s, schema_diagnostics::ScanIntent::from_user_action());
+}
 fn section_header(
     title: &str,
     subtitle: Option<&str>,
@@ -276,6 +287,13 @@ pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
                     .on_press(request)
                     .build(k)
                     .key("refresh-table-overview"),
+            )
+            .child(
+                Button::new("Scan schema")
+                    .disabled(s.overview.scan.loading || s.database.is_none())
+                    .on_press(scan_request)
+                    .build(k)
+                    .key("scan-schema-metadata"),
             ),
     );
     if !overview_is_current(s) {
@@ -285,17 +303,20 @@ pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
                 idle_description(s.table.as_deref().unwrap_or("this table")),
                 k,
             ))
-            .child(Button::new("Load Overview").on_press(request).build(k));
+            .child(Button::new("Load Overview").on_press(request).build(k))
+            .child(schema_diagnostics_view::view(&s.overview.scan, k));
     }
     if s.overview.loading {
         return body
             .child(state_message(LOADING_TITLE, LOADING_DESCRIPTION.into(), k))
-            .child(Button::new("Cancel").on_press(cancel).build(k));
+            .child(Button::new("Cancel").on_press(cancel).build(k))
+            .child(schema_diagnostics_view::view(&s.overview.scan, k));
     }
     if let Some(error) = &s.overview.error {
         return body
             .child(state_message(ERROR_TITLE, error.clone(), k))
-            .child(Button::new("Retry").on_press(request).build(k));
+            .child(Button::new("Retry").on_press(request).build(k))
+            .child(schema_diagnostics_view::view(&s.overview.scan, k));
     }
     let Some(data) = &s.overview.data else {
         return body
@@ -304,7 +325,8 @@ pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
                 idle_description(s.table.as_deref().unwrap_or("this table")),
                 k,
             ))
-            .child(Button::new("Load Overview").on_press(request).build(k));
+            .child(Button::new("Load Overview").on_press(request).build(k))
+            .child(schema_diagnostics_view::view(&s.overview.scan, k));
     };
     let stats = &data.stats;
     let mut cards = row().w_full().flex_wrap().gap(12.0);
@@ -618,7 +640,7 @@ pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
                 ),
         );
     }
-    body
+    body.child(schema_diagnostics_view::view(&s.overview.scan, k))
 }
 #[cfg(test)]
 mod tests {
@@ -822,6 +844,61 @@ mod tests {
         assert!(overview_is_current(&s));
         let texts = rendered_text(s);
         assert!(texts.iter().any(|text| text.contains(LOADING_TITLE)));
+    }
+
+    #[test]
+    fn scan_action_is_explicit_and_results_render_grouped_by_severity() {
+        let mut s = installed_state();
+        let finding = |severity, object: &str, sql: &str| my_dbms_ffi::SchemaFindingRecord {
+            check_id: "redundant-index".into(),
+            severity,
+            object_name: object.into(),
+            explanation: "Two indexes cover the same columns.".into(),
+            suggested_sql: Some(sql.into()),
+        };
+        s.overview.scan.identity = schema_diagnostics::scan_identity(&s);
+        s.overview.scan.data = Some(my_dbms_ffi::SchemaScanRecord {
+            findings: vec![
+                finding(
+                    my_dbms_ffi::SchemaFindingSeverity::Notice,
+                    "events.ix_old",
+                    "ALTER TABLE `events` DROP INDEX `ix_old`;",
+                ),
+                finding(
+                    my_dbms_ffi::SchemaFindingSeverity::Warning,
+                    "orphan",
+                    "ALTER TABLE `orphan` ADD PRIMARY KEY (`id`);",
+                ),
+            ],
+            tables_examined: 2,
+            rows_examined: 3,
+            truncated: false,
+        });
+        let texts = rendered_text(s);
+        assert!(texts.iter().any(|text| text.contains("Scan schema")));
+        assert!(texts.iter().any(|text| text.contains("Schema diagnostics")));
+        assert!(texts.iter().any(|text| text.contains("Warnings · 1")));
+        assert!(texts.iter().any(|text| text.contains("Notices · 1")));
+        assert!(texts
+            .iter()
+            .any(|text| text.contains("ALTER TABLE `events` DROP INDEX `ix_old`;")));
+        assert!(texts.iter().any(|text| text.contains("Copy suggested SQL")));
+    }
+
+    #[test]
+    fn context_change_clears_the_scan_snapshot() {
+        let mut s = installed_state();
+        s.overview.scan.identity = schema_diagnostics::scan_identity(&s);
+        s.overview.scan.data = Some(my_dbms_ffi::SchemaScanRecord {
+            findings: vec![],
+            tables_examined: 1,
+            rows_examined: 1,
+            truncated: false,
+        });
+        crate::choose_table(&mut s, "table_b".into(), false);
+        assert!(s.overview.scan.data.is_none());
+        assert!(s.overview.scan.identity.is_none());
+        assert!(!s.overview.scan.loading);
     }
 
     #[test]

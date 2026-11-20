@@ -160,6 +160,14 @@ pub static CATALOG: &[Keybind] = &[
         probe: "fn is_open_chord",
     },
     Keybind {
+        action: "Focus latest toast",
+        chords: &[Chord::cmd_shift("'")],
+        route: Route::Global,
+        detail: "Focus the newest toast; Tab cycles and Escape releases focus.",
+        source: "main.rs",
+        probe: "fn toast_focus_chord",
+    },
+    Keybind {
         action: "Command palette",
         chords: &[Chord::cmd("k")],
         route: Route::Global,
@@ -468,6 +476,7 @@ mod tests {
         let actions = all().iter().map(|entry| entry.action).collect::<Vec<_>>();
         for expected in [
             "Show keyboard shortcuts",
+            "Focus latest toast",
             "Command palette",
             "New tab",
             "Duplicate tab",

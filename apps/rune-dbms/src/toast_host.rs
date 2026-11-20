@@ -3,7 +3,7 @@
 //! Toasts are supplementary: the inline footer status stays the source of
 //! truth. Nothing here is persisted — records live only for this process.
 
-use rune::{Edge, El, Spring, SpringPair, Transition, Tx};
+use rune::{Edge, El, KeyEvent, Spring, SpringPair, TextEdit, Transition, Tx};
 use rune_kit::{Kit, Toast, ToastRegion};
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -41,9 +41,23 @@ pub(super) struct ToastRecord {
     pub(super) deadline: Duration,
 }
 
+/// Keyboard routing into the stack. Rune has no public "focus this element" API
+/// at our pin; a `TextEdit` set `focused` is the supported focus request, so the
+/// focused toast hosts a tiny read-only-style focus anchor named for VoiceOver.
+#[derive(Default)]
+pub(super) struct ToastFocus {
+    pub(super) active: bool,
+    pub(super) index: usize,
+    pub(super) origin: Option<String>,
+    anchor: TextEdit,
+}
+
+pub(super) const FOCUS_ANCHOR_KEY: &str = "toast-focus-anchor";
+
 #[derive(Default)]
 pub(super) struct Host {
     pub(super) records: VecDeque<ToastRecord>,
+    pub(super) focus: ToastFocus,
     sequence: u64,
 }
 
@@ -67,15 +81,103 @@ impl Host {
         while self.records.len() > TOAST_CAPACITY {
             self.records.pop_front();
         }
+        self.clamp_focus();
         sequence
     }
 
-    /// Dismiss expired toasts and arm the next wake. Returns true on any change.
+    pub(super) fn focus_within(&self, focused: Option<&str>) -> bool {
+        self.focus.active && focused == Some(FOCUS_ANCHOR_KEY)
+    }
+
+    /// Move keyboard focus into the newest toast. No-op when nothing is shown.
+    pub(super) fn focus_newest(&mut self, origin: Option<String>) -> bool {
+        if self.records.is_empty() {
+            return false;
+        }
+        self.focus.active = true;
+        self.focus.index = self.records.len() - 1;
+        self.focus.origin = origin;
+        self.focus.anchor.focused = true;
+        true
+    }
+
+    /// Tab / Shift-Tab move between toasts, wrapping at the ends.
+    pub(super) fn cycle(&mut self, forward: bool) -> bool {
+        if !self.focus.active || self.records.is_empty() {
+            return false;
+        }
+        let len = self.records.len();
+        self.focus.index = if forward {
+            (self.focus.index + 1) % len
+        } else {
+            (self.focus.index + len - 1) % len
+        };
+        self.focus.anchor.focused = true;
+        true
+    }
+
+    /// Leave the stack. Removing the anchor lets `focus_return` restore the
+    /// origin element; with no origin, dropping focus hands keys back to the window.
+    pub(super) fn release(&mut self, tx: &mut Tx) -> bool {
+        if !self.focus.active {
+            return false;
+        }
+        self.focus.active = false;
+        self.focus.anchor.focused = false;
+        if self.focus.origin.is_none() {
+            tx.blur();
+        }
+        self.focus.origin = None;
+        true
+    }
+
+    pub(super) fn dismiss(&mut self, sequence: u64) {
+        self.records.retain(|record| record.sequence != sequence);
+        if self.records.is_empty() {
+            self.focus.active = false;
+            self.focus.anchor.focused = false;
+            self.focus.origin = None;
+        } else {
+            self.clamp_focus();
+        }
+    }
+
+    fn clamp_focus(&mut self) {
+        if !self.records.is_empty() {
+            self.focus.index = self.focus.index.min(self.records.len() - 1);
+        }
+    }
+
+    /// Dismiss expired toasts and arm the next wake. A focused toast pauses its
+    /// own auto-dismiss. Returns true on any change.
     pub(super) fn poll(&mut self, now: Duration, tx: &mut Tx) -> bool {
+        let focused = self
+            .focus
+            .active
+            .then(|| {
+                self.records
+                    .get(self.focus.index)
+                    .map(|record| record.sequence)
+            })
+            .flatten();
         let before = self.records.len();
-        self.records.retain(|record| record.deadline > now);
-        if let Some(front) = self.records.front() {
-            tx.wake_after(front.deadline.saturating_sub(now));
+        self.records
+            .retain(|record| record.deadline > now || Some(record.sequence) == focused);
+        if self.records.is_empty() {
+            self.focus.active = false;
+            self.focus.anchor.focused = false;
+            self.focus.origin = None;
+        } else {
+            self.clamp_focus();
+            let next = self
+                .records
+                .iter()
+                .filter(|record| Some(record.sequence) != focused)
+                .map(|record| record.deadline)
+                .min();
+            if let Some(deadline) = next {
+                tx.wake_after(deadline.saturating_sub(now));
+            }
         }
         self.records.len() != before
     }
@@ -87,11 +189,13 @@ pub(super) fn view(state: &super::State, kit: &Kit, reduced_motion: bool) -> Opt
         return None;
     }
     let mut region = ToastRegion::new();
-    for record in &state.toasts.records {
+    for (index, record) in state.toasts.records.iter().enumerate() {
         let mut toast = Toast::new(record.key.clone(), record.title.clone());
         if let Some(description) = &record.description {
             toast = toast.description(description.clone());
         }
+        let sequence = record.sequence;
+        toast = toast.on_close(move |state: &mut super::State| state.toasts.dismiss(sequence));
         let el = toast.build(kit);
         let el = match motion_for(reduced_motion) {
             ToastMotion::Immediate => el.transition(Transition::none()).motion(Spring::NONE),
@@ -101,6 +205,29 @@ pub(super) fn view(state: &super::State, kit: &Kit, reduced_motion: bool) -> Opt
                         .springs(SpringPair::with_exit_ratio(TOAST_SPRING, 0.75)),
                 )
                 .motion(TOAST_SPRING),
+        };
+        let el = if state.toasts.focus.active && state.toasts.focus.index == index {
+            let mut anchor = rune::text_input(&state.toasts.focus.anchor, kit.ty.ui_compact)
+                .single_line()
+                .key(FOCUS_ANCHOR_KEY)
+                .label(format!("Notification: {}", record.title))
+                .size(8.0, 8.0)
+                .on_key(|state: &mut super::State, event: &KeyEvent, tx: &mut Tx| {
+                    if event.mods.cmd || event.mods.alt || event.mods.ctrl {
+                        return false;
+                    }
+                    match &event.key {
+                        rune::Key::Tab => state.toasts.cycle(!event.mods.shift),
+                        rune::Key::Escape => state.toasts.release(tx),
+                        _ => false,
+                    }
+                });
+            if let Some(origin) = state.toasts.focus.origin.as_deref() {
+                anchor = anchor.focus_return(origin.to_owned());
+            }
+            el.child(anchor)
+        } else {
+            el
         };
         region = region.toast(el);
     }

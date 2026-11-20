@@ -136,6 +136,103 @@ pub fn order_tables_with_pins(tables: Vec<String>, pinned: &HashSet<String>) -> 
     pinned_tables
 }
 
+/// One level of prefix grouping (F-104). `members` keeps canonical table names;
+/// `prefix` is removed only for display, never for selection, copy or export.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableGroup {
+    pub prefix: String,
+    pub members: Vec<String>,
+}
+
+/// A sidebar catalog entry in flat (default) or grouped presentation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableEntry {
+    Flat(String),
+    Group(TableGroup),
+}
+
+/// The first separator prefix, ending in `_`. One level only: `book_author`
+/// and `book_author_history` both belong to `book_`. Names without a separator,
+/// with an empty prefix, or with an empty suffix cannot be grouped.
+fn group_prefix(name: &str) -> Option<&str> {
+    let at = name.find('_')?;
+    (at > 0 && at + 1 < name.len()).then(|| &name[..=at])
+}
+
+/// Fold names sharing a separator prefix into one-level groups. A prefix needs
+/// at least `min_members` tables; otherwise every member stays flat. Groups are
+/// single-level: nested prefixes remain plain children of the outer group.
+pub fn group_table_names(tables: &[String], min_members: usize) -> Vec<TableEntry> {
+    let mut counts = std::collections::HashMap::new();
+    for name in tables {
+        if let Some(prefix) = group_prefix(name) {
+            *counts.entry(prefix).or_insert(0usize) += 1;
+        }
+    }
+    let mut emitted = HashSet::new();
+    let mut entries = Vec::new();
+    for name in tables {
+        let Some(prefix) = group_prefix(name) else {
+            entries.push(TableEntry::Flat(name.clone()));
+            continue;
+        };
+        if counts.get(prefix).copied().unwrap_or(0) < min_members.max(2) {
+            entries.push(TableEntry::Flat(name.clone()));
+            continue;
+        }
+        if !emitted.insert(prefix.to_owned()) {
+            continue;
+        }
+        let members = tables
+            .iter()
+            .filter(|candidate| group_prefix(candidate.as_str()) == Some(prefix))
+            .cloned()
+            .collect();
+        entries.push(TableEntry::Group(TableGroup {
+            prefix: prefix.to_owned(),
+            members,
+        }));
+    }
+    entries
+}
+
+/// Display label inside a group: the shared prefix is dropped.
+#[allow(dead_code)] // wiring API: start_view.rs renders grouped child rows
+pub fn group_child_label<'a>(prefix: &str, name: &'a str) -> &'a str {
+    name.strip_prefix(prefix).unwrap_or(name)
+}
+
+/// Order by pins first (F-091), then optionally group. Owns nothing durable.
+#[allow(dead_code)] // wiring API: for hosts that order the catalog before install
+pub fn order_and_group_tables(
+    tables: Vec<String>,
+    pinned: &HashSet<String>,
+    grouped: bool,
+) -> Vec<TableEntry> {
+    let ordered = order_tables_with_pins(tables, pinned);
+    if grouped {
+        group_table_names(&ordered, 2)
+    } else {
+        ordered.into_iter().map(TableEntry::Flat).collect()
+    }
+}
+
+/// Catalog rows for the sidebar, recents removed. Returns all-flat entries in
+/// the default mode, so the existing list and its geometry are untouched.
+pub fn grouped_catalog_entries(state: &State) -> Vec<TableEntry> {
+    let recent = recent_names(state);
+    let other: Vec<String> = crate::browse::filter_catalog(&state.tables, &state.table_search.text)
+        .into_iter()
+        .filter(|name| !recent.iter().any(|recent_name| recent_name == name))
+        .map(str::to_owned)
+        .collect();
+    if crate::table_sidebar_host::grouping_enabled(state) {
+        group_table_names(&other, 2)
+    } else {
+        other.into_iter().map(TableEntry::Flat).collect()
+    }
+}
+
 type SaveJob = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 struct SaveState {
@@ -371,14 +468,19 @@ pub(super) fn recent_names(state: &State) -> Vec<String> {
 }
 
 /// Recent rows precede catalog rows and each canonical table name appears once.
+/// Grouping is presentation-only: the same canonical names stay in the same
+/// order, so keyboard navigation and all existing callers are unaffected.
 pub(super) fn visible_names(state: &State) -> Vec<String> {
     let mut names = recent_names(state);
     let mut seen: HashSet<String> = names.iter().cloned().collect();
     names.extend(
-        crate::browse::filter_catalog(&state.tables, &state.table_search.text)
+        grouped_catalog_entries(state)
             .into_iter()
-            .filter(|name| seen.insert((*name).to_owned()))
-            .map(str::to_owned),
+            .flat_map(|entry| match entry {
+                TableEntry::Flat(name) => vec![name],
+                TableEntry::Group(group) => group.members,
+            })
+            .filter(|name| seen.insert(name.clone())),
     );
     names
 }
@@ -464,6 +566,160 @@ mod pin_order_tests {
         assert_eq!(
             order_tables_with_pins(tables.clone(), &HashSet::new()),
             tables
+        );
+    }
+}
+
+#[cfg(test)]
+mod grouping_tests {
+    use super::*;
+    use crate::table_sidebar_host::{grouping_enabled, toggle_grouping};
+
+    fn names(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn shared_prefixes_fold_into_one_level_and_keep_canonical_members() {
+        let tables = names(&[
+            "book_author",
+            "book_publisher",
+            "author_notes",
+            "plain",
+            "_orphan",
+            "trailing_",
+        ]);
+        let entries = group_table_names(&tables, 2);
+        assert_eq!(
+            entries,
+            vec![
+                TableEntry::Group(TableGroup {
+                    prefix: "book_".into(),
+                    members: names(&["book_author", "book_publisher"]),
+                }),
+                TableEntry::Flat("author_notes".into()),
+                TableEntry::Flat("plain".into()),
+                TableEntry::Flat("_orphan".into()),
+                TableEntry::Flat("trailing_".into()),
+            ]
+        );
+        let TableEntry::Group(group) = &entries[0] else {
+            panic!("first entry is a group");
+        };
+        assert_eq!(group_child_label(&group.prefix, "book_author"), "author");
+        assert_eq!(
+            group_child_label(&group.prefix, "book_publisher"),
+            "publisher"
+        );
+    }
+
+    #[test]
+    fn nested_prefixes_stay_children_and_ambiguous_singletons_stay_flat() {
+        let tables = names(&["book_author", "book_author_history", "x_one", "y_two"]);
+        let entries = group_table_names(&tables, 2);
+        assert_eq!(
+            entries,
+            vec![
+                TableEntry::Group(TableGroup {
+                    prefix: "book_".into(),
+                    members: names(&["book_author", "book_author_history"]),
+                }),
+                TableEntry::Flat("x_one".into()),
+                TableEntry::Flat("y_two".into()),
+            ]
+        );
+        let TableEntry::Group(group) = &entries[0] else {
+            panic!("group expected");
+        };
+        assert_eq!(
+            group_child_label(&group.prefix, "book_author_history"),
+            "author_history"
+        );
+        assert_eq!(
+            group_table_names(&names(&["x_one", "y_two"]), 2),
+            vec![
+                TableEntry::Flat("x_one".into()),
+                TableEntry::Flat("y_two".into())
+            ]
+        );
+        assert_eq!(
+            group_table_names(&names(&["book_author"]), 2),
+            vec![TableEntry::Flat("book_author".into())]
+        );
+    }
+
+    #[test]
+    fn default_is_flat_and_toggle_switches_both_ways() {
+        let mut state = State::default();
+        assert!(!grouping_enabled(&state));
+        state.tables = names(&["book_author", "book_publisher", "plain"]);
+        assert_eq!(
+            grouped_catalog_entries(&state),
+            vec![
+                TableEntry::Flat("book_author".into()),
+                TableEntry::Flat("book_publisher".into()),
+                TableEntry::Flat("plain".into())
+            ]
+        );
+        toggle_grouping(&mut state);
+        assert!(grouping_enabled(&state));
+        assert_eq!(
+            grouped_catalog_entries(&state),
+            vec![
+                TableEntry::Group(TableGroup {
+                    prefix: "book_".into(),
+                    members: names(&["book_author", "book_publisher"]),
+                }),
+                TableEntry::Flat("plain".into())
+            ]
+        );
+        toggle_grouping(&mut state);
+        assert!(!grouping_enabled(&state));
+        assert_eq!(grouped_catalog_entries(&state).len(), 3);
+    }
+
+    #[test]
+    fn pins_and_recents_still_rank_ahead_of_grouped_catalog_rows() {
+        let pinned = HashSet::from(["book_author".to_owned()]);
+        assert_eq!(
+            order_and_group_tables(
+                names(&["book_publisher", "book_author", "plain"]),
+                &pinned,
+                true
+            ),
+            vec![
+                TableEntry::Group(TableGroup {
+                    prefix: "book_".into(),
+                    members: names(&["book_author", "book_publisher"]),
+                }),
+                TableEntry::Flat("plain".into())
+            ]
+        );
+        assert_eq!(
+            order_and_group_tables(names(&["book_author", "plain"]), &pinned, false),
+            vec![
+                TableEntry::Flat("book_author".into()),
+                TableEntry::Flat("plain".into())
+            ]
+        );
+        let mut state = State::default();
+        state.tables = names(&["book_author", "book_publisher", "plain"]);
+        state.profile = Some("p".into());
+        state.database = Some("d".into());
+        record_visit(&mut state, "p", "d", "book_publisher");
+        toggle_grouping(&mut state);
+        assert_eq!(
+            recent_names(&state),
+            vec!["book_publisher".to_owned()],
+            "recents remain a separate, first-ranked section"
+        );
+        assert_eq!(
+            grouped_catalog_entries(&state),
+            vec![
+                TableEntry::Flat("book_author".into()),
+                TableEntry::Flat("plain".into())
+            ],
+            "the recent name is excluded from the grouped section"
         );
     }
 }

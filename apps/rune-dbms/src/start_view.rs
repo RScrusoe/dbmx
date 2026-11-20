@@ -630,13 +630,19 @@ fn table_sidebar_section(key: &str, label: &str, count: usize, k: &rune_kit::Kit
 }
 
 fn table_sidebar_row(s: &State, name: &str, k: &rune_kit::Kit) -> El {
+    table_sidebar_row_with_label(s, name, name, k)
+}
+
+/// `name` is the canonical table identity; `display` is only the visible label.
+/// Flat rows pass the same string for both, so their element tree is unchanged.
+fn table_sidebar_row_with_label(s: &State, name: &str, display: &str, k: &rune_kit::Kit) -> El {
     let activate_target = name.to_owned();
     let double_click_target = name.to_owned();
     let context_target = name.to_owned();
     let label = if s.table_sidebar_highlight.as_deref() == Some(name) {
-        format!("› {name}")
+        format!("› {display}")
     } else {
-        name.to_owned()
+        display.to_owned()
     };
     SidebarRow::new(label)
         .icon(&rune_theme_opencode::icons::FILETREE)
@@ -669,6 +675,20 @@ fn table_sidebar_row(s: &State, name: &str, k: &rune_kit::Kit) -> El {
         })
 }
 
+fn table_group_header(prefix: &str, count: usize, k: &rune_kit::Kit) -> El {
+    let label = prefix.trim_end_matches('_');
+    row()
+        .key(format!("table-group-{prefix}"))
+        .h(28.0)
+        .px(8.0)
+        .center_y()
+        .child(
+            text(format!("{label}  {count}"))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        )
+}
+
 fn table_sidebar_empty_label(s: &State) -> String {
     if s.tables.is_empty() {
         return if s.loading {
@@ -690,11 +710,14 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
         .build(k);
     let mut list = Sidebar::new().label("Tables");
     let recent = table_sidebar_navigation::recent_names(s);
-    let other: Vec<String> = browse::filter_catalog(&s.tables, &s.table_search.text)
-        .into_iter()
-        .filter(|name| !recent.iter().any(|recent_name| recent_name == name))
-        .map(str::to_owned)
-        .collect();
+    let other_entries = table_sidebar_navigation::grouped_catalog_entries(s);
+    let other_count: usize = other_entries
+        .iter()
+        .map(|entry| match entry {
+            table_sidebar_navigation::TableEntry::Flat(_) => 1,
+            table_sidebar_navigation::TableEntry::Group(group) => group.members.len(),
+        })
+        .sum();
     if !recent.is_empty() {
         list = list.child(table_sidebar_section(
             "table-section-recent",
@@ -706,7 +729,7 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
             list = list.child(table_sidebar_row(s, name, k));
         }
     }
-    if !recent.is_empty() || !other.is_empty() {
+    if !recent.is_empty() || !other_entries.is_empty() {
         if !recent.is_empty() {
             list = list.child(
                 col()
@@ -725,14 +748,26 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
         list = list.child(table_sidebar_section(
             "table-section-all",
             section,
-            other.len(),
+            other_count,
             k,
         ));
-        for name in &other {
-            list = list.child(table_sidebar_row(s, name, k));
+        for entry in &other_entries {
+            match entry {
+                table_sidebar_navigation::TableEntry::Flat(name) => {
+                    list = list.child(table_sidebar_row(s, name, k));
+                }
+                table_sidebar_navigation::TableEntry::Group(group) => {
+                    list = list.child(table_group_header(&group.prefix, group.members.len(), k));
+                    for member in &group.members {
+                        let display =
+                            table_sidebar_navigation::group_child_label(&group.prefix, member);
+                        list = list.child(table_sidebar_row_with_label(s, member, display, k));
+                    }
+                }
+            }
         }
     }
-    if recent.is_empty() && other.is_empty() {
+    if recent.is_empty() && other_entries.is_empty() {
         list = list.child(
             row()
                 .key("table-empty-state")
