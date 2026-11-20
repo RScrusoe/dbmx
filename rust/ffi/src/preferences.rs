@@ -1,9 +1,10 @@
 //! Rust-only durable preference entry points for the Rune app.
 //!
-//! Pinned tables, saved SQL snippets, and per-profile color tags are
-//! user-authored preferences persisted in `state.sqlite`. These methods are
-//! intentionally outside the `#[uniffi::export] impl ExplorerEngine` block: the
-//! Swift ABI is untouched and only the native Rune console calls them.
+//! Pinned tables, saved SQL snippets, per-profile color tags and environment
+//! labels are user-authored preferences persisted in `state.sqlite`. These
+//! methods are intentionally outside the `#[uniffi::export] impl ExplorerEngine`
+//! block: the Swift ABI is untouched and only the native Rune console calls
+//! them.
 
 use crate::{ExplorerEngine, ExplorerError};
 use my_dbms_persistence::{
@@ -41,7 +42,7 @@ pub struct EnvironmentLabelRecord {
     pub environment: String,
 }
 
-fn map_error(error: PersistenceError, invalid: ExplorerError) -> ExplorerError {
+fn map_error(error: &PersistenceError, invalid: ExplorerError) -> ExplorerError {
     match error {
         PersistenceError::InvalidPinnedTable
         | PersistenceError::InvalidSavedSnippet
@@ -55,6 +56,11 @@ impl ExplorerEngine {
     // ----- F-091: pinned tables -------------------------------------------
 
     /// Lists a scope's pins in explicit order (pins rank first in consumers).
+    ///
+    /// # Errors
+    /// Returns `ExplorerError::InvalidProfile` for invalid identifiers and
+    /// `ExplorerError::Persistence` when the store read fails.
+    #[allow(clippy::needless_pass_by_value)] // callers in the app shell pass owned Strings
     pub fn pinned_tables(
         &self,
         profile_id: String,
@@ -65,7 +71,7 @@ impl ExplorerEngine {
         let pins = store
             .pinned_tables()
             .list(&id, &database)
-            .map_err(|error| map_error(error, ExplorerError::InvalidProfile))?;
+            .map_err(|error| map_error(&error, ExplorerError::InvalidProfile))?;
         Ok(pins
             .into_iter()
             .map(|pin| PinnedTableRecord {
@@ -77,6 +83,11 @@ impl ExplorerEngine {
     }
 
     /// Pins a table. Re-pinning the same triple is a no-op.
+    ///
+    /// # Errors
+    /// Returns `ExplorerError::InvalidProfile` for invalid identifiers and
+    /// `ExplorerError::Persistence` when the store write fails.
+    #[allow(clippy::needless_pass_by_value)] // callers in the app shell pass owned Strings
     pub fn add_pinned_table(
         &self,
         profile_id: String,
@@ -88,10 +99,15 @@ impl ExplorerEngine {
         store
             .pinned_tables()
             .add(&id, &database, &table)
-            .map_err(|error| map_error(error, ExplorerError::InvalidProfile))
+            .map_err(|error| map_error(&error, ExplorerError::InvalidProfile))
     }
 
     /// Removes a pin and reports whether it existed.
+    ///
+    /// # Errors
+    /// Returns `ExplorerError::InvalidProfile` for invalid identifiers and
+    /// `ExplorerError::Persistence` when the store write fails.
+    #[allow(clippy::needless_pass_by_value)] // callers in the app shell pass owned Strings
     pub fn remove_pinned_table(
         &self,
         profile_id: String,
@@ -103,18 +119,21 @@ impl ExplorerEngine {
         store
             .pinned_tables()
             .remove(&id, &database, &table)
-            .map_err(|error| map_error(error, ExplorerError::InvalidProfile))
+            .map_err(|error| map_error(&error, ExplorerError::InvalidProfile))
     }
 
     // ----- F-092: saved SQL snippets --------------------------------------
 
     /// Lists all saved snippets in stable name order.
+    ///
+    /// # Errors
+    /// Returns `ExplorerError::Persistence` when the store read fails.
     pub fn saved_snippets(&self) -> Result<Vec<SavedSnippetRecord>, ExplorerError> {
         let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
         let snippets = store
             .saved_snippets()
             .list()
-            .map_err(|error| map_error(error, ExplorerError::InvalidQuery))?;
+            .map_err(|error| map_error(&error, ExplorerError::InvalidQuery))?;
         Ok(snippets
             .into_iter()
             .map(|snippet| SavedSnippetRecord {
@@ -126,57 +145,83 @@ impl ExplorerEngine {
     }
 
     /// Inserts or updates a snippet by stable ID. Only name and SQL are stored.
+    ///
+    /// # Errors
+    /// Returns `ExplorerError::InvalidQuery` for invalid input and
+    /// `ExplorerError::Persistence` when the store write fails.
+    #[allow(clippy::needless_pass_by_value)] // callers in the app shell pass owned Strings
     pub fn save_snippet(&self, id: String, name: String, sql: String) -> Result<(), ExplorerError> {
         let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
         store
             .saved_snippets()
             .save(&id, &name, &sql)
-            .map_err(|error| map_error(error, ExplorerError::InvalidQuery))
+            .map_err(|error| map_error(&error, ExplorerError::InvalidQuery))
     }
 
     /// Removes a snippet and reports whether it existed.
+    ///
+    /// # Errors
+    /// Returns `ExplorerError::InvalidQuery` for an invalid ID and
+    /// `ExplorerError::Persistence` when the store write fails.
+    #[allow(clippy::needless_pass_by_value)] // callers in the app shell pass owned Strings
     pub fn delete_snippet(&self, id: String) -> Result<bool, ExplorerError> {
         let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
         store
             .saved_snippets()
             .delete(&id)
-            .map_err(|error| map_error(error, ExplorerError::InvalidQuery))
+            .map_err(|error| map_error(&error, ExplorerError::InvalidQuery))
     }
 
     // ----- F-093: per-connection color tags --------------------------------
 
     /// Reads one profile's color tag, if set.
+    ///
+    /// # Errors
+    /// Returns `ExplorerError::InvalidProfile` for an invalid ID and
+    /// `ExplorerError::Persistence` when the store read fails.
     pub fn color_tag(&self, profile_id: String) -> Result<Option<String>, ExplorerError> {
         let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
         let id = ConnectionProfileId::new(profile_id);
         store
             .connection_color_tags()
             .get(&id)
-            .map_err(|error| map_error(error, ExplorerError::InvalidProfile))
+            .map_err(|error| map_error(&error, ExplorerError::InvalidProfile))
     }
 
     /// Sets or replaces a profile's color tag from the Rune-only palette.
+    ///
+    /// # Errors
+    /// Returns `ExplorerError::InvalidProfile` for an invalid ID or color and
+    /// `ExplorerError::Persistence` when the store write fails.
+    #[allow(clippy::needless_pass_by_value)] // callers in the app shell pass owned Strings
     pub fn set_color_tag(&self, profile_id: String, color: String) -> Result<(), ExplorerError> {
         let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
         let id = ConnectionProfileId::new(profile_id);
         store
             .connection_color_tags()
             .set(&id, &color)
-            .map_err(|error| map_error(error, ExplorerError::InvalidProfile))
+            .map_err(|error| map_error(&error, ExplorerError::InvalidProfile))
     }
 
     /// Removes a profile's color tag and reports whether it existed.
+    ///
+    /// # Errors
+    /// Returns `ExplorerError::InvalidProfile` for an invalid ID and
+    /// `ExplorerError::Persistence` when the store write fails.
     pub fn remove_color_tag(&self, profile_id: String) -> Result<bool, ExplorerError> {
         let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
         let id = ConnectionProfileId::new(profile_id);
         store
             .connection_color_tags()
             .remove(&id)
-            .map_err(|error| map_error(error, ExplorerError::InvalidProfile))
+            .map_err(|error| map_error(&error, ExplorerError::InvalidProfile))
     }
 
     /// Loads every color tag in one bounded read, for decorating the tab strip
     /// and title bar.
+    ///
+    /// # Errors
+    /// Returns `ExplorerError::Persistence` when the store read fails.
     pub fn all_color_tags(&self) -> Result<Vec<ColorTagRecord>, ExplorerError> {
         let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
         let tags = store
@@ -195,17 +240,26 @@ impl ExplorerEngine {
     // ----- F-101: display-only environment labels ---------------------------
 
     /// Reads one profile's environment label, if set.
+    ///
+    /// # Errors
+    /// Returns `ExplorerError::InvalidProfile` for an invalid ID and
+    /// `ExplorerError::Persistence` when the store read fails.
     pub fn environment_label(&self, profile_id: String) -> Result<Option<String>, ExplorerError> {
         let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
         let id = ConnectionProfileId::new(profile_id);
         store
             .connection_environments()
             .get(&id)
-            .map_err(|error| map_error(error, ExplorerError::InvalidProfile))
+            .map_err(|error| map_error(&error, ExplorerError::InvalidProfile))
     }
 
     /// Sets or replaces a profile's environment label. Display only: this never
     /// reads or changes the profile's explicit access mode.
+    ///
+    /// # Errors
+    /// Returns `ExplorerError::InvalidProfile` for an invalid ID or label and
+    /// `ExplorerError::Persistence` when the store write fails.
+    #[allow(clippy::needless_pass_by_value)] // callers in the app shell pass owned Strings
     pub fn set_environment_label(
         &self,
         profile_id: String,
@@ -216,21 +270,28 @@ impl ExplorerEngine {
         store
             .connection_environments()
             .set(&id, &environment)
-            .map_err(|error| map_error(error, ExplorerError::InvalidProfile))
+            .map_err(|error| map_error(&error, ExplorerError::InvalidProfile))
     }
 
     /// Clears a profile's label (`unset`) and reports whether it existed.
+    ///
+    /// # Errors
+    /// Returns `ExplorerError::InvalidProfile` for an invalid ID and
+    /// `ExplorerError::Persistence` when the store write fails.
     pub fn remove_environment_label(&self, profile_id: String) -> Result<bool, ExplorerError> {
         let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
         let id = ConnectionProfileId::new(profile_id);
         store
             .connection_environments()
             .remove(&id)
-            .map_err(|error| map_error(error, ExplorerError::InvalidProfile))
+            .map_err(|error| map_error(&error, ExplorerError::InvalidProfile))
     }
 
     /// Loads every environment label in one bounded read, for decorating the
     /// connection sidebar.
+    ///
+    /// # Errors
+    /// Returns `ExplorerError::Persistence` when the store read fails.
     pub fn all_environment_labels(&self) -> Result<Vec<EnvironmentLabelRecord>, ExplorerError> {
         let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
         let labels = store

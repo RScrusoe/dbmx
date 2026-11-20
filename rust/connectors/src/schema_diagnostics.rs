@@ -27,6 +27,7 @@ const MAX_INDEX_COLUMNS: usize = 16;
 pub const SCHEMA_SCAN_SQL: &str = "SELECT CAST(t.table_name AS CHAR), \
          CAST(s.index_name AS CHAR), CAST(s.column_name AS CHAR), \
          CAST(s.seq_in_index AS CHAR), CAST(s.non_unique AS CHAR), \
+         CAST(s.sub_part AS CHAR), CAST(s.index_type AS CHAR), \
          CAST(t.table_collation AS CHAR), \
          CAST(sc.default_collation_name AS CHAR), CAST(t.engine AS CHAR) \
          FROM information_schema.tables t \
@@ -77,6 +78,8 @@ pub struct SchemaMetadataRow {
     pub column_name: Option<String>,
     pub seq_in_index: Option<String>,
     pub non_unique: Option<String>,
+    pub sub_part: Option<String>,
+    pub index_type: Option<String>,
     pub table_collation: Option<String>,
     pub schema_collation: Option<String>,
     pub table_engine: Option<String>,
@@ -86,6 +89,9 @@ pub struct SchemaMetadataRow {
 struct IndexAccumulator {
     is_unique: bool,
     columns: Vec<(u32, String)>,
+    /// Per-column prefix length (`sub_part`); zero means the whole column.
+    prefixes: Vec<(u32, u32)>,
+    index_type: Option<String>,
 }
 
 #[derive(Default)]
@@ -137,6 +143,8 @@ impl MySqlExplorer {
                         Option<String>,
                         Option<String>,
                         Option<String>,
+                        Option<String>,
+                        Option<String>,
                     ),
                 >(SCHEMA_SCAN_SQL)
                 .bind(database)
@@ -151,7 +159,7 @@ impl MySqlExplorer {
         let rows = complete_diagnostic(&self.diagnostics, span, query.await, |rows| {
             DiagnosticDetails {
                 rows: Some(rows.len() as u64),
-                columns: Some(8),
+                columns: Some(10),
                 ..DiagnosticDetails::default()
             }
         })?;
@@ -165,6 +173,8 @@ impl MySqlExplorer {
                     column_name,
                     seq_in_index,
                     non_unique,
+                    sub_part,
+                    index_type,
                     table_collation,
                     schema_collation,
                     table_engine,
@@ -174,6 +184,8 @@ impl MySqlExplorer {
                     column_name,
                     seq_in_index,
                     non_unique,
+                    sub_part,
+                    index_type,
                     table_collation,
                     schema_collation,
                     table_engine,
@@ -196,6 +208,28 @@ pub fn analyze_schema_metadata(rows: &[SchemaMetadataRow]) -> SchemaScan {
         scan.truncated = true;
     }
 
+    let tables = collect_schema_tables(rows, &mut scan);
+    scan.tables_examined = tables.len();
+
+    for (table_name, table) in tables {
+        check_primary_key(&mut scan, &table_name, &table);
+        check_redundant_indexes(&mut scan, &table_name, &table);
+        check_collation_mismatch(&mut scan, &table_name, &table);
+    }
+
+    scan.findings.sort_by(|left, right| {
+        left.severity
+            .cmp(&right.severity)
+            .then_with(|| left.object_name.cmp(&right.object_name))
+            .then_with(|| left.check_id.cmp(right.check_id))
+    });
+    scan
+}
+
+fn collect_schema_tables(
+    rows: &[SchemaMetadataRow],
+    scan: &mut SchemaScan,
+) -> BTreeMap<String, TableAccumulator> {
     let mut tables: BTreeMap<String, TableAccumulator> = BTreeMap::new();
     for row in rows.iter().take(MAX_SCHEMA_SCAN_ROWS) {
         let Some(table_name) = bounded_optional(row.table_name.as_deref(), MAX_OBJECT_NAME_CHARS)
@@ -238,6 +272,20 @@ pub fn analyze_schema_metadata(rows: &[SchemaMetadataRow]) -> SchemaScan {
             continue;
         }
         let index = table.indexes.entry(index_name).or_default();
+        if let Some(index_type) = bounded_optional(row.index_type.as_deref(), MAX_OBJECT_NAME_CHARS)
+        {
+            if index.index_type.is_none() {
+                index.index_type = Some(index_type);
+            }
+        }
+        let prefix = row
+            .sub_part
+            .as_deref()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        if index.prefixes.len() < MAX_INDEX_COLUMNS {
+            index.prefixes.push((sequence, prefix));
+        }
         if row
             .non_unique
             .as_deref()
@@ -252,125 +300,139 @@ pub fn analyze_schema_metadata(rows: &[SchemaMetadataRow]) -> SchemaScan {
             scan.truncated = true;
         }
     }
-    scan.tables_examined = tables.len();
+    tables
+}
 
-    for (table_name, table) in tables {
-        if !table
-            .indexes
-            .keys()
-            .any(|name| name.eq_ignore_ascii_case("PRIMARY"))
-        {
+fn check_primary_key(scan: &mut SchemaScan, table_name: &str, table: &TableAccumulator) {
+    if !table
+        .indexes
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case("PRIMARY"))
+    {
+        push(
+            scan,
+            SchemaFinding {
+                check_id: "no-primary-key",
+                severity: SchemaFindingSeverity::Warning,
+                object_name: bounded_text(table_name, MAX_OBJECT_NAME_CHARS),
+                explanation: bounded_text(
+                    "This table has no primary key. Rows cannot be addressed unambiguously, and replication and point-in-time fixes are harder. Pick a stable unique column before using the suggested statement.",
+                    MAX_EXPLANATION_CHARS,
+                ),
+                suggested_sql: Some(bounded_text(
+                    &format!(
+                        "ALTER TABLE {} ADD PRIMARY KEY (`id`);",
+                        quote_identifier(table_name)
+                    ),
+                    MAX_SUGGESTED_SQL_CHARS,
+                )),
+            },
+        );
+    }
+}
+
+fn check_redundant_indexes(scan: &mut SchemaScan, table_name: &str, table: &TableAccumulator) {
+    let mut signatures: HashMap<String, (String, bool)> = HashMap::new();
+    for (index_name, index) in &table.indexes {
+        if index.columns.is_empty() {
+            continue;
+        }
+        let mut columns = index.columns.clone();
+        columns.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        let signature = columns
+            .iter()
+            .map(|(ordinal, column)| {
+                let prefix = index
+                    .prefixes
+                    .iter()
+                    .find(|(prefix_ordinal, _)| prefix_ordinal == ordinal)
+                    .map_or(0, |(_, length)| *length);
+                format!("{}_{prefix}", column.to_ascii_lowercase())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let signature = format!(
+            "{signature}|{}",
+            index
+                .index_type
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        );
+        if let Some((first_name, first_unique)) = signatures.get(&signature) {
+            let drop_name = if *first_unique && !index.is_unique {
+                index_name
+            } else {
+                first_name
+            };
+            // A PRIMARY index is a table constraint, not a droppable index;
+            // never suggest `DROP INDEX PRIMARY`.
+            if drop_name.eq_ignore_ascii_case("PRIMARY") {
+                continue;
+            }
             push(
-                &mut scan,
+                scan,
                 SchemaFinding {
-                    check_id: "no-primary-key",
-                    severity: SchemaFindingSeverity::Warning,
-                    object_name: bounded_text(&table_name, MAX_OBJECT_NAME_CHARS),
+                    check_id: "redundant-index",
+                    severity: SchemaFindingSeverity::Notice,
+                    object_name: bounded_text(
+                        &format!("{table_name}.{drop_name}"),
+                        MAX_OBJECT_NAME_CHARS,
+                    ),
                     explanation: bounded_text(
                         &format!(
-                            "This table has no primary key. Rows cannot be addressed unambiguously, and replication and point-in-time fixes are harder. Pick a stable unique column before using the suggested statement."
+                            "Indexes `{first_name}` and `{index_name}` cover the same columns in the same order. Keeping both adds write cost without helping reads; the non-unique copy can be dropped."
                         ),
                         MAX_EXPLANATION_CHARS,
                     ),
                     suggested_sql: Some(bounded_text(
                         &format!(
-                            "ALTER TABLE {} ADD PRIMARY KEY (`id`);",
-                            quote_identifier(&table_name)
+                            "ALTER TABLE {} DROP INDEX {};",
+                            quote_identifier(table_name),
+                            quote_identifier(drop_name)
+                        ),
+                        MAX_SUGGESTED_SQL_CHARS,
+                    )),
+                },
+            );
+        } else {
+            signatures.insert(signature, (index_name.clone(), index.is_unique));
+        }
+    }
+}
+
+fn check_collation_mismatch(scan: &mut SchemaScan, table_name: &str, table: &TableAccumulator) {
+    if let (Some(collation), Some(schema_collation)) = (
+        table.collation.as_deref(),
+        table.schema_collation.as_deref(),
+    ) {
+        if !collation.eq_ignore_ascii_case(schema_collation) {
+            let charset = collation.split('_').next().unwrap_or(collation);
+            push(
+                scan,
+                SchemaFinding {
+                    check_id: "collation-mismatch",
+                    severity: SchemaFindingSeverity::Notice,
+                    object_name: bounded_text(table_name, MAX_OBJECT_NAME_CHARS),
+                    explanation: bounded_text(
+                        &format!(
+                            "This table uses `{collation}` while the database default is `{schema_collation}`. Mixed collations can change comparison and join results unexpectedly."
+                        ),
+                        MAX_EXPLANATION_CHARS,
+                    ),
+                    suggested_sql: Some(bounded_text(
+                        &format!(
+                            "ALTER TABLE {} CONVERT TO CHARACTER SET {} COLLATE {};",
+                            quote_identifier(table_name),
+                            quote_identifier(charset),
+                            quote_identifier(schema_collation)
                         ),
                         MAX_SUGGESTED_SQL_CHARS,
                     )),
                 },
             );
         }
-
-        let mut signatures: HashMap<String, (String, bool)> = HashMap::new();
-        for (index_name, index) in &table.indexes {
-            if index.columns.is_empty() {
-                continue;
-            }
-            let mut columns = index.columns.clone();
-            columns.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-            let signature = columns
-                .iter()
-                .map(|(_, column)| column.to_ascii_lowercase())
-                .collect::<Vec<_>>()
-                .join(", ");
-            if let Some((first_name, first_unique)) = signatures.get(&signature) {
-                let drop_name = if *first_unique && !index.is_unique {
-                    index_name
-                } else {
-                    first_name
-                };
-                push(
-                    &mut scan,
-                    SchemaFinding {
-                        check_id: "redundant-index",
-                        severity: SchemaFindingSeverity::Notice,
-                        object_name: bounded_text(
-                            &format!("{table_name}.{drop_name}"),
-                            MAX_OBJECT_NAME_CHARS,
-                        ),
-                        explanation: bounded_text(
-                            &format!(
-                                "Indexes `{first_name}` and `{index_name}` cover the same columns in the same order. Keeping both adds write cost without helping reads; the non-unique copy can be dropped."
-                            ),
-                            MAX_EXPLANATION_CHARS,
-                        ),
-                        suggested_sql: Some(bounded_text(
-                            &format!(
-                                "ALTER TABLE {} DROP INDEX {};",
-                                quote_identifier(&table_name),
-                                quote_identifier(drop_name)
-                            ),
-                            MAX_SUGGESTED_SQL_CHARS,
-                        )),
-                    },
-                );
-            } else {
-                signatures.insert(signature, (index_name.clone(), index.is_unique));
-            }
-        }
-
-        if let (Some(collation), Some(schema_collation)) = (
-            table.collation.as_deref(),
-            table.schema_collation.as_deref(),
-        ) {
-            if !collation.eq_ignore_ascii_case(schema_collation) {
-                let charset = collation.split('_').next().unwrap_or(collation);
-                push(
-                    &mut scan,
-                    SchemaFinding {
-                        check_id: "collation-mismatch",
-                        severity: SchemaFindingSeverity::Notice,
-                        object_name: bounded_text(&table_name, MAX_OBJECT_NAME_CHARS),
-                        explanation: bounded_text(
-                            &format!(
-                                "This table uses `{collation}` while the database default is `{schema_collation}`. Mixed collations can change comparison and join results unexpectedly."
-                            ),
-                            MAX_EXPLANATION_CHARS,
-                        ),
-                        suggested_sql: Some(bounded_text(
-                            &format!(
-                                "ALTER TABLE {} CONVERT TO CHARACTER SET {} COLLATE {};",
-                                quote_identifier(&table_name),
-                                quote_identifier(charset),
-                                quote_identifier(schema_collation)
-                            ),
-                            MAX_SUGGESTED_SQL_CHARS,
-                        )),
-                    },
-                );
-            }
-        }
     }
-
-    scan.findings.sort_by(|left, right| {
-        left.severity
-            .cmp(&right.severity)
-            .then_with(|| left.object_name.cmp(&right.object_name))
-            .then_with(|| left.check_id.cmp(right.check_id))
-    });
-    scan
 }
 
 fn push(scan: &mut SchemaScan, finding: SchemaFinding) {
@@ -415,6 +477,8 @@ mod tests {
             column_name: column.map(str::to_owned),
             seq_in_index: seq.map(str::to_owned),
             non_unique: Some("1".into()),
+            sub_part: None,
+            index_type: None,
             table_collation: Some("utf8mb4_0900_ai_ci".into()),
             schema_collation: Some("utf8mb4_0900_ai_ci".into()),
             table_engine: Some("InnoDB".into()),
@@ -425,6 +489,8 @@ mod tests {
     fn scan_sql_is_read_only_and_bounded() {
         assert!(query_is_read_only(SCHEMA_SCAN_SQL));
         assert!(SCHEMA_SCAN_SQL.contains(&format!("LIMIT {MAX_SCHEMA_SCAN_ROWS}")));
+        assert!(SCHEMA_SCAN_SQL.contains("CAST(s.sub_part AS CHAR)"));
+        assert!(SCHEMA_SCAN_SQL.contains("CAST(s.index_type AS CHAR)"));
         assert!(!SCHEMA_SCAN_SQL.contains(';'));
     }
 
@@ -483,6 +549,56 @@ mod tests {
             )));
         assert_eq!(scan.findings[0].severity, SchemaFindingSeverity::Warning);
         assert!(!scan.truncated);
+    }
+
+    #[test]
+    fn redundant_index_signature_includes_prefix_length_and_index_type() {
+        let mut ten = row("events", Some("ix_ten"), Some("title"), Some("1"));
+        ten.sub_part = Some("10".into());
+        ten.index_type = Some("BTREE".into());
+        let mut twenty = row("events", Some("ix_twenty"), Some("title"), Some("1"));
+        twenty.sub_part = Some("20".into());
+        twenty.index_type = Some("BTREE".into());
+        let mut hash = row("events", Some("ix_hash"), Some("title"), Some("1"));
+        hash.sub_part = Some("10".into());
+        hash.index_type = Some("HASH".into());
+
+        let scan = analyze_schema_metadata(&[ten, twenty, hash]);
+        assert!(!scan
+            .findings
+            .iter()
+            .any(|finding| finding.check_id == "redundant-index"));
+    }
+
+    #[test]
+    fn matching_prefix_and_type_still_reports_a_redundant_index() {
+        let mut primary = row("events", Some("PRIMARY"), Some("id"), Some("1"));
+        primary.non_unique = Some("0".into());
+        primary.index_type = Some("BTREE".into());
+        let mut duplicate = row("events", Some("ix_dup"), Some("id"), Some("1"));
+        duplicate.index_type = Some("btree".into());
+
+        let scan = analyze_schema_metadata(&[primary, duplicate]);
+        assert!(scan.findings.iter().any(|finding| {
+            finding.check_id == "redundant-index"
+                && finding.object_name == "events.ix_dup"
+                && finding.suggested_sql.as_deref()
+                    == Some("ALTER TABLE `events` DROP INDEX `ix_dup`;")
+        }));
+    }
+
+    #[test]
+    fn primary_is_never_a_drop_candidate() {
+        let mut unique = row("events", Some("ix_unique"), Some("id"), Some("1"));
+        unique.non_unique = Some("0".into());
+        let primary = row("events", Some("PRIMARY"), Some("id"), Some("1"));
+
+        let scan = analyze_schema_metadata(&[unique, primary]);
+        assert_eq!(scan.tables_examined, 1);
+        assert!(!scan
+            .findings
+            .iter()
+            .any(|finding| finding.check_id == "redundant-index"));
     }
 
     #[test]

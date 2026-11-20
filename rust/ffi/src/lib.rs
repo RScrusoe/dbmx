@@ -64,6 +64,40 @@ pub use query_continuation::{
 };
 pub use schema_diagnostics::{SchemaFindingRecord, SchemaFindingSeverity, SchemaScanRecord};
 
+/// Rust-only outcome of one guarded cell write. Unlike the connector-level
+/// outcome this also covers engines that cannot run an optimistic compare at
+/// all. Not a `UniFFI` record: only the Rune app calls this path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GuardedCellWriteOutcome {
+    /// The value still matched the loaded snapshot and the write committed.
+    Written,
+    /// The server value changed since load; nothing was written.
+    Conflict {
+        loaded: Option<String>,
+        server: Option<String>,
+        mine: Option<String>,
+    },
+    /// This connection offers no optimistic compare; nothing was written.
+    GuardUnsupported,
+}
+
+impl From<GuardedCellUpdateOutcome> for GuardedCellWriteOutcome {
+    fn from(outcome: GuardedCellUpdateOutcome) -> Self {
+        match outcome {
+            GuardedCellUpdateOutcome::Written => Self::Written,
+            GuardedCellUpdateOutcome::Conflict {
+                loaded,
+                server,
+                mine,
+            } => Self::Conflict {
+                loaded,
+                server,
+                mine,
+            },
+        }
+    }
+}
+
 /// Stable identifier for this workspace component.
 pub const COMPONENT_NAME: &str = "ffi";
 
@@ -92,6 +126,29 @@ const MAX_USAGE_FLUSH_ATTEMPTS: u64 = 3;
 /// map only needs to hold the runs actually outstanding at one instant. The
 /// cap is a defensive bound, not an expected operating size.
 const MAX_TRACKED_QUERY_RUNS: usize = 256;
+
+/// Builds the engine's Tokio runtime, logging the fixed initialization-failure
+/// signal with the open operation's elapsed time.
+fn build_engine_runtime(started: Instant) -> Result<tokio::runtime::Runtime, ExplorerError> {
+    tokio::runtime::Builder::new_multi_thread()
+        // Four workers so pool connects, page fetches, counts, and
+        // overview metadata do not serialize behind each other on the
+        // previous two-thread pool during parallel tab restore.
+        .worker_threads(4)
+        .enable_io()
+        .enable_time()
+        .build()
+        .map_err(|_| {
+            tracing::error!(
+                event = "engine_open",
+                phase = "end",
+                outcome = "failure",
+                elapsed_ms = elapsed_ms(started),
+                error_kind = "initialization"
+            );
+            ExplorerError::Initialization
+        })
+}
 
 /// Initializes the process-global macOS Unified Logging subscriber once.
 ///
@@ -600,7 +657,7 @@ pub struct TablePageRecord {
 }
 
 /// A keyset-continuable grid page returned by [`ExplorerEngine::browse_keyset_page_in_session`].
-/// This record is Rust-only and is not part of the UniFFI surface: the exported
+/// This record is Rust-only and is not part of the `UniFFI` surface: the exported
 /// `TablePageRecord` and `TableBrowseInput` are deliberately unchanged. The
 /// Rune app carries `next_primary_key` in its process-lifetime per-tab browse
 /// state and passes it back as the continuation cursor on the next sequential
@@ -799,7 +856,7 @@ pub struct ExplorerEngine {
     /// Entries are inserted when a tracked query captures its id and removed by
     /// a guard when that query finishes, so a stale run can never resolve to a
     /// connection that the pool has since reused. Never persisted.
-    query_run_connection_ids: Arc<Mutex<HashMap<(String, u64), Arc<Mutex<Option<u64>>>>>>,
+    query_run_connection_ids: QueryConnectionIds,
     /// In-memory usage-event buffer. Browse/query/probe hooks push small
     /// structs here (string clones plus integers, no I/O); the debounced
     /// saver path (`write_app_setting`) flushes them to `SQLite`. Never flushed
@@ -880,6 +937,13 @@ struct PoolEntry<E> {
     epoch: u64,
 }
 
+/// One app-owned query-run identity: profile id plus the run's generation.
+type QueryRunKey = (String, u64);
+/// Slot holding the server connection id captured for one in-flight run.
+type QueryConnectionSlot = Arc<Mutex<Option<u64>>>;
+/// Shared map of in-flight run identities to their connection-id slots.
+type QueryConnectionIds = Arc<Mutex<HashMap<QueryRunKey, QueryConnectionSlot>>>;
+
 /// Removes one run's connection-id mapping when the tracked query finishes.
 ///
 /// Holding this guard for exactly the in-flight window makes the mapping mean
@@ -888,14 +952,23 @@ struct PoolEntry<E> {
 /// cancellation) prevents a later Stop click from killing a connection the
 /// pool has already reused for unrelated work.
 struct QueryRunConnectionGuard {
-    map: Arc<Mutex<HashMap<(String, u64), Arc<Mutex<Option<u64>>>>>>,
-    key: (String, u64),
+    map: QueryConnectionIds,
+    key: QueryRunKey,
+    /// The exact slot this guard registered. A re-registration under the same
+    /// key installs a different slot; this guard must not remove that newer
+    /// mapping when it eventually drops.
+    slot: QueryConnectionSlot,
 }
 
 impl Drop for QueryRunConnectionGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = self.map.lock() {
-            map.remove(&self.key);
+            let still_ours = map
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.slot));
+            if still_ours {
+                map.remove(&self.key);
+            }
         }
     }
 }
@@ -1028,49 +1101,54 @@ impl SchemaMemo {
         true
     }
 
-    fn insert_columns(&mut self, key: SchemaMemoKey, value: SchemaMemoValue, version: i64) -> bool {
-        let evicted = if self.entries.contains_key(&key) {
+    fn insert_columns(
+        &mut self,
+        key: &SchemaMemoKey,
+        value: SchemaMemoValue,
+        version: i64,
+    ) -> bool {
+        let evicted = if self.entries.contains_key(key) {
             false
         } else {
             self.evict_if_full()
         };
         self.entry_versions.insert(key.clone(), version);
         self.entries.insert(key.clone(), value);
-        self.touch(&key);
+        self.touch(key);
         evicted
     }
 
     fn insert_primary_keys(
         &mut self,
-        key: SchemaMemoKey,
+        key: &SchemaMemoKey,
         value: Arc<Vec<String>>,
         version: i64,
     ) -> bool {
-        let evicted = if self.primary_keys.contains_key(&key) {
+        let evicted = if self.primary_keys.contains_key(key) {
             false
         } else {
             self.evict_if_full()
         };
         self.primary_key_versions.insert(key.clone(), version);
         self.primary_keys.insert(key.clone(), value);
-        self.touch(&key);
+        self.touch(key);
         evicted
     }
 
     fn insert_foreign_keys(
         &mut self,
-        key: SchemaMemoKey,
+        key: &SchemaMemoKey,
         value: Arc<Vec<ForeignKeyDescription>>,
         version: i64,
     ) -> bool {
-        let evicted = if self.foreign_keys.contains_key(&key) {
+        let evicted = if self.foreign_keys.contains_key(key) {
             false
         } else {
             self.evict_if_full()
         };
         self.foreign_key_versions.insert(key.clone(), version);
         self.foreign_keys.insert(key.clone(), value);
-        self.touch(&key);
+        self.touch(key);
         evicted
     }
 
@@ -1153,11 +1231,11 @@ impl TableCatalogMemo {
 
     fn insert(
         &mut self,
-        key: TableCatalogMemoKey,
+        key: &TableCatalogMemoKey,
         value: TableCatalogMemoValue,
         version: i64,
     ) -> bool {
-        let evicted = if self.entries.contains_key(&key) {
+        let evicted = if self.entries.contains_key(key) {
             false
         } else if self.entries.len() >= TABLE_CATALOG_MEMO_MAX_ENTRIES {
             match self
@@ -1178,7 +1256,7 @@ impl TableCatalogMemo {
         };
         self.versions.insert(key.clone(), version);
         self.entries.insert(key.clone(), value);
-        self.touch(&key);
+        self.touch(key);
         evicted
     }
 
@@ -1218,7 +1296,9 @@ struct CompletionMemo {
 
 impl CompletionMemo {
     /// Looks up by borrowed fields so repeated keystrokes do not allocate the
-    /// profile, database or SQL strings on the hit path.
+    /// profile, database or SQL strings on the hit path. All inputs are needed
+    /// to validate one cached result, so grouping them would only add indirection.
+    #[allow(clippy::too_many_arguments)]
     fn lookup(
         &self,
         profile_id: &str,
@@ -1818,24 +1898,7 @@ impl ExplorerEngine {
             elapsed_ms = elapsed_ms(started),
             schema_version
         );
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            // Four workers so pool connects, page fetches, counts, and
-            // overview metadata do not serialize behind each other on the
-            // previous two-thread pool during parallel tab restore.
-            .worker_threads(4)
-            .enable_io()
-            .enable_time()
-            .build()
-            .map_err(|_| {
-                tracing::error!(
-                    event = "engine_open",
-                    phase = "end",
-                    outcome = "failure",
-                    elapsed_ms = elapsed_ms(started),
-                    error_kind = "initialization"
-                );
-                ExplorerError::Initialization
-            })?;
+        let runtime = build_engine_runtime(started)?;
         let engine = Arc::new(Self {
             store: Mutex::new(store),
             diagnostics: Arc::new(DiagnosticsRecorder::new()),
@@ -3042,35 +3105,14 @@ impl ExplorerEngine {
         if !refresh {
             let cache_started = Instant::now();
             if let Some(page) = matching_page {
-                tracing::debug!(
-                    event = "table_page_cache",
-                    outcome = "hit",
-                    elapsed_us = elapsed_us(cache_started),
-                    cells = page.row_count.saturating_mul(page.column_count)
-                );
-                self.diagnostics.record_signal(
-                    "table_page_cache",
-                    Some(&database),
-                    Some(&table),
-                    ConnectorDiagnosticOutcome::Success,
-                    ConnectorDiagnosticDetails {
-                        cache_state: Some(ConnectorDiagnosticCacheState::Hit),
-                        rows: Some(u64::from(page.row_count)),
-                        columns: Some(u64::from(page.column_count)),
-                        ..ConnectorDiagnosticDetails::default()
-                    },
-                );
-                self.buffer_usage(Self::browse_usage_event(
+                self.record_browse_hit(
                     &profile_id,
                     &database,
                     &table,
                     &input,
-                    false,
-                    true,
-                    page.effective_sort.as_ref(),
-                    None,
-                    Some(elapsed_ms_u64(cache_started)),
-                ));
+                    page.as_ref(),
+                    cache_started,
+                );
                 return Ok(shared_page_for_known_schema(page, known_schema_generation));
             }
             self.diagnostics.record_signal(
@@ -3133,7 +3175,7 @@ impl ExplorerEngine {
     /// in priority order. They participate in the retained-session cache
     /// identity, the byte accounting, and the page fetch. Nothing here touches
     /// the durable browse preference: secondary keys are process-lifetime UI
-    /// state owned by the caller. The exported UniFFI surface is unchanged.
+    /// state owned by the caller. The exported `UniFFI` surface is unchanged.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn browse_page_in_session_with_sorts(
         &self,
@@ -3219,7 +3261,7 @@ impl ExplorerEngine {
             &database,
             &table,
             input.clone(),
-            extra_sorts.clone(),
+            &extra_sorts,
         );
         let result = fetched.and_then(|record| {
             let shared = Arc::new(record);
@@ -3634,7 +3676,15 @@ impl ExplorerEngine {
     /// Locks and re-reads the target row in one transaction with the write.
     /// `loaded_value` is the value captured when the page opened; a changed
     /// server value yields a typed conflict and no write unless the caller
-    /// explicitly passes `overwrite = true`.
+    /// explicitly passes `overwrite = true`. A `D1` connection returns
+    /// [`GuardedCellWriteOutcome::GuardUnsupported`] and writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation, read-only, profile, cell-update, or connector error
+    /// when the request is invalid or the write cannot be committed.
+    // Owned inputs are part of the Rust-only ABI consumed by the Rune app.
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
     pub fn update_cell_guarded(
         &self,
         session_id: String,
@@ -3644,7 +3694,7 @@ impl ExplorerEngine {
         input: CellUpdateInput,
         loaded_value: Option<String>,
         overwrite: bool,
-    ) -> Result<GuardedCellUpdateOutcome, ExplorerError> {
+    ) -> Result<GuardedCellWriteOutcome, ExplorerError> {
         validate_session_id(&session_id)?;
         validate_profile_id(&profile_id)?;
         if self.profile_access_mode(&profile_id)? == AccessMode::ReadOnly {
@@ -3661,35 +3711,29 @@ impl ExplorerEngine {
         )?;
         let request = cell_update_request(input);
         let outcome = match &explorer {
-            ProfileExplorer::MySql(mysql) => {
-                self.runtime
-                    .block_on(mysql.update_cell_guarded_with_columns(
-                        &database,
-                        &table,
-                        columns.as_slice(),
-                        primary_keys.as_slice(),
-                        &request,
-                        loaded_value.as_deref(),
-                        overwrite,
-                    ))
-            }
-            ProfileExplorer::D1(d1) => {
-                // D1 batches are transactional, but SQLite has no row locks or
-                // `SELECT ... FOR UPDATE`; keep its previous write behavior
-                // rather than dropping D1 cell edits.
-                self.runtime
-                    .block_on(d1.update_cell_with_columns(
-                        &database,
-                        &table,
-                        columns.as_slice(),
-                        primary_keys.as_slice(),
-                        &request,
-                    ))
-                    .map(|()| GuardedCellUpdateOutcome::Written)
+            ProfileExplorer::MySql(mysql) => self
+                .runtime
+                .block_on(mysql.update_cell_guarded_with_columns(
+                    &database,
+                    &table,
+                    columns.as_slice(),
+                    primary_keys.as_slice(),
+                    &request,
+                    loaded_value.as_deref(),
+                    overwrite,
+                ))
+                .map(GuardedCellWriteOutcome::from),
+            ProfileExplorer::D1(_) => {
+                // D1 has no row locks or transaction-scoped compare; report the
+                // missing guarantee honestly instead of implying a check ran
+                // or silently writing without one.
+                Ok::<_, my_dbms_connectors::ConnectorError>(
+                    GuardedCellWriteOutcome::GuardUnsupported,
+                )
             }
         }
         .map_err(|error| map_cell_update_error(&error))?;
-        if outcome == GuardedCellUpdateOutcome::Written {
+        if outcome == GuardedCellWriteOutcome::Written {
             self.table_sessions
                 .lock()
                 .map_err(|_| ExplorerError::Initialization)?
@@ -3707,6 +3751,11 @@ impl ExplorerEngine {
     /// page plus a guard for later pages. Statement validation, access mode, and
     /// single-statement policy are the exact same connector path as
     /// [`Self::execute_query`]; only the number of buffered rows differs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same statement, access-mode, profile, and connector errors as
+    /// [`Self::execute_query`].
     pub fn execute_query_continuation(
         &self,
         profile_id: String,
@@ -3721,6 +3770,10 @@ impl ExplorerEngine {
     /// `generation`; the captured connection id is mapped to that run only
     /// while this query is in flight, so a later Stop click cannot target a
     /// connection another query has since reused. Exported types are unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::execute_query_continuation`].
     pub fn execute_query_continuation_with_run_token(
         &self,
         profile_id: String,
@@ -3804,6 +3857,11 @@ impl ExplorerEngine {
 
     /// Return the accumulated snapshot through the next page boundary. An
     /// unknown, released, or timed-out continuation is a stale request.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidQuery` when the continuation id is unknown, released, or
+    /// expired.
     pub fn fetch_query_more(
         &self,
         continuation_id: u64,
@@ -3821,6 +3879,13 @@ impl ExplorerEngine {
     /// path are the exact same connector path as `execute_query`. A request for
     /// ANALYZE on a statement the policy does not classify as a read is refused
     /// before any database work, regardless of the profile's access mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidQuery` for a disallowed statement or a profile, connector,
+    /// or query-decode error when the plan cannot be produced.
+    // Owned inputs are part of the Rust-only ABI consumed by the Rune app.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn execute_explain(
         &self,
         profile_id: String,
@@ -3864,6 +3929,8 @@ impl ExplorerEngine {
     ///
     /// Returns a profile or connection error when the profile cannot be read
     /// or no connection can be re-established.
+    // Owned id is part of the Rust-only ABI consumed by the Rune app.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn reconnect_profile(&self, profile_id: String) -> Result<(), ExplorerError> {
         validate_profile_id(&profile_id)?;
         {
@@ -3887,18 +3954,24 @@ impl ExplorerEngine {
         &self,
         profile_id: &str,
         run_token: u64,
-    ) -> Option<(Arc<Mutex<Option<u64>>>, QueryRunConnectionGuard)> {
+    ) -> Option<(QueryConnectionSlot, QueryRunConnectionGuard)> {
         let key = (profile_id.to_owned(), run_token);
-        let map = Arc::clone(&self.query_run_connection_ids);
-        let mut map = map.lock().ok()?;
-        if map.len() >= MAX_TRACKED_QUERY_RUNS {
-            map.clear();
-        }
         let slot = Arc::new(Mutex::new(None));
-        map.insert(key.clone(), Arc::clone(&slot));
+        {
+            let mut map = self.query_run_connection_ids.lock().ok()?;
+            // Never drop other in-flight runs to make room. A new key at the
+            // cap gets an unregistered slot, so its Stop click falls back to
+            // the legacy last-captured-id path while existing runs keep theirs.
+            // Re-registering the same key is always allowed and replaces only
+            // that run's slot.
+            if map.len() < MAX_TRACKED_QUERY_RUNS || map.contains_key(&key) {
+                map.insert(key.clone(), Arc::clone(&slot));
+            }
+        }
         let guard = QueryRunConnectionGuard {
             map: Arc::clone(&self.query_run_connection_ids),
             key,
+            slot: Arc::clone(&slot),
         };
         Some((slot, guard))
     }
@@ -3969,6 +4042,11 @@ impl ExplorerEngine {
     /// query controller's `generation` for this run so a later Stop click can
     /// resolve exactly this query's connection via
     /// [`Self::mysql_connection_id_for_run`]. Exported signatures are unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same statement, access-mode, profile, and connector errors as
+    /// [`Self::execute_query`].
     pub fn execute_query_with_run_token(
         &self,
         profile_id: String,
@@ -4028,8 +4106,10 @@ impl ExplorerEngine {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidQuery` for a D1 profile, an unknown profile, or a MySQL
+    /// Returns `InvalidQuery` for a D1 profile, an unknown profile, or a `MySQL`
     /// profile whose ad-hoc query id has not been captured yet.
+    // Owned id is part of the Rust-only ABI consumed by the Rune app.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn mysql_connection_id(&self, profile_id: String) -> Result<u64, ExplorerError> {
         validate_profile_id(&profile_id)?;
         if !matches!(self.profile_target(&profile_id)?, ProfileTarget::MySql(_)) {
@@ -4057,6 +4137,8 @@ impl ExplorerEngine {
     ///
     /// Returns `InvalidQuery` for an out-of-range connection id or a non-MySQL
     /// profile, and a connection/operation error when the command cannot run.
+    // Owned id is part of the Rust-only ABI consumed by the Rune app.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn cancel_mysql_query(
         &self,
         profile_id: String,
@@ -4159,7 +4241,7 @@ impl ExplorerEngine {
         self.write_cached_schema(profile_id, database, table, &columns, None, &[])?;
         let key = (profile_id.to_owned(), database.to_owned(), table.to_owned());
         let columns = Arc::new(columns);
-        self.remember_columns(key, Arc::clone(&columns))?;
+        self.remember_columns(&key, Arc::clone(&columns))?;
         let request = browse_request(input);
         self.runtime.block_on(async {
             explorer
@@ -4179,7 +4261,7 @@ impl ExplorerEngine {
         database: &str,
         table: &str,
         input: TableBrowseInput,
-        extra_sorts: Vec<TableSortInput>,
+        extra_sorts: &[TableSortInput],
     ) -> Result<TablePageRecord, ExplorerError> {
         let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(profile_id)?;
         let columns = self.columns_for_table(profile_id, database, table, &explorer)?;
@@ -4221,7 +4303,7 @@ impl ExplorerEngine {
         database: &str,
         table: &str,
         input: TableBrowseInput,
-        extra_sorts: Vec<TableSortInput>,
+        extra_sorts: &[TableSortInput],
     ) -> Result<TablePageRecord, ExplorerError> {
         if let Ok(mut explorers) = self.explorers.lock() {
             explorers.remove(profile_id);
@@ -4234,7 +4316,7 @@ impl ExplorerEngine {
         self.write_cached_schema(profile_id, database, table, &columns, None, &[])?;
         let key = (profile_id.to_owned(), database.to_owned(), table.to_owned());
         let columns = Arc::new(columns);
-        self.remember_columns(key, Arc::clone(&columns))?;
+        self.remember_columns(&key, Arc::clone(&columns))?;
         let request = browse_request(input);
         let domain_sorts = extra_sorts
             .iter()
@@ -4265,12 +4347,12 @@ impl ExplorerEngine {
         database: &str,
         table: &str,
         input: TableBrowseInput,
-        cursor: Option<Vec<PrimaryKeyValueInput>>,
+        cursor: Option<&[PrimaryKeyValueInput]>,
     ) -> Result<KeysetBrowsePageRecord, ExplorerError> {
         let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(profile_id)?;
         let columns = self.columns_for_table(profile_id, database, table, &explorer)?;
         let request = browse_request(input.clone());
-        let domain_cursor = keyset_domain_cursor(cursor.as_deref());
+        let domain_cursor = keyset_domain_cursor(cursor);
         let first = self.runtime.block_on(async {
             explorer
                 .fetch_keyset_page_with_columns(
@@ -4300,7 +4382,7 @@ impl ExplorerEngine {
         database: &str,
         table: &str,
         input: TableBrowseInput,
-        cursor: Option<Vec<PrimaryKeyValueInput>>,
+        cursor: Option<&[PrimaryKeyValueInput]>,
     ) -> Result<KeysetBrowsePageRecord, ExplorerError> {
         if let Ok(mut explorers) = self.explorers.lock() {
             explorers.remove(profile_id);
@@ -4313,9 +4395,9 @@ impl ExplorerEngine {
         self.write_cached_schema(profile_id, database, table, &columns, None, &[])?;
         let key = (profile_id.to_owned(), database.to_owned(), table.to_owned());
         let columns = Arc::new(columns);
-        self.remember_columns(key, Arc::clone(&columns))?;
+        self.remember_columns(&key, Arc::clone(&columns))?;
         let request = browse_request(input);
-        let domain_cursor = keyset_domain_cursor(cursor.as_deref());
+        let domain_cursor = keyset_domain_cursor(cursor);
         self.runtime.block_on(async {
             explorer
                 .fetch_keyset_page_with_columns(
@@ -4340,7 +4422,12 @@ impl ExplorerEngine {
     ///
     /// Returns an engine error for an invalid session id, a poisoned cache
     /// lock, a missing profile, or a connector fetch/timeout failure.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    // Owned inputs are part of the Rust-only ABI consumed by the Rune app.
+    #[allow(
+        clippy::needless_pass_by_value,
+        clippy::too_many_arguments,
+        clippy::too_many_lines
+    )]
     pub fn browse_keyset_page_in_session(
         &self,
         session_id: String,
@@ -4426,7 +4513,7 @@ impl ExplorerEngine {
             &database,
             &table,
             input.clone(),
-            cursor.clone(),
+            cursor.as_deref(),
         );
         let result = fetched.and_then(|record| {
             let next_primary_key = record.next_primary_key.clone();
@@ -4808,7 +4895,7 @@ impl ExplorerEngine {
         })?;
         self.write_cached_schema(profile_id, database, table, &fetched, None, &[])?;
         let columns = Arc::new(fetched);
-        self.remember_columns_stamped(key, Arc::clone(&columns), data_version)?;
+        self.remember_columns_stamped(&key, Arc::clone(&columns), data_version)?;
         Ok(columns)
     }
 
@@ -4844,7 +4931,7 @@ impl ExplorerEngine {
                 .schema_memo
                 .lock()
                 .map_err(|_| ExplorerError::Initialization)?;
-            self.refresh_schema_memo_epoch_with_version(&mut memo, data_version)?;
+            self.refresh_schema_memo_epoch_with_version(&mut memo, data_version);
             let found = memo.entries.get(key).cloned();
             if found.is_some() {
                 memo.touch(key);
@@ -4855,7 +4942,7 @@ impl ExplorerEngine {
         }
         if let Some(columns) = self.read_cached_columns(profile_id, database, table)? {
             let columns = Arc::new(columns);
-            self.remember_columns_stamped(key.clone(), Arc::clone(&columns), data_version)?;
+            self.remember_columns_stamped(key, Arc::clone(&columns), data_version)?;
             return Ok(Some(columns));
         }
         Ok(None)
@@ -4863,7 +4950,7 @@ impl ExplorerEngine {
 
     fn remember_columns(
         &self,
-        key: (String, String, String),
+        key: &SchemaMemoKey,
         columns: Arc<Vec<ColumnDescription>>,
     ) -> Result<(), ExplorerError> {
         let data_version = self.current_data_version()?;
@@ -4876,7 +4963,7 @@ impl ExplorerEngine {
     /// masquerade as current and never be revalidated.
     fn remember_columns_stamped(
         &self,
-        key: (String, String, String),
+        key: &SchemaMemoKey,
         columns: Arc<Vec<ColumnDescription>>,
         data_version: i64,
     ) -> Result<(), ExplorerError> {
@@ -4960,7 +5047,7 @@ impl ExplorerEngine {
             .schema_memo
             .lock()
             .map_err(|_| ExplorerError::Initialization)?;
-        memo.insert_foreign_keys(key, Arc::new(fetched.clone()), data_version);
+        memo.insert_foreign_keys(&key, Arc::new(fetched.clone()), data_version);
         Ok(fetched)
     }
 
@@ -4971,18 +5058,14 @@ impl ExplorerEngine {
     /// this engine's own write-throughs; those use explicit invalidation.
     fn refresh_schema_memo_epoch(&self, memo: &mut SchemaMemo) -> Result<(), ExplorerError> {
         let data_version = self.current_data_version()?;
-        self.refresh_schema_memo_epoch_with_version(memo, data_version)
+        self.refresh_schema_memo_epoch_with_version(memo, data_version);
+        Ok(())
     }
 
-    fn refresh_schema_memo_epoch_with_version(
-        &self,
-        memo: &mut SchemaMemo,
-        data_version: i64,
-    ) -> Result<(), ExplorerError> {
+    fn refresh_schema_memo_epoch_with_version(&self, memo: &mut SchemaMemo, data_version: i64) {
         if memo.sync_version(data_version) {
             self.bump_schema_generation();
         }
-        Ok(())
     }
 
     /// Returns the ordered primary-key column names for one table, preferring
@@ -5025,14 +5108,14 @@ impl ExplorerEngine {
             .block_on(async { explorer.describe_primary_key(database, table).await })
             .map_err(|error| map_error(&error))?;
         let cached = Arc::new(fetched);
-        self.remember_primary_keys_stamped(key, Arc::clone(&cached), data_version)?;
+        self.remember_primary_keys_stamped(&key, Arc::clone(&cached), data_version)?;
         Ok(cached)
     }
 
     #[cfg(test)]
     fn remember_primary_keys(
         &self,
-        key: (String, String, String),
+        key: &SchemaMemoKey,
         primary_keys: Arc<Vec<String>>,
     ) -> Result<(), ExplorerError> {
         let data_version = self.current_data_version()?;
@@ -5041,7 +5124,7 @@ impl ExplorerEngine {
 
     fn remember_primary_keys_stamped(
         &self,
-        key: (String, String, String),
+        key: &SchemaMemoKey,
         primary_keys: Arc<Vec<String>>,
         data_version: i64,
     ) -> Result<(), ExplorerError> {
@@ -5141,7 +5224,7 @@ impl ExplorerEngine {
             .table_catalog_memo
             .lock()
             .map_err(|_| ExplorerError::Initialization)?;
-        let evicted = memo.insert((profile_id, database), catalog, data_version);
+        let evicted = memo.insert(&(profile_id, database), catalog, data_version);
         drop(memo);
         if evicted {
             self.diagnostics.record_signal(
@@ -5612,6 +5695,47 @@ impl ExplorerEngine {
             .ok()
             .flatten()?;
         render_page_sql(database, table, &columns, &browse_request(input.clone())).ok()
+    }
+
+    /// Records the diagnostics signal and usage event for one retained-page hit.
+    fn record_browse_hit(
+        &self,
+        profile_id: &str,
+        database: &str,
+        table: &str,
+        input: &TableBrowseInput,
+        page: &TablePageRecord,
+        started: Instant,
+    ) {
+        tracing::debug!(
+            event = "table_page_cache",
+            outcome = "hit",
+            elapsed_us = elapsed_us(started),
+            cells = page.row_count.saturating_mul(page.column_count)
+        );
+        self.diagnostics.record_signal(
+            "table_page_cache",
+            Some(database),
+            Some(table),
+            ConnectorDiagnosticOutcome::Success,
+            ConnectorDiagnosticDetails {
+                cache_state: Some(ConnectorDiagnosticCacheState::Hit),
+                rows: Some(u64::from(page.row_count)),
+                columns: Some(u64::from(page.column_count)),
+                ..ConnectorDiagnosticDetails::default()
+            },
+        );
+        self.buffer_usage(Self::browse_usage_event(
+            profile_id,
+            database,
+            table,
+            input,
+            false,
+            true,
+            page.effective_sort.as_ref(),
+            None,
+            Some(elapsed_ms_u64(started)),
+        ));
     }
 
     /// Records usage for one successful cache-miss browse: commit-granularity
@@ -7817,6 +7941,68 @@ mod tests {
     }
 
     #[test]
+    fn d1_guarded_update_reports_unsupported_without_writing() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let profile = engine
+            .save_profile(d1_input(Some("shop1-prod")))
+            .expect("d1 profile saves");
+        let database = "shop1-prod";
+
+        // Prime memo/durable metadata so no wrangler call is needed: reaching
+        // the D1 write branch at all would otherwise fail here.
+        engine
+            .write_cached_schema(
+                &profile.id,
+                database,
+                "orders",
+                &fixture_columns(),
+                None,
+                &[],
+            )
+            .expect("schema cache write");
+        let version = engine
+            .current_data_version()
+            .expect("data version should read");
+        engine
+            .schema_memo
+            .lock()
+            .expect("memo lock")
+            .insert_primary_keys(
+                &(profile.id.clone(), database.to_owned(), "orders".to_owned()),
+                Arc::new(vec!["id".to_owned()]),
+                version,
+            );
+
+        let outcome = engine
+            .update_cell_guarded(
+                "tab-a".to_owned(),
+                profile.id.clone(),
+                database.to_owned(),
+                "orders".to_owned(),
+                CellUpdateInput {
+                    target_column: "status".to_owned(),
+                    primary_key_values: vec![PrimaryKeyValueInput {
+                        column: "id".to_owned(),
+                        value: "1".to_owned(),
+                    }],
+                    new_value: Some("paid".to_owned()),
+                },
+                Some("new".to_owned()),
+                false,
+            )
+            .expect("D1 must return an outcome, not a wrangler error");
+        assert_eq!(outcome, super::GuardedCellWriteOutcome::GuardUnsupported);
+    }
+
+    #[test]
     fn d1_read_only_profile_rejects_writes_before_running_wrangler() {
         let directory = tempfile::tempdir().expect("temporary state directory");
         let engine = ExplorerEngine::open(
@@ -8647,7 +8833,7 @@ mod tests {
         }];
         let version = engine.current_data_version().expect("data version");
         engine.schema_memo.lock().unwrap().insert_foreign_keys(
-            key,
+            &key,
             Arc::new(keys.clone()),
             version,
         );
@@ -8683,7 +8869,7 @@ mod tests {
         );
         let version = engine1.current_data_version().expect("data version");
         engine1.schema_memo.lock().unwrap().insert_foreign_keys(
-            key.clone(),
+            &key,
             Arc::new(vec![ForeignKeyDescription {
                 column: "customer_id".to_owned(),
                 referenced_table: "customers".to_owned(),
@@ -8777,7 +8963,7 @@ mod tests {
         for index in 0..SCHEMA_MEMO_MAX_ENTRIES + 16 {
             engine
                 .remember_columns(
-                    (
+                    &(
                         format!("profile-{index}"),
                         "tenant_a".to_owned(),
                         "orders".to_owned(),
@@ -8813,7 +8999,7 @@ mod tests {
         );
 
         engine
-            .remember_primary_keys(key.clone(), Arc::new(primary_key_fixture()))
+            .remember_primary_keys(&key, Arc::new(primary_key_fixture()))
             .expect("memo insert should succeed");
         assert!(engine
             .schema_memo
@@ -8835,7 +9021,7 @@ mod tests {
 
         // A profile re-save clears every memo entry for the profile.
         engine
-            .remember_primary_keys(key.clone(), Arc::new(primary_key_fixture()))
+            .remember_primary_keys(&key, Arc::new(primary_key_fixture()))
             .expect("memo insert should succeed");
         let mut edited = input("");
         edited.name = "Renamed".to_owned();
@@ -8850,7 +9036,7 @@ mod tests {
 
         // Deleting the profile clears them as well.
         engine
-            .remember_primary_keys(key.clone(), Arc::new(primary_key_fixture()))
+            .remember_primary_keys(&key, Arc::new(primary_key_fixture()))
             .expect("memo insert should succeed");
         assert!(engine.delete_profile(profile.id.clone()).expect("delete"));
         assert!(!engine
@@ -8876,7 +9062,7 @@ mod tests {
         );
 
         engine1
-            .remember_primary_keys(key.clone(), Arc::new(primary_key_fixture()))
+            .remember_primary_keys(&key, Arc::new(primary_key_fixture()))
             .expect("memo insert should succeed");
         engine2
             .write_cached_schema(
@@ -9079,7 +9265,7 @@ mod tests {
         // Build a second entry against the new version without a prior read, so
         // the memo holds a mix of old and new stamps at once.
         engine1
-            .remember_columns(key_b.clone(), Arc::new(fixture_columns()))
+            .remember_columns(&key_b, Arc::new(fixture_columns()))
             .expect("memo insert should succeed");
         let b_before = engine1
             .schema_memo
@@ -9331,7 +9517,7 @@ mod tests {
         for index in 0..SCHEMA_MEMO_MAX_ENTRIES {
             engine
                 .remember_columns(
-                    (
+                    &(
                         format!("profile-{index}"),
                         "tenant_a".to_owned(),
                         "orders".to_owned(),
@@ -9350,7 +9536,7 @@ mod tests {
         }
         engine
             .remember_columns(
-                (
+                &(
                     "profile-new".to_owned(),
                     "tenant_a".to_owned(),
                     "orders".to_owned(),
@@ -9397,11 +9583,11 @@ mod tests {
         let mut stale_columns = fixture_columns();
         stale_columns[0].data_type = "stale-type".to_owned();
         engine1
-            .remember_columns_stamped(key.clone(), Arc::new(stale_columns.clone()), read_version)
+            .remember_columns_stamped(&key, Arc::new(stale_columns.clone()), read_version)
             .expect("stamped insert should succeed");
         engine1
             .remember_primary_keys_stamped(
-                key.clone(),
+                &key,
                 Arc::new(vec!["stale-pk".to_owned()]),
                 read_version,
             )
@@ -11063,6 +11249,98 @@ mod tests {
     }
 
     #[test]
+    fn capacity_does_not_cancel_live_runs_or_let_stale_guards_remove_new_slots() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let mysql = engine.save_profile(input("")).expect("mysql profile saves");
+        let capacity = super::MAX_TRACKED_QUERY_RUNS as u64;
+
+        let (first_slot, first_guard) = engine
+            .register_query_run_connection_id(&mysql.id, 0)
+            .expect("first run registers");
+        *first_slot.lock().expect("slot lock") = Some(100);
+
+        for token in 1..=capacity {
+            let (_slot, guard) = engine
+                .register_query_run_connection_id(&mysql.id, token)
+                .expect("later run registers");
+            std::mem::forget(guard);
+        }
+        assert_eq!(
+            engine
+                .mysql_connection_id_for_run(mysql.id.clone(), 0)
+                .expect("first run keeps its Stop registration"),
+            100
+        );
+        assert!(matches!(
+            engine.mysql_connection_id_for_run(mysql.id.clone(), capacity),
+            Err(ExplorerError::InvalidQuery)
+        ));
+
+        // A stale guard must not remove a newer slot registered under the same
+        // profile/token identity.
+        let (new_slot, new_guard) = engine
+            .register_query_run_connection_id(&mysql.id, 7)
+            .expect("re-registration replaces the slot");
+        *new_slot.lock().expect("slot lock") = Some(777);
+        drop(first_guard);
+        assert_eq!(
+            engine
+                .mysql_connection_id_for_run(mysql.id.clone(), 7)
+                .expect("new slot survives an unrelated stale guard drop"),
+            777
+        );
+        drop(new_guard);
+        assert!(matches!(
+            engine.mysql_connection_id_for_run(mysql.id, 7),
+            Err(ExplorerError::InvalidQuery)
+        ));
+    }
+
+    #[test]
+    fn stale_guard_does_not_remove_a_reregistered_slot() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let mysql = engine.save_profile(input("")).expect("mysql profile saves");
+
+        let (old_slot, old_guard) = engine
+            .register_query_run_connection_id(&mysql.id, 41)
+            .expect("old registration");
+        *old_slot.lock().expect("slot lock") = Some(111);
+        let (new_slot, new_guard) = engine
+            .register_query_run_connection_id(&mysql.id, 41)
+            .expect("re-registration");
+        *new_slot.lock().expect("slot lock") = Some(222);
+
+        drop(old_guard);
+        assert_eq!(
+            engine
+                .mysql_connection_id_for_run(mysql.id.clone(), 41)
+                .expect("new slot must survive the old guard"),
+            222
+        );
+        drop(new_guard);
+        assert!(matches!(
+            engine.mysql_connection_id_for_run(mysql.id, 41),
+            Err(ExplorerError::InvalidQuery)
+        ));
+    }
+
+    #[test]
     fn removing_table_clears_it_across_sessions_but_keeps_other_tables_and_profiles() {
         let mut cache = TableSessionCache::default();
         let orders_tab_a = session_key_parts("tab-a", "p1", "tenant_a", "orders");
@@ -12267,7 +12545,10 @@ mod tests {
         let (_directory, engine) = open_usage_engine();
         for recorded_at in 0..MAX_USAGE_BUFFER_EVENTS - 1 {
             engine.buffer_usage(BufferedUsageEvent {
-                event: UsageEvent::minimal(recorded_at as i64, UsageEventKind::QueryRun),
+                event: UsageEvent::minimal(
+                    i64::try_from(recorded_at).expect("small index"),
+                    UsageEventKind::QueryRun,
+                ),
                 profile_id: None,
             });
         }
@@ -12292,7 +12573,10 @@ mod tests {
         let (_directory, engine) = open_usage_engine();
         for attempt in 0..MAX_USAGE_FLUSH_ATTEMPTS {
             let batch = vec![BufferedUsageEvent {
-                event: UsageEvent::minimal(attempt as i64, UsageEventKind::QueryRun),
+                event: UsageEvent::minimal(
+                    i64::try_from(attempt).expect("small attempt counter"),
+                    UsageEventKind::QueryRun,
+                ),
                 profile_id: None,
             }];
             engine.requeue_usage_events(batch, 1, "persistence");

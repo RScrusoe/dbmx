@@ -38,7 +38,7 @@ impl ExplorerEngine {
     /// Runs one bounded metadata query for the profile's current database.
     ///
     /// Call this only from an explicit user action, on a worker thread. No
-    /// result is stored in SQLite and no suggestion is executed by the engine.
+    /// result is stored in `SQLite` and no suggestion is executed by the engine.
     ///
     /// # Errors
     ///
@@ -46,13 +46,15 @@ impl ExplorerEngine {
     /// engine, or a failed or timed-out metadata query.
     pub fn scan_schema(
         &self,
-        profile_id: String,
-        database: String,
+        profile_id: impl AsRef<str>,
+        database: impl AsRef<str>,
     ) -> Result<SchemaScanRecord, ExplorerError> {
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+        let profile_id = profile_id.as_ref();
+        let database = database.as_ref();
+        let (explorer, _, _) = self.explorer_for_profile(profile_id)?;
         let scan = self.runtime.block_on(async {
             explorer
-                .scan_schema(&database)
+                .scan_schema(database)
                 .await
                 .map_err(|error| map_connector_error(&error))
         })?;
@@ -106,6 +108,8 @@ mod tests {
             column_name: Some("id".into()),
             seq_in_index: seq.map(str::to_owned),
             non_unique: Some("1".into()),
+            sub_part: None,
+            index_type: Some("BTREE".into()),
             table_collation: Some("utf8mb4_0900_ai_ci".into()),
             schema_collation: Some("utf8mb4_0900_ai_ci".into()),
             table_engine: Some("InnoDB".into()),

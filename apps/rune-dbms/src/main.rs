@@ -470,6 +470,9 @@ struct State {
     sidebar_width: f32,
     /// Bounded, process-lifetime toast stack. Supplementary to the footer status.
     toasts: toast_host::Host,
+    /// Monotonic write counter per durable browse preference. Process-lifetime
+    /// only; fences read-modify-write saves against a concurrent forget.
+    browse_preference_revisions: HashMap<(String, String, String), u64>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1439,6 +1442,7 @@ fn invalidate_query_context(s: &mut State) {
     s.query_model.active_token = None;
     s.query_model.run_started_at = None;
     s.query_model.last_run_context = None;
+    s.query_model.last_run_from_selection = false;
     s.query_history_open = false;
     s.query_model.message = "Write a query and press Command-Return".into();
     s.query_model.error = None;
@@ -2397,9 +2401,46 @@ fn sort_preference_load_current(s: &State, load: &browse::SortPreferenceLoad) ->
         && tabs_host::active_session_id(s) == load.tab_id
 }
 
+fn browse_preference_revision(state: &State, key: &(String, String, String)) -> u64 {
+    state
+        .browse_preference_revisions
+        .get(key)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn bump_browse_preference_revision(state: &mut State, key: (String, String, String)) -> u64 {
+    let next = browse_preference_revision(state, &key).wrapping_add(1);
+    state.browse_preference_revisions.insert(key, next);
+    next
+}
+
+/// Guards the sort-only read-modify-write. Any context/sort change, revision
+/// bump, or preference change between the two reads aborts the save.
+fn sort_save_still_current(
+    state: &State,
+    profile: &str,
+    database: &str,
+    table: &str,
+    sort: &Option<TableSortInput>,
+    revision: u64,
+    existing: &Option<TableBrowsePreferenceRecord>,
+    rechecked: &Option<TableBrowsePreferenceRecord>,
+) -> bool {
+    state.profile.as_deref() == Some(profile)
+        && state.database.as_deref() == Some(database)
+        && state.table.as_deref() == Some(table)
+        && state.browse.sort == *sort
+        && browse_preference_revision(
+            state,
+            &(profile.to_owned(), database.to_owned(), table.to_owned()),
+        ) == revision
+        && rechecked == existing
+}
+
 /// Persist only the database sort. Existing saved filters are read first and
 /// written back unchanged, so filter state never enters or leaves this path.
-/// A stale save is dropped when the context or the sort has moved on.
+/// A stale save is dropped when the context, revision or sort has moved on.
 fn persist_database_sort(s: &State, sort: Option<TableSortInput>) {
     let (Some(profile), Some(database), Some(table)) =
         (s.profile.clone(), s.database.clone(), s.table.clone())
@@ -2412,24 +2453,30 @@ fn persist_database_sort(s: &State, sort: Option<TableSortInput>) {
     let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
         return;
     };
+    let key = (profile.clone(), database.clone(), table.clone());
+    let revision = browse_preference_revision(s, &key);
     let tab_id = tabs_host::active_session_id(s);
     std::thread::spawn(move || {
         let existing = engine
             .read_table_browse_preference(profile.clone(), database.clone(), table.clone())
             .ok()
             .flatten();
+        let rechecked = engine
+            .read_table_browse_preference(profile.clone(), database.clone(), table.clone())
+            .ok()
+            .flatten();
         handle.update(move |state, _| {
-            if state.profile.as_deref() != Some(profile.as_str())
-                || state.database.as_deref() != Some(database.as_str())
-                || state.table.as_deref() != Some(table.as_str())
-                || tabs_host::active_session_id(state) != tab_id
-                || state.browse.sort != sort
+            if tabs_host::active_session_id(state) != tab_id
+                || !sort_save_still_current(
+                    state, &profile, &database, &table, &sort, revision, &existing, &rechecked,
+                )
             {
                 return;
             }
             let filters = existing
                 .map(|preference| preference.filters)
                 .unwrap_or_default();
+            bump_browse_preference_revision(state, key.clone());
             let engine = state.engine.clone();
             std::thread::spawn(move || {
                 if let Some(engine) = engine {
@@ -9475,6 +9522,7 @@ mod tests {
         state.route = Route::Sql;
         state.query_model.message = "Running query…".into();
         state.query_model.error = Some("query blew up".into());
+        state.query_model.last_run_from_selection = true;
         invalidate_query_context(&mut state);
         assert_eq!(
             state.query_model.message,
@@ -9482,6 +9530,10 @@ mod tests {
         );
         assert!(state.query_model.error.is_none());
         assert!(state.query_model.active_token.is_none());
+        assert!(
+            !state.query_model.last_run_from_selection,
+            "context changes clear the selection-run marker"
+        );
     }
 
     #[test]
@@ -9860,7 +9912,7 @@ mod tests {
         runtime.key(toast_chord_event());
         runtime.frame(1.0 / 60.0);
         assert!(runtime.state.toasts.focus.active);
-        assert_eq!(runtime.state.toasts.focus.index, 1);
+        assert_eq!(runtime.state.toasts.focus.sequence, Some(2));
         let anchor = runtime
             .elements()
             .into_iter()
@@ -9874,7 +9926,8 @@ mod tests {
         assert!(runtime.state.toasts.cycle(true));
         runtime.frame(1.0 / 60.0);
         assert_eq!(
-            runtime.state.toasts.focus.index, 0,
+            runtime.state.toasts.focus.sequence,
+            Some(1),
             "Tab wraps to the oldest toast"
         );
     }
@@ -9919,11 +9972,19 @@ mod tests {
             state.toasts.push(title, None, now);
         }
         assert!(state.toasts.focus_newest(Some("browse-grid".into())));
-        assert_eq!(state.toasts.focus.index, 2);
+        assert_eq!(state.toasts.focus.sequence, Some(3));
         assert!(state.toasts.cycle(true));
-        assert_eq!(state.toasts.focus.index, 0, "forward wraps to oldest");
+        assert_eq!(
+            state.toasts.focus.sequence,
+            Some(1),
+            "forward wraps to oldest"
+        );
         assert!(state.toasts.cycle(false));
-        assert_eq!(state.toasts.focus.index, 2, "backward wraps to newest");
+        assert_eq!(
+            state.toasts.focus.sequence,
+            Some(3),
+            "backward wraps to newest"
+        );
         assert!(state.toasts.focus_within(Some("toast-focus-anchor")));
 
         let mut tx = Tx::default();
@@ -9969,6 +10030,62 @@ mod tests {
         assert!(
             state.toasts.records.is_empty(),
             "expiry resumes after release"
+        );
+    }
+
+    #[test]
+    fn toast_focus_does_not_survive_eviction_of_its_record() {
+        let mut state = State::default();
+        let now = browse_refresh_host::monotonic_now();
+        let first = state.toasts.push("first", None, now);
+        state.toasts.focus_newest(None);
+        assert_eq!(state.toasts.focus.sequence, Some(first));
+        for title in ["second", "third", "fourth"] {
+            state.toasts.push(title, None, now);
+        }
+        assert_eq!(state.toasts.records.len(), 3);
+        assert!(
+            !state.toasts.focus.active,
+            "evicting the focused toast releases focus"
+        );
+        assert!(state.toasts.focus.sequence.is_none());
+        assert!(!state.toasts.cycle(true));
+    }
+
+    #[test]
+    fn dismissing_the_focused_toast_releases_focus_without_retargeting() {
+        let mut state = State::default();
+        let now = browse_refresh_host::monotonic_now();
+        state.toasts.push("one", None, now);
+        let focused = state.toasts.push("two", None, now);
+        state.toasts.focus_newest(None);
+        assert_eq!(state.toasts.focus.sequence, Some(focused));
+        state.toasts.dismiss(focused);
+        assert!(!state.toasts.focus.active);
+        assert_eq!(state.toasts.records.len(), 1);
+        assert_eq!(state.toasts.records[0].title, "one");
+    }
+
+    #[test]
+    fn paused_expired_toast_still_arms_a_wake() {
+        let mut state = State::default();
+        state
+            .toasts
+            .push("note", None, browse_refresh_host::monotonic_now());
+        state.toasts.focus_newest(None);
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.poll = Some(shell_poll);
+        runtime.frame(0.0);
+        runtime.state.toasts.records[0].deadline = browse_refresh_host::monotonic_now();
+        runtime.frame(0.0);
+        assert_eq!(
+            runtime.state.toasts.records.len(),
+            1,
+            "paused toast is retained"
+        );
+        assert!(
+            runtime.wake_deadline().is_some(),
+            "a retained expired toast keeps a wake so it can dismiss after focus leaves"
         );
     }
 
@@ -11716,6 +11833,53 @@ mod tests {
         let mut unsaved = browse::BrowseState::default();
         assert!(!apply_saved_browse_sort(&mut unsaved, None));
         assert!(unsaved.sort.is_none());
+    }
+
+    #[test]
+    fn sort_save_guard_aborts_on_preference_or_revision_change() {
+        let mut state = State::default();
+        state.profile = Some("p".into());
+        state.database = Some("d".into());
+        state.table = Some("t".into());
+        let sort = Some(TableSortInput {
+            column: "event_time".into(),
+            direction: TableSortDirection::Ascending,
+        });
+        state.browse.sort = sort.clone();
+        let key = ("p".into(), "d".into(), "t".into());
+        let revision = browse_preference_revision(&state, &key);
+        let existing = Some(TableBrowsePreferenceRecord {
+            filters: vec![TableFilterInput {
+                column: "id".into(),
+                operator: TableFilterOperator::Equal,
+                value: Some("4".into()),
+                second_value: None,
+            }],
+            sort: None,
+        });
+        let check = |state: &State| {
+            sort_save_still_current(state, "p", "d", "t", &sort, revision, &existing, &existing)
+        };
+        assert!(check(&state), "an unchanged preference is safe to write");
+
+        let rechecked = Some(TableBrowsePreferenceRecord {
+            filters: Vec::new(),
+            sort: None,
+        });
+        assert!(
+            !sort_save_still_current(&state, "p", "d", "t", &sort, revision, &existing, &rechecked),
+            "a preference changed between reads aborts the sort write"
+        );
+
+        bump_browse_preference_revision(&mut state, key);
+        assert!(!check(&state), "a concurrent forget bumps the revision");
+
+        let mut stale = State::default();
+        stale.profile = Some("other".into());
+        stale.database = Some("d".into());
+        stale.table = Some("t".into());
+        stale.browse.sort = sort.clone();
+        assert!(!check(&stale), "a context switch still fences the write");
     }
 
     #[test]

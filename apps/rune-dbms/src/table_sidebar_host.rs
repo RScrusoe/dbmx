@@ -85,11 +85,20 @@ pub(super) fn export_format(picked: &str) -> Option<complete_table_export_host::
     }
 }
 
-pub(super) fn empty_saved_preference() -> TableBrowsePreferenceRecord {
+/// Clearing saved filters must not erase the durable sort: both live in the
+/// same record, so write back the existing sort explicitly.
+pub(super) fn cleared_filters_preference(
+    existing: Option<&TableBrowsePreferenceRecord>,
+) -> TableBrowsePreferenceRecord {
     TableBrowsePreferenceRecord {
         filters: Vec::new(),
-        sort: None,
+        sort: existing.and_then(|preference| preference.sort.clone()),
     }
+}
+
+#[cfg(test)]
+pub(super) fn empty_saved_preference() -> TableBrowsePreferenceRecord {
+    cleared_filters_preference(None)
 }
 
 pub(super) fn dispatch(state: &mut State, target: Target, picked: Option<&str>, tx: &mut Tx) {
@@ -253,6 +262,14 @@ fn toggle_pin(state: &mut State, target: &Target) {
 fn forget_saved_filters(state: &mut State, target: Target) {
     state.table_sidebar.generation = state.table_sidebar.generation.wrapping_add(1);
     let generation = state.table_sidebar.generation;
+    crate::bump_browse_preference_revision(
+        state,
+        (
+            target.profile_id.clone(),
+            target.database.clone(),
+            target.table.clone(),
+        ),
+    );
     let Some(engine) = state.engine.clone() else {
         state.status = "Unavailable: the database engine is not ready.".into();
         return;
@@ -262,11 +279,19 @@ fn forget_saved_filters(state: &mut State, target: Target) {
         return;
     };
     std::thread::spawn(move || {
+        let existing = engine
+            .read_table_browse_preference(
+                target.profile_id.clone(),
+                target.database.clone(),
+                target.table.clone(),
+            )
+            .ok()
+            .flatten();
         let result = engine.save_table_browse_preference(
             target.profile_id.clone(),
             target.database.clone(),
             target.table.clone(),
-            empty_saved_preference(),
+            cleared_filters_preference(existing.as_ref()),
         );
         handle.update(move |state, _| {
             apply_forget_result(state, &target, generation, result);
@@ -299,6 +324,32 @@ pub(super) fn apply_forget_result<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_saved_filters_keeps_the_durable_sort() {
+        let sort = my_dbms_ffi::TableSortInput {
+            column: "event_time".into(),
+            direction: my_dbms_ffi::TableSortDirection::Descending,
+        };
+        let existing = TableBrowsePreferenceRecord {
+            filters: vec![my_dbms_ffi::TableFilterInput {
+                column: "id".into(),
+                operator: my_dbms_ffi::TableFilterOperator::Equal,
+                value: Some("4".into()),
+                second_value: None,
+            }],
+            sort: Some(sort.clone()),
+        };
+        let cleared = cleared_filters_preference(Some(&existing));
+        assert!(cleared.filters.is_empty());
+        assert_eq!(cleared.sort, Some(sort));
+        assert_eq!(
+            existing.filters.len(),
+            1,
+            "the source preference is untouched"
+        );
+        assert!(cleared_filters_preference(None).sort.is_none());
+    }
 
     #[test]
     fn grouping_toggle_is_reachable_in_the_context_menu_and_defaults_off() {

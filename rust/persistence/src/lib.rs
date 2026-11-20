@@ -39,7 +39,7 @@ pub const MAX_SAVED_SNIPPETS: usize = 200;
 const MAX_SAVED_SNIPPETS_SQL: i64 = 200;
 
 /// Rune-only color tags for connection profiles. Stored in a dedicated table
-/// keyed by profile ID; the shared UniFFI `ConnectionProfile` record is never
+/// keyed by profile ID; the shared `UniFFI` `ConnectionProfile` record is never
 /// extended (the Swift app stays protected).
 pub const COLOR_TAG_PALETTE: [&str; 8] = [
     "red", "orange", "yellow", "green", "blue", "purple", "pink", "gray",
@@ -4067,7 +4067,7 @@ pub struct EnvironmentLabelAssignment {
 /// Typed repository for display-only, Rune-only per-profile environment labels.
 ///
 /// A label is an explicit user preference stored in its own table keyed by
-/// profile ID. It is never written to the shared UniFFI `ConnectionProfile`
+/// profile ID. It is never written to the shared `UniFFI` `ConnectionProfile`
 /// record and never alters the profile's explicit access mode.
 pub struct ConnectionEnvironmentRepository<'a> {
     store: &'a mut PersistentStore,
@@ -7526,7 +7526,10 @@ mod tests {
             // increasing created_at to make "oldest" unambiguous here.
             store.connection().execute(
                 "UPDATE saved_snippets SET created_at = ?1 WHERE snippet_id = ?2",
-                rusqlite::params![i as i64, id.as_str()],
+                rusqlite::params![
+                    i64::try_from(i).expect("test index fits in i64"),
+                    id.as_str()
+                ],
             )?;
         }
 

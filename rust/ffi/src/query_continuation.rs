@@ -3,7 +3,7 @@
 //! A continuation decodes a bounded number of rows once, then serves later
 //! pages from that immutable in-memory snapshot. It never re-executes or
 //! rewrites the user's SQL, so non-deterministic statements keep their meaning.
-//! Nothing here is durable or exposed through UniFFI.
+//! Nothing here is durable or exposed through `UniFFI`.
 
 use crate::{table_page_record, TablePageRecord};
 use my_dbms_connectors::TablePage;
@@ -63,6 +63,7 @@ pub enum ContinuationFetchOutcome {
 }
 
 impl QueryContinuationStore {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
@@ -89,6 +90,9 @@ impl QueryContinuationStore {
 
     /// Buffer `page` and return `(guard_id, first_display_page)`. `guard_id` is
     /// `None` when the whole result already fits on the first page.
+    ///
+    /// # Panics
+    /// Panics if the internal continuation-lock mutex is poisoned.
     pub fn start(
         &self,
         page: TablePage,
@@ -148,6 +152,9 @@ impl QueryContinuationStore {
     /// Return the accumulated snapshot through the next page boundary, with a
     /// typed reason when no page is available. `loaded_rows` is the number of
     /// rows already displayed by the console.
+    ///
+    /// # Panics
+    /// Panics if the internal continuation-lock mutex is poisoned.
     pub fn fetch_more_detailed(&self, id: u64, loaded_rows: u64) -> ContinuationFetchOutcome {
         self.sweep(Instant::now(), CONTINUATION_IDLE_TIMEOUT);
         let mut entries = self.entries.lock().unwrap();
@@ -161,7 +168,9 @@ impl QueryContinuationStore {
         };
         entry.last_accessed = Instant::now();
         let total = entry.page.rows.len();
-        let start = (loaded_rows as usize).min(total);
+        let start = usize::try_from(loaded_rows)
+            .unwrap_or(usize::MAX)
+            .min(total);
         let end = start
             .saturating_add(entry.display_page_size as usize)
             .min(total);
@@ -201,6 +210,9 @@ impl QueryContinuationStore {
 
     /// Drop one guard's claim. The buffer is released only when the last guard
     /// goes away, so a sibling clone cannot invalidate a live tab.
+    ///
+    /// # Panics
+    /// Panics if the internal continuation-lock mutex is poisoned.
     pub fn release(&self, id: u64) {
         let mut entries = self.entries.lock().unwrap();
         let remove = match entries.get_mut(&id) {
@@ -225,6 +237,9 @@ impl QueryContinuationStore {
     /// Drop unguarded entries untouched for `timeout`. A live guard keeps its
     /// buffer alive no matter how long the tab has been idle. Public so tests
     /// can use a short timeout without sleeping.
+    ///
+    /// # Panics
+    /// Panics if the internal continuation-lock mutex is poisoned.
     pub fn sweep(&self, now: Instant, timeout: Duration) {
         let mut entries = self.entries.lock().unwrap();
         let stale: Vec<u64> = entries
@@ -300,6 +315,7 @@ impl QueryContinuationGuard {
         }
     }
 
+    #[must_use]
     pub fn id(&self) -> u64 {
         self.lease.id
     }
@@ -326,11 +342,15 @@ mod tests {
         }];
         TablePage {
             rows: (0..rows)
-                .map(|n| vec![TableCellValue::SignedInteger(n as i64)])
+                .map(|n| {
+                    vec![TableCellValue::SignedInteger(
+                        i64::try_from(n).expect("test row index fits in i64"),
+                    )]
+                })
                 .collect(),
             columns,
             offset: 0,
-            page_size: rows as u32,
+            page_size: u32::try_from(rows).expect("test row count fits in u32"),
             has_more: false,
             metrics: TableLoadMetrics::default(),
             effective_sort: None,
@@ -434,8 +454,9 @@ mod tests {
         {
             let mut entries = store.entries.lock().unwrap();
             for (index, id) in ids.iter().enumerate() {
-                entries.get_mut(id).unwrap().last_accessed =
-                    now - Duration::from_secs((MAX_ENTRIES - index) as u64);
+                entries.get_mut(id).unwrap().last_accessed = now
+                    .checked_sub(Duration::from_secs((MAX_ENTRIES - index) as u64))
+                    .expect("test timestamps stay within the Instant range");
             }
         }
 

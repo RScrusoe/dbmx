@@ -7,7 +7,8 @@
 use crate::overview::cross_tenant_compare;
 use crate::*;
 use my_dbms_ffi::cross_tenant_compare::{
-    RowDifferenceKind, StructureDifferenceKind, MAX_COMPARE_SAMPLES,
+    ComparedRowSample, RowComparison, RowDifferenceKind, StructureDifferenceKind,
+    MAX_COMPARE_SAMPLES,
 };
 use rune::ScrollSpec;
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
@@ -166,6 +167,33 @@ fn structure_section(
     section
 }
 
+const COUNTS_ONLY_NOTICE: &str = "counts only — no deterministic key";
+
+struct DataDiffPlan<'a> {
+    show_counts_only_notice: bool,
+    show_key_fallback_notice: bool,
+    show_empty_samples_notice: bool,
+    samples: &'a [ComparedRowSample],
+}
+
+fn data_diff_plan(rows: &RowComparison) -> DataDiffPlan<'_> {
+    if rows.counts_only {
+        DataDiffPlan {
+            show_counts_only_notice: true,
+            show_key_fallback_notice: false,
+            show_empty_samples_notice: false,
+            samples: &[],
+        }
+    } else {
+        DataDiffPlan {
+            show_counts_only_notice: false,
+            show_key_fallback_notice: rows.key_fallback_used,
+            show_empty_samples_notice: rows.samples.is_empty(),
+            samples: &rows.samples,
+        }
+    }
+}
+
 fn data_section(result: &my_dbms_ffi::cross_tenant_compare::DatabaseComparison, k: &Kit) -> El {
     let Some(rows) = &result.rows else {
         return col().w_full().gap(6.0).child(
@@ -193,21 +221,29 @@ fn data_section(result: &my_dbms_ffi::cross_tenant_compare::DatabaseComparison, 
             .font(k.ty.small)
             .color(k.c.text_muted),
         );
-    if rows.key_fallback_used {
+    let plan = data_diff_plan(rows);
+    if plan.show_counts_only_notice {
+        section = section.child(
+            text(COUNTS_ONLY_NOTICE)
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    }
+    if plan.show_key_fallback_notice {
         section = section.child(
             text("No shared primary key: rows were compared by their full values.")
                 .font(k.ty.small)
                 .color(k.c.warning.fg),
         );
     }
-    if rows.samples.is_empty() {
+    if plan.show_empty_samples_notice {
         section = section.child(
             text("No row differences found in the bounded pages.")
                 .font(k.ty.small)
                 .color(k.c.text_muted),
         );
     }
-    for sample in &rows.samples {
+    for sample in plan.samples {
         let label = match sample.kind {
             RowDifferenceKind::Added => "Added",
             RowDifferenceKind::Missing => "Missing",
@@ -419,5 +455,46 @@ mod tests {
     #[test]
     fn visible_database_slice_is_bounded() {
         assert!(MAX_VISIBLE_DATABASES <= 100);
+    }
+
+    fn rows(counts_only: bool) -> RowComparison {
+        RowComparison {
+            table: "events".into(),
+            left_rows: 4,
+            right_rows: 4,
+            added: 1,
+            missing: 1,
+            changed: 1,
+            samples: vec![ComparedRowSample {
+                kind: RowDifferenceKind::Added,
+                key: "42".into(),
+                detail: "id: 42".into(),
+            }],
+            key_fallback_used: true,
+            counts_only,
+            truncated: false,
+            cancelled: false,
+        }
+    }
+
+    #[test]
+    fn counts_only_result_shows_notice_and_suppresses_row_diff() {
+        let result = rows(true);
+        let plan = data_diff_plan(&result);
+        assert!(plan.show_counts_only_notice);
+        assert_eq!(COUNTS_ONLY_NOTICE, "counts only — no deterministic key");
+        assert!(!plan.show_key_fallback_notice);
+        assert!(!plan.show_empty_samples_notice);
+        assert!(plan.samples.is_empty());
+    }
+
+    #[test]
+    fn normal_result_keeps_key_fallback_text_and_row_samples() {
+        let result = rows(false);
+        let plan = data_diff_plan(&result);
+        assert!(!plan.show_counts_only_notice);
+        assert!(plan.show_key_fallback_notice);
+        assert!(!plan.show_empty_samples_notice);
+        assert_eq!(plan.samples.len(), 1);
     }
 }

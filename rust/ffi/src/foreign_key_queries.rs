@@ -1,9 +1,9 @@
 //! Dispatch for process-lifetime foreign-key metadata.
 //!
-//! Foreign keys are only present on the MySQL catalog today. D1 has no FK
+//! Foreign keys are only present on the `MySQL` catalog today. D1 has no FK
 //! metadata path yet, so it reports an empty catalog rather than failing a
 //! browse or menu build. This module is Rust-only: nothing here is exported to
-//! UniFFI, so the Swift surface stays unchanged.
+//! `UniFFI`, so the Swift surface stays unchanged.
 
 use crate::profile_explorer::ProfileExplorer;
 use my_dbms_connectors::{ConnectorError, ForeignKeyDescription};

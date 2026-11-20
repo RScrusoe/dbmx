@@ -148,6 +148,9 @@ pub struct QueryConsoleModel {
     /// SQL submitted by the last run. Kept so a cleared editor can still show
     /// the Swift "previous run" hint; never persisted or logged.
     pub last_run_sql: String,
+    /// True when `last_run_sql` came from an explicit selection run rather than
+    /// the statement under the caret. Drives the small "Selection" result chip.
+    pub last_run_from_selection: bool,
     pub controller: QueryConsoleController,
     pub message: String,
     pub error: Option<String>,
@@ -181,6 +184,7 @@ impl Default for QueryConsoleModel {
             editor: TextEdit::new(""),
             row_limit: 200,
             last_run_sql: String::new(),
+            last_run_from_selection: false,
             controller: QueryConsoleController::new(),
             message: IDLE_PROMPT.into(),
             error: None,
@@ -617,7 +621,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
     } else {
         let exact = model.last_run_sql.clone();
         let copy_exact = exact.clone();
-        row()
+        let mut sql_row = row()
             .key("query-result-sql")
             .w_full()
             .center_y()
@@ -626,7 +630,19 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                 text("SQL")
                     .font(TextStyle::new(11.0, 620.0))
                     .color(t.text_faint),
-            )
+            );
+        if model.last_run_from_selection {
+            sql_row = sql_row.child(
+                text("Selection")
+                    .key("query-result-sql-selection-chip")
+                    .font(TextStyle::new(10.0, 620.0))
+                    .color(t.text_muted)
+                    .padding(3.0)
+                    .radius(4.0)
+                    .fill(t.layer_01),
+            );
+        }
+        sql_row
             .child(
                 text(sql_result_preview(&exact))
                     .key("query-result-sql-text")
@@ -857,6 +873,7 @@ pub(crate) fn run_snippet_sql<H: QueryConsoleHost>(host: &mut H, sql: String) {
             let model = host.query_model_mut();
             model.active_token = Some(request.token.clone());
             model.last_run_sql = statement;
+            model.last_run_from_selection = false;
             model.run_started_at = Some(crate::browse_refresh_host::monotonic_now());
             model.last_run_context = Some((context.profile_id.clone(), context.database.clone()));
             model.message = "Running query…".into();
@@ -1310,6 +1327,7 @@ fn run<H: QueryConsoleHost>(host: &mut H, selection: StatementSelection) {
                 model.editor.text.clone()
             };
             model.last_run_sql = display_sql;
+            model.last_run_from_selection = false;
             model.run_started_at = Some(crate::browse_refresh_host::monotonic_now());
             model.last_run_context = Some((context.profile_id.clone(), context.database.clone()));
             model.message = "Running query…".into();
@@ -1361,6 +1379,7 @@ pub fn run_selection<H: QueryConsoleHost>(host: &mut H) {
             let model = host.query_model_mut();
             model.active_token = Some(request.token.clone());
             model.last_run_sql = sql;
+            model.last_run_from_selection = true;
             model.run_started_at = Some(crate::browse_refresh_host::monotonic_now());
             model.last_run_context = Some((context.profile_id.clone(), context.database.clone()));
             model.message = "Running query…".into();
@@ -2432,6 +2451,23 @@ mod tests {
     }
 
     #[test]
+    fn selection_run_marks_the_result_and_a_normal_run_clears_it() {
+        let mut host = host_with_selection("SELECT 1;\nSELECT 2;", "SELECT 2");
+        run_selection(&mut host);
+        assert!(host.model.last_run_from_selection);
+
+        let mut normal = QueryRunHost {
+            context: Some(selection_context()),
+            ..QueryRunHost::default()
+        };
+        normal.model.editor = TextEdit::new("SELECT 1;");
+        normal.model.last_run_from_selection = true;
+        run(&mut normal, StatementSelection::Current);
+        assert_eq!(normal.dispatched.len(), 1);
+        assert!(!normal.model.last_run_from_selection);
+    }
+
+    #[test]
     fn run_selection_rejects_multi_statement_and_empty_selections_by_falling_back() {
         for (source, needle) in [
             ("SELECT 1; SELECT 2;\nSELECT 3;", "SELECT 1; SELECT 2;"),
@@ -3251,6 +3287,38 @@ mod tests {
         assert_eq!(
             clipboard.text().as_deref().map(String::as_str),
             Some(exact.as_str())
+        );
+    }
+
+    #[test]
+    fn selection_chip_mounts_only_for_a_selection_run() {
+        let mut host = FormatHost::default();
+        host.model.last_run_sql = "SELECT 1;".into();
+        host.model.last_run_from_selection = true;
+        let mut runtime = Runtime::new(
+            host,
+            |host, cx| {
+                let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+                view(host, cx, &kit)
+            },
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let chip = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("query-result-sql-selection-chip"))
+            .expect("selection chip mounts beside the exact-SQL label");
+        assert_eq!(chip.text.as_deref(), Some("Selection"));
+
+        runtime.update(|host, _| host.model.last_run_from_selection = false);
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            !runtime.elements().iter().any(|e| {
+                e.key.as_deref() == Some("query-result-sql-selection-chip") && !e.exiting
+            }),
+            "a normal run clears the chip"
         );
     }
 

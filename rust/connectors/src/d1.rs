@@ -314,6 +314,12 @@ impl D1Explorer {
     /// Decode up to `row_cap` rows in one execution. The display `row_limit`
     /// is still bounded and the read-only statement gate still applies; only
     /// the buffered row count differs from `execute_query`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable connector error for an unknown database, an invalid
+    /// row limit, a statement rejected by the read-only gate, or a failed
+    /// query execution.
     pub async fn execute_query_buffered(
         &self,
         database: &str,
@@ -324,7 +330,8 @@ impl D1Explorer {
         validate_bound("query rows", request.row_limit, MAX_QUERY_ROWS)?;
         validate_read_only_query(&request.sql)?;
         let mut rows = self.execute_statement(&request.sql).await?;
-        let row_cap = row_cap.min(MAX_QUERY_CONTINUATION_ROWS) as usize;
+        let bounded_cap = row_cap.min(MAX_QUERY_CONTINUATION_ROWS);
+        let row_cap = bounded_cap as usize;
         let has_more = rows.len() > row_cap;
         rows.truncate(row_cap);
         let columns = rows.first().map_or_else(Vec::new, columns_from_row);
@@ -332,7 +339,7 @@ impl D1Explorer {
             rows: rows.iter().map(|row| row_cells(row, &columns)).collect(),
             columns,
             offset: 0,
-            page_size: row_cap as u32,
+            page_size: bounded_cap,
             has_more,
             metrics: TableLoadMetrics::default(),
             effective_sort: None,

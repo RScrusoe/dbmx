@@ -1046,6 +1046,12 @@ impl MySqlExplorer {
     /// display `row_limit` is still validated through [`validate_query_request`],
     /// so the access-mode policy and single-statement gate are identical to
     /// [`Self::execute_query`]; only the number of buffered rows changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable connector error for an invalid database or request, a
+    /// statement rejected by the access-mode policy, a connection or query
+    /// failure, or a timeout.
     pub async fn execute_query_buffered(
         &self,
         database: &str,
@@ -1068,6 +1074,12 @@ impl MySqlExplorer {
     /// The slot is private to this one call: concurrent queries have separate
     /// slots, so one cannot overwrite another. This is Rust-only; no exported
     /// type changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable connector error for an invalid database or request, a
+    /// statement rejected by the access-mode policy, a connection or query
+    /// failure, or a timeout.
     pub async fn execute_query_with_connection_id(
         &self,
         database: &str,
@@ -2034,6 +2046,15 @@ impl MySqlExplorer {
     /// without any write. `overwrite` is the explicit user choice to write
     /// anyway. The existing read-only policy is enforced before any database
     /// work, so this entry point cannot bypass it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable connector error for an invalid request or identifiers,
+    /// a read-only profile, a failed guard read or update, a value conflict
+    /// without explicit overwrite, or a timeout.
+    // The guard read, conflict decision, and conditional write form one
+    // transaction sequence that must stay in this single critical section.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub async fn update_cell_guarded_with_columns(
         &self,
         database: &str,
@@ -2045,6 +2066,9 @@ impl MySqlExplorer {
         overwrite: bool,
     ) -> Result<GuardedCellUpdateOutcome, ConnectorError> {
         guard_cell_update(self.access_mode, database, table, request)?;
+        let bytes_target =
+            mysql_column_kind(&validated_column(columns, &request.target_column)?.data_type)
+                == ColumnKind::Bytes;
 
         let read_plan = build_cell_read_for_update_query(
             database,
@@ -2111,12 +2135,13 @@ impl MySqlExplorer {
                     maximum: MAX_CELL_UPDATE_VALUE_BYTES,
                 });
             }
-            if !overwrite && server.as_deref() != loaded_value {
+            if !overwrite && !guarded_value_unchanged(bytes_target, server.as_deref(), loaded_value)
+            {
                 // Dropping the transaction rolls back the row lock. No UPDATE
                 // statement is ever built or executed on this path.
                 return Ok(GuardedCellUpdateOutcome::Conflict {
                     loaded,
-                    server,
+                    server: guarded_conflict_server(bytes_target, server.as_deref()),
                     mine,
                 });
             }
@@ -3121,7 +3146,7 @@ pub fn write_touched_tables(sql: &str) -> Option<Vec<String>> {
     if scanned.has_executable_comment {
         return None;
     }
-    let mut tokens = scanned.statement.trim().split_whitespace();
+    let mut tokens = scanned.statement.split_whitespace();
     let verb = tokens.next()?.to_ascii_lowercase();
     skip_dml_modifiers(&mut tokens);
     match verb.as_str() {
@@ -4085,7 +4110,7 @@ fn needs_bounded_preview(column: &ColumnDescription) -> bool {
 
 /// The rendered bounded browse statement and the values bound to it. Made
 /// public so Rust-only multi-sort callers can share the single source of truth
-/// for SQL rendering without widening the UniFFI surface.
+/// for SQL rendering without widening the `UniFFI` surface.
 #[derive(Debug)]
 pub struct PageQueryPlan<'a> {
     pub sql: String,
@@ -4483,7 +4508,7 @@ fn build_page_query<'a>(
 ///
 /// The table qualifier is mandatory: the SELECT list aliases each bounded text
 /// preview back to its source column name, and an unqualified name would let
-/// MySQL resolve that alias instead of the native (indexed) column.
+/// `MySQL` resolve that alias instead of the native (indexed) column.
 fn qualified_order_term(table: &str, column: &ColumnDescription, sort: &TableSort) -> String {
     let direction = match sort.direction {
         SortDirection::Ascending => "ASC",
@@ -4520,6 +4545,12 @@ fn validated_order_by(
 /// single-column path stays byte-for-byte identical. Otherwise the request's
 /// resolved primary sort is extended with the validated secondary keys, all
 /// qualified with `table` so an index on any key can be used.
+///
+/// # Errors
+///
+/// Returns a stable connector error for an invalid browse request, an unknown
+/// sort column, or a filter value that fails validation. The empty-`extra_sorts`
+/// path reports the same errors as [`build_page_query`].
 pub fn build_page_query_with_sorts<'a>(
     database: &str,
     table: &str,
@@ -4558,6 +4589,11 @@ pub fn build_page_query_with_sorts<'a>(
 
 /// Renders the same bounded browse query as [`render_page_sql`] but with
 /// secondary sort keys inlined, for user-requested clipboard copy.
+///
+/// # Errors
+///
+/// Returns a stable connector error for an invalid browse request, an unknown
+/// sort column, or a filter value that fails validation.
 pub fn render_page_sql_with_sorts(
     database: &str,
     table: &str,
@@ -5567,16 +5603,85 @@ fn build_cell_read_query(
     let target = validated_column(columns, &request.target_column)?;
     let predicates =
         cell_primary_key_predicates(columns, primary_key_columns, &request.primary_key_values)?;
-    Ok(CellUpdateQueryPlan {
-        sql: format!(
-            "SELECT IF(COALESCE(OCTET_LENGTH(CAST({0} AS CHAR)), 0) > {max}, NULL, CAST({0} AS CHAR)), COALESCE(OCTET_LENGTH(CAST({0} AS CHAR)), 0) FROM {database}.{table} WHERE {predicates} LIMIT 1",
-            quote_identifier(&target.name),
+    let quoted = quote_identifier(&target.name);
+    // A binary cell rendered through `CAST(... AS CHAR)` loses bytes that are
+    // not valid UTF-8, so it can never match the grid's `0x<hex>` value and its
+    // OCTET_LENGTH measures the cast text. Read raw bytes via HEX instead;
+    // every other column kind keeps the byte-identical original statement.
+    let sql = if mysql_column_kind(&target.data_type) == ColumnKind::Bytes {
+        format!(
+            "SELECT IF(COALESCE(OCTET_LENGTH({0}), 0) > {max}, NULL, HEX({0})), COALESCE(OCTET_LENGTH({0}), 0) FROM {database}.{table} WHERE {predicates} LIMIT 1",
+            quoted,
             max = MAX_CELL_UPDATE_VALUE_BYTES,
             database = quote_identifier(database),
             table = quote_identifier(table),
             predicates = predicates
-        ),
-    })
+        )
+    } else {
+        format!(
+            "SELECT IF(COALESCE(OCTET_LENGTH(CAST({0} AS CHAR)), 0) > {max}, NULL, CAST({0} AS CHAR)), COALESCE(OCTET_LENGTH(CAST({0} AS CHAR)), 0) FROM {database}.{table} WHERE {predicates} LIMIT 1",
+            quoted,
+            max = MAX_CELL_UPDATE_VALUE_BYTES,
+            database = quote_identifier(database),
+            table = quote_identifier(table),
+            predicates = predicates
+        )
+    };
+    Ok(CellUpdateQueryPlan { sql })
+}
+
+/// Decodes the grid's `0x<lowercase hex>` binary cell text (and `MySQL`'s
+/// prefix-less uppercase `HEX()` output) into exact bytes. Invalid text is
+/// rejected rather than treated as a match.
+fn decode_hex_cell(value: Option<&str>) -> Option<Vec<u8>> {
+    let value = value?;
+    let digits = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
+    if digits.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = digits.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        decoded.push(u8::try_from((high << 4) | low).ok()?);
+    }
+    Some(decoded)
+}
+
+fn hex_cell_literal(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len().saturating_mul(2).saturating_add(2));
+    text.push_str("0x");
+    for byte in bytes {
+        let _ = write!(&mut text, "{byte:02x}");
+    }
+    text
+}
+
+fn guarded_value_unchanged(
+    bytes_target: bool,
+    server: Option<&str>,
+    loaded_value: Option<&str>,
+) -> bool {
+    if bytes_target {
+        match loaded_value {
+            Some(loaded) if decode_hex_cell(Some(loaded)).is_none() => false,
+            _ => decode_hex_cell(server) == decode_hex_cell(loaded_value),
+        }
+    } else {
+        server == loaded_value
+    }
+}
+
+fn guarded_conflict_server(bytes_target: bool, server: Option<&str>) -> Option<String> {
+    if bytes_target {
+        decode_hex_cell(server).map(|bytes| hex_cell_literal(&bytes))
+    } else {
+        server.map(str::to_owned)
+    }
 }
 
 /// One `DELETE` per row so each statement can be held to exactly one
@@ -5765,7 +5870,8 @@ mod tests {
         bounded_bytes_preview, bounded_text_preview, build_cell_read_for_update_query,
         build_cell_read_query, build_cell_update_query, build_create_table_sql_query,
         build_export_query, build_keyset_page_query, build_page_query, build_row_delete_statements,
-        cell_cursor_text, foreign_key_target, full_projections, group_index_rows, guard_row_delete,
+        cell_cursor_text, decode_hex_cell, foreign_key_target, full_projections, group_index_rows,
+        guard_row_delete, guarded_conflict_server, guarded_value_unchanged, hex_cell_literal,
         keyset_browse_key, mysql_column_kind, preview_cell_update_sql, preview_projections,
         preview_row_delete_sql, projection_for_column, quote_identifier, render_page_sql,
         render_statement_preview, require_single_row_affected, single_column_foreign_keys,
@@ -7307,12 +7413,93 @@ mod tests {
                     primary_key_values: vec![primary_key("id", "7")],
                     new_value: Some("mine".to_owned()),
                 },
-                Some("loaded".into()),
+                Some("loaded"),
                 false,
             )
             .await
             .expect_err("read-only policy must reject the guarded write too");
         assert_eq!(error, ConnectorError::ReadOnly);
+    }
+
+    #[test]
+    fn guarded_binary_read_uses_hex_and_raw_octet_length() {
+        let columns = vec![
+            ColumnDescription {
+                name: "id".to_owned(),
+                data_type: "int".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "blob_data".to_owned(),
+                data_type: "blob".to_owned(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ];
+        let request = CellReadRequest {
+            target_column: "blob_data".to_owned(),
+            primary_key_values: vec![primary_key("id", "7")],
+        };
+        let sql = build_cell_read_for_update_query(
+            "tenant",
+            "kitchen",
+            &columns,
+            &["id".to_owned()],
+            &request,
+        )
+        .expect("binary guard read query")
+        .sql;
+        assert_eq!(
+            sql,
+            "SELECT IF(COALESCE(OCTET_LENGTH(`blob_data`), 0) > 16777216, NULL, HEX(`blob_data`)), COALESCE(OCTET_LENGTH(`blob_data`), 0) FROM `tenant`.`kitchen` WHERE `id` = ? LIMIT 1 FOR UPDATE"
+        );
+        assert!(!sql.contains("CAST("));
+    }
+
+    #[test]
+    fn binary_guard_compares_decoded_hex_bytes_exactly() {
+        let bytes = vec![0xde, 0xad, 0xbe, 0xef];
+        assert_eq!(decode_hex_cell(Some("0xdeadbeef")), Some(bytes.clone()));
+        assert_eq!(decode_hex_cell(Some("DEADBEEF")), Some(bytes.clone()));
+        assert_eq!(hex_cell_literal(&bytes), "0xdeadbeef");
+        assert_eq!(decode_hex_cell(None), None);
+        assert_eq!(decode_hex_cell(Some("0xabc")), None);
+        assert_eq!(decode_hex_cell(Some("0xzz")), None);
+        assert_eq!(
+            decode_hex_cell(Some("0xdeadbeef")),
+            decode_hex_cell(Some("DEADBEEF"))
+        );
+        assert_ne!(
+            decode_hex_cell(Some("0xdeadbeef")),
+            decode_hex_cell(Some("0xdeadbe00"))
+        );
+        assert!(guarded_value_unchanged(
+            true,
+            Some("DEADBEEF"),
+            Some("0xdeadbeef")
+        ));
+        assert!(!guarded_value_unchanged(
+            true,
+            Some("CAFEBABE"),
+            Some("0xdeadbeef")
+        ));
+        assert!(!guarded_value_unchanged(
+            true,
+            Some("CAFEBABE"),
+            Some("not-hex")
+        ));
+        assert!(guarded_value_unchanged(true, None, None));
+        assert_eq!(
+            guarded_conflict_server(true, Some("CAFEBABE")),
+            Some("0xcafebabe".to_owned())
+        );
+        assert_eq!(
+            guarded_conflict_server(false, Some("plain")),
+            Some("plain".to_owned())
+        );
     }
 
     #[test]
@@ -9403,14 +9590,11 @@ mod tests {
         assert!(table.detail.as_deref().unwrap_or("").contains("customers"));
         assert_eq!(table.estimated_rows, Some(137.0));
         assert_eq!(table.children.len(), 1);
-        assert_eq!(
-            table.children[0].children[0]
-                .detail
-                .as_deref()
-                .unwrap_or("")
-                .contains("orders"),
-            true
-        );
+        assert!(table.children[0].children[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("orders"));
     }
 
     #[test]
@@ -10637,9 +10821,16 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[ignore = "live MySQL write-conflict guard; run via make test-integration"]
-    async fn guarded_cell_update_writes_only_for_the_loaded_value() {
+    struct GuardedFixture {
+        explorer: MySqlExplorer,
+        columns: Vec<ColumnDescription>,
+        primary_keys: Vec<String>,
+        read_request: CellReadRequest,
+        request: CellUpdateRequest,
+        restore: CellUpdateRequest,
+    }
+
+    async fn guarded_fixture() -> GuardedFixture {
         let explorer = MySqlExplorer::connect(&live_config())
             .await
             .expect("integration database should connect");
@@ -10661,35 +10852,60 @@ mod tests {
             target_column: "note".to_owned(),
             primary_key_values: keys.clone(),
         };
-        let read = || {
-            explorer.read_cell_with_columns(
-                "mydbms_it",
-                "composite_pk",
-                &columns,
-                &primary_keys,
-                &read_request,
-            )
-        };
-        let before = read().await.expect("read fixture row");
+        let before = read_guarded_value(&explorer, &columns, &primary_keys, &read_request)
+            .await
+            .expect("read fixture row");
         let request = CellUpdateRequest {
             target_column: "note".to_owned(),
             primary_key_values: keys,
             new_value: Some("guarded-write".to_owned()),
         };
         let restore = CellUpdateRequest {
-            new_value: before.clone(),
+            new_value: before,
             ..request.clone()
         };
+        GuardedFixture {
+            explorer,
+            columns,
+            primary_keys,
+            read_request,
+            request,
+            restore,
+        }
+    }
 
+    async fn read_guarded_value(
+        explorer: &MySqlExplorer,
+        columns: &[ColumnDescription],
+        primary_keys: &[String],
+        request: &CellReadRequest,
+    ) -> Result<Option<String>, ConnectorError> {
+        explorer
+            .read_cell_with_columns("mydbms_it", "composite_pk", columns, primary_keys, request)
+            .await
+    }
+
+    async fn read_guarded_note(fixture: &GuardedFixture) -> Result<Option<String>, ConnectorError> {
+        read_guarded_value(
+            &fixture.explorer,
+            &fixture.columns,
+            &fixture.primary_keys,
+            &fixture.read_request,
+        )
+        .await
+    }
+
+    async fn assert_matching_guard_writes(fixture: &GuardedFixture, before: Option<&str>) {
         assert_eq!(
-            explorer
+            fixture
+                .explorer
                 .update_cell_guarded_with_columns(
                     "mydbms_it",
                     "composite_pk",
-                    &columns,
-                    &primary_keys,
-                    &request,
-                    before.as_deref(),
+                    &fixture.columns,
+                    &fixture.primary_keys,
+                    &fixture.request,
+                    before,
                     false,
                 )
                 .await
@@ -10697,27 +10913,31 @@ mod tests {
             super::GuardedCellUpdateOutcome::Written
         );
         assert_eq!(
-            read().await.expect("reread"),
+            read_guarded_note(fixture).await.expect("reread"),
             Some("guarded-write".to_owned())
         );
-        explorer
+        fixture
+            .explorer
             .update_cell_with_columns(
                 "mydbms_it",
                 "composite_pk",
-                &columns,
-                &primary_keys,
-                &restore,
+                &fixture.columns,
+                &fixture.primary_keys,
+                &fixture.restore,
             )
             .await
             .expect("restore fixture");
+    }
 
-        let stale = explorer
+    async fn assert_stale_guard_conflicts(fixture: &GuardedFixture, before: Option<&str>) {
+        let stale = fixture
+            .explorer
             .update_cell_guarded_with_columns(
                 "mydbms_it",
                 "composite_pk",
-                &columns,
-                &primary_keys,
-                &request,
+                &fixture.columns,
+                &fixture.primary_keys,
+                &fixture.request,
                 Some("definitely stale"),
                 false,
             )
@@ -10727,20 +10947,28 @@ mod tests {
             stale,
             super::GuardedCellUpdateOutcome::Conflict {
                 loaded: Some("definitely stale".to_owned()),
-                server: before.clone(),
+                server: before.map(str::to_owned),
                 mine: Some("guarded-write".to_owned()),
             }
         );
-        assert_eq!(read().await.expect("no write on conflict"), before);
-
         assert_eq!(
-            explorer
+            read_guarded_note(fixture)
+                .await
+                .expect("no write on conflict"),
+            before.map(str::to_owned)
+        );
+    }
+
+    async fn assert_explicit_overwrite_writes(fixture: &GuardedFixture) {
+        assert_eq!(
+            fixture
+                .explorer
                 .update_cell_guarded_with_columns(
                     "mydbms_it",
                     "composite_pk",
-                    &columns,
-                    &primary_keys,
-                    &request,
+                    &fixture.columns,
+                    &fixture.primary_keys,
+                    &fixture.request,
                     Some("definitely stale"),
                     true,
                 )
@@ -10749,18 +10977,111 @@ mod tests {
             super::GuardedCellUpdateOutcome::Written
         );
         assert_eq!(
-            read().await.expect("overwrote"),
+            read_guarded_note(fixture).await.expect("overwrote"),
             Some("guarded-write".to_owned())
         );
-        explorer
+        fixture
+            .explorer
             .update_cell_with_columns(
                 "mydbms_it",
                 "composite_pk",
-                &columns,
-                &primary_keys,
-                &restore,
+                &fixture.columns,
+                &fixture.primary_keys,
+                &fixture.restore,
             )
             .await
             .expect("restore fixture after overwrite");
+    }
+
+    #[tokio::test]
+    #[ignore = "live MySQL BLOB guard; run via make test-integration"]
+    async fn guarded_cell_update_conflicts_when_a_blob_changes_after_load() {
+        let explorer = MySqlExplorer::connect(&live_config())
+            .await
+            .expect("integration database should connect");
+        let columns = explorer
+            .describe_table("mydbms_it", "types_kitchen")
+            .await
+            .expect("describe fixture table");
+        let primary_keys = explorer
+            .describe_primary_key("mydbms_it", "types_kitchen")
+            .await
+            .expect("describe fixture primary key");
+        let key = primary_key("id", "1");
+        let read_request = CellReadRequest {
+            target_column: "blob_data".to_owned(),
+            primary_key_values: vec![key.clone()],
+        };
+        let loaded = explorer
+            .read_cell_with_columns(
+                "mydbms_it",
+                "types_kitchen",
+                &columns,
+                &primary_keys,
+                &read_request,
+            )
+            .await
+            .expect("read fixture blob");
+        assert!(
+            decode_hex_cell(loaded.as_deref()).is_some(),
+            "binary cells must be readable as hex"
+        );
+        explorer
+            .execute_query(
+                "mydbms_it",
+                &super::QueryRequest {
+                    sql: "UPDATE mydbms_it.types_kitchen SET blob_data = X'CAFEBABE' WHERE id = 1"
+                        .to_owned(),
+                    row_limit: 1,
+                },
+            )
+            .await
+            .expect("mutate blob behind the loaded snapshot");
+
+        let outcome = explorer
+            .update_cell_guarded_with_columns(
+                "mydbms_it",
+                "types_kitchen",
+                &columns,
+                &primary_keys,
+                &super::CellUpdateRequest {
+                    target_column: "blob_data".to_owned(),
+                    primary_key_values: vec![key],
+                    new_value: Some("0xFEED".to_owned()),
+                },
+                loaded.as_deref(),
+                false,
+            )
+            .await
+            .expect("guard reports the binary conflict");
+        assert_eq!(
+            outcome,
+            super::GuardedCellUpdateOutcome::Conflict {
+                loaded,
+                server: Some("0xcafebabe".to_owned()),
+                mine: Some("0xFEED".to_owned()),
+            }
+        );
+        explorer
+            .execute_query(
+                "mydbms_it",
+                &super::QueryRequest {
+                    sql: "UPDATE mydbms_it.types_kitchen SET blob_data = X'DEADBEEF' WHERE id = 1"
+                        .to_owned(),
+                    row_limit: 1,
+                },
+            )
+            .await
+            .expect("restore blob fixture");
+    }
+
+    #[tokio::test]
+    #[ignore = "live MySQL write-conflict guard; run via make test-integration"]
+    async fn guarded_cell_update_writes_only_for_the_loaded_value() {
+        let fixture = guarded_fixture().await;
+        let before = read_guarded_note(&fixture).await.expect("read fixture row");
+        assert_matching_guard_writes(&fixture, before.as_deref()).await;
+        assert_stale_guard_conflicts(&fixture, before.as_deref()).await;
+        assert_explicit_overwrite_writes(&fixture).await;
     }
 }

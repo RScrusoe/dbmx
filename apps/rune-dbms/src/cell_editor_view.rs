@@ -17,7 +17,7 @@ use super::{
     grid::GridState,
 };
 use my_dbms_ffi::{
-    CellUpdateInput, GuardedCellUpdateOutcome, PrimaryKeyValueInput, ProfileAccessMode,
+    CellUpdateInput, GuardedCellWriteOutcome, PrimaryKeyValueInput, ProfileAccessMode,
 };
 use rune::{col, rich, row, text, Cx, El, ScrollSpec, Span, TextEdit, TextStyle};
 #[allow(unused_imports)]
@@ -911,11 +911,11 @@ pub fn guard_input_from_model(
 /// until this outcome is known, and a conflict only presents the comparison.
 pub fn guarded_update_completed<H: CellEditorHost>(
     host: &mut H,
-    outcome: Result<GuardedCellUpdateOutcome, CellEditorError>,
+    outcome: Result<GuardedCellWriteOutcome, CellEditorError>,
 ) {
     let model = host.cell_editor_mut();
     match outcome {
-        Ok(GuardedCellUpdateOutcome::Written) => {
+        Ok(GuardedCellWriteOutcome::Written) => {
             let column = model
                 .target
                 .as_ref()
@@ -927,7 +927,7 @@ pub fn guarded_update_completed<H: CellEditorHost>(
             model.message = format!("Updated {column}.");
             model.closed = true;
         }
-        Ok(GuardedCellUpdateOutcome::Conflict {
+        Ok(GuardedCellWriteOutcome::Conflict {
             loaded,
             server,
             mine,
@@ -943,6 +943,14 @@ pub fn guarded_update_completed<H: CellEditorHost>(
             });
             model.message =
                 "This cell changed since it was loaded. Nothing was written.".to_owned();
+        }
+        Ok(GuardedCellWriteOutcome::GuardUnsupported) => {
+            model.saving = false;
+            model.confirmation = None;
+            model.error = None;
+            model.message =
+                "Optimistic checking is unavailable for this connection; nothing was written."
+                    .to_owned();
         }
         Err(error) => {
             model.saving = false;
@@ -3345,7 +3353,7 @@ mod tests {
         };
         guarded_update_completed(
             &mut host,
-            Ok(GuardedCellUpdateOutcome::Conflict {
+            Ok(GuardedCellWriteOutcome::Conflict {
                 loaded: conflict.loaded,
                 server: conflict.server,
                 mine: conflict.mine,
@@ -3523,9 +3531,36 @@ mod tests {
             overwrites: 0,
             reloads: 0,
         };
-        guarded_update_completed(&mut host, Ok(GuardedCellUpdateOutcome::Written));
+        guarded_update_completed(&mut host, Ok(GuardedCellWriteOutcome::Written));
         assert!(host.model.closed);
         assert!(host.model.conflict.is_none());
+        assert_eq!(host.overwrites, 0);
+    }
+
+    #[test]
+    fn guard_unsupported_outcome_reports_no_write_and_leaves_the_editor_open() {
+        let mut host = ConflictHost {
+            model: CellEditorModel::new(
+                Some(target(ProfileAccessMode::ReadWrite)),
+                CellValue::Text("loaded".into()),
+                false,
+                false,
+            ),
+            overwrites: 0,
+            reloads: 0,
+        };
+        host.model.saving = true;
+        host.model.error = Some("stale".into());
+        guarded_update_completed(&mut host, Ok(GuardedCellWriteOutcome::GuardUnsupported));
+        assert!(!host.model.saving);
+        assert!(!host.model.closed);
+        assert!(host.model.confirmation.is_none());
+        assert!(host.model.conflict.is_none());
+        assert!(host.model.error.is_none());
+        assert_eq!(
+            host.model.message,
+            "Optimistic checking is unavailable for this connection; nothing was written."
+        );
         assert_eq!(host.overwrites, 0);
     }
 }

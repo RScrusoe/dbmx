@@ -119,7 +119,7 @@ pub async fn cancel_mysql_query(
 }
 
 pub(crate) fn valid_connection_id(connection_id: u64) -> bool {
-    connection_id != 0 && connection_id <= u64::from(u32::MAX)
+    connection_id != 0 && u32::try_from(connection_id).is_ok()
 }
 
 /// Server errors that mean this account cannot kill another session, including

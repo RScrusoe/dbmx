@@ -47,7 +47,7 @@ impl ProfileExplorer {
 
     /// Rust-only: explicit metadata-only schema scan. D1 has no
     /// `information_schema` catalog, so it reports an unsupported operation
-    /// rather than guessing at SQLite metadata.
+    /// rather than guessing at `SQLite` metadata.
     pub(crate) async fn scan_schema(&self, database: &str) -> Result<SchemaScan, ConnectorError> {
         match self {
             Self::MySql(explorer) => explorer.scan_schema(database).await,
@@ -124,7 +124,7 @@ impl ProfileExplorer {
     }
 
     /// Rust-only: the server connection id captured from the most recent
-    /// ad-hoc query. `None` for D1, which has no MySQL `KILL QUERY` analogue.
+    /// ad-hoc query. `None` for D1, which has no `MySQL` `KILL QUERY` analogue.
     #[must_use]
     pub(crate) fn last_mysql_query_connection_id(&self) -> Option<u64> {
         match self {

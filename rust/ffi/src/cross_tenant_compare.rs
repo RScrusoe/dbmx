@@ -2,7 +2,7 @@
 //!
 //! Records here are plain Rust types, not `UniFFI` exports: the Swift ABI is
 //! unchanged. The engine never starts a comparison on its own, writes no
-//! result to SQLite, and exposes no statement that could synchronize data.
+//! result to `SQLite`, and exposes no statement that could synchronize data.
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -55,14 +55,17 @@ impl ExplorerEngine {
     /// cannot be reached, or a failed metadata read.
     pub fn compare_structure(
         &self,
-        profile_id: String,
-        left_database: String,
-        right_database: String,
+        profile_id: impl AsRef<str>,
+        left_database: impl AsRef<str>,
+        right_database: impl AsRef<str>,
     ) -> Result<StructureComparison, ExplorerError> {
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+        let profile_id = profile_id.as_ref();
+        let left_database = left_database.as_ref();
+        let right_database = right_database.as_ref();
+        let (explorer, _, _) = self.explorer_for_profile(profile_id)?;
         self.runtime.block_on(async {
             explorer
-                .compare_structure(&left_database, &right_database)
+                .compare_structure(left_database, right_database)
                 .await
                 .map_err(|error| map_connector_error(&error))
         })
@@ -77,20 +80,24 @@ impl ExplorerEngine {
     /// cannot be reached, or a failed metadata or page read.
     pub fn compare_table_rows(
         &self,
-        profile_id: String,
-        left_database: String,
-        right_database: String,
-        table: String,
+        profile_id: impl AsRef<str>,
+        left_database: impl AsRef<str>,
+        right_database: impl AsRef<str>,
+        table: impl AsRef<str>,
         page_size: u32,
         cancellation: &CompareCancellation,
     ) -> Result<RowComparison, ExplorerError> {
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+        let profile_id = profile_id.as_ref();
+        let left_database = left_database.as_ref();
+        let right_database = right_database.as_ref();
+        let table = table.as_ref();
+        let (explorer, _, _) = self.explorer_for_profile(profile_id)?;
         self.runtime.block_on(async {
             explorer
                 .compare_table_rows(
-                    &left_database,
-                    &right_database,
-                    &table,
+                    left_database,
+                    right_database,
+                    table,
                     page_size,
                     &cancellation.flag,
                 )
@@ -106,25 +113,28 @@ impl ExplorerEngine {
     /// Returns a stable explorer error for an invalid profile or a failed read.
     pub fn compare_databases(
         &self,
-        profile_id: String,
-        left_database: String,
-        right_database: String,
+        profile_id: impl AsRef<str>,
+        left_database: impl AsRef<str>,
+        right_database: impl AsRef<str>,
         table: Option<String>,
         page_size: u32,
         cancellation: &CompareCancellation,
     ) -> Result<DatabaseComparison, ExplorerError> {
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+        let profile_id = profile_id.as_ref();
+        let left_database = left_database.as_ref();
+        let right_database = right_database.as_ref();
+        let (explorer, _, _) = self.explorer_for_profile(profile_id)?;
         self.runtime.block_on(async {
             let structure = explorer
-                .compare_structure(&left_database, &right_database)
+                .compare_structure(left_database, right_database)
                 .await
                 .map_err(|error| map_connector_error(&error))?;
             let rows = match table {
                 Some(table) => Some(
                     explorer
                         .compare_table_rows(
-                            &left_database,
-                            &right_database,
+                            left_database,
+                            right_database,
                             &table,
                             page_size,
                             &cancellation.flag,

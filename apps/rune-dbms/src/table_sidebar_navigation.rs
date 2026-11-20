@@ -160,8 +160,9 @@ fn group_prefix(name: &str) -> Option<&str> {
 }
 
 /// Fold names sharing a separator prefix into one-level groups. A prefix needs
-/// at least `min_members` tables; otherwise every member stays flat. Groups are
-/// single-level: nested prefixes remain plain children of the outer group.
+/// at least `min_members` tables (never fewer than three, per F-104); otherwise
+/// every member stays flat. Groups are single-level: nested prefixes remain
+/// plain children of the outer group.
 pub fn group_table_names(tables: &[String], min_members: usize) -> Vec<TableEntry> {
     let mut counts = std::collections::HashMap::new();
     for name in tables {
@@ -176,7 +177,7 @@ pub fn group_table_names(tables: &[String], min_members: usize) -> Vec<TableEntr
             entries.push(TableEntry::Flat(name.clone()));
             continue;
         };
-        if counts.get(prefix).copied().unwrap_or(0) < min_members.max(2) {
+        if counts.get(prefix).copied().unwrap_or(0) < min_members.max(3) {
             entries.push(TableEntry::Flat(name.clone()));
             continue;
         }
@@ -211,7 +212,7 @@ pub fn order_and_group_tables(
 ) -> Vec<TableEntry> {
     let ordered = order_tables_with_pins(tables, pinned);
     if grouped {
-        group_table_names(&ordered, 2)
+        group_table_names(&ordered, 3)
     } else {
         ordered.into_iter().map(TableEntry::Flat).collect()
     }
@@ -227,7 +228,7 @@ pub fn grouped_catalog_entries(state: &State) -> Vec<TableEntry> {
         .map(str::to_owned)
         .collect();
     if crate::table_sidebar_host::grouping_enabled(state) {
-        group_table_names(&other, 2)
+        group_table_names(&other, 3)
     } else {
         other.into_iter().map(TableEntry::Flat).collect()
     }
@@ -584,18 +585,19 @@ mod grouping_tests {
         let tables = names(&[
             "book_author",
             "book_publisher",
+            "book_review",
             "author_notes",
             "plain",
             "_orphan",
             "trailing_",
         ]);
-        let entries = group_table_names(&tables, 2);
+        let entries = group_table_names(&tables, 3);
         assert_eq!(
             entries,
             vec![
                 TableEntry::Group(TableGroup {
                     prefix: "book_".into(),
-                    members: names(&["book_author", "book_publisher"]),
+                    members: names(&["book_author", "book_publisher", "book_review"]),
                 }),
                 TableEntry::Flat("author_notes".into()),
                 TableEntry::Flat("plain".into()),
@@ -615,14 +617,20 @@ mod grouping_tests {
 
     #[test]
     fn nested_prefixes_stay_children_and_ambiguous_singletons_stay_flat() {
-        let tables = names(&["book_author", "book_author_history", "x_one", "y_two"]);
-        let entries = group_table_names(&tables, 2);
+        let tables = names(&[
+            "book_author",
+            "book_author_history",
+            "book_publisher",
+            "x_one",
+            "y_two",
+        ]);
+        let entries = group_table_names(&tables, 3);
         assert_eq!(
             entries,
             vec![
                 TableEntry::Group(TableGroup {
                     prefix: "book_".into(),
-                    members: names(&["book_author", "book_author_history"]),
+                    members: names(&["book_author", "book_author_history", "book_publisher"]),
                 }),
                 TableEntry::Flat("x_one".into()),
                 TableEntry::Flat("y_two".into()),
@@ -636,15 +644,35 @@ mod grouping_tests {
             "author_history"
         );
         assert_eq!(
-            group_table_names(&names(&["x_one", "y_two"]), 2),
+            group_table_names(&names(&["x_one", "y_two"]), 3),
             vec![
                 TableEntry::Flat("x_one".into()),
                 TableEntry::Flat("y_two".into())
             ]
         );
         assert_eq!(
-            group_table_names(&names(&["book_author"]), 2),
+            group_table_names(&names(&["book_author"]), 3),
             vec![TableEntry::Flat("book_author".into())]
+        );
+    }
+
+    #[test]
+    fn a_prefix_needs_three_members_before_it_groups() {
+        let two = names(&["book_author", "book_publisher"]);
+        assert_eq!(
+            group_table_names(&two, 3),
+            vec![
+                TableEntry::Flat("book_author".into()),
+                TableEntry::Flat("book_publisher".into())
+            ]
+        );
+        let three = names(&["book_author", "book_publisher", "book_review"]);
+        assert_eq!(
+            group_table_names(&three, 3),
+            vec![TableEntry::Group(TableGroup {
+                prefix: "book_".into(),
+                members: three.clone(),
+            })]
         );
     }
 
@@ -652,12 +680,13 @@ mod grouping_tests {
     fn default_is_flat_and_toggle_switches_both_ways() {
         let mut state = State::default();
         assert!(!grouping_enabled(&state));
-        state.tables = names(&["book_author", "book_publisher", "plain"]);
+        state.tables = names(&["book_author", "book_publisher", "book_review", "plain"]);
         assert_eq!(
             grouped_catalog_entries(&state),
             vec![
                 TableEntry::Flat("book_author".into()),
                 TableEntry::Flat("book_publisher".into()),
+                TableEntry::Flat("book_review".into()),
                 TableEntry::Flat("plain".into())
             ]
         );
@@ -668,14 +697,14 @@ mod grouping_tests {
             vec![
                 TableEntry::Group(TableGroup {
                     prefix: "book_".into(),
-                    members: names(&["book_author", "book_publisher"]),
+                    members: names(&["book_author", "book_publisher", "book_review"]),
                 }),
                 TableEntry::Flat("plain".into())
             ]
         );
         toggle_grouping(&mut state);
         assert!(!grouping_enabled(&state));
-        assert_eq!(grouped_catalog_entries(&state).len(), 3);
+        assert_eq!(grouped_catalog_entries(&state).len(), 4);
     }
 
     #[test]
@@ -683,14 +712,14 @@ mod grouping_tests {
         let pinned = HashSet::from(["book_author".to_owned()]);
         assert_eq!(
             order_and_group_tables(
-                names(&["book_publisher", "book_author", "plain"]),
+                names(&["book_publisher", "book_author", "book_review", "plain"]),
                 &pinned,
                 true
             ),
             vec![
                 TableEntry::Group(TableGroup {
                     prefix: "book_".into(),
-                    members: names(&["book_author", "book_publisher"]),
+                    members: names(&["book_author", "book_publisher", "book_review"]),
                 }),
                 TableEntry::Flat("plain".into())
             ]
@@ -703,7 +732,7 @@ mod grouping_tests {
             ]
         );
         let mut state = State::default();
-        state.tables = names(&["book_author", "book_publisher", "plain"]);
+        state.tables = names(&["book_author", "book_publisher", "book_review", "plain"]);
         state.profile = Some("p".into());
         state.database = Some("d".into());
         record_visit(&mut state, "p", "d", "book_publisher");
@@ -717,9 +746,10 @@ mod grouping_tests {
             grouped_catalog_entries(&state),
             vec![
                 TableEntry::Flat("book_author".into()),
+                TableEntry::Flat("book_review".into()),
                 TableEntry::Flat("plain".into())
             ],
-            "the recent name is excluded from the grouped section"
+            "two remaining book_ tables stay flat under the 3+ threshold"
         );
     }
 }

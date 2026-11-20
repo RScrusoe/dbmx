@@ -1,6 +1,6 @@
 //! Rust-only EXPLAIN plan helpers.
 //!
-//! Nothing in this module is exposed through UniFFI: the Swift ABI is
+//! Nothing in this module is exposed through `UniFFI`: the Swift ABI is
 //! untouched. The Rune console calls the `ExplorerEngine` entry point in
 //! `lib.rs`, which uses these helpers to build the prefixed SQL, enforce the
 //! ANALYZE policy gate, and project the bounded JSON plan into a typed tree.
@@ -12,11 +12,16 @@ use crate::ExplorerError;
 /// Builds the `EXPLAIN FORMAT=JSON` statement for one already-selected SQL
 /// statement. `ANALYZE` is included only when the statement is classified as a
 /// read by the exact same single-statement policy used for read-only profiles,
-/// never by the profile's access mode: MySQL executes the target of `ANALYZE`,
+/// never by the profile's access mode: `MySQL` executes the target of `ANALYZE`,
 /// so a read-write profile must not analyze a multi-table `UPDATE`/`DELETE`.
 ///
 /// `Err(())` means ANALYZE was requested for a non-read statement; callers map
 /// it to a redacted `InvalidQuery`.
+///
+/// # Errors
+/// Returns `Err(())` when `ANALYZE` was requested for a statement the shared
+/// single-statement policy does not classify as a read.
+#[allow(clippy::result_unit_err)] // ABI-stable unit error is mapped by lib.rs; owned elsewhere
 pub fn build_explain_sql(sql: &str, analyze: bool) -> Result<String, ()> {
     if analyze && !my_dbms_connectors::query_is_read_only(sql) {
         return Err(());
@@ -70,6 +75,10 @@ pub fn plan_from_page_detailed(
 /// else is a redacted decode failure. A truncated cell maps to `Explorer` so it
 /// is distinguishable from a malformed plan (`QueryDecode`) without changing
 /// the exported `ExplorerError` enum.
+///
+/// # Errors
+/// Returns `ExplorerError::QueryDecode` for a missing or malformed plan cell,
+/// or `ExplorerError::Explorer` when the cell was truncated before decoding.
 pub fn plan_from_page(page: &TablePage, analyze: bool) -> Result<ExplainPlan, ExplorerError> {
     plan_from_page_detailed(page, analyze).map_err(|error| match error {
         ExplainPlanError::Decode => ExplorerError::QueryDecode,
@@ -124,7 +133,7 @@ mod tests {
             offset: 0,
             page_size: 1,
             has_more: false,
-            metrics: Default::default(),
+            metrics: my_dbms_connectors::TableLoadMetrics::default(),
             effective_sort: None,
         }
     }
@@ -199,7 +208,7 @@ mod tests {
             offset: 0,
             page_size: 1,
             has_more: false,
-            metrics: Default::default(),
+            metrics: my_dbms_connectors::TableLoadMetrics::default(),
             effective_sort: None,
         };
         assert!(matches!(

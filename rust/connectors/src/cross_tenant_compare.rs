@@ -139,6 +139,11 @@ pub struct ComparedRow {
 }
 
 /// Bounded result of one explicit row comparison for one table.
+///
+/// The flags are kept separate because callers display and act on them
+/// independently; replacing them with an enum would change a public Rust-only
+/// type used by the app without adding any behavior.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RowComparison {
     pub table: String,
@@ -151,6 +156,9 @@ pub struct RowComparison {
     /// True when a primary key was missing or differed between the two sides,
     /// so whole-row identity was used instead.
     pub key_fallback_used: bool,
+    /// True when no deterministic shared primary key exists: only bounded
+    /// `COUNT(*)` results are reported and no row-level diff is computed.
+    pub counts_only: bool,
     pub truncated: bool,
     pub cancelled: bool,
 }
@@ -228,9 +236,15 @@ impl MySqlExplorer {
 
         let left_pk = self.primary_key_for_compare(left_database, table).await?;
         let right_pk = self.primary_key_for_compare(right_database, table).await?;
-        let key_fallback_used =
-            left_pk.is_empty() || right_pk.is_empty() || left_pk.as_slice() != right_pk.as_slice();
-        let order_key: &[String] = if key_fallback_used { &[] } else { &left_pk };
+        let key_fallback_used = compare_uses_key_fallback(&left_pk, &right_pk);
+        if key_fallback_used {
+            // An unordered LIMIT/OFFSET page would give different rows on the
+            // two sides, so any added/missing/changed count would be bogus.
+            return self
+                .compare_counts_only(left_database, right_database, table, cancelled)
+                .await;
+        }
+        let order_key: &[String] = &left_pk;
 
         let left_rows = self
             .read_compare_rows(left_database, table, order_key, page_size, cancelled)
@@ -362,6 +376,86 @@ impl MySqlExplorer {
         )
         .await
         .map(|collected| collected.items)
+    }
+
+    /// Counts both sides without buffering rows when no deterministic shared
+    /// primary key exists. Cancellation is checked between the two reads and
+    /// every number stays bounded.
+    async fn compare_counts_only(
+        &self,
+        left_database: &str,
+        right_database: &str,
+        table: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<RowComparison, ConnectorError> {
+        let mut result = RowComparison {
+            table: bounded_text(table, MAX_COMPARE_TEXT_CHARS),
+            key_fallback_used: true,
+            counts_only: true,
+            truncated: true,
+            cancelled: cancelled.load(Ordering::Relaxed),
+            ..RowComparison::default()
+        };
+        if result.cancelled {
+            return Ok(result);
+        }
+        result.left_rows = self
+            .read_compare_count(left_database, table, cancelled)
+            .await?;
+        result.cancelled = cancelled.load(Ordering::Relaxed);
+        if result.cancelled {
+            return Ok(result);
+        }
+        result.right_rows = self
+            .read_compare_count(right_database, table, cancelled)
+            .await?;
+        result.cancelled = cancelled.load(Ordering::Relaxed);
+        Ok(result)
+    }
+
+    async fn read_compare_count(
+        &self,
+        database: &str,
+        table: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<u32, ConnectorError> {
+        let request = QueryRequest {
+            sql: compare_count_sql(table)?,
+            row_limit: 1,
+        };
+        let page = DatabaseExplorer::execute_query(self, database, &request).await?;
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        Ok(page
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .map_or(0, count_from_cell))
+    }
+}
+
+/// Returns the bounded, read-only `SELECT COUNT(*)` used when no shared key
+/// can order the two sides. It returns one row and never buffers table data.
+///
+/// # Errors
+///
+/// Returns an invalid-identifier error when the table name is empty.
+pub fn compare_count_sql(table: &str) -> Result<String, ConnectorError> {
+    validate_identifier(table, "table")?;
+    Ok(format!("SELECT COUNT(*) FROM {}", quote_identifier(table)))
+}
+
+fn count_from_cell(cell: &TableCellValue) -> u32 {
+    match cell {
+        TableCellValue::SignedInteger(value) => u32::try_from(*value).unwrap_or(0),
+        TableCellValue::UnsignedInteger(value) => {
+            bounded_count(usize::try_from(*value).unwrap_or(usize::MAX))
+        }
+        TableCellValue::Text { value, .. } => value.parse::<u64>().map_or(0, |value| {
+            bounded_count(usize::try_from(value).unwrap_or(usize::MAX))
+        }),
+        _ => 0,
     }
 }
 
@@ -731,6 +825,13 @@ fn cell_identity(cell: &TableCellValue) -> String {
     bounded_text(&text, MAX_COMPARE_TEXT_CHARS)
 }
 
+/// Whether the two sides share a deterministic single primary key. Only an
+/// identical non-empty key permits a row-by-row comparison; a fallback would
+/// hash unordered pages and produce invented differences.
+fn compare_uses_key_fallback(left_pk: &[String], right_pk: &[String]) -> bool {
+    left_pk.is_empty() || right_pk.is_empty() || left_pk != right_pk
+}
+
 fn bounded_count(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
@@ -786,6 +887,68 @@ mod tests {
         assert!(query_is_read_only(COMPARE_STRUCTURE_SQL));
         assert!(COMPARE_STRUCTURE_SQL.contains(&format!("LIMIT {MAX_COMPARE_METADATA_ROWS}")));
         assert!(!COMPARE_STRUCTURE_SQL.contains(';'));
+    }
+
+    #[test]
+    fn count_only_path_is_used_without_a_shared_deterministic_key() {
+        assert!(compare_uses_key_fallback(&[], &["id".to_owned()]));
+        assert!(compare_uses_key_fallback(&["id".to_owned()], &[]));
+        assert!(compare_uses_key_fallback(
+            &["id".to_owned()],
+            &["other".to_owned()]
+        ));
+        assert!(!compare_uses_key_fallback(
+            &["id".to_owned()],
+            &["id".to_owned()]
+        ));
+        let counts_only = RowComparison {
+            counts_only: true,
+            key_fallback_used: true,
+            truncated: true,
+            ..RowComparison::default()
+        };
+        assert!(counts_only.counts_only);
+        assert!(counts_only.samples.is_empty());
+        assert_eq!(
+            (counts_only.added, counts_only.missing, counts_only.changed),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn generated_count_sql_is_read_only_and_bounded() {
+        assert_eq!(
+            compare_count_sql("events").unwrap(),
+            "SELECT COUNT(*) FROM `events`"
+        );
+        assert_eq!(
+            compare_count_sql("bad`name").unwrap(),
+            "SELECT COUNT(*) FROM `bad``name`"
+        );
+        assert!(compare_count_sql("").is_err());
+        assert!(query_is_read_only(&compare_count_sql("events").unwrap()));
+    }
+
+    #[test]
+    fn count_cell_decode_stays_bounded() {
+        assert_eq!(count_from_cell(&TableCellValue::SignedInteger(42)), 42);
+        assert_eq!(count_from_cell(&TableCellValue::SignedInteger(-1)), 0);
+        assert_eq!(count_from_cell(&TableCellValue::UnsignedInteger(9)), 9);
+        assert_eq!(
+            count_from_cell(&TableCellValue::Text {
+                value: "17".to_owned(),
+                truncated: false,
+            }),
+            17
+        );
+        assert_eq!(
+            count_from_cell(&TableCellValue::Text {
+                value: "nope".to_owned(),
+                truncated: false,
+            }),
+            0
+        );
+        assert_eq!(count_from_cell(&TableCellValue::Null), 0);
     }
 
     #[test]

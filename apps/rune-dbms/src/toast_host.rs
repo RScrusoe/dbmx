@@ -11,6 +11,7 @@ use std::time::Duration;
 /// Auto-dismiss window. Feedback is short-lived and tied to the result arriving.
 const TOAST_TTL: Duration = Duration::from_secs(3);
 const TOAST_CAPACITY: usize = 3;
+const WAKE_FLOOR: Duration = Duration::from_millis(200);
 
 /// Entrance spring kept under 200 ms so feedback never lingers in motion.
 const TOAST_SPRING: Spring = Spring::new(0.18, 0.0);
@@ -47,7 +48,8 @@ pub(super) struct ToastRecord {
 #[derive(Default)]
 pub(super) struct ToastFocus {
     pub(super) active: bool,
-    pub(super) index: usize,
+    /// Identity of the focused toast. An index would drift on eviction/dismiss.
+    pub(super) sequence: Option<u64>,
     pub(super) origin: Option<String>,
     anchor: TextEdit,
 }
@@ -81,8 +83,30 @@ impl Host {
         while self.records.len() > TOAST_CAPACITY {
             self.records.pop_front();
         }
-        self.clamp_focus();
+        self.reconcile_focus();
         sequence
+    }
+
+    fn focused_index(&self) -> Option<usize> {
+        let sequence = self.focus.sequence?;
+        self.records
+            .iter()
+            .position(|record| record.sequence == sequence)
+    }
+
+    fn clear_focus(&mut self) {
+        self.focus.active = false;
+        self.focus.sequence = None;
+        self.focus.anchor.focused = false;
+        self.focus.origin = None;
+    }
+
+    /// Focus belongs to a record, not a position. If that record is gone, drop
+    /// focus instead of silently moving to whichever toast took its slot.
+    fn reconcile_focus(&mut self) {
+        if self.focus.active && self.focused_index().is_none() {
+            self.clear_focus();
+        }
     }
 
     pub(super) fn focus_within(&self, focused: Option<&str>) -> bool {
@@ -95,7 +119,7 @@ impl Host {
             return false;
         }
         self.focus.active = true;
-        self.focus.index = self.records.len() - 1;
+        self.focus.sequence = self.records.back().map(|record| record.sequence);
         self.focus.origin = origin;
         self.focus.anchor.focused = true;
         true
@@ -103,15 +127,17 @@ impl Host {
 
     /// Tab / Shift-Tab move between toasts, wrapping at the ends.
     pub(super) fn cycle(&mut self, forward: bool) -> bool {
-        if !self.focus.active || self.records.is_empty() {
+        let Some(index) = self.focused_index() else {
+            self.reconcile_focus();
             return false;
-        }
-        let len = self.records.len();
-        self.focus.index = if forward {
-            (self.focus.index + 1) % len
-        } else {
-            (self.focus.index + len - 1) % len
         };
+        let len = self.records.len();
+        let next = if forward {
+            (index + 1) % len
+        } else {
+            (index + len - 1) % len
+        };
+        self.focus.sequence = self.records[next].sequence.into();
         self.focus.anchor.focused = true;
         true
     }
@@ -123,6 +149,7 @@ impl Host {
             return false;
         }
         self.focus.active = false;
+        self.focus.sequence = None;
         self.focus.anchor.focused = false;
         if self.focus.origin.is_none() {
             tx.blur();
@@ -133,51 +160,22 @@ impl Host {
 
     pub(super) fn dismiss(&mut self, sequence: u64) {
         self.records.retain(|record| record.sequence != sequence);
-        if self.records.is_empty() {
-            self.focus.active = false;
-            self.focus.anchor.focused = false;
-            self.focus.origin = None;
-        } else {
-            self.clamp_focus();
-        }
-    }
-
-    fn clamp_focus(&mut self) {
-        if !self.records.is_empty() {
-            self.focus.index = self.focus.index.min(self.records.len() - 1);
-        }
+        self.reconcile_focus();
     }
 
     /// Dismiss expired toasts and arm the next wake. A focused toast pauses its
     /// own auto-dismiss. Returns true on any change.
     pub(super) fn poll(&mut self, now: Duration, tx: &mut Tx) -> bool {
-        let focused = self
-            .focus
-            .active
-            .then(|| {
-                self.records
-                    .get(self.focus.index)
-                    .map(|record| record.sequence)
-            })
-            .flatten();
+        let focused = self.focus.sequence.filter(|_| self.focus.active);
         let before = self.records.len();
         self.records
             .retain(|record| record.deadline > now || Some(record.sequence) == focused);
-        if self.records.is_empty() {
-            self.focus.active = false;
-            self.focus.anchor.focused = false;
-            self.focus.origin = None;
-        } else {
-            self.clamp_focus();
-            let next = self
-                .records
-                .iter()
-                .filter(|record| Some(record.sequence) != focused)
-                .map(|record| record.deadline)
-                .min();
-            if let Some(deadline) = next {
-                tx.wake_after(deadline.saturating_sub(now));
-            }
+        self.reconcile_focus();
+        // Always arm a wake. A retained, expired focused toast must be revisited
+        // after focus leaves; with no wake it would never dismiss. The floor
+        // keeps a paused toast from spinning the frame loop.
+        if let Some(deadline) = self.records.iter().map(|record| record.deadline).min() {
+            tx.wake_after(deadline.saturating_sub(now).max(WAKE_FLOOR));
         }
         self.records.len() != before
     }
@@ -189,7 +187,7 @@ pub(super) fn view(state: &super::State, kit: &Kit, reduced_motion: bool) -> Opt
         return None;
     }
     let mut region = ToastRegion::new();
-    for (index, record) in state.toasts.records.iter().enumerate() {
+    for record in state.toasts.records.iter() {
         let mut toast = Toast::new(record.key.clone(), record.title.clone());
         if let Some(description) = &record.description {
             toast = toast.description(description.clone());
@@ -206,7 +204,7 @@ pub(super) fn view(state: &super::State, kit: &Kit, reduced_motion: bool) -> Opt
                 )
                 .motion(TOAST_SPRING),
         };
-        let el = if state.toasts.focus.active && state.toasts.focus.index == index {
+        let el = if state.toasts.focus.sequence == Some(record.sequence) {
             let mut anchor = rune::text_input(&state.toasts.focus.anchor, kit.ty.ui_compact)
                 .single_line()
                 .key(FOCUS_ANCHOR_KEY)
