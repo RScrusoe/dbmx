@@ -29,17 +29,27 @@ impl TimestampKind {
     /// Mirrors Swift's MySQL information_schema type detection. TIME is
     /// deliberately excluded because it is a duration, not a point in time.
     pub fn from_mysql_type(value: &str) -> Option<Self> {
-        let value = value.trim().to_ascii_lowercase();
-        if value.starts_with("datetime") {
+        let value = value.trim().as_bytes();
+        // Case folding happens byte-by-byte: this is called once per cell on a
+        // page install, and must not allocate a lowercase copy for every value.
+        if starts_with_ascii_ci(value, b"datetime") {
             Some(Self::DateTime)
-        } else if value.starts_with("timestamp") {
+        } else if starts_with_ascii_ci(value, b"timestamp") {
             Some(Self::Timestamp)
-        } else if value.starts_with("date") {
+        } else if starts_with_ascii_ci(value, b"date") {
             Some(Self::Date)
         } else {
             None
         }
     }
+}
+
+fn starts_with_ascii_ci(value: &[u8], prefix: &[u8]) -> bool {
+    value.len() >= prefix.len()
+        && value[..prefix.len()]
+            .iter()
+            .zip(prefix)
+            .all(|(&byte, &expected)| byte.eq_ignore_ascii_case(&expected))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -860,6 +870,21 @@ mod tests {
             "2026-08-21"
         );
         assert_eq!(local_iso("bad", Interpretation::default(), &ny), None);
+    }
+
+    #[test]
+    fn mysql_type_detection_keeps_trim_and_case_folding() {
+        for (value, expected) in [
+            (" DATETIME(6) ", Some(TimestampKind::DateTime)),
+            ("Timestamp", Some(TimestampKind::Timestamp)),
+            ("\tdate\t", Some(TimestampKind::Date)),
+            ("dAtEtImE", Some(TimestampKind::DateTime)),
+            (" TIMESTAMP ", Some(TimestampKind::Timestamp)),
+        ] {
+            assert_eq!(TimestampKind::from_mysql_type(value), expected, "{value:?}");
+        }
+        assert_eq!(TimestampKind::from_mysql_type(" time "), None);
+        assert_eq!(TimestampKind::from_mysql_type("İatetime"), None);
     }
 
     #[test]

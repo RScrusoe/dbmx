@@ -83,9 +83,9 @@ mod toast_host;
 mod grid;
 
 use my_dbms_ffi::{
-    BrowsePageSize, ConnectionProfileRecord, ExplorerEngine, ProfileAccessMode,
-    RecentQuickConnectRecord, TableBrowseInput, TableFilterInput, TableFilterOperator,
-    TablePageRecord, TableSortDirection, TableSortInput,
+    BrowsePageSize, ConnectionProfileRecord, ExplorerEngine, PrimaryKeyValueInput,
+    ProfileAccessMode, RecentQuickConnectRecord, TableBrowseInput, TableFilterInput,
+    TableFilterOperator, TablePageRecord, TableSortDirection, TableSortInput,
 };
 #[cfg(debug_assertions)]
 use my_dbms_ffi::{ColumnChunk, ColumnKind, ProfileEngine, ProfileTlsMode, TableColumnRecord};
@@ -304,6 +304,9 @@ struct State {
     row_delete_pending_delete: Option<row_delete_host::PendingDelete>,
     engine: Option<Arc<ExplorerEngine>>,
     profiles: Vec<my_dbms_ffi::ConnectionProfileRecord>,
+    /// Cached profile-id lookup for `recent_table_history.retain_profiles`.
+    /// Validated against `profiles` each poll without allocating in steady state.
+    recent_table_profile_ids: HashSet<String>,
     quick_connects: Vec<RecentQuickConnectRecord>,
     recent_table_history: table_sidebar_navigation::RecentContextHistory,
     recent_table_history_revision: u64,
@@ -2262,7 +2265,23 @@ fn choose_table(s: &mut State, name: String, refresh: bool) {
     s.table = Some(name.clone());
     tabs_host::navigation_changed(s);
     startup_host::record_destination(s);
+    s.browse.fetch_mode = keyset_fetch_mode(s, refresh);
     request_table_page(s, refresh, None);
+}
+
+/// A fresh default-order page can seed a continuation cursor, and a revisited
+/// keyset page must reuse its retained snapshot. Every other context (explicit
+/// refresh, custom sort, or a non-zero page jump without a cursor) stays on the
+/// OFFSET path; the connector reports no cursor for ineligible tables.
+fn keyset_fetch_mode(s: &State, refresh: bool) -> browse::PageFetchMode {
+    if refresh || s.browse.sort.is_some() {
+        return browse::PageFetchMode::Offset;
+    }
+    if s.browse.keyset_cursor.is_some() || s.browse.offset == 0 {
+        browse::PageFetchMode::Keyset
+    } else {
+        browse::PageFetchMode::Offset
+    }
 }
 
 fn take_pending_recent_visit(
@@ -2285,6 +2304,14 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
     // immediately follows the write that produced it. A later request sees
     // None, and a superseded completion drops the status with its page.
     let refresh_status = s.pending_refresh_status.take();
+    let keyset = matches!(s.browse.fetch_mode, browse::PageFetchMode::Keyset);
+    s.browse.fetch_mode = browse::PageFetchMode::Offset;
+    let cursor = if keyset {
+        s.browse.keyset_cursor.clone()
+    } else {
+        s.browse.keyset_cursor = None;
+        None
+    };
     let (Some(profile), Some(database), Some(table)) =
         (s.profile.clone(), s.database.clone(), s.table.clone())
     else {
@@ -2350,7 +2377,7 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
                 default_sort: None,
             };
             let displayed_request = diff_request.clone();
-            let result = engine::browse_page_for_session_with(
+            let result = engine::browse_page_for_session_with_mode(
                 &page_api,
                 session_id.clone(),
                 engine::BrowsePageRequest {
@@ -2363,8 +2390,12 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
                     filters: browse_state.filters.clone(),
                     refresh,
                 },
+                cursor,
+                keyset,
             )
-            .and_then(|page| {
+            .and_then(|record| {
+                let next_primary_key = record.next_primary_key;
+                let page = record.page;
                 let has_more = page.has_more;
                 let row_count = page.row_count;
                 let page_offset = page.offset;
@@ -2399,6 +2430,7 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
                     row_count,
                     page_offset,
                     prepared_diff,
+                    next_primary_key,
                 ))
             });
             let timestamp_handle = handle.clone();
@@ -2446,6 +2478,7 @@ type PageResult = Result<
         u32,
         u64,
         Option<PreparedBrowseDiff>,
+        Option<Vec<PrimaryKeyValueInput>>,
     ),
     String,
 >;
@@ -2490,7 +2523,15 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
         generation,
     ) {
         match result {
-            Ok((prepared, has_primary_key, has_more, row_count, page_offset, prepared_diff)) => {
+            Ok((
+                prepared,
+                has_primary_key,
+                has_more,
+                row_count,
+                page_offset,
+                prepared_diff,
+                next_primary_key,
+            )) => {
                 navigation_host::page_installed(s, &tab_id, &profile, &database, &table);
                 reset_row_detail_state(s);
                 let same_table = s.grid_key.as_deref() == Some(key.as_str());
@@ -2541,6 +2582,7 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                 s.set_connection_status(ConnectionStatus::Connected);
                 s.grid_has_more = has_more;
                 s.browse.offset = page_offset;
+                s.browse.keyset_cursor = next_primary_key;
                 s.current_view_sql_generation = s.current_view_sql_generation.wrapping_add(1);
                 s.displayed_browse_request = Some(DisplayedBrowseRequest {
                     context: SelectedExportContext::capture(s),
@@ -3226,6 +3268,11 @@ fn open_diagnostics(s: &mut State) {
 
 fn next_page(s: &mut State) {
     s.browse.offset = s.browse.offset.saturating_add(s.browse.page_size_value());
+    s.browse.fetch_mode = if s.browse.sort.is_none() {
+        browse::PageFetchMode::Keyset
+    } else {
+        browse::PageFetchMode::Offset
+    };
     if s.table.is_some() {
         request_table_page(s, false, None);
     }
@@ -3780,13 +3827,43 @@ const APP_SCENES: &[(&str, fn(&mut State))] = &[
 #[cfg(not(debug_assertions))]
 const APP_SCENES: &[(&str, fn(&mut State))] = &[];
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AppKitKey {
+    theme_mode: settings::ThemeMode,
+    system_dark: bool,
+    accent_applied: Option<String>,
+}
+
+thread_local! {
+    static APP_KIT_CACHE: std::cell::RefCell<Option<(AppKitKey, rune_kit::Kit)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn app_kit(s: &State, system_dark: bool) -> rune_kit::Kit {
     let theme_mode = s.settings.settings.theme_mode;
-    settings_view::appearance::set_active_theme_mode(theme_mode);
-    settings_view::appearance::kit_with_accent(
-        &rune_theme_opencode::kit(theme_mode.resolve(system_dark)),
-        s.settings.accent_applied.as_deref(),
-    )
+    // The accessor is process-wide and can be changed by other hosts, so keep
+    // it in sync without rewriting the atomic on every frame.
+    if settings_view::appearance::active_theme_mode() != theme_mode {
+        settings_view::appearance::set_active_theme_mode(theme_mode);
+    }
+    let key = AppKitKey {
+        theme_mode,
+        system_dark,
+        accent_applied: s.settings.accent_applied.clone(),
+    };
+    APP_KIT_CACHE.with(|cache| {
+        if let Some((cached_key, kit)) = cache.borrow().as_ref() {
+            if *cached_key == key {
+                return kit.clone();
+            }
+        }
+        let kit = settings_view::appearance::kit_with_accent(
+            &rune_theme_opencode::kit(theme_mode.resolve(system_dark)),
+            key.accent_applied.as_deref(),
+        );
+        *cache.borrow_mut() = Some((key, kit.clone()));
+        kit
+    })
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -5968,12 +6045,20 @@ fn flush_on_shutdown() {
 }
 
 fn shell_poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
-    let profile_ids = state
-        .profiles
-        .iter()
-        .map(|profile| profile.id.clone())
-        .collect();
-    state.recent_table_history.retain_profiles(&profile_ids);
+    let rebuild_profile_ids = {
+        let cached = &state.recent_table_profile_ids;
+        cached.len() != state.profiles.len()
+            || state
+                .profiles
+                .iter()
+                .any(|profile| !cached.contains(&profile.id))
+    };
+    if rebuild_profile_ids {
+        state.recent_table_profile_ids = state.profiles.iter().map(|p| p.id.clone()).collect();
+    }
+    state
+        .recent_table_history
+        .retain_profiles(&state.recent_table_profile_ids);
     let inspector = inspector_dispatch::poll(state);
     let diagnostics = diagnostics_dispatch::poll(state, now, tx);
     let export = complete_table_export_dispatch::poll(state, tx);
@@ -8551,7 +8636,7 @@ mod tests {
                 key: key.clone(),
                 presentation_key: presentation_key.clone(),
                 displayed_request: displayed_request.clone(),
-                result: Ok((stale, false, false, 1, 0, None)),
+                result: Ok((stale, false, false, 1, 0, None, None)),
                 timestamp_handle: handle.clone(),
                 refresh_status: Some("Deleted 2 rows.".into()),
             },
@@ -8572,7 +8657,7 @@ mod tests {
                 key,
                 presentation_key,
                 displayed_request,
-                result: Ok((current, false, false, 1, 0, None)),
+                result: Ok((current, false, false, 1, 0, None, None)),
                 timestamp_handle: handle,
                 refresh_status: None,
             },
@@ -8697,7 +8782,7 @@ mod tests {
                 key,
                 presentation_key,
                 displayed_request,
-                result: Ok((refreshed, false, false, 1, 0, None)),
+                result: Ok((refreshed, false, false, 1, 0, None, None)),
                 timestamp_handle: handle,
                 refresh_status: None,
             },
@@ -9196,6 +9281,78 @@ mod tests {
             .find(|element| element.key.as_deref() == Some("browse-stop-loading"))
             .expect("stop control is mounted");
         assert_eq!(stop.help.as_deref(), Some("Stop loading this page"));
+    }
+
+    #[test]
+    fn app_kit_reuses_cached_kit_and_repairs_process_theme_accessor() {
+        let mut state = State::default();
+        state.settings.settings.theme_mode = settings::ThemeMode::Light;
+        let light = app_kit(&state, false);
+        assert!(!light.dark);
+        assert_eq!(
+            settings_view::appearance::active_theme_mode(),
+            settings::ThemeMode::Light
+        );
+        let same = app_kit(&state, false);
+        assert_eq!(same.c.text_accent.hex(), light.c.text_accent.hex());
+
+        // A different host may overwrite the process-wide accessor; a cache hit
+        // must still restore it from the persisted preference.
+        settings_view::appearance::set_active_theme_mode(settings::ThemeMode::Dark);
+        let _ = app_kit(&state, false);
+        assert_eq!(
+            settings_view::appearance::active_theme_mode(),
+            settings::ThemeMode::Light
+        );
+
+        state.settings.settings.theme_mode = settings::ThemeMode::Dark;
+        let dark = app_kit(&state, false);
+        assert!(dark.dark);
+        assert_eq!(
+            settings_view::appearance::active_theme_mode(),
+            settings::ThemeMode::Dark
+        );
+        state.settings.settings.theme_mode = settings::ThemeMode::System;
+        let _ = app_kit(&state, false);
+    }
+
+    #[test]
+    fn shell_poll_reuses_cached_profile_ids_and_retains_exact_contexts() {
+        let mut state = connections::fixture_state();
+        state.profile = Some("fixture-profile-02".into());
+        state.database = Some("tenant_02".into());
+        state.tables = vec!["events".into()];
+        let mut tx = Tx::default();
+        startup_host::record_recent_visited_table(
+            &mut state,
+            "fixture-profile-02",
+            "tenant_02",
+            "events",
+        );
+        assert_eq!(table_sidebar_navigation::recent_names(&state), ["events"]);
+
+        shell_poll(&mut state, 0.0, &mut tx);
+        assert_eq!(state.recent_table_profile_ids.len(), state.profiles.len());
+        assert_eq!(table_sidebar_navigation::recent_names(&state), ["events"]);
+
+        state
+            .profiles
+            .retain(|profile| profile.id != "fixture-profile-02");
+        shell_poll(&mut state, 0.0, &mut tx);
+        assert!(
+            table_sidebar_navigation::recent_names(&state).is_empty(),
+            "a removed profile's context must be dropped"
+        );
+
+        state.profiles = connections::fixture_state().profiles;
+        startup_host::record_recent_visited_table(
+            &mut state,
+            "fixture-profile-02",
+            "tenant_02",
+            "events",
+        );
+        shell_poll(&mut state, 0.0, &mut tx);
+        assert_eq!(table_sidebar_navigation::recent_names(&state), ["events"]);
     }
 
     #[test]
@@ -10994,6 +11151,132 @@ mod tests {
         assert!(!state.browse.local_sort_enabled);
         assert!(!state.grid.local_sort_enabled());
         assert!(state.local_sort_generation > generation);
+    }
+
+    fn keyset_test_cursor(value: &str) -> Vec<PrimaryKeyValueInput> {
+        vec![PrimaryKeyValueInput {
+            column: "id".into(),
+            value: value.into(),
+        }]
+    }
+
+    #[test]
+    fn next_page_keeps_the_keyset_cursor_and_consumes_the_one_shot_mode() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.browse.offset = 0;
+        state.browse.keyset_cursor = Some(keyset_test_cursor("25"));
+        state.browse.fetch_mode = browse::PageFetchMode::Offset;
+
+        next_page(&mut state);
+
+        assert_eq!(state.browse.offset, 25);
+        assert_eq!(state.browse.keyset_cursor, Some(keyset_test_cursor("25")));
+        assert_eq!(
+            state.browse.fetch_mode,
+            browse::PageFetchMode::Offset,
+            "the keyset intent is consumed by the request, not retained"
+        );
+    }
+
+    #[test]
+    fn previous_page_jump_and_custom_sort_stay_on_offset_and_drop_the_cursor() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+
+        previous_page(&mut state);
+        assert!(state.browse.keyset_cursor.is_none());
+
+        state.browse.offset = 50;
+        state.browse.keyset_cursor = Some(keyset_test_cursor("50"));
+        select_page_size(&mut state, "50", &mut Tx::default());
+        assert!(
+            state.browse.keyset_cursor.is_none(),
+            "page jump uses OFFSET"
+        );
+
+        state.browse.keyset_cursor = Some(keyset_test_cursor("50"));
+        header_menu_sort(
+            &mut state,
+            "id",
+            grid::HeaderSortScope::Database,
+            SortDir::Ascending,
+            &mut Tx::default(),
+        );
+        assert!(
+            state.browse.keyset_cursor.is_none(),
+            "custom sort uses OFFSET"
+        );
+
+        state.browse.keyset_cursor = Some(keyset_test_cursor("50"));
+        next_page(&mut state);
+        assert!(
+            state.browse.keyset_cursor.is_none(),
+            "Next under a custom sort stays on OFFSET"
+        );
+    }
+
+    #[test]
+    fn completed_keyset_page_installs_and_retains_cursor_for_a_revisited_table() {
+        let app = App::new(AppSpec::new("test", (100.0, 100.0), State::default, view));
+        let handle = app.handle();
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.page_generation = 2;
+        let tab_id = tabs_host::active_tab_id(&state);
+        let session_id = tabs_host::active_session_id(&state);
+        let key = grid_table_key("fixture-profile", "fixture_database", "fixture_events");
+        let presentation_key = tabs_host::contextual_ui_key(
+            &state,
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+        );
+        let cursor = keyset_test_cursor("25");
+        let prepared = grid::prepare_page("browse:keyset", &primary_key_page(&[25]), None).unwrap();
+        complete_table_page(
+            &mut state,
+            PageCompletion {
+                profile: "fixture-profile".into(),
+                database: "fixture_database".into(),
+                table: "fixture_events".into(),
+                tab_id,
+                session_id,
+                generation: 2,
+                key,
+                presentation_key,
+                displayed_request: TableBrowseInput {
+                    offset: 25,
+                    page_size: BrowsePageSize::TwentyFive,
+                    filters: Vec::new(),
+                    sort: None,
+                    default_sort: None,
+                },
+                result: Ok((prepared, true, false, 1, 25, None, Some(cursor.clone()))),
+                timestamp_handle: handle,
+                refresh_status: None,
+            },
+        );
+        assert_eq!(state.browse.offset, 25);
+        assert_eq!(state.browse.keyset_cursor, Some(cursor.clone()));
+
+        let ui_key = tabs_host::contextual_ui_key(
+            &state,
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+        );
+        state.ui_sessions.save(ui_key, state.browse.clone());
+        state.browse = browse::BrowseState::default();
+        tabs_host::restore_active(&mut state, false);
+        assert_eq!(state.browse.keyset_cursor, Some(cursor.clone()));
+
+        next_page(&mut state);
+        assert_eq!(
+            state.browse.keyset_cursor,
+            Some(cursor),
+            "a revisit keeps the cursor so the next page continues by key"
+        );
     }
 
     #[test]

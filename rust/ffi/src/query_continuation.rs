@@ -165,13 +165,29 @@ impl QueryContinuationStore {
         let end = start
             .saturating_add(entry.display_page_size as usize)
             .min(total);
+        // Copy only the needed prefix while the lock is held, then release it
+        // before building the FFI record so other continuations are not blocked
+        // during column-chunk conversion.
+        let prefix = TablePage {
+            columns: entry.page.columns.clone(),
+            rows: entry.page.rows[..end].to_vec(),
+            offset: end as u64,
+            page_size: entry.display_page_size,
+            has_more: end < total,
+            metrics: entry.page.metrics,
+            effective_sort: entry.page.effective_sort.clone(),
+        };
+        let display_page_size = entry.display_page_size;
+        let connection_ms = entry.connection_ms;
+        let pool_reused = entry.pool_reused;
+        drop(entries);
         ContinuationFetchOutcome::Page(page_record(
-            &entry.page,
+            &prefix,
             end,
-            entry.display_page_size,
+            display_page_size,
             end < total,
-            entry.connection_ms,
-            entry.pool_reused,
+            connection_ms,
+            pool_reused,
         ))
     }
 
@@ -234,8 +250,7 @@ fn page_record(
     connection_ms: u64,
     pool_reused: bool,
 ) -> TablePageRecord {
-    let mut rows = source.rows.clone();
-    rows.truncate(end);
+    let rows = source.rows[..end].to_vec();
     table_page_record(
         TablePage {
             columns: source.columns.clone(),
@@ -338,6 +353,39 @@ mod tests {
         let third = store.fetch_more(id, 4).expect("continuation is live");
         assert_eq!(third.row_count, 5);
         assert!(!third.has_more);
+    }
+
+    #[test]
+    fn prefix_clone_matches_full_clone_then_truncate() {
+        let page = buffered_page(5_000);
+        let old_page_record = |source: &TablePage,
+                               end: usize,
+                               display_page_size: u32,
+                               has_more: bool,
+                               connection_ms: u64,
+                               pool_reused: bool| {
+            let mut rows = source.rows.clone();
+            rows.truncate(end);
+            table_page_record(
+                TablePage {
+                    columns: source.columns.clone(),
+                    rows,
+                    offset: end as u64,
+                    page_size: display_page_size,
+                    has_more,
+                    metrics: source.metrics,
+                    effective_sort: source.effective_sort.clone(),
+                },
+                pool_reused,
+                connection_ms,
+            )
+        };
+        for end in [0, 1, 2, 4_999, 5_000] {
+            let has_more = end < 5_000;
+            let via_prefix = page_record(&page, end, 25, has_more, 7, true);
+            let via_full = old_page_record(&page, end, 25, has_more, 7, true);
+            assert_eq!(via_prefix, via_full, "prefix clone must be byte-identical");
+        }
     }
 
     #[test]

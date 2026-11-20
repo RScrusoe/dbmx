@@ -11,6 +11,8 @@ use crate::query::{
 };
 use my_dbms_ffi::{ExplorerError, SqlCompletionKind, SqlCompletionRecord};
 use rune::{Key, KeyEvent, TextEdit, Tx};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 pub const DEBOUNCE_SECONDS: f64 = 0.120;
 const POPUP_ROWS: usize = 6;
@@ -47,6 +49,9 @@ impl CompletionSnapshot {
 #[derive(Default)]
 pub struct CompletionState {
     generation: u64,
+    /// Cheap fingerprint of the inputs `completion_snapshot` copies. Lets an
+    /// idle poll skip cloning the editor text (up to 64 KiB) and the ids.
+    source_revision: Option<u64>,
     observed: Option<CompletionSnapshot>,
     due_at: Option<f64>,
     manual_pending: bool,
@@ -117,10 +122,42 @@ fn clamp_char_boundary(text: &str, offset: usize) -> usize {
         .unwrap_or(0)
 }
 
+/// Allocation-free fingerprint of the editor and connection context that feed
+/// a completion snapshot. Tab and active-table changes are deliberately not
+/// part of it: those are only observable through `completion_snapshot`, so a
+/// matching revision is used solely to skip work when nothing is on screen.
+fn source_revision<H: CompletionHost>(host: &H) -> Option<u64> {
+    let context = host.query_context()?;
+    let editor = &host.query_model().editor;
+    let mut hasher = DefaultHasher::new();
+    editor.text.hash(&mut hasher);
+    editor.anchor.hash(&mut hasher);
+    editor.focus.hash(&mut hasher);
+    editor.preedit.hash(&mut hasher);
+    context.profile_id.hash(&mut hasher);
+    context.database.hash(&mut hasher);
+    (context.access_mode == my_dbms_ffi::ProfileAccessMode::ReadOnly).hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 /// Called from the Rune poll hook. A changed SQL/caret/context starts the
 /// Swift-compatible debounce; due work is handed to the host for worker I/O.
 pub fn poll<H: CompletionHost>(host: &mut H, now: f64, tx: &mut Tx) -> bool {
+    let revision = source_revision(host);
+    {
+        let state = host.completion_state();
+        if revision.is_some()
+            && state.source_revision == revision
+            && state.observed.is_some()
+            && !state.visible
+            && !state.manual_pending
+            && state.due_at.is_none()
+        {
+            return false;
+        }
+    }
     let snapshot = host.completion_snapshot();
+    host.completion_state_mut().source_revision = revision;
     let mut dispatch = None;
     {
         let state = host.completion_state_mut();
@@ -411,6 +448,7 @@ mod tests {
         model: QueryConsoleModel,
         snapshot: Option<CompletionSnapshot>,
         dispatched: Vec<QueryCompletionRequest>,
+        snapshot_calls: std::cell::Cell<usize>,
     }
     impl Default for FakeHost {
         fn default() -> Self {
@@ -429,6 +467,7 @@ mod tests {
                     active_table: Some("users".into()),
                 }),
                 dispatched: vec![],
+                snapshot_calls: std::cell::Cell::new(0),
             }
         }
     }
@@ -454,6 +493,7 @@ mod tests {
             &mut self.model.completion
         }
         fn completion_snapshot(&self) -> Option<CompletionSnapshot> {
+            self.snapshot_calls.set(self.snapshot_calls.get() + 1);
             self.snapshot.clone()
         }
         fn dispatch_completion(&mut self, request: QueryCompletionRequest) {
@@ -505,6 +545,35 @@ mod tests {
         rank_completions(&mut items, "us");
         let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
         assert_eq!(labels, ["users", "users_archive", "usage", "user_id"]);
+    }
+
+    #[test]
+    fn idle_poll_skips_snapshot_clone_until_the_editor_revision_changes() {
+        let mut host = FakeHost::default();
+        poll(&mut host, 0.0, &mut Tx::default());
+        assert_eq!(host.snapshot_calls.get(), 1);
+        poll(&mut host, 0.05, &mut Tx::default());
+        assert_eq!(
+            host.snapshot_calls.get(),
+            1,
+            "an unchanged idle poll must not clone the editor text or ids"
+        );
+        host.model.editor = TextEdit::new("SELECT u");
+        poll(&mut host, 0.1, &mut Tx::default());
+        assert_eq!(host.snapshot_calls.get(), 2);
+    }
+
+    #[test]
+    fn visible_popup_still_refreshes_the_snapshot_every_poll() {
+        let mut host = FakeHost::default();
+        poll(&mut host, 0.0, &mut Tx::default());
+        host.model.completion.visible = true;
+        poll(&mut host, 0.05, &mut Tx::default());
+        assert_eq!(
+            host.snapshot_calls.get(),
+            2,
+            "dismissal on context change must still see a fresh snapshot"
+        );
     }
 
     #[test]

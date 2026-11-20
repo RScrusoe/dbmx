@@ -29,6 +29,10 @@ use crate::grid::{inspector::InspectorValueStyle, GridState, HeaderSortScope};
 use crate::query_history::{HistoryEntry, HistoryStatus, QueryHistory, SnippetDraft};
 use rune::{col, el, row, text, Cx, El, Icon, Key, ScrollSpec, TextEdit, TextStyle, Tx};
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[path = "sql_formatter.rs"]
@@ -118,6 +122,24 @@ pub(crate) fn activity_spinner(kit: &Kit, reduced: bool, key: &str) -> El {
     }
 }
 
+/// Last statement the Explain controls were resolved for. `view` runs every
+/// frame, so the tokenizer/`query_is_read_only` scan is cached by a cheap edit
+/// fingerprint and only repeats when the text or caret actually moves.
+#[derive(Clone, Debug, Default)]
+struct ExplainCache {
+    revision: Option<u64>,
+    sql: Option<String>,
+    analyze_enabled: bool,
+}
+
+fn editor_revision(editor: &TextEdit) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    editor.text.hash(&mut hasher);
+    editor.anchor.hash(&mut hasher);
+    editor.focus.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// State a host embeds in its Rune application state. Keep this value alive
 /// while switching destinations to preserve the user's draft and caret.
 pub struct QueryConsoleModel {
@@ -150,6 +172,7 @@ pub struct QueryConsoleModel {
     pub snippet_draft: Option<SnippetDraft>,
     pub snippet_name: TextEdit,
     pub snippet_error: Option<String>,
+    explain_cache: RefCell<ExplainCache>,
 }
 
 impl Default for QueryConsoleModel {
@@ -172,7 +195,33 @@ impl Default for QueryConsoleModel {
             snippet_draft: None,
             snippet_name: TextEdit::default(),
             snippet_error: None,
+            explain_cache: RefCell::new(ExplainCache::default()),
         }
+    }
+}
+
+impl QueryConsoleModel {
+    /// Refresh the Explain/Analyze enablement only when the editor moved. The
+    /// cache is derived purely from the editor, so recomputation is idempotent
+    /// and safe even when a frame renders more than once.
+    fn refresh_explain_cache(&self) {
+        let revision = editor_revision(&self.editor);
+        let mut cache = self.explain_cache.borrow_mut();
+        if cache.revision == Some(revision) {
+            return;
+        }
+        let sql = {
+            let caret_utf16 = caret_utf16(&self.editor);
+            explain_target(&self.editor.text, caret_utf16, StatementSelection::Current)
+        };
+        // The Analyze toggle follows the same statement policy the engine
+        // enforces: only policy-classified reads may be analyzed.
+        let analyze_enabled = sql.as_deref().is_some_and(my_dbms_ffi::query_is_read_only);
+        *cache = ExplainCache {
+            revision: Some(revision),
+            sql,
+            analyze_enabled,
+        };
     }
 }
 
@@ -263,7 +312,7 @@ pub fn query_completed<H: QueryConsoleHost>(
                 None => (HistoryStatus::Failure, 0),
             };
             host.record_query_history(HistoryEntry {
-                sql: model.last_run_sql.clone(),
+                sql: Arc::from(model.last_run_sql.as_str()),
                 started_at: started,
                 elapsed_ms,
                 row_count,
@@ -351,17 +400,13 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
         !running && !model.editor.text.trim().is_empty() && host.query_context().is_some();
     let all_enabled = current_enabled;
     let selection_enabled = current_enabled && model.editor.anchor != model.editor.focus;
-    let explain_sql = {
-        let caret_utf16 = caret_utf16(&model.editor);
-        explain_target(&model.editor.text, caret_utf16, StatementSelection::Current)
+    model.refresh_explain_cache();
+    let (analyze_enabled, explain_available) = {
+        let cache = model.explain_cache.borrow();
+        (cache.analyze_enabled, cache.sql.is_some())
     };
-    // The Analyze toggle follows the same statement policy the engine enforces:
-    // only policy-classified reads may be analyzed, in either profile mode.
-    let analyze_enabled = explain_sql
-        .as_deref()
-        .is_some_and(my_dbms_ffi::query_is_read_only);
     let explain_enabled =
-        current_enabled && explain_sql.is_some() && !model.controller.explain_running();
+        current_enabled && explain_available && !model.controller.explain_running();
     let run_current = Button::new("Run Statement")
         .variant(ButtonVariant::Submit)
         .icon(&RUN_ICON)
@@ -952,7 +997,7 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
         );
         let insert_sql = entry.sql.clone();
         let rerun_sql = entry.sql.clone();
-        let copy_sql = entry.copy_text().to_owned();
+        let copy_entry = (*entry).clone();
         let save_sql = entry.sql.clone();
         list = list.child(
             row()
@@ -983,7 +1028,9 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
                     Button::new("Insert")
                         .variant(ButtonVariant::Ghost)
                         .help("Load this SQL into the editor")
-                        .on_press(move |host: &mut H| insert_history_sql(host, insert_sql.clone()))
+                        .on_press(move |host: &mut H| {
+                            insert_history_sql(host, insert_sql.to_string())
+                        })
                         .build(kit)
                         .key(format!("query-history-insert-{index}")),
                 )
@@ -991,7 +1038,9 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
                     Button::new("Run again")
                         .variant(ButtonVariant::Ghost)
                         .help("Validate and run this statement again")
-                        .on_press(move |host: &mut H| rerun_history_sql(host, rerun_sql.clone()))
+                        .on_press(move |host: &mut H| {
+                            rerun_history_sql(host, rerun_sql.to_string())
+                        })
                         .build(kit)
                         .key(format!("query-history-rerun-{index}")),
                 )
@@ -999,7 +1048,9 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
                     Button::new("Copy")
                         .variant(ButtonVariant::Ghost)
                         .help("Copy the exact SQL")
-                        .on_press_tx(move |_: &mut H, tx: &mut Tx| tx.copy(copy_sql.clone()))
+                        .on_press_tx(move |_: &mut H, tx: &mut Tx| {
+                            tx.copy(copy_entry.copy_text().to_owned())
+                        })
                         .build(kit)
                         .key(format!("query-history-copy-{index}")),
                 )
@@ -2193,6 +2244,32 @@ mod tests {
     }
 
     #[test]
+    fn explain_cache_refreshes_only_when_the_editor_changes() {
+        let mut model = QueryConsoleModel::default();
+        assert_eq!(model.explain_cache.borrow().revision, None);
+
+        model.editor = TextEdit::new("SELECT 1");
+        model.refresh_explain_cache();
+        let first = model.explain_cache.borrow().clone();
+        assert_eq!(first.sql.as_deref(), Some("SELECT 1"));
+        assert!(first.analyze_enabled);
+
+        model.refresh_explain_cache();
+        assert_eq!(model.explain_cache.borrow().revision, first.revision);
+
+        model.editor.set_caret(0);
+        model.refresh_explain_cache();
+        assert_ne!(model.explain_cache.borrow().revision, first.revision);
+
+        model.editor = TextEdit::new("DELETE FROM t");
+        model.refresh_explain_cache();
+        let changed = model.explain_cache.borrow().clone();
+        assert_ne!(changed.revision, first.revision);
+        assert_eq!(changed.sql.as_deref(), Some("DELETE FROM t"));
+        assert!(!changed.analyze_enabled);
+    }
+
+    #[test]
     fn default_row_limit_matches_swift_console() {
         assert_eq!(QueryConsoleModel::default().row_limit, 200);
     }
@@ -2747,7 +2824,7 @@ mod tests {
 
         assert_eq!(host.history.len_for("p1", "db_a"), 1);
         let entry = host.history.recent("p1", "db_a").next().unwrap();
-        assert_eq!(entry.sql, "SELECT 1");
+        assert_eq!(entry.sql.as_ref(), "SELECT 1");
         assert_eq!(entry.status, HistoryStatus::Success);
         assert_eq!(entry.row_count, 7);
         assert_eq!(entry.profile_id, "p1");
@@ -2776,7 +2853,7 @@ mod tests {
         );
         assert_eq!(host.history.len_for("p1", "db_a"), 2);
         let newest = host.history.recent("p1", "db_a").next().unwrap();
-        assert_eq!(newest.sql, "SELECT bad");
+        assert_eq!(newest.sql.as_ref(), "SELECT bad");
         assert_eq!(newest.status, HistoryStatus::Failure);
         assert_eq!(newest.row_count, 0);
     }
@@ -2927,7 +3004,7 @@ mod tests {
     fn history_save_button_opens_the_naming_modal() {
         let mut host = history_host();
         host.history.record(HistoryEntry {
-            sql: "SELECT  'a' \nFROM t;  ".to_owned(),
+            sql: "SELECT  'a' \nFROM t;  ".into(),
             started_at: Duration::from_millis(1),
             elapsed_ms: 2,
             row_count: 1,

@@ -365,6 +365,7 @@ pub(super) fn restore_active(state: &mut State, request_page: bool) {
         state.filter_column = state.browse.filters.first().map(|f| f.column.clone());
         state.filter_editor_key = None;
         if request_page {
+            state.browse.fetch_mode = super::keyset_fetch_mode(state, false);
             super::request_table_page(state, false, None);
         }
     } else {

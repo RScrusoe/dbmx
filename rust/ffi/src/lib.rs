@@ -596,10 +596,13 @@ pub struct TablePageRecord {
     pub effective_sort: Option<TableSortInput>,
 }
 
-/// A keyset-continuable grid page. Rust-only: the native app's exported page
-/// record is intentionally unchanged. A future app seam should add
-/// `next_primary_key` to `TablePageRecord` and `after_primary_key` to
-/// `TableBrowseInput`, then route through the keyset entry points here.
+/// A keyset-continuable grid page returned by [`ExplorerEngine::browse_keyset_page_in_session`].
+/// This record is Rust-only and is not part of the UniFFI surface: the exported
+/// `TablePageRecord` and `TableBrowseInput` are deliberately unchanged. The
+/// Rune app carries `next_primary_key` in its process-lifetime per-tab browse
+/// state and passes it back as the continuation cursor on the next sequential
+/// page. Ineligible requests (custom sort, key-less table, page jump) fall back
+/// to OFFSET inside the connector and report no cursor.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeysetBrowsePageRecord {
     pub page: TablePageRecord,
@@ -1210,6 +1213,38 @@ struct CompletionMemo {
     entries: HashMap<(String, String, u64), CompletionCacheEntry>,
 }
 
+impl CompletionMemo {
+    /// Looks up by borrowed fields so repeated keystrokes do not allocate the
+    /// profile, database or SQL strings on the hit path.
+    fn lookup(
+        &self,
+        profile_id: &str,
+        database: &str,
+        generation: u64,
+        data_version: i64,
+        sql_text: &str,
+        caret: u64,
+        active_table: Option<&str>,
+    ) -> Option<Arc<Vec<SqlCompletionRecord>>> {
+        self.entries
+            .iter()
+            .find(|((profile, db, entry_generation), _)| {
+                profile == profile_id && db == database && *entry_generation == generation
+            })
+            .and_then(|(_, entry)| {
+                if entry.data_version == data_version
+                    && entry.sql_text == sql_text
+                    && entry.caret == caret
+                    && entry.active_table.as_deref() == active_table
+                {
+                    Some(Arc::clone(&entry.result))
+                } else {
+                    None
+                }
+            })
+    }
+}
+
 /// Upper bound for the process-lifetime table-catalog memo. A bounded LRU
 /// evicts only the least-recently-used entry once the cap is reached.
 const TABLE_CATALOG_MEMO_MAX_ENTRIES: usize = 256;
@@ -1286,6 +1321,22 @@ impl TableSessionCache {
         Some((Arc::clone(&entry.page), entry.next_primary_key.clone()))
     }
 
+    /// Hit probe plus the stored prior request in one lock scope. On a hit the
+    /// prior input is not cloned because the caller returns immediately.
+    fn matching_page_with_prior(
+        &mut self,
+        key: &TableSessionKey,
+        input: &TableBrowseInput,
+    ) -> (Option<Arc<TablePageRecord>>, Option<TableBrowseInput>) {
+        let page = self.matching_page(key, input);
+        let prior = if page.is_none() {
+            self.prior_input(key)
+        } else {
+            None
+        };
+        (page, prior)
+    }
+
     /// Refreshes recency and hands back the shared page so the caller can
     /// copy it into an owned FFI record after releasing the cache lock.
     fn restore_shared(
@@ -1334,6 +1385,7 @@ impl TableSessionCache {
         self.entries.get(key).map(|entry| entry.input.clone())
     }
 
+    #[cfg(test)]
     fn insert(
         &mut self,
         key: TableSessionKey,
@@ -1341,6 +1393,48 @@ impl TableSessionCache {
         page: Arc<TablePageRecord>,
     ) -> usize {
         self.insert_with_cursor(key, input, None, None, page)
+    }
+
+    /// Insert with an estimate computed before taking the lock, so the hot
+    /// browse path never walks every cell while holding the session mutex.
+    fn insert_with_estimated_bytes(
+        &mut self,
+        key: TableSessionKey,
+        input: TableBrowseInput,
+        page: Arc<TablePageRecord>,
+        byte_count: usize,
+    ) -> usize {
+        self.remove(&key);
+        if byte_count > TABLE_SESSION_CACHE_MAX_BYTES {
+            return 0;
+        }
+        let mut evictions = 0;
+        while self.stored_bytes.saturating_add(byte_count) > TABLE_SESSION_CACHE_MAX_BYTES {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.remove(&victim);
+            evictions += 1;
+        }
+        let last_used = self.next_usage();
+        self.entries.insert(
+            key,
+            TableSessionEntry {
+                input,
+                cursor: None,
+                next_primary_key: None,
+                page,
+                byte_count,
+                last_used,
+            },
+        );
+        self.stored_bytes = self.stored_bytes.saturating_add(byte_count);
+        evictions
     }
 
     /// Inserts a page together with the request cursor that produced it and
@@ -2429,6 +2523,18 @@ impl ExplorerEngine {
         database: String,
         refresh: bool,
     ) -> Result<TableCatalogRecord, ExplorerError> {
+        self.table_catalog_impl(profile_id, database, refresh, None)
+    }
+
+    /// Same as `table_catalog`, but lets one request reuse a store version it
+    /// already captured. `None` keeps the original read-per-call behavior.
+    fn table_catalog_impl(
+        &self,
+        profile_id: String,
+        database: String,
+        refresh: bool,
+        data_version: Option<i64>,
+    ) -> Result<TableCatalogRecord, ExplorerError> {
         let started = Instant::now();
         tracing::info!(event = "table_catalog", phase = "start");
         let result = (|| {
@@ -2447,7 +2553,13 @@ impl ExplorerEngine {
                     },
                 );
                 Arc::new(self.fetch_and_cache_table_catalog(&profile_id, &database)?)
-            } else if let Some(cached) = self.cached_table_catalog(&profile_id, &database)? {
+            } else if let Some(cached) = {
+                let data_version = match data_version {
+                    Some(version) => version,
+                    None => self.current_data_version()?,
+                };
+                self.cached_table_catalog_with_version(&profile_id, &database, data_version)?
+            } {
                 self.diagnostics.record_signal(
                     "table_catalog_cache",
                     Some(&database),
@@ -2588,23 +2700,20 @@ impl ExplorerEngine {
         for _ in 0..2 {
             let generation = self.schema_generation.load(Ordering::Acquire);
             let data_version = self.current_data_version()?;
-            let cache_key = (profile_id.clone(), database.clone(), generation);
             let cached = {
                 let memo = self
                     .completion_memo
                     .lock()
                     .map_err(|_| ExplorerError::Initialization)?;
-                memo.entries.get(&cache_key).and_then(|entry| {
-                    if entry.data_version == data_version
-                        && entry.sql_text == sql_text
-                        && entry.caret == caret
-                        && entry.active_table == active_table
-                    {
-                        Some(Arc::clone(&entry.result))
-                    } else {
-                        None
-                    }
-                })
+                memo.lookup(
+                    &profile_id,
+                    &database,
+                    generation,
+                    data_version,
+                    &sql_text,
+                    caret,
+                    active_table.as_deref(),
+                )
             };
             if let Some(records) = cached {
                 return Ok((*records).clone());
@@ -2615,6 +2724,7 @@ impl ExplorerEngine {
                 &sql_text,
                 caret,
                 active_table.as_deref(),
+                data_version,
             )?);
             if self.schema_generation.load(Ordering::Acquire) == generation {
                 let mut memo = self
@@ -2625,7 +2735,7 @@ impl ExplorerEngine {
                     memo.entries.clear();
                 }
                 memo.entries.insert(
-                    cache_key,
+                    (profile_id.clone(), database.clone(), generation),
                     CompletionCacheEntry {
                         data_version,
                         sql_text: sql_text.clone(),
@@ -2639,12 +2749,14 @@ impl ExplorerEngine {
             // The schema changed while candidates were built. Retry once with a
             // fresh generation; the stale result is never cached or returned.
         }
+        let data_version = self.current_data_version()?;
         self.build_completion_candidates(
             &profile_id,
             &database,
             &sql_text,
             caret,
             active_table.as_deref(),
+            data_version,
         )
     }
 
@@ -2821,14 +2933,20 @@ impl ExplorerEngine {
             database: database.clone(),
             table: table.clone(),
         };
-        if !refresh {
-            let cache_started = Instant::now();
-            if let Some(page) = self
+        let (matching_page, prior) = {
+            let mut cache = self
                 .table_sessions
                 .lock()
-                .map_err(|_| ExplorerError::Initialization)?
-                .matching_page(&key, &input)
-            {
+                .map_err(|_| ExplorerError::Initialization)?;
+            if refresh {
+                (None, cache.prior_input(&key))
+            } else {
+                cache.matching_page_with_prior(&key, &input)
+            }
+        };
+        if !refresh {
+            let cache_started = Instant::now();
+            if let Some(page) = matching_page {
                 tracing::debug!(
                     event = "table_page_cache",
                     outcome = "hit",
@@ -2874,19 +2992,17 @@ impl ExplorerEngine {
 
         let started = Instant::now();
         tracing::info!(event = "table_page", phase = "start");
-        let prior = self
-            .table_sessions
-            .lock()
-            .map_err(|_| ExplorerError::Initialization)?
-            .prior_input(&key);
         let fetched = self.fetch_browse_page(&profile_id, &database, &table, input.clone());
         let result = fetched.and_then(|record| {
             let shared = Arc::new(record);
+            // Estimate outside the session lock so the per-cell walk never
+            // blocks other tabs from restoring their retained pages.
+            let byte_count = estimate_table_session_bytes(&key, &input, &shared);
             let evictions = self
                 .table_sessions
                 .lock()
                 .map_err(|_| ExplorerError::Initialization)?
-                .insert(key, input.clone(), Arc::clone(&shared));
+                .insert_with_estimated_bytes(key, input.clone(), Arc::clone(&shared), byte_count);
             self.record_browse_miss(
                 &profile_id,
                 &database,
@@ -4157,10 +4273,16 @@ impl ExplorerEngine {
         sql_text: &str,
         caret: u64,
         active_table: Option<&str>,
+        data_version: i64,
     ) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
         let references = completion::referenced_tables(sql_text, MAX_COMPLETION_REFERENCED_TABLES);
         let table_names: Vec<String> = self
-            .table_catalog(profile_id.to_owned(), database.to_owned(), false)?
+            .table_catalog_impl(
+                profile_id.to_owned(),
+                database.to_owned(),
+                false,
+                Some(data_version),
+            )?
             .tables;
         let active_table = active_table.filter(|name| !name.is_empty());
         let mut resolved: Vec<ReferencedTableColumns> = Vec::with_capacity(references.len());
@@ -4174,6 +4296,7 @@ impl ExplorerEngine {
                     reference.table,
                     reference.alias,
                     &explorer,
+                    data_version,
                 ));
             }
             if let Some(table) = active_table {
@@ -4183,6 +4306,7 @@ impl ExplorerEngine {
                     table.to_owned(),
                     None,
                     &explorer,
+                    data_version,
                 );
             }
         }
@@ -4217,9 +4341,10 @@ impl ExplorerEngine {
         table: String,
         alias: Option<String>,
         explorer: &ProfileExplorer,
+        data_version: i64,
     ) -> Option<ReferencedTableColumns> {
         let columns = self
-            .columns_for_table(profile_id, database, &table, explorer)
+            .columns_for_table_with_version(profile_id, database, &table, explorer, data_version)
             .ok()?;
         Some(ReferencedTableColumns {
             table,
@@ -4241,8 +4366,25 @@ impl ExplorerEngine {
         table: &str,
         explorer: &ProfileExplorer,
     ) -> Result<Arc<Vec<ColumnDescription>>, ExplorerError> {
+        let data_version = self.current_data_version()?;
+        self.columns_for_table_with_version(profile_id, database, table, explorer, data_version)
+    }
+
+    /// Same as [`Self::columns_for_table`] but reuses the caller's store version
+    /// for every memo check on this request instead of re-reading `PRAGMA
+    /// data_version` once per referenced table.
+    fn columns_for_table_with_version(
+        &self,
+        profile_id: &str,
+        database: &str,
+        table: &str,
+        explorer: &ProfileExplorer,
+        data_version: i64,
+    ) -> Result<Arc<Vec<ColumnDescription>>, ExplorerError> {
         let key = (profile_id.to_owned(), database.to_owned(), table.to_owned());
-        if let Some(columns) = self.cached_columns(&key, profile_id, database, table)? {
+        if let Some(columns) =
+            self.cached_columns_with_version(&key, profile_id, database, table, data_version)?
+        {
             self.diagnostics.record_signal(
                 "schema_cache",
                 Some(database),
@@ -4274,13 +4416,14 @@ impl ExplorerEngine {
         })?;
         self.write_cached_schema(profile_id, database, table, &fetched, None, &[])?;
         let columns = Arc::new(fetched);
-        self.remember_columns(key, Arc::clone(&columns))?;
+        self.remember_columns_stamped(key, Arc::clone(&columns), data_version)?;
         Ok(columns)
     }
 
     /// Resolves columns without touching the network: memo first (validated
     /// against the current store epoch), then the durable schema cache with
     /// memoization of whatever it returns.
+    #[cfg(test)]
     fn cached_columns(
         &self,
         key: &(String, String, String),
@@ -4293,12 +4436,23 @@ impl ExplorerEngine {
         // stamping with that older version makes the next epoch check drop the
         // stale entry instead of serving it indefinitely.
         let data_version = self.current_data_version()?;
+        self.cached_columns_with_version(key, profile_id, database, table, data_version)
+    }
+
+    fn cached_columns_with_version(
+        &self,
+        key: &(String, String, String),
+        profile_id: &str,
+        database: &str,
+        table: &str,
+        data_version: i64,
+    ) -> Result<Option<Arc<Vec<ColumnDescription>>>, ExplorerError> {
         if let Some(columns) = {
             let mut memo = self
                 .schema_memo
                 .lock()
                 .map_err(|_| ExplorerError::Initialization)?;
-            self.refresh_schema_memo_epoch(&mut memo)?;
+            self.refresh_schema_memo_epoch_with_version(&mut memo, data_version)?;
             let found = memo.entries.get(key).cloned();
             if found.is_some() {
                 memo.touch(key);
@@ -4425,6 +4579,14 @@ impl ExplorerEngine {
     /// this engine's own write-throughs; those use explicit invalidation.
     fn refresh_schema_memo_epoch(&self, memo: &mut SchemaMemo) -> Result<(), ExplorerError> {
         let data_version = self.current_data_version()?;
+        self.refresh_schema_memo_epoch_with_version(memo, data_version)
+    }
+
+    fn refresh_schema_memo_epoch_with_version(
+        &self,
+        memo: &mut SchemaMemo,
+        data_version: i64,
+    ) -> Result<(), ExplorerError> {
         if memo.sync_version(data_version) {
             self.bump_schema_generation();
         }
@@ -4515,12 +4677,22 @@ impl ExplorerEngine {
     /// Resolves the decoded table catalog without touching the network: memo
     /// first (validated against the current store epoch), then the durable
     /// catalog cache with memoization of whatever it returns.
+    #[cfg(test)]
     fn cached_table_catalog(
         &self,
         profile_id: &str,
         database: &str,
     ) -> Result<Option<TableCatalogMemoValue>, ExplorerError> {
         let data_version = self.current_data_version()?;
+        self.cached_table_catalog_with_version(profile_id, database, data_version)
+    }
+
+    fn cached_table_catalog_with_version(
+        &self,
+        profile_id: &str,
+        database: &str,
+        data_version: i64,
+    ) -> Result<Option<TableCatalogMemoValue>, ExplorerError> {
         let key = (profile_id.to_owned(), database.to_owned());
         let (found, version_changed) = {
             let mut memo = self
@@ -6661,10 +6833,11 @@ mod tests {
         validate_app_setting, validate_database_name, validate_profile_id, validate_session_id,
         BrowsePageSize, BufferedUsageEvent, CachedDatabaseCatalog, CachedTableCatalog,
         CellReadInput, CellUpdateInput, ColumnChunk, ColumnDescription, ColumnKind,
-        ConnectionProfileInput, ConnectorError, EngineHealth, EngineHealthError, EngineStatus,
-        ExplorerEngine, ExplorerError, ForeignKeyDescription, PoolMemo, PrimaryKeyValueInput,
-        ProfileAccessMode, ProfileEngine, ProfileTarget, ProfileTlsMode, QueryInput,
-        RecentQuickConnectRecord, RecentVisitedTableRecord, RowDeleteInput, RowDeleteRowInput,
+        CompletionCacheEntry, CompletionMemo, ConnectionProfileInput, ConnectorError, EngineHealth,
+        EngineHealthError, EngineStatus, ExplorerEngine, ExplorerError, ForeignKeyDescription,
+        PoolMemo, PrimaryKeyValueInput, ProfileAccessMode, ProfileEngine, ProfileTarget,
+        ProfileTlsMode, QueryInput, RecentQuickConnectRecord, RecentVisitedTableRecord,
+        RowDeleteInput, RowDeleteRowInput, SqlCompletionKind, SqlCompletionRecord,
         TableBrowseInput, TableBrowsePreferenceRecord, TableColumnRecord, TableFilterInput,
         TableFilterOperator, TablePageRecord, TableSessionCache, TableSessionKey,
         TableSortDirection, TableSortInput, UsageEventKind, WriteInvalidation,
@@ -8636,6 +8809,39 @@ mod tests {
     }
 
     #[test]
+    fn completion_memo_lookup_matches_borrowed_fields_without_owned_keys() {
+        let mut memo = CompletionMemo::default();
+        let expected = Arc::new(vec![SqlCompletionRecord {
+            kind: SqlCompletionKind::Table,
+            label: "orders".to_owned(),
+            detail: String::new(),
+        }]);
+        memo.entries.insert(
+            ("profile".to_owned(), "tenant".to_owned(), 3),
+            CompletionCacheEntry {
+                data_version: 7,
+                sql_text: "SELECT ".to_owned(),
+                caret: 2,
+                active_table: Some("orders".to_owned()),
+                result: Arc::clone(&expected),
+            },
+        );
+        let found = memo
+            .lookup("profile", "tenant", 3, 7, "SELECT ", 2, Some("orders"))
+            .expect("borrowed lookup must hit");
+        assert_eq!(*found, *expected);
+        assert!(memo
+            .lookup("profile", "tenant", 4, 7, "SELECT ", 2, Some("orders"))
+            .is_none());
+        assert!(memo
+            .lookup("profile", "tenant", 3, 8, "SELECT ", 2, Some("orders"))
+            .is_none());
+        assert!(memo
+            .lookup("profile", "tenant", 3, 7, "SELECT  ", 2, Some("orders"))
+            .is_none());
+    }
+
+    #[test]
     fn table_catalog_memo_evicts_least_recently_used_entry() {
         let directory = tempfile::tempdir().expect("temporary state directory");
         let engine = ExplorerEngine::open(
@@ -8857,6 +9063,27 @@ mod tests {
             .matching_page(&key, &input)
             .expect("same request must still hit");
         assert_eq!(*replaced, tiny_page(12));
+    }
+
+    #[test]
+    fn session_insert_with_precomputed_estimate_matches_normal_insert() {
+        let key = plain_key("tab-precomputed");
+        let input = bare_browse_input(0);
+        let page = rich_columns_page(13);
+        let bytes = estimate_table_session_bytes(&key, &input, &page);
+
+        let mut normal = TableSessionCache::default();
+        let mut precomputed = TableSessionCache::default();
+        let normal_evictions = normal.insert(key.clone(), input.clone(), Arc::new(page.clone()));
+        let precomputed_evictions = precomputed.insert_with_estimated_bytes(
+            key.clone(),
+            input.clone(),
+            Arc::new(page.clone()),
+            bytes,
+        );
+        assert_eq!(normal_evictions, precomputed_evictions);
+        assert_eq!(normal.stored_bytes, precomputed.stored_bytes);
+        assert_eq!(normal.restore(&key), precomputed.restore(&key));
     }
 
     #[test]

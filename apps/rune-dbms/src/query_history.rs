@@ -10,6 +10,7 @@
 //! context, which is what the console displays.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Maximum retained completed runs per profile/database key.
@@ -39,7 +40,9 @@ impl HistoryStatus {
 /// detail beyond the identifiers already visible in the console toolbar.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HistoryEntry {
-    pub sql: String,
+    /// Shared so the history panel's per-row closures clone a pointer, not the
+    /// SQL bytes, while every row keeps the exact stored text.
+    pub sql: Arc<str>,
     pub started_at: Duration,
     pub elapsed_ms: u64,
     pub row_count: usize,
@@ -52,13 +55,13 @@ impl HistoryEntry {
     /// The exact SQL used by "Copy SQL" and "Insert into editor". Returning the
     /// stored bytes verbatim is what keeps copy byte-identical to the run.
     pub fn copy_text(&self) -> &str {
-        &self.sql
+        self.sql.as_ref()
     }
 
     /// Single-line, bounded preview for the history list. Newlines become
     /// spaces and long statements get a trailing ellipsis.
     pub fn preview(&self, max_chars: usize) -> String {
-        preview_sql(&self.sql, max_chars)
+        preview_sql(self.sql.as_ref(), max_chars)
     }
 }
 
@@ -192,7 +195,7 @@ mod tests {
 
     fn entry(sql: &str, profile_id: &str, database: &str, seq: u64) -> HistoryEntry {
         HistoryEntry {
-            sql: sql.to_owned(),
+            sql: Arc::from(sql),
             started_at: Duration::from_millis(seq),
             elapsed_ms: seq,
             row_count: seq as usize,
@@ -216,7 +219,7 @@ mod tests {
 
         let sqls: Vec<&str> = history
             .recent("p1", "db_a")
-            .map(|entry| entry.sql.as_str())
+            .map(|entry| entry.sql.as_ref())
             .collect();
         assert_eq!(
             sqls,
@@ -238,11 +241,15 @@ mod tests {
         assert_eq!(history.len_for("p1", "db_a"), HISTORY_CAPACITY);
         let newest = history.recent("p1", "db_a").next().expect("newest entry");
         assert_eq!(
-            newest.sql,
+            newest.sql.as_ref(),
             format!("SELECT {}", HISTORY_CAPACITY as u64 + 4)
         );
         let oldest = history.recent("p1", "db_a").last().expect("oldest entry");
-        assert_eq!(oldest.sql, "SELECT 5", "the five oldest runs were evicted");
+        assert_eq!(
+            oldest.sql.as_ref(),
+            "SELECT 5",
+            "the five oldest runs were evicted"
+        );
     }
 
     #[test]

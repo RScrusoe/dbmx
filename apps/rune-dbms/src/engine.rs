@@ -3,7 +3,8 @@
 use crate::profile_editor::ProfileEditorAction;
 use my_dbms_ffi::{
     BrowsePageSize, ConnectionProfileInput, ConnectionProfileRecord, ExplorerEngine, ExplorerError,
-    RowDeleteInput, TableBrowseInput, TableFilterInput, TablePageRecord, TableSortInput,
+    KeysetBrowsePageRecord, PrimaryKeyValueInput, RowDeleteInput, TableBrowseInput,
+    TableFilterInput, TablePageRecord, TableSortInput,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -420,6 +421,14 @@ pub trait BrowsePageSessionApi: Send + Sync + 'static {
         session_id: String,
         request: BrowsePageRequest,
     ) -> Result<TablePageRecord, String>;
+    /// Rust-only keyset continuation for a sequential "Next". The connector
+    /// falls back to OFFSET and reports no cursor for ineligible requests.
+    fn browse_keyset_page_for_session(
+        &self,
+        session_id: String,
+        request: BrowsePageRequest,
+        cursor: Option<Vec<PrimaryKeyValueInput>>,
+    ) -> Result<KeysetBrowsePageRecord, String>;
     fn clear_table_session(&self, session_id: String) -> Result<(), String>;
 }
 
@@ -449,6 +458,15 @@ impl BrowsePageSessionApi for FfiBrowsePageApi {
         browse_page_for_session(self.engine.clone(), session_id, request)
     }
 
+    fn browse_keyset_page_for_session(
+        &self,
+        session_id: String,
+        request: BrowsePageRequest,
+        cursor: Option<Vec<PrimaryKeyValueInput>>,
+    ) -> Result<KeysetBrowsePageRecord, String> {
+        browse_keyset_page_for_session(self.engine.clone(), session_id, request, cursor)
+    }
+
     fn clear_table_session(&self, session_id: String) -> Result<(), String> {
         clear_table_session(self.engine.clone(), session_id)
     }
@@ -470,6 +488,26 @@ pub fn browse_page_for_session_with(
     request: BrowsePageRequest,
 ) -> Result<TablePageRecord, String> {
     api.browse_page_for_session(session_id, request)
+}
+
+/// Worker-thread boundary that selects the OFFSET or keyset route. Keyset is
+/// used only for sequential default-order paging; every other navigation keeps
+/// the existing OFFSET path and reports no cursor.
+pub fn browse_page_for_session_with_mode(
+    api: &dyn BrowsePageSessionApi,
+    session_id: String,
+    request: BrowsePageRequest,
+    cursor: Option<Vec<PrimaryKeyValueInput>>,
+    keyset: bool,
+) -> Result<KeysetBrowsePageRecord, String> {
+    if keyset {
+        api.browse_keyset_page_for_session(session_id, request, cursor)
+    } else {
+        browse_page_for_session_with(api, session_id, request).map(|page| KeysetBrowsePageRecord {
+            page,
+            next_primary_key: None,
+        })
+    }
 }
 
 pub fn clear_table_session_with(
@@ -577,6 +615,36 @@ pub fn browse_page_for_session(
             request.database,
             request.table,
             input,
+            request.refresh,
+            None,
+        )
+        .map_err(|error| error.to_string())
+}
+
+/// Executes a keyset-continuable browse for an explicit retained table session.
+/// Call only from a worker thread; do not cross the synchronous FFI boundary on
+/// the UI thread.
+pub fn browse_keyset_page_for_session(
+    engine: Arc<ExplorerEngine>,
+    session_id: String,
+    request: BrowsePageRequest,
+    cursor: Option<Vec<PrimaryKeyValueInput>>,
+) -> Result<KeysetBrowsePageRecord, String> {
+    let input = TableBrowseInput {
+        offset: request.offset,
+        page_size: request.page_size,
+        sort: request.sort,
+        filters: request.filters,
+        default_sort: None,
+    };
+    engine
+        .browse_keyset_page_in_session(
+            session_id,
+            request.profile_id,
+            request.database,
+            request.table,
+            input,
+            cursor,
             request.refresh,
             None,
         )
@@ -828,6 +896,8 @@ mod browse_page_api_tests {
     #[derive(Default)]
     struct RecordingSessionApi {
         sessions: Mutex<Vec<String>>,
+        routes: Mutex<Vec<&'static str>>,
+        cursors: Mutex<Vec<Option<Vec<PrimaryKeyValueInput>>>>,
         retained: Mutex<HashSet<String>>,
         database_fetches: Mutex<usize>,
         retained_hits: Mutex<usize>,
@@ -840,6 +910,8 @@ mod browse_page_api_tests {
             request: BrowsePageRequest,
         ) -> Result<TablePageRecord, String> {
             self.sessions.lock().unwrap().push(session_id.clone());
+            self.routes.lock().unwrap().push("offset");
+            self.cursors.lock().unwrap().push(None);
             let key = format!(
                 "{session_id}|{}|{}|{}|{:?}|{:?}",
                 request.profile_id,
@@ -856,6 +928,33 @@ mod browse_page_api_tests {
                 *self.retained_hits.lock().unwrap() += 1;
             }
             Err("synthetic page omitted".into())
+        }
+
+        fn browse_keyset_page_for_session(
+            &self,
+            session_id: String,
+            request: BrowsePageRequest,
+            cursor: Option<Vec<PrimaryKeyValueInput>>,
+        ) -> Result<KeysetBrowsePageRecord, String> {
+            self.sessions.lock().unwrap().push(session_id.clone());
+            self.routes.lock().unwrap().push("keyset");
+            self.cursors.lock().unwrap().push(cursor);
+            let key = format!(
+                "{session_id}|{}|{}|{}|{:?}|{:?}",
+                request.profile_id,
+                request.database,
+                request.table,
+                request.offset,
+                request.filters
+            );
+            let mut retained = self.retained.lock().unwrap();
+            if request.refresh || !retained.contains(&key) {
+                *self.database_fetches.lock().unwrap() += 1;
+                retained.insert(key);
+            } else {
+                *self.retained_hits.lock().unwrap() += 1;
+            }
+            Err("synthetic keyset page omitted".into())
         }
 
         fn clear_table_session(&self, session_id: String) -> Result<(), String> {
@@ -959,6 +1058,71 @@ mod browse_page_api_tests {
         let sessions = api.sessions.lock().unwrap();
         assert!(sessions.iter().any(|session| session == "clear:tab-b"));
         assert!(sessions.iter().any(|session| session == "tab-a"));
+    }
+
+    fn cursor(id: &str) -> Vec<PrimaryKeyValueInput> {
+        vec![PrimaryKeyValueInput {
+            column: "id".into(),
+            value: id.into(),
+        }]
+    }
+
+    #[test]
+    fn keyset_mode_routes_to_keyset_and_carries_the_cursor() {
+        let api = RecordingSessionApi::default();
+        let result = browse_page_for_session_with_mode(
+            &api,
+            "tab-1".into(),
+            request("events", false),
+            Some(cursor("42")),
+            true,
+        );
+        assert!(result.is_err());
+        assert_eq!(*api.routes.lock().unwrap(), ["keyset"]);
+        assert_eq!(*api.cursors.lock().unwrap(), [Some(cursor("42"))]);
+    }
+
+    #[test]
+    fn offset_mode_routes_to_offset_and_drops_the_cursor() {
+        let api = RecordingSessionApi::default();
+        let mut req = request("events", false);
+        req.sort = Some(TableSortInput {
+            column: "name".into(),
+            direction: my_dbms_ffi::TableSortDirection::Ascending,
+        });
+        let result =
+            browse_page_for_session_with_mode(&api, "tab-1".into(), req, Some(cursor("42")), false);
+        assert!(result.is_err());
+        assert_eq!(*api.routes.lock().unwrap(), ["offset"]);
+        assert_eq!(*api.cursors.lock().unwrap(), [None]);
+    }
+
+    #[test]
+    fn keyset_mode_reuses_revisited_table_and_refresh_bypasses_cache() {
+        let api = RecordingSessionApi::default();
+        let req = request("events", false);
+        for cursor_value in [Some(cursor("42")), None] {
+            let _ = browse_page_for_session_with_mode(
+                &api,
+                "tab-1".into(),
+                req.clone(),
+                cursor_value,
+                true,
+            );
+        }
+        assert_eq!(*api.database_fetches.lock().unwrap(), 1);
+        assert_eq!(*api.retained_hits.lock().unwrap(), 1);
+
+        let mut refresh = request("events", true);
+        refresh.sort = None;
+        let _ = browse_page_for_session_with_mode(
+            &api,
+            "tab-1".into(),
+            refresh,
+            Some(cursor("42")),
+            true,
+        );
+        assert_eq!(*api.database_fetches.lock().unwrap(), 2);
     }
 
     #[test]

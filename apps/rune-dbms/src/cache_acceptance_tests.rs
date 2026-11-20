@@ -60,7 +60,7 @@ fn completion(s: &State, generation: u64) -> PageCompletion {
         table,
         generation,
         key,
-        result: Ok((prepared, true, false, 1, 0, None)),
+        result: Ok((prepared, true, false, 1, 0, None, None)),
         timestamp_handle: app.handle(),
         refresh_status: None,
     }

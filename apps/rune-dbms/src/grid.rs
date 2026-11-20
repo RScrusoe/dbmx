@@ -37,6 +37,7 @@ use std::sync::Arc;
 
 use crate::local_page_sort::{self, CellValue, Direction};
 use crate::snapshot_diff::SnapshotDiff;
+use crate::timestamp_formatter::TimestampKind;
 use my_dbms_ffi::{
     ColumnChunk, ColumnKind, TableColumnRecord, TablePageRecord, TableSortDirection,
 };
@@ -238,7 +239,7 @@ fn decode_hex_bytes(value: &str) -> Option<Vec<u8>> {
 }
 
 fn is_timestamp_type(data_type: &str) -> bool {
-    crate::timestamp_formatter::TimestampKind::from_mysql_type(data_type).is_some()
+    TimestampKind::from_mysql_type(data_type).is_some()
 }
 
 /// Owned, bounded raw input for rebuilding presentation text off the UI thread.
@@ -1164,6 +1165,10 @@ pub fn prepare_page_with_timestamps(
     let row_count = page.row_count as usize;
     let timestamp_renderer =
         crate::timestamp_host::TimestampRenderContext::new(timestamp_mode, now);
+    let timestamp_kinds = columns
+        .iter()
+        .map(|column| TimestampKind::from_mysql_type(&column.data_type))
+        .collect::<Vec<_>>();
     let primary_keys = columns
         .iter()
         .enumerate()
@@ -1185,10 +1190,13 @@ pub fn prepare_page_with_timestamps(
                 .iter()
                 .enumerate()
                 .map(|(column, (raw, truncated))| match raw {
-                    None if is_timestamp_type(&columns[column].data_type) => "—".to_owned(),
+                    None if timestamp_kinds[column].is_some() => "—".to_owned(),
                     None => "NULL".to_owned(),
                     Some(value) => {
-                        let rendered = timestamp_renderer.render(value, &columns[column].data_type);
+                        let rendered = timestamp_kinds[column].map_or_else(
+                            || value.to_owned(),
+                            |kind| timestamp_renderer.render_kind(value, kind),
+                        );
                         if *truncated {
                             format!("{rendered} …")
                         } else {

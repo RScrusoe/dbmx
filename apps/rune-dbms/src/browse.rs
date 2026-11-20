@@ -1,11 +1,21 @@
 //! Bounded browse controls and process-only per-table UI state.
 use crate::filter_editor::FilterRowDraft;
-use my_dbms_ffi::{BrowsePageSize, TableFilterInput, TableSortInput};
+use my_dbms_ffi::{BrowsePageSize, PrimaryKeyValueInput, TableFilterInput, TableSortInput};
 use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub const MAX_UI_SESSIONS: usize = 10;
 pub const MAX_CATALOG_SEARCH_CHARS: usize = 256;
+
+/// Route for the next page fetch. `Keyset` is a one-shot intent consumed by the
+/// request builder; `Offset` keeps the existing OFFSET path for every other
+/// navigation. The decision is process-only and never persisted.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PageFetchMode {
+    #[default]
+    Offset,
+    Keyset,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrowseState {
@@ -18,6 +28,10 @@ pub struct BrowseState {
     pub local_sort: Option<TableSortInput>,
     pub widths: Vec<(String, f32)>,
     pub selected_row: Option<String>,
+    /// Continuation cursor from the last keyset page, carried per tab in memory
+    /// so a sequential Next and a revisit both reuse the retained Rust session.
+    pub keyset_cursor: Option<Vec<PrimaryKeyValueInput>>,
+    pub fetch_mode: PageFetchMode,
 }
 
 impl Default for BrowseState {
@@ -32,6 +46,8 @@ impl Default for BrowseState {
             local_sort: None,
             widths: Vec::new(),
             selected_row: None,
+            keyset_cursor: None,
+            fetch_mode: PageFetchMode::Offset,
         }
     }
 }
@@ -134,9 +150,36 @@ mod tests {
             local_sort: None,
             widths: vec![("id".into(), 96.0)],
             selected_row: Some("pk:row-1".into()),
+            keyset_cursor: None,
+            fetch_mode: PageFetchMode::Offset,
         };
         sessions.save("one".into(), state.clone());
         assert_eq!(sessions.get("one"), state);
+    }
+
+    #[test]
+    fn keyset_cursor_and_fetch_mode_are_retained_per_table_visit() {
+        let mut sessions = UiSessions::default();
+        let cursor = vec![PrimaryKeyValueInput {
+            column: "id".into(),
+            value: "42".into(),
+        }];
+        let mut state = BrowseState {
+            offset: 50,
+            keyset_cursor: Some(cursor.clone()),
+            fetch_mode: PageFetchMode::Keyset,
+            ..BrowseState::default()
+        };
+        sessions.save("tab|db|events".into(), state.clone());
+        assert_eq!(sessions.get("tab|db|events"), state);
+
+        state.keyset_cursor = None;
+        state.fetch_mode = PageFetchMode::Offset;
+        assert_eq!(
+            sessions.get("tab|db|events").keyset_cursor,
+            Some(cursor),
+            "a revisit restores the continuation cursor, not the mutated copy"
+        );
     }
 
     #[test]

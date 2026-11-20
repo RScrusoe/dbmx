@@ -35,10 +35,19 @@ impl TimestampRenderContext {
         }
     }
 
+    /// Data-type based entry point for callers without a precomputed kind.
+    /// Production page preparation passes its per-column kind to `render_kind`;
+    /// only the test projection helper still resolves a kind from raw text.
+    #[cfg(test)]
     pub fn render(&self, raw: &str, data_type: &str) -> String {
-        let Some(kind) = formatter::TimestampKind::from_mysql_type(data_type) else {
-            return raw.to_owned();
-        };
+        match formatter::TimestampKind::from_mysql_type(data_type) {
+            Some(kind) => self.render_kind(raw, kind),
+            None => raw.to_owned(),
+        }
+    }
+
+    /// Render a value whose column kind was resolved once at page preparation.
+    pub fn render_kind(&self, raw: &str, kind: formatter::TimestampKind) -> String {
         render_with_zone(raw, kind, self.mode, self.local_zone.as_ref(), self.now)
     }
 }
@@ -98,6 +107,11 @@ pub fn format_grid_snapshot_with_column_modes(
     modes: &[TimestampDisplayMode],
     now: i64,
 ) -> Vec<Vec<String>> {
+    let kinds = snapshot
+        .data_types
+        .iter()
+        .map(|data_type| formatter::TimestampKind::from_mysql_type(data_type))
+        .collect::<Vec<_>>();
     let contexts = snapshot
         .data_types
         .iter()
@@ -120,22 +134,17 @@ pub fn format_grid_snapshot_with_column_modes(
             row.iter()
                 .enumerate()
                 .map(|(column, raw)| match raw {
-                    None if snapshot
-                        .data_types
-                        .get(column)
-                        .is_some_and(|data_type| is_timestamp_type(data_type)) =>
-                    {
-                        "—".to_owned()
-                    }
+                    None if kinds.get(column).is_some_and(Option::is_some) => "—".to_owned(),
                     None => "NULL".to_owned(),
                     Some(raw) => {
-                        let rendered = snapshot
-                            .data_types
+                        let rendered = kinds
                             .get(column)
+                            .copied()
+                            .flatten()
                             .zip(contexts.get(column))
                             .map_or_else(
                                 || raw.clone(),
-                                |(kind, context)| context.render(raw, kind),
+                                |(kind, context)| context.render_kind(raw, kind),
                             );
                         if snapshot
                             .truncated
