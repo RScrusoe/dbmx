@@ -7,7 +7,8 @@
 //! result the caller accepted within the bound may commit it. A build that
 //! times out is abandoned and can never reach `clearContents`/`writeObjects`.
 
-use std::sync::{mpsc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 /// The three representations of one bounded grid copy.
@@ -57,12 +58,14 @@ enum Decision {
     Abandon,
 }
 
-/// Build on a worker; commit only if the caller accepted the result in time.
+/// Build and commit on a worker, and do not report success until the commit
+/// has been acknowledged.
 ///
-/// The build and the commit both run on the worker because the AppKit item is
-/// not thread-safe and cannot be moved back to the caller. The caller's accept
-/// is the only path to `commit`, so a timed-out build cannot clobber the
-/// single-type fallback written by the caller.
+/// The AppKit item is not thread-safe and cannot be moved back to the caller,
+/// so build and commit both stay on the worker. The caller's `Decision` is the
+/// ownership token: only an accepted write may call `clearContents`. Waiting
+/// for the commit ACK means a caller cannot start a newer copy while this
+/// commit is still pending, so a stale commit cannot overwrite it.
 fn write_bounded<T, B, C>(build: B, commit: C, timeout: Duration) -> Result<(), String>
 where
     B: FnOnce() -> Result<T, String> + Send + 'static,
@@ -70,6 +73,9 @@ where
 {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
     let (decision_tx, decision_rx) = mpsc::channel::<Decision>();
+    let (ack_tx, ack_rx) = mpsc::channel::<()>();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = cancelled.clone();
     std::thread::Builder::new()
         .name("mydbms-pasteboard".into())
         .spawn(move || {
@@ -89,14 +95,23 @@ where
             let _guard = COMMIT_GATE
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let _ = commit(item);
+            if !worker_cancelled.load(Ordering::SeqCst) {
+                let _ = commit(item);
+            }
+            let _ = ack_tx.send(());
         })
         .map_err(|error| format!("pasteboard worker: {error}"))?;
 
     match ready_rx.recv_timeout(timeout) {
         Ok(Ok(())) => {
             let _ = decision_tx.send(Decision::Commit);
-            Ok(())
+            match ack_rx.recv_timeout(timeout) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    cancelled.store(true, Ordering::SeqCst);
+                    Err(format!("pasteboard commit: {error}"))
+                }
+            }
         }
         Ok(Err(error)) => {
             let _ = decision_tx.send(Decision::Abandon);
@@ -104,6 +119,7 @@ where
         }
         Err(error) => {
             let _ = decision_tx.send(Decision::Abandon);
+            cancelled.store(true, Ordering::SeqCst);
             Err(format!("pasteboard worker: {error}"))
         }
     }
@@ -273,6 +289,61 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("the accepted worker must commit");
         assert_eq!(*committed.lock().unwrap(), vec![9]);
+    }
+
+    #[test]
+    fn delayed_successful_commit_lands_before_the_next_copy_returns() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let first_seen = order.clone();
+        let first = write_bounded(
+            || Ok(1u64),
+            move |value| {
+                std::thread::sleep(Duration::from_millis(30));
+                first_seen.lock().unwrap().push(value);
+                Ok(())
+            },
+            Duration::from_secs(2),
+        );
+        assert!(first.is_ok());
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec![1],
+            "success must not be reported before the commit lands"
+        );
+
+        let second_seen = order.clone();
+        let second = write_bounded(
+            || Ok(2u64),
+            move |value| {
+                second_seen.lock().unwrap().push(value);
+                Ok(())
+            },
+            Duration::from_secs(2),
+        );
+        assert!(second.is_ok());
+        assert_eq!(*order.lock().unwrap(), vec![1, 2]);
+    }
+
+    #[test]
+    fn commit_ack_timeout_revokes_permission_before_commit_starts() {
+        let gate = COMMIT_GATE.lock().unwrap();
+        let committed = Arc::new(AtomicBool::new(false));
+        let flag = committed.clone();
+        let result = write_bounded(
+            || Ok(1u64),
+            move |_| {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            Duration::from_millis(20),
+        );
+        assert!(result.is_err(), "the stalled commit must time out");
+        drop(gate);
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !committed.load(Ordering::SeqCst),
+            "a revoked worker must not commit after the gate clears"
+        );
     }
 
     #[test]

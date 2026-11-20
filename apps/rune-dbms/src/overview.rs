@@ -6,6 +6,10 @@ use rune::Icon;
 pub(crate) mod cross_tenant_compare;
 #[path = "cross_tenant_compare_view.rs"]
 pub(crate) mod cross_tenant_compare_view;
+#[path = "data_quality.rs"]
+pub(crate) mod data_quality;
+#[path = "data_quality_view.rs"]
+pub(crate) mod data_quality_view;
 #[path = "schema_diagnostics.rs"]
 pub(crate) mod schema_diagnostics;
 #[path = "schema_diagnostics_view.rs"]
@@ -51,6 +55,8 @@ pub(crate) struct OverviewState {
     pub identity: Option<(String, String, String)>,
     /// Explicit, read-only schema scan. Never started automatically.
     pub scan: schema_diagnostics::ScanState,
+    /// Explicit column data-quality profile. Memory-only, user-opened.
+    pub data_quality: data_quality::DataQualityState,
 }
 
 pub(crate) fn overview_identity(s: &State) -> Option<(String, String, String)> {
@@ -72,6 +78,7 @@ pub(crate) fn invalidate_overview(s: &mut State) {
     next_generation(&mut s.overview.generation);
     schema_diagnostics::invalidate(&mut s.overview.scan);
     cross_tenant_compare::invalidate(s);
+    data_quality::invalidate(s);
 }
 
 fn complete_request(
@@ -298,7 +305,7 @@ pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
             )
             .child(
                 Button::new("Scan schema")
-                    .disabled(s.overview.scan.loading || s.database.is_none())
+                    .disabled(s.overview.scan.loading || s.database.is_none() || s.engine.is_none())
                     .on_press(scan_request)
                     .build(k)
                     .key("scan-schema-metadata"),
@@ -898,6 +905,41 @@ mod tests {
             .iter()
             .any(|text| text.contains("ALTER TABLE `events` DROP INDEX `ix_old`;")));
         assert!(texts.iter().any(|text| text.contains("Copy suggested SQL")));
+    }
+
+    #[test]
+    fn scan_button_is_disabled_when_the_engine_is_unavailable() {
+        fn scan_button_focusable(s: State) -> bool {
+            let mut runtime =
+                rune::Runtime::new(s, crate::view, (900.0, 620.0), rune::Env::new(true, 1.0));
+            runtime.frame(0.0);
+            runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("scan-schema-metadata"))
+                .expect("the Scan schema button is mounted")
+                .focusable
+        }
+
+        let without_engine = installed_state();
+        assert!(without_engine.engine.is_none());
+        assert!(
+            !scan_button_focusable(without_engine),
+            "an unavailable engine must make the button non-interactive"
+        );
+
+        let path = std::env::temp_dir().join("mydbms-overview-scan-gate.sqlite");
+        let _ = std::fs::remove_file(&path);
+        let mut with_engine = installed_state();
+        with_engine.engine = Some(
+            my_dbms_ffi::ExplorerEngine::open(path.to_string_lossy().into_owned())
+                .expect("isolated test engine"),
+        );
+        assert!(
+            scan_button_focusable(with_engine),
+            "a ready engine must leave the button enabled"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

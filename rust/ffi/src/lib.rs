@@ -46,6 +46,7 @@ use tracing_subscriber::{
 };
 
 pub mod cross_tenant_compare;
+pub mod data_quality;
 mod explain;
 mod foreign_key_queries;
 mod preferences;
@@ -60,8 +61,29 @@ pub use my_dbms_connectors::{
 };
 pub use preferences::{valid_color_tag, ColorTagRecord, PinnedTableRecord, SavedSnippetRecord};
 pub use query_continuation::{
-    QueryContinuationGuard, QueryContinuationStart, QueryContinuationStore,
+    ContinuationFetchOutcome, ContinuationStartOutcome, QueryContinuationGuard,
+    QueryContinuationStart, QueryContinuationStore,
 };
+
+/// Rust-only first-page outcome for the typed continuation entry points. The
+/// legacy `QueryContinuationStart` shape is unchanged for existing callers;
+/// this enum additionally surfaces a sacrificed live tab.
+#[derive(Debug)]
+pub enum QueryContinuationStartOutcome {
+    /// The result was buffered normally.
+    Started {
+        page: TablePageRecord,
+        guard: QueryContinuationGuard,
+    },
+    /// Buffered, but another live tab's buffer was evicted to honor the budget.
+    EvictedLiveTab {
+        page: TablePageRecord,
+        guard: QueryContinuationGuard,
+        evicted_id: u64,
+    },
+    /// The whole result fit on the first page; no guard was created.
+    SinglePage { page: TablePageRecord },
+}
 pub use schema_diagnostics::{SchemaFindingRecord, SchemaFindingSeverity, SchemaScanRecord};
 
 /// Rust-only outcome of one guarded cell write. Unlike the connector-level
@@ -3784,13 +3806,15 @@ impl ExplorerEngine {
         self.execute_query_continuation_tracked(profile_id, database, input, Some(run_token))
     }
 
-    fn execute_query_continuation_tracked(
+    /// Core implementation returning the typed first-page outcome. Kept
+    /// private so the legacy and detailed entry points share one execution path.
+    fn execute_query_continuation_outcome(
         &self,
         profile_id: String,
         database: String,
         input: QueryInput,
         run_token: Option<u64>,
-    ) -> Result<QueryContinuationStart, ExplorerError> {
+    ) -> Result<QueryContinuationStartOutcome, ExplorerError> {
         validate_profile_id(&profile_id)?;
         let sql_for_usage = if USAGE_LOG_RAW_SQL {
             Some(truncate_to(&input.sql, 8192))
@@ -3839,20 +3863,84 @@ impl ExplorerEngine {
         });
 
         if may_write {
-            return Ok(QueryContinuationStart {
+            return Ok(QueryContinuationStartOutcome::SinglePage {
                 page: table_page_record(page, pool_reused, connection_ms),
-                guard: None,
             });
         }
-        let (guard_id, first_page) =
-            self.query_continuations
-                .start(page, display_row_limit, connection_ms, pool_reused);
-        let guard =
-            guard_id.map(|id| QueryContinuationGuard::new(self.query_continuations.clone(), id));
-        Ok(QueryContinuationStart {
-            page: first_page,
-            guard,
-        })
+        let store = Arc::clone(&self.query_continuations);
+        match store.start_detailed(page, display_row_limit, connection_ms, pool_reused) {
+            ContinuationStartOutcome::SinglePage { page } => {
+                Ok(QueryContinuationStartOutcome::SinglePage { page })
+            }
+            ContinuationStartOutcome::Buffered { id, page } => {
+                Ok(QueryContinuationStartOutcome::Started {
+                    page,
+                    guard: QueryContinuationGuard::new(store, id),
+                })
+            }
+            ContinuationStartOutcome::EvictedLiveTab {
+                id,
+                page,
+                evicted_id,
+            } => Ok(QueryContinuationStartOutcome::EvictedLiveTab {
+                page,
+                guard: QueryContinuationGuard::new(store, id),
+                evicted_id,
+            }),
+        }
+    }
+
+    /// Legacy shape used by existing callers: the typed eviction detail is
+    /// intentionally discarded here so behavior is unchanged.
+    fn execute_query_continuation_tracked(
+        &self,
+        profile_id: String,
+        database: String,
+        input: QueryInput,
+        run_token: Option<u64>,
+    ) -> Result<QueryContinuationStart, ExplorerError> {
+        match self.execute_query_continuation_outcome(profile_id, database, input, run_token)? {
+            QueryContinuationStartOutcome::SinglePage { page } => {
+                Ok(QueryContinuationStart { page, guard: None })
+            }
+            QueryContinuationStartOutcome::Started { page, guard }
+            | QueryContinuationStartOutcome::EvictedLiveTab { page, guard, .. } => {
+                Ok(QueryContinuationStart {
+                    page,
+                    guard: Some(guard),
+                })
+            }
+        }
+    }
+
+    /// Typed counterpart of [`Self::execute_query_continuation`] for the Rune
+    /// console. Reports a sacrificed live tab so the app can prompt a rerun.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::execute_query_continuation`].
+    pub fn execute_query_continuation_detailed(
+        &self,
+        profile_id: String,
+        database: String,
+        input: QueryInput,
+    ) -> Result<QueryContinuationStartOutcome, ExplorerError> {
+        self.execute_query_continuation_outcome(profile_id, database, input, None)
+    }
+
+    /// Typed, cancellable counterpart of [`Self::execute_query_continuation_with_run_token`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::execute_query_continuation`].
+    pub fn execute_query_continuation_detailed_with_run_token(
+        &self,
+        profile_id: String,
+        database: String,
+        input: QueryInput,
+        run_token: u64,
+    ) -> Result<QueryContinuationStartOutcome, ExplorerError> {
+        self.execute_query_continuation_outcome(profile_id, database, input, Some(run_token))
     }
 
     /// Return the accumulated snapshot through the next page boundary. An
@@ -3870,6 +3958,18 @@ impl ExplorerEngine {
         self.query_continuations
             .fetch_more(continuation_id, loaded_rows)
             .ok_or(ExplorerError::InvalidQuery)
+    }
+
+    /// Typed counterpart of [`Self::fetch_query_more`] for the Rune console.
+    /// Distinguishes an expired buffer, an unknown token, and a live tab whose
+    /// buffer was sacrificed, so each can get an accurate UI message.
+    pub fn fetch_query_more_detailed(
+        &self,
+        continuation_id: u64,
+        loaded_rows: u64,
+    ) -> ContinuationFetchOutcome {
+        self.query_continuations
+            .fetch_more_detailed(continuation_id, loaded_rows)
     }
 
     /// Explain one already-validated statement into a bounded typed plan tree.
@@ -4094,6 +4194,92 @@ impl ExplorerEngine {
             .map_err(|_| ExplorerError::Initialization)?
             .ok_or(ExplorerError::InvalidQuery);
         captured
+    }
+
+    /// Resolves the connection id for one in-flight run and issues `KILL QUERY`
+    /// in a single engine call.
+    ///
+    /// This closes the resolve-then-kill time-of-check/time-of-use window: the
+    /// run's slot is cloned out under the map lock and kept alive for the whole
+    /// KILL round-trip, and the mapping is re-verified immediately before the
+    /// command is sent. If the run completed in between (its guard removed the
+    /// mapping) or another run replaced the slot, the potentially reused id is
+    /// never sent to the server and [`MysqlCancelOutcome::AlreadyFinished`] is
+    /// returned instead. Callers should use this instead of pairing
+    /// [`Self::mysql_connection_id_for_run`] with [`Self::cancel_mysql_query`].
+    ///
+    /// An unknown or already-completed token is reported as
+    /// [`MysqlCancelOutcome::AlreadyFinished`]: there is no in-flight query to
+    /// kill, and falling back to a stale id is never safe.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidQuery` for a D1 profile, an unknown profile, or a query
+    /// whose id could not be captured; a connection/operation error when the
+    /// command cannot run.
+    // Owned id is part of the Rust-only ABI consumed by the Rune app.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn cancel_mysql_query_for_run(
+        &self,
+        profile_id: String,
+        run_token: u64,
+    ) -> Result<MysqlCancelOutcome, ExplorerError> {
+        validate_profile_id(&profile_id)?;
+        let target = self.profile_target(&profile_id)?;
+        let config = match target {
+            ProfileTarget::MySql(config) => config,
+            ProfileTarget::D1 { .. } => return Err(ExplorerError::InvalidQuery),
+        };
+        let Some(slot) = self
+            .query_run_connection_ids
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?
+            .get(&(profile_id.clone(), run_token))
+            .map(Arc::clone)
+        else {
+            return Ok(MysqlCancelOutcome::AlreadyFinished);
+        };
+        let connection_id = *slot
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?
+            .as_ref()
+            .ok_or(ExplorerError::InvalidQuery)?;
+        self.cancel_mysql_query_for_resolved_run(
+            &profile_id,
+            run_token,
+            &config,
+            &slot,
+            connection_id,
+        )
+    }
+
+    /// Issues KILL only while `slot` is still the run's registered mapping.
+    /// `slot` remains alive in the caller for the duration of this call, so a
+    /// completing run cannot recycle its identity mid-kill; a removed or
+    /// replaced mapping is reported as already finished.
+    fn cancel_mysql_query_for_resolved_run(
+        &self,
+        profile_id: &str,
+        run_token: u64,
+        config: &ConnectionConfig,
+        slot: &QueryConnectionSlot,
+        connection_id: u64,
+    ) -> Result<MysqlCancelOutcome, ExplorerError> {
+        let still_current = self
+            .query_run_connection_ids
+            .lock()
+            .map_err(|_| ExplorerError::Initialization)?
+            .get(&(profile_id.to_owned(), run_token))
+            .is_some_and(|current| Arc::ptr_eq(current, slot));
+        if !still_current {
+            return Ok(MysqlCancelOutcome::AlreadyFinished);
+        }
+        self.runtime
+            .block_on(my_dbms_connectors::cancel_mysql_query(
+                config,
+                connection_id,
+            ))
+            .map_err(|error| map_query_error(&error))
     }
 
     /// Legacy, per-profile last captured id, kept for existing callers.
@@ -7350,9 +7536,10 @@ mod tests {
         validate_session_id, BrowsePageSize, BufferedUsageEvent, CachedDatabaseCatalog,
         CachedTableCatalog, CellReadInput, CellUpdateInput, ColumnChunk, ColumnDescription,
         ColumnKind, CompletionCacheEntry, CompletionMemo, ConnectionProfileInput, ConnectorError,
-        EngineHealth, EngineHealthError, EngineStatus, ExplorerEngine, ExplorerError,
-        ForeignKeyDescription, PoolMemo, PrimaryKeyValueInput, ProfileAccessMode, ProfileEngine,
-        ProfileTarget, ProfileTlsMode, QueryInput, RecentQuickConnectRecord,
+        ContinuationFetchOutcome, ContinuationStartOutcome, EngineHealth, EngineHealthError,
+        EngineStatus, ExplorerEngine, ExplorerError, ForeignKeyDescription, MysqlCancelOutcome,
+        PoolMemo, PrimaryKeyValueInput, ProfileAccessMode, ProfileEngine, ProfileTarget,
+        ProfileTlsMode, QueryContinuationGuard, QueryInput, RecentQuickConnectRecord,
         RecentVisitedTableRecord, RowDeleteInput, RowDeleteRowInput, SqlCompletionKind,
         SqlCompletionRecord, TableBrowseInput, TableBrowsePreferenceRecord, TableColumnRecord,
         TableFilterInput, TableFilterOperator, TablePageRecord, TableSessionCache, TableSessionKey,
@@ -11341,6 +11528,124 @@ mod tests {
     }
 
     #[test]
+    fn cancel_for_run_never_kills_a_stale_id_after_the_run_completed() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let mysql = engine.save_profile(input("")).expect("mysql profile saves");
+        let (slot, guard) = engine
+            .register_query_run_connection_id(&mysql.id, 41)
+            .expect("register");
+        *slot.lock().expect("slot lock") = Some(100);
+        let config = match engine.profile_target(&mysql.id).expect("target") {
+            ProfileTarget::MySql(config) => config,
+            ProfileTarget::D1 { .. } => panic!("mysql profile expected"),
+        };
+
+        // The caller resolves id 100 for this run, then the run completes and
+        // the guard removes the mapping before the KILL can be sent.
+        assert_eq!(
+            engine
+                .mysql_connection_id_for_run(mysql.id.clone(), 41)
+                .expect("id resolved before completion"),
+            100
+        );
+        drop(guard);
+
+        // The combined call must not send KILL for the recycled connection id.
+        assert_eq!(
+            engine
+                .cancel_mysql_query_for_run(mysql.id.clone(), 41)
+                .expect("no kill is attempted for a finished run"),
+            MysqlCancelOutcome::AlreadyFinished
+        );
+        assert_eq!(
+            engine
+                .cancel_mysql_query_for_resolved_run(&mysql.id, 41, &config, &slot, 100)
+                .expect("re-verification rejects the previously resolved slot"),
+            MysqlCancelOutcome::AlreadyFinished
+        );
+    }
+
+    #[test]
+    fn cancel_for_run_rejects_a_replaced_slot_when_the_id_is_reused() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let mysql = engine.save_profile(input("")).expect("mysql profile saves");
+        let config = match engine.profile_target(&mysql.id).expect("target") {
+            ProfileTarget::MySql(config) => config,
+            ProfileTarget::D1 { .. } => panic!("mysql profile expected"),
+        };
+
+        // Run A resolves id 100. A later run reuses the same token and captures
+        // id 200, so a KILL for the old slot would hit unrelated work.
+        let (slot_a, guard_a) = engine
+            .register_query_run_connection_id(&mysql.id, 41)
+            .expect("run A registers");
+        *slot_a.lock().expect("slot lock") = Some(100);
+        let (slot_b, guard_b) = engine
+            .register_query_run_connection_id(&mysql.id, 41)
+            .expect("run B re-registers");
+        *slot_b.lock().expect("slot lock") = Some(200);
+
+        assert_eq!(
+            engine
+                .cancel_mysql_query_for_resolved_run(&mysql.id, 41, &config, &slot_a, 100)
+                .expect("old slot is no longer the run's mapping"),
+            MysqlCancelOutcome::AlreadyFinished
+        );
+        assert_eq!(
+            engine
+                .mysql_connection_id_for_run(mysql.id.clone(), 41)
+                .expect("the newer run keeps its own id"),
+            200
+        );
+        drop(guard_a);
+        drop(guard_b);
+    }
+
+    #[test]
+    fn cancel_for_run_rejects_d1_and_unknown_tokens() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let mysql = engine.save_profile(input("")).expect("mysql profile saves");
+        let d1 = engine
+            .save_profile(d1_input(Some("shop1")))
+            .expect("d1 profile saves");
+
+        assert!(matches!(
+            engine.cancel_mysql_query_for_run(d1.id, 41),
+            Err(ExplorerError::InvalidQuery)
+        ));
+        assert_eq!(
+            engine
+                .cancel_mysql_query_for_run(mysql.id, 41)
+                .expect("no in-flight run"),
+            MysqlCancelOutcome::AlreadyFinished
+        );
+    }
+
+    #[test]
     fn removing_table_clears_it_across_sessions_but_keeps_other_tables_and_profiles() {
         let mut cache = TableSessionCache::default();
         let orders_tab_a = session_key_parts("tab-a", "p1", "tenant_a", "orders");
@@ -12722,5 +13027,96 @@ mod tests {
                 .map(|(page, next)| (page.as_ref().clone(), next)),
             Some((keyset_page, None))
         );
+    }
+
+    fn continuation_test_page(rows: usize) -> my_dbms_connectors::TablePage {
+        my_dbms_connectors::TablePage {
+            rows: (0..rows)
+                .map(|n| {
+                    vec![my_dbms_connectors::TableCellValue::SignedInteger(
+                        i64::try_from(n).expect("small row index"),
+                    )]
+                })
+                .collect(),
+            columns: vec![ColumnDescription {
+                name: "id".to_owned(),
+                data_type: "bigint".to_owned(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            }],
+            offset: 0,
+            page_size: u32::try_from(rows).expect("small row count"),
+            has_more: false,
+            metrics: my_dbms_connectors::TableLoadMetrics::default(),
+            effective_sort: None,
+        }
+    }
+
+    #[test]
+    fn fetch_query_more_detailed_distinguishes_page_expired_and_unknown() {
+        let (_directory, engine) = open_usage_engine();
+        let outcome =
+            engine
+                .query_continuations
+                .start_detailed(continuation_test_page(5), 2, 0, false);
+        let id = match outcome {
+            ContinuationStartOutcome::Buffered { id, .. } => id,
+            other => panic!("expected a buffered continuation, got {other:?}"),
+        };
+        match engine.fetch_query_more_detailed(id, 0) {
+            ContinuationFetchOutcome::Page(page) => assert_eq!(page.row_count, 2),
+            other => panic!("expected a page, got {other:?}"),
+        }
+
+        // Unknown token is never registered.
+        assert_eq!(
+            engine.fetch_query_more_detailed(id + 10_000, 0),
+            ContinuationFetchOutcome::Unknown
+        );
+        assert!(matches!(
+            engine.fetch_query_more(id + 10_000, 0),
+            Err(ExplorerError::InvalidQuery)
+        ));
+
+        // An idle-swept buffer is reported as expired, still mapping to the
+        // legacy InvalidQuery error for old callers.
+        engine
+            .query_continuations
+            .sweep(std::time::Instant::now(), std::time::Duration::ZERO);
+        assert_eq!(
+            engine.fetch_query_more_detailed(id, 0),
+            ContinuationFetchOutcome::Expired
+        );
+        assert!(matches!(
+            engine.fetch_query_more(id, 0),
+            Err(ExplorerError::InvalidQuery)
+        ));
+    }
+
+    #[test]
+    fn fetch_query_more_detailed_reports_a_sacrificed_live_tab() {
+        let (_directory, engine) = open_usage_engine();
+        let store = &engine.query_continuations;
+        let first = store.start_detailed_with_budget(continuation_test_page(5), 2, 0, false, 1);
+        let first_id = match first {
+            ContinuationStartOutcome::Buffered { id, .. } => id,
+            other => panic!("expected first buffer, got {other:?}"),
+        };
+        let _guard = QueryContinuationGuard::new(Arc::clone(store), first_id);
+
+        let second = store.start_detailed_with_budget(continuation_test_page(5), 2, 0, false, 1);
+        assert!(matches!(
+            second,
+            ContinuationStartOutcome::EvictedLiveTab { .. }
+        ));
+        assert_eq!(
+            engine.fetch_query_more_detailed(first_id, 0),
+            ContinuationFetchOutcome::RerunRequired
+        );
+        assert!(matches!(
+            engine.fetch_query_more(first_id, 0),
+            Err(ExplorerError::InvalidQuery)
+        ));
     }
 }

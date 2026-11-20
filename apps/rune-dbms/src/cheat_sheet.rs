@@ -138,7 +138,8 @@ pub fn view<S: 'static>(
         .child(groups.grow(1.0).min_h(0.0))
         .child(rune::el().w_full().h(1.0).fill(c.border_muted))
         .child(footer)
-        .modal(true, on_dismiss);
+        .modal(true, on_dismiss)
+        .focus_return("cheat-sheet-trigger");
 
     Some(
         col()

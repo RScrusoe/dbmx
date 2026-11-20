@@ -784,13 +784,19 @@ impl query::query_view::QueryConsoleHost for State {
         if let Some(profile) = self.profiles.iter().find(|p| p.id == request.profile_id) {
             self.query_model.controller.set_engine(profile.engine);
         }
+        let generation = request.generation;
         let Some(engine) = self.engine.clone() else {
+            self.query_model
+                .controller
+                .settle_unstarted_explain("The explain plan could not be started.");
             return;
         };
         let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+            self.query_model
+                .controller
+                .settle_unstarted_explain("The explain plan could not be started.");
             return;
         };
-        let generation = request.generation;
         std::thread::spawn(move || {
             let api = query::FfiQueryApi::new(&engine);
             let result = query::execute_explain_request(&api, &request);
@@ -815,13 +821,9 @@ impl query::query_view::QueryConsoleHost for State {
             return;
         };
         std::thread::spawn(move || {
-            let result = (|| {
-                let connection_id =
-                    engine.mysql_connection_id_for_run(profile_id.clone(), generation)?;
-                engine.cancel_mysql_query(profile_id, connection_id)
-            })();
+            let result = engine.cancel_mysql_query_for_run(profile_id.clone(), generation);
             handle.update(move |state, _| {
-                query::query_view::server_cancel_completed(state, generation, result);
+                query::query_view::server_cancel_completed(state, generation, profile_id, result);
             });
         });
     }
@@ -956,9 +958,17 @@ impl settings_view::SettingsHost for State {
     }
     fn dispatch_settings(&mut self, action: settings_view::SettingsAction) {
         let Some(engine) = self.engine.clone() else {
+            match action {
+                settings_view::SettingsAction::Load { .. } => self.settings.fail_load_unavailable(),
+                settings_view::SettingsAction::Save { .. } => {}
+            }
             return;
         };
         let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+            match action {
+                settings_view::SettingsAction::Load { .. } => self.settings.fail_load_unavailable(),
+                settings_view::SettingsAction::Save { .. } => {}
+            }
             return;
         };
         match action {
@@ -1485,9 +1495,13 @@ fn show_sql(s: &mut State) {
 }
 fn show_settings(s: &mut State) {
     s.route = Route::Settings;
-    if !s.settings_loaded && s.engine.is_some() {
-        s.settings_loaded = true;
-        settings_view::request_load(s);
+    if !s.settings_loaded && !s.settings.loading && !s.settings.load_failed {
+        if s.engine.is_some() {
+            s.settings_loaded = true;
+            settings_view::request_load(s);
+        } else {
+            s.settings.fail_load_unavailable();
+        }
     }
 }
 
@@ -3328,16 +3342,29 @@ fn escape_text_input(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> 
     }
 }
 
-fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
-    let modal_open = s.cell_editor.is_some()
-        || s.row_delete_confirmation.is_some()
-        || s.profile_editor.is_some()
-        || s.database_select_open
+/// Every root-level modal/overlay that owns the keyboard. Global chords must
+/// not fire behind one of these or stack a second surface on top of it.
+fn any_overlay_open(s: &State) -> bool {
+    s.cheat_sheet_open
         || s.palette_open
         || s.query_history_open
-        || s.export_open
         || s.compare_open
-        || s.diagnostics.confirmation.is_some();
+        || s.export_open
+        || s.complete_table_export_ui.open
+        || s.cell_editor.is_some()
+        || s.row_delete_confirmation.is_some()
+        || s.row_delete_preview.is_some()
+        || s.profile_editor.is_some()
+        || s.database_select_open
+        || s.database_dropdown_open
+        || s.scratchpad_open
+        || s.scratchpad_ui.clear_confirmation_open
+        || s.overview.data_quality.open
+        || s.diagnostics.confirmation.is_some()
+}
+
+fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    let modal_open = any_overlay_open(s);
     let can_open_sheet = !text_input_owns_focus(s, tx) && !modal_open;
     if cheat_sheet::handle_key(&mut s.cheat_sheet_open, event, can_open_sheet) {
         return true;
@@ -3370,6 +3397,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     if event.mods.shift
+        && !modal_open
         && (event.is_command('d')
             || (event.mods.cmd
                 && matches!(&event.key, rune::Key::Text(key) if key.eq_ignore_ascii_case("d"))))
@@ -3418,7 +3446,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         choose_table(s, table, true);
         return true;
     }
-    if event.is_command('f') && !typing_in_text_input {
+    if event.is_command('f') && !typing_in_text_input && !modal_open {
         match s.route {
             Route::Browse => {
                 s.grid_find_visible = true;
@@ -3455,7 +3483,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         || event.mods.cmd
             && event.mods.shift
             && matches!(&event.key, rune::Key::Text(key) if key.eq_ignore_ascii_case("y"));
-    if scratchpad_shortcut {
+    if scratchpad_shortcut && !modal_open {
         s.scratchpad_open = !s.scratchpad_open;
         return true;
     }
@@ -3504,6 +3532,10 @@ fn escape_state(state: &State, focused: Option<&str>) -> escape_routing::State {
 fn route_escape(state: &mut State, focused: Option<&str>) -> bool {
     use escape_routing::Action;
 
+    if state.overview.data_quality.open {
+        overview::data_quality::close(state);
+        return true;
+    }
     if state.compare_open {
         overview::cross_tenant_compare::close(state);
         return true;
@@ -4304,6 +4336,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         root
     };
+    let root = if s.overview.data_quality.open {
+        root.child(overview::data_quality_view::view(s, &kit).absolute(0.0, 0.0))
+    } else {
+        root
+    };
     let root = if let Some(toasts) = toast_host::view(s, &kit, cx.is_reduced_motion()) {
         root.child(toasts)
     } else {
@@ -5095,6 +5132,11 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 k.c.border_muted,
             )
             .transition(Transition::scale(0.97).combined(Transition::opacity()))
+            .focus_return(if s.route == Route::Sql {
+                "query-grid"
+            } else {
+                "browse-grid"
+            })
             .modal(true, dismiss_cell_editor_modal);
         overlays.push(
             rune::el()
@@ -5126,6 +5168,11 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .fill(k.c.layer_01)
             .shadow(18.0, 36.0, k.c.scrim.alpha(0.45))
             .transition(Transition::scale(0.97).combined(Transition::opacity()))
+            .focus_return(if s.route == Route::Sql {
+                "query-grid"
+            } else {
+                "browse-grid"
+            })
             .modal(true, dismiss_row_delete_modal);
         overlays.push(
             rune::el()
@@ -5331,6 +5378,11 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                                 .wrap_anywhere()
                         }))
                         .child(close)
+                        .focus_return(if s.route == Route::Sql {
+                            "query-export-open"
+                        } else {
+                            "browse-export-open"
+                        })
                         .modal(true, |state: &mut State| state.export_open = false),
                 ),
         );
@@ -9616,6 +9668,80 @@ mod tests {
             .find(|element| element.key.as_deref() == Some("browse-stop-loading"))
             .expect("stop control is mounted");
         assert_eq!(stop.help.as_deref(), Some("Stop loading this page"));
+    }
+
+    #[test]
+    fn explain_dispatch_without_an_engine_does_not_leave_running_latched() {
+        let mut state = State::default();
+        let context = query::QueryContext {
+            profile_id: "profile-1".into(),
+            database: "tenant".into(),
+            access_mode: ProfileAccessMode::ReadOnly,
+        };
+        let request =
+            match state
+                .query_model
+                .controller
+                .prepare_explain(&context, "SELECT 1".into(), false)
+            {
+                query::PrepareExplain::Dispatch(request) => request,
+                other => panic!("unexpected: {other:?}"),
+            };
+        assert!(state.query_model.controller.explain_running());
+        assert!(state.engine.is_none());
+
+        state.dispatch_explain(request);
+        assert!(!state.query_model.controller.explain_running());
+        assert!(state.query_model.controller.explain_error().is_some());
+    }
+
+    #[test]
+    fn settings_without_an_engine_show_a_retry_state_instead_of_a_spinner() {
+        let mut state = State::default();
+        assert!(state.engine.is_none());
+        show_settings(&mut state);
+        assert_eq!(state.route, Route::Settings);
+        assert!(!state.settings.loading);
+        assert!(state.settings.load_failed);
+        assert!(state.settings.message.contains("Retry"));
+
+        let retry = state.settings.begin_load();
+        assert!(state.settings.loading);
+        assert!(!state.settings.load_failed);
+        assert!(matches!(retry, settings_view::SettingsAction::Load { .. }));
+    }
+
+    #[test]
+    fn global_chords_do_not_fire_behind_root_overlays() {
+        let mut state = State::default();
+        state.palette_open = true;
+        let mut tx = Tx::default();
+        let event = rune::KeyEvent {
+            key: Key::Command('k'),
+            mods: rune::Mods::default(),
+        };
+        assert!(!copy_shortcut(&mut state, &event, &mut tx));
+        assert!(
+            state.palette_open,
+            "the open palette is not stacked or toggled"
+        );
+
+        state.palette_open = false;
+        assert!(copy_shortcut(&mut state, &event, &mut tx));
+        assert!(state.palette_open);
+
+        state.palette_open = false;
+        state.cheat_sheet_open = true;
+        let diagnostics_event = rune::KeyEvent {
+            key: Key::Text('d'.into()),
+            mods: rune::Mods {
+                cmd: true,
+                shift: true,
+                ..Default::default()
+            },
+        };
+        assert!(!copy_shortcut(&mut state, &diagnostics_event, &mut tx));
+        assert!(state.cheat_sheet_open);
     }
 
     #[test]

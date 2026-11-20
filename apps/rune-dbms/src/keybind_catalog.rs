@@ -168,6 +168,20 @@ pub static CATALOG: &[Keybind] = &[
         probe: "fn toast_focus_chord",
     },
     Keybind {
+        action: "Cycle focused toasts",
+        chords: &[
+            Chord::plain("tab"),
+            Chord {
+                shift: true,
+                ..Chord::plain("tab")
+            },
+        ],
+        route: Route::Global,
+        detail: "Move between focused toasts; Escape releases focus back to the app.",
+        source: "toast_host.rs",
+        probe: "rune::Key::Tab => state.toasts.cycle(!event.mods.shift)",
+    },
+    Keybind {
         action: "Command palette",
         chords: &[Chord::cmd("k")],
         route: Route::Global,
@@ -345,6 +359,22 @@ pub static CATALOG: &[Keybind] = &[
         source: "query_view.rs",
         probe: "QueryConsoleState::Running",
     },
+    Keybind {
+        action: "Save snippet name",
+        chords: &[Chord::plain("enter")],
+        route: Route::SqlConsole,
+        detail: "Commit the name in the save-as-snippet prompt.",
+        source: "query_view.rs",
+        probe: "commit_save_snippet(host)",
+    },
+    Keybind {
+        action: "Cancel snippet naming",
+        chords: &[Chord::plain("escape")],
+        route: Route::SqlConsole,
+        detail: "Back out of the save-as-snippet prompt without saving.",
+        source: "query_view.rs",
+        probe: "cancel_save_snippet(host)",
+    },
     // Command palette
     Keybind {
         action: "Navigate results",
@@ -412,6 +442,30 @@ pub static CATALOG: &[Keybind] = &[
         probe: "rune::Key::Escape",
     },
     Keybind {
+        action: "Close comparison",
+        chords: &[Chord::plain("escape")],
+        route: Route::Modals,
+        detail: "Dismiss the cross-database comparison sheet.",
+        source: "cross_tenant_compare_view.rs",
+        probe: "matches!(event.key, rune::Key::Escape)",
+    },
+    Keybind {
+        action: "Close cell inspector",
+        chords: &[Chord::plain("escape")],
+        route: Route::Modals,
+        detail: "Dismiss the full-value cell editor without saving.",
+        source: "escape_routing.rs",
+        probe: "Action::DismissCellInspector",
+    },
+    Keybind {
+        action: "Insert newline in cell editor",
+        chords: &[Chord::plain("enter")],
+        route: Route::Modals,
+        detail: "Add a line break in the full-value editor instead of submitting it.",
+        source: "cell_editor_view.rs",
+        probe: "insert_newline(host.cell_editor_mut())",
+    },
+    Keybind {
         action: "Database chooser",
         chords: &[
             Chord::plain("up"),
@@ -467,6 +521,9 @@ mod tests {
             "start_view.rs" => include_str!("start_view.rs"),
             "escape_routing.rs" => include_str!("escape_routing.rs"),
             "cheat_sheet.rs" => include_str!("cheat_sheet.rs"),
+            "cross_tenant_compare_view.rs" => include_str!("cross_tenant_compare_view.rs"),
+            "toast_host.rs" => include_str!("toast_host.rs"),
+            "cell_editor_view.rs" => include_str!("cell_editor_view.rs"),
             other => panic!("catalog references unknown source file: {other}"),
         }
     }
@@ -489,6 +546,10 @@ mod tests {
             "Format SQL",
             "Select result",
             "Dismiss topmost layer",
+            "Cycle focused toasts",
+            "Save snippet name",
+            "Close comparison",
+            "Close cell inspector",
         ] {
             assert!(actions.contains(&expected), "catalog missing {expected}");
         }
@@ -530,6 +591,35 @@ mod tests {
                 "drift: {}: no longer contains {:?} for {:?}",
                 entry.source,
                 entry.probe,
+                entry.action
+            );
+        }
+    }
+
+    #[test]
+    fn every_route_has_at_least_one_documented_shortcut() {
+        for route in [
+            Route::Global,
+            Route::TableBrowse,
+            Route::SqlConsole,
+            Route::Palette,
+            Route::Modals,
+        ] {
+            assert!(
+                all().iter().any(|entry| entry.route == route),
+                "route {} has no catalog entry",
+                route.key()
+            );
+        }
+    }
+
+    #[test]
+    fn every_catalog_action_is_unique() {
+        let mut actions = std::collections::HashSet::new();
+        for entry in all() {
+            assert!(
+                actions.insert(entry.action),
+                "duplicate catalog action: {}",
                 entry.action
             );
         }

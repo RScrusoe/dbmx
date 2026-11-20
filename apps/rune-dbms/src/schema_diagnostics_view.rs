@@ -3,7 +3,7 @@
 //! Findings are grouped by severity and every suggested fix is copy-only text:
 //! this view has no execution path and no durable state.
 
-use crate::overview::schema_diagnostics::{suggestion_text, ScanState};
+use crate::overview::schema_diagnostics::{scan_unavailable_message, suggestion_text, ScanState};
 use crate::*;
 use my_dbms_ffi::{SchemaFindingRecord, SchemaFindingSeverity};
 use rune::{col, row, text, El, TextStyle};
@@ -45,8 +45,30 @@ pub(crate) fn view(scan: &ScanState, k: &rune_kit::Kit) -> El {
                 .color(k.c.text_muted),
         );
     }
+    if scan.unavailable {
+        return body
+            .child(
+                text(scan_unavailable_message())
+                    .font(k.ty.small)
+                    .color(k.c.warning.fg)
+                    .w_full()
+                    .wrap_anywhere()
+                    .key("schema-scan-unavailable-banner"),
+            )
+            .child(
+                text("Use Scan schema again after the connection is ready.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap_anywhere(),
+            );
+    }
     if let Some(error) = &scan.error {
-        return body.child(text(error).color(k.c.danger.fg).wrap_anywhere());
+        return body.child(
+            text(error)
+                .color(k.c.danger.fg)
+                .wrap_anywhere()
+                .key("schema-scan-error-banner"),
+        );
     }
     let Some(data) = &scan.data else {
         return body.child(text(IDLE_TEXT).font(k.ty.small).color(k.c.text_muted));

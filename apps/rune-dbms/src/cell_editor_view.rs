@@ -907,11 +907,63 @@ pub fn guard_input_from_model(
     Some((target, input, model.loaded_value.clone()))
 }
 
+/// Redacted, action-specific failure of a guarded cell write. The underlying
+/// `ExplorerError` is collapsed here so no SQL, identifier, endpoint,
+/// credential, or server text can reach the user-facing message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GuardedWriteError {
+    Permission,
+    Connection,
+    Timeout,
+    Persistence,
+    Other,
+}
+
+impl GuardedWriteError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Permission => {
+                "Editing is blocked by this connection's access mode. Check the connection and retry."
+            }
+            Self::Connection => "The database connection is unavailable. Reconnect and retry.",
+            Self::Timeout => {
+                "The write timed out. Refresh the table to check whether it saved, then retry."
+            }
+            Self::Persistence => "Local application state could not be read. Retry the write.",
+            Self::Other => "The cell could not be saved. Refresh the table and try again.",
+        }
+    }
+}
+
+/// Maps one stable engine error to its redacted write-failure copy. The match
+/// is exhaustive so a new `ExplorerError` variant cannot silently fall back to
+/// the misleading generic "refresh the table" text.
+pub fn map_guarded_write_error(error: my_dbms_ffi::ExplorerError) -> GuardedWriteError {
+    use my_dbms_ffi::ExplorerError;
+    match error {
+        ExplorerError::ReadOnly
+        | ExplorerError::InvalidQuery
+        | ExplorerError::InvalidCellUpdate
+        | ExplorerError::InvalidRowDelete => GuardedWriteError::Permission,
+        ExplorerError::Connection
+        | ExplorerError::ProfileNotFound
+        | ExplorerError::Initialization
+        | ExplorerError::InvalidProfile => GuardedWriteError::Connection,
+        ExplorerError::OperationTimedOut | ExplorerError::InvalidConnectionTimeout => {
+            GuardedWriteError::Timeout
+        }
+        ExplorerError::Persistence => GuardedWriteError::Persistence,
+        ExplorerError::Explorer | ExplorerError::QueryDecode | ExplorerError::RowCountMismatch => {
+            GuardedWriteError::Other
+        }
+    }
+}
+
 /// Accept a completed guarded write on the Rune thread. Nothing is written
 /// until this outcome is known, and a conflict only presents the comparison.
 pub fn guarded_update_completed<H: CellEditorHost>(
     host: &mut H,
-    outcome: Result<GuardedCellWriteOutcome, CellEditorError>,
+    outcome: Result<GuardedCellWriteOutcome, GuardedWriteError>,
 ) {
     let model = host.cell_editor_mut();
     match outcome {
@@ -954,7 +1006,8 @@ pub fn guarded_update_completed<H: CellEditorHost>(
         }
         Err(error) => {
             model.saving = false;
-            set_error(model, error);
+            model.message = error.message().into();
+            model.error = Some(error.message().into());
         }
     }
 }
@@ -3562,5 +3615,76 @@ mod tests {
             "Optimistic checking is unavailable for this connection; nothing was written."
         );
         assert_eq!(host.overwrites, 0);
+    }
+
+    #[test]
+    fn guarded_write_errors_map_to_distinct_redacted_messages() {
+        use my_dbms_ffi::ExplorerError;
+        let cases = [
+            (ExplorerError::ReadOnly, GuardedWriteError::Permission),
+            (ExplorerError::InvalidQuery, GuardedWriteError::Permission),
+            (ExplorerError::Connection, GuardedWriteError::Connection),
+            (
+                ExplorerError::ProfileNotFound,
+                GuardedWriteError::Connection,
+            ),
+            (ExplorerError::OperationTimedOut, GuardedWriteError::Timeout),
+            (ExplorerError::Persistence, GuardedWriteError::Persistence),
+            (ExplorerError::Explorer, GuardedWriteError::Other),
+        ];
+        let mut categories = Vec::new();
+        for (error, expected) in cases {
+            let mapped = map_guarded_write_error(error);
+            assert_eq!(mapped, expected);
+            if !categories.contains(&mapped) {
+                categories.push(mapped);
+            }
+        }
+        assert_eq!(categories.len(), 5, "every failure category is reachable");
+        let mut messages = std::collections::HashSet::new();
+        for category in categories {
+            let message = category.message();
+            assert!(
+                messages.insert(message),
+                "each failure category has distinct copy"
+            );
+            for leak in ["SELECT", "UPDATE", "password", "secret", "host="] {
+                assert!(!message.contains(leak), "copy leaked {leak}: {message}");
+            }
+        }
+        assert_eq!(
+            GuardedWriteError::Other.message(),
+            CellEditorError::ApiFailure.message(),
+            "the generic case keeps the existing refresh-the-table copy"
+        );
+    }
+
+    #[test]
+    fn guarded_write_failure_sets_action_specific_message_and_keeps_editor_open() {
+        for error in [
+            GuardedWriteError::Permission,
+            GuardedWriteError::Connection,
+            GuardedWriteError::Timeout,
+            GuardedWriteError::Persistence,
+        ] {
+            let mut host = ConflictHost {
+                model: CellEditorModel::new(
+                    Some(target(ProfileAccessMode::ReadWrite)),
+                    CellValue::Text("loaded".into()),
+                    false,
+                    false,
+                ),
+                overwrites: 0,
+                reloads: 0,
+            };
+            host.model.saving = true;
+            guarded_update_completed(&mut host, Err(error));
+            assert!(!host.model.saving);
+            assert!(!host.model.closed);
+            assert!(host.model.conflict.is_none());
+            assert!(host.model.confirmation.is_none());
+            assert_eq!(host.model.error.as_deref(), Some(error.message()));
+            assert_eq!(host.model.message, error.message());
+        }
     }
 }

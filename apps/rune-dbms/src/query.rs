@@ -4,14 +4,14 @@
 
 use crate::query_statement::{self, SqlStatement};
 use my_dbms_ffi::{
-    ExplainPlan, ExplorerEngine, ExplorerError, ProfileAccessMode, ProfileEngine,
-    QueryContinuationGuard, QueryContinuationStart, QueryInput, SqlCompletionRecord,
-    TablePageRecord,
+    ContinuationFetchOutcome, ExplainPlan, ExplorerEngine, ExplorerError, ProfileAccessMode,
+    ProfileEngine, QueryContinuationGuard, QueryContinuationStart, QueryContinuationStartOutcome,
+    QueryInput, SqlCompletionRecord, TablePageRecord,
 };
 use std::{
     collections::HashSet,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc,
     },
 };
@@ -56,18 +56,62 @@ pub struct QueryContext {
     pub access_mode: ProfileAccessMode,
 }
 
+/// Why a continuation page could not be produced. Distinct copy is required
+/// because an expired buffer, an unknown token and a sacrificed live tab are
+/// different user situations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContinuationFailure {
+    Expired,
+    Unknown,
+    RerunRequired,
+}
+
+impl ContinuationFailure {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Expired => "Result expired — rerun the query",
+            Self::Unknown => "Continuation token is no longer valid — rerun the query",
+            Self::RerunRequired => "A live tab's buffer was evicted — rerun to continue",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
-pub struct QueryExecutionToken(Arc<AtomicBool>);
+pub struct QueryExecutionToken {
+    cancelled: Arc<AtomicBool>,
+    continuation_failure: Arc<AtomicU8>,
+}
 
 impl QueryExecutionToken {
     fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            continuation_failure: Arc::new(AtomicU8::new(0)),
+        }
     }
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
     }
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire)
+    }
+    /// Set by the worker when a continuation page cannot be produced, so the
+    /// app thread can show accurate copy without changing the FFI error type.
+    pub fn set_continuation_failure(&self, failure: ContinuationFailure) {
+        let code = match failure {
+            ContinuationFailure::Expired => 1,
+            ContinuationFailure::Unknown => 2,
+            ContinuationFailure::RerunRequired => 3,
+        };
+        self.continuation_failure.store(code, Ordering::Release);
+    }
+    pub fn continuation_failure(&self) -> Option<ContinuationFailure> {
+        match self.continuation_failure.load(Ordering::Acquire) {
+            1 => Some(ContinuationFailure::Expired),
+            2 => Some(ContinuationFailure::Unknown),
+            3 => Some(ContinuationFailure::RerunRequired),
+            _ => None,
+        }
     }
 }
 
@@ -102,6 +146,8 @@ pub struct QueryRunResult {
     /// Present only on the first page of a buffered result. Dropping the last
     /// clone releases the Rust continuation (rerun, cancel, or teardown).
     pub continuation_guard: Option<QueryContinuationGuard>,
+    /// Non-fatal notice from the engine, e.g. a live tab's buffer was evicted.
+    pub rerun_notice: Option<String>,
 }
 
 /// One "Explain" request. It carries the generation of the plan so a rerun can
@@ -222,6 +268,36 @@ pub trait QueryApi: Send + Sync {
         self.execute_query_continuation(profile_id, database, input)
     }
 
+    /// Typed first-page outcome. Defaults to the legacy start shape so fakes
+    /// and tests keep working without implementing the detailed API.
+    fn execute_query_continuation_detailed(
+        &self,
+        profile_id: String,
+        database: String,
+        input: QueryInput,
+    ) -> Result<QueryContinuationStartOutcome, ExplorerError> {
+        let start = self.execute_query_continuation(profile_id, database, input)?;
+        Ok(match start.guard {
+            Some(guard) => QueryContinuationStartOutcome::Started {
+                page: start.page,
+                guard,
+            },
+            None => QueryContinuationStartOutcome::SinglePage { page: start.page },
+        })
+    }
+
+    /// Typed, run-token-tracked first page. Defaults to the untyped detailed
+    /// boundary so existing fakes stay unchanged.
+    fn execute_query_continuation_detailed_with_run_token(
+        &self,
+        profile_id: String,
+        database: String,
+        input: QueryInput,
+        _run_token: u64,
+    ) -> Result<QueryContinuationStartOutcome, ExplorerError> {
+        self.execute_query_continuation_detailed(profile_id, database, input)
+    }
+
     /// Rust-only continuation page request. Unsupported by default.
     fn fetch_query_more(
         &self,
@@ -229,6 +305,19 @@ pub trait QueryApi: Send + Sync {
         _loaded_rows: u64,
     ) -> Result<TablePageRecord, ExplorerError> {
         Err(ExplorerError::InvalidQuery)
+    }
+
+    /// Typed continuation page request. Defaults to mapping the legacy result
+    /// onto `Page`/`Expired` so existing fakes stay unchanged.
+    fn fetch_query_more_detailed(
+        &self,
+        continuation_id: u64,
+        loaded_rows: u64,
+    ) -> ContinuationFetchOutcome {
+        match self.fetch_query_more(continuation_id, loaded_rows) {
+            Ok(page) => ContinuationFetchOutcome::Page(page),
+            Err(_) => ContinuationFetchOutcome::Expired,
+        }
     }
 
     /// Rust-only EXPLAIN entry point. Defaults to unsupported so existing API
@@ -283,12 +372,41 @@ impl QueryApi for FfiQueryApi<'_> {
         self.engine
             .execute_query_continuation_with_run_token(profile_id, database, input, run_token)
     }
+    fn execute_query_continuation_detailed(
+        &self,
+        profile_id: String,
+        database: String,
+        input: QueryInput,
+    ) -> Result<QueryContinuationStartOutcome, ExplorerError> {
+        self.engine
+            .execute_query_continuation_detailed(profile_id, database, input)
+    }
+    fn execute_query_continuation_detailed_with_run_token(
+        &self,
+        profile_id: String,
+        database: String,
+        input: QueryInput,
+        run_token: u64,
+    ) -> Result<QueryContinuationStartOutcome, ExplorerError> {
+        self.engine
+            .execute_query_continuation_detailed_with_run_token(
+                profile_id, database, input, run_token,
+            )
+    }
     fn fetch_query_more(
         &self,
         continuation_id: u64,
         loaded_rows: u64,
     ) -> Result<TablePageRecord, ExplorerError> {
         self.engine.fetch_query_more(continuation_id, loaded_rows)
+    }
+    fn fetch_query_more_detailed(
+        &self,
+        continuation_id: u64,
+        loaded_rows: u64,
+    ) -> ContinuationFetchOutcome {
+        self.engine
+            .fetch_query_more_detailed(continuation_id, loaded_rows)
     }
     fn execute_explain(
         &self,
@@ -456,6 +574,13 @@ impl QueryConsoleController {
     }
     pub fn explain_running(&self) -> bool {
         self.explain_running
+    }
+    /// Settle an Explain that the host could not dispatch, so its running flag
+    /// cannot stay latched. The generation and token stay intact so an explicit
+    /// completion can still deliver the engine-specific error copy.
+    pub fn settle_unstarted_explain(&mut self, message: impl Into<String>) {
+        self.explain_running = false;
+        self.explain_error = Some(message.into());
     }
     pub fn explain_error(&self) -> Option<&str> {
         self.explain_error.as_deref()
@@ -699,22 +824,37 @@ pub fn execute_request(
         if request.token.is_cancelled() {
             return Ok(None);
         }
-        let page = api.fetch_query_more(fetch.continuation_id, fetch.loaded_rows)?;
+        let outcome = api.fetch_query_more_detailed(fetch.continuation_id, fetch.loaded_rows);
+        let page = match outcome {
+            ContinuationFetchOutcome::Page(page) => page,
+            other => {
+                let failure = match other {
+                    ContinuationFetchOutcome::Expired => ContinuationFailure::Expired,
+                    ContinuationFetchOutcome::Unknown => ContinuationFailure::Unknown,
+                    ContinuationFetchOutcome::RerunRequired => ContinuationFailure::RerunRequired,
+                    ContinuationFetchOutcome::Page(_) => unreachable!(),
+                };
+                request.token.set_continuation_failure(failure);
+                return Err(ExplorerError::InvalidQuery);
+            }
+        };
         return Ok(Some(QueryRunResult {
             page,
             statements_completed: fetch.statements_completed,
             continuation_guard: None,
+            rerun_notice: None,
         }));
     }
 
     let mut page = None;
     let mut count = 0;
     let mut continuation_guard = None;
+    let mut rerun_notice = None;
     for sql in &request.statements {
         if request.token.is_cancelled() {
             return Ok(None);
         }
-        let start = api.execute_query_continuation_with_run_token(
+        let outcome = api.execute_query_continuation_detailed_with_run_token(
             request.profile_id.clone(),
             request.database.clone(),
             QueryInput {
@@ -723,11 +863,23 @@ pub fn execute_request(
             },
             request.generation,
         )?;
-        if let Some(guard) = start.guard {
-            continuation_guard = Some(guard);
-        }
+        let (started_page, guard) = match outcome {
+            QueryContinuationStartOutcome::Started { page, guard } => (page, Some(guard)),
+            QueryContinuationStartOutcome::EvictedLiveTab {
+                page,
+                guard,
+                evicted_id,
+            } => {
+                rerun_notice = Some(format!(
+                    "A live tab's buffer was evicted (id {evicted_id}) — rerun to continue"
+                ));
+                (page, Some(guard))
+            }
+            QueryContinuationStartOutcome::SinglePage { page } => (page, None),
+        };
+        continuation_guard = guard;
         count += 1;
-        page = Some(start.page);
+        page = Some(started_page);
     }
     if request.token.is_cancelled() {
         return Ok(None);
@@ -737,6 +889,7 @@ pub fn execute_request(
         page,
         statements_completed: count,
         continuation_guard,
+        rerun_notice,
     }))
 }
 
@@ -1020,6 +1173,132 @@ mod tests {
     }
 
     #[test]
+    fn continuation_fetch_outcomes_carry_distinct_failure_reasons() {
+        for (outcome, expected) in [
+            (
+                ContinuationFetchOutcome::Expired,
+                ContinuationFailure::Expired,
+            ),
+            (
+                ContinuationFetchOutcome::Unknown,
+                ContinuationFailure::Unknown,
+            ),
+            (
+                ContinuationFetchOutcome::RerunRequired,
+                ContinuationFailure::RerunRequired,
+            ),
+        ] {
+            struct Fake {
+                outcome: std::sync::Mutex<Option<ContinuationFetchOutcome>>,
+            }
+            impl QueryApi for Fake {
+                fn execute_query(
+                    &self,
+                    _: String,
+                    _: String,
+                    _: QueryInput,
+                ) -> Result<TablePageRecord, ExplorerError> {
+                    unreachable!()
+                }
+                fn complete_sql(
+                    &self,
+                    _: String,
+                    _: String,
+                    _: String,
+                    _: u64,
+                    _: Option<String>,
+                ) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
+                    Ok(vec![])
+                }
+                fn fetch_query_more_detailed(&self, _: u64, _: u64) -> ContinuationFetchOutcome {
+                    self.outcome.lock().unwrap().take().unwrap()
+                }
+            }
+            let request = QueryExecutionRequest {
+                generation: 1,
+                profile_id: "p".into(),
+                database: "d".into(),
+                statements: Vec::new(),
+                row_limit: 0,
+                token: QueryExecutionToken::new(),
+                continuation: Some(QueryContinuationFetch {
+                    continuation_id: 7,
+                    loaded_rows: 25,
+                    statements_completed: 1,
+                }),
+            };
+            let api = Fake {
+                outcome: std::sync::Mutex::new(Some(outcome)),
+            };
+            assert!(execute_request(&api, &request).is_err());
+            assert_eq!(request.token.continuation_failure(), Some(expected));
+            assert!(!expected.message().is_empty());
+            assert_ne!(
+                ContinuationFailure::Expired.message(),
+                ContinuationFailure::Unknown.message()
+            );
+        }
+    }
+
+    #[test]
+    fn detailed_start_surfaces_an_evicted_live_tab_as_a_rerun_notice() {
+        struct Fake {
+            outcome: std::sync::Mutex<Option<QueryContinuationStartOutcome>>,
+        }
+        impl QueryApi for Fake {
+            fn execute_query(
+                &self,
+                _: String,
+                _: String,
+                _: QueryInput,
+            ) -> Result<TablePageRecord, ExplorerError> {
+                unreachable!()
+            }
+            fn complete_sql(
+                &self,
+                _: String,
+                _: String,
+                _: String,
+                _: u64,
+                _: Option<String>,
+            ) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
+                Ok(vec![])
+            }
+            fn execute_query_continuation_detailed_with_run_token(
+                &self,
+                _: String,
+                _: String,
+                _: QueryInput,
+                _: u64,
+            ) -> Result<QueryContinuationStartOutcome, ExplorerError> {
+                Ok(self.outcome.lock().unwrap().take().unwrap())
+            }
+        }
+        let store = Arc::new(my_dbms_ffi::QueryContinuationStore::new());
+        let api = Fake {
+            outcome: std::sync::Mutex::new(Some(QueryContinuationStartOutcome::EvictedLiveTab {
+                page: bounded_page(25, true),
+                guard: store.guard(11),
+                evicted_id: 9,
+            })),
+        };
+        let request = QueryExecutionRequest {
+            generation: 1,
+            profile_id: "p".into(),
+            database: "d".into(),
+            statements: vec!["SELECT 1".into()],
+            row_limit: 25,
+            token: QueryExecutionToken::new(),
+            continuation: None,
+        };
+        let result = execute_request(&api, &request).unwrap().unwrap();
+        assert!(result
+            .rerun_notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains('9')));
+    }
+
+    #[test]
     fn d1_connection_failure_names_cloudflare_d1_and_wrangler() {
         let message = safe_error_message(ExplorerError::Connection, ProfileEngine::D1);
         assert!(message.contains("Cloudflare D1"), "{message}");
@@ -1159,6 +1438,7 @@ mod tests {
                 page: bounded_page(50, false),
                 statements_completed: 1,
                 continuation_guard: None,
+                rerun_notice: None,
             })
         ));
     }

@@ -102,7 +102,7 @@ fn dispatch_guarded(s: &mut State, overwrite: bool) {
                 loaded,
                 overwrite,
             )
-            .map_err(|_| CellEditorError::ApiFailure);
+            .map_err(map_guarded_write_error);
         handle.update(move |s, _| {
             if s.cell_editor_session == session && s.cell_editor.is_some() {
                 guarded_update_completed(s, outcome);

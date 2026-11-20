@@ -56,12 +56,13 @@ pub enum Action {
     NewTab,
     ClearFilters,
     ExportTable,
+    ProfileColumnData,
     OpenSettings,
     OpenDiagnostics,
 }
 
 impl Action {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::BrowseTable,
         Self::RecentTables,
         Self::ChangeDatabase,
@@ -73,6 +74,7 @@ impl Action {
         Self::NewTab,
         Self::ClearFilters,
         Self::ExportTable,
+        Self::ProfileColumnData,
         Self::OpenSettings,
         Self::OpenDiagnostics,
     ];
@@ -90,6 +92,7 @@ impl Action {
             Self::NewTab => "New tab",
             Self::ClearFilters => "Clear filters",
             Self::ExportTable => "Export full table…",
+            Self::ProfileColumnData => "Profile column data…",
             Self::OpenSettings => "Open Settings",
             Self::OpenDiagnostics => "Open Diagnostics",
         }
@@ -108,6 +111,9 @@ impl Action {
             Self::NewTab => "Open an empty tab",
             Self::ClearFilters => "Remove all filter rows from this table",
             Self::ExportTable => "Save every row of this table to a file",
+            Self::ProfileColumnData => {
+                "Profile a column of the current table over a bounded MySQL sample"
+            }
             Self::OpenSettings => "Show application settings",
             Self::OpenDiagnostics => "Inspect SQL, latency, cache, and connection activity",
         }
@@ -126,6 +132,7 @@ impl Action {
             Self::NewTab => "newTab",
             Self::ClearFilters => "clearFilters",
             Self::ExportTable => "exportTable",
+            Self::ProfileColumnData => "profileColumnData",
             Self::OpenSettings => "openSettings",
             Self::OpenDiagnostics => "openDiagnostics",
         }
@@ -706,8 +713,12 @@ mod tests {
         a.id = "same-id".into();
         let r = Model.rank(&[a, b], "prod");
         assert_eq!(r.items.len(), 2);
-        assert_eq!(Action::ALL.len(), 13);
+        assert_eq!(Action::ALL.len(), 14);
         assert_eq!(Item::action(Action::RefreshPage).id, "action:refreshPage");
+        assert_eq!(
+            Item::action(Action::ProfileColumnData).id,
+            "action:profileColumnData"
+        );
         let db = Database {
             profile_id: "p".into(),
             name: "tenant".into(),

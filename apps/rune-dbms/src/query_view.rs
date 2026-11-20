@@ -31,6 +31,7 @@ use rune::{col, el, row, text, Cx, El, Icon, Key, ScrollSpec, TextEdit, TextStyl
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,6 +45,9 @@ mod sql_highlighter;
 
 const ROW_LIMITS: [u32; 5] = [25, 50, 100, 200, MAX_QUERY_ROWS];
 const IDLE_PROMPT: &str = "Write a query and press Command-Return";
+/// How long Stop keeps the server-side action available for the run it just
+/// handed off, while the database call may still be in flight.
+const SERVER_STOP_GRACE: Duration = Duration::from_secs(3);
 
 /// SQL results are a read-only snapshot: a header action may reorder the
 /// installed page in memory or clear that order, but must never re-run SQL to
@@ -159,9 +163,16 @@ pub struct QueryConsoleModel {
     /// True while a "Load more" page request is in flight. Keeps the action
     /// disabled and distinguishes its result from a fresh run's completion.
     pub load_more_in_flight: bool,
-    /// Set when the server refuses a stop request (missing privilege or an
-    /// invalid target). Hides the action until a new run resets it.
-    pub server_cancel_unavailable: bool,
+    /// Set when a continuation page fails for any non-Page reason. Load more
+    /// stays disabled until a fresh run replaces the result.
+    pub load_more_unavailable: bool,
+    /// Profiles whose server-stop was refused. Scoped per profile so a refusal
+    /// on one connection never hides the action on another.
+    pub server_cancel_unavailable: HashSet<String>,
+    /// Generation handed to the engine by Stop before local cancel bumps it.
+    pub server_cancel_fence_generation: Option<u64>,
+    /// Short window after Stop while the server-stop action remains available.
+    pub server_cancel_grace_until: Option<Duration>,
     pub active_token: Option<QueryExecutionToken>,
     pub completion: CompletionState,
     /// Monotonic instant the last run was dispatched. Consumed once when that
@@ -191,7 +202,10 @@ impl Default for QueryConsoleModel {
             result_rows: 0,
             has_more: false,
             load_more_in_flight: false,
-            server_cancel_unavailable: false,
+            load_more_unavailable: false,
+            server_cancel_unavailable: HashSet::new(),
+            server_cancel_fence_generation: None,
+            server_cancel_grace_until: None,
             active_token: None,
             completion: CompletionState::default(),
             run_started_at: None,
@@ -284,6 +298,14 @@ pub fn query_completed<H: QueryConsoleHost>(
     result: Result<QueryRunResult, my_dbms_ffi::ExplorerError>,
 ) {
     let was_load_more = host.query_model().load_more_in_flight;
+    let continuation_failure = if was_load_more {
+        host.query_model()
+            .active_token
+            .as_ref()
+            .and_then(|token| token.continuation_failure())
+    } else {
+        None
+    };
     host.query_model_mut().load_more_in_flight = false;
     let (controller_result, completed) = match result {
         Ok(value) => (Ok(value.clone()), Some(value)),
@@ -291,10 +313,15 @@ pub fn query_completed<H: QueryConsoleHost>(
     };
     if was_load_more && completed.is_none() {
         // A failed page request must not mark the successful run as failed or
-        // discard the page already installed in the grid.
+        // discard the page already installed in the grid. Every non-Page
+        // outcome also disables Load more until the user reruns.
+        let message = continuation_failure
+            .map(crate::query::ContinuationFailure::message)
+            .unwrap_or("Could not load more rows.");
         let model = host.query_model_mut();
-        model.error = Some("Could not load more rows.".into());
-        model.message = "Could not load more rows.".into();
+        model.load_more_unavailable = true;
+        model.error = Some(message.to_owned());
+        model.message = message.to_owned();
         return;
     }
     let accepted = host
@@ -347,6 +374,10 @@ pub fn query_completed<H: QueryConsoleHost>(
                 &result.page,
             );
             model.error = None;
+            model.load_more_unavailable = false;
+            if let Some(notice) = result.rerun_notice {
+                model.message = format!("{} · {notice}", model.message);
+            }
             host.install_query_page(result.page);
         }
         None => {
@@ -377,26 +408,34 @@ pub fn explain_completed<H: QueryConsoleHost>(
 pub fn server_cancel_completed<H: QueryConsoleHost>(
     host: &mut H,
     generation: u64,
+    profile_id: String,
     result: Result<my_dbms_ffi::MysqlCancelOutcome, my_dbms_ffi::ExplorerError>,
 ) {
-    if generation != host.query_model().controller.generation() {
-        return;
+    {
+        let model = host.query_model();
+        let current = model.controller.generation();
+        let handed_off = model.server_cancel_fence_generation == Some(generation);
+        if generation != current && !handed_off {
+            return;
+        }
     }
+    let model = host.query_model_mut();
+    model.server_cancel_grace_until = None;
+    model.server_cancel_fence_generation = None;
     match result {
         Ok(my_dbms_ffi::MysqlCancelOutcome::PermissionDenied)
         | Err(my_dbms_ffi::ExplorerError::InvalidQuery) => {
-            let model = host.query_model_mut();
-            model.server_cancel_unavailable = true;
+            model.server_cancel_unavailable.insert(profile_id);
             model.message = "Server-side stop is unavailable for this connection.".into();
         }
         Ok(my_dbms_ffi::MysqlCancelOutcome::Killed) => {
-            host.query_model_mut().message = "Stop on server was sent.".into();
+            model.message = "Stop on server was sent.".into();
         }
         Ok(my_dbms_ffi::MysqlCancelOutcome::AlreadyFinished) => {
-            host.query_model_mut().message = "The query had already finished on the server.".into();
+            model.message = "The query had already finished on the server.".into();
         }
         Err(_) => {
-            host.query_model_mut().message = "Could not stop the query on the server.".into();
+            model.message = "Could not stop the query on the server.".into();
         }
     }
 }
@@ -424,6 +463,22 @@ pub fn open_in_new_console_tab<H: QueryConsoleHost>(host: &mut H) {
         return;
     }
     host.open_sql_in_new_console_tab(sql);
+}
+
+/// Opens a new console tab prefilled with caller-supplied SQL through the same
+/// F-106 host hook. The F-045 single-statement/read gate is applied at this
+/// seam, and nothing here dispatches a run or installs a result.
+///
+/// Returns `false` and opens nothing when the text is not one read statement.
+pub fn open_prefilled_sql_in_new_console_tab<H: QueryConsoleHost>(
+    host: &mut H,
+    sql: String,
+) -> bool {
+    if !my_dbms_ffi::query_is_read_only(&sql) {
+        return false;
+    }
+    host.open_sql_in_new_console_tab(sql);
+    true
 }
 
 /// Mount inside the host's existing editor/results splitter.
@@ -471,12 +526,22 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
         .on_press(|host: &mut H| stop(host))
         .build(kit)
         .key("query-stop");
-    // Server-side stop is MySQL-only and exists only for a running query. It is
-    // hidden entirely for other engines and after a permission/target refusal.
-    let server_stop = (running
+    // Server-side stop is MySQL-only. It survives a brief handoff window after
+    // Stop so a long SELECT can still be killed on the server, and a refusal is
+    // scoped to the profile that produced it.
+    let context = host.query_context();
+    let profile_unavailable = context.as_ref().is_some_and(|current| {
+        model
+            .server_cancel_unavailable
+            .contains(&current.profile_id)
+    });
+    let stop_grace = model
+        .server_cancel_grace_until
+        .is_some_and(|until| until > crate::browse_refresh_host::monotonic_now());
+    let server_stop = ((running || stop_grace)
         && model.controller.active_engine() == my_dbms_ffi::ProfileEngine::MySql
-        && !model.server_cancel_unavailable
-        && host.query_context().is_some())
+        && !profile_unavailable
+        && context.is_some())
     .then(|| {
         Button::new("Stop on server")
             .variant(ButtonVariant::Neutral)
@@ -571,6 +636,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
             !model.has_more
                 || running
                 || model.load_more_in_flight
+                || model.load_more_unavailable
                 || !model.controller.has_continuation(),
         )
         .on_press(|host: &mut H| load_more(host))
@@ -879,7 +945,8 @@ pub(crate) fn run_snippet_sql<H: QueryConsoleHost>(host: &mut H, sql: String) {
             model.message = "Running query…".into();
             model.error = None;
             model.load_more_in_flight = false;
-            model.server_cancel_unavailable = false;
+            model.load_more_unavailable = false;
+            model.server_cancel_unavailable.clear();
             host.dispatch_query(request);
         }
     }
@@ -997,6 +1064,7 @@ fn snippet_name_modal<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
                 .key("snippet-name-save"),
         );
     card.child(actions)
+        .focus_return("query-history-open")
         .modal(true, |host: &mut H| cancel_save_snippet(host))
 }
 
@@ -1171,6 +1239,7 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
         .child(header)
         .child(rune::el().w_full().h(1.0).fill(c.border_muted))
         .child(list)
+        .focus_return("query-history-open")
         .modal(true, |host: &mut H| host.set_query_history_open(false));
 
     let overlay = col()
@@ -1333,7 +1402,8 @@ fn run<H: QueryConsoleHost>(host: &mut H, selection: StatementSelection) {
             model.message = "Running query…".into();
             model.error = None;
             model.load_more_in_flight = false;
-            model.server_cancel_unavailable = false;
+            model.load_more_unavailable = false;
+            model.server_cancel_unavailable.clear();
             host.dispatch_query(request);
         }
     }
@@ -1385,7 +1455,8 @@ pub fn run_selection<H: QueryConsoleHost>(host: &mut H) {
             model.message = "Running query…".into();
             model.error = None;
             model.load_more_in_flight = false;
-            model.server_cancel_unavailable = false;
+            model.load_more_unavailable = false;
+            model.server_cancel_unavailable.clear();
             host.dispatch_query(request);
         }
     }
@@ -1440,8 +1511,27 @@ fn toggle_plan_visible<H: QueryConsoleHost>(host: &mut H) {
 }
 
 fn stop<H: QueryConsoleHost>(host: &mut H) {
+    let (generation, running, mysql, profile_id) = {
+        let model = host.query_model();
+        (
+            model.controller.generation(),
+            matches!(model.controller.state(), QueryConsoleState::Running { .. }),
+            model.controller.active_engine() == my_dbms_ffi::ProfileEngine::MySql,
+            host.query_context().map(|context| context.profile_id),
+        )
+    };
+    // Hand the pre-cancel generation to the engine before `cancel()` bumps it,
+    // so a long-running MySQL query can still be killed on the server.
+    if running && mysql {
+        if let Some(profile_id) = profile_id {
+            let model = host.query_model_mut();
+            model.server_cancel_fence_generation = Some(generation);
+            model.server_cancel_grace_until =
+                Some(crate::browse_refresh_host::monotonic_now() + SERVER_STOP_GRACE);
+            host.dispatch_stop_server_query(profile_id, generation);
+        }
+    }
     let model = host.query_model_mut();
-    let generation = model.controller.generation();
     model.controller.cancel();
     model.active_token = None;
     model.load_more_in_flight = false;
@@ -1467,7 +1557,7 @@ fn stop_server<H: QueryConsoleHost>(host: &mut H) {
 fn load_more<H: QueryConsoleHost>(host: &mut H) {
     let request = {
         let model = host.query_model_mut();
-        if !model.has_more || model.load_more_in_flight {
+        if !model.has_more || model.load_more_in_flight || model.load_more_unavailable {
             return;
         }
         if matches!(model.controller.state(), QueryConsoleState::Running { .. }) {
@@ -2858,6 +2948,7 @@ mod tests {
                 page: result_page(25, true),
                 statements_completed: 1,
                 continuation_guard: Some(store.guard(3)),
+                rerun_notice: None,
             }),
         );
         assert_eq!(host.model.result_rows, 25);
@@ -2880,6 +2971,7 @@ mod tests {
                 page: result_page(50, false),
                 statements_completed: 1,
                 continuation_guard: None,
+                rerun_notice: None,
             }),
         );
         assert!(!host.model.load_more_in_flight);
@@ -2928,6 +3020,7 @@ mod tests {
                 page: result_page(7, false),
                 statements_completed: 1,
                 continuation_guard: None,
+                rerun_notice: None,
             }),
         );
 
@@ -2947,6 +3040,7 @@ mod tests {
                 page: result_page(7, false),
                 statements_completed: 1,
                 continuation_guard: None,
+                rerun_notice: None,
             }),
         );
         assert_eq!(host.history.len_for("p1", "db_a"), 1);
@@ -2981,6 +3075,7 @@ mod tests {
                 page: result_page(25, true),
                 statements_completed: 1,
                 continuation_guard: Some(store.guard(9)),
+                rerun_notice: None,
             }),
         );
         assert_eq!(host.history.len_for("p1", "db_a"), 1);
@@ -2993,6 +3088,7 @@ mod tests {
                 page: result_page(50, false),
                 statements_completed: 1,
                 continuation_guard: None,
+                rerun_notice: None,
             }),
         );
         assert_eq!(
@@ -3226,7 +3322,11 @@ mod tests {
         if running {
             start_run(&mut host);
         }
-        host.model.server_cancel_unavailable = unavailable;
+        if unavailable {
+            host.model
+                .server_cancel_unavailable
+                .insert("profile-1".to_owned());
+        }
         let mut runtime = Runtime::new(
             host,
             |state, cx| {
@@ -3241,6 +3341,72 @@ mod tests {
             .elements()
             .iter()
             .any(|element| element.key.as_deref() == Some("query-stop-server"))
+    }
+
+    #[test]
+    fn failed_continuation_shows_variant_copy_and_disables_load_more() {
+        for (failure, expected) in [
+            (
+                crate::query::ContinuationFailure::Expired,
+                "Result expired — rerun the query",
+            ),
+            (
+                crate::query::ContinuationFailure::Unknown,
+                "Continuation token is no longer valid — rerun the query",
+            ),
+            (
+                crate::query::ContinuationFailure::RerunRequired,
+                "A live tab's buffer was evicted — rerun to continue",
+            ),
+        ] {
+            let mut host = FormatHost::default();
+            let context = QueryContext {
+                profile_id: "p".into(),
+                database: "d".into(),
+                access_mode: ProfileAccessMode::ReadOnly,
+            };
+            let request = match host.model.controller.prepare(
+                &context,
+                "SELECT 1",
+                0,
+                StatementSelection::Current,
+                25,
+            ) {
+                PrepareQuery::Dispatch(request) => request,
+                other => panic!("unexpected: {other:?}"),
+            };
+            request.token.set_continuation_failure(failure);
+            host.model.active_token = Some(request.token.clone());
+            host.model.load_more_in_flight = true;
+
+            query_completed(
+                &mut host,
+                request.generation,
+                Err(my_dbms_ffi::ExplorerError::InvalidQuery),
+            );
+            assert_eq!(host.model.error.as_deref(), Some(expected));
+            assert!(host.model.load_more_unavailable);
+            load_more(&mut host);
+            assert!(
+                !host.model.load_more_in_flight,
+                "Load more stays disabled until the user reruns"
+            );
+
+            let mut runtime = Runtime::new(
+                host,
+                |state, cx| {
+                    let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+                    view(state, cx, &kit)
+                },
+                (900.0, 620.0),
+                Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            assert!(runtime
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("query-load-more")));
+        }
     }
 
     #[test]
@@ -3357,6 +3523,52 @@ mod tests {
     }
 
     #[test]
+    fn prefilled_tab_uses_the_host_hook_without_running_or_accepting_multi_statement_text() {
+        #[derive(Default)]
+        struct PrefillHost {
+            model: QueryConsoleModel,
+            opened: Vec<String>,
+        }
+        impl QueryConsoleHost for PrefillHost {
+            fn query_model(&self) -> &QueryConsoleModel {
+                &self.model
+            }
+            fn query_model_mut(&mut self) -> &mut QueryConsoleModel {
+                &mut self.model
+            }
+            fn query_context(&self) -> Option<QueryContext> {
+                None
+            }
+            fn dispatch_query(&mut self, _: QueryExecutionRequest) {}
+            fn stop_query_worker(&mut self, _: u64) {}
+            fn install_query_page(&mut self, _: my_dbms_ffi::TablePageRecord) {}
+            fn open_sql_in_new_console_tab(&mut self, sql: String) {
+                self.opened.push(sql);
+            }
+        }
+        let mut host = PrefillHost::default();
+        let sql = "SELECT * FROM `db`.`events` LIMIT 100".to_owned();
+        assert!(open_prefilled_sql_in_new_console_tab(
+            &mut host,
+            sql.clone()
+        ));
+        assert_eq!(host.opened, [sql]);
+        assert!(
+            host.model.last_run_sql.is_empty(),
+            "prefill never records a run"
+        );
+        assert!(!open_prefilled_sql_in_new_console_tab(
+            &mut host,
+            "SELECT 1; SELECT 2".into()
+        ));
+        assert!(!open_prefilled_sql_in_new_console_tab(
+            &mut host,
+            "DELETE FROM events".into()
+        ));
+        assert_eq!(host.opened.len(), 1, "invalid text opens no tab");
+    }
+
+    #[test]
     fn server_stop_is_mysql_only_and_only_while_running() {
         assert!(
             !server_stop_mounted(my_dbms_ffi::ProfileEngine::MySql, false, false),
@@ -3419,8 +3631,8 @@ mod tests {
         ] {
             let mut host = stop_host(my_dbms_ffi::ProfileEngine::MySql);
             let generation = start_run(&mut host);
-            server_cancel_completed(&mut host, generation, result);
-            assert!(host.model.server_cancel_unavailable);
+            server_cancel_completed(&mut host, generation, "profile-1".to_owned(), result);
+            assert!(host.model.server_cancel_unavailable.contains("profile-1"));
             assert!(!server_stop_mounted(
                 my_dbms_ffi::ProfileEngine::MySql,
                 true,
@@ -3428,7 +3640,7 @@ mod tests {
             ));
 
             run(&mut host, StatementSelection::Current);
-            assert!(!host.model.server_cancel_unavailable);
+            assert!(host.model.server_cancel_unavailable.is_empty());
             assert!(server_stop_mounted(
                 my_dbms_ffi::ProfileEngine::MySql,
                 true,
@@ -3444,9 +3656,64 @@ mod tests {
         server_cancel_completed(
             &mut host,
             generation.wrapping_sub(1),
+            "profile-1".to_owned(),
             Ok(my_dbms_ffi::MysqlCancelOutcome::PermissionDenied),
         );
-        assert!(!host.model.server_cancel_unavailable);
+        assert!(host.model.server_cancel_unavailable.is_empty());
+    }
+
+    #[test]
+    fn stop_hands_off_the_pre_cancel_generation_and_keeps_a_stop_grace() {
+        let mut host = stop_host(my_dbms_ffi::ProfileEngine::MySql);
+        let generation = start_run(&mut host);
+        stop(&mut host);
+        assert_eq!(
+            host.dispatched,
+            vec![("profile-1".to_owned(), generation)],
+            "the engine receives the generation before cancel bumps it"
+        );
+        assert_eq!(host.model.server_cancel_fence_generation, Some(generation));
+        assert!(host.model.server_cancel_grace_until.is_some());
+        assert!(matches!(
+            host.model.controller.state(),
+            QueryConsoleState::Cancelled { .. }
+        ));
+        assert_eq!(
+            host.model.message,
+            "Stop requested; an active database call may finish in the background."
+        );
+    }
+
+    #[test]
+    fn server_stop_refusal_does_not_hide_the_action_on_another_profile() {
+        let mut host = stop_host(my_dbms_ffi::ProfileEngine::MySql);
+        let generation = start_run(&mut host);
+        server_cancel_completed(
+            &mut host,
+            generation,
+            "profile-1".to_owned(),
+            Ok(my_dbms_ffi::MysqlCancelOutcome::PermissionDenied),
+        );
+        assert!(host.model.server_cancel_unavailable.contains("profile-1"));
+        host.context = Some(QueryContext {
+            profile_id: "profile-2".into(),
+            database: "tenant".into(),
+            access_mode: ProfileAccessMode::ReadOnly,
+        });
+        let mut runtime = Runtime::new(
+            host,
+            |state, cx| {
+                let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+                view(state, cx, &kit)
+            },
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("query-stop-server")));
     }
 
     #[test]
@@ -3534,6 +3801,7 @@ mod tests {
                 page: result_page(1, false),
                 statements_completed: 1,
                 continuation_guard: None,
+                rerun_notice: None,
             }),
         );
         let runtime = query_console_runtime(completed, (900.0, 620.0), false);

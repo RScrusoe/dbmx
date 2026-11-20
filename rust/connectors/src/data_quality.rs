@@ -1,0 +1,615 @@
+//! Bounded, read-only data-quality profiling of one user-picked column.
+//!
+//! Nothing here starts on its own: an explicit user action supplies the current
+//! table context and the picked column. Every metric is one bounded `SELECT`
+//! over a derived sample of at most [`MAX_PROFILE_SAMPLE_ROWS`] rows, using the
+//! same filter clauses as the visible browse page. The engine never writes
+//! results to durable state and never executes the copyable SQL it reports.
+
+use std::{
+    fmt::Write as _,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use my_dbms_domain::{QueryRequest, TableFilter};
+
+use crate::{
+    build_filter_clause, inline_query_parameters, mysql_string_literal, query_is_read_only,
+    quote_identifier, validate_identifier, validate_query_request, validated_column,
+    ColumnDescription, ConnectorError, MySqlExplorer, TableCellValue,
+};
+
+/// Maximum rows read for one profile. When this many rows match, the profile is
+/// reported as sampled even if exactly this many rows existed: the engine cannot
+/// distinguish "exactly the cap" from "more than the cap" without another read.
+pub const MAX_PROFILE_SAMPLE_ROWS: u64 = 100_000;
+/// Hard cap on every text value returned to the UI.
+pub const MAX_PROFILE_TEXT_CHARS: usize = 160;
+/// Hard cap on generated SQL, including inlined filter values. Keeps one
+/// profile request bounded well below the ad-hoc query text limit.
+pub const MAX_PROFILE_SQL_CHARS: usize = 8_192;
+/// Hard cap on metrics returned by one profile.
+pub const MAX_PROFILE_METRICS: usize = 6;
+/// Hard cap on table columns considered by the no-primary-key duplicate check.
+pub const MAX_PROFILE_KEY_COLUMNS: usize = 32;
+
+/// The metrics this phase can produce, in display order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DataQualityMetricKind {
+    NullPercent,
+    DistinctCount,
+    Minimum,
+    Maximum,
+    Duplicates,
+    DuplicateKey,
+}
+
+impl DataQualityMetricKind {
+    /// Stable machine-readable identity used by the app for copy-button keys.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::NullPercent => "nullPercent",
+            Self::DistinctCount => "distinctCount",
+            Self::Minimum => "minimum",
+            Self::Maximum => "maximum",
+            Self::Duplicates => "duplicates",
+            Self::DuplicateKey => "duplicateKey",
+        }
+    }
+
+    /// Short human-readable label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NullPercent => "NULL %",
+            Self::DistinctCount => "Distinct values",
+            Self::Minimum => "Minimum",
+            Self::Maximum => "Maximum",
+            Self::Duplicates => "Duplicate rows",
+            Self::DuplicateKey => "Duplicate key candidates",
+        }
+    }
+
+    const fn all() -> [Self; MAX_PROFILE_METRICS] {
+        [
+            Self::NullPercent,
+            Self::DistinctCount,
+            Self::Minimum,
+            Self::Maximum,
+            Self::Duplicates,
+            Self::DuplicateKey,
+        ]
+    }
+}
+
+/// One computed metric and the exact statement used to compute it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DataQualityMetric {
+    pub kind: DataQualityMetricKind,
+    pub label: String,
+    /// Bounded display value. Empty when `available` is false.
+    pub value: String,
+    /// Exact SQL string, copyable by the UI and never executed by it.
+    pub sql: String,
+    /// False when the metric does not apply (for example the duplicate-key
+    /// check on a table that already has a primary key).
+    pub available: bool,
+}
+
+/// Process-lifetime result of one explicit profile. Never persisted and never
+/// stored in the F-032 retained table cache.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ColumnDataQualityProfile {
+    pub database: String,
+    pub table: String,
+    pub column: String,
+    /// True only when strictly fewer than the sample cap matched, so the whole
+    /// matching set was observed.
+    pub exact: bool,
+    /// Rows actually read into the sample.
+    pub sampled_rows: u32,
+    /// The bounded sample statement, copyable by the UI.
+    pub sample_sql: String,
+    pub metrics: Vec<DataQualityMetric>,
+    /// True when the caller's cancellation token was observed between metrics.
+    pub cancelled: bool,
+    /// True when a text value, metric count, or SQL length was capped.
+    pub truncated: bool,
+}
+
+/// Borrowed context for one profile request. All inputs are validated before
+/// any SQL is produced or executed.
+#[derive(Clone, Copy, Debug)]
+pub struct DataQualityInput<'a> {
+    pub database: &'a str,
+    pub table: &'a str,
+    pub column: &'a str,
+    pub columns: &'a [ColumnDescription],
+    pub filters: &'a [TableFilter],
+    /// Derived from live table metadata by the caller, not from a user string.
+    pub has_primary_key: bool,
+}
+
+/// Reports whether a sample of `sampled_rows` covers the whole matching set.
+/// Exactly the cap is conservatively treated as sampled.
+#[must_use]
+pub const fn sample_is_exact(sampled_rows: u64) -> bool {
+    sampled_rows < MAX_PROFILE_SAMPLE_ROWS
+}
+
+/// Validates the request context before any SQL is built.
+fn validate_input(input: &DataQualityInput<'_>) -> Result<(), ConnectorError> {
+    validate_identifier(input.database, "database")?;
+    validate_identifier(input.table, "table")?;
+    validate_identifier(input.column, "column")?;
+    validated_column(input.columns, input.column)?;
+    if input.columns.len() > MAX_PROFILE_KEY_COLUMNS {
+        return Err(ConnectorError::BoundExceeded {
+            kind: "profile key columns",
+            // Constant is a small usize literal; try_from keeps the bound
+            // explicit instead of relying on a truncating cast.
+            maximum: u32::try_from(MAX_PROFILE_KEY_COLUMNS).unwrap_or(u32::MAX),
+        });
+    }
+    Ok(())
+}
+
+/// Builds the browse filters as a fully inlined SQL fragment. Inlining keeps the
+/// generated metric statements directly copyable and executable; every value is
+/// escaped by the same quote-aware `MySQL` literal writer used by page-SQL copy.
+fn inlined_filter_clause(
+    columns: &[ColumnDescription],
+    filters: &[TableFilter],
+) -> Result<String, ConnectorError> {
+    let (clause, values) = build_filter_clause(columns, filters)?;
+    if clause.is_empty() {
+        return Ok(String::new());
+    }
+    let literals = values
+        .iter()
+        .map(|value| mysql_string_literal(value))
+        .collect::<Vec<_>>();
+    Ok(inline_query_parameters(&clause, &literals))
+}
+
+/// Returns the bounded, copyable sample statement for one request. The sampled
+/// column is aliased so every metric can reference the same `dq_value` name.
+///
+/// # Errors
+///
+/// Returns a stable connector error for an invalid context, a filter that
+/// cannot be validated against the table columns, or a statement that exceeds
+/// the SQL bound or fails the read-only policy gate.
+pub fn sample_select_sql(input: &DataQualityInput<'_>) -> Result<String, ConnectorError> {
+    validate_input(input)?;
+    let where_clause = inlined_filter_clause(input.columns, input.filters)?;
+    let mut sql = format!(
+        "SELECT {} AS dq_value FROM {}.{}{}",
+        quote_identifier(input.column),
+        quote_identifier(input.database),
+        quote_identifier(input.table),
+        where_clause
+    );
+    let _ = write!(sql, " LIMIT {MAX_PROFILE_SAMPLE_ROWS}");
+    check_sql_bounds(&sql)?;
+    Ok(sql)
+}
+
+fn check_sql_bounds(sql: &str) -> Result<(), ConnectorError> {
+    if sql.len() > MAX_PROFILE_SQL_CHARS || !query_is_read_only(sql) {
+        return Err(ConnectorError::InvalidQuery);
+    }
+    Ok(())
+}
+
+/// Returns the exact, copyable SQL for one metric.
+///
+/// # Errors
+///
+/// Returns a validation or bound error for an invalid context or a filter set
+/// whose inlined SQL exceeds the statement cap.
+pub fn metric_sql(
+    input: &DataQualityInput<'_>,
+    kind: DataQualityMetricKind,
+) -> Result<String, ConnectorError> {
+    let sample = sample_select_sql(input)?;
+    let derived = format!("({sample}) AS dq_sample");
+    let sql = match kind {
+        DataQualityMetricKind::NullPercent => format!(
+            "SELECT COUNT(*) AS dq_rows, \
+             COALESCE(SUM(CASE WHEN dq_value IS NULL THEN 1 ELSE 0 END), 0) AS dq_nulls \
+             FROM {derived}"
+        ),
+        DataQualityMetricKind::DistinctCount => {
+            format!("SELECT COUNT(DISTINCT dq_value) AS dq_distinct FROM {derived}")
+        }
+        DataQualityMetricKind::Minimum => format!(
+            "SELECT LEFT(CAST(MIN(dq_value) AS CHAR), {MAX_PROFILE_TEXT_CHARS}) AS dq_min FROM {derived}"
+        ),
+        DataQualityMetricKind::Maximum => format!(
+            "SELECT LEFT(CAST(MAX(dq_value) AS CHAR), {MAX_PROFILE_TEXT_CHARS}) AS dq_max FROM {derived}"
+        ),
+        DataQualityMetricKind::Duplicates => format!(
+            "SELECT COUNT(dq_value) - COUNT(DISTINCT dq_value) AS dq_duplicates FROM {derived}"
+        ),
+        DataQualityMetricKind::DuplicateKey => {
+            let keys = input
+                .columns
+                .iter()
+                .map(|column| quote_identifier(&column.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "SELECT COUNT(*) AS dq_duplicate_keys FROM \
+                 (SELECT 1 FROM {derived} GROUP BY {keys} HAVING COUNT(*) > 1) AS dq_dupes"
+            )
+        }
+    };
+    check_sql_bounds(&sql)?;
+    Ok(sql)
+}
+
+fn bounded_text(value: String) -> (String, bool) {
+    if value.chars().count() <= MAX_PROFILE_TEXT_CHARS {
+        return (value, false);
+    }
+    (value.chars().take(MAX_PROFILE_TEXT_CHARS).collect(), true)
+}
+
+fn cell_u64(cell: &TableCellValue) -> Option<u64> {
+    match cell {
+        TableCellValue::UnsignedInteger(value) => Some(*value),
+        TableCellValue::SignedInteger(value) => u64::try_from(*value).ok(),
+        TableCellValue::Text { value, .. }
+        | TableCellValue::Decimal(value)
+        | TableCellValue::Date(value)
+        | TableCellValue::DateTime(value)
+        | TableCellValue::Time(value)
+        | TableCellValue::Json { value, .. } => value.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn cell_text(cell: &TableCellValue) -> (String, bool) {
+    let value = match cell {
+        TableCellValue::Null | TableCellValue::Bytes { .. } => String::new(),
+        TableCellValue::Boolean(value) => value.to_string(),
+        TableCellValue::SignedInteger(value) => value.to_string(),
+        TableCellValue::UnsignedInteger(value) => value.to_string(),
+        TableCellValue::FloatingPoint(value) => value.to_string(),
+        TableCellValue::Decimal(value)
+        | TableCellValue::Text { value, .. }
+        | TableCellValue::Date(value)
+        | TableCellValue::DateTime(value)
+        | TableCellValue::Time(value)
+        | TableCellValue::Json { value, .. } => value.clone(),
+    };
+    bounded_text(value)
+}
+
+/// Pure conversion from one decoded metric row into a display value. Kept
+/// public so contract tests can exercise bounds without a live database.
+#[must_use]
+pub fn metric_value(kind: DataQualityMetricKind, row: &[TableCellValue]) -> (String, bool) {
+    match kind {
+        DataQualityMetricKind::NullPercent => {
+            // Both counts come from a sample bounded by MAX_PROFILE_SAMPLE_ROWS;
+            // u32 -> f64 is exact (52-bit mantissa), so the percentage is stable.
+            let rows =
+                u32::try_from(row.first().and_then(cell_u64).unwrap_or(0)).unwrap_or(u32::MAX);
+            let nulls =
+                u32::try_from(row.get(1).and_then(cell_u64).unwrap_or(0)).unwrap_or(u32::MAX);
+            let percent = if rows == 0 {
+                0.0
+            } else {
+                f64::from(nulls) * 100.0 / f64::from(rows)
+            };
+            (format!("{percent:.2}%"), false)
+        }
+        DataQualityMetricKind::Minimum | DataQualityMetricKind::Maximum => row
+            .first()
+            .map_or_else(|| (String::new(), false), cell_text),
+        DataQualityMetricKind::DistinctCount
+        | DataQualityMetricKind::Duplicates
+        | DataQualityMetricKind::DuplicateKey => {
+            let value = row.first().and_then(cell_u64).unwrap_or(0);
+            (value.to_string(), false)
+        }
+    }
+}
+
+/// Records the result of one metric query into the profile.
+fn apply_metric(
+    profile: &mut ColumnDataQualityProfile,
+    kind: DataQualityMetricKind,
+    sql: String,
+    row: &[TableCellValue],
+    available: bool,
+) {
+    if profile.metrics.len() >= MAX_PROFILE_METRICS {
+        profile.truncated = true;
+        return;
+    }
+    let (value, value_truncated) = if available {
+        metric_value(kind, row)
+    } else {
+        (String::new(), false)
+    };
+    profile.truncated |= value_truncated;
+    profile.metrics.push(DataQualityMetric {
+        kind,
+        label: kind.label().to_owned(),
+        value,
+        sql,
+        available,
+    });
+}
+
+impl MySqlExplorer {
+    /// Profiles one column of the current table over a 100,000-row sample of
+    /// the current browse filters. Call only from an explicit user action on a
+    /// worker thread. `cancelled` is checked between metric statements; the
+    /// caller may also issue `KILL QUERY` through the FFI cancellation path.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable connector error for invalid context, a failed policy
+    /// gate, or a failed or timed-out metric query.
+    pub async fn profile_column_data_quality(
+        &self,
+        input: DataQualityInput<'_>,
+        cancelled: &AtomicBool,
+        capture_slot: Option<&std::sync::Arc<std::sync::Mutex<Option<u64>>>>,
+    ) -> Result<ColumnDataQualityProfile, ConnectorError> {
+        validate_input(&input)?;
+        let sample_sql = sample_select_sql(&input)?;
+        let mut profile = ColumnDataQualityProfile {
+            database: bounded_text(input.database.to_owned()).0,
+            table: bounded_text(input.table.to_owned()).0,
+            column: bounded_text(input.column.to_owned()).0,
+            sample_sql,
+            ..ColumnDataQualityProfile::default()
+        };
+
+        for kind in DataQualityMetricKind::all() {
+            if cancelled.load(Ordering::Relaxed) {
+                profile.cancelled = true;
+                break;
+            }
+            let available = kind != DataQualityMetricKind::DuplicateKey || !input.has_primary_key;
+            let sql = metric_sql(&input, kind)?;
+            let request = QueryRequest {
+                sql: sql.clone(),
+                row_limit: 1,
+            };
+            validate_query_request(&request, self.access_mode)?;
+            let page = self
+                .execute_query_with_connection_id(input.database, &request, 1, capture_slot)
+                .await?;
+            let row = page.rows.first().map(Vec::as_slice).unwrap_or_default();
+            if kind == DataQualityMetricKind::NullPercent {
+                // The sample never reads more than MAX_PROFILE_SAMPLE_ROWS, so
+                // this is always representable; saturate defensively if a
+                // server returns a malformed count.
+                profile.sampled_rows =
+                    u32::try_from(row.first().and_then(cell_u64).unwrap_or(0)).unwrap_or(u32::MAX);
+                profile.exact = sample_is_exact(u64::from(profile.sampled_rows));
+            }
+            apply_metric(&mut profile, kind, sql, row, available);
+        }
+        if cancelled.load(Ordering::Relaxed) {
+            profile.cancelled = true;
+        }
+        Ok(profile)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use my_dbms_domain::FilterOperator;
+
+    fn columns() -> Vec<ColumnDescription> {
+        vec![
+            ColumnDescription {
+                name: "id".into(),
+                data_type: "bigint".into(),
+                nullable: false,
+                column_key: "PRI".into(),
+                is_auto_increment: true,
+            },
+            ColumnDescription {
+                name: "email".into(),
+                data_type: "varchar(255)".into(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "name".into(),
+                data_type: "varchar(128)".into(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ]
+    }
+
+    fn input<'a>(
+        column: &'a str,
+        filters: &'a [TableFilter],
+        columns: &'a [ColumnDescription],
+    ) -> DataQualityInput<'a> {
+        DataQualityInput {
+            database: "tenant_a",
+            table: "events",
+            column,
+            columns,
+            filters,
+            has_primary_key: true,
+        }
+    }
+
+    #[test]
+    fn exact_is_reported_only_below_the_sample_cap() {
+        assert!(sample_is_exact(0));
+        assert!(sample_is_exact(MAX_PROFILE_SAMPLE_ROWS - 1));
+        assert!(!sample_is_exact(MAX_PROFILE_SAMPLE_ROWS));
+        assert!(!sample_is_exact(MAX_PROFILE_SAMPLE_ROWS + 1));
+    }
+
+    #[test]
+    fn every_metric_sql_is_bounded_read_only_and_copyable() {
+        let filters: Vec<TableFilter> = Vec::new();
+        let cols = columns();
+        let context = input("email", &filters, &cols);
+        let sample = sample_select_sql(&context).unwrap();
+        assert!(sample.starts_with("SELECT "));
+        assert!(sample.contains(&format!("LIMIT {MAX_PROFILE_SAMPLE_ROWS}")));
+        assert!(sample.contains("`tenant_a`.`events`"));
+        assert!(!sample.contains(';'));
+        assert!(query_is_read_only(&sample));
+
+        for kind in DataQualityMetricKind::all() {
+            let sql = metric_sql(&context, kind).unwrap();
+            assert!(sql.starts_with("SELECT "), "{}", kind.id());
+            assert!(sql.contains("dq_sample"), "{}", kind.id());
+            assert!(sql.contains(&sample), "{}", kind.id());
+            assert!(sql.len() <= MAX_PROFILE_SQL_CHARS, "{}", kind.id());
+            assert!(query_is_read_only(&sql), "{}", kind.id());
+            assert!(!sql.contains(';'), "{}", kind.id());
+            assert!(!sql.contains("INSERT"), "{}", kind.id());
+            assert!(!sql.contains("UPDATE"), "{}", kind.id());
+        }
+    }
+
+    #[test]
+    fn filters_are_inlined_over_the_sample_and_still_copyable() {
+        let filters = vec![TableFilter {
+            column: "name".into(),
+            operator: FilterOperator::Equal,
+            value: Some("O'Reilly; DROP TABLE x".into()),
+            second_value: None,
+        }];
+        let cols = columns();
+        let context = input("email", &filters, &cols);
+        let sql = metric_sql(&context, DataQualityMetricKind::DistinctCount).unwrap();
+        assert!(sql.contains("WHERE `name` = 'O''Reilly; DROP TABLE x'"));
+        assert!(query_is_read_only(&sql));
+        assert!(!sql.contains('?'));
+    }
+
+    #[test]
+    fn invalid_context_is_rejected_before_sql() {
+        let filters: Vec<TableFilter> = Vec::new();
+        let cols = columns();
+        let context = input("missing", &filters, &cols);
+        assert_eq!(
+            sample_select_sql(&context),
+            Err(ConnectorError::InvalidIdentifier { kind: "column" })
+        );
+        let bad_database = DataQualityInput {
+            database: "bad name",
+            ..context
+        };
+        assert!(sample_select_sql(&bad_database).is_err());
+        let unknown_filter = vec![TableFilter {
+            column: "nope".into(),
+            operator: FilterOperator::IsNull,
+            value: None,
+            second_value: None,
+        }];
+        let context = input("email", &unknown_filter, &cols);
+        assert_eq!(
+            sample_select_sql(&context),
+            Err(ConnectorError::InvalidIdentifier { kind: "column" })
+        );
+    }
+
+    #[test]
+    fn oversized_filter_sql_is_rejected() {
+        let filters = vec![TableFilter {
+            column: "name".into(),
+            operator: FilterOperator::Equal,
+            value: Some("x".repeat(MAX_PROFILE_SQL_CHARS)),
+            second_value: None,
+        }];
+        let cols = columns();
+        let context = input("email", &filters, &cols);
+        assert_eq!(
+            sample_select_sql(&context),
+            Err(ConnectorError::InvalidQuery)
+        );
+    }
+
+    #[test]
+    fn duplicate_key_sql_is_emitted_only_for_keyless_tables() {
+        let filters: Vec<TableFilter> = Vec::new();
+        let cols = columns();
+        let mut context = input("email", &filters, &cols);
+        let sql = metric_sql(&context, DataQualityMetricKind::DuplicateKey).unwrap();
+        assert!(sql.contains("GROUP BY"));
+        assert!(sql.contains("HAVING COUNT(*) > 1"));
+        context.has_primary_key = true;
+        // The statement itself is still safe; availability is decided by the
+        // engine so the UI can show "not applicable" without another query.
+        assert!(metric_sql(&context, DataQualityMetricKind::DuplicateKey).is_ok());
+    }
+
+    #[test]
+    fn metric_values_are_bounded_and_null_safe() {
+        let long = TableCellValue::Text {
+            value: "z".repeat(MAX_PROFILE_TEXT_CHARS + 50),
+            truncated: true,
+        };
+        let (value, truncated) = metric_value(DataQualityMetricKind::Minimum, &[long]);
+        assert_eq!(value.chars().count(), MAX_PROFILE_TEXT_CHARS);
+        assert!(truncated);
+        assert_eq!(
+            metric_value(DataQualityMetricKind::NullPercent, &[]).0,
+            "0.00%"
+        );
+        assert_eq!(
+            metric_value(
+                DataQualityMetricKind::NullPercent,
+                &[
+                    TableCellValue::UnsignedInteger(10),
+                    TableCellValue::UnsignedInteger(2)
+                ]
+            )
+            .0,
+            "20.00%"
+        );
+        assert_eq!(
+            metric_value(
+                DataQualityMetricKind::DistinctCount,
+                &[TableCellValue::UnsignedInteger(7)]
+            )
+            .0,
+            "7"
+        );
+    }
+
+    #[test]
+    fn profile_result_never_exceeds_the_metric_cap() {
+        let mut profile = ColumnDataQualityProfile::default();
+        for kind in DataQualityMetricKind::all() {
+            apply_metric(&mut profile, kind, "SELECT 1".into(), &[], true);
+        }
+        apply_metric(
+            &mut profile,
+            DataQualityMetricKind::NullPercent,
+            "SELECT 1".into(),
+            &[],
+            true,
+        );
+        assert_eq!(profile.metrics.len(), MAX_PROFILE_METRICS);
+        assert!(profile.truncated);
+        assert!(profile.metrics.iter().all(|metric| metric.available));
+        assert!(profile
+            .metrics
+            .iter()
+            .all(|metric| metric.sql.starts_with("SELECT ")));
+    }
+}

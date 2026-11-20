@@ -5,7 +5,10 @@
 //! or persists a result: the scan is an explicit, read-only investigation aid
 //! and its suggested fixes are text for the user to copy, never to run.
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use crate::{
     complete_diagnostic, diagnostics::DiagnosticDetails, map_sqlx_error, query_is_read_only,
@@ -67,6 +70,9 @@ pub struct SchemaScan {
     pub rows_examined: usize,
     /// True when a hard cap dropped findings, rows, or columns.
     pub truncated: bool,
+    /// True when a cancellation flag stopped the scan before it finished.
+    /// The returned findings are the bounded prefix examined up to that point.
+    pub cancelled: bool,
 }
 
 /// One decoded metadata row. Every text field stays optional and unparsed so
@@ -111,7 +117,33 @@ impl MySqlExplorer {
     /// failed read-only gate, a failed or timed-out metadata query, or an
     /// unsupported engine.
     pub async fn scan_schema(&self, database: &str) -> Result<SchemaScan, ConnectorError> {
+        static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
+        self.scan_schema_with_cancel(database, &NEVER_CANCELLED)
+            .await
+    }
+
+    /// Cancellable variant of [`Self::scan_schema`]. The flag is checked before
+    /// the metadata query, between bounded row batches, and between tables, so
+    /// a context switch stops the scan from doing further work. Existing
+    /// callers keep the never-cancelled `scan_schema` signature.
+    ///
+    /// # Errors
+    ///
+    /// Same stable errors as [`Self::scan_schema`]. Cancellation itself is a
+    /// bounded partial result (`cancelled = true`), not an error.
+    pub async fn scan_schema_with_cancel(
+        &self,
+        database: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<SchemaScan, ConnectorError> {
         validate_identifier(database, "database")?;
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(SchemaScan {
+                cancelled: true,
+                truncated: true,
+                ..SchemaScan::default()
+            });
+        }
         // Defense in depth: even though the statement is a fixed constant, it
         // must satisfy the same read-only shape check used for read-only
         // profiles before it can reach the pool.
@@ -192,7 +224,7 @@ impl MySqlExplorer {
                 },
             )
             .collect::<Vec<_>>();
-        Ok(analyze_schema_metadata(&rows))
+        Ok(analyze_schema_metadata_with_cancel(&rows, cancelled))
     }
 }
 
@@ -200,6 +232,17 @@ impl MySqlExplorer {
 /// public for contract tests that feed empty and malformed catalogs.
 #[must_use]
 pub fn analyze_schema_metadata(rows: &[SchemaMetadataRow]) -> SchemaScan {
+    static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
+    analyze_schema_metadata_with_cancel(rows, &NEVER_CANCELLED)
+}
+
+/// Cancellable variant of [`analyze_schema_metadata`]. The flag is checked
+/// between table accumulations so a context switch stops the bounded analysis.
+#[must_use]
+pub fn analyze_schema_metadata_with_cancel(
+    rows: &[SchemaMetadataRow],
+    cancelled: &AtomicBool,
+) -> SchemaScan {
     let mut scan = SchemaScan {
         rows_examined: rows.len(),
         ..SchemaScan::default()
@@ -208,10 +251,15 @@ pub fn analyze_schema_metadata(rows: &[SchemaMetadataRow]) -> SchemaScan {
         scan.truncated = true;
     }
 
-    let tables = collect_schema_tables(rows, &mut scan);
+    let tables = collect_schema_tables(rows, &mut scan, cancelled);
     scan.tables_examined = tables.len();
 
     for (table_name, table) in tables {
+        if cancelled.load(Ordering::Relaxed) {
+            scan.cancelled = true;
+            scan.truncated = true;
+            break;
+        }
         check_primary_key(&mut scan, &table_name, &table);
         check_redundant_indexes(&mut scan, &table_name, &table);
         check_collation_mismatch(&mut scan, &table_name, &table);
@@ -229,9 +277,16 @@ pub fn analyze_schema_metadata(rows: &[SchemaMetadataRow]) -> SchemaScan {
 fn collect_schema_tables(
     rows: &[SchemaMetadataRow],
     scan: &mut SchemaScan,
+    cancelled: &AtomicBool,
 ) -> BTreeMap<String, TableAccumulator> {
     let mut tables: BTreeMap<String, TableAccumulator> = BTreeMap::new();
-    for row in rows.iter().take(MAX_SCHEMA_SCAN_ROWS) {
+    for (index, row) in rows.iter().take(MAX_SCHEMA_SCAN_ROWS).enumerate() {
+        // Checked per bounded batch, never per cell, so the flag stays cheap.
+        if index % 256 == 0 && cancelled.load(Ordering::Relaxed) {
+            scan.cancelled = true;
+            scan.truncated = true;
+            break;
+        }
         let Some(table_name) = bounded_optional(row.table_name.as_deref(), MAX_OBJECT_NAME_CHARS)
             .filter(|name| !name.trim().is_empty())
         else {
@@ -633,6 +688,38 @@ mod tests {
                     .as_ref()
                     .map_or(true, |sql| sql.chars().count() <= MAX_SUGGESTED_SQL_CHARS)
         }));
+    }
+
+    #[test]
+    fn cancellation_stops_before_remaining_tables_are_examined() {
+        let rows: Vec<_> = (0..20)
+            .map(|n| row(&format!("table_{n:02}"), Some("ix"), Some("id"), Some("1")))
+            .collect();
+        let full = analyze_schema_metadata(&rows);
+        assert_eq!(full.tables_examined, 20);
+        assert!(!full.cancelled);
+
+        let cancelled = AtomicBool::new(true);
+        let stopped = analyze_schema_metadata_with_cancel(&rows, &cancelled);
+        assert_eq!(
+            stopped.tables_examined, 0,
+            "no table work after cancellation"
+        );
+        assert!(stopped.findings.is_empty());
+        assert!(stopped.cancelled);
+        assert!(stopped.truncated, "a partial scan is marked truncated");
+    }
+
+    #[test]
+    fn a_non_cancelled_flag_keeps_the_full_scan_result() {
+        let rows: Vec<_> = (0..20)
+            .map(|n| row(&format!("table_{n:02}"), Some("ix"), Some("id"), Some("1")))
+            .collect();
+        let cancelled = AtomicBool::new(false);
+        let scan = analyze_schema_metadata_with_cancel(&rows, &cancelled);
+        assert_eq!(scan, analyze_schema_metadata(&rows));
+        assert!(!scan.cancelled);
+        assert_eq!(scan.tables_examined, 20);
     }
 
     #[test]

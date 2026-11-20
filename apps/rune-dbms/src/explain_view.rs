@@ -5,18 +5,88 @@
 //! follows Reduce Motion and never animates data installation). No engine or
 //! I/O call happens here; the plan is already an immutable in-memory tree.
 
-use super::query_view::QueryConsoleHost;
-use super::QueryConsoleController;
+use super::query_view::{caret_utf16, QueryConsoleHost};
+use super::{explain_target, PrepareExplain, QueryConsoleController, StatementSelection};
 use my_dbms_ffi::{ExplainPlan, ExplainPlanNode};
 use rune::{col, el, row, text, El, ScrollSpec, TextStyle};
 use rune_kit::{Button, ButtonVariant, Kit};
 
 const INDENT_PX: f32 = 16.0;
 
-/// Mount the plan section. When no plan is present this is a zero-height
-/// placeholder so the editor pane layout is unchanged.
+/// Why an explicit EXPLAIN did not produce a plan. The engine's redacted
+/// `ExplorerError` variants arrive here already rendered as bounded text; the
+/// classification keeps the user-visible copy distinct without exposing SQL.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExplainFailureKind {
+    Truncated,
+    Malformed,
+    PolicyRefused,
+    TimedOut,
+    Connection,
+    Other,
+}
+
+pub(crate) fn classify_explain_failure(message: &str) -> ExplainFailureKind {
+    let text = message.to_ascii_lowercase();
+    if text.contains("read-only")
+        || text.contains("only one statement")
+        || text.contains("not allowed")
+    {
+        ExplainFailureKind::PolicyRefused
+    } else if text.contains("could not be decoded") || text.contains("malformed") {
+        ExplainFailureKind::Malformed
+    } else if text.contains("could not be run")
+        || text.contains("truncat")
+        || text.contains("too large")
+    {
+        // The connector maps a truncated plan cell to `ExplorerError::Explorer`
+        // so it is never reported as malformed JSON.
+        ExplainFailureKind::Truncated
+    } else if text.contains("timed out") {
+        ExplainFailureKind::TimedOut
+    } else if text.contains("connection failed") || text.contains("could not initialize") {
+        ExplainFailureKind::Connection
+    } else {
+        ExplainFailureKind::Other
+    }
+}
+
+fn failure_copy(kind: ExplainFailureKind) -> (&'static str, &'static str) {
+    match kind {
+        ExplainFailureKind::Truncated => (
+            "Query plan was too large to display",
+            "The engine truncated the plan before it could be decoded. Narrow the statement and try again.",
+        ),
+        ExplainFailureKind::Malformed => (
+            "Query plan could not be decoded",
+            "The engine returned a plan shape this app cannot read. Retry the Explain, or check the statement.",
+        ),
+        ExplainFailureKind::PolicyRefused => (
+            "Explain was refused by the connection policy",
+            "Only one read statement may run at a time, and ANALYZE is limited to reads. Adjust the statement and retry.",
+        ),
+        ExplainFailureKind::TimedOut => (
+            "Explain timed out",
+            "The engine did not return a plan in time. Narrow the statement and retry.",
+        ),
+        ExplainFailureKind::Connection => (
+            "Explain is unavailable on this connection",
+            "The connection could not be reached. Reconnect and retry the Explain.",
+        ),
+        ExplainFailureKind::Other => (
+            "Query plan is unavailable",
+            "The engine did not return a plan. Retry the Explain.",
+        ),
+    }
+}
+
+/// Mount the plan section. A failed Explain renders a retryable danger banner
+/// instead of a zero-height placeholder so it is never silently swallowed.
 pub fn plan_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
     let model = host.query_model();
+    if let Some(error) = model.controller.explain_error() {
+        return render_explain_error::<H>(error, kit);
+    }
     let Some(plan) = model.controller.explain_plan() else {
         return el().key("explain-plan-empty").h(0.0);
     };
@@ -24,6 +94,75 @@ pub fn plan_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
         return el().key("explain-plan-hidden").h(0.0);
     }
     render_plan::<H>(plan, &model.controller, kit)
+}
+
+fn render_explain_error<H: QueryConsoleHost>(message: &str, kit: &Kit) -> El {
+    let (title, detail) = failure_copy(classify_explain_failure(message));
+    col()
+        .key("explain-plan-error")
+        .role("alert")
+        .w_full()
+        .gap(6.0)
+        .padding(10.0)
+        .radius(9.0)
+        .fill(kit.c.layer_01)
+        .border(1.0, kit.c.danger.fg)
+        .child(
+            text(title)
+                .font(TextStyle::new(13.0, 650.0))
+                .color(kit.c.danger.fg),
+        )
+        .child(
+            text(detail)
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .w_full()
+                .wrap_anywhere(),
+        )
+        .child(
+            Button::new("Retry Explain")
+                .variant(ButtonVariant::Neutral)
+                .help("Run the Explain again for the current statement")
+                .on_press(retry_explain::<H>)
+                .build(kit)
+                .key("explain-retry"),
+        )
+}
+
+/// Re-dispatches the same single-statement Explain the query view would run.
+fn retry_explain<H: QueryConsoleHost>(host: &mut H) {
+    let (sql, analyze) = {
+        let model = host.query_model();
+        let caret = caret_utf16(&model.editor);
+        let Some(sql) = explain_target(&model.editor.text, caret, StatementSelection::Current)
+        else {
+            return;
+        };
+        (sql, model.controller.explain_analyze())
+    };
+    let Some(context) = host.query_context() else {
+        host.query_model_mut().error =
+            Some("Choose a connected profile and database first.".into());
+        return;
+    };
+    let dispatched = {
+        let model = host.query_model_mut();
+        match model.controller.prepare_explain(&context, sql, analyze) {
+            PrepareExplain::NoStatement => None,
+            PrepareExplain::Dispatch(request) => {
+                model.message = if analyze {
+                    "Analyzing query plan…".into()
+                } else {
+                    "Building query plan…".into()
+                };
+                model.error = None;
+                Some(request)
+            }
+        }
+    };
+    if let Some(request) = dispatched {
+        host.dispatch_explain(request);
+    }
 }
 
 fn render_plan<H: QueryConsoleHost>(
@@ -212,5 +351,55 @@ mod tests {
         );
         assert_eq!(root.estimated_cost, Some(2.4));
         assert_eq!(root.actual_rows, Some(12));
+    }
+
+    #[test]
+    fn redacted_engine_messages_map_to_distinct_explain_banners() {
+        let cases = [
+            (
+                "The query could not be run. Check the SQL and try again.",
+                ExplainFailureKind::Truncated,
+            ),
+            (
+                "Query result could not be decoded.",
+                ExplainFailureKind::Malformed,
+            ),
+            (
+                "This connection is read-only. Only one read statement (SELECT, WITH, SHOW, DESCRIBE, or EXPLAIN — including EXPLAIN ANALYZE) can run here.",
+                ExplainFailureKind::PolicyRefused,
+            ),
+            (
+                "Only one statement can run at a time, and USE is not allowed here — the database comes from the active tab.",
+                ExplainFailureKind::PolicyRefused,
+            ),
+            (
+                "The query timed out. Narrow the query and try again.",
+                ExplainFailureKind::TimedOut,
+            ),
+            (
+                "Database connection failed.",
+                ExplainFailureKind::Connection,
+            ),
+            ("Unexpected engine failure", ExplainFailureKind::Other),
+        ];
+        for (message, expected) in cases {
+            assert_eq!(classify_explain_failure(message), expected, "{message}");
+        }
+        let mut copy = std::collections::HashSet::new();
+        for kind in [
+            ExplainFailureKind::Truncated,
+            ExplainFailureKind::Malformed,
+            ExplainFailureKind::PolicyRefused,
+            ExplainFailureKind::TimedOut,
+            ExplainFailureKind::Connection,
+            ExplainFailureKind::Other,
+        ] {
+            assert!(
+                copy.insert(failure_copy(kind)),
+                "each banner has distinct copy"
+            );
+            let (title, detail) = failure_copy(kind);
+            assert!(!title.is_empty() && !detail.is_empty());
+        }
     }
 }

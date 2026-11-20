@@ -227,7 +227,8 @@ pub fn view<H: CommandPaletteHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
         .child(results.grow(1.0).min_h(0.0))
         .child(rune::el().w_full().h(1.0).fill(c.border_muted))
         .child(footer)
-        .modal(true, |host: &mut H| host.palette_dismiss());
+        .modal(true, |host: &mut H| host.palette_dismiss())
+        .focus_return("command-palette-trigger");
 
     col()
         .key("command-palette-overlay")

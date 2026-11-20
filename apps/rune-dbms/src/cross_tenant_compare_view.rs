@@ -16,6 +16,8 @@ use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 /// Databases are a bounded catalog, but the sheet shows only a bounded slice
 /// per side so a multi-tenant cluster cannot flood the panel.
 const MAX_VISIBLE_DATABASES: usize = 100;
+const CANCELLED_BANNER: &str =
+    "Comparison cancelled — no complete result was produced. Choose the databases again and retry.";
 
 fn modal_key(state: &mut State, event: &rune::KeyEvent, _tx: &mut Tx) -> bool {
     if matches!(event.key, rune::Key::Escape) {
@@ -362,6 +364,17 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
                 .child(text("Comparing bounded metadata and pages…").color(k.c.text_muted)),
         );
     }
+    if s.compare.cancelled {
+        panel = panel.child(
+            text(CANCELLED_BANNER)
+                .font(k.ty.small)
+                .color(k.c.warning.fg)
+                .w_full()
+                .min_w(0.0)
+                .wrap_anywhere()
+                .key("compare-cancelled-banner"),
+        );
+    }
     if let Some(error) = &s.compare.error {
         panel = panel.child(
             text(error)
@@ -369,7 +382,8 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
                 .color(k.c.danger.fg)
                 .w_full()
                 .min_w(0.0)
-                .wrap_anywhere(),
+                .wrap_anywhere()
+                .key("compare-error-banner"),
         );
     }
     let selectors = row()
@@ -415,7 +429,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
         .child(if s.compare.loading {
             Button::new("Cancel")
                 .variant(ButtonVariant::Neutral)
-                .on_press(cross_tenant_compare::cancel)
+                .on_press(cross_tenant_compare::request_cancel)
                 .build(k)
                 .key("compare-cancel")
         } else {
@@ -455,6 +469,13 @@ mod tests {
     #[test]
     fn visible_database_slice_is_bounded() {
         assert!(MAX_VISIBLE_DATABASES <= 100);
+    }
+
+    #[test]
+    fn cancelled_banner_asks_for_an_explicit_retry() {
+        assert!(CANCELLED_BANNER.contains("cancelled"));
+        assert!(CANCELLED_BANNER.contains("retry"));
+        assert!(!CANCELLED_BANNER.contains("SELECT"));
     }
 
     fn rows(counts_only: bool) -> RowComparison {

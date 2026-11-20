@@ -153,6 +153,18 @@ impl SettingsViewState {
         self.error = None;
         SettingsAction::Load { generation }
     }
+
+    /// Explicit terminal state when the settings store cannot be reached, so a
+    /// missing engine/handle never leaves the panel spinning forever. A later
+    /// Retry starts a fresh `begin_load` and clears this state.
+    pub fn fail_load_unavailable(&mut self) {
+        self.loading = false;
+        self.load_failed = true;
+        self.saving = false;
+        self.autosave_deadline = None;
+        self.error = Some("Settings are unavailable.".to_owned());
+        self.message = "Settings are unavailable — Retry".to_owned();
+    }
     pub fn begin_save(&mut self) -> Result<SettingsAction, String> {
         if self.load_failed {
             return Err("Settings could not be loaded.".to_owned());
@@ -826,6 +838,28 @@ mod tests {
         runtime.pointer_up(p.0, p.1);
         runtime.frame(1.0 / 60.0);
     }
+    #[test]
+    fn unavailable_load_latches_a_retry_state_and_a_fresh_begin_load_clears_it() {
+        let mut state = SettingsViewState::default();
+        let load = state.begin_load();
+        assert!(state.loading);
+        state.fail_load_unavailable();
+        assert!(!state.loading);
+        assert!(state.load_failed);
+        assert!(state
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("unavailable")));
+        assert!(state.message.contains("Retry"));
+        assert!(matches!(load, SettingsAction::Load { .. }));
+
+        let retry = state.begin_load();
+        assert!(state.loading);
+        assert!(!state.load_failed);
+        assert!(state.error.is_none());
+        assert!(matches!(retry, SettingsAction::Load { .. }));
+    }
+
     #[test]
     fn timeout_defaults_resolve_to_engine_values() {
         let s = AppSettings::default();

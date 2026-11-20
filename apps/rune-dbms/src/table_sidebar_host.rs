@@ -1,7 +1,27 @@
 //! Clicked-row table context actions mounted by the Rune sidebar.
 use crate::*;
-use my_dbms_ffi::TableBrowsePreferenceRecord;
+use my_dbms_ffi::{ProfileEngine, TableBrowsePreferenceRecord};
 use rune::{PopupItem, PopupMenu, Tx};
+
+const QUERY_TOP_100_ID: &str = "query-top-100-rows";
+const QUERY_TOP_100_TITLE: &str = "Query Top 100 Rows";
+const TOP_ROWS_LIMIT: u32 = 100;
+
+thread_local! {
+    /// Engine of the most recently resolved context-menu target on this UI
+    /// thread. The sidebar calls `target` immediately before `menu`, so the
+    /// menu can hide MySQL-only actions without changing the caller.
+    static MENU_ENGINE: std::cell::Cell<Option<ProfileEngine>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn profile_engine(state: &State, profile_id: &str) -> Option<ProfileEngine> {
+    state
+        .profiles
+        .iter()
+        .find(|profile| profile.id == profile_id)
+        .map(|profile| profile.engine)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Target {
@@ -34,8 +54,10 @@ pub(super) fn toggle_grouping(state: &mut State) {
 }
 
 pub(super) fn target(state: &State, table: &str) -> Option<Target> {
+    let profile_id = state.profile.clone()?;
+    MENU_ENGINE.with(|engine| engine.set(profile_engine(state, &profile_id)));
     Some(Target {
-        profile_id: state.profile.clone()?,
+        profile_id,
         database: state.database.clone()?,
         table: table.to_owned(),
         tab_id: state.tabs.as_ref().map(|tabs| tabs.active().id.clone())?,
@@ -50,7 +72,7 @@ pub(super) fn target_current(state: &State, target: &Target, generation: u64) ->
 }
 
 pub(super) fn menu() -> PopupMenu {
-    PopupMenu::new()
+    let mut menu = PopupMenu::new()
         .item(PopupItem::new("copy-table-name", "Copy Table Name"))
         .item(PopupItem::new(
             "copy-create-table-sql",
@@ -72,7 +94,26 @@ pub(super) fn menu() -> PopupMenu {
         .item(PopupItem::new("export-csv", "Export CSV…"))
         .item(PopupItem::new("export-json", "Export JSON…"))
         .item(PopupItem::new("export-jsonl", "Export JSON Lines…"))
-        .item(PopupItem::new("export-sql", "Export SQL INSERTs…"))
+        .item(PopupItem::new("export-sql", "Export SQL INSERTs…"));
+    if MENU_ENGINE.with(|engine| engine.get()) != Some(ProfileEngine::D1) {
+        menu = menu.item(PopupItem::new(QUERY_TOP_100_ID, QUERY_TOP_100_TITLE));
+    }
+    menu
+}
+
+/// Builds the exact prefilled statement for "Query Top 100 Rows". Identifiers
+/// follow the connector's rules: non-empty, at most 64 bytes, no NUL, with
+/// backticks doubled by the shared app quoting helper.
+fn top_rows_sql(database: &str, table: &str) -> Option<String> {
+    let valid = |value: &str| !value.is_empty() && value.len() <= 64 && !value.contains('\0');
+    if !valid(database) || !valid(table) {
+        return None;
+    }
+    Some(format!(
+        "SELECT * FROM {}.{} LIMIT {TOP_ROWS_LIMIT}",
+        crate::cell_filter_actions::quoted_identifier(database),
+        crate::cell_filter_actions::quoted_identifier(table)
+    ))
 }
 
 pub(super) fn export_format(picked: &str) -> Option<complete_table_export_host::Format> {
@@ -109,6 +150,14 @@ pub(super) fn dispatch(state: &mut State, target: Target, picked: Option<&str>, 
         Some("forget-saved-filters") => forget_saved_filters(state, target.clone()),
         Some("toggle-pin-table") => toggle_pin(state, &target),
         Some("toggle-table-grouping") => toggle_grouping(state),
+        Some(QUERY_TOP_100_ID) => {
+            if profile_engine(state, &target.profile_id) == Some(ProfileEngine::D1) {
+                return;
+            }
+            if let Some(sql) = top_rows_sql(&target.database, &target.table) {
+                crate::query::query_view::open_prefilled_sql_in_new_console_tab(state, sql);
+            }
+        }
         Some(action) if export_format(action).is_some() => {
             complete_table_export_dispatch::open_for_target(
                 state,
@@ -349,6 +398,123 @@ mod tests {
             "the source preference is untouched"
         );
         assert!(cleared_filters_preference(None).sort.is_none());
+    }
+
+    fn state_for(engine: ProfileEngine) -> State {
+        let mut state = State::default();
+        state.profiles = vec![my_dbms_ffi::ConnectionProfileRecord {
+            id: "p".into(),
+            name: "P".into(),
+            host: "db.example.invalid".into(),
+            port: 3306,
+            username: "u".into(),
+            access_mode: my_dbms_ffi::ProfileAccessMode::ReadOnly,
+            tls_mode: my_dbms_ffi::ProfileTlsMode::Disabled,
+            default_database: None,
+            folder: None,
+            engine,
+            d1_account_id: None,
+        }];
+        state.profile = Some("p".into());
+        state.database = Some("db".into());
+        state.table = Some("events".into());
+        tabs_host::initialize(&mut state, None);
+        state
+    }
+
+    #[test]
+    fn query_top_100_menu_item_is_mysql_only_and_last() {
+        let mysql = state_for(ProfileEngine::MySql);
+        let _ = target(&mysql, "events").expect("target");
+        let mysql_menu = menu();
+        assert_eq!(
+            mysql_menu.find(QUERY_TOP_100_ID).map(PopupItem::title),
+            Some("Query Top 100 Rows")
+        );
+        let expected = PopupMenu::new()
+            .item(PopupItem::new("copy-table-name", "Copy Table Name"))
+            .item(PopupItem::new(
+                "copy-create-table-sql",
+                "Copy CREATE TABLE SQL",
+            ))
+            .item(PopupItem::new(
+                "open-without-saved-filters",
+                "Open without saved filters",
+            ))
+            .item(PopupItem::new(
+                "forget-saved-filters",
+                "Forget saved filters",
+            ))
+            .item(PopupItem::new("toggle-pin-table", "Pin/Unpin table"))
+            .item(PopupItem::new(
+                "toggle-table-grouping",
+                "Group/Ungroup Table Names",
+            ))
+            .item(PopupItem::new("export-csv", "Export CSV…"))
+            .item(PopupItem::new("export-json", "Export JSON…"))
+            .item(PopupItem::new("export-jsonl", "Export JSON Lines…"))
+            .item(PopupItem::new("export-sql", "Export SQL INSERTs…"))
+            .item(PopupItem::new(QUERY_TOP_100_ID, QUERY_TOP_100_TITLE));
+        assert_eq!(mysql_menu, expected, "new action is the last menu item");
+
+        let d1 = state_for(ProfileEngine::D1);
+        let _ = target(&d1, "events").expect("target");
+        assert!(
+            menu().find(QUERY_TOP_100_ID).is_none(),
+            "MySQL-only action is absent for D1"
+        );
+    }
+
+    #[test]
+    fn query_top_100_prefills_exact_sql_through_the_console_hook_without_a_run() {
+        let mut state = state_for(ProfileEngine::MySql);
+        let target = target(&state, "events").expect("target");
+        dispatch(
+            &mut state,
+            target,
+            Some(QUERY_TOP_100_ID),
+            &mut Tx::default(),
+        );
+        assert_eq!(
+            state.query_model.editor.text,
+            "SELECT * FROM `db`.`events` LIMIT 100"
+        );
+        assert!(state.query_model.last_run_sql.is_empty());
+        assert!(state.query_model.active_token.is_none());
+        assert_eq!(state.query_model.result_rows, 0);
+        assert!(!state.query_model.has_more);
+        assert!(!state.query_model.load_more_in_flight);
+        assert_eq!(
+            state.query_model.message,
+            "Write a query and press Command-Return"
+        );
+    }
+
+    #[test]
+    fn query_top_100_sql_quotes_identifiers_and_rejects_invalid_ones() {
+        assert_eq!(
+            top_rows_sql("my`db", "ev`ents").as_deref(),
+            Some("SELECT * FROM `my``db`.`ev``ents` LIMIT 100")
+        );
+        assert!(top_rows_sql("", "events").is_none());
+        assert!(top_rows_sql("db", "bad\0name").is_none());
+        assert!(top_rows_sql("db", &"x".repeat(65)).is_none());
+    }
+
+    #[test]
+    fn query_top_100_dispatch_is_inert_for_d1() {
+        let mut state = state_for(ProfileEngine::D1);
+        let target = target(&state, "events").expect("target");
+        dispatch(
+            &mut state,
+            target,
+            Some(QUERY_TOP_100_ID),
+            &mut Tx::default(),
+        );
+        assert!(
+            state.query_model.editor.text.is_empty(),
+            "no console tab is opened for D1"
+        );
     }
 
     #[test]

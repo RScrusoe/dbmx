@@ -4,9 +4,15 @@
 //! but the scan itself is never started by the engine: there is no background
 //! hook, no durable cache, and no path that executes a suggested fix.
 
-use my_dbms_connectors::schema_diagnostics::SchemaFindingSeverity as ConnectorSeverity;
+use std::sync::atomic::AtomicBool;
 
-use crate::{map_connector_error, ExplorerEngine, ExplorerError};
+use my_dbms_connectors::{
+    schema_diagnostics::SchemaFindingSeverity as ConnectorSeverity, ConnectorError,
+};
+
+use crate::{
+    map_connector_error, profile_explorer::ProfileExplorer, ExplorerEngine, ExplorerError,
+};
 
 /// Plain-language priority of one finding, ordered for UI grouping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
@@ -60,6 +66,39 @@ impl ExplorerEngine {
         })?;
         Ok(scan_record(scan))
     }
+
+    /// Same bounded scan, with a Rust-only cancellation flag checked before the
+    /// metadata query, between bounded row batches, and between tables. The
+    /// app should pass the flag it already flips on context/tab switch.
+    /// Cancellation yields a bounded partial record (`truncated = true`), not
+    /// an error; the return type is unchanged from `scan_schema`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable explorer error for an invalid profile, an unsupported
+    /// engine, or a failed or timed-out metadata query.
+    pub fn scan_schema_with_cancel(
+        &self,
+        profile_id: impl AsRef<str>,
+        database: impl AsRef<str>,
+        cancelled: &AtomicBool,
+    ) -> Result<SchemaScanRecord, ExplorerError> {
+        let profile_id = profile_id.as_ref();
+        let database = database.as_ref();
+        let (explorer, _, _) = self.explorer_for_profile(profile_id)?;
+        let scan = self.runtime.block_on(async {
+            match &explorer {
+                ProfileExplorer::MySql(mysql) => {
+                    mysql.scan_schema_with_cancel(database, cancelled).await
+                }
+                ProfileExplorer::D1(_) => Err(ConnectorError::UnsupportedOperation {
+                    operation: "schema diagnostics scan",
+                }),
+            }
+            .map_err(|error| map_connector_error(&error))
+        })?;
+        Ok(scan_record(scan))
+    }
 }
 
 /// Converts a connector scan into one bounded FFI transfer.
@@ -84,7 +123,9 @@ pub(crate) fn scan_record(
             .collect(),
         tables_examined: u32::try_from(scan.tables_examined).unwrap_or(u32::MAX),
         rows_examined: u32::try_from(scan.rows_examined).unwrap_or(u32::MAX),
-        truncated: scan.truncated,
+        // A cancelled scan is a partial result; surface it through the
+        // existing `truncated` field so the app needs no new record shape.
+        truncated: scan.truncated || scan.cancelled,
     }
 }
 
@@ -122,6 +163,18 @@ mod tests {
         assert!(scan.findings.is_empty());
         assert_eq!(scan.tables_examined, 0);
         assert!(!scan.truncated);
+    }
+
+    #[test]
+    fn a_cancelled_connector_scan_is_a_partial_record() {
+        let scan = my_dbms_connectors::schema_diagnostics::SchemaScan {
+            cancelled: true,
+            ..Default::default()
+        };
+        let record = scan_record(scan);
+        assert!(record.truncated, "partial scan must be visible to the app");
+        assert!(record.findings.is_empty());
+        assert_eq!(record.tables_examined, 0);
     }
 
     #[test]

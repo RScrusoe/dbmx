@@ -1032,6 +1032,13 @@ impl CommandPaletteHost for State {
                     self.palette_dismiss();
                     complete_table_export_dispatch::open(self);
                 }
+                Action::ProfileColumnData => {
+                    self.palette_dismiss();
+                    crate::overview::data_quality::open(
+                        self,
+                        crate::overview::data_quality::DataQualityIntent::from_user_action(),
+                    );
+                }
                 Action::OpenDiagnostics => {
                     self.palette_dismiss();
                     if self.route != Route::Diagnostics {
