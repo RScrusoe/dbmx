@@ -58,6 +58,47 @@ fn tree_test_view(s: &State, cx: &mut Cx<State>) -> El {
         .child(grid::inspector::json::virtualized_json_tree(s, 4, &kit))
 }
 
+fn select_test_view(s: &State, cx: &mut Cx<State>) -> El {
+    let kit = app_kit(s, cx.system_dark());
+    col()
+        .key("select-test-root")
+        .child(grid::inspector::select_text_button(2, 4, &kit))
+}
+
+#[test]
+fn select_text_button_copies_exact_canonical_bytes_for_json_and_plain_fields() {
+    let mut state = resolved_fixture();
+    let clipboard = rune::clipboard::memory();
+    let mut runtime = rune::Runtime::new(
+        state,
+        select_test_view,
+        (900.0, 620.0),
+        rune::Env::new(true, 1.0),
+    );
+    runtime.use_clipboard(&clipboard);
+    click(&mut runtime, "row-inspector-select-text-2-4");
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some("{\"b\":2,\"a\":1}")
+    );
+
+    let mut plain = resolved_fixture();
+    plain.inspector.as_mut().unwrap().cells[4].value = Some("plain   text".into());
+    let plain_clipboard = rune::clipboard::memory();
+    let mut runtime = rune::Runtime::new(
+        plain,
+        select_test_view,
+        (900.0, 620.0),
+        rune::Env::new(true, 1.0),
+    );
+    runtime.use_clipboard(&plain_clipboard);
+    click(&mut runtime, "row-inspector-select-text-2-4");
+    assert_eq!(
+        plain_clipboard.text().as_deref().map(String::as_str),
+        Some("plain   text")
+    );
+}
+
 #[test]
 fn virtualized_tree_preserves_previous_node_keys_labels_and_values() {
     let mut state = resolved_fixture();

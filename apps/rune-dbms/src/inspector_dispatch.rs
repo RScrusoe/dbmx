@@ -5,6 +5,7 @@ use grid::inspector::json::{build_json_tree_model, JsonTreeNode};
 use grid::inspector::value_host::{
     self, InspectorValueCancellation, InspectorValueCompletion, InspectorValueContext,
 };
+use rune::Tx;
 use rune_kit::TreeModel;
 use std::collections::HashMap;
 
@@ -89,10 +90,13 @@ fn context(s: &State) -> Option<InspectorValueContext> {
     })
 }
 
-fn apply_values(s: &mut State) {
+/// Install resolved full values and refresh their derived JSON/caption caches.
+/// Returns true when a cell changed, so callers can rebuild row-scoped tree models.
+fn apply_values(s: &mut State) -> bool {
     let Some(inspector) = s.inspector.as_mut() else {
-        return;
+        return false;
     };
+    let mut changed = false;
     for (column, value) in &s.inspector_values.values {
         if let Some(cell) = inspector
             .cells
@@ -102,8 +106,42 @@ fn apply_values(s: &mut State) {
             cell.value = value.clone();
             cell.rendered_value = value.clone();
             cell.truncated = false;
+            cell.refresh_caches();
+            changed = true;
         }
     }
+    changed
+}
+
+/// Select/copy the canonical text of one inspector field. Uses the same
+/// identity fence and resolved-value fallback as the existing Copy action, and
+/// never logs a value.
+pub fn select_field_text(s: &mut State, row: usize, column: usize, tx: &mut Tx) {
+    let resolved = s
+        .inspector
+        .as_ref()
+        .filter(|inspected| {
+            inspected.row_index == row
+                && Some(inspected.row_identity.as_str()) == s.grid.row_identity_at(row)
+        })
+        .and_then(|inspected| inspected.cells.get(column))
+        .filter(|cell| !cell.truncated)
+        .and_then(|cell| crate::grid::inspector::canonical_field_text(cell.value.as_deref()));
+    let text = match resolved {
+        Some(text) => text,
+        None if s.grid.cell_is_truncated(row, column) => {
+            s.error = Some("Select text blocked: this field is only a truncated preview".into());
+            return;
+        }
+        None => s
+            .grid
+            .raw_cell_value(row, column)
+            .and_then(|raw| crate::grid::inspector::canonical_field_text(Some(raw)))
+            .unwrap_or_else(|| "NULL".to_owned()),
+    };
+    tx.copy(text);
+    s.error = None;
+    s.status = "Field text selected".into();
 }
 
 pub fn values_current(s: &State) -> bool {
@@ -122,17 +160,20 @@ pub fn complete(s: &mut State, completion: InspectorValueCompletion) -> bool {
         return false;
     }
     s.inspector_values.values = completion.values;
-    apply_values(s);
+    if apply_values(s) {
+        sync_json_trees(s);
+    }
     true
 }
 
 pub fn poll(s: &mut State) -> bool {
-    sync_json_trees(s);
     let next = context(s);
     if next == s.inspector_values.context {
         apply_values(s);
+        sync_json_trees(s);
         return false;
     }
+    sync_json_trees(s);
     s.inspector_values.cancellation.cancel();
     s.inspector_values.values.clear();
     s.inspector_values.context = next.clone();
@@ -248,6 +289,44 @@ mod tests {
             assert!(s.grid.cell_is_truncated(2, 4));
         }
     }
+    #[test]
+    fn resolved_json_full_read_auto_builds_the_virtualized_tree() {
+        let (mut s, request) = setup();
+        let json = r#"{"background_tracing_id":42,"changed_at":"2026-11-20"}"#;
+        let result = value_host::run(
+            &api(Ok(Some(json.into()))),
+            &s.inspector_values.cancellation,
+            request,
+        )
+        .unwrap();
+        assert!(complete(&mut s, result));
+
+        let cell = &s.inspector.as_ref().unwrap().cells[4];
+        assert!(!cell.truncated);
+        assert!(
+            cell.cached_json_tree.is_some(),
+            "the resolved full value must be auto-detected as JSON"
+        );
+        let model = s
+            .inspector_values
+            .json_trees
+            .get(&4)
+            .expect("tree model built from the resolved value");
+        let ids = (0..model.visible_len())
+            .filter_map(|row| model.visible_id(row).map(str::to_owned))
+            .collect::<Vec<_>>();
+        assert!(ids.contains(&grid::inspector::json::json_node_id("$")));
+        assert!(ids.contains(&grid::inspector::json::json_node_id(
+            "$/background_tracing_id"
+        )));
+        assert!(ids.contains(&grid::inspector::json::json_node_id("$/changed_at")));
+        assert_eq!(
+            cell.value.as_deref(),
+            Some(json),
+            "canonical bytes unchanged"
+        );
+    }
+
     #[test]
     fn inspector_failed_and_cancelled_reads_keep_preview() {
         let (mut s, request) = setup();

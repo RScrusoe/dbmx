@@ -5,7 +5,7 @@ use super::filter_editor::{
     available_operators, FilterEditorEffect, FilterEditorModel, FilterOperator,
 };
 use my_dbms_ffi::TableColumnRecord;
-use rune::{col, row, spacer, text, Cx, El, ScrollSpec, TextStyle};
+use rune::{col, el, row, spacer, text, Cx, El, LoopSpec, ScrollSpec, TextStyle};
 use rune_kit::{Button, ButtonVariant, Checkbox, Kit, Select, SelectAppearance, TextInput};
 
 /// The column select never gets narrower than this, nor than its longest option.
@@ -34,6 +34,37 @@ fn apply_filters<H: FilterEditorHost>(h: &mut H) {
         }
         Err(error) => h.filter_editor_mut().validation = Some(error),
     }
+}
+
+/// Swift's `RefreshProgressStrip`: a 2px full-width indeterminate bar that
+/// slides left/right under the filter section. The loop is renderer-owned, so
+/// no per-frame Rust state or timer is added. Reduce Motion keeps the same
+/// footprint with a static subtle segment and no animation loop.
+pub(crate) fn filter_loading_bar(kit: &Kit, reduced_motion: bool) -> El {
+    let segment = el()
+        .key("filter-loading-segment")
+        .h_full()
+        .w_frac(0.22)
+        .radius(2.0)
+        .fill(kit.c.text_accent);
+    let segment = if reduced_motion {
+        segment.opacity(0.55)
+    } else {
+        segment.looping(LoopSpec::slide(1.2, [-1.0, 0.0], [4.5, 0.0]))
+    };
+    let key = if reduced_motion {
+        "filter-loading-progress-static"
+    } else {
+        "filter-loading-progress"
+    };
+    el().key(key)
+        .role("progressbar")
+        .label("Loading rows")
+        .w_full()
+        .h(2.0)
+        .radius(2.0)
+        .fill(kit.c.border_weak)
+        .child(segment)
 }
 
 fn focus_value_field(row: &mut super::filter_editor::FilterRow) {

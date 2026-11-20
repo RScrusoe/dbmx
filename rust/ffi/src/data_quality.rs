@@ -14,10 +14,12 @@ use my_dbms_connectors::ColumnDescription;
 use my_dbms_domain::{ConnectionEngine, TableFilter};
 
 pub use my_dbms_connectors::data_quality::{
-    metric_sql, sample_is_exact, sample_select_sql, ColumnDataQualityProfile, DataQualityInput,
-    DataQualityMetric, DataQualityMetricKind, MAX_PROFILE_KEY_COLUMNS, MAX_PROFILE_METRICS,
-    MAX_PROFILE_SAMPLE_ROWS, MAX_PROFILE_SQL_CHARS, MAX_PROFILE_TEXT_CHARS,
+    eligible_foreign_key, metric_sql, orphan_fk_sql, sample_is_exact, sample_select_sql,
+    ColumnDataQualityProfile, DataQualityInput, DataQualityMetric, DataQualityMetricKind,
+    OrphanForeignKeyCount, MAX_PROFILE_KEY_COLUMNS, MAX_PROFILE_METRICS, MAX_PROFILE_SAMPLE_ROWS,
+    MAX_PROFILE_SQL_CHARS, MAX_PROFILE_TEXT_CHARS,
 };
+pub use my_dbms_connectors::ForeignKeyDescription;
 
 use crate::{
     map_connector_error, profile_explorer::ProfileExplorer, table_filter_operator, ExplorerEngine,
@@ -161,6 +163,100 @@ impl ExplorerEngine {
         }
     }
 
+    /// Reads the F-085 in-memory foreign-key tier only. Never fetches a catalog
+    /// and never writes durable state; returns an empty list when the metadata
+    /// has not been cached for this table yet.
+    #[must_use]
+    pub fn cached_foreign_keys_for_table(
+        &self,
+        profile_id: &str,
+        database: &str,
+        table: &str,
+    ) -> Vec<ForeignKeyDescription> {
+        let key = (profile_id.to_owned(), database.to_owned(), table.to_owned());
+        let Ok(mut memo) = self.schema_memo.lock() else {
+            return Vec::new();
+        };
+        if self.refresh_schema_memo_epoch(&mut memo).is_err() {
+            return Vec::new();
+        }
+        memo.foreign_keys
+            .get(&key)
+            .map(|keys| (**keys).clone())
+            .unwrap_or_default()
+    }
+
+    /// Counts orphans per cached FK relation over the F-108 sample. Call only
+    /// from an explicit user action on a worker thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable explorer error for an invalid profile, a D1 profile,
+    /// invalid context, a failed policy gate, or a failed orphan query.
+    // Rust-only Rust API; an options struct would churn all app call sites.
+    #[allow(clippy::too_many_arguments)]
+    pub fn profile_orphan_foreign_keys(
+        &self,
+        profile_id: impl AsRef<str>,
+        database: impl AsRef<str>,
+        table: impl AsRef<str>,
+        column: impl AsRef<str>,
+        columns: &[TableColumnRecord],
+        filters: &[TableFilterInput],
+        relations: &[ForeignKeyDescription],
+        run_token: u64,
+        cancellation: &DataQualityCancellation,
+    ) -> Result<Vec<OrphanForeignKeyCount>, ExplorerError> {
+        let profile_id = profile_id.as_ref();
+        let database = database.as_ref();
+        let table = table.as_ref();
+        let column = column.as_ref();
+        if matches!(self.profile_target(profile_id)?, ProfileTarget::D1 { .. }) {
+            return Err(unsupported_error());
+        }
+        let (explorer, _, _) = self.explorer_for_profile(profile_id)?;
+        let mysql = match &explorer {
+            ProfileExplorer::MySql(mysql) => mysql,
+            ProfileExplorer::D1(_) => return Err(unsupported_error()),
+        };
+        let columns = connector_columns(columns);
+        let filters = connector_filters(filters);
+        let has_primary_key = columns
+            .iter()
+            .any(|column| column.column_key.eq_ignore_ascii_case("PRI"));
+        let input = || DataQualityInput {
+            database,
+            table,
+            column,
+            columns: &columns,
+            filters: &filters,
+            has_primary_key,
+        };
+
+        if let Some((slot, guard)) = self.register_query_run_connection_id(profile_id, run_token) {
+            let result = self
+                .runtime
+                .block_on(mysql.profile_orphan_foreign_keys(
+                    input(),
+                    relations,
+                    &cancellation.flag,
+                    Some(&slot),
+                ))
+                .map_err(|error| map_connector_error(&error));
+            drop(guard);
+            result
+        } else {
+            self.runtime
+                .block_on(mysql.profile_orphan_foreign_keys(
+                    input(),
+                    relations,
+                    &cancellation.flag,
+                    None,
+                ))
+                .map_err(|error| map_connector_error(&error))
+        }
+    }
+
     /// Server-side cancellation through the existing F-094 run-token path.
     /// The returned outcome is the existing `MysqlCancelOutcome`: the UI hides
     /// the Stop action after `PermissionDenied`.
@@ -255,6 +351,52 @@ mod tests {
         assert!(database.is_empty() && table.is_empty() && column.is_empty());
         assert!(!exact && sampled_rows == 0 && sample_sql.is_empty());
         assert!(metrics.is_empty() && !cancelled && !truncated);
+    }
+
+    #[test]
+    fn orphan_result_has_no_cache_key_or_durable_field() {
+        let count = OrphanForeignKeyCount {
+            column: "customer_id".into(),
+            referenced_table: "customers".into(),
+            referenced_column: "id".into(),
+            orphans: 1,
+            exact: true,
+            sampled_rows: 10,
+            sql: "SELECT 1".into(),
+        };
+        let OrphanForeignKeyCount {
+            column,
+            referenced_table,
+            referenced_column,
+            orphans,
+            exact,
+            sampled_rows,
+            sql,
+        } = count;
+        assert_eq!(column, "customer_id");
+        assert_eq!(referenced_table, "customers");
+        assert_eq!(referenced_column, "id");
+        assert_eq!(orphans, 1);
+        assert!(exact);
+        assert_eq!(sampled_rows, 10);
+        assert_eq!(sql, "SELECT 1");
+    }
+
+    #[test]
+    fn cached_foreign_keys_for_table_reads_only_the_memo() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        assert!(engine
+            .cached_foreign_keys_for_table("profile-a", "tenant_a", "events")
+            .is_empty());
+        assert!(!engine_supports_profile(ConnectionEngine::D1));
     }
 
     #[test]

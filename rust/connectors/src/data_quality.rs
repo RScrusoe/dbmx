@@ -16,7 +16,7 @@ use my_dbms_domain::{QueryRequest, TableFilter};
 use crate::{
     build_filter_clause, inline_query_parameters, mysql_string_literal, query_is_read_only,
     quote_identifier, validate_identifier, validate_query_request, validated_column,
-    ColumnDescription, ConnectorError, MySqlExplorer, TableCellValue,
+    ColumnDescription, ConnectorError, ForeignKeyDescription, MySqlExplorer, TableCellValue,
 };
 
 /// Maximum rows read for one profile. When this many rows match, the profile is
@@ -346,6 +346,77 @@ fn apply_metric(
     });
 }
 
+/// One bounded orphan-count result for a single-column foreign key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrphanForeignKeyCount {
+    pub column: String,
+    pub referenced_table: String,
+    pub referenced_column: String,
+    /// Rows in the sample whose foreign key is non-null with no parent match.
+    pub orphans: u32,
+    /// True only when strictly fewer non-null rows than the cap were sampled.
+    pub exact: bool,
+    /// Non-null child rows observed in the bounded sample.
+    pub sampled_rows: u32,
+    /// Exact SQL used for this count, copyable by the UI.
+    pub sql: String,
+}
+
+/// Only unambiguous, same-schema, single-column relations are eligible. The
+/// cached `ForeignKeyDescription` already excludes composite and ambiguous keys;
+/// the identifier checks here also reject cross-schema targets.
+#[must_use]
+pub fn eligible_foreign_key(key: &ForeignKeyDescription) -> bool {
+    [
+        key.column.as_str(),
+        key.referenced_table.as_str(),
+        key.referenced_column.as_str(),
+    ]
+    .iter()
+    .all(|name| !name.is_empty() && name.len() <= 64 && !name.contains('.'))
+}
+
+/// Builds one bounded orphan check over the same filtered sample as F-108. The
+/// child sample reads at most [`MAX_PROFILE_SAMPLE_ROWS`] rows; the parent side
+/// is an indexed `LEFT JOIN`, so no second unbounded result is buffered.
+///
+/// # Errors
+///
+/// Returns a stable connector error for an invalid context, an ineligible key,
+/// or SQL that fails the bound or read-only policy gate.
+pub fn orphan_fk_sql(
+    input: &DataQualityInput<'_>,
+    key: &ForeignKeyDescription,
+) -> Result<String, ConnectorError> {
+    validate_input(input)?;
+    if !eligible_foreign_key(key) {
+        return Err(ConnectorError::InvalidIdentifier {
+            kind: "foreign key",
+        });
+    }
+    let child_input = DataQualityInput {
+        column: &key.column,
+        ..*input
+    };
+    let sample = sample_select_sql(&child_input)?;
+    let sql = format!(
+        "SELECT COUNT(*) AS dq_orphans, COUNT(child.dq_value) AS dq_rows \
+         FROM ({sample}) AS child \
+         LEFT JOIN {}.{} AS parent ON parent.{} = child.dq_value \
+         WHERE child.dq_value IS NOT NULL AND parent.{} IS NULL",
+        quote_identifier(input.database),
+        quote_identifier(&key.referenced_table),
+        quote_identifier(&key.referenced_column),
+        quote_identifier(&key.referenced_column),
+    );
+    check_sql_bounds(&sql)?;
+    Ok(sql)
+}
+
+fn bounded_count(value: u64) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
 impl MySqlExplorer {
     /// Profiles one column of the current table over a 100,000-row sample of
     /// the current browse filters. Call only from an explicit user action on a
@@ -403,6 +474,54 @@ impl MySqlExplorer {
         }
         Ok(profile)
     }
+
+    /// Counts orphan rows per cached foreign-key relation over the same bounded
+    /// filtered sample. Call only from an explicit user action on a worker.
+    /// Ineligible (composite, ambiguous, or cross-schema) keys are skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable connector error for invalid context or a failed policy
+    /// gate or orphan query.
+    pub async fn profile_orphan_foreign_keys(
+        &self,
+        input: DataQualityInput<'_>,
+        relations: &[ForeignKeyDescription],
+        cancelled: &AtomicBool,
+        capture_slot: Option<&std::sync::Arc<std::sync::Mutex<Option<u64>>>>,
+    ) -> Result<Vec<OrphanForeignKeyCount>, ConnectorError> {
+        validate_input(&input)?;
+        let mut counts = Vec::new();
+        for key in relations {
+            if cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            if !eligible_foreign_key(key) {
+                continue;
+            }
+            let sql = orphan_fk_sql(&input, key)?;
+            let request = QueryRequest {
+                sql: sql.clone(),
+                row_limit: 1,
+            };
+            validate_query_request(&request, self.access_mode)?;
+            let page = self
+                .execute_query_with_connection_id(input.database, &request, 1, capture_slot)
+                .await?;
+            let row = page.rows.first().map(Vec::as_slice).unwrap_or_default();
+            let sampled_rows = bounded_count(row.get(1).and_then(cell_u64).unwrap_or(0));
+            counts.push(OrphanForeignKeyCount {
+                column: bounded_text(key.column.clone()).0,
+                referenced_table: bounded_text(key.referenced_table.clone()).0,
+                referenced_column: bounded_text(key.referenced_column.clone()).0,
+                orphans: bounded_count(row.first().and_then(cell_u64).unwrap_or(0)),
+                exact: sample_is_exact(u64::from(sampled_rows)),
+                sampled_rows,
+                sql,
+            });
+        }
+        Ok(counts)
+    }
 }
 
 #[cfg(test)]
@@ -429,6 +548,13 @@ mod tests {
             ColumnDescription {
                 name: "name".into(),
                 data_type: "varchar(128)".into(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "customer_id".into(),
+                data_type: "bigint".into(),
                 nullable: true,
                 column_key: String::new(),
                 is_auto_increment: false,
@@ -611,5 +737,72 @@ mod tests {
             .metrics
             .iter()
             .all(|metric| metric.sql.starts_with("SELECT ")));
+    }
+
+    fn fk(column: &str, table: &str, referenced_column: &str) -> ForeignKeyDescription {
+        ForeignKeyDescription {
+            column: column.into(),
+            referenced_table: table.into(),
+            referenced_column: referenced_column.into(),
+        }
+    }
+
+    #[test]
+    fn orphan_sql_is_bounded_read_only_and_copyable() {
+        let filters: Vec<TableFilter> = Vec::new();
+        let cols = columns();
+        let context = input("email", &filters, &cols);
+        let key = fk("customer_id", "customers", "id");
+        let sql = orphan_fk_sql(&context, &key).unwrap();
+        assert!(sql.starts_with("SELECT COUNT(*) AS dq_orphans"));
+        assert!(sql.contains(&format!("LIMIT {MAX_PROFILE_SAMPLE_ROWS}")));
+        assert!(sql.contains("LEFT JOIN `tenant_a`.`customers` AS parent"));
+        assert!(sql.contains("parent.`id` = child.dq_value"));
+        assert!(sql.contains("child.dq_value IS NOT NULL"));
+        assert!(sql.contains("parent.`id` IS NULL"));
+        assert!(query_is_read_only(&sql));
+        assert!(!sql.contains(';'));
+        assert!(sql.len() <= MAX_PROFILE_SQL_CHARS);
+    }
+
+    #[test]
+    fn orphan_exactness_uses_the_same_sample_cap() {
+        let below = sample_is_exact(MAX_PROFILE_SAMPLE_ROWS - 1);
+        let at_cap = sample_is_exact(MAX_PROFILE_SAMPLE_ROWS);
+        assert!(below);
+        assert!(!at_cap);
+        let count = OrphanForeignKeyCount {
+            column: "customer_id".into(),
+            referenced_table: "customers".into(),
+            referenced_column: "id".into(),
+            orphans: 2,
+            exact: below,
+            sampled_rows: u32::try_from(MAX_PROFILE_SAMPLE_ROWS - 1).unwrap(),
+            sql: "SELECT 1".into(),
+        };
+        assert!(count.exact);
+        assert_eq!(bounded_count(u64::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn ineligible_foreign_keys_are_skipped() {
+        assert!(eligible_foreign_key(&fk("customer_id", "customers", "id")));
+        assert!(!eligible_foreign_key(&fk(
+            "customer_id",
+            "other.customers",
+            "id"
+        )));
+        assert!(!eligible_foreign_key(&fk("", "customers", "id")));
+        assert!(!eligible_foreign_key(&fk("customer_id", "", "id")));
+        assert!(!eligible_foreign_key(&fk("customer_id", "customers", "")));
+        let filters: Vec<TableFilter> = Vec::new();
+        let cols = columns();
+        let context = input("email", &filters, &cols);
+        assert_eq!(
+            orphan_fk_sql(&context, &fk("customer_id", "other.customers", "id")),
+            Err(ConnectorError::InvalidIdentifier {
+                kind: "foreign key"
+            })
+        );
     }
 }

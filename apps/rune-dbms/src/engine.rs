@@ -551,6 +551,22 @@ fn default_state_path(home: &Path) -> PathBuf {
     home.join("Library/Application Support/MyDBMS Rune/state.sqlite")
 }
 
+fn create_private_state_dir(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(path)
+            .map_err(|_| "app state directory unavailable".to_owned())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path).map_err(|_| "app state directory unavailable".to_owned())
+    }
+}
+
 pub fn open_default_state() -> Result<
     (
         Arc<ExplorerEngine>,
@@ -563,8 +579,7 @@ pub fn open_default_state() -> Result<
         .unwrap_or_else(std::env::temp_dir);
     let path = default_state_path(&base);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|_| "app state directory unavailable".to_owned())?;
+        create_private_state_dir(parent)?;
     }
     let engine = ExplorerEngine::open(path.to_string_lossy().into_owned())
         .map_err(|error| error.to_string())?;

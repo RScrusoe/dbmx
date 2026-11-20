@@ -125,7 +125,7 @@ impl FilterEditorHost for State {
             .first()
             .map(|filter| filter.column.clone());
         if self.table.is_some() {
-            crate::request_table_page(self, true, None);
+            crate::request_filter_page(self);
         }
         if applied {
             // Set after the page request so the confirmation is not overwritten

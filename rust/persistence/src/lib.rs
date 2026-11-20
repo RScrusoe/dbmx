@@ -6,7 +6,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 #[cfg(unix)]
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::{
+    fs,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+};
 
 use my_dbms_domain::{
     AccessMode, ConnectionEngine, FilterOperator, SortDirection, TableFilter, TableSort, TlsMode,
@@ -16,6 +19,16 @@ use thiserror::Error;
 
 /// Stable identifier for this workspace component.
 pub const COMPONENT_NAME: &str = "persistence";
+
+/// Lower bound for the bundled `SQLite` version. Versions below this floor
+/// predate the WAL-reset corruption fix (released in 3.51.3 and backported to
+/// 3.50.7 / 3.44.6). That bug needs two connections writing the *same* database
+/// file; this store keeps exactly one `rusqlite::Connection` per state file and
+/// the Rune app's other state lives in a separate file, so the precondition is
+/// not met. The floor is a downgrade guard, not a claim that the bundled
+/// version itself contains the backport.
+#[cfg(test)]
+const MIN_SQLITE_VERSION: (u32, u32, u32) = (3, 44, 6);
 
 /// Latest schema owned by this crate.
 pub const CURRENT_SCHEMA_VERSION: u32 = 18;
@@ -418,7 +431,19 @@ impl PersistentStore {
     /// # Errors
     /// Returns a redacted error when the store cannot open, configure, or migrate.
     pub fn open_file(path: &Path) -> Result<Self, PersistenceError> {
+        #[cfg(unix)]
+        {
+            // Create with the final mode before SQLite sees the path: opening
+            // first and chmod-ing afterwards leaves a brief umask window where
+            // the state file (and its WAL sidecars) can be group/world readable.
+            let mut options = fs::OpenOptions::new();
+            options.mode(0o600).create(true).write(true);
+            options
+                .open(path)
+                .map_err(|_| PersistenceError::PermissionFailed)?;
+        }
         let connection = Connection::open(path).map_err(PersistenceError::OpenFailed)?;
+        // Pre-existing files may carry a looser mode; keep the repair step.
         #[cfg(unix)]
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
             .map_err(|_| PersistenceError::PermissionFailed)?;
@@ -4404,6 +4429,81 @@ mod tests {
                 "{suffix} sidecar must be owner-only"
             );
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_file_is_owner_only_from_creation_and_repaired_on_open() -> Result<(), PersistenceError>
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let directory = tempfile::tempdir().map_err(|_| PersistenceError::InvalidMigrationPlan)?;
+
+        let created = directory.path().join("created.sqlite");
+        let store = PersistentStore::open_file(&created)?;
+        assert_eq!(
+            fs::metadata(&created)
+                .map_err(|_| PersistenceError::PermissionFailed)?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "state file must be owner-only from creation, not after a chmod window"
+        );
+        drop(store);
+
+        let loose = directory.path().join("loose.sqlite");
+        let mut options = fs::OpenOptions::new();
+        options.mode(0o644).create(true).write(true);
+        options
+            .open(&loose)
+            .map_err(|_| PersistenceError::PermissionFailed)?;
+        assert_eq!(
+            fs::metadata(&loose)
+                .map_err(|_| PersistenceError::PermissionFailed)?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        let _store = PersistentStore::open_file(&loose)?;
+        assert_eq!(
+            fs::metadata(&loose)
+                .map_err(|_| PersistenceError::PermissionFailed)?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "a pre-existing loose mode must still be repaired on open"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bundled_sqlite_version_meets_the_wal_reset_floor() -> Result<(), PersistenceError> {
+        let store = PersistentStore::open_in_memory()?;
+        let version: String =
+            store
+                .connection()
+                .query_row("SELECT sqlite_version()", [], |row| row.get(0))?;
+        let mut parts = version.split('.');
+        let major: u32 = parts
+            .next()
+            .and_then(|part| part.parse().ok())
+            .expect("sqlite major version");
+        let minor: u32 = parts
+            .next()
+            .and_then(|part| part.parse().ok())
+            .expect("sqlite minor version");
+        let patch: u32 = parts
+            .next()
+            .and_then(|part| part.parse().ok())
+            .expect("sqlite patch version");
+        assert!(
+            (major, minor, patch) >= MIN_SQLITE_VERSION,
+            "bundled SQLite {version} regressed below the {MIN_SQLITE_VERSION:?} floor"
+        );
         Ok(())
     }
 

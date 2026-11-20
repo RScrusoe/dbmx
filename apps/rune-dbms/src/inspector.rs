@@ -11,6 +11,7 @@ use super::GridState;
 use crate::timestamp_formatter::TimestampKind;
 use my_dbms_ffi::ColumnKind;
 use rune::El;
+use rune_kit::{Button, ButtonVariant, Kit};
 
 #[path = "inspector_value_host.rs"]
 pub mod value_host;
@@ -23,6 +24,30 @@ pub mod json;
 /// Motion. These are re-exported so the shell applies one policy to both panels.
 #[allow(unused_imports)]
 pub use crate::tabs_view::panel_transition as inspector_transition;
+
+/// Canonical clipboard text for one inspector field: JSON is compacted exactly
+/// as the cell-details modal does, plain bytes are preserved unchanged.
+pub fn canonical_field_text(value: Option<&str>) -> Option<String> {
+    let raw = value?;
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(parsed) => Some(serde_json::to_string(&parsed).unwrap_or_else(|_| raw.to_owned())),
+        Err(_) => Some(raw.to_owned()),
+    }
+}
+
+/// Field-header action for selecting/copying the canonical text. Works for JSON
+/// tree fields and raw text alike; wiring belongs in the shell's field header.
+#[allow(dead_code)] // wiring API: main.rs row_inspector field header
+pub fn select_text_button(row_index: usize, column: usize, kit: &Kit) -> El {
+    Button::new("Select text")
+        .variant(ButtonVariant::Ghost)
+        .help("Select this field's canonical text (compact JSON when applicable)")
+        .on_press_tx(move |state: &mut crate::State, tx: &mut rune::Tx| {
+            crate::inspector_dispatch::select_field_text(state, row_index, column, tx)
+        })
+        .build(kit)
+        .key(format!("row-inspector-select-text-{row_index}-{column}"))
+}
 
 /// Stable shared-element id pairing the clicked grid row with the row inspector.
 /// `None` without an addressable source or under Reduce Motion, so a morph only
@@ -457,6 +482,18 @@ mod tests {
         let row = inspect_row(&grid, 0).unwrap();
         assert_eq!(row.cells[0].mode_label.as_deref(), Some("UTC"));
         assert!(row.cells[1].mode_label.is_none());
+    }
+
+    #[test]
+    fn invalid_json_keeps_exact_plain_bytes_for_selection() {
+        for raw in ["{not json", "plain   text", "{\"broken\":", ""] {
+            assert_eq!(canonical_field_text(Some(raw)).as_deref(), Some(raw));
+        }
+        assert_eq!(canonical_field_text(None), None);
+        assert_eq!(
+            canonical_field_text(Some(" { \"b\" : 2 } ")).as_deref(),
+            Some("{\"b\":2}")
+        );
     }
 
     #[test]

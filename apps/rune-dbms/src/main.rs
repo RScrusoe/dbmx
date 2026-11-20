@@ -38,6 +38,7 @@ mod filter_editor;
 mod filter_editor_view;
 mod filter_host;
 #[cfg(test)]
+#[allow(unused_mut)]
 mod inspector_acceptance_tests;
 mod inspector_dispatch;
 mod keybind_catalog;
@@ -67,6 +68,8 @@ mod snapshot_diff;
 mod start_view;
 mod startup_host;
 mod startup_session;
+#[allow(dead_code)]
+mod status_bar;
 mod table_sidebar_host;
 mod table_sidebar_navigation;
 mod tabs;
@@ -692,6 +695,16 @@ impl row_count_host::Host for State {
         &mut self.row_count
     }
     fn request_exact_row_count(&mut self, _tx: &mut Tx) {
+        browse_refresh_host::dispatch_count(self, true);
+    }
+}
+
+impl status_bar::Host for State {
+    fn show_filters(&mut self, _tx: &mut Tx) {
+        self.filter_value.focused = true;
+    }
+
+    fn request_exact_count(&mut self, _tx: &mut Tx) {
         browse_refresh_host::dispatch_count(self, true);
     }
 }
@@ -2537,6 +2550,23 @@ fn take_pending_recent_visit(
 }
 
 fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>) {
+    request_table_page_inner(s, refresh, sort, false);
+}
+
+/// Filter-driven reload. The request keeps its generation token but uses a
+/// local loading flag, so the retained grid stays mounted and only the thin
+/// strip under the filters appears. The footer status stays the source of
+/// truth; no full-page loading pane is introduced.
+pub(crate) fn request_filter_page(s: &mut State) {
+    request_table_page_inner(s, true, None, true);
+}
+
+fn request_table_page_inner(
+    s: &mut State,
+    refresh: bool,
+    sort: Option<TableSortInput>,
+    local_loading: bool,
+) {
     // Consume the one-shot status now: it belongs only to the refresh that
     // immediately follows the write that produced it. A later request sees
     // None, and a superseded completion drops the status with its page.
@@ -2552,6 +2582,7 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
     let (Some(profile), Some(database), Some(table)) =
         (s.profile.clone(), s.database.clone(), s.table.clone())
     else {
+        s.browse.filter_loading = false;
         s.browse_refresh.complete_current();
         return;
     };
@@ -2562,6 +2593,7 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
             .map(|tabs| tabs.active().id.clone())
             .unwrap_or_default();
         s.loading = false;
+        s.browse.filter_loading = false;
         s.status = "Engine unavailable".into();
         s.set_connection_status(ConnectionStatus::Failed);
         navigation_host::page_failed(s, &tab_id, &profile, &database, &table);
@@ -2598,7 +2630,12 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
     };
     s.error = None;
     s.retained_data_error = None;
-    s.loading = true;
+    if local_loading {
+        s.browse.filter_loading = true;
+    } else {
+        s.browse.filter_loading = false;
+        s.loading = true;
+    }
     s.table_load_started_at = Some(browse_refresh_host::monotonic_now());
     s.table_load_elapsed_secs = 0;
     let handle = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|x| x.clone()));
@@ -2873,6 +2910,7 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                     }
                 });
                 s.loading = false;
+                s.browse.filter_loading = false;
                 s.table_load_started_at = None;
                 s.table_load_elapsed_secs = 0;
                 s.page_loaded_at = Some(browse_refresh_host::monotonic_now());
@@ -2904,6 +2942,7 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                 }
                 s.error = Some(e);
                 s.loading = false;
+                s.browse.filter_loading = false;
                 s.table_load_started_at = None;
                 s.table_load_elapsed_secs = 0;
             }
@@ -3214,9 +3253,20 @@ fn previous_page(s: &mut State) {
 fn copy_grid_selection(s: &mut State, tx: &mut Tx) {
     match grid::GridStateAccess::grid_state(s).selected_rows_pasteboard_forms() {
         Ok(forms) => {
-            if s.clipboard_mode != ClipboardMode::System
-                || clipboard_pasteboard::write_system_pasteboard(&forms).is_err()
-            {
+            let needs_fallback = if s.clipboard_mode == ClipboardMode::System {
+                match clipboard_pasteboard::write_system_pasteboard(&forms) {
+                    Ok(()) => false,
+                    Err(_) => {
+                        // The write returns only after its main-queue commit was
+                        // acknowledged or the ownership token was revoked, so a
+                        // late commit cannot overwrite this single-type copy.
+                        true
+                    }
+                }
+            } else {
+                true
+            };
+            if needs_fallback {
                 tx.copy(forms.string);
             }
             s.status = "Selected rows copied".into();
@@ -3636,9 +3686,10 @@ fn next_page(s: &mut State) {
 }
 
 fn stop_page_load(s: &mut State) {
-    if s.loading {
+    if s.loading || s.browse.filter_loading {
         next_generation(&mut s.page_generation);
         s.loading = false;
+        s.browse.filter_loading = false;
         s.status = "Stopped waiting · request may finish in the engine".into();
         s.table_load_started_at = None;
         s.table_load_elapsed_secs = 0;
@@ -4568,13 +4619,6 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .min_w(0.0)
             .min_h(0.0)
             .gap(0.0);
-        let browse_status = s
-            .grid
-            .local_sort_error()
-            .or(s.error.as_deref())
-            .unwrap_or(&s.status)
-            .to_owned();
-        let browse_status_is_error = s.error.is_some();
         let refresh_table = s.table.clone();
         let page_refresh = IconButton::new(&rune_theme_opencode::icons::REFRESH)
             .variant(IconButtonVariant::Ghost)
@@ -4622,15 +4666,6 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .on_press(next_page)
             .build(&k)
             .key("browse-page-next");
-        let page_range = if s.grid.row_count() == 0 {
-            "No matching rows".to_owned()
-        } else {
-            format!(
-                "Rows {}–{}",
-                s.browse.offset + 1,
-                s.browse.offset + s.grid.row_count() as u64
-            )
-        };
         let filter_height =
             (56.0 + s.filter_editor.rows.len().min(3) as f32 * 34.0).clamp(90.0, 192.0);
         let filter_editor = filter_editor_view::view(s, cx, &k, overlays)
@@ -4719,6 +4754,31 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             rune::el()
         };
         browse = browse.child(filter_editor);
+        if s.browse.filter_loading {
+            // Filter-driven reloads keep the grid mounted: only this thin strip
+            // and its Cancel action appear directly below the filter rows.
+            browse = browse.child(
+                row()
+                    .key("filter-loading-row")
+                    .w_full()
+                    .h(24.0)
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        filter_editor_view::filter_loading_bar(&k, cx.is_reduced_motion())
+                            .grow(1.0),
+                    )
+                    .child(
+                        Button::new("Cancel")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(rune_kit::ControlSize::Small)
+                            .help("Stop loading this page")
+                            .on_press(stop_page_load)
+                            .build(&k)
+                            .key("filter-loading-cancel"),
+                    ),
+            );
+        }
         let copy = Button::new("Copy rows")
             .variant(ButtonVariant::Neutral)
             .control_size(rune_kit::ControlSize::Small)
@@ -4885,7 +4945,6 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     .key("browse-auto-refresh-stop"),
             );
         }
-        let count_control = row_count_host::control(s, &k);
         let selected_count = s.grid.selected_row_indices().len();
         let selection_segment = if selected_count > 1 {
             text(format!("{selected_count} selected"))
@@ -4901,86 +4960,52 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .iter()
             .filter(|row| row.enabled)
             .count();
-        let filter_segment = if enabled_filters == 1 {
-            text("1 filter")
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .key("browse-filter-summary")
-        } else if enabled_filters > 1 {
-            text(format!("{enabled_filters} filters"))
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .key("browse-filter-summary")
-        } else {
-            el()
-        };
         let active_sort = if s.grid.local_sort_enabled() {
             s.browse.local_sort.as_ref()
         } else {
             s.browse.sort.as_ref()
         };
-        let sort_segment = match active_sort {
-            Some(sort) => {
-                let arrow = match sort.direction {
-                    TableSortDirection::Ascending => "↑",
-                    TableSortDirection::Descending => "↓",
-                };
-                let scope = if s.grid.local_sort_enabled() {
-                    " (page)"
-                } else {
-                    ""
-                };
-                text(format!("{arrow} {}{scope}", sort.column))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .key("browse-sort-summary")
-            }
-            None => el(),
+        let bar_sort = active_sort.map(|sort| status_bar::SortSummary {
+            column: sort.column.clone(),
+            direction: sort.direction,
+            scope: if s.grid.local_sort_enabled() {
+                status_bar::SortScope::Page
+            } else {
+                status_bar::SortScope::Database
+            },
+        });
+        let bar_total = match row_count_host::Host::row_count_host(s).state() {
+            row_count_host::RowCountState::Available(count) => Some(count),
+            _ => None,
         };
-        let freshness_segment = if s.page_loaded_at.is_some() {
-            text(s.page_freshness_label.clone())
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .key("browse-freshness")
+        let bar_state = if s.loading {
+            status_bar::BarState::Loading
+        } else if let Some(error) = s.grid.local_sort_error().or(s.error.as_deref()) {
+            status_bar::BarState::Error(error.to_owned())
+        } else if s.status.contains("Stopped") || s.status.contains("Cancelled") {
+            status_bar::BarState::Cancelled
         } else {
-            el()
+            status_bar::BarState::Ready
         };
-        let status_detail_segment = if s.status == CURRENT_VIEW_SQL_COPY_TITLE {
-            s.status_detail
-                .as_deref()
-                .map(|detail| {
-                    text(detail.to_owned())
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .key("browse-status-detail")
-                })
-                .unwrap_or_else(el)
-        } else {
-            el()
+        let bar = status_bar::StatusBarSnapshot {
+            first_row: (s.grid.row_count() > 0).then_some(s.browse.offset + 1),
+            rows_on_page: s.grid.row_count(),
+            total: bar_total,
+            enabled_filters,
+            sort: bar_sort,
+            freshness: s
+                .page_loaded_at
+                .is_some()
+                .then(|| s.page_freshness_label.clone()),
+            exact_count_loading: row_count_host::Host::row_count_host(s).is_resolving_exact_count(),
+            state: bar_state,
+            notice: if s.status == CURRENT_VIEW_SQL_COPY_TITLE {
+                s.status_detail.clone()
+            } else {
+                None
+            },
         };
-        let loading_indicator = if s.loading {
-            text("Loading…")
-                .key("browse-loading-indicator")
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-        } else {
-            el()
-        };
-        let status_segment = text(if s.loading {
-            String::new()
-        } else {
-            browse_status.clone()
-        })
-        .font(k.ty.small)
-        .color(if browse_status_is_error {
-            k.c.danger.fg
-        } else {
-            k.c.text_muted
-        })
-        .truncate()
-        .max_w(160.0)
-        .help(browse_status)
-        .key("browse-status-text");
+        let status_bar_view = status_bar::view(&bar, s, &k);
         let footer = row()
             .key("browse-status-footer")
             .w_full()
@@ -4990,7 +5015,6 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .center_y()
             .gap(4.0)
             .child(find_toggle)
-            .child(loading_indicator)
             .child(find_controls)
             .child(copy)
             .child(export)
@@ -5009,18 +5033,12 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .child(page_refresh)
             .child(page_stop)
             .child(previous)
-            .child(text(page_range).font(k.ty.small).color(k.c.text_muted))
             .child(next)
             .child(auto_controls)
-            .child(count_control)
-            // Informational segments trail the actionable controls so they
-            // never push a required control out of the footer viewport.
+            // The status bar owns count, filters, sort, freshness and state;
+            // it trails the actionable controls so none are pushed off-screen.
             .child(selection_segment)
-            .child(filter_segment)
-            .child(sort_segment)
-            .child(freshness_segment)
-            .child(status_detail_segment)
-            .child(status_segment);
+            .child(status_bar_view);
         content = content.child(footer);
     } else if let Some(table) = s.table.as_deref() {
         let slow_load = s.loading && s.table_load_elapsed_secs >= SLOW_LOAD_ESCAPE_SECS;
@@ -6157,7 +6175,10 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
         if let Some(chip) = mode_chip {
             header_row = header_row.child(chip);
         }
-        header_row = header_row.child(capture).child(copy);
+        header_row = header_row
+            .child(capture)
+            .child(copy)
+            .child(grid::inspector::select_text_button(row_index, column, kit));
         if let Some(toggle) = toggle {
             header_row = header_row.child(toggle);
         }
@@ -6503,6 +6524,7 @@ fn shell_poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use filter_editor_view::FilterEditorHost;
     use query::query_view::QueryConsoleHost;
     use rune::{Env, Key, KeyEvent, Runtime};
 
@@ -13396,8 +13418,8 @@ mod tests {
                     "page-size-trigger",
                     "browse-page-previous",
                     "browse-page-next",
-                    "status-footer-row-count",
-                    "status-footer-exact-count",
+                    "status-bar-count",
+                    "status-bar-exact-count",
                 ];
                 assert!(footer[0] >= 260.0, "footer overlaps sidebar: {footer:?}");
                 assert!(footer[3] <= 36.0, "footer must remain one row: {footer:?}");
@@ -13663,6 +13685,105 @@ mod tests {
     }
 
     #[test]
+    fn filter_loading_strip_keeps_the_grid_mounted_and_cancel_stops_it() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("filter-strip"));
+        state.browse.filter_loading = true;
+        let generation = state.page_generation;
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
+        runtime.frame(0.0);
+        let keys: Vec<String> = runtime
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.key)
+            .collect();
+        assert!(keys.iter().any(|key| key == "filter-loading-row"));
+        assert!(keys.iter().any(|key| key == "filter-loading-progress"));
+        assert!(keys.iter().any(|key| key == "filter-loading-cancel"));
+        assert!(
+            keys.iter().any(|key| key == "browse-grid"),
+            "the grid stays mounted during a filter reload"
+        );
+        assert!(!keys.iter().any(|key| key == "browse-page-unavailable"));
+        assert!(!keys.iter().any(|key| key == "browse-loading-indicator"));
+
+        click_browse_control(&mut runtime, "filter-loading-cancel");
+        assert!(!runtime.state.browse.filter_loading);
+        assert!(runtime.state.page_generation > generation);
+        // Tab panel motion can keep the previous frame mounted briefly; let
+        // the transition settle before checking the strip is gone.
+        for _ in 0..30 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let keys: Vec<String> = runtime
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.key)
+            .collect();
+        assert!(!keys.iter().any(|key| key == "filter-loading-row"));
+    }
+
+    #[test]
+    fn filter_apply_effect_uses_only_the_local_loading_flag() {
+        // Enter in the filter value validates and dispatches this exact effect
+        // (see filter_editor_view::apply_filters).
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("filter-enter"));
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
+        runtime.frame(0.0);
+        runtime
+            .state
+            .filter_editor_effect(filter_editor::FilterEditorEffect::Apply(vec![
+                my_dbms_ffi::TableFilterInput {
+                    column: "state".into(),
+                    operator: my_dbms_ffi::TableFilterOperator::Equal,
+                    value: Some("seed".into()),
+                    second_value: None,
+                },
+            ]));
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime.state.browse.filter_loading,
+            "filter apply starts a local filter load"
+        );
+        assert!(
+            !runtime.state.loading,
+            "filter apply must not set the whole-page loading flag"
+        );
+        runtime.frame(0.0);
+        let keys: Vec<String> = runtime
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.key)
+            .collect();
+        assert!(keys.iter().any(|key| key == "filter-loading-progress"));
+        assert!(keys.iter().any(|key| key == "browse-grid"));
+        assert!(!keys.iter().any(|key| key == "browse-page-unavailable"));
+    }
+
+    #[test]
+    fn reduced_motion_filter_loader_is_static_without_an_animated_strip() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.browse.filter_loading = true;
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.0);
+        let keys: Vec<String> = runtime
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.key)
+            .collect();
+        assert!(keys
+            .iter()
+            .any(|key| key == "filter-loading-progress-static"));
+        assert!(!keys.iter().any(|key| key == "filter-loading-progress"));
+        assert!(keys.iter().any(|key| key == "filter-loading-cancel"));
+    }
+
+    #[test]
     fn slow_load_escape_appears_only_after_threshold_and_reloads_without_filters() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
@@ -13862,12 +13983,22 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing footer segment {key}"))
         };
         assert_eq!(text_of("browse-selection-count"), "2 selected");
-        assert_eq!(text_of("browse-filter-summary"), "1 filter");
         assert!(
-            text_of("browse-sort-summary").contains("created_at")
-                && text_of("browse-sort-summary").contains("(page)")
+            elements
+                .iter()
+                .any(|e| e.text.as_deref() == Some("1 filter")),
+            "the filter chip must show the active filter count"
         );
-        assert_eq!(text_of("browse-freshness"), "Updated just now");
+        assert!(
+            text_of("status-bar-sort").contains("created_at")
+                && text_of("status-bar-sort").contains("(page)")
+        );
+        assert!(
+            !elements
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Updated just now")),
+            "just-now freshness is noise and must not be shown"
+        );
     }
 
     #[test]

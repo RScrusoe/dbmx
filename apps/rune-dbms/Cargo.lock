@@ -3650,6 +3650,7 @@ dependencies = [
 name = "rune-dbms"
 version = "0.1.0"
 dependencies = [
+ "dispatch2",
  "jiff",
  "my-dbms-ffi",
  "objc2 0.5.3",

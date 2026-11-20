@@ -351,6 +351,15 @@ mod tests {
     }
 
     #[test]
+    fn malformed_and_scalar_values_never_produce_a_tree() {
+        for raw in ["{not json", "{\"a\":", "[]x", "true", "42", "\"text\""] {
+            assert_eq!(tree_if_eligible("longtext", raw, true), None, "{raw:?}");
+            assert_eq!(tree_if_eligible("JSON", raw, true), None, "{raw:?}");
+        }
+        assert!(tree_if_eligible("longtext", r#"{"background_tracing_id":1}"#, true).is_some());
+    }
+
+    #[test]
     fn parsed_tree_sorts_keys_and_formats_without_touching_raw_input() {
         let raw = " {\"z\": 1, \"a\": [true, null]} ";
         let tree = tree_if_eligible("JSON", raw, true).unwrap();

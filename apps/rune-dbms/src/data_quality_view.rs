@@ -103,6 +103,106 @@ fn picker(s: &State, k: &Kit) -> El {
         .child(list.h(180.0))
 }
 
+/// Stable copy-button keys for orphan SQL rows.
+pub(crate) fn orphan_copy_keys(
+    counts: &[my_dbms_ffi::data_quality::OrphanForeignKeyCount],
+) -> Vec<String> {
+    counts
+        .iter()
+        .enumerate()
+        .map(|(index, count)| format!("data-quality-orphan-copy-{}-{index}", count.column))
+        .collect()
+}
+
+fn orphan_section(s: &State, k: &Kit) -> El {
+    let state = &s.overview.data_quality;
+    let mut section = col().w_full().gap(8.0).child(
+        text("Orphan foreign keys")
+            .font(rune::TextStyle::new(14.0, 650.0))
+            .color(k.c.text_base),
+    );
+    if let Some(error) = &state.orphan_error {
+        section = section.child(text(error).color(k.c.danger.fg).wrap_anywhere());
+    }
+    if state.orphan_loading {
+        section = section.child(
+            text("Counting orphans over the same bounded sample…")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    }
+    if let Some(counts) = &state.orphan_result {
+        let keys = orphan_copy_keys(counts);
+        if counts.is_empty() {
+            section = section.child(
+                text("No eligible single-column FK relations were found.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            );
+        }
+        for (index, count) in counts.iter().enumerate() {
+            section = section.child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .padding(8.0)
+                    .radius(6.0)
+                    .fill(k.c.layer_02)
+                    .child(
+                        text(format!(
+                            "{} → {}.{} — {} orphans · {} rows read · {}",
+                            count.column,
+                            count.referenced_table,
+                            count.referenced_column,
+                            count.orphans,
+                            count.sampled_rows,
+                            if count.exact { "exact" } else { "sampled" }
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .wrap_anywhere(),
+                    )
+                    .child(
+                        text(&count.sql)
+                            .font(k.ty.mono)
+                            .color(k.c.text_muted)
+                            .w_full()
+                            .wrap_anywhere(),
+                    )
+                    .child(copy_button(
+                        count.sql.clone(),
+                        "Copy SQL",
+                        keys.get(index).cloned().unwrap_or_default(),
+                        k,
+                    )),
+            );
+        }
+    }
+    let mut actions = row().w_full().gap(8.0).child(
+        Button::new("Check orphan FKs")
+            .variant(ButtonVariant::Ghost)
+            .disabled(state.orphan_loading || state.orphan_relations.is_empty())
+            .on_press(|s: &mut State| {
+                data_quality::request_orphans(
+                    s,
+                    data_quality::DataQualityIntent::from_user_action(),
+                );
+            })
+            .build(k)
+            .key("data-quality-orphans-run"),
+    );
+    if state.orphan_loading {
+        actions = actions.child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .on_press(data_quality::cancel_orphans)
+                .build(k)
+                .key("data-quality-orphans-cancel"),
+        );
+    }
+    section.child(actions)
+}
+
 fn copy_button(sql: String, label: &str, key: String, k: &Kit) -> El {
     Button::new(label)
         .variant(ButtonVariant::Ghost)
@@ -240,6 +340,11 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
                 .child(results(profile, k)),
         );
     }
+    if !state.orphan_relations.is_empty() || state.orphan_result.is_some() {
+        panel = panel
+            .child(el().role("separator").h(1.0).w_full().fill(k.c.border_base))
+            .child(orphan_section(s, k));
+    }
 
     let mut actions = row().w_full().gap(8.0).child(
         Button::new("Profile column")
@@ -348,5 +453,42 @@ mod tests {
     #[test]
     fn picker_slice_is_bounded() {
         assert!(MAX_VISIBLE_COLUMNS <= 100);
+    }
+
+    #[test]
+    fn orphan_copy_keys_are_stable_and_unique() {
+        use my_dbms_ffi::data_quality::OrphanForeignKeyCount;
+        let counts = vec![
+            OrphanForeignKeyCount {
+                column: "customer_id".into(),
+                referenced_table: "customers".into(),
+                referenced_column: "id".into(),
+                orphans: 1,
+                exact: true,
+                sampled_rows: 10,
+                sql: "SELECT 1".into(),
+            },
+            OrphanForeignKeyCount {
+                column: "job_id".into(),
+                referenced_table: "jobs".into(),
+                referenced_column: "id".into(),
+                orphans: 0,
+                exact: false,
+                sampled_rows: 100_000,
+                sql: "SELECT 2".into(),
+            },
+        ];
+        let keys = orphan_copy_keys(&counts);
+        assert_eq!(
+            keys,
+            vec![
+                "data-quality-orphan-copy-customer_id-0".to_owned(),
+                "data-quality-orphan-copy-job_id-1".to_owned()
+            ]
+        );
+        assert_eq!(
+            keys.iter().collect::<std::collections::HashSet<_>>().len(),
+            keys.len()
+        );
     }
 }

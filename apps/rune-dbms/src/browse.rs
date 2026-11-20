@@ -36,6 +36,10 @@ pub struct BrowseState {
     /// so a sequential Next and a revisit both reuse the retained Rust session.
     pub keyset_cursor: Option<Vec<PrimaryKeyValueInput>>,
     pub fetch_mode: PageFetchMode,
+    /// Local in-flight flag for a filter-driven reload. Unlike the global
+    /// `loading` flag this never swaps the mounted grid for a full-page pane;
+    /// it only mounts the thin progress strip under the filter editor.
+    pub filter_loading: bool,
 }
 
 impl Default for BrowseState {
@@ -53,6 +57,7 @@ impl Default for BrowseState {
             selected_row: None,
             keyset_cursor: None,
             fetch_mode: PageFetchMode::Offset,
+            filter_loading: false,
         }
     }
 }
@@ -173,6 +178,7 @@ mod tests {
             selected_row: Some("pk:row-1".into()),
             keyset_cursor: None,
             fetch_mode: PageFetchMode::Offset,
+            filter_loading: false,
         };
         sessions.save("one".into(), state.clone());
         assert_eq!(sessions.get("one"), state);

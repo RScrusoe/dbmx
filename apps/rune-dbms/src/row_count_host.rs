@@ -15,9 +15,9 @@ use std::sync::Arc;
 
 const MAX_COUNT_CACHE: usize = 64;
 const MAX_ID_LEN: usize = 256;
-const PENDING_TEXT: &str = "of …";
+const PENDING_TEXT: &str = "Counting…";
 const EXACT_HELP: &str =
-    "Measure the exact rows these filters match. Large tables may take a few seconds.";
+    "Count exact — measure the exact rows these filters match. Large tables may take a few seconds.";
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct CountContext {
@@ -133,7 +133,10 @@ impl RowCountState {
             Self::Unavailable => None,
             Self::Pending => Some(PENDING_TEXT.to_owned()),
             Self::Available(count) if count.is_exact => Some(format!("of {}", exact(count.value))),
-            Self::Available(count) => Some(format!("of ~{}", abbreviated(count.value))),
+            // An estimate of zero contradicts a loaded page; report no total
+            // rather than a confidently wrong "of ~0".
+            Self::Available(CountValue { value: 0, .. }) => None,
+            Self::Available(count) => Some(format!("of ≈{}", exact(count.value))),
         }
     }
 
@@ -146,7 +149,7 @@ impl RowCountState {
                 exact(count.value)
             )),
             Self::Available(count) => Some(format!(
-                "Approximately {} rows match the current filters. This is the server's estimate: use Get exact count to measure the matching set.",
+                "About {} rows match the current filters (server estimate). Use Count exact to measure the matching set.",
                 abbreviated(count.value)
             )),
         }
@@ -557,6 +560,8 @@ pub trait Host: 'static {
 
 /// Compact footer segment mirroring Swift: count text carries its full help
 /// description, and an exact action appears only while an estimate is shown.
+/// Kept for the mounted contract test; the app now renders `status_bar::view`.
+#[allow(dead_code)]
 pub fn control<H: Host>(host: &H, kit: &Kit) -> El {
     let state = host.row_count_host().state();
     let mut content = row().center_y().gap(4.0).key("row-count-control");
@@ -575,7 +580,7 @@ pub fn control<H: Host>(host: &H, kit: &Kit) -> El {
         let button = Button::new(if loading {
             "Counting…"
         } else {
-            "Get exact count"
+            "Count exact"
         })
         .variant(ButtonVariant::Ghost)
         .control_size(rune_kit::ControlSize::Mini)
@@ -892,13 +897,13 @@ mod tests {
     }
 
     #[test]
-    fn labels_match_swift_estimate_and_exact_formatting() {
+    fn labels_mark_estimates_and_never_claim_a_zero_total() {
         for (value, label) in [
-            (999, "of ~999"),
-            (1_200, "of ~1.2K"),
-            (45_000, "of ~45K"),
-            (1_234_567, "of ~1.2M"),
-            (3_400_000_000, "of ~3.4B"),
+            (999, "of ≈999"),
+            (1_200, "of ≈1,200"),
+            (45_000, "of ≈45,000"),
+            (1_234_567, "of ≈1,234,567"),
+            (3_400_000_000, "of ≈3,400,000,000"),
         ] {
             assert_eq!(
                 RowCountState::Available(CountValue {
@@ -911,8 +916,16 @@ mod tests {
             );
         }
         assert_eq!(
+            RowCountState::Available(CountValue {
+                value: 0,
+                is_exact: false
+            })
+            .footer_text(),
+            None
+        );
+        assert_eq!(
             RowCountState::Pending.footer_text().as_deref(),
-            Some("of …")
+            Some("Counting…")
         );
         assert_eq!(RowCountState::Unavailable.footer_text(), None);
         assert!(RowCountState::Available(CountValue {
@@ -975,7 +988,7 @@ mod tests {
         assert!(runtime
             .elements()
             .iter()
-            .any(|element| element.text.as_deref() == Some("Get exact count")));
+            .any(|element| element.text.as_deref() == Some("Count exact")));
         assert_eq!(runtime.state.exact_calls, 0);
         click(&mut runtime, "status-footer-exact-count");
         assert_eq!(runtime.state.exact_calls, 1);

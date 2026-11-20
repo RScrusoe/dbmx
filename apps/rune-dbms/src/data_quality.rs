@@ -6,7 +6,9 @@
 //! persisted, and dropped on tab close, context change, or explicit clear.
 
 use crate::*;
-use my_dbms_ffi::data_quality::{ColumnDataQualityProfile, DataQualityCancellation};
+use my_dbms_ffi::data_quality::{
+    ColumnDataQualityProfile, DataQualityCancellation, ForeignKeyDescription, OrphanForeignKeyCount,
+};
 
 /// Identity of one in-flight or completed profile, including the owning tab.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -32,6 +34,15 @@ pub(crate) struct DataQualityState {
     pub generation: u64,
     pub identity: Option<DataQualityIdentity>,
     pub cancellation: Option<DataQualityCancellation>,
+    /// F-085 cached single-column FK relations for the current table.
+    pub orphan_relations: Vec<ForeignKeyDescription>,
+    /// Process-lifetime orphan counts; never cached or persisted.
+    pub orphan_result: Option<Vec<OrphanForeignKeyCount>>,
+    pub orphan_loading: bool,
+    pub orphan_generation: u64,
+    pub orphan_identity: Option<DataQualityIdentity>,
+    pub orphan_cancellation: Option<DataQualityCancellation>,
+    pub orphan_error: Option<String>,
 }
 
 /// Explicit user intent. A background path cannot construct it.
@@ -65,6 +76,25 @@ fn current_identity(s: &State, column: &str) -> Option<DataQualityIdentity> {
     })
 }
 
+/// Reads only the F-085 in-memory FK tier for the current table. No catalog
+/// fetch and no durable write; unavailable metadata simply yields no relations.
+fn load_orphan_relations(s: &mut State) {
+    let (Some(engine), Some(profile), Some(database), Some(table)) = (
+        s.engine.clone(),
+        s.profile.clone(),
+        s.database.clone(),
+        s.table.clone(),
+    ) else {
+        s.overview.data_quality.orphan_relations.clear();
+        return;
+    };
+    let relations = engine.cached_foreign_keys_for_table(&profile, &database, &table);
+    s.overview.data_quality.orphan_relations = relations
+        .into_iter()
+        .filter(|key| my_dbms_ffi::data_quality::eligible_foreign_key(key))
+        .collect();
+}
+
 /// Opens the bounded column picker from a user action only.
 pub(crate) fn open(s: &mut State, _intent: DataQualityIntent) {
     if !current_profile_supports(s) {
@@ -77,6 +107,7 @@ pub(crate) fn open(s: &mut State, _intent: DataQualityIntent) {
         return;
     }
     let _ = next_generation(&mut s.overview.data_quality.generation);
+    load_orphan_relations(s);
     let columns = s
         .grid
         .column_metadata()
@@ -95,6 +126,11 @@ pub(crate) fn open(s: &mut State, _intent: DataQualityIntent) {
     s.overview.data_quality.loading = false;
     s.overview.data_quality.identity = None;
     s.overview.data_quality.cancellation = None;
+    s.overview.data_quality.orphan_result = None;
+    s.overview.data_quality.orphan_error = None;
+    s.overview.data_quality.orphan_loading = false;
+    s.overview.data_quality.orphan_identity = None;
+    s.overview.data_quality.orphan_cancellation = None;
     s.overview.data_quality.open = true;
 }
 
@@ -104,6 +140,17 @@ pub(crate) fn close(s: &mut State) {
     }
     s.overview.data_quality.open = false;
     clear(s);
+}
+
+fn drop_orphan_state(s: &mut State) {
+    if let Some(token) = s.overview.data_quality.orphan_cancellation.take() {
+        token.cancel();
+    }
+    let _ = next_generation(&mut s.overview.data_quality.orphan_generation);
+    s.overview.data_quality.orphan_result = None;
+    s.overview.data_quality.orphan_error = None;
+    s.overview.data_quality.orphan_loading = false;
+    s.overview.data_quality.orphan_identity = None;
 }
 
 /// Explicit clear: drops the in-memory snapshot without closing the picker.
@@ -116,6 +163,7 @@ pub(crate) fn clear(s: &mut State) {
     s.overview.data_quality.error = None;
     s.overview.data_quality.loading = false;
     s.overview.data_quality.identity = None;
+    drop_orphan_state(s);
 }
 
 pub(crate) fn cancel(s: &mut State) {
@@ -134,6 +182,7 @@ pub(crate) fn cancel(s: &mut State) {
     s.overview.data_quality.loading = false;
     s.overview.data_quality.identity = None;
     s.overview.data_quality.result = None;
+    drop_orphan_state(s);
 }
 
 pub(crate) fn select_column(s: &mut State, column: String) {
@@ -143,6 +192,7 @@ pub(crate) fn select_column(s: &mut State, column: String) {
     s.overview.data_quality.selected_column = Some(column);
     s.overview.data_quality.result = None;
     s.overview.data_quality.error = None;
+    drop_orphan_state(s);
 }
 
 /// Drops every in-memory profile artifact when the connection context moves.
@@ -164,6 +214,10 @@ pub(crate) fn invalidate(s: &mut State) {
     s.overview.data_quality.error = None;
     s.overview.data_quality.loading = false;
     s.overview.data_quality.identity = None;
+    drop_orphan_state(s);
+    // Context invalidation drops the cached FK relations too: they belong to
+    // the old profile/database/table and are reloaded on the next open.
+    s.overview.data_quality.orphan_relations.clear();
 }
 
 /// Runs one profile on a worker. Reachable only through the user-facing action.
@@ -236,6 +290,96 @@ pub(crate) fn complete(
             )
         }
     }
+}
+
+/// Starts the explicit orphan check on a worker, using only cached FK metadata.
+pub(crate) fn request_orphans(s: &mut State, _intent: DataQualityIntent) {
+    let state = &s.overview.data_quality;
+    if state.orphan_loading
+        || !state.open
+        || !current_profile_supports(s)
+        || state.orphan_relations.is_empty()
+    {
+        return;
+    }
+    let Some(column) = state
+        .selected_column
+        .clone()
+        .or_else(|| state.columns.first().cloned())
+    else {
+        return;
+    };
+    let Some(identity) = current_identity(s, &column) else {
+        return;
+    };
+    let (Some(engine), Some(handle)) = (
+        s.engine.clone(),
+        ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())),
+    ) else {
+        return;
+    };
+    let profile_id = identity.profile.clone();
+    let database = identity.database.clone();
+    let table = identity.table.clone();
+    let columns = s.grid.column_metadata();
+    let filters = s.browse.filters.clone();
+    let relations = s.overview.data_quality.orphan_relations.clone();
+    let generation = next_generation(&mut s.overview.data_quality.orphan_generation);
+    let token = DataQualityCancellation::new();
+    let state = &mut s.overview.data_quality;
+    state.orphan_cancellation = Some(token.clone());
+    state.orphan_loading = true;
+    state.orphan_error = None;
+    state.orphan_result = None;
+    state.orphan_identity = Some(identity.clone());
+
+    std::thread::spawn(move || {
+        let result = engine.profile_orphan_foreign_keys(
+            profile_id,
+            database,
+            table,
+            identity.column.clone(),
+            &columns,
+            &filters,
+            &relations,
+            generation,
+            &token,
+        );
+        handle.update(move |s, _| complete_orphans(s, identity, generation, result));
+    });
+}
+
+pub(crate) fn complete_orphans(
+    s: &mut State,
+    identity: DataQualityIdentity,
+    generation: u64,
+    result: Result<Vec<OrphanForeignKeyCount>, my_dbms_ffi::ExplorerError>,
+) {
+    let state = &mut s.overview.data_quality;
+    if state.orphan_generation != generation || state.orphan_identity.as_ref() != Some(&identity) {
+        return;
+    }
+    state.orphan_loading = false;
+    state.orphan_cancellation = None;
+    state.orphan_identity = None;
+    match result {
+        Ok(counts) => state.orphan_result = Some(counts),
+        Err(_) => state.orphan_error = Some("The orphan check could not be completed.".into()),
+    }
+}
+
+pub(crate) fn cancel_orphans(s: &mut State) {
+    let identity = s.overview.data_quality.orphan_identity.clone();
+    if let Some(token) = s.overview.data_quality.orphan_cancellation.take() {
+        token.cancel();
+    }
+    let run_token = s.overview.data_quality.orphan_generation;
+    if let (Some(engine), Some(profile)) = (s.engine.clone(), identity.map(|id| id.profile)) {
+        std::thread::spawn(move || {
+            let _ = engine.cancel_data_quality_query(profile, run_token);
+        });
+    }
+    drop_orphan_state(s);
 }
 
 /// Copy payload for one metric's SQL. Copying never executes the statement.
@@ -400,5 +544,68 @@ mod tests {
             Some(profile.metrics[0].sql.as_str())
         );
         assert_eq!(metric_sql_text(&profile, 1), None);
+    }
+
+    fn orphan_count() -> OrphanForeignKeyCount {
+        OrphanForeignKeyCount {
+            column: "customer_id".into(),
+            referenced_table: "customers".into(),
+            referenced_column: "id".into(),
+            orphans: 3,
+            exact: true,
+            sampled_rows: 40,
+            sql: "SELECT COUNT(*) AS dq_orphans FROM (SELECT 1) AS child".into(),
+        }
+    }
+
+    #[test]
+    fn orphan_check_requires_cached_relations_and_an_open_modal() {
+        let mut s = state();
+        assert!(s.overview.data_quality.orphan_relations.is_empty());
+        request_orphans(&mut s, DataQualityIntent::from_user_action());
+        assert!(!s.overview.data_quality.orphan_loading);
+        assert!(s.overview.data_quality.orphan_result.is_none());
+    }
+
+    #[test]
+    fn stale_orphan_completion_cannot_install_results() {
+        let mut s = state();
+        let identity = DataQualityIdentity {
+            tab_id: "tab-a".into(),
+            profile: "profile-a".into(),
+            database: "tenant_a".into(),
+            table: "events".into(),
+            column: "email".into(),
+        };
+        s.overview.data_quality.orphan_identity = Some(identity.clone());
+        s.overview.data_quality.orphan_loading = true;
+        let stale = s.overview.data_quality.orphan_generation.wrapping_add(1);
+        complete_orphans(&mut s, identity, stale, Ok(vec![orphan_count()]));
+        assert!(s.overview.data_quality.orphan_result.is_none());
+        assert!(s.overview.data_quality.orphan_loading);
+    }
+
+    #[test]
+    fn invalidate_and_clear_drop_orphan_results() {
+        let mut s = state();
+        s.overview.data_quality.orphan_result = Some(vec![orphan_count()]);
+        s.overview.data_quality.orphan_loading = true;
+        s.overview
+            .data_quality
+            .orphan_relations
+            .push(ForeignKeyDescription {
+                column: "customer_id".into(),
+                referenced_table: "customers".into(),
+                referenced_column: "id".into(),
+            });
+        clear(&mut s);
+        assert!(s.overview.data_quality.orphan_result.is_none());
+        assert!(!s.overview.data_quality.orphan_loading);
+
+        s.overview.data_quality.orphan_result = Some(vec![orphan_count()]);
+        invalidate(&mut s);
+        assert!(s.overview.data_quality.orphan_result.is_none());
+        assert!(s.overview.data_quality.orphan_relations.is_empty());
+        assert!(s.overview.data_quality.orphan_identity.is_none());
     }
 }

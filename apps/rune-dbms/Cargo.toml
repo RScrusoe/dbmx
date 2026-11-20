@@ -32,6 +32,8 @@ unicode-segmentation = "1.13.3"
 jiff = "=0.2.40"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Exact versions already pinned in Cargo.lock; no new crate or version.
+dispatch2 = "=0.3.1"
 # Same versions already pinned in Cargo.lock (used by Rune's own pasteboard
 # writer): no new crate or version, only a direct path to multi-type writes.
 objc2 = "0.5.2"

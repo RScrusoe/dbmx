@@ -3,9 +3,10 @@
 //! The plain string is one of three forms written to a single pasteboard item,
 //! so a plain-text paste stays byte-identical while spreadsheet apps can pick
 //! the tabular or HTML form. Formats are written HTML, tabular text, plain
-//! string last. A worker builds the item off the UI thread; only a build whose
-//! result the caller accepted within the bound may commit it. A build that
-//! times out is abandoned and can never reach `clearContents`/`writeObjects`.
+//! string last. A worker prepares the pure data; the AppKit item is built and
+//! committed on the main queue because NSPasteboard is not thread-safe. Only a
+//! build whose result the caller accepted within the bound may commit; a build
+//! that times out is abandoned and can never reach `clearContents`/`writeObjects`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -58,24 +59,55 @@ enum Decision {
     Abandon,
 }
 
-/// Build and commit on a worker, and do not report success until the commit
-/// has been acknowledged.
+/// The production commit path. Kept as a constant so a test can assert that
+/// system writes always use the main queue and never an inline worker commit.
+#[cfg(target_os = "macos")]
+const SYSTEM_DISPATCH: fn(PasteboardJob) = dispatch_job_to_main;
+
+#[cfg(not(target_os = "macos"))]
+const SYSTEM_DISPATCH: fn(PasteboardJob) = |job| job();
+
+type PasteboardJob = Box<dyn FnOnce() + Send>;
+
+#[cfg(target_os = "macos")]
+fn dispatch_job_to_main(job: PasteboardJob) {
+    use dispatch2::DispatchQueue;
+    DispatchQueue::main().exec_async(|| job());
+}
+
+#[cfg(not(target_os = "macos"))]
+fn dispatch_job_to_main(job: PasteboardJob) {
+    job();
+}
+
+/// Prepare pure data on a worker, then dispatch the commit to `target` and do
+/// not report success until that commit has been acknowledged.
 ///
-/// The AppKit item is not thread-safe and cannot be moved back to the caller,
-/// so build and commit both stay on the worker. The caller's `Decision` is the
-/// ownership token: only an accepted write may call `clearContents`. Waiting
-/// for the commit ACK means a caller cannot start a newer copy while this
-/// commit is still pending, so a stale commit cannot overwrite it.
-fn write_bounded<T, B, C>(build: B, commit: C, timeout: Duration) -> Result<(), String>
+/// The AppKit item is not thread-safe and `Retained<NSPasteboardItem>` is not
+/// `Send` at the locked objc2-app-kit version, so the worker carries only the
+/// plain strings; the main queue builds the item and commits it. The caller's
+/// `Decision` is the ownership token: only an accepted write may call
+/// `clearContents`. Waiting for the commit ACK means a caller cannot start a
+/// newer copy while this commit is still pending, so a stale commit cannot
+/// overwrite it.
+fn write_bounded_with<T, B, C, D>(
+    build: B,
+    commit: C,
+    dispatch: D,
+    timeout: Duration,
+) -> Result<(), String>
 where
     B: FnOnce() -> Result<T, String> + Send + 'static,
     C: FnOnce(T) -> Result<(), String> + Send + 'static,
+    D: Fn(PasteboardJob) + Send + 'static,
+    T: Send + 'static,
 {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
     let (decision_tx, decision_rx) = mpsc::channel::<Decision>();
-    let (ack_tx, ack_rx) = mpsc::channel::<()>();
+    let (ack_tx, ack_rx) = mpsc::channel::<Result<(), String>>();
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = cancelled.clone();
+    let job_cancelled = cancelled.clone();
     std::thread::Builder::new()
         .name("mydbms-pasteboard".into())
         .spawn(move || {
@@ -95,10 +127,23 @@ where
             let _guard = COMMIT_GATE
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if !worker_cancelled.load(Ordering::SeqCst) {
-                let _ = commit(item);
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+            let job = Box::new(move || {
+                if !job_cancelled.load(Ordering::SeqCst) {
+                    let _ = commit(item);
+                }
+                let _ = done_tx.send(());
+            }) as PasteboardJob;
+            dispatch(job);
+            match done_rx.recv_timeout(timeout) {
+                Ok(()) => {
+                    let _ = ack_tx.send(Ok(()));
+                }
+                Err(error) => {
+                    worker_cancelled.store(true, Ordering::SeqCst);
+                    let _ = ack_tx.send(Err(format!("pasteboard commit: {error}")));
+                }
             }
-            let _ = ack_tx.send(());
         })
         .map_err(|error| format!("pasteboard worker: {error}"))?;
 
@@ -106,7 +151,7 @@ where
         Ok(Ok(())) => {
             let _ = decision_tx.send(Decision::Commit);
             match ack_rx.recv_timeout(timeout) {
-                Ok(()) => Ok(()),
+                Ok(result) => result,
                 Err(error) => {
                     cancelled.store(true, Ordering::SeqCst);
                     Err(format!("pasteboard commit: {error}"))
@@ -125,15 +170,30 @@ where
     }
 }
 
+/// Test seam: run the commit inline on the worker.
+#[cfg(test)]
+fn write_bounded<T, B, C>(build: B, commit: C, timeout: Duration) -> Result<(), String>
+where
+    B: FnOnce() -> Result<T, String> + Send + 'static,
+    C: FnOnce(T) -> Result<(), String> + Send + 'static,
+    T: Send + 'static,
+{
+    write_bounded_with(build, commit, |job| job(), timeout)
+}
+
 /// Write all three representations to the system pasteboard in one item.
 ///
 /// Returns `Err` on any OS refusal, build error or worker timeout so callers
 /// can fall back to the original single-type `Tx::copy` write.
 pub fn write_system_pasteboard(forms: &PasteboardForms) -> Result<(), String> {
     let forms = forms.clone();
-    write_bounded(
-        move || build_item(&forms),
-        |item| commit_item(&item),
+    write_bounded_with(
+        move || Ok(forms),
+        |forms: PasteboardForms| {
+            let item = build_item(&forms)?;
+            commit_item(&item)
+        },
+        SYSTEM_DISPATCH,
         Duration::from_secs(2),
     )
 }
@@ -289,6 +349,61 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("the accepted worker must commit");
         assert_eq!(*committed.lock().unwrap(), vec![9]);
+    }
+
+    #[test]
+    fn system_writes_target_the_main_queue() {
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                SYSTEM_DISPATCH as *const () as usize, dispatch_job_to_main as *const () as usize,
+                "system writes must use the main-queue dispatcher"
+            );
+            let _ = dispatch2::DispatchQueue::main();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = SYSTEM_DISPATCH;
+    }
+
+    #[test]
+    fn deferred_commit_cannot_clobber_the_fallback() {
+        let slot = Arc::new(Mutex::new(None::<PasteboardJob>));
+        let captured = slot.clone();
+        let (dispatched_tx, dispatched_rx) = mpsc::channel::<()>();
+        let committed = Arc::new(AtomicBool::new(false));
+        let flag = committed.clone();
+        let (result_tx, result_rx) = mpsc::channel::<Result<(), String>>();
+        std::thread::spawn(move || {
+            let result = write_bounded_with(
+                || Ok(1u64),
+                move |_| {
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+                move |job| {
+                    *captured.lock().unwrap() = Some(job);
+                    let _ = dispatched_tx.send(());
+                },
+                Duration::from_millis(100),
+            );
+            let _ = result_tx.send(result);
+        });
+        dispatched_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the job must be dispatched");
+        assert!(
+            result_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the call must finish")
+                .is_err(),
+            "an undrained commit must time out"
+        );
+        let job = slot.lock().unwrap().take().expect("the job was stored");
+        job();
+        assert!(
+            !committed.load(Ordering::SeqCst),
+            "a revoked commit must never clobber the fallback copy"
+        );
     }
 
     #[test]

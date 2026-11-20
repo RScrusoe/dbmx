@@ -201,10 +201,16 @@ fn visual_qa_browse_capture() {
                 assert!(t.contains("Copy as filter clause"));
             }
             if slug == "table-later-page" {
-                assert!(t.contains("Rows 26–37"));
+                // The status bar shows the range with an honest total marker,
+                // never a duplicated "Rows 26–37 loaded" sentence.
+                assert!(t.contains("26–37"), "missing the loaded row range");
+                assert!(!t.contains("Rows 26–37 loaded"));
+                assert!(!t.contains("of ~0"));
             }
             if slug == "table-loading-page" {
-                assert!(t.contains("Loading page"));
+                assert!(t.contains("Loading…"), "loading state must be explicit");
+                assert!(!t.contains("Loading page"), "old duplicated status is gone");
+                assert!(!t.contains("of ~0"));
             }
         }
     }
@@ -308,20 +314,36 @@ fn full_window_cell_menu_copy_value_is_reachable_by_wheel() {
 #[test]
 fn loading_indicator_is_visible_without_scrolling_the_compact_toolbar() {
     for (w, h) in [(900.0, 620.0), (1280.0, 800.0)] {
-        let mut state = loading_page();
+        let mut state = table();
         state.table = Some("very_long_table_name_that_must_not_hide_the_loading_status".into());
         state.inspector = grid::inspector::inspect_row(&state.grid, 0);
+        // A filter apply uses the thin loader directly under the filter rows,
+        // not a whole-page loading treatment.
+        state.browse.filter_loading = true;
+        state.loading = false;
         let mut rt = rune::Runtime::new(state, view, (w, h), rune::Env::new(true, 1.0));
         rt.frame(0.1);
         let elements = rt.elements();
-        let indicator = elements
+        let progress = elements
             .iter()
-            .find(|e| e.key.as_deref() == Some("browse-loading-indicator"))
-            .expect("visible loading indicator");
-        assert!(indicator.rect[0] >= 0.0 && indicator.rect[0] + indicator.rect[2] <= w);
-        assert!(indicator.rect[1] >= 0.0 && indicator.rect[1] + indicator.rect[3] <= h);
-        assert!(indicator.visible[2] + 1.0 >= indicator.rect[2]);
-        assert!(indicator.visible[3] + 1.0 >= indicator.rect[3]);
-        assert!(rt.state.loading);
+            .find(|e| e.key.as_deref() == Some("filter-loading-progress"))
+            .expect("visible filter loading progress");
+        assert!(progress.rect[0] >= 0.0 && progress.rect[0] + progress.rect[2] <= w);
+        assert!(progress.rect[1] >= 0.0 && progress.rect[1] + progress.rect[3] <= h);
+        assert!(progress.visible[2] + 1.0 >= progress.rect[2]);
+        assert!(progress.visible[3] + 1.0 >= progress.rect[3]);
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("filter-loading-cancel")),
+            "the filter loader must be cancellable"
+        );
+        assert!(
+            !elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("browse-loading-indicator")),
+            "a filter apply must not show the whole-page loader"
+        );
+        assert!(rt.state.browse.filter_loading);
     }
 }

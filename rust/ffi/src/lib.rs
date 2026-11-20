@@ -149,6 +149,16 @@ const MAX_USAGE_FLUSH_ATTEMPTS: u64 = 3;
 /// cap is a defensive bound, not an expected operating size.
 const MAX_TRACKED_QUERY_RUNS: usize = 256;
 
+/// Contains a panic inside an exported Rust function. `UniFFI`'s generated
+/// `extern "C"` shim cannot unwind into the Swift host, so a panic is mapped to
+/// an existing typed error instead of aborting the process.
+fn catch_export_panic<T, E>(body: impl FnOnce() -> Result<T, E>, on_panic: E) -> Result<T, E> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(result) => result,
+        Err(_) => Err(on_panic),
+    }
+}
+
 /// Builds the engine's Tokio runtime, logging the fixed initialization-failure
 /// signal with the open operation's elapsed time.
 fn build_engine_runtime(started: Instant) -> Result<tokio::runtime::Runtime, ExplorerError> {
@@ -328,7 +338,10 @@ pub enum EngineHealthError {
 /// build version metadata is empty.
 #[uniffi::export]
 pub fn engine_health() -> Result<EngineHealth, EngineHealthError> {
-    engine_health_for_version(env!("CARGO_PKG_VERSION"))
+    catch_export_panic(
+        || engine_health_for_version(env!("CARGO_PKG_VERSION")),
+        EngineHealthError::VersionUnavailable,
+    )
 }
 
 /// Tests a draft connection without opening or modifying local application state.
@@ -337,6 +350,13 @@ pub fn engine_health() -> Result<EngineHealth, EngineHealthError> {
 #[uniffi::export]
 #[allow(clippy::missing_errors_doc, clippy::needless_pass_by_value)]
 pub fn test_draft_connection(input: ConnectionProfileInput) -> Result<(), ExplorerError> {
+    catch_export_panic(
+        || test_draft_connection_inner(input),
+        ExplorerError::Initialization,
+    )
+}
+
+fn test_draft_connection_inner(input: ConnectionProfileInput) -> Result<(), ExplorerError> {
     let profile = profile_from_input(&input)?;
     let started = Instant::now();
     let default_database_present = profile.default_database().is_some();
@@ -1859,94 +1879,106 @@ impl ExplorerEngine {
     /// Opens the private `SQLite` state store at `state_path`.
     #[uniffi::constructor]
     pub fn open(state_path: String) -> Result<Arc<Self>, ExplorerError> {
-        initialize_unified_logging();
-        let started = Instant::now();
-        if state_path.trim().is_empty() {
-            tracing::error!(
-                event = "engine_open",
-                phase = "end",
-                outcome = "failure",
-                elapsed_ms = elapsed_ms(started),
-                error_kind = "invalid_profile"
-            );
-            return Err(ExplorerError::InvalidProfile);
-        }
-        tracing::info!(event = "engine_open", phase = "start");
-        tracing::info!(event = "persistence_open", phase = "start");
-        let Ok(store) = PersistentStore::open_file(Path::new(&state_path)) else {
-            tracing::error!(
-                event = "persistence_open",
-                phase = "end",
-                outcome = "failure",
-                elapsed_ms = elapsed_ms(started),
-                error_kind = "persistence"
-            );
-            tracing::error!(
-                event = "engine_open",
-                phase = "end",
-                outcome = "failure",
-                elapsed_ms = elapsed_ms(started),
-                error_kind = "persistence"
-            );
-            return Err(ExplorerError::Persistence);
-        };
-        tracing::info!(
-            event = "persistence_open",
-            phase = "end",
-            outcome = "success",
-            elapsed_ms = elapsed_ms(started)
-        );
-        let Ok(schema_version) = store.schema_version() else {
-            tracing::error!(
-                event = "persistence_migration",
-                phase = "end",
-                outcome = "failure",
-                elapsed_ms = elapsed_ms(started),
-                error_kind = "persistence"
-            );
-            tracing::error!(
-                event = "engine_open",
-                phase = "end",
-                outcome = "failure",
-                elapsed_ms = elapsed_ms(started),
-                error_kind = "persistence"
-            );
-            return Err(ExplorerError::Persistence);
-        };
-        tracing::info!(
-            event = "persistence_migration",
-            phase = "end",
-            outcome = "success",
-            elapsed_ms = elapsed_ms(started),
-            schema_version
-        );
-        let runtime = build_engine_runtime(started)?;
-        let engine = Arc::new(Self {
-            store: Mutex::new(store),
-            diagnostics: Arc::new(DiagnosticsRecorder::new()),
-            explorers: Mutex::new(PoolMemo::default()),
-            table_sessions: Mutex::new(TableSessionCache::default()),
-            query_continuations: Arc::new(query_continuation::QueryContinuationStore::new()),
-            query_run_connection_ids: Arc::new(Mutex::new(HashMap::new())),
-            usage_buffer: Mutex::new(VecDeque::new()),
-            usage_flush_failures: AtomicU64::new(0),
-            usage_dropped: AtomicU64::new(0),
-            profile_name_memo: Mutex::new(HashMap::new()),
-            schema_memo: Mutex::new(SchemaMemo::default()),
-            table_catalog_memo: Mutex::new(TableCatalogMemo::default()),
-            schema_generation: AtomicU64::new(0),
-            completion_memo: Mutex::new(CompletionMemo::default()),
-            pool_epoch: AtomicU64::new(0),
-            runtime,
-        });
-        tracing::info!(
-            event = "engine_open",
-            phase = "end",
-            outcome = "success",
-            elapsed_ms = elapsed_ms(started),
-            schema_version
-        );
-        Ok(engine)
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                catch_export_panic(
+                    std::panic::AssertUnwindSafe(|| {
+                        initialize_unified_logging();
+                        let started = Instant::now();
+                        if state_path.trim().is_empty() {
+                            tracing::error!(
+                                event = "engine_open",
+                                phase = "end",
+                                outcome = "failure",
+                                elapsed_ms = elapsed_ms(started),
+                                error_kind = "invalid_profile"
+                            );
+                            return Err(ExplorerError::InvalidProfile);
+                        }
+                        tracing::info!(event = "engine_open", phase = "start");
+                        tracing::info!(event = "persistence_open", phase = "start");
+                        let Ok(store) = PersistentStore::open_file(Path::new(&state_path)) else {
+                            tracing::error!(
+                                event = "persistence_open",
+                                phase = "end",
+                                outcome = "failure",
+                                elapsed_ms = elapsed_ms(started),
+                                error_kind = "persistence"
+                            );
+                            tracing::error!(
+                                event = "engine_open",
+                                phase = "end",
+                                outcome = "failure",
+                                elapsed_ms = elapsed_ms(started),
+                                error_kind = "persistence"
+                            );
+                            return Err(ExplorerError::Persistence);
+                        };
+                        tracing::info!(
+                            event = "persistence_open",
+                            phase = "end",
+                            outcome = "success",
+                            elapsed_ms = elapsed_ms(started)
+                        );
+                        let Ok(schema_version) = store.schema_version() else {
+                            tracing::error!(
+                                event = "persistence_migration",
+                                phase = "end",
+                                outcome = "failure",
+                                elapsed_ms = elapsed_ms(started),
+                                error_kind = "persistence"
+                            );
+                            tracing::error!(
+                                event = "engine_open",
+                                phase = "end",
+                                outcome = "failure",
+                                elapsed_ms = elapsed_ms(started),
+                                error_kind = "persistence"
+                            );
+                            return Err(ExplorerError::Persistence);
+                        };
+                        tracing::info!(
+                            event = "persistence_migration",
+                            phase = "end",
+                            outcome = "success",
+                            elapsed_ms = elapsed_ms(started),
+                            schema_version
+                        );
+                        let runtime = build_engine_runtime(started)?;
+                        let engine = Arc::new(Self {
+                            store: Mutex::new(store),
+                            diagnostics: Arc::new(DiagnosticsRecorder::new()),
+                            explorers: Mutex::new(PoolMemo::default()),
+                            table_sessions: Mutex::new(TableSessionCache::default()),
+                            query_continuations: Arc::new(
+                                query_continuation::QueryContinuationStore::new(),
+                            ),
+                            query_run_connection_ids: Arc::new(Mutex::new(HashMap::new())),
+                            usage_buffer: Mutex::new(VecDeque::new()),
+                            usage_flush_failures: AtomicU64::new(0),
+                            usage_dropped: AtomicU64::new(0),
+                            profile_name_memo: Mutex::new(HashMap::new()),
+                            schema_memo: Mutex::new(SchemaMemo::default()),
+                            table_catalog_memo: Mutex::new(TableCatalogMemo::default()),
+                            schema_generation: AtomicU64::new(0),
+                            completion_memo: Mutex::new(CompletionMemo::default()),
+                            pool_epoch: AtomicU64::new(0),
+                            runtime,
+                        });
+                        tracing::info!(
+                            event = "engine_open",
+                            phase = "end",
+                            outcome = "success",
+                            elapsed_ms = elapsed_ms(started),
+                            schema_version
+                        );
+                        Ok(engine)
+                    }),
+                    ExplorerError::Initialization,
+                )
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Enables or disables memory-only session diagnostics. Disabled mode is
@@ -1968,12 +2000,17 @@ impl ExplorerEngine {
 
     /// Lists the saved profiles without their credentials.
     pub fn list_profiles(&self) -> Result<Vec<ConnectionProfileRecord>, ExplorerError> {
-        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-        store
-            .connection_profiles()
-            .list()
-            .map_err(|_| ExplorerError::Persistence)
-            .map(|profiles| profiles.iter().map(profile_record).collect())
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                store
+                    .connection_profiles()
+                    .list()
+                    .map_err(|_| ExplorerError::Persistence)
+                    .map(|profiles| profiles.iter().map(profile_record).collect())
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Reads one durable, non-secret application setting.
@@ -1981,13 +2018,18 @@ impl ExplorerEngine {
     /// Settings back small product preferences and the bounded tab-restore
     /// snapshot. Values never include credentials or database contents.
     pub fn read_app_setting(&self, key: String) -> Result<Option<String>, ExplorerError> {
-        validate_app_setting(&key, None)?;
-        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-        store
-            .settings()
-            .read(&SettingKey::new(key))
-            .map(|value| value.map(|value| value.as_str().to_owned()))
-            .map_err(|_| ExplorerError::Persistence)
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                validate_app_setting(&key, None)?;
+                let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                store
+                    .settings()
+                    .read(&SettingKey::new(key))
+                    .map(|value| value.map(|value| value.as_str().to_owned()))
+                    .map_err(|_| ExplorerError::Persistence)
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Writes one durable, non-secret application setting.
@@ -1997,23 +2039,33 @@ impl ExplorerEngine {
     /// usage events flush here first, piggybacking the existing debounced
     /// saver so logging adds no FFI round trip of its own.
     pub fn write_app_setting(&self, key: String, value: String) -> Result<(), ExplorerError> {
-        validate_app_setting(&key, Some(&value))?;
-        self.flush_usage_buffer();
-        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-        store
-            .settings()
-            .write(&SettingKey::new(key), &SettingValue::new(value))
-            .map_err(|_| ExplorerError::Persistence)
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                validate_app_setting(&key, Some(&value))?;
+                self.flush_usage_buffer();
+                let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                store
+                    .settings()
+                    .write(&SettingKey::new(key), &SettingValue::new(value))
+                    .map_err(|_| ExplorerError::Persistence)
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Reads the durable connect timeout override in seconds, or `None` when
     /// unset (the connector then applies its own default).
     pub fn read_connect_timeout_secs(&self) -> Result<Option<u32>, ExplorerError> {
-        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-        store
-            .settings()
-            .read_connect_timeout_secs()
-            .map_err(|_| ExplorerError::InvalidConnectionTimeout)
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                store
+                    .settings()
+                    .read_connect_timeout_secs()
+                    .map_err(|_| ExplorerError::InvalidConnectionTimeout)
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Writes the durable connect timeout override in seconds.
@@ -2022,21 +2074,31 @@ impl ExplorerEngine {
     /// Returns [`ExplorerError::InvalidConnectionTimeout`] when `seconds` is
     /// outside 1-600.
     pub fn write_connect_timeout_secs(&self, seconds: u32) -> Result<(), ExplorerError> {
-        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-        store
-            .settings()
-            .write_connect_timeout_secs(seconds)
-            .map_err(|_| ExplorerError::InvalidConnectionTimeout)
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                store
+                    .settings()
+                    .write_connect_timeout_secs(seconds)
+                    .map_err(|_| ExplorerError::InvalidConnectionTimeout)
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Reads the durable page/general query timeout override in seconds, or
     /// `None` when unset (the connector then applies its own default).
     pub fn read_query_timeout_secs(&self) -> Result<Option<u32>, ExplorerError> {
-        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-        store
-            .settings()
-            .read_query_timeout_secs()
-            .map_err(|_| ExplorerError::InvalidConnectionTimeout)
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                store
+                    .settings()
+                    .read_query_timeout_secs()
+                    .map_err(|_| ExplorerError::InvalidConnectionTimeout)
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Writes the durable page/general query timeout override in seconds.
@@ -2045,11 +2107,16 @@ impl ExplorerEngine {
     /// Returns [`ExplorerError::InvalidConnectionTimeout`] when `seconds` is
     /// outside 1-600.
     pub fn write_query_timeout_secs(&self, seconds: u32) -> Result<(), ExplorerError> {
-        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-        store
-            .settings()
-            .write_query_timeout_secs(seconds)
-            .map_err(|_| ExplorerError::InvalidConnectionTimeout)
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                store
+                    .settings()
+                    .write_query_timeout_secs(seconds)
+                    .map_err(|_| ExplorerError::InvalidConnectionTimeout)
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Records one session-restore summary (tab count plus restore duration).
@@ -2061,25 +2128,30 @@ impl ExplorerEngine {
         tab_count: u32,
         duration_ms: u64,
     ) -> Result<(), ExplorerError> {
-        if tab_count > 64 || duration_ms > 3_600_000 {
-            return Err(ExplorerError::InvalidProfile);
-        }
-        tracing::info!(
-            event = "usage_session_summary",
-            phase = "end",
-            outcome = "success",
-            tab_count,
-            duration_ms
-        );
-        let observed = now_unix_seconds();
-        let mut event = UsageEvent::minimal(observed, UsageEventKind::SessionSummary);
-        event.tab_count = Some(tab_count);
-        event.duration_ms = Some(duration_ms);
-        self.buffer_usage(BufferedUsageEvent {
-            event,
-            profile_id: None,
-        });
-        Ok(())
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                if tab_count > 64 || duration_ms > 3_600_000 {
+                    return Err(ExplorerError::InvalidProfile);
+                }
+                tracing::info!(
+                    event = "usage_session_summary",
+                    phase = "end",
+                    outcome = "success",
+                    tab_count,
+                    duration_ms
+                );
+                let observed = now_unix_seconds();
+                let mut event = UsageEvent::minimal(observed, UsageEventKind::SessionSummary);
+                event.tab_count = Some(tab_count);
+                event.duration_ms = Some(duration_ms);
+                self.buffer_usage(BufferedUsageEvent {
+                    event,
+                    profile_id: None,
+                });
+                Ok(())
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Enforces usage retention (90 days and 20 MiB, oldest first) after
@@ -2087,26 +2159,31 @@ impl ExplorerEngine {
     /// idle-only cleanup task, never synchronously at startup and never on
     /// the query path. Logs one fixed-field line with the outcome.
     pub fn cleanup_usage_events(&self) -> Result<UsageCleanupRecord, ExplorerError> {
-        let started = Instant::now();
-        self.flush_usage_buffer();
-        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-        let stats = store
-            .usage_events()
-            .enforce_retention(now_unix_seconds())
-            .map_err(|_| ExplorerError::Persistence)?;
-        let record = UsageCleanupRecord {
-            rows_deleted: stats.deleted_by_age.saturating_add(stats.deleted_by_size),
-            bytes_reclaimed_estimate: stats.bytes_reclaimed_estimate,
-        };
-        tracing::info!(
-            event = "usage_cleanup",
-            phase = "end",
-            outcome = "success",
-            elapsed_ms = elapsed_ms(started),
-            rows_deleted = record.rows_deleted,
-            bytes_reclaimed_estimate = record.bytes_reclaimed_estimate
-        );
-        Ok(record)
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let started = Instant::now();
+                self.flush_usage_buffer();
+                let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                let stats = store
+                    .usage_events()
+                    .enforce_retention(now_unix_seconds())
+                    .map_err(|_| ExplorerError::Persistence)?;
+                let record = UsageCleanupRecord {
+                    rows_deleted: stats.deleted_by_age.saturating_add(stats.deleted_by_size),
+                    bytes_reclaimed_estimate: stats.bytes_reclaimed_estimate,
+                };
+                tracing::info!(
+                    event = "usage_cleanup",
+                    phase = "end",
+                    outcome = "success",
+                    elapsed_ms = elapsed_ms(started),
+                    rows_deleted = record.rows_deleted,
+                    bytes_reclaimed_estimate = record.bytes_reclaimed_estimate
+                );
+                Ok(record)
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Saves a profile and its cleartext local-prototype credential atomically.
@@ -2114,130 +2191,156 @@ impl ExplorerEngine {
         &self,
         input: ConnectionProfileInput,
     ) -> Result<ConnectionProfileRecord, ExplorerError> {
-        let profile = profile_from_input(&input)?;
-        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-        let password = if input.replace_saved_password {
-            CleartextCredential::new(input.password)
-        } else {
-            store
-                .credentials()
-                .read(&CredentialProfileId::new(&input.id))
-                .map_err(|_| ExplorerError::Persistence)?
-                .ok_or(ExplorerError::ProfileNotFound)?
-                .credential()
-                .clone()
-        };
-        store
-            .connection_profiles()
-            .save(&profile, &password)
-            .map_err(|_| ExplorerError::Persistence)?;
-        store
-            .table_schema_cache()
-            .invalidate_profile(profile.id())
-            .map_err(|_| ExplorerError::Persistence)?;
-        store
-            .database_catalog_cache()
-            .invalidate_profile(profile.id())
-            .map_err(|_| ExplorerError::Persistence)?;
-        store
-            .table_catalog_cache()
-            .invalidate_profile(profile.id())
-            .map_err(|_| ExplorerError::Persistence)?;
-        // The epoch bump shares the store critical section with the profile
-        // write so a concurrent pool build reads either the old profile with
-        // the old epoch or the new profile with the new epoch — never a mix.
-        self.pool_epoch.fetch_add(1, Ordering::AcqRel);
-        drop(store);
-        self.invalidate_explorer(profile.id().as_str())?;
-        Ok(profile_record(&profile))
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let profile = profile_from_input(&input)?;
+                let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                let password = if input.replace_saved_password {
+                    CleartextCredential::new(input.password)
+                } else {
+                    store
+                        .credentials()
+                        .read(&CredentialProfileId::new(&input.id))
+                        .map_err(|_| ExplorerError::Persistence)?
+                        .ok_or(ExplorerError::ProfileNotFound)?
+                        .credential()
+                        .clone()
+                };
+                store
+                    .connection_profiles()
+                    .save(&profile, &password)
+                    .map_err(|_| ExplorerError::Persistence)?;
+                store
+                    .table_schema_cache()
+                    .invalidate_profile(profile.id())
+                    .map_err(|_| ExplorerError::Persistence)?;
+                store
+                    .database_catalog_cache()
+                    .invalidate_profile(profile.id())
+                    .map_err(|_| ExplorerError::Persistence)?;
+                store
+                    .table_catalog_cache()
+                    .invalidate_profile(profile.id())
+                    .map_err(|_| ExplorerError::Persistence)?;
+                // The epoch bump shares the store critical section with the profile
+                // write so a concurrent pool build reads either the old profile with
+                // the old epoch or the new profile with the new epoch — never a mix.
+                self.pool_epoch.fetch_add(1, Ordering::AcqRel);
+                drop(store);
+                self.invalidate_explorer(profile.id().as_str())?;
+                Ok(profile_record(&profile))
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Deletes a profile and its credential atomically.
     pub fn delete_profile(&self, profile_id: String) -> Result<bool, ExplorerError> {
-        validate_profile_id(&profile_id)?;
-        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-        let deleted = store
-            .connection_profiles()
-            .delete(&ConnectionProfileId::new(&profile_id))
-            .map_err(|_| ExplorerError::Persistence)?;
-        self.pool_epoch.fetch_add(1, Ordering::AcqRel);
-        drop(store);
-        self.invalidate_explorer(&profile_id)?;
-        Ok(deleted)
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                validate_profile_id(&profile_id)?;
+                let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                let deleted = store
+                    .connection_profiles()
+                    .delete(&ConnectionProfileId::new(&profile_id))
+                    .map_err(|_| ExplorerError::Persistence)?;
+                self.pool_epoch.fetch_add(1, Ordering::AcqRel);
+                drop(store);
+                self.invalidate_explorer(&profile_id)?;
+                Ok(deleted)
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Tests a profile with a bounded `MySQL` connection operation.
     pub fn test_profile(&self, profile_id: String) -> Result<(), ExplorerError> {
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
-        let default_database = self.default_database_for_profile(&profile_id)?;
-        let default_database_present = default_database.is_some();
-        let started = Instant::now();
-        tracing::info!(
-            event = "connection_test",
-            phase = "start",
-            source = "saved",
-            default_database_present
-        );
-        let result = self.runtime.block_on(async {
-            explorer
-                .test_connection()
-                .await
-                .map_err(|error| map_connection_error(&error))?;
-            if let Some(database) = default_database {
-                if explorer
-                    .resolve_database(&database)
-                    .await
-                    .map_err(|error| map_connector_error(&error))?
-                    .is_none()
-                {
-                    return Err(ExplorerError::Explorer);
-                }
-            }
-            Ok(())
-        });
-        log_connection_test_result(&result, started, "saved");
-        result
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+                let default_database = self.default_database_for_profile(&profile_id)?;
+                let default_database_present = default_database.is_some();
+                let started = Instant::now();
+                tracing::info!(
+                    event = "connection_test",
+                    phase = "start",
+                    source = "saved",
+                    default_database_present
+                );
+                let result = self.runtime.block_on(async {
+                    explorer
+                        .test_connection()
+                        .await
+                        .map_err(|error| map_connection_error(&error))?;
+                    if let Some(database) = default_database {
+                        if explorer
+                            .resolve_database(&database)
+                            .await
+                            .map_err(|error| map_connector_error(&error))?
+                            .is_none()
+                        {
+                            return Err(ExplorerError::Explorer);
+                        }
+                    }
+                    Ok(())
+                });
+                log_connection_test_result(&result, started, "saved");
+                result
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Tests a draft profile without writing it to persistent state.
     pub fn test_connection(&self, input: ConnectionProfileInput) -> Result<(), ExplorerError> {
-        let profile = profile_from_input(&input)?;
-        let started = Instant::now();
-        let default_database_present = profile.default_database().is_some();
-        tracing::info!(
-            event = "connection_test",
-            phase = "start",
-            source = "input",
-            default_database_present
-        );
-        let (password, connect_timeout_secs, query_timeout_secs) = {
-            let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-            let password = if input.replace_saved_password {
-                input.password
-            } else {
-                store
-                    .credentials()
-                    .read(&CredentialProfileId::new(&input.id))
-                    .map_err(|_| ExplorerError::Persistence)?
-                    .ok_or(ExplorerError::ProfileNotFound)?
-                    .credential()
-                    .expose()
-                    .to_owned()
-            };
-            let connect_timeout_secs = store.settings().read_connect_timeout_secs().unwrap_or(None);
-            let query_timeout_secs = store.settings().read_query_timeout_secs().unwrap_or(None);
-            (password, connect_timeout_secs, query_timeout_secs)
-        };
-        let target =
-            ProfileTarget::resolve(&profile, password, connect_timeout_secs, query_timeout_secs)?;
-        let result = self.runtime.block_on(async {
-            let explorer = open_pool_explorer(target, Arc::clone(&self.diagnostics))
-                .await
-                .map_err(|error| map_connection_error(&error))?;
-            verify_profile_connection(&explorer, profile.default_database()).await
-        });
-        log_connection_test_result(&result, started, "input");
-        result
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let profile = profile_from_input(&input)?;
+                let started = Instant::now();
+                let default_database_present = profile.default_database().is_some();
+                tracing::info!(
+                    event = "connection_test",
+                    phase = "start",
+                    source = "input",
+                    default_database_present
+                );
+                let (password, connect_timeout_secs, query_timeout_secs) = {
+                    let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                    let password = if input.replace_saved_password {
+                        input.password
+                    } else {
+                        store
+                            .credentials()
+                            .read(&CredentialProfileId::new(&input.id))
+                            .map_err(|_| ExplorerError::Persistence)?
+                            .ok_or(ExplorerError::ProfileNotFound)?
+                            .credential()
+                            .expose()
+                            .to_owned()
+                    };
+                    let connect_timeout_secs =
+                        store.settings().read_connect_timeout_secs().unwrap_or(None);
+                    let query_timeout_secs =
+                        store.settings().read_query_timeout_secs().unwrap_or(None);
+                    (password, connect_timeout_secs, query_timeout_secs)
+                };
+                let target = ProfileTarget::resolve(
+                    &profile,
+                    password,
+                    connect_timeout_secs,
+                    query_timeout_secs,
+                )?;
+                let result = self.runtime.block_on(async {
+                    let explorer = open_pool_explorer(target, Arc::clone(&self.diagnostics))
+                        .await
+                        .map_err(|error| map_connection_error(&error))?;
+                    verify_profile_connection(&explorer, profile.default_database()).await
+                });
+                log_connection_test_result(&result, started, "input");
+                result
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Searches a bounded database catalog without persisting the result.
@@ -2246,14 +2349,19 @@ impl ExplorerEngine {
         profile_id: String,
         search: Option<String>,
     ) -> Result<Vec<String>, ExplorerError> {
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
-        self.runtime.block_on(async {
-            explorer
-                .list_databases(search.as_deref(), MAX_LIST_RESULTS)
-                .await
-                .map(|page| page.items.into_iter().map(|name| name.0).collect())
-                .map_err(|error| map_connector_error(&error))
-        })
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+                self.runtime.block_on(async {
+                    explorer
+                        .list_databases(search.as_deref(), MAX_LIST_RESULTS)
+                        .await
+                        .map(|page| page.items.into_iter().map(|name| name.0).collect())
+                        .map_err(|error| map_connector_error(&error))
+                })
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Searches a bounded database catalog and reports whether it was truncated.
@@ -2269,52 +2377,57 @@ impl ExplorerEngine {
         search: Option<String>,
         refresh: bool,
     ) -> Result<DatabaseCatalogRecord, ExplorerError> {
-        let started = Instant::now();
-        tracing::info!(event = "database_catalog", phase = "start");
-        let result = (|| {
-            validate_profile_id(&profile_id)?;
-            let full_catalog = if refresh {
-                self.diagnostics.record_signal(
-                    "database_catalog_cache",
-                    None,
-                    None,
-                    ConnectorDiagnosticOutcome::Success,
-                    ConnectorDiagnosticDetails {
-                        cache_state: Some(ConnectorDiagnosticCacheState::Miss),
-                        ..ConnectorDiagnosticDetails::default()
-                    },
-                );
-                self.fetch_and_cache_database_catalog(&profile_id)?
-            } else if let Some(cached) = self.read_cached_database_catalog(&profile_id)? {
-                self.diagnostics.record_signal(
-                    "database_catalog_cache",
-                    None,
-                    None,
-                    ConnectorDiagnosticOutcome::Success,
-                    ConnectorDiagnosticDetails {
-                        cache_state: Some(ConnectorDiagnosticCacheState::Hit),
-                        rows: Some(cached.databases.len() as u64),
-                        ..ConnectorDiagnosticDetails::default()
-                    },
-                );
-                cached
-            } else {
-                self.diagnostics.record_signal(
-                    "database_catalog_cache",
-                    None,
-                    None,
-                    ConnectorDiagnosticOutcome::Success,
-                    ConnectorDiagnosticDetails {
-                        cache_state: Some(ConnectorDiagnosticCacheState::Miss),
-                        ..ConnectorDiagnosticDetails::default()
-                    },
-                );
-                self.fetch_and_cache_database_catalog(&profile_id)?
-            };
-            Ok(filter_database_catalog(&full_catalog, search.as_deref()))
-        })();
-        log_database_catalog_result(&result, started);
-        result
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let started = Instant::now();
+                tracing::info!(event = "database_catalog", phase = "start");
+                let result = (|| {
+                    validate_profile_id(&profile_id)?;
+                    let full_catalog = if refresh {
+                        self.diagnostics.record_signal(
+                            "database_catalog_cache",
+                            None,
+                            None,
+                            ConnectorDiagnosticOutcome::Success,
+                            ConnectorDiagnosticDetails {
+                                cache_state: Some(ConnectorDiagnosticCacheState::Miss),
+                                ..ConnectorDiagnosticDetails::default()
+                            },
+                        );
+                        self.fetch_and_cache_database_catalog(&profile_id)?
+                    } else if let Some(cached) = self.read_cached_database_catalog(&profile_id)? {
+                        self.diagnostics.record_signal(
+                            "database_catalog_cache",
+                            None,
+                            None,
+                            ConnectorDiagnosticOutcome::Success,
+                            ConnectorDiagnosticDetails {
+                                cache_state: Some(ConnectorDiagnosticCacheState::Hit),
+                                rows: Some(cached.databases.len() as u64),
+                                ..ConnectorDiagnosticDetails::default()
+                            },
+                        );
+                        cached
+                    } else {
+                        self.diagnostics.record_signal(
+                            "database_catalog_cache",
+                            None,
+                            None,
+                            ConnectorDiagnosticOutcome::Success,
+                            ConnectorDiagnosticDetails {
+                                cache_state: Some(ConnectorDiagnosticCacheState::Miss),
+                                ..ConnectorDiagnosticDetails::default()
+                            },
+                        );
+                        self.fetch_and_cache_database_catalog(&profile_id)?
+                    };
+                    Ok(filter_database_catalog(&full_catalog, search.as_deref()))
+                })();
+                log_database_catalog_result(&result, started);
+                result
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Resolves one exact database independently of bounded catalog results.
@@ -2323,59 +2436,69 @@ impl ExplorerEngine {
         profile_id: String,
         database: String,
     ) -> Result<Option<String>, ExplorerError> {
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
-        self.runtime.block_on(async {
-            explorer
-                .resolve_database(&database)
-                .await
-                .map(|resolved| resolved.map(|name| name.0))
-                .map_err(|error| map_connector_error(&error))
-        })
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+                self.runtime.block_on(async {
+                    explorer
+                        .resolve_database(&database)
+                        .await
+                        .map(|resolved| resolved.map(|name| name.0))
+                        .map_err(|error| map_connector_error(&error))
+                })
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Lists the at-most-five durable, non-secret database selections for one
     /// saved profile. This is navigation preference only, never catalog data.
     pub fn recent_databases(&self, profile_id: String) -> Result<Vec<String>, ExplorerError> {
-        let started = Instant::now();
-        tracing::info!(event = "recent_databases", phase = "start");
-        validate_profile_id(&profile_id)?;
-        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-        if store
-            .connection_profiles()
-            .read(&ConnectionProfileId::new(&profile_id))
-            .map_err(|_| ExplorerError::Persistence)?
-            .is_none()
-        {
-            tracing::error!(
-                event = "recent_databases",
-                phase = "end",
-                outcome = "failure",
-                elapsed_ms = elapsed_ms(started),
-                error_kind = "profile_not_found"
-            );
-            return Err(ExplorerError::ProfileNotFound);
-        }
-        let result = store
-            .recent_databases()
-            .list(&ConnectionProfileId::new(profile_id))
-            .map_err(|_| ExplorerError::Persistence);
-        match &result {
-            Ok(databases) => tracing::info!(
-                event = "recent_databases",
-                phase = "end",
-                outcome = "success",
-                elapsed_ms = elapsed_ms(started),
-                count = databases.len()
-            ),
-            Err(error) => tracing::error!(
-                event = "recent_databases",
-                phase = "end",
-                outcome = "failure",
-                elapsed_ms = elapsed_ms(started),
-                error_kind = explorer_error_kind(error)
-            ),
-        }
-        result
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let started = Instant::now();
+                tracing::info!(event = "recent_databases", phase = "start");
+                validate_profile_id(&profile_id)?;
+                let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                if store
+                    .connection_profiles()
+                    .read(&ConnectionProfileId::new(&profile_id))
+                    .map_err(|_| ExplorerError::Persistence)?
+                    .is_none()
+                {
+                    tracing::error!(
+                        event = "recent_databases",
+                        phase = "end",
+                        outcome = "failure",
+                        elapsed_ms = elapsed_ms(started),
+                        error_kind = "profile_not_found"
+                    );
+                    return Err(ExplorerError::ProfileNotFound);
+                }
+                let result = store
+                    .recent_databases()
+                    .list(&ConnectionProfileId::new(profile_id))
+                    .map_err(|_| ExplorerError::Persistence);
+                match &result {
+                    Ok(databases) => tracing::info!(
+                        event = "recent_databases",
+                        phase = "end",
+                        outcome = "success",
+                        elapsed_ms = elapsed_ms(started),
+                        count = databases.len()
+                    ),
+                    Err(error) => tracing::error!(
+                        event = "recent_databases",
+                        phase = "end",
+                        outcome = "failure",
+                        elapsed_ms = elapsed_ms(started),
+                        error_kind = explorer_error_kind(error)
+                    ),
+                }
+                result
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Records one selected database in a saved profile's durable MRU.
@@ -2387,57 +2510,67 @@ impl ExplorerEngine {
         profile_id: String,
         database: String,
     ) -> Result<(), ExplorerError> {
-        validate_profile_id(&profile_id)?;
-        validate_database_name(&database)?;
-        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-        let profile_id = ConnectionProfileId::new(profile_id);
-        if store
-            .connection_profiles()
-            .read(&profile_id)
-            .map_err(|_| ExplorerError::Persistence)?
-            .is_none()
-        {
-            return Err(ExplorerError::ProfileNotFound);
-        }
-        store
-            .recent_databases()
-            .record(&profile_id, &database)
-            .map_err(|_| ExplorerError::Persistence)
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                validate_profile_id(&profile_id)?;
+                validate_database_name(&database)?;
+                let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                let profile_id = ConnectionProfileId::new(profile_id);
+                if store
+                    .connection_profiles()
+                    .read(&profile_id)
+                    .map_err(|_| ExplorerError::Persistence)?
+                    .is_none()
+                {
+                    return Err(ExplorerError::ProfileNotFound);
+                }
+                store
+                    .recent_databases()
+                    .record(&profile_id, &database)
+                    .map_err(|_| ExplorerError::Persistence)
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Lists the at-most-ten durable quick-connect destinations globally,
     /// newest first. No profile or database names are written to logs.
     pub fn recent_quick_connects(&self) -> Result<Vec<RecentQuickConnectRecord>, ExplorerError> {
-        let started = Instant::now();
-        tracing::info!(event = "recent_quick_connects", phase = "start");
-        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-        let result = store
-            .recent_quick_connects()
-            .list()
-            .map(|destinations| {
-                destinations
-                    .into_iter()
-                    .map(recent_quick_connect_record)
-                    .collect::<Vec<_>>()
-            })
-            .map_err(|_| ExplorerError::Persistence);
-        match &result {
-            Ok(destinations) => tracing::info!(
-                event = "recent_quick_connects",
-                phase = "end",
-                outcome = "success",
-                elapsed_ms = elapsed_ms(started),
-                count = destinations.len()
-            ),
-            Err(error) => tracing::error!(
-                event = "recent_quick_connects",
-                phase = "end",
-                outcome = "failure",
-                elapsed_ms = elapsed_ms(started),
-                error_kind = explorer_error_kind(error)
-            ),
-        }
-        result
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let started = Instant::now();
+                tracing::info!(event = "recent_quick_connects", phase = "start");
+                let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                let result = store
+                    .recent_quick_connects()
+                    .list()
+                    .map(|destinations| {
+                        destinations
+                            .into_iter()
+                            .map(recent_quick_connect_record)
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(|_| ExplorerError::Persistence);
+                match &result {
+                    Ok(destinations) => tracing::info!(
+                        event = "recent_quick_connects",
+                        phase = "end",
+                        outcome = "success",
+                        elapsed_ms = elapsed_ms(started),
+                        count = destinations.len()
+                    ),
+                    Err(error) => tracing::error!(
+                        event = "recent_quick_connects",
+                        phase = "end",
+                        outcome = "failure",
+                        elapsed_ms = elapsed_ms(started),
+                        error_kind = explorer_error_kind(error)
+                    ),
+                }
+                result
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Records a quick-connect destination in the global durable MRU.
@@ -2449,78 +2582,88 @@ impl ExplorerEngine {
         database: String,
         table: String,
     ) -> Result<(), ExplorerError> {
-        let started = Instant::now();
-        tracing::info!(event = "record_recent_quick_connect", phase = "start");
-        let result = (|| {
-            validate_profile_id(&profile_id)?;
-            validate_database_name(&database)?;
-            validate_table_name(&table)?;
-            let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-            let profile_id = ConnectionProfileId::new(profile_id);
-            if store
-                .connection_profiles()
-                .read(&profile_id)
-                .map_err(|_| ExplorerError::Persistence)?
-                .is_none()
-            {
-                return Err(ExplorerError::ProfileNotFound);
-            }
-            store
-                .recent_quick_connects()
-                .record(&profile_id, &database, &table)
-                .map_err(|_| ExplorerError::Persistence)
-        })();
-        match &result {
-            Ok(()) => tracing::info!(
-                event = "record_recent_quick_connect",
-                phase = "end",
-                outcome = "success",
-                elapsed_ms = elapsed_ms(started)
-            ),
-            Err(error) => tracing::error!(
-                event = "record_recent_quick_connect",
-                phase = "end",
-                outcome = "failure",
-                elapsed_ms = elapsed_ms(started),
-                error_kind = explorer_error_kind(error)
-            ),
-        }
-        result
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let started = Instant::now();
+                tracing::info!(event = "record_recent_quick_connect", phase = "start");
+                let result = (|| {
+                    validate_profile_id(&profile_id)?;
+                    validate_database_name(&database)?;
+                    validate_table_name(&table)?;
+                    let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                    let profile_id = ConnectionProfileId::new(profile_id);
+                    if store
+                        .connection_profiles()
+                        .read(&profile_id)
+                        .map_err(|_| ExplorerError::Persistence)?
+                        .is_none()
+                    {
+                        return Err(ExplorerError::ProfileNotFound);
+                    }
+                    store
+                        .recent_quick_connects()
+                        .record(&profile_id, &database, &table)
+                        .map_err(|_| ExplorerError::Persistence)
+                })();
+                match &result {
+                    Ok(()) => tracing::info!(
+                        event = "record_recent_quick_connect",
+                        phase = "end",
+                        outcome = "success",
+                        elapsed_ms = elapsed_ms(started)
+                    ),
+                    Err(error) => tracing::error!(
+                        event = "record_recent_quick_connect",
+                        phase = "end",
+                        outcome = "failure",
+                        elapsed_ms = elapsed_ms(started),
+                        error_kind = explorer_error_kind(error)
+                    ),
+                }
+                result
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Lists the at-most-fifty durable visited-table destinations globally,
     /// newest first. No profile, database, or table names are written to logs.
     pub fn recent_visited_tables(&self) -> Result<Vec<RecentVisitedTableRecord>, ExplorerError> {
-        let started = Instant::now();
-        tracing::info!(event = "recent_visited_tables", phase = "start");
-        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-        let result = store
-            .recent_visited_tables()
-            .list()
-            .map(|destinations| {
-                destinations
-                    .into_iter()
-                    .map(recent_visited_table_record)
-                    .collect::<Vec<_>>()
-            })
-            .map_err(|_| ExplorerError::Persistence);
-        match &result {
-            Ok(destinations) => tracing::info!(
-                event = "recent_visited_tables",
-                phase = "end",
-                outcome = "success",
-                elapsed_ms = elapsed_ms(started),
-                count = destinations.len()
-            ),
-            Err(error) => tracing::error!(
-                event = "recent_visited_tables",
-                phase = "end",
-                outcome = "failure",
-                elapsed_ms = elapsed_ms(started),
-                error_kind = explorer_error_kind(error)
-            ),
-        }
-        result
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let started = Instant::now();
+                tracing::info!(event = "recent_visited_tables", phase = "start");
+                let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                let result = store
+                    .recent_visited_tables()
+                    .list()
+                    .map(|destinations| {
+                        destinations
+                            .into_iter()
+                            .map(recent_visited_table_record)
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(|_| ExplorerError::Persistence);
+                match &result {
+                    Ok(destinations) => tracing::info!(
+                        event = "recent_visited_tables",
+                        phase = "end",
+                        outcome = "success",
+                        elapsed_ms = elapsed_ms(started),
+                        count = destinations.len()
+                    ),
+                    Err(error) => tracing::error!(
+                        event = "recent_visited_tables",
+                        phase = "end",
+                        outcome = "failure",
+                        elapsed_ms = elapsed_ms(started),
+                        error_kind = explorer_error_kind(error)
+                    ),
+                }
+                result
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Records a visited table in the global durable LRU. Recording the same
@@ -2532,43 +2675,48 @@ impl ExplorerEngine {
         database: String,
         table: String,
     ) -> Result<(), ExplorerError> {
-        let started = Instant::now();
-        tracing::info!(event = "record_recent_visited_table", phase = "start");
-        let result = (|| {
-            validate_profile_id(&profile_id)?;
-            validate_database_name(&database)?;
-            validate_table_name(&table)?;
-            let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-            let profile_id = ConnectionProfileId::new(profile_id);
-            if store
-                .connection_profiles()
-                .read(&profile_id)
-                .map_err(|_| ExplorerError::Persistence)?
-                .is_none()
-            {
-                return Err(ExplorerError::ProfileNotFound);
-            }
-            store
-                .recent_visited_tables()
-                .record(&profile_id, &database, &table)
-                .map_err(|_| ExplorerError::Persistence)
-        })();
-        match &result {
-            Ok(()) => tracing::info!(
-                event = "record_recent_visited_table",
-                phase = "end",
-                outcome = "success",
-                elapsed_ms = elapsed_ms(started)
-            ),
-            Err(error) => tracing::error!(
-                event = "record_recent_visited_table",
-                phase = "end",
-                outcome = "failure",
-                elapsed_ms = elapsed_ms(started),
-                error_kind = explorer_error_kind(error)
-            ),
-        }
-        result
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let started = Instant::now();
+                tracing::info!(event = "record_recent_visited_table", phase = "start");
+                let result = (|| {
+                    validate_profile_id(&profile_id)?;
+                    validate_database_name(&database)?;
+                    validate_table_name(&table)?;
+                    let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                    let profile_id = ConnectionProfileId::new(profile_id);
+                    if store
+                        .connection_profiles()
+                        .read(&profile_id)
+                        .map_err(|_| ExplorerError::Persistence)?
+                        .is_none()
+                    {
+                        return Err(ExplorerError::ProfileNotFound);
+                    }
+                    store
+                        .recent_visited_tables()
+                        .record(&profile_id, &database, &table)
+                        .map_err(|_| ExplorerError::Persistence)
+                })();
+                match &result {
+                    Ok(()) => tracing::info!(
+                        event = "record_recent_visited_table",
+                        phase = "end",
+                        outcome = "success",
+                        elapsed_ms = elapsed_ms(started)
+                    ),
+                    Err(error) => tracing::error!(
+                        event = "record_recent_visited_table",
+                        phase = "end",
+                        outcome = "failure",
+                        elapsed_ms = elapsed_ms(started),
+                        error_kind = explorer_error_kind(error)
+                    ),
+                }
+                result
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Loads the durable last-used filters and sort saved for one table.
@@ -2581,42 +2729,47 @@ impl ExplorerEngine {
         database: String,
         table: String,
     ) -> Result<Option<TableBrowsePreferenceRecord>, ExplorerError> {
-        let started = Instant::now();
-        tracing::info!(event = "table_browse_preference_read", phase = "start");
-        validate_profile_id(&profile_id)?;
-        validate_database_name(&database)?;
-        validate_table_name(&table)?;
-        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-        if store
-            .connection_profiles()
-            .read(&ConnectionProfileId::new(&profile_id))
-            .map_err(|_| ExplorerError::Persistence)?
-            .is_none()
-        {
-            return Err(ExplorerError::ProfileNotFound);
-        }
-        let result = store
-            .table_browse_preferences()
-            .load(&ConnectionProfileId::new(profile_id), &database, &table)
-            .map_err(|_| ExplorerError::Persistence)
-            .map(|preference| preference.as_ref().map(table_browse_preference_record));
-        match &result {
-            Ok(preference) => tracing::info!(
-                event = "table_browse_preference_read",
-                phase = "end",
-                outcome = "success",
-                elapsed_ms = elapsed_ms(started),
-                present = preference.is_some()
-            ),
-            Err(error) => tracing::error!(
-                event = "table_browse_preference_read",
-                phase = "end",
-                outcome = "failure",
-                elapsed_ms = elapsed_ms(started),
-                error_kind = explorer_error_kind(error)
-            ),
-        }
-        result
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let started = Instant::now();
+                tracing::info!(event = "table_browse_preference_read", phase = "start");
+                validate_profile_id(&profile_id)?;
+                validate_database_name(&database)?;
+                validate_table_name(&table)?;
+                let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                if store
+                    .connection_profiles()
+                    .read(&ConnectionProfileId::new(&profile_id))
+                    .map_err(|_| ExplorerError::Persistence)?
+                    .is_none()
+                {
+                    return Err(ExplorerError::ProfileNotFound);
+                }
+                let result = store
+                    .table_browse_preferences()
+                    .load(&ConnectionProfileId::new(profile_id), &database, &table)
+                    .map_err(|_| ExplorerError::Persistence)
+                    .map(|preference| preference.as_ref().map(table_browse_preference_record));
+                match &result {
+                    Ok(preference) => tracing::info!(
+                        event = "table_browse_preference_read",
+                        phase = "end",
+                        outcome = "success",
+                        elapsed_ms = elapsed_ms(started),
+                        present = preference.is_some()
+                    ),
+                    Err(error) => tracing::error!(
+                        event = "table_browse_preference_read",
+                        phase = "end",
+                        outcome = "failure",
+                        elapsed_ms = elapsed_ms(started),
+                        error_kind = explorer_error_kind(error)
+                    ),
+                }
+                result
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Replaces the durable last-used filters and sort for one table.
@@ -2627,53 +2780,58 @@ impl ExplorerEngine {
         table: String,
         preference: TableBrowsePreferenceRecord,
     ) -> Result<(), ExplorerError> {
-        let started = Instant::now();
-        tracing::info!(event = "table_browse_preference_save", phase = "start");
-        validate_profile_id(&profile_id)?;
-        validate_database_name(&database)?;
-        validate_table_name(&table)?;
-        let filters: Vec<TableFilter> = preference
-            .filters
-            .into_iter()
-            .map(table_filter_from_input)
-            .collect();
-        let sort = preference.sort.map(table_sort_from_input);
-        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
-        if store
-            .connection_profiles()
-            .read(&ConnectionProfileId::new(&profile_id))
-            .map_err(|_| ExplorerError::Persistence)?
-            .is_none()
-        {
-            return Err(ExplorerError::ProfileNotFound);
-        }
-        let result = store
-            .table_browse_preferences()
-            .save(
-                &ConnectionProfileId::new(profile_id),
-                &database,
-                &table,
-                &filters,
-                sort.as_ref(),
-            )
-            .map_err(|_| ExplorerError::Persistence);
-        match &result {
-            Ok(()) => tracing::info!(
-                event = "table_browse_preference_save",
-                phase = "end",
-                outcome = "success",
-                elapsed_ms = elapsed_ms(started),
-                count = filters.len()
-            ),
-            Err(error) => tracing::error!(
-                event = "table_browse_preference_save",
-                phase = "end",
-                outcome = "failure",
-                elapsed_ms = elapsed_ms(started),
-                error_kind = explorer_error_kind(error)
-            ),
-        }
-        result
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let started = Instant::now();
+                tracing::info!(event = "table_browse_preference_save", phase = "start");
+                validate_profile_id(&profile_id)?;
+                validate_database_name(&database)?;
+                validate_table_name(&table)?;
+                let filters: Vec<TableFilter> = preference
+                    .filters
+                    .into_iter()
+                    .map(table_filter_from_input)
+                    .collect();
+                let sort = preference.sort.map(table_sort_from_input);
+                let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+                if store
+                    .connection_profiles()
+                    .read(&ConnectionProfileId::new(&profile_id))
+                    .map_err(|_| ExplorerError::Persistence)?
+                    .is_none()
+                {
+                    return Err(ExplorerError::ProfileNotFound);
+                }
+                let result = store
+                    .table_browse_preferences()
+                    .save(
+                        &ConnectionProfileId::new(profile_id),
+                        &database,
+                        &table,
+                        &filters,
+                        sort.as_ref(),
+                    )
+                    .map_err(|_| ExplorerError::Persistence);
+                match &result {
+                    Ok(()) => tracing::info!(
+                        event = "table_browse_preference_save",
+                        phase = "end",
+                        outcome = "success",
+                        elapsed_ms = elapsed_ms(started),
+                        count = filters.len()
+                    ),
+                    Err(error) => tracing::error!(
+                        event = "table_browse_preference_save",
+                        phase = "end",
+                        outcome = "failure",
+                        elapsed_ms = elapsed_ms(started),
+                        error_kind = explorer_error_kind(error)
+                    ),
+                }
+                result
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Lists a bounded table catalog without persisting the result.
@@ -2682,14 +2840,19 @@ impl ExplorerEngine {
         profile_id: String,
         database: String,
     ) -> Result<Vec<String>, ExplorerError> {
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
-        self.runtime.block_on(async {
-            explorer
-                .list_tables(&database)
-                .await
-                .map(|page| page.items.into_iter().map(|name| name.0).collect())
-                .map_err(|error| map_connector_error(&error))
-        })
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+                self.runtime.block_on(async {
+                    explorer
+                        .list_tables(&database)
+                        .await
+                        .map(|page| page.items.into_iter().map(|name| name.0).collect())
+                        .map_err(|error| map_connector_error(&error))
+                })
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Lists a bounded table catalog and reports whether it was truncated.
@@ -2703,7 +2866,12 @@ impl ExplorerEngine {
         database: String,
         refresh: bool,
     ) -> Result<TableCatalogRecord, ExplorerError> {
-        self.table_catalog_impl(profile_id, database, refresh, None)
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                self.table_catalog_impl(profile_id, database, refresh, None)
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Same as `table_catalog`, but lets one request reuse a store version it
@@ -2790,9 +2958,14 @@ impl ExplorerEngine {
         database: String,
         table: String,
     ) -> Result<Vec<TableColumnRecord>, ExplorerError> {
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
-        let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
-        Ok(columns.iter().cloned().map(column_record).collect())
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+                let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+                Ok(columns.iter().cloned().map(column_record).collect())
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Fetches one bounded table metadata snapshot for the native overview.
@@ -2802,30 +2975,35 @@ impl ExplorerEngine {
         database: String,
         table: String,
     ) -> Result<TableOverviewRecord, ExplorerError> {
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
-        let overview = self.runtime.block_on(async {
-            explorer
-                .table_overview(&database, &table)
-                .await
-                .map_err(|error| map_connector_error(&error))
-        })?;
-        self.write_cached_schema(
-            &profile_id,
-            &database,
-            &table,
-            &overview.columns,
-            Some(&overview.stats),
-            &overview.indexes,
-        )?;
-        {
-            let mut memo = self
-                .schema_memo
-                .lock()
-                .map_err(|_| ExplorerError::Initialization)?;
-            memo.remove(&(profile_id, database, table));
-        }
-        self.bump_schema_generation();
-        Ok(table_overview_record(overview))
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+                let overview = self.runtime.block_on(async {
+                    explorer
+                        .table_overview(&database, &table)
+                        .await
+                        .map_err(|error| map_connector_error(&error))
+                })?;
+                self.write_cached_schema(
+                    &profile_id,
+                    &database,
+                    &table,
+                    &overview.columns,
+                    Some(&overview.stats),
+                    &overview.indexes,
+                )?;
+                {
+                    let mut memo = self
+                        .schema_memo
+                        .lock()
+                        .map_err(|_| ExplorerError::Initialization)?;
+                    memo.remove(&(profile_id, database, table));
+                }
+                self.bump_schema_generation();
+                Ok(table_overview_record(overview))
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Returns the server's exact bounded CREATE TABLE/VIEW definition.
@@ -2835,13 +3013,18 @@ impl ExplorerEngine {
         database: String,
         table: String,
     ) -> Result<String, ExplorerError> {
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
-        self.runtime.block_on(async {
-            explorer
-                .create_table_sql(&database, &table)
-                .await
-                .map_err(|error| map_connector_error(&error))
-        })
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+                self.runtime.block_on(async {
+                    explorer
+                        .create_table_sql(&database, &table)
+                        .await
+                        .map_err(|error| map_connector_error(&error))
+                })
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Executes one validated, bounded ad-hoc statement and returns one
@@ -2855,7 +3038,12 @@ impl ExplorerEngine {
         database: String,
         input: QueryInput,
     ) -> Result<TablePageRecord, ExplorerError> {
-        self.execute_query_tracked(profile_id, database, input, None)
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                self.execute_query_tracked(profile_id, database, input, None)
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Computes Tier-2 autocomplete suggestions for the SQL editor: keywords,
@@ -2872,71 +3060,76 @@ impl ExplorerEngine {
         caret: u64,
         active_table: Option<String>,
     ) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
-        validate_profile_id(&profile_id)?;
-        // A schema generation captured before the reads fences the whole
-        // candidate build: if it changes mid-flight the result is discarded and
-        // recomputed, so table names and column metadata never come from
-        // different schema versions.
-        for _ in 0..2 {
-            let generation = self.schema_generation.load(Ordering::Acquire);
-            let data_version = self.current_data_version()?;
-            let cached = {
-                let memo = self
-                    .completion_memo
-                    .lock()
-                    .map_err(|_| ExplorerError::Initialization)?;
-                memo.lookup(
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                validate_profile_id(&profile_id)?;
+                // A schema generation captured before the reads fences the whole
+                // candidate build: if it changes mid-flight the result is discarded and
+                // recomputed, so table names and column metadata never come from
+                // different schema versions.
+                for _ in 0..2 {
+                    let generation = self.schema_generation.load(Ordering::Acquire);
+                    let data_version = self.current_data_version()?;
+                    let cached = {
+                        let memo = self
+                            .completion_memo
+                            .lock()
+                            .map_err(|_| ExplorerError::Initialization)?;
+                        memo.lookup(
+                            &profile_id,
+                            &database,
+                            generation,
+                            data_version,
+                            &sql_text,
+                            caret,
+                            active_table.as_deref(),
+                        )
+                    };
+                    if let Some(records) = cached {
+                        return Ok((*records).clone());
+                    }
+                    let result = Arc::new(self.build_completion_candidates(
+                        &profile_id,
+                        &database,
+                        &sql_text,
+                        caret,
+                        active_table.as_deref(),
+                        data_version,
+                    )?);
+                    if self.schema_generation.load(Ordering::Acquire) == generation {
+                        let mut memo = self
+                            .completion_memo
+                            .lock()
+                            .map_err(|_| ExplorerError::Initialization)?;
+                        if memo.entries.len() >= COMPLETION_MEMO_MAX_ENTRIES {
+                            memo.entries.clear();
+                        }
+                        memo.entries.insert(
+                            (profile_id.clone(), database.clone(), generation),
+                            CompletionCacheEntry {
+                                data_version,
+                                sql_text: sql_text.clone(),
+                                caret,
+                                active_table: active_table.clone(),
+                                result: Arc::clone(&result),
+                            },
+                        );
+                        return Ok((*result).clone());
+                    }
+                    // The schema changed while candidates were built. Retry once with a
+                    // fresh generation; the stale result is never cached or returned.
+                }
+                let data_version = self.current_data_version()?;
+                self.build_completion_candidates(
                     &profile_id,
                     &database,
-                    generation,
-                    data_version,
                     &sql_text,
                     caret,
                     active_table.as_deref(),
+                    data_version,
                 )
-            };
-            if let Some(records) = cached {
-                return Ok((*records).clone());
-            }
-            let result = Arc::new(self.build_completion_candidates(
-                &profile_id,
-                &database,
-                &sql_text,
-                caret,
-                active_table.as_deref(),
-                data_version,
-            )?);
-            if self.schema_generation.load(Ordering::Acquire) == generation {
-                let mut memo = self
-                    .completion_memo
-                    .lock()
-                    .map_err(|_| ExplorerError::Initialization)?;
-                if memo.entries.len() >= COMPLETION_MEMO_MAX_ENTRIES {
-                    memo.entries.clear();
-                }
-                memo.entries.insert(
-                    (profile_id.clone(), database.clone(), generation),
-                    CompletionCacheEntry {
-                        data_version,
-                        sql_text: sql_text.clone(),
-                        caret,
-                        active_table: active_table.clone(),
-                        result: Arc::clone(&result),
-                    },
-                );
-                return Ok((*result).clone());
-            }
-            // The schema changed while candidates were built. Retry once with a
-            // fresh generation; the stale result is never cached or returned.
-        }
-        let data_version = self.current_data_version()?;
-        self.build_completion_candidates(
-            &profile_id,
-            &database,
-            &sql_text,
-            caret,
-            active_table.as_deref(),
-            data_version,
+            }),
+            ExplorerError::Initialization,
         )
     }
 
@@ -2952,13 +3145,18 @@ impl ExplorerEngine {
         input: TableBrowseInput,
         known_schema_generation: Option<u64>,
     ) -> Result<TablePageRecord, ExplorerError> {
-        let started = Instant::now();
-        tracing::info!(event = "table_page", phase = "start");
-        let result = self
-            .fetch_browse_page(&profile_id, &database, &table, input)
-            .map(|page| page_for_known_schema(page, known_schema_generation));
-        log_table_page_result(&result, started);
-        result
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let started = Instant::now();
+                tracing::info!(event = "table_page", phase = "start");
+                let result = self
+                    .fetch_browse_page(&profile_id, &database, &table, input)
+                    .map(|page| page_for_known_schema(page, known_schema_generation));
+                log_table_page_result(&result, started);
+                result
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Fetches one page of complete row values for a complete-table export.
@@ -2976,39 +3174,45 @@ impl ExplorerEngine {
         input: TableExportInput,
         known_schema_generation: Option<u64>,
     ) -> Result<TableExportPageRecord, ExplorerError> {
-        validate_profile_id(&profile_id)?;
-        let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(&profile_id)?;
-        let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
-        // A table with no primary key cannot be keyset-paged; the connector
-        // reports that by returning no cursor, and the caller advances by row
-        // count. A missing primary key is therefore not an error here.
-        let primary_keys = self
-            .primary_keys_for_table(
-                &profile_id,
-                &database,
-                &table,
-                &explorer,
-                map_cell_update_error,
-            )
-            .ok()
-            .map(|keys| keys.as_ref().clone())
-            .unwrap_or_default();
-        let request = export_request(input);
-        self.runtime
-            .block_on(async {
-                explorer
-                    .fetch_export_page_with_columns(
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                validate_profile_id(&profile_id)?;
+                let (explorer, pool_reused, connection_ms) =
+                    self.explorer_for_profile(&profile_id)?;
+                let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+                // A table with no primary key cannot be keyset-paged; the connector
+                // reports that by returning no cursor, and the caller advances by row
+                // count. A missing primary key is therefore not an error here.
+                let primary_keys = self
+                    .primary_keys_for_table(
+                        &profile_id,
                         &database,
                         &table,
-                        columns.as_slice(),
-                        primary_keys.as_slice(),
-                        &request,
+                        &explorer,
+                        map_cell_update_error,
                     )
-                    .await
-                    .map(|page| export_page_record(page, pool_reused, connection_ms))
-                    .map_err(|error| map_export_error(&error))
-            })
-            .map(|record| export_page_for_known_schema(record, known_schema_generation))
+                    .ok()
+                    .map(|keys| keys.as_ref().clone())
+                    .unwrap_or_default();
+                let request = export_request(input);
+                self.runtime
+                    .block_on(async {
+                        explorer
+                            .fetch_export_page_with_columns(
+                                &database,
+                                &table,
+                                columns.as_slice(),
+                                primary_keys.as_slice(),
+                                &request,
+                            )
+                            .await
+                            .map(|page| export_page_record(page, pool_reused, connection_ms))
+                            .map_err(|error| map_export_error(&error))
+                    })
+                    .map(|record| export_page_for_known_schema(record, known_schema_generation))
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Estimates the rows the browse request's filters match, ignoring page
@@ -3026,19 +3230,24 @@ impl ExplorerEngine {
         table: String,
         input: TableBrowseInput,
     ) -> Result<TableRowCountRecord, ExplorerError> {
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
-        let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
-        let request = browse_request(input);
-        self.runtime.block_on(async {
-            explorer
-                .estimate_rows(&database, &table, columns.as_slice(), &request)
-                .await
-                .map(|count| TableRowCountRecord {
-                    value: count.value,
-                    is_exact: count.is_exact,
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+                let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+                let request = browse_request(input);
+                self.runtime.block_on(async {
+                    explorer
+                        .estimate_rows(&database, &table, columns.as_slice(), &request)
+                        .await
+                        .map(|count| TableRowCountRecord {
+                            value: count.value,
+                            is_exact: count.is_exact,
+                        })
+                        .map_err(|error| map_connector_error(&error))
                 })
-                .map_err(|error| map_connector_error(&error))
-        })
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Counts the rows the browse request's filters match, ignoring page size,
@@ -3056,19 +3265,24 @@ impl ExplorerEngine {
         table: String,
         input: TableBrowseInput,
     ) -> Result<TableRowCountRecord, ExplorerError> {
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
-        let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
-        let request = browse_request(input);
-        self.runtime.block_on(async {
-            explorer
-                .count_rows(&database, &table, columns.as_slice(), &request)
-                .await
-                .map(|count| TableRowCountRecord {
-                    value: count.value,
-                    is_exact: count.is_exact,
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+                let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+                let request = browse_request(input);
+                self.runtime.block_on(async {
+                    explorer
+                        .count_rows(&database, &table, columns.as_slice(), &request)
+                        .await
+                        .map(|count| TableRowCountRecord {
+                            value: count.value,
+                            is_exact: count.is_exact,
+                        })
+                        .map_err(|error| map_connector_error(&error))
                 })
-                .map_err(|error| map_connector_error(&error))
-        })
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Renders the exact bounded browse query for the already-loaded schema.
@@ -3081,12 +3295,17 @@ impl ExplorerEngine {
         columns: Vec<TableColumnRecord>,
         input: TableBrowseInput,
     ) -> Result<String, ExplorerError> {
-        let columns: Vec<ColumnDescription> = columns
-            .into_iter()
-            .map(column_description_from_record)
-            .collect();
-        render_page_sql(&database, &table, &columns, &browse_request(input))
-            .map_err(|error| map_connector_error(&error))
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let columns: Vec<ColumnDescription> = columns
+                    .into_iter()
+                    .map(column_description_from_record)
+                    .collect();
+                render_page_sql(&database, &table, &columns, &browse_request(input))
+                    .map_err(|error| map_connector_error(&error))
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Fetches or restores one table page inside a tab-scoped process cache.
@@ -3106,89 +3325,100 @@ impl ExplorerEngine {
         refresh: bool,
         known_schema_generation: Option<u64>,
     ) -> Result<TablePageRecord, ExplorerError> {
-        validate_session_id(&session_id)?;
-        let key = TableSessionKey {
-            session_id,
-            profile_id: profile_id.clone(),
-            database: database.clone(),
-            table: table.clone(),
-        };
-        let (matching_page, prior) = {
-            let mut cache = self
-                .table_sessions
-                .lock()
-                .map_err(|_| ExplorerError::Initialization)?;
-            if refresh {
-                (None, cache.prior_input(&key))
-            } else {
-                cache.matching_page_with_prior(&key, &input)
-            }
-        };
-        if !refresh {
-            let cache_started = Instant::now();
-            if let Some(page) = matching_page {
-                self.record_browse_hit(
-                    &profile_id,
-                    &database,
-                    &table,
-                    &input,
-                    page.as_ref(),
-                    cache_started,
-                );
-                return Ok(shared_page_for_known_schema(page, known_schema_generation));
-            }
-            self.diagnostics.record_signal(
-                "table_page_cache",
-                Some(&database),
-                Some(&table),
-                ConnectorDiagnosticOutcome::Success,
-                ConnectorDiagnosticDetails {
-                    cache_state: Some(ConnectorDiagnosticCacheState::Miss),
-                    ..ConnectorDiagnosticDetails::default()
-                },
-            );
-        }
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                validate_session_id(&session_id)?;
+                let key = TableSessionKey {
+                    session_id,
+                    profile_id: profile_id.clone(),
+                    database: database.clone(),
+                    table: table.clone(),
+                };
+                let (matching_page, prior) = {
+                    let mut cache = self
+                        .table_sessions
+                        .lock()
+                        .map_err(|_| ExplorerError::Initialization)?;
+                    if refresh {
+                        (None, cache.prior_input(&key))
+                    } else {
+                        cache.matching_page_with_prior(&key, &input)
+                    }
+                };
+                if !refresh {
+                    let cache_started = Instant::now();
+                    if let Some(page) = matching_page {
+                        self.record_browse_hit(
+                            &profile_id,
+                            &database,
+                            &table,
+                            &input,
+                            page.as_ref(),
+                            cache_started,
+                        );
+                        return Ok(shared_page_for_known_schema(page, known_schema_generation));
+                    }
+                    self.diagnostics.record_signal(
+                        "table_page_cache",
+                        Some(&database),
+                        Some(&table),
+                        ConnectorDiagnosticOutcome::Success,
+                        ConnectorDiagnosticDetails {
+                            cache_state: Some(ConnectorDiagnosticCacheState::Miss),
+                            ..ConnectorDiagnosticDetails::default()
+                        },
+                    );
+                }
 
-        let started = Instant::now();
-        tracing::info!(event = "table_page", phase = "start");
-        let fetched = self.fetch_browse_page(&profile_id, &database, &table, input.clone());
-        let result = fetched.and_then(|record| {
-            let shared = Arc::new(record);
-            // Estimate outside the session lock so the per-cell walk never
-            // blocks other tabs from restoring their retained pages.
-            let byte_count = estimate_table_session_bytes(&key, &input, &shared);
-            let evictions = self
-                .table_sessions
-                .lock()
-                .map_err(|_| ExplorerError::Initialization)?
-                .insert_with_estimated_bytes(key, input.clone(), Arc::clone(&shared), byte_count);
-            self.record_browse_miss(
-                &profile_id,
-                &database,
-                &table,
-                &input,
-                refresh,
-                prior.as_ref(),
-                &shared,
-                elapsed_ms_u64(started),
-            );
-            if evictions > 0 {
-                self.diagnostics.record_signal(
-                    "table_page_cache",
-                    Some(&database),
-                    Some(&table),
-                    ConnectorDiagnosticOutcome::Success,
-                    ConnectorDiagnosticDetails {
-                        cache_state: Some(ConnectorDiagnosticCacheState::Eviction),
-                        ..ConnectorDiagnosticDetails::default()
-                    },
-                );
-            }
-            Ok(shared)
-        });
-        let result = result.map(|page| shared_page_for_known_schema(page, known_schema_generation));
-        log_table_page_result(&result, started);
-        result
+                let started = Instant::now();
+                tracing::info!(event = "table_page", phase = "start");
+                let fetched = self.fetch_browse_page(&profile_id, &database, &table, input.clone());
+                let result = fetched.and_then(|record| {
+                    let shared = Arc::new(record);
+                    // Estimate outside the session lock so the per-cell walk never
+                    // blocks other tabs from restoring their retained pages.
+                    let byte_count = estimate_table_session_bytes(&key, &input, &shared);
+                    let evictions = self
+                        .table_sessions
+                        .lock()
+                        .map_err(|_| ExplorerError::Initialization)?
+                        .insert_with_estimated_bytes(
+                            key,
+                            input.clone(),
+                            Arc::clone(&shared),
+                            byte_count,
+                        );
+                    self.record_browse_miss(
+                        &profile_id,
+                        &database,
+                        &table,
+                        &input,
+                        refresh,
+                        prior.as_ref(),
+                        &shared,
+                        elapsed_ms_u64(started),
+                    );
+                    if evictions > 0 {
+                        self.diagnostics.record_signal(
+                            "table_page_cache",
+                            Some(&database),
+                            Some(&table),
+                            ConnectorDiagnosticOutcome::Success,
+                            ConnectorDiagnosticDetails {
+                                cache_state: Some(ConnectorDiagnosticCacheState::Eviction),
+                                ..ConnectorDiagnosticDetails::default()
+                            },
+                        );
+                    }
+                    Ok(shared)
+                });
+                let result =
+                    result.map(|page| shared_page_for_known_schema(page, known_schema_generation));
+                log_table_page_result(&result, started);
+                result
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Rust-only multi-column server sort for a retained OFFSET browse session.
@@ -3210,123 +3440,129 @@ impl ExplorerEngine {
         refresh: bool,
         known_schema_generation: Option<u64>,
     ) -> Result<TablePageRecord, ExplorerError> {
-        validate_session_id(&session_id)?;
-        let key = TableSessionKey {
-            session_id,
-            profile_id: profile_id.clone(),
-            database: database.clone(),
-            table: table.clone(),
-        };
-        let (matching_page, prior) = {
-            let mut cache = self
-                .table_sessions
-                .lock()
-                .map_err(|_| ExplorerError::Initialization)?;
-            if refresh {
-                (None, cache.prior_input(&key))
-            } else {
-                cache.matching_page_with_prior_and_sorts(&key, &input, &extra_sorts)
-            }
-        };
-        if !refresh {
-            let cache_started = Instant::now();
-            if let Some(page) = matching_page {
-                tracing::debug!(
-                    event = "table_page_cache",
-                    outcome = "hit",
-                    keyset = false,
-                    multi_sort = true,
-                    elapsed_us = elapsed_us(cache_started),
-                    cells = page.row_count.saturating_mul(page.column_count)
-                );
-                self.diagnostics.record_signal(
-                    "table_page_cache",
-                    Some(&database),
-                    Some(&table),
-                    ConnectorDiagnosticOutcome::Success,
-                    ConnectorDiagnosticDetails {
-                        cache_state: Some(ConnectorDiagnosticCacheState::Hit),
-                        rows: Some(u64::from(page.row_count)),
-                        columns: Some(u64::from(page.column_count)),
-                        ..ConnectorDiagnosticDetails::default()
-                    },
-                );
-                self.buffer_usage(Self::browse_usage_event(
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                validate_session_id(&session_id)?;
+                let key = TableSessionKey {
+                    session_id,
+                    profile_id: profile_id.clone(),
+                    database: database.clone(),
+                    table: table.clone(),
+                };
+                let (matching_page, prior) = {
+                    let mut cache = self
+                        .table_sessions
+                        .lock()
+                        .map_err(|_| ExplorerError::Initialization)?;
+                    if refresh {
+                        (None, cache.prior_input(&key))
+                    } else {
+                        cache.matching_page_with_prior_and_sorts(&key, &input, &extra_sorts)
+                    }
+                };
+                if !refresh {
+                    let cache_started = Instant::now();
+                    if let Some(page) = matching_page {
+                        tracing::debug!(
+                            event = "table_page_cache",
+                            outcome = "hit",
+                            keyset = false,
+                            multi_sort = true,
+                            elapsed_us = elapsed_us(cache_started),
+                            cells = page.row_count.saturating_mul(page.column_count)
+                        );
+                        self.diagnostics.record_signal(
+                            "table_page_cache",
+                            Some(&database),
+                            Some(&table),
+                            ConnectorDiagnosticOutcome::Success,
+                            ConnectorDiagnosticDetails {
+                                cache_state: Some(ConnectorDiagnosticCacheState::Hit),
+                                rows: Some(u64::from(page.row_count)),
+                                columns: Some(u64::from(page.column_count)),
+                                ..ConnectorDiagnosticDetails::default()
+                            },
+                        );
+                        self.buffer_usage(Self::browse_usage_event(
+                            &profile_id,
+                            &database,
+                            &table,
+                            &input,
+                            false,
+                            true,
+                            page.effective_sort.as_ref(),
+                            None,
+                            Some(elapsed_ms_u64(cache_started)),
+                        ));
+                        return Ok(shared_page_for_known_schema(page, known_schema_generation));
+                    }
+                    self.diagnostics.record_signal(
+                        "table_page_cache",
+                        Some(&database),
+                        Some(&table),
+                        ConnectorDiagnosticOutcome::Success,
+                        ConnectorDiagnosticDetails {
+                            cache_state: Some(ConnectorDiagnosticCacheState::Miss),
+                            ..ConnectorDiagnosticDetails::default()
+                        },
+                    );
+                }
+
+                let started = Instant::now();
+                tracing::info!(event = "table_page", phase = "start", multi_sort = true);
+                let fetched = self.fetch_browse_page_with_sorts(
                     &profile_id,
                     &database,
                     &table,
-                    &input,
-                    false,
-                    true,
-                    page.effective_sort.as_ref(),
-                    None,
-                    Some(elapsed_ms_u64(cache_started)),
-                ));
-                return Ok(shared_page_for_known_schema(page, known_schema_generation));
-            }
-            self.diagnostics.record_signal(
-                "table_page_cache",
-                Some(&database),
-                Some(&table),
-                ConnectorDiagnosticOutcome::Success,
-                ConnectorDiagnosticDetails {
-                    cache_state: Some(ConnectorDiagnosticCacheState::Miss),
-                    ..ConnectorDiagnosticDetails::default()
-                },
-            );
-        }
-
-        let started = Instant::now();
-        tracing::info!(event = "table_page", phase = "start", multi_sort = true);
-        let fetched = self.fetch_browse_page_with_sorts(
-            &profile_id,
-            &database,
-            &table,
-            input.clone(),
-            &extra_sorts,
-        );
-        let result = fetched.and_then(|record| {
-            let shared = Arc::new(record);
-            let byte_count = estimate_table_session_bytes(&key, &input, &shared)
-                .saturating_add(estimate_extra_sorts_bytes(&extra_sorts));
-            let evictions = self
-                .table_sessions
-                .lock()
-                .map_err(|_| ExplorerError::Initialization)?
-                .insert_with_estimated_bytes_and_sorts(
-                    key,
                     input.clone(),
-                    extra_sorts,
-                    Arc::clone(&shared),
-                    byte_count,
+                    &extra_sorts,
                 );
-            self.record_browse_miss(
-                &profile_id,
-                &database,
-                &table,
-                &input,
-                refresh,
-                prior.as_ref(),
-                &shared,
-                elapsed_ms_u64(started),
-            );
-            if evictions > 0 {
-                self.diagnostics.record_signal(
-                    "table_page_cache",
-                    Some(&database),
-                    Some(&table),
-                    ConnectorDiagnosticOutcome::Success,
-                    ConnectorDiagnosticDetails {
-                        cache_state: Some(ConnectorDiagnosticCacheState::Eviction),
-                        ..ConnectorDiagnosticDetails::default()
-                    },
-                );
-            }
-            Ok(shared)
-        });
-        let result = result.map(|page| shared_page_for_known_schema(page, known_schema_generation));
-        log_table_page_result(&result, started);
-        result
+                let result = fetched.and_then(|record| {
+                    let shared = Arc::new(record);
+                    let byte_count = estimate_table_session_bytes(&key, &input, &shared)
+                        .saturating_add(estimate_extra_sorts_bytes(&extra_sorts));
+                    let evictions = self
+                        .table_sessions
+                        .lock()
+                        .map_err(|_| ExplorerError::Initialization)?
+                        .insert_with_estimated_bytes_and_sorts(
+                            key,
+                            input.clone(),
+                            extra_sorts,
+                            Arc::clone(&shared),
+                            byte_count,
+                        );
+                    self.record_browse_miss(
+                        &profile_id,
+                        &database,
+                        &table,
+                        &input,
+                        refresh,
+                        prior.as_ref(),
+                        &shared,
+                        elapsed_ms_u64(started),
+                    );
+                    if evictions > 0 {
+                        self.diagnostics.record_signal(
+                            "table_page_cache",
+                            Some(&database),
+                            Some(&table),
+                            ConnectorDiagnosticOutcome::Success,
+                            ConnectorDiagnosticDetails {
+                                cache_state: Some(ConnectorDiagnosticCacheState::Eviction),
+                                ..ConnectorDiagnosticDetails::default()
+                            },
+                        );
+                    }
+                    Ok(shared)
+                });
+                let result =
+                    result.map(|page| shared_page_for_known_schema(page, known_schema_generation));
+                log_table_page_result(&result, started);
+                result
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Restores the latest successful browse request and page for one table in
@@ -3338,34 +3574,39 @@ impl ExplorerEngine {
         database: String,
         table: String,
     ) -> Result<Option<TableBrowseSessionRecord>, ExplorerError> {
-        validate_session_id(&session_id)?;
-        let key = TableSessionKey {
-            session_id,
-            profile_id: profile_id.clone(),
-            database: database.clone(),
-            table: table.clone(),
-        };
-        let restore_started = Instant::now();
-        let shared = self
-            .table_sessions
-            .lock()
-            .map_err(|_| ExplorerError::Initialization)
-            .map(|mut cache| cache.restore_shared(&key))?;
-        let restored = shared.map(|(input, page)| TableBrowseSessionRecord {
-            input,
-            page: unwrap_or_clone_arc(page),
-        });
-        let observed = now_unix_seconds();
-        let mut event = UsageEvent::minimal(observed, UsageEventKind::SessionRestore);
-        event.cache_hit = Some(restored.is_some());
-        event.duration_ms = Some(elapsed_ms_u64(restore_started));
-        event.database_name = Some(database);
-        event.table_name = Some(table);
-        self.buffer_usage(BufferedUsageEvent {
-            event,
-            profile_id: Some(profile_id),
-        });
-        Ok(restored)
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                validate_session_id(&session_id)?;
+                let key = TableSessionKey {
+                    session_id,
+                    profile_id: profile_id.clone(),
+                    database: database.clone(),
+                    table: table.clone(),
+                };
+                let restore_started = Instant::now();
+                let shared = self
+                    .table_sessions
+                    .lock()
+                    .map_err(|_| ExplorerError::Initialization)
+                    .map(|mut cache| cache.restore_shared(&key))?;
+                let restored = shared.map(|(input, page)| TableBrowseSessionRecord {
+                    input,
+                    page: unwrap_or_clone_arc(page),
+                });
+                let observed = now_unix_seconds();
+                let mut event = UsageEvent::minimal(observed, UsageEventKind::SessionRestore);
+                event.cache_hit = Some(restored.is_some());
+                event.duration_ms = Some(elapsed_ms_u64(restore_started));
+                event.database_name = Some(database);
+                event.table_name = Some(table);
+                self.buffer_usage(BufferedUsageEvent {
+                    event,
+                    profile_id: Some(profile_id),
+                });
+                Ok(restored)
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Reports whether the session cache already holds a page for this exact
@@ -3380,38 +3621,48 @@ impl ExplorerEngine {
         table: String,
         input: TableBrowseInput,
     ) -> Result<Option<u64>, ExplorerError> {
-        validate_session_id(&session_id)?;
-        let key = TableSessionKey {
-            session_id,
-            profile_id: profile_id.clone(),
-            database: database.clone(),
-            table: table.clone(),
-        };
-        let probed = self
-            .table_sessions
-            .lock()
-            .map_err(|_| ExplorerError::Initialization)
-            .map(|cache| cache.probe(&key, &input))?;
-        let observed = now_unix_seconds();
-        let mut event = UsageEvent::minimal(observed, UsageEventKind::SessionProbe);
-        event.cache_hit = Some(probed.is_some());
-        event.database_name = Some(database);
-        event.table_name = Some(table);
-        self.buffer_usage(BufferedUsageEvent {
-            event,
-            profile_id: Some(profile_id),
-        });
-        Ok(probed)
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                validate_session_id(&session_id)?;
+                let key = TableSessionKey {
+                    session_id,
+                    profile_id: profile_id.clone(),
+                    database: database.clone(),
+                    table: table.clone(),
+                };
+                let probed = self
+                    .table_sessions
+                    .lock()
+                    .map_err(|_| ExplorerError::Initialization)
+                    .map(|cache| cache.probe(&key, &input))?;
+                let observed = now_unix_seconds();
+                let mut event = UsageEvent::minimal(observed, UsageEventKind::SessionProbe);
+                event.cache_hit = Some(probed.is_some());
+                event.database_name = Some(database);
+                event.table_name = Some(table);
+                self.buffer_usage(BufferedUsageEvent {
+                    event,
+                    profile_id: Some(profile_id),
+                });
+                Ok(probed)
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Releases every process-only table snapshot owned by one UI tab.
     pub fn clear_table_session(&self, session_id: String) -> Result<(), ExplorerError> {
-        validate_session_id(&session_id)?;
-        self.table_sessions
-            .lock()
-            .map_err(|_| ExplorerError::Initialization)?
-            .remove_session(&session_id);
-        Ok(())
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                validate_session_id(&session_id)?;
+                self.table_sessions
+                    .lock()
+                    .map_err(|_| ExplorerError::Initialization)?
+                    .remove_session(&session_id);
+                Ok(())
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Compatibility convenience for the first unfiltered page.
@@ -3425,22 +3676,28 @@ impl ExplorerEngine {
         table: String,
         row_limit: u32,
     ) -> Result<TablePageRecord, ExplorerError> {
-        let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(&profile_id)?;
-        let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
-        let request = TableBrowseRequest {
-            offset: 0,
-            page_size: row_limit,
-            sort: None,
-            filters: Vec::new(),
-            default_sort: None,
-        };
-        self.runtime.block_on(async {
-            explorer
-                .fetch_page_with_columns(&database, &table, columns.as_slice(), &request)
-                .await
-                .map(|page| table_page_record(page, pool_reused, connection_ms))
-                .map_err(|error| map_connector_error(&error))
-        })
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let (explorer, pool_reused, connection_ms) =
+                    self.explorer_for_profile(&profile_id)?;
+                let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+                let request = TableBrowseRequest {
+                    offset: 0,
+                    page_size: row_limit,
+                    sort: None,
+                    filters: Vec::new(),
+                    default_sort: None,
+                };
+                self.runtime.block_on(async {
+                    explorer
+                        .fetch_page_with_columns(&database, &table, columns.as_slice(), &request)
+                        .await
+                        .map(|page| table_page_record(page, pool_reused, connection_ms))
+                        .map_err(|error| map_connector_error(&error))
+                })
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Forces a fresh column fetch for one table, invalidating and
@@ -3452,20 +3709,25 @@ impl ExplorerEngine {
         database: String,
         table: String,
     ) -> Result<Vec<TableColumnRecord>, ExplorerError> {
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
-        self.invalidate_cached_columns(&profile_id, &database, &table)?;
-        self.table_sessions
-            .lock()
-            .map_err(|_| ExplorerError::Initialization)?
-            .remove_table(&profile_id, &database, &table);
-        let columns = self.runtime.block_on(async {
-            explorer
-                .describe_table(&database, &table)
-                .await
-                .map_err(|error| map_connector_error(&error))
-        })?;
-        self.write_cached_schema(&profile_id, &database, &table, &columns, None, &[])?;
-        Ok(columns.into_iter().map(column_record).collect())
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+                self.invalidate_cached_columns(&profile_id, &database, &table)?;
+                self.table_sessions
+                    .lock()
+                    .map_err(|_| ExplorerError::Initialization)?
+                    .remove_table(&profile_id, &database, &table);
+                let columns = self.runtime.block_on(async {
+                    explorer
+                        .describe_table(&database, &table)
+                        .await
+                        .map_err(|error| map_connector_error(&error))
+                })?;
+                self.write_cached_schema(&profile_id, &database, &table, &columns, None, &[])?;
+                Ok(columns.into_iter().map(column_record).collect())
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Updates one cell and invalidates only the matching tab/table snapshot
@@ -3478,38 +3740,43 @@ impl ExplorerEngine {
         table: String,
         input: CellUpdateInput,
     ) -> Result<(), ExplorerError> {
-        validate_session_id(&session_id)?;
-        validate_profile_id(&profile_id)?;
-        if self.profile_access_mode(&profile_id)? == AccessMode::ReadOnly {
-            return Err(ExplorerError::ReadOnly);
-        }
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
-        let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
-        let primary_keys = self.primary_keys_for_table(
-            &profile_id,
-            &database,
-            &table,
-            &explorer,
-            map_cell_update_error,
-        )?;
-        let request = cell_update_request(input);
-        self.runtime.block_on(async {
-            explorer
-                .update_cell_with_columns(
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                validate_session_id(&session_id)?;
+                validate_profile_id(&profile_id)?;
+                if self.profile_access_mode(&profile_id)? == AccessMode::ReadOnly {
+                    return Err(ExplorerError::ReadOnly);
+                }
+                let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+                let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+                let primary_keys = self.primary_keys_for_table(
+                    &profile_id,
                     &database,
                     &table,
-                    columns.as_slice(),
-                    primary_keys.as_slice(),
-                    &request,
-                )
-                .await
-                .map_err(|error| map_cell_update_error(&error))
-        })?;
-        self.table_sessions
-            .lock()
-            .map_err(|_| ExplorerError::Initialization)?
-            .remove_table(&profile_id, &database, &table);
-        Ok(())
+                    &explorer,
+                    map_cell_update_error,
+                )?;
+                let request = cell_update_request(input);
+                self.runtime.block_on(async {
+                    explorer
+                        .update_cell_with_columns(
+                            &database,
+                            &table,
+                            columns.as_slice(),
+                            primary_keys.as_slice(),
+                            &request,
+                        )
+                        .await
+                        .map_err(|error| map_cell_update_error(&error))
+                })?;
+                self.table_sessions
+                    .lock()
+                    .map_err(|_| ExplorerError::Initialization)?
+                    .remove_table(&profile_id, &database, &table);
+                Ok(())
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Loads one complete cell value on demand. Browse pages intentionally
@@ -3523,39 +3790,44 @@ impl ExplorerEngine {
         table: String,
         input: CellReadInput,
     ) -> Result<Option<String>, ExplorerError> {
-        validate_session_id(&session_id)?;
-        validate_profile_id(&profile_id)?;
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
-        let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
-        let primary_keys = self.primary_keys_for_table(
-            &profile_id,
-            &database,
-            &table,
-            &explorer,
-            map_cell_update_error,
-        )?;
-        let request = cell_read_request(input);
-        let value = self.runtime.block_on(async {
-            explorer
-                .read_cell_with_columns(
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                validate_session_id(&session_id)?;
+                validate_profile_id(&profile_id)?;
+                let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+                let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+                let primary_keys = self.primary_keys_for_table(
+                    &profile_id,
                     &database,
                     &table,
-                    columns.as_slice(),
-                    primary_keys.as_slice(),
-                    &request,
-                )
-                .await
-                .map_err(|error| map_cell_update_error(&error))
-        })?;
-        let observed = now_unix_seconds();
-        let mut event = UsageEvent::minimal(observed, UsageEventKind::InspectorOpen);
-        event.database_name = Some(database);
-        event.table_name = Some(table);
-        self.buffer_usage(BufferedUsageEvent {
-            event,
-            profile_id: Some(profile_id),
-        });
-        Ok(value)
+                    &explorer,
+                    map_cell_update_error,
+                )?;
+                let request = cell_read_request(input);
+                let value = self.runtime.block_on(async {
+                    explorer
+                        .read_cell_with_columns(
+                            &database,
+                            &table,
+                            columns.as_slice(),
+                            primary_keys.as_slice(),
+                            &request,
+                        )
+                        .await
+                        .map_err(|error| map_cell_update_error(&error))
+                })?;
+                let observed = now_unix_seconds();
+                let mut event = UsageEvent::minimal(observed, UsageEventKind::InspectorOpen);
+                event.database_name = Some(database);
+                event.table_name = Some(table);
+                self.buffer_usage(BufferedUsageEvent {
+                    event,
+                    profile_id: Some(profile_id),
+                });
+                Ok(value)
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Deletes one or more rows identified by their complete primary-key
@@ -3568,38 +3840,43 @@ impl ExplorerEngine {
         table: String,
         input: RowDeleteInput,
     ) -> Result<u64, ExplorerError> {
-        validate_session_id(&session_id)?;
-        validate_profile_id(&profile_id)?;
-        if self.profile_access_mode(&profile_id)? == AccessMode::ReadOnly {
-            return Err(ExplorerError::ReadOnly);
-        }
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
-        let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
-        let primary_keys = self.primary_keys_for_table(
-            &profile_id,
-            &database,
-            &table,
-            &explorer,
-            map_row_delete_error,
-        )?;
-        let request = row_delete_request(input);
-        let deleted = self.runtime.block_on(async {
-            explorer
-                .delete_rows_with_columns(
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                validate_session_id(&session_id)?;
+                validate_profile_id(&profile_id)?;
+                if self.profile_access_mode(&profile_id)? == AccessMode::ReadOnly {
+                    return Err(ExplorerError::ReadOnly);
+                }
+                let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+                let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+                let primary_keys = self.primary_keys_for_table(
+                    &profile_id,
                     &database,
                     &table,
-                    columns.as_slice(),
-                    primary_keys.as_slice(),
-                    &request,
-                )
-                .await
-                .map_err(|error| map_row_delete_error(&error))
-        })?;
-        self.table_sessions
-            .lock()
-            .map_err(|_| ExplorerError::Initialization)?
-            .remove_table(&profile_id, &database, &table);
-        Ok(deleted)
+                    &explorer,
+                    map_row_delete_error,
+                )?;
+                let request = row_delete_request(input);
+                let deleted = self.runtime.block_on(async {
+                    explorer
+                        .delete_rows_with_columns(
+                            &database,
+                            &table,
+                            columns.as_slice(),
+                            primary_keys.as_slice(),
+                            &request,
+                        )
+                        .await
+                        .map_err(|error| map_row_delete_error(&error))
+                })?;
+                self.table_sessions
+                    .lock()
+                    .map_err(|_| ExplorerError::Initialization)?
+                    .remove_table(&profile_id, &database, &table);
+                Ok(deleted)
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Renders the exact UPDATE `update_cell` would execute, with safely
@@ -3613,37 +3890,42 @@ impl ExplorerEngine {
         table: String,
         input: CellUpdateInput,
     ) -> Result<String, ExplorerError> {
-        validate_session_id(&session_id)?;
-        validate_profile_id(&profile_id)?;
-        if self.profile_access_mode(&profile_id)? == AccessMode::ReadOnly {
-            return Err(ExplorerError::ReadOnly);
-        }
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
-        let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
-        let primary_keys = self.primary_keys_for_table(
-            &profile_id,
-            &database,
-            &table,
-            &explorer,
-            map_cell_update_error,
-        )?;
-        let request = cell_update_request(input);
-        match &explorer {
-            ProfileExplorer::D1(_) => d1_connector::preview_cell_update_sql(
-                &table,
-                columns.as_slice(),
-                primary_keys.as_slice(),
-                &request,
-            ),
-            ProfileExplorer::MySql(_) => preview_cell_update_sql(
-                &database,
-                &table,
-                columns.as_slice(),
-                primary_keys.as_slice(),
-                &request,
-            ),
-        }
-        .map_err(|error| map_cell_update_error(&error))
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                validate_session_id(&session_id)?;
+                validate_profile_id(&profile_id)?;
+                if self.profile_access_mode(&profile_id)? == AccessMode::ReadOnly {
+                    return Err(ExplorerError::ReadOnly);
+                }
+                let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+                let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+                let primary_keys = self.primary_keys_for_table(
+                    &profile_id,
+                    &database,
+                    &table,
+                    &explorer,
+                    map_cell_update_error,
+                )?;
+                let request = cell_update_request(input);
+                match &explorer {
+                    ProfileExplorer::D1(_) => d1_connector::preview_cell_update_sql(
+                        &table,
+                        columns.as_slice(),
+                        primary_keys.as_slice(),
+                        &request,
+                    ),
+                    ProfileExplorer::MySql(_) => preview_cell_update_sql(
+                        &database,
+                        &table,
+                        columns.as_slice(),
+                        primary_keys.as_slice(),
+                        &request,
+                    ),
+                }
+                .map_err(|error| map_cell_update_error(&error))
+            }),
+            ExplorerError::Initialization,
+        )
     }
 
     /// Renders the exact per-row DELETE statements `delete_rows` would
@@ -3656,37 +3938,42 @@ impl ExplorerEngine {
         table: String,
         input: RowDeleteInput,
     ) -> Result<Vec<String>, ExplorerError> {
-        validate_session_id(&session_id)?;
-        validate_profile_id(&profile_id)?;
-        if self.profile_access_mode(&profile_id)? == AccessMode::ReadOnly {
-            return Err(ExplorerError::ReadOnly);
-        }
-        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
-        let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
-        let primary_keys = self.primary_keys_for_table(
-            &profile_id,
-            &database,
-            &table,
-            &explorer,
-            map_row_delete_error,
-        )?;
-        let request = row_delete_request(input);
-        match &explorer {
-            ProfileExplorer::D1(_) => d1_connector::preview_row_delete_sql(
-                &table,
-                columns.as_slice(),
-                primary_keys.as_slice(),
-                &request,
-            ),
-            ProfileExplorer::MySql(_) => preview_row_delete_sql(
-                &database,
-                &table,
-                columns.as_slice(),
-                primary_keys.as_slice(),
-                &request,
-            ),
-        }
-        .map_err(|error| map_row_delete_error(&error))
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                validate_session_id(&session_id)?;
+                validate_profile_id(&profile_id)?;
+                if self.profile_access_mode(&profile_id)? == AccessMode::ReadOnly {
+                    return Err(ExplorerError::ReadOnly);
+                }
+                let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+                let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+                let primary_keys = self.primary_keys_for_table(
+                    &profile_id,
+                    &database,
+                    &table,
+                    &explorer,
+                    map_row_delete_error,
+                )?;
+                let request = row_delete_request(input);
+                match &explorer {
+                    ProfileExplorer::D1(_) => d1_connector::preview_row_delete_sql(
+                        &table,
+                        columns.as_slice(),
+                        primary_keys.as_slice(),
+                        &request,
+                    ),
+                    ProfileExplorer::MySql(_) => preview_row_delete_sql(
+                        &database,
+                        &table,
+                        columns.as_slice(),
+                        primary_keys.as_slice(),
+                        &request,
+                    ),
+                }
+                .map_err(|error| map_row_delete_error(&error))
+            }),
+            ExplorerError::Initialization,
+        )
     }
 }
 
@@ -13118,5 +13405,54 @@ mod tests {
             engine.fetch_query_more(first_id, 0),
             Err(ExplorerError::InvalidQuery)
         ));
+    }
+
+    #[test]
+    fn export_panic_containment_returns_typed_errors() {
+        let engine: Result<(), ExplorerError> = super::catch_export_panic(
+            || panic!("forced panic in exported body"),
+            ExplorerError::Initialization,
+        );
+        assert!(matches!(engine, Err(ExplorerError::Initialization)));
+
+        let health: Result<EngineHealth, EngineHealthError> = super::catch_export_panic(
+            || panic!("forced panic in health export"),
+            EngineHealthError::VersionUnavailable,
+        );
+        assert!(matches!(health, Err(EngineHealthError::VersionUnavailable)));
+
+        let ok: Result<u32, ExplorerError> =
+            super::catch_export_panic(|| Ok(7), ExplorerError::Initialization);
+        assert_eq!(ok.expect("normal path passes through"), 7);
+    }
+
+    #[test]
+    fn every_result_export_body_goes_through_panic_containment() {
+        const SOURCE: &str = include_str!("lib.rs");
+        let body_after = |signature: &str| -> String {
+            let at = SOURCE.find(signature).expect("export signature present");
+            SOURCE[at + signature.len()..].chars().take(500).collect()
+        };
+        let export_attributes = SOURCE
+            .lines()
+            .filter(|line| line.trim() == "#[uniffi::export]")
+            .count();
+        assert_eq!(export_attributes, 3);
+        for signature in [
+            "pub fn engine_health() -> Result<EngineHealth, EngineHealthError> {",
+            "pub fn test_draft_connection(input: ConnectionProfileInput) -> Result<(), ExplorerError> {",
+            "pub fn open(state_path: String) -> Result<Arc<Self>, ExplorerError> {",
+            "pub fn browse_page_in_session(",
+            "pub fn browse_page_in_session_with_sorts(",
+        ] {
+            assert!(
+                body_after(signature).contains("catch_export_panic("),
+                "export body must use panic containment: {signature}"
+            );
+        }
+        assert!(
+            SOURCE.matches("catch_export_panic(").count() >= 50,
+            "all Result-returning export bodies must be wrapped"
+        );
     }
 }
