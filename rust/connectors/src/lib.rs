@@ -404,6 +404,22 @@ pub trait DatabaseExplorer {
         columns: &[ColumnDescription],
         request: &TableBrowseRequest,
     ) -> Result<TablePage, ConnectorError>;
+    /// Rust-only multi-key variant of [`DatabaseExplorer::fetch_page_with_columns`].
+    /// `extra_sorts` are validated secondary keys appended after the request's
+    /// primary sort, in descending priority. The default ignores them so every
+    /// existing connector keeps its single-sort behavior unchanged.
+    async fn fetch_page_with_columns_and_sorts(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &TableBrowseRequest,
+        extra_sorts: &[TableSort],
+    ) -> Result<TablePage, ConnectorError> {
+        let _ = extra_sorts;
+        self.fetch_page_with_columns(database, table, columns, request)
+            .await
+    }
     /// Reads one page of complete row values for a complete-table export.
     ///
     /// Deliberately not [`Self::fetch_page_with_columns`]: this projects no
@@ -1645,6 +1661,7 @@ impl DatabaseExplorer for MySqlExplorer {
             },
             &self.diagnostics,
             self.query_timeout,
+            &[],
         )
         .await
     }
@@ -1681,6 +1698,45 @@ impl DatabaseExplorer for MySqlExplorer {
             },
             &self.diagnostics,
             self.query_timeout,
+            &[],
+        )
+        .await
+    }
+
+    async fn fetch_page_with_columns_and_sorts(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        request: &TableBrowseRequest,
+        extra_sorts: &[TableSort],
+    ) -> Result<TablePage, ConnectorError> {
+        validate_identifier(database, "database")?;
+        validate_identifier(table, "table")?;
+        validate_page_request(request)?;
+        let acquire_started = Instant::now();
+        let mut connection = tokio::time::timeout(self.query_timeout, self.pool.acquire())
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "acquire connection",
+            })?
+            .map_err(|error| map_sqlx_error(&error, "acquire connection"))?;
+        let connection_acquire_ms = elapsed_ms(acquire_started);
+
+        fetch_page_rows(
+            &mut connection,
+            database,
+            table,
+            columns.to_vec(),
+            request,
+            FetchedMetadataTiming {
+                connection_acquire_ms,
+                metadata_ms: 0,
+                metadata_query_count: 0,
+            },
+            &self.diagnostics,
+            self.query_timeout,
+            extra_sorts,
         )
         .await
     }
@@ -2258,10 +2314,18 @@ async fn fetch_page_rows(
     timing: FetchedMetadataTiming,
     diagnostics: &DiagnosticsRecorder,
     query_timeout: Duration,
+    extra_sorts: &[TableSort],
 ) -> Result<TablePage, ConnectorError> {
     validate_visible_columns(&columns)?;
     let projections = preview_projections(&columns);
-    let query_plan = build_page_query(database, table, &columns, request, &projections)?;
+    let query_plan = build_page_query_with_sorts(
+        database,
+        table,
+        &columns,
+        request,
+        &projections,
+        extra_sorts,
+    )?;
     let query_started = Instant::now();
     let mut query = sqlx::query(&query_plan.sql);
     for value in &query_plan.filter_values {
@@ -2371,6 +2435,7 @@ async fn fetch_keyset_page_rows(
             timing,
             diagnostics,
             query_timeout,
+            &[],
         )
         .await
         .map(|page| KeysetBrowsePage {
@@ -4018,11 +4083,14 @@ fn needs_bounded_preview(column: &ColumnDescription) -> bool {
     }
 }
 
+/// The rendered bounded browse statement and the values bound to it. Made
+/// public so Rust-only multi-sort callers can share the single source of truth
+/// for SQL rendering without widening the UniFFI surface.
 #[derive(Debug)]
-struct PageQueryPlan<'a> {
-    sql: String,
-    filter_values: Vec<&'a str>,
-    effective_sort: Option<TableSort>,
+pub struct PageQueryPlan<'a> {
+    pub sql: String,
+    pub filter_values: Vec<&'a str>,
+    pub effective_sort: Option<TableSort>,
 }
 
 /// Multiplies an `EXPLAIN` row's examined-row count by its `filtered`
@@ -4409,6 +4477,110 @@ fn build_page_query<'a>(
         filter_values,
         effective_sort,
     })
+}
+
+/// Builds one qualified, validated `ORDER BY` term for a sort key.
+///
+/// The table qualifier is mandatory: the SELECT list aliases each bounded text
+/// preview back to its source column name, and an unqualified name would let
+/// MySQL resolve that alias instead of the native (indexed) column.
+fn qualified_order_term(table: &str, column: &ColumnDescription, sort: &TableSort) -> String {
+    let direction = match sort.direction {
+        SortDirection::Ascending => "ASC",
+        SortDirection::Descending => "DESC",
+    };
+    format!(
+        "{}.{} {}",
+        quote_identifier(table),
+        quote_identifier(&column.name),
+        direction
+    )
+}
+
+/// Validates every sort key against live metadata and renders the ordered
+/// `ORDER BY` term list. Unknown columns are rejected before any SQL is built.
+fn validated_order_by(
+    table: &str,
+    columns: &[ColumnDescription],
+    sorts: &[TableSort],
+) -> Result<String, ConnectorError> {
+    sorts
+        .iter()
+        .map(|sort| {
+            let column = validated_column(columns, &sort.column)?;
+            Ok(qualified_order_term(table, column, sort))
+        })
+        .collect::<Result<Vec<_>, ConnectorError>>()
+        .map(|terms| terms.join(", "))
+}
+
+/// Rust-only multi-sort variant of [`build_page_query`].
+///
+/// When `extra_sorts` is empty this delegates to [`build_page_query`] so the
+/// single-column path stays byte-for-byte identical. Otherwise the request's
+/// resolved primary sort is extended with the validated secondary keys, all
+/// qualified with `table` so an index on any key can be used.
+pub fn build_page_query_with_sorts<'a>(
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    request: &'a TableBrowseRequest,
+    projections: &str,
+    extra_sorts: &[TableSort],
+) -> Result<PageQueryPlan<'a>, ConnectorError> {
+    if extra_sorts.is_empty() {
+        return build_page_query(database, table, columns, request, projections);
+    }
+    validate_page_request(request)?;
+    let mut sql = format!(
+        "SELECT {projections} FROM {}.{}",
+        quote_identifier(database),
+        quote_identifier(table)
+    );
+    let (where_clause, filter_values) = build_filter_clause(columns, &request.filters)?;
+    sql.push_str(&where_clause);
+
+    let effective_sort = resolve_effective_sort(columns, request);
+    let mut keys: Vec<TableSort> = Vec::with_capacity(extra_sorts.len().saturating_add(1));
+    if let Some(primary) = &effective_sort {
+        keys.push(primary.clone());
+    }
+    keys.extend_from_slice(extra_sorts);
+    let order_by = validated_order_by(table, columns, &keys)?;
+    write!(&mut sql, " ORDER BY {order_by}").expect("writing to a String cannot fail");
+    sql.push_str(" LIMIT ? OFFSET ?");
+    Ok(PageQueryPlan {
+        sql,
+        filter_values,
+        effective_sort,
+    })
+}
+
+/// Renders the same bounded browse query as [`render_page_sql`] but with
+/// secondary sort keys inlined, for user-requested clipboard copy.
+pub fn render_page_sql_with_sorts(
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    request: &TableBrowseRequest,
+    extra_sorts: &[TableSort],
+) -> Result<String, ConnectorError> {
+    let plan = build_page_query_with_sorts(
+        database,
+        table,
+        columns,
+        request,
+        &preview_projections(columns),
+        extra_sorts,
+    )?;
+    let mut literals: Vec<String> = plan
+        .filter_values
+        .iter()
+        .map(|value| mysql_string_literal(value))
+        .collect();
+    literals.push(request.page_size.to_string());
+    literals.push(request.offset.to_string());
+    Ok(inline_query_parameters(&plan.sql, &literals))
 }
 
 /// The single-column key a keyset browse page can page by.
@@ -6533,6 +6705,125 @@ mod tests {
             render_page_sql("tenant`archive", "order`items", &columns, &request).unwrap(),
             "SELECT `id`, `display?``name` FROM `tenant``archive`.`order``items` WHERE LOCATE('O''Reilly\\\\path\\n', `display?``name`) > 0 AND `id` > '7' ORDER BY `order``items`.`display?``name` ASC LIMIT 25 OFFSET 50"
         );
+    }
+
+    fn multi_sort_columns() -> Vec<ColumnDescription> {
+        vec![
+            ColumnDescription {
+                name: "id".to_owned(),
+                data_type: "bigint".to_owned(),
+                nullable: false,
+                column_key: "PRI".to_owned(),
+                is_auto_increment: true,
+            },
+            ColumnDescription {
+                name: "tenant_id".to_owned(),
+                data_type: "bigint".to_owned(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "event`time".to_owned(),
+                data_type: "datetime(6)".to_owned(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn multi_sort_order_by_is_qualified_ordered_and_byte_exact() {
+        let columns = multi_sort_columns();
+        let mut request = request(25);
+        request.sort = Some(TableSort {
+            column: "tenant_id".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        let extras = [
+            TableSort {
+                column: "event`time".to_owned(),
+                direction: SortDirection::Descending,
+            },
+            TableSort {
+                column: "id".to_owned(),
+                direction: SortDirection::Ascending,
+            },
+        ];
+        let plan = super::build_page_query_with_sorts(
+            "tenant",
+            "events",
+            &columns,
+            &request,
+            "`id`, `tenant_id`, `event``time`",
+            &extras,
+        )
+        .expect("multi-sort query should build");
+        assert_eq!(
+            plan.sql,
+            "SELECT `id`, `tenant_id`, `event``time` FROM `tenant`.`events` \
+             ORDER BY `events`.`tenant_id` ASC, `events`.`event``time` DESC, `events`.`id` ASC \
+             LIMIT ? OFFSET ?"
+        );
+        assert_eq!(
+            plan.effective_sort,
+            Some(TableSort {
+                column: "tenant_id".to_owned(),
+                direction: SortDirection::Ascending,
+            }),
+            "applied-sort reporting keeps the primary key"
+        );
+    }
+
+    #[test]
+    fn single_sort_fallback_is_byte_identical() {
+        let columns = multi_sort_columns();
+        let mut request = request(25);
+        request.sort = Some(TableSort {
+            column: "event`time".to_owned(),
+            direction: SortDirection::Descending,
+        });
+        let projections = "`id`, `tenant_id`, `event``time`";
+        let single = super::build_page_query("tenant", "events", &columns, &request, projections)
+            .expect("single sort builds");
+        let via_multi = super::build_page_query_with_sorts(
+            "tenant",
+            "events",
+            &columns,
+            &request,
+            projections,
+            &[],
+        )
+        .expect("empty extras build");
+        assert_eq!(
+            single.sql, via_multi.sql,
+            "empty extras must be byte-identical"
+        );
+        assert_eq!(single.effective_sort, via_multi.effective_sort);
+        assert_eq!(single.filter_values, via_multi.filter_values);
+    }
+
+    #[test]
+    fn multi_sort_rejects_unknown_column_before_sql() {
+        let columns = multi_sort_columns();
+        let mut request = request(25);
+        request.sort = Some(TableSort {
+            column: "tenant_id".to_owned(),
+            direction: SortDirection::Ascending,
+        });
+        let extras = [TableSort {
+            column: "does_not_exist".to_owned(),
+            direction: SortDirection::Descending,
+        }];
+        let error = super::build_page_query_with_sorts(
+            "tenant", "events", &columns, &request, "`id`", &extras,
+        )
+        .expect_err("unknown secondary column must be rejected");
+        assert!(matches!(
+            error,
+            ConnectorError::InvalidIdentifier { kind: "column" }
+        ));
     }
 
     #[test]

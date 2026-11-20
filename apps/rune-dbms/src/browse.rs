@@ -24,6 +24,10 @@ pub struct BrowseState {
     pub filters: Vec<TableFilterInput>,
     pub filter_draft: Vec<FilterRowDraft>,
     pub sort: Option<TableSortInput>,
+    /// Ordered secondary database sort keys, after `sort`, in priority order.
+    /// Process-lifetime per-tab state: saved with the UI session and dropped on
+    /// tab close or app exit. Never written to the durable browse preference.
+    pub secondary_sorts: Vec<TableSortInput>,
     pub local_sort_enabled: bool,
     pub local_sort: Option<TableSortInput>,
     pub widths: Vec<(String, f32)>,
@@ -42,6 +46,7 @@ impl Default for BrowseState {
             filters: Vec::new(),
             filter_draft: Vec::new(),
             sort: None,
+            secondary_sorts: Vec::new(),
             local_sort_enabled: false,
             local_sort: None,
             widths: Vec::new(),
@@ -50,6 +55,18 @@ impl Default for BrowseState {
             fetch_mode: PageFetchMode::Offset,
         }
     }
+}
+
+/// One in-flight durable browse-sort load for a freshly opened table.
+/// Process-lifetime only; never persisted and never shared across tabs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SortPreferenceLoad {
+    pub profile: String,
+    pub database: String,
+    pub table: String,
+    pub tab_id: String,
+    pub generation: u64,
+    pub refresh: bool,
 }
 
 #[derive(Default)]
@@ -146,6 +163,10 @@ mod tests {
                 column: "id".into(),
                 direction: TableSortDirection::Descending,
             }),
+            secondary_sorts: vec![TableSortInput {
+                column: "tenant_id".into(),
+                direction: TableSortDirection::Ascending,
+            }],
             local_sort_enabled: false,
             local_sort: None,
             widths: vec![("id".into(), 96.0)],
@@ -155,6 +176,50 @@ mod tests {
         };
         sessions.save("one".into(), state.clone());
         assert_eq!(sessions.get("one"), state);
+    }
+
+    #[test]
+    fn secondary_sorts_are_retained_per_tab_and_never_durable() {
+        let mut sessions = UiSessions::default();
+        let mut with_sorts = BrowseState {
+            sort: Some(TableSortInput {
+                column: "tenant_id".into(),
+                direction: TableSortDirection::Ascending,
+            }),
+            secondary_sorts: vec![
+                TableSortInput {
+                    column: "event_time".into(),
+                    direction: TableSortDirection::Descending,
+                },
+                TableSortInput {
+                    column: "id".into(),
+                    direction: TableSortDirection::Ascending,
+                },
+            ],
+            ..BrowseState::default()
+        };
+        sessions.save("tab-a|db|events".into(), with_sorts.clone());
+        assert_eq!(sessions.get("tab-a|db|events"), with_sorts);
+
+        with_sorts.secondary_sorts.clear();
+        assert_eq!(
+            sessions.get("tab-a|db|events").secondary_sorts,
+            vec![
+                TableSortInput {
+                    column: "event_time".into(),
+                    direction: TableSortDirection::Descending,
+                },
+                TableSortInput {
+                    column: "id".into(),
+                    direction: TableSortDirection::Ascending,
+                },
+            ],
+            "saved per-tab state is a snapshot"
+        );
+        assert!(
+            sessions.get("tab-b|db|events").secondary_sorts.is_empty(),
+            "another tab starts with no secondary sort"
+        );
     }
 
     #[test]

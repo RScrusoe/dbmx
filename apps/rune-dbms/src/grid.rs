@@ -99,6 +99,9 @@ pub struct GridState {
     local_order: Option<Vec<usize>>,
     local_sort_enabled: bool,
     database_sort: Option<(String, SortDir)>,
+    /// Full ordered server sort list (primary first). Length > 1 means a
+    /// secondary sort was added; the header then shows each key's priority.
+    database_sort_keys: Vec<(String, SortDir)>,
     diff: Option<Arc<SnapshotDiff>>,
     diff_added_rows: HashSet<usize>,
     header_menu: Option<(usize, (f32, f32))>,
@@ -282,6 +285,7 @@ pub enum GridError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeaderSortScope {
     Database,
+    SecondaryDatabase,
     CurrentPage,
     Clear,
 }
@@ -353,6 +357,7 @@ impl GridState {
         self.refresh_find_indexes();
         if let Some((name, direction)) = prepared.effective_sort {
             self.database_sort = Some((name.clone(), direction));
+            self.database_sort_keys = vec![(name.clone(), direction)];
             if let Some(column) = self.columns.iter().find(|column| column.name == name) {
                 self.table.set_sort(column.id.clone(), direction);
             } else {
@@ -360,8 +365,20 @@ impl GridState {
             }
         } else {
             self.database_sort = None;
+            self.database_sort_keys.clear();
             self.table.clear_sort();
         }
+    }
+
+    /// Replaces the header's full ordered sort list after a page install. The
+    /// primary is still reported by `database_sort`; this carries only the
+    /// in-memory priority list used for the header indicator and menu state.
+    pub fn set_database_sort_keys(&mut self, keys: Vec<(String, SortDir)>) {
+        self.database_sort_keys = keys;
+    }
+
+    pub fn database_sort_keys(&self) -> &[(String, SortDir)] {
+        &self.database_sort_keys
     }
 
     /// Drop rows from the retained page snapshot by stable identity after a
@@ -1428,6 +1445,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
             );
         }
     }
+    let sort_keys = state.grid_state().database_sort_keys.clone();
     let columns = state
         .grid_state()
         .columns
@@ -1435,7 +1453,16 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
         .filter(|column| !state.grid_state().hidden_columns.contains(&column.name))
         .map(|column| {
             let numeric = is_numeric_type(&column.data_type);
-            let table_column = TableColumn::new(column.id.clone(), column.name.clone())
+            let label = if sort_keys.len() > 1 {
+                sort_keys
+                    .iter()
+                    .position(|(name, _)| name == &column.name)
+                    .map(|index| format!("{}  [{}]", column.name, index + 1))
+                    .unwrap_or_else(|| column.name.clone())
+            } else {
+                column.name.clone()
+            };
+            let table_column = TableColumn::new(column.id.clone(), label)
                 .width(
                     autofit_widths
                         .get(&column.id)
@@ -1671,11 +1698,11 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
     let mut overlays = Vec::new();
     let mut anchors = Vec::new();
     if let Some((index, point)) = state.grid_state().header_menu {
-        if let Some(column_name) = state
+        if let Some((column_name, column_type)) = state
             .grid_state()
             .columns
             .get(index)
-            .map(|column| column.name.clone())
+            .map(|column| (column.name.clone(), column.data_type.clone()))
         {
             let copied_name = column_name.clone();
             let header_sort_name = copied_name.clone();
@@ -1708,6 +1735,57 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                         state.grid_state().columns[index].id.as_str(),
                         SortDir::Descending,
                     ));
+            let secondary_on_column = state
+                .grid_state()
+                .database_sort_keys
+                .iter()
+                .any(|(name, _)| name == &column_name);
+            let sort_active = database_ascending
+                || database_descending
+                || local_ascending
+                || local_descending
+                || secondary_on_column;
+            // The secondary-sort control is opt-in: it is mounted only after a
+            // database sort exists. Default and single-sort menu geometry stays
+            // exactly as F-025 left it.
+            let secondary_sort_menu_item =
+                if state.grid_state().database_sort.is_some() && on_header_sort.is_some() {
+                    let ascending_name = column_name.clone();
+                    let descending_name = column_name.clone();
+                    let entries = vec![
+                        MenuEntry::item(MenuItem::new("Ascending").on_select_tx(
+                            move |state: &mut S, tx| {
+                                if let Some(callback) = on_header_sort {
+                                    callback(
+                                        state,
+                                        &ascending_name,
+                                        HeaderSortScope::SecondaryDatabase,
+                                        SortDir::Ascending,
+                                        tx,
+                                    );
+                                }
+                                state.grid_state_mut().header_menu = None;
+                            },
+                        )),
+                        MenuEntry::item(MenuItem::new("Descending").on_select_tx(
+                            move |state: &mut S, tx| {
+                                if let Some(callback) = on_header_sort {
+                                    callback(
+                                        state,
+                                        &descending_name,
+                                        HeaderSortScope::SecondaryDatabase,
+                                        SortDir::Descending,
+                                        tx,
+                                    );
+                                }
+                                state.grid_state_mut().header_menu = None;
+                            },
+                        )),
+                    ];
+                    Some(MenuItem::new("Add Secondary Sort").submenu(entries, true))
+                } else {
+                    None
+                };
             let timestamp_menu_item = match (on_timestamp_options, on_timestamp_action) {
                 (Some(options_callback), Some(action_callback)) => {
                     options_callback(state, &column_name).map(|options| {
@@ -1779,6 +1857,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                 .open(true)
                 .min_width(248.0)
                 .gutter(0.0)
+                .group_label(format!("{column_name} · {column_type}"))
                 .item(
                     MenuItem::new("Sort Database Ascending")
                         .checked(database_ascending)
@@ -1851,7 +1930,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                 .separator()
                 .item(
                     MenuItem::new("Clear Sort")
-                        .disabled(on_header_sort.is_none())
+                        .disabled(!sort_active || on_header_sort.is_none())
                         .on_select_tx(move |state: &mut S, tx| {
                             if let Some(callback) = on_header_sort {
                                 callback(
@@ -1864,7 +1943,11 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                             }
                             state.grid_state_mut().header_menu = None;
                         }),
-                )
+                );
+            if let Some(secondary_sort_item) = secondary_sort_menu_item {
+                header_menu = header_menu.item(secondary_sort_item);
+            }
+            header_menu = header_menu
                 .separator()
                 .item(
                     MenuItem::new("Select Column")
@@ -4488,6 +4571,263 @@ mod tests {
         );
     }
 
+    fn native_type_menu_state() -> CellActivationState {
+        let mut page = activation_page();
+        if let Some(columns) = page.columns.as_mut() {
+            columns[0].data_type = "bigint unsigned".into();
+            columns[1].name = "time_created".into();
+            columns[1].data_type = "datetime(6)".into();
+        }
+        let mut state = CellActivationState {
+            grid: GridState::default(),
+            opened: Vec::new(),
+            header_sorts: Vec::new(),
+        };
+        state
+            .grid
+            .install_page(prepare_page("profile/db/table", &page, None).unwrap());
+        state
+    }
+
+    fn menu_elements(runtime: &rune::Runtime<CellActivationState>) -> Vec<rune::ElementInfo> {
+        runtime.elements()
+    }
+
+    fn find_type_label(elements: &[rune::ElementInfo], expected: &str) -> rune::ElementInfo {
+        elements
+            .iter()
+            .find(|element| {
+                element.text.as_deref() == Some(expected)
+                    || element.label.as_deref() == Some(expected)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "header menu should show {expected:?}; visible text/labels={:?}",
+                    elements
+                        .iter()
+                        .filter_map(|element| element.text.as_deref().or(element.label.as_deref()))
+                        .collect::<Vec<_>>()
+                )
+            })
+            .clone()
+    }
+
+    #[test]
+    fn header_menu_shows_exact_native_type_label_first_and_not_selectable() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut state = native_type_menu_state();
+            state.grid.header_menu = Some((1, (180.0, 70.0)));
+            let mut runtime =
+                rune::Runtime::new(state, activation_view, size, rune::Env::new(false, 1.0));
+            runtime.frame(0.0);
+
+            let elements = menu_elements(&runtime);
+            let label = find_type_label(&elements, "time_created · datetime(6)");
+            assert!(
+                !matches!(label.role, "menuitem" | "menuitemcheckbox"),
+                "the native type line must not be a selectable menu item"
+            );
+            let first_sort = elements
+                .iter()
+                .find(|element| {
+                    (element.role == "menuitem" || element.role == "menuitemcheckbox")
+                        && element.label.as_deref() == Some("Sort Database Ascending")
+                })
+                .expect("sort entry is mounted");
+            assert!(
+                label.rect[1] < first_sort.rect[1],
+                "the type label must precede every selectable entry"
+            );
+
+            let sort_labels: Vec<&str> = elements
+                .iter()
+                .filter(|element| {
+                    (element.role == "menuitem" || element.role == "menuitemcheckbox")
+                        && element.label.as_deref().is_some_and(|label| {
+                            label.starts_with("Sort ") || label == "Clear Sort"
+                        })
+                })
+                .filter_map(|element| element.label.as_deref())
+                .collect();
+            assert_eq!(
+                sort_labels,
+                vec![
+                    "Sort Database Ascending",
+                    "Sort Database Descending",
+                    "Sort Current Page Ascending",
+                    "Sort Current Page Descending",
+                    "Clear Sort",
+                ],
+                "exactly five selectable sort entries remain"
+            );
+
+            let clipboard = rune::clipboard::memory();
+            runtime.use_clipboard(&clipboard);
+            let copy = elements
+                .iter()
+                .find(|element| {
+                    (element.role == "menuitem" || element.role == "menuitemcheckbox")
+                        && element.label.as_deref() == Some("Copy Column Name")
+                })
+                .expect("Copy Column Name is mounted");
+            let (x, y) = (copy.rect[0] + 30.0, copy.rect[1] + copy.rect[3] / 2.0);
+            runtime.pointer_down(x, y);
+            runtime.frame(1.0 / 120.0);
+            runtime.pointer_up(x, y);
+            runtime.frame(1.0 / 120.0);
+            assert_eq!(
+                clipboard.text().as_deref().map(String::as_str),
+                Some("time_created")
+            );
+        }
+    }
+
+    #[test]
+    fn header_menu_type_label_uses_unmodified_bigint_unsigned_type() {
+        let mut state = native_type_menu_state();
+        state.grid.header_menu = Some((0, (80.0, 70.0)));
+        let mut runtime = rune::Runtime::new(
+            state,
+            activation_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        let label = find_type_label(&menu_elements(&runtime), "id · bigint unsigned");
+        assert!(!matches!(label.role, "menuitem" | "menuitemcheckbox"));
+
+        let (x, y) = (label.rect[0] + 20.0, label.rect[1] + label.rect[3] / 2.0);
+        runtime.pointer_down(x, y);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 120.0);
+        assert!(
+            runtime.state.header_sorts.is_empty(),
+            "pressing the type label must not trigger a sort"
+        );
+    }
+
+    #[test]
+    fn default_header_menu_has_no_secondary_sort_control() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut state = native_type_menu_state();
+            state.grid.header_menu = Some((1, (180.0, 70.0)));
+            let mut runtime =
+                rune::Runtime::new(state, activation_view, size, rune::Env::new(false, 1.0));
+            runtime.frame(0.0);
+            let elements = menu_elements(&runtime);
+            assert!(
+                elements
+                    .iter()
+                    .all(|element| element.label.as_deref() != Some("Add Secondary Sort")),
+                "opt-in secondary control must be absent in default mode at {size:?}"
+            );
+            assert!(
+                elements
+                    .iter()
+                    .all(|element| element.label.as_deref() != Some("Ascending")),
+                "secondary direction entries must be absent in default mode at {size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn secondary_sort_submenu_dispatches_secondary_database_scope() {
+        let mut state = native_type_menu_state();
+        state.grid.database_sort = Some(("id".into(), SortDir::Ascending));
+        state.grid.set_database_sort_keys(vec![
+            ("id".into(), SortDir::Ascending),
+            ("time_created".into(), SortDir::Descending),
+        ]);
+        state.grid.header_menu = Some((1, (180.0, 70.0)));
+        let mut runtime = rune::Runtime::new(
+            state,
+            activation_view,
+            (1280.0, 800.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        let elements = menu_elements(&runtime);
+        assert!(
+            elements
+                .iter()
+                .any(|element| element.label.as_deref() == Some("Add Secondary Sort")),
+            "the opt-in control appears once a database sort exists"
+        );
+        let ascending = elements
+            .iter()
+            .find(|element| {
+                (element.role == "menuitem" || element.role == "menuitemcheckbox")
+                    && element.label.as_deref() == Some("Ascending")
+            })
+            .expect("secondary direction entry is mounted");
+        let (x, y) = (
+            ascending.rect[0] + 30.0,
+            ascending.rect[1] + ascending.rect[3] / 2.0,
+        );
+        runtime.pointer_down(x, y);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 120.0);
+        assert_eq!(
+            runtime.state.header_sorts,
+            vec![(
+                "time_created".to_owned(),
+                HeaderSortScope::SecondaryDatabase,
+                SortDir::Ascending
+            )]
+        );
+    }
+
+    #[test]
+    fn header_shows_sort_priority_only_with_multiple_keys() {
+        let page = activation_page();
+        let mut state = CellActivationState {
+            grid: GridState::default(),
+            opened: Vec::new(),
+            header_sorts: Vec::new(),
+        };
+        state
+            .grid
+            .install_page(prepare_page("profile/db/table", &page, None).unwrap());
+        let mut runtime = rune::Runtime::new(
+            state,
+            activation_view,
+            (1280.0, 800.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        assert!(
+            runtime.elements().iter().all(|element| !element
+                .text
+                .as_deref()
+                .unwrap_or_default()
+                .contains("[1]")),
+            "single-sort mode keeps the original header labels"
+        );
+
+        runtime.update(|state, _| {
+            state.grid.set_database_sort_keys(vec![
+                ("id".into(), SortDir::Ascending),
+                ("note".into(), SortDir::Descending),
+            ]);
+        });
+        runtime.frame(0.0);
+        let labels: Vec<String> = runtime
+            .elements()
+            .iter()
+            .filter_map(|element| element.text.clone())
+            .collect();
+        assert!(
+            labels.iter().any(|label| label.contains("id  [1]")),
+            "primary header shows priority 1; labels={labels:?}"
+        );
+        assert!(
+            labels.iter().any(|label| label.contains("note  [2]")),
+            "secondary header shows priority 2; labels={labels:?}"
+        );
+    }
+
     fn long_value_page(value: &str) -> TablePageRecord {
         let mut page = activation_page();
         if let Some(chunks) = page.column_chunks.get_mut(1) {
@@ -5224,6 +5564,9 @@ mod tests {
             state
                 .grid
                 .install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+            if scope == HeaderSortScope::Clear {
+                state.grid.database_sort = Some(("note".into(), SortDir::Ascending));
+            }
             let column_id = state.grid.column_identity_at(1).unwrap().to_owned();
             state
                 .grid
@@ -5266,6 +5609,70 @@ mod tests {
                 vec![("note".to_owned(), scope, direction)]
             );
         }
+    }
+
+    #[test]
+    fn clear_sort_is_inert_until_that_column_is_actively_sorted() {
+        fn choose_clear(runtime: &mut rune::Runtime<CellActivationState>) {
+            let item = runtime
+                .elements()
+                .into_iter()
+                .find(|element| {
+                    (element.role == "menuitem" || element.role == "menuitemcheckbox")
+                        && element.label.as_deref() == Some("Clear Sort")
+                })
+                .expect("Clear Sort is mounted");
+            let (x, y) = (item.rect[0] + 30.0, item.rect[1] + item.rect[3] / 2.0);
+            runtime.pointer_down(x, y);
+            runtime.frame(1.0 / 120.0);
+            runtime.pointer_up(x, y);
+            runtime.frame(1.0 / 120.0);
+        }
+        fn scene(sorted: bool) -> CellActivationState {
+            let mut state = CellActivationState {
+                grid: GridState::default(),
+                opened: Vec::new(),
+                header_sorts: Vec::new(),
+            };
+            state
+                .grid
+                .install_page(prepare_page("profile/db/table", &activation_page(), None).unwrap());
+            if sorted {
+                state.grid.database_sort = Some(("note".into(), SortDir::Ascending));
+            }
+            state.grid.header_menu = Some((1, (180.0, 70.0)));
+            state
+        }
+
+        let mut runtime = rune::Runtime::new(
+            scene(false),
+            activation_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        choose_clear(&mut runtime);
+        assert!(
+            runtime.state.header_sorts.is_empty(),
+            "Clear Sort is disabled without an active sort"
+        );
+
+        let mut runtime = rune::Runtime::new(
+            scene(true),
+            activation_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        choose_clear(&mut runtime);
+        assert_eq!(
+            runtime.state.header_sorts,
+            vec![(
+                "note".to_owned(),
+                HeaderSortScope::Clear,
+                SortDir::Ascending
+            )]
+        );
     }
 
     #[test]

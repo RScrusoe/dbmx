@@ -1284,6 +1284,10 @@ struct TableSessionEntry {
     cursor: Option<Vec<PrimaryKeyValueInput>>,
     /// Cursor the retained page hands back so a restored page can continue.
     next_primary_key: Option<Vec<PrimaryKeyValueInput>>,
+    /// Rust-only ordered secondary sort keys. Process-lifetime cache identity
+    /// only: a single-sort input and the same input with extra secondary keys
+    /// must never share a retained snapshot. Empty for every legacy caller.
+    extra_sorts: Vec<TableSortInput>,
     page: Arc<TablePageRecord>,
     byte_count: usize,
     last_used: u64,
@@ -1302,7 +1306,7 @@ impl TableSessionCache {
         key: &TableSessionKey,
         input: &TableBrowseInput,
     ) -> Option<Arc<TablePageRecord>> {
-        self.matching_page_with_cursor(key, input, None)
+        self.matching_page_with_cursor_and_sorts(key, input, None, &[])
             .map(|(page, _)| page)
     }
 
@@ -1315,9 +1319,25 @@ impl TableSessionCache {
         input: &TableBrowseInput,
         cursor: Option<&[PrimaryKeyValueInput]>,
     ) -> Option<(Arc<TablePageRecord>, Option<Vec<PrimaryKeyValueInput>>)> {
+        self.matching_page_with_cursor_and_sorts(key, input, cursor, &[])
+    }
+
+    /// Full-identity hit path. The ordered secondary sort keys are part of the
+    /// cache key so a single-sort page and a multi-sort page never share a
+    /// retained snapshot.
+    fn matching_page_with_cursor_and_sorts(
+        &mut self,
+        key: &TableSessionKey,
+        input: &TableBrowseInput,
+        cursor: Option<&[PrimaryKeyValueInput]>,
+        extra_sorts: &[TableSortInput],
+    ) -> Option<(Arc<TablePageRecord>, Option<Vec<PrimaryKeyValueInput>>)> {
         let usage = self.next_usage();
         let entry = self.entries.get_mut(key)?;
-        if entry.input != *input || entry.cursor.as_deref() != cursor {
+        if entry.input != *input
+            || entry.cursor.as_deref() != cursor
+            || entry.extra_sorts.as_slice() != extra_sorts
+        {
             return None;
         }
         entry.last_used = usage;
@@ -1332,6 +1352,24 @@ impl TableSessionCache {
         input: &TableBrowseInput,
     ) -> (Option<Arc<TablePageRecord>>, Option<TableBrowseInput>) {
         let page = self.matching_page(key, input);
+        let prior = if page.is_none() {
+            self.prior_input(key)
+        } else {
+            None
+        };
+        (page, prior)
+    }
+
+    /// Multi-sort counterpart of [`Self::matching_page_with_prior`].
+    fn matching_page_with_prior_and_sorts(
+        &mut self,
+        key: &TableSessionKey,
+        input: &TableBrowseInput,
+        extra_sorts: &[TableSortInput],
+    ) -> (Option<Arc<TablePageRecord>>, Option<TableBrowseInput>) {
+        let page = self
+            .matching_page_with_cursor_and_sorts(key, input, None, extra_sorts)
+            .map(|(page, _)| page);
         let prior = if page.is_none() {
             self.prior_input(key)
         } else {
@@ -1374,8 +1412,23 @@ impl TableSessionCache {
         input: &TableBrowseInput,
         cursor: Option<&[PrimaryKeyValueInput]>,
     ) -> Option<u64> {
+        self.probe_with_cursor_and_sorts(key, input, cursor, &[])
+    }
+
+    /// Multi-sort generation probe sharing `matching_page_with_cursor_and_sorts`'s
+    /// full cache identity.
+    fn probe_with_cursor_and_sorts(
+        &self,
+        key: &TableSessionKey,
+        input: &TableBrowseInput,
+        cursor: Option<&[PrimaryKeyValueInput]>,
+        extra_sorts: &[TableSortInput],
+    ) -> Option<u64> {
         let entry = self.entries.get(key)?;
-        if entry.input != *input || entry.cursor.as_deref() != cursor {
+        if entry.input != *input
+            || entry.cursor.as_deref() != cursor
+            || entry.extra_sorts.as_slice() != extra_sorts
+        {
             return None;
         }
         Some(entry.page.schema_generation)
@@ -1395,7 +1448,7 @@ impl TableSessionCache {
         input: TableBrowseInput,
         page: Arc<TablePageRecord>,
     ) -> usize {
-        self.insert_with_cursor(key, input, None, None, page)
+        self.insert_with_cursor_and_sorts(key, input, None, None, Vec::new(), page)
     }
 
     /// Insert with an estimate computed before taking the lock, so the hot
@@ -1404,6 +1457,18 @@ impl TableSessionCache {
         &mut self,
         key: TableSessionKey,
         input: TableBrowseInput,
+        page: Arc<TablePageRecord>,
+        byte_count: usize,
+    ) -> usize {
+        self.insert_with_estimated_bytes_and_sorts(key, input, Vec::new(), page, byte_count)
+    }
+
+    /// Multi-sort insert with a precomputed byte estimate.
+    fn insert_with_estimated_bytes_and_sorts(
+        &mut self,
+        key: TableSessionKey,
+        input: TableBrowseInput,
+        extra_sorts: Vec<TableSortInput>,
         page: Arc<TablePageRecord>,
         byte_count: usize,
     ) -> usize {
@@ -1431,6 +1496,7 @@ impl TableSessionCache {
                 input,
                 cursor: None,
                 next_primary_key: None,
+                extra_sorts,
                 page,
                 byte_count,
                 last_used,
@@ -1451,10 +1517,26 @@ impl TableSessionCache {
         next_primary_key: Option<Vec<PrimaryKeyValueInput>>,
         page: Arc<TablePageRecord>,
     ) -> usize {
+        self.insert_with_cursor_and_sorts(key, input, cursor, next_primary_key, Vec::new(), page)
+    }
+
+    /// Multi-sort counterpart of [`Self::insert_with_cursor`].
+    fn insert_with_cursor_and_sorts(
+        &mut self,
+        key: TableSessionKey,
+        input: TableBrowseInput,
+        cursor: Option<Vec<PrimaryKeyValueInput>>,
+        next_primary_key: Option<Vec<PrimaryKeyValueInput>>,
+        extra_sorts: Vec<TableSortInput>,
+        page: Arc<TablePageRecord>,
+    ) -> usize {
         self.remove(&key);
-        let byte_count = estimate_table_session_bytes(&key, &input, &page).saturating_add(
-            estimate_continuation_bytes(cursor.as_deref(), next_primary_key.as_deref()),
-        );
+        let byte_count = estimate_table_session_bytes(&key, &input, &page)
+            .saturating_add(estimate_continuation_bytes(
+                cursor.as_deref(),
+                next_primary_key.as_deref(),
+            ))
+            .saturating_add(estimate_extra_sorts_bytes(&extra_sorts));
         if byte_count > TABLE_SESSION_CACHE_MAX_BYTES {
             return 0;
         }
@@ -1478,6 +1560,7 @@ impl TableSessionCache {
                 input,
                 cursor,
                 next_primary_key,
+                extra_sorts,
                 page,
                 byte_count,
                 last_used,
@@ -1638,6 +1721,15 @@ fn estimate_table_session_bytes(
         bytes = bytes.saturating_add(string_bytes(&sort.column));
     }
     bytes
+}
+
+/// Bytes charged for the Rust-only ordered secondary sort keys held in a
+/// retained session. Empty for every legacy caller, so existing byte
+/// accounting — and therefore cache eviction behavior — stays unchanged.
+fn estimate_extra_sorts_bytes(extra_sorts: &[TableSortInput]) -> usize {
+    extra_sorts.iter().fold(0, |bytes, sort| {
+        bytes.saturating_add(sort.column.len().saturating_add(32))
+    })
 }
 
 /// Extra bytes retained for a keyset continuation cursor and the cursor a
@@ -3035,6 +3127,144 @@ impl ExplorerEngine {
         result
     }
 
+    /// Rust-only multi-column server sort for a retained OFFSET browse session.
+    ///
+    /// `extra_sorts` are validated secondary keys appended after `input.sort`,
+    /// in priority order. They participate in the retained-session cache
+    /// identity, the byte accounting, and the page fetch. Nothing here touches
+    /// the durable browse preference: secondary keys are process-lifetime UI
+    /// state owned by the caller. The exported UniFFI surface is unchanged.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn browse_page_in_session_with_sorts(
+        &self,
+        session_id: String,
+        profile_id: String,
+        database: String,
+        table: String,
+        input: TableBrowseInput,
+        extra_sorts: Vec<TableSortInput>,
+        refresh: bool,
+        known_schema_generation: Option<u64>,
+    ) -> Result<TablePageRecord, ExplorerError> {
+        validate_session_id(&session_id)?;
+        let key = TableSessionKey {
+            session_id,
+            profile_id: profile_id.clone(),
+            database: database.clone(),
+            table: table.clone(),
+        };
+        let (matching_page, prior) = {
+            let mut cache = self
+                .table_sessions
+                .lock()
+                .map_err(|_| ExplorerError::Initialization)?;
+            if refresh {
+                (None, cache.prior_input(&key))
+            } else {
+                cache.matching_page_with_prior_and_sorts(&key, &input, &extra_sorts)
+            }
+        };
+        if !refresh {
+            let cache_started = Instant::now();
+            if let Some(page) = matching_page {
+                tracing::debug!(
+                    event = "table_page_cache",
+                    outcome = "hit",
+                    keyset = false,
+                    multi_sort = true,
+                    elapsed_us = elapsed_us(cache_started),
+                    cells = page.row_count.saturating_mul(page.column_count)
+                );
+                self.diagnostics.record_signal(
+                    "table_page_cache",
+                    Some(&database),
+                    Some(&table),
+                    ConnectorDiagnosticOutcome::Success,
+                    ConnectorDiagnosticDetails {
+                        cache_state: Some(ConnectorDiagnosticCacheState::Hit),
+                        rows: Some(u64::from(page.row_count)),
+                        columns: Some(u64::from(page.column_count)),
+                        ..ConnectorDiagnosticDetails::default()
+                    },
+                );
+                self.buffer_usage(Self::browse_usage_event(
+                    &profile_id,
+                    &database,
+                    &table,
+                    &input,
+                    false,
+                    true,
+                    page.effective_sort.as_ref(),
+                    None,
+                    Some(elapsed_ms_u64(cache_started)),
+                ));
+                return Ok(shared_page_for_known_schema(page, known_schema_generation));
+            }
+            self.diagnostics.record_signal(
+                "table_page_cache",
+                Some(&database),
+                Some(&table),
+                ConnectorDiagnosticOutcome::Success,
+                ConnectorDiagnosticDetails {
+                    cache_state: Some(ConnectorDiagnosticCacheState::Miss),
+                    ..ConnectorDiagnosticDetails::default()
+                },
+            );
+        }
+
+        let started = Instant::now();
+        tracing::info!(event = "table_page", phase = "start", multi_sort = true);
+        let fetched = self.fetch_browse_page_with_sorts(
+            &profile_id,
+            &database,
+            &table,
+            input.clone(),
+            extra_sorts.clone(),
+        );
+        let result = fetched.and_then(|record| {
+            let shared = Arc::new(record);
+            let byte_count = estimate_table_session_bytes(&key, &input, &shared)
+                .saturating_add(estimate_extra_sorts_bytes(&extra_sorts));
+            let evictions = self
+                .table_sessions
+                .lock()
+                .map_err(|_| ExplorerError::Initialization)?
+                .insert_with_estimated_bytes_and_sorts(
+                    key,
+                    input.clone(),
+                    extra_sorts,
+                    Arc::clone(&shared),
+                    byte_count,
+                );
+            self.record_browse_miss(
+                &profile_id,
+                &database,
+                &table,
+                &input,
+                refresh,
+                prior.as_ref(),
+                &shared,
+                elapsed_ms_u64(started),
+            );
+            if evictions > 0 {
+                self.diagnostics.record_signal(
+                    "table_page_cache",
+                    Some(&database),
+                    Some(&table),
+                    ConnectorDiagnosticOutcome::Success,
+                    ConnectorDiagnosticDetails {
+                        cache_state: Some(ConnectorDiagnosticCacheState::Eviction),
+                        ..ConnectorDiagnosticDetails::default()
+                    },
+                );
+            }
+            Ok(shared)
+        });
+        let result = result.map(|page| shared_page_for_known_schema(page, known_schema_generation));
+        log_table_page_result(&result, started);
+        result
+    }
+
     /// Restores the latest successful browse request and page for one table in
     /// one tab without contacting the database.
     pub fn restore_table_session(
@@ -3934,6 +4164,92 @@ impl ExplorerEngine {
         self.runtime.block_on(async {
             explorer
                 .fetch_page_with_columns(database, table, columns.as_slice(), &request)
+                .await
+                .map(|page| table_page_record(page, pool_reused, connection_ms))
+                .map_err(|error| map_connector_error(&error))
+        })
+    }
+
+    /// Rust-only multi-sort fetch. Mirrors [`Self::fetch_browse_page`] and
+    /// threads the ordered secondary keys through to the connector's multi-key
+    /// query, including the same stale-schema / dead-pool retry.
+    fn fetch_browse_page_with_sorts(
+        &self,
+        profile_id: &str,
+        database: &str,
+        table: &str,
+        input: TableBrowseInput,
+        extra_sorts: Vec<TableSortInput>,
+    ) -> Result<TablePageRecord, ExplorerError> {
+        let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(profile_id)?;
+        let columns = self.columns_for_table(profile_id, database, table, &explorer)?;
+        let request = browse_request(input.clone());
+        let domain_sorts = extra_sorts
+            .iter()
+            .cloned()
+            .map(table_sort_from_input)
+            .collect::<Vec<_>>();
+        let first = self.runtime.block_on(async {
+            explorer
+                .fetch_page_with_columns_and_sorts(
+                    database,
+                    table,
+                    columns.as_slice(),
+                    &request,
+                    &domain_sorts,
+                )
+                .await
+        });
+        match first {
+            Ok(page) => Ok(table_page_record(page, pool_reused, connection_ms)),
+            Err(error) if is_retryable_browse_error(&error) => self
+                .fetch_browse_page_with_sorts_and_fresh_state(
+                    profile_id,
+                    database,
+                    table,
+                    input,
+                    extra_sorts,
+                ),
+            Err(error) => Err(map_connector_error(&error)),
+        }
+    }
+
+    /// Retry counterpart of [`Self::fetch_browse_page_with_sorts`].
+    fn fetch_browse_page_with_sorts_and_fresh_state(
+        &self,
+        profile_id: &str,
+        database: &str,
+        table: &str,
+        input: TableBrowseInput,
+        extra_sorts: Vec<TableSortInput>,
+    ) -> Result<TablePageRecord, ExplorerError> {
+        if let Ok(mut explorers) = self.explorers.lock() {
+            explorers.remove(profile_id);
+        }
+        let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(profile_id)?;
+        let columns: Vec<ColumnDescription> = self
+            .runtime
+            .block_on(async { explorer.describe_table(database, table).await })
+            .map_err(|error| map_connector_error(&error))?;
+        self.write_cached_schema(profile_id, database, table, &columns, None, &[])?;
+        let key = (profile_id.to_owned(), database.to_owned(), table.to_owned());
+        let columns = Arc::new(columns);
+        self.remember_columns(key, Arc::clone(&columns))?;
+        let request = browse_request(input);
+        let domain_sorts = extra_sorts
+            .iter()
+            .cloned()
+            .map(table_sort_from_input)
+            .collect::<Vec<_>>();
+        self.runtime.block_on(async {
+            explorer
+                .fetch_page_with_columns_and_sorts(
+                    database,
+                    table,
+                    columns.as_slice(),
+                    &request,
+                    &domain_sorts,
+                )
                 .await
                 .map(|page| table_page_record(page, pool_reused, connection_ms))
                 .map_err(|error| map_connector_error(&error))
@@ -6901,21 +7217,21 @@ mod tests {
     use super::{
         browse_page_size_value, browse_request, cell_read_request, cell_update_request,
         column_chunks, column_record, diagnostics_snapshot_record, engine_health_for_version,
-        estimate_continuation_bytes, estimate_table_session_bytes, explorer_error_kind,
-        filter_database_catalog, filter_summary_json, offset_bucket, page_for_known_schema,
-        plan_write_invalidation, profile_from_input, profile_record, sanitize_usage_event,
-        table_filter_operator, table_overview_record, table_page_record, table_schema_generation,
-        table_sort_from_input, test_draft_connection, truncate_to, usage_transition_kinds,
-        validate_app_setting, validate_database_name, validate_profile_id, validate_session_id,
-        BrowsePageSize, BufferedUsageEvent, CachedDatabaseCatalog, CachedTableCatalog,
-        CellReadInput, CellUpdateInput, ColumnChunk, ColumnDescription, ColumnKind,
-        CompletionCacheEntry, CompletionMemo, ConnectionProfileInput, ConnectorError, EngineHealth,
-        EngineHealthError, EngineStatus, ExplorerEngine, ExplorerError, ForeignKeyDescription,
-        PoolMemo, PrimaryKeyValueInput, ProfileAccessMode, ProfileEngine, ProfileTarget,
-        ProfileTlsMode, QueryInput, RecentQuickConnectRecord, RecentVisitedTableRecord,
-        RowDeleteInput, RowDeleteRowInput, SqlCompletionKind, SqlCompletionRecord,
-        TableBrowseInput, TableBrowsePreferenceRecord, TableColumnRecord, TableFilterInput,
-        TableFilterOperator, TablePageRecord, TableSessionCache, TableSessionKey,
+        estimate_continuation_bytes, estimate_extra_sorts_bytes, estimate_table_session_bytes,
+        explorer_error_kind, filter_database_catalog, filter_summary_json, offset_bucket,
+        page_for_known_schema, plan_write_invalidation, profile_from_input, profile_record,
+        sanitize_usage_event, table_filter_operator, table_overview_record, table_page_record,
+        table_schema_generation, table_sort_from_input, test_draft_connection, truncate_to,
+        usage_transition_kinds, validate_app_setting, validate_database_name, validate_profile_id,
+        validate_session_id, BrowsePageSize, BufferedUsageEvent, CachedDatabaseCatalog,
+        CachedTableCatalog, CellReadInput, CellUpdateInput, ColumnChunk, ColumnDescription,
+        ColumnKind, CompletionCacheEntry, CompletionMemo, ConnectionProfileInput, ConnectorError,
+        EngineHealth, EngineHealthError, EngineStatus, ExplorerEngine, ExplorerError,
+        ForeignKeyDescription, PoolMemo, PrimaryKeyValueInput, ProfileAccessMode, ProfileEngine,
+        ProfileTarget, ProfileTlsMode, QueryInput, RecentQuickConnectRecord,
+        RecentVisitedTableRecord, RowDeleteInput, RowDeleteRowInput, SqlCompletionKind,
+        SqlCompletionRecord, TableBrowseInput, TableBrowsePreferenceRecord, TableColumnRecord,
+        TableFilterInput, TableFilterOperator, TablePageRecord, TableSessionCache, TableSessionKey,
         TableSortDirection, TableSortInput, UsageEventKind, WriteInvalidation,
         MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES, MAX_USAGE_BUFFER_EVENTS,
         MAX_USAGE_FLUSH_ATTEMPTS, SCHEMA_MEMO_MAX_ENTRIES, TABLE_CATALOG_MEMO_MAX_ENTRIES,
@@ -9774,6 +10090,123 @@ mod tests {
 
     fn tiny_page(schema_generation: u64) -> TablePageRecord {
         text_chunk_page(schema_generation, 8)
+    }
+
+    fn sort(column: &str, descending: bool) -> TableSortInput {
+        TableSortInput {
+            column: column.to_owned(),
+            direction: if descending {
+                TableSortDirection::Descending
+            } else {
+                TableSortDirection::Ascending
+            },
+        }
+    }
+
+    #[test]
+    fn multi_sort_is_part_of_retained_session_cache_identity() {
+        let mut cache = TableSessionCache::default();
+        let key = plain_key("tab-multi");
+        let input = bare_browse_input(0);
+        let extras = vec![sort("tenant_id", false), sort("event_time", true)];
+        cache.insert_with_estimated_bytes_and_sorts(
+            key.clone(),
+            input.clone(),
+            extras.clone(),
+            Arc::new(tiny_page(7)),
+            256,
+        );
+
+        assert_eq!(
+            cache.probe_with_cursor_and_sorts(&key, &input, None, &extras),
+            Some(7),
+            "the exact multi-sort request hits"
+        );
+        assert_eq!(
+            cache.probe(&key, &input),
+            None,
+            "a single-sort caller must not reuse the multi-sort snapshot"
+        );
+        assert_eq!(
+            cache.probe_with_cursor_and_sorts(&key, &input, None, &extras[..1]),
+            None,
+            "a shorter sort list is a miss"
+        );
+        assert_eq!(
+            cache.probe_with_cursor_and_sorts(
+                &key,
+                &input,
+                None,
+                &[sort("event_time", true), sort("tenant_id", false)]
+            ),
+            None,
+            "sort priority order is part of the identity"
+        );
+        assert_eq!(
+            cache.probe_with_cursor_and_sorts(
+                &key,
+                &input,
+                None,
+                &[sort("tenant_id", true), sort("event_time", true)]
+            ),
+            None,
+            "a direction change is a miss"
+        );
+    }
+
+    #[test]
+    fn multi_sort_cache_is_per_tab_and_tracks_offset_and_filters() {
+        let mut cache = TableSessionCache::default();
+        let key_a = plain_key("tab-a");
+        let key_b = plain_key("tab-b");
+        let input = bare_browse_input(0);
+        let extras = vec![sort("tenant_id", false), sort("event_time", true)];
+        cache.insert_with_estimated_bytes_and_sorts(
+            key_a.clone(),
+            input.clone(),
+            extras.clone(),
+            Arc::new(tiny_page(3)),
+            256,
+        );
+        assert_eq!(
+            cache.probe_with_cursor_and_sorts(&key_b, &input, None, &extras),
+            None,
+            "a different tab never shares a multi-sort snapshot"
+        );
+
+        let page_two = bare_browse_input(25);
+        assert_eq!(
+            cache.probe_with_cursor_and_sorts(&key_a, &page_two, None, &extras),
+            None,
+            "a different offset is a new page"
+        );
+        cache.insert_with_estimated_bytes_and_sorts(
+            key_a.clone(),
+            page_two.clone(),
+            extras.clone(),
+            Arc::new(tiny_page(4)),
+            256,
+        );
+        assert_eq!(
+            cache.probe_with_cursor_and_sorts(&key_a, &page_two, None, &extras),
+            Some(4),
+            "the newest page keeps the exact multi-sort identity"
+        );
+        assert_eq!(
+            cache.probe_with_cursor_and_sorts(&key_a, &page_two, None, &extras[..1]),
+            None,
+            "a filter/sort change on the same offset is a miss"
+        );
+    }
+
+    #[test]
+    fn multi_sort_bytes_are_counted_without_changing_legacy_accounting() {
+        assert_eq!(estimate_extra_sorts_bytes(&[]), 0);
+        let extras = vec![sort("tenant_id", false), sort("event_time", true)];
+        assert_eq!(
+            estimate_extra_sorts_bytes(&extras),
+            "tenant_id".len().saturating_add(32) + "event_time".len().saturating_add(32)
+        );
     }
 
     #[test]

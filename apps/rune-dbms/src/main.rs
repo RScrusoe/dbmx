@@ -84,8 +84,8 @@ mod grid;
 
 use my_dbms_ffi::{
     BrowsePageSize, ConnectionProfileRecord, ExplorerEngine, PrimaryKeyValueInput,
-    ProfileAccessMode, RecentQuickConnectRecord, TableBrowseInput, TableFilterInput,
-    TableFilterOperator, TablePageRecord, TableSortDirection, TableSortInput,
+    ProfileAccessMode, RecentQuickConnectRecord, TableBrowseInput, TableBrowsePreferenceRecord,
+    TableFilterInput, TableFilterOperator, TablePageRecord, TableSortDirection, TableSortInput,
 };
 #[cfg(debug_assertions)]
 use my_dbms_ffi::{ColumnChunk, ColumnKind, ProfileEngine, ProfileTlsMode, TableColumnRecord};
@@ -343,6 +343,9 @@ struct State {
     grid_find_visible: bool,
     filter_column: Option<String>,
     browse: browse::BrowseState,
+    /// Durable sort load in flight for a freshly opened table. Fenced by context
+    /// and generation so a late completion cannot reorder another table's page.
+    pending_sort_preference: Option<browse::SortPreferenceLoad>,
     /// Request that produced the currently installed browse page. Filter drafts
     /// and newer in-flight requests must not change the SQL shown for this page.
     displayed_browse_request: Option<DisplayedBrowseRequest>,
@@ -2328,7 +2331,118 @@ fn choose_table(s: &mut State, name: String, refresh: bool) {
     tabs_host::navigation_changed(s);
     startup_host::record_destination(s);
     s.browse.fetch_mode = keyset_fetch_mode(s, refresh);
+    // A fresh table visit with no in-memory sort is the one place a durable
+    // per-table sort applies. In-flight loads are fenced below so a stale
+    // completion cannot reorder a different table or tab.
+    let preference_target = (!bypass_saved && s.browse.sort.is_none())
+        .then(|| (s.profile.clone(), s.database.clone(), name.clone()))
+        .and_then(|(profile, database, table)| Some((profile?, database?, table)));
+    if let Some((profile, database, table)) = preference_target {
+        if let (Some(engine), Some(handle)) = (
+            s.engine.clone(),
+            ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())),
+        ) {
+            let load = browse::SortPreferenceLoad {
+                profile: profile.clone(),
+                database: database.clone(),
+                table: table.clone(),
+                tab_id: tabs_host::active_session_id(s),
+                generation: next_generation(&mut s.page_generation),
+                refresh,
+            };
+            s.pending_sort_preference = Some(load.clone());
+            s.loading = true;
+            std::thread::spawn(move || {
+                let result = engine.read_table_browse_preference(profile, database, table);
+                handle.update(move |state, _| {
+                    if !sort_preference_load_current(state, &load) {
+                        return;
+                    }
+                    state.pending_sort_preference = None;
+                    if let Ok(preference) = result {
+                        apply_saved_browse_sort(&mut state.browse, preference);
+                    }
+                    request_table_page(state, load.refresh, None);
+                });
+            });
+            return;
+        }
+    }
     request_table_page(s, refresh, None);
+}
+
+/// Apply only a saved database sort to a fresh browse session. An in-memory
+/// sort wins, and a saved record without a sort leaves the default fallback in
+/// place. Local sort is never carried by the durable record.
+fn apply_saved_browse_sort(
+    browse: &mut browse::BrowseState,
+    preference: Option<TableBrowsePreferenceRecord>,
+) -> bool {
+    if browse.sort.is_some() {
+        return false;
+    }
+    let Some(sort) = preference.and_then(|preference| preference.sort) else {
+        return false;
+    };
+    browse.sort = Some(sort);
+    true
+}
+
+/// A durable sort load only lands for the table and tab that started it.
+fn sort_preference_load_current(s: &State, load: &browse::SortPreferenceLoad) -> bool {
+    s.pending_sort_preference.as_ref() == Some(load)
+        && s.profile.as_deref() == Some(load.profile.as_str())
+        && s.database.as_deref() == Some(load.database.as_str())
+        && s.table.as_deref() == Some(load.table.as_str())
+        && tabs_host::active_session_id(s) == load.tab_id
+}
+
+/// Persist only the database sort. Existing saved filters are read first and
+/// written back unchanged, so filter state never enters or leaves this path.
+/// A stale save is dropped when the context or the sort has moved on.
+fn persist_database_sort(s: &State, sort: Option<TableSortInput>) {
+    let (Some(profile), Some(database), Some(table)) =
+        (s.profile.clone(), s.database.clone(), s.table.clone())
+    else {
+        return;
+    };
+    let Some(engine) = s.engine.clone() else {
+        return;
+    };
+    let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+        return;
+    };
+    let tab_id = tabs_host::active_session_id(s);
+    std::thread::spawn(move || {
+        let existing = engine
+            .read_table_browse_preference(profile.clone(), database.clone(), table.clone())
+            .ok()
+            .flatten();
+        handle.update(move |state, _| {
+            if state.profile.as_deref() != Some(profile.as_str())
+                || state.database.as_deref() != Some(database.as_str())
+                || state.table.as_deref() != Some(table.as_str())
+                || tabs_host::active_session_id(state) != tab_id
+                || state.browse.sort != sort
+            {
+                return;
+            }
+            let filters = existing
+                .map(|preference| preference.filters)
+                .unwrap_or_default();
+            let engine = state.engine.clone();
+            std::thread::spawn(move || {
+                if let Some(engine) = engine {
+                    let _ = engine.save_table_browse_preference(
+                        profile,
+                        database,
+                        table,
+                        TableBrowsePreferenceRecord { filters, sort },
+                    );
+                }
+            });
+        });
+    });
 }
 
 /// A fresh default-order page can seed a continuation cursor, and a revisited
@@ -2336,7 +2450,7 @@ fn choose_table(s: &mut State, name: String, refresh: bool) {
 /// refresh, custom sort, or a non-zero page jump without a cursor) stays on the
 /// OFFSET path; the connector reports no cursor for ineligible tables.
 fn keyset_fetch_mode(s: &State, refresh: bool) -> browse::PageFetchMode {
-    if refresh || s.browse.sort.is_some() {
+    if refresh || s.browse.sort.is_some() || !s.browse.secondary_sorts.is_empty() {
         return browse::PageFetchMode::Offset;
     }
     if s.browse.keyset_cursor.is_some() || s.browse.offset == 0 {
@@ -2430,31 +2544,52 @@ fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>
     if let Some(handle) = handle {
         std::thread::spawn(move || {
             let _ = engine.ensure_foreign_keys(&profile, &database, &table);
-            let page_api = engine::FfiBrowsePageApi::new(engine);
+            let multi_sorts = browse_state.secondary_sorts.clone();
+            let effective_sort = sort.or(browse_state.sort.clone());
             let diff_request = TableBrowseInput {
                 offset: browse_state.offset,
                 page_size: browse_state.page_size,
-                sort: sort.clone().or(browse_state.sort.clone()),
+                sort: effective_sort.clone(),
                 filters: browse_state.filters.clone(),
                 default_sort: None,
             };
             let displayed_request = diff_request.clone();
-            let result = engine::browse_page_for_session_with_mode(
-                &page_api,
-                session_id.clone(),
-                engine::BrowsePageRequest {
-                    profile_id: profile.clone(),
-                    database: database.clone(),
-                    table: table.clone(),
-                    sort: sort.or(browse_state.sort.clone()),
-                    offset: browse_state.offset,
-                    page_size: browse_state.page_size,
-                    filters: browse_state.filters.clone(),
-                    refresh,
-                },
-                cursor,
-                keyset,
-            )
+            let result = if multi_sorts.is_empty() {
+                let page_api = engine::FfiBrowsePageApi::new(engine);
+                engine::browse_page_for_session_with_mode(
+                    &page_api,
+                    session_id.clone(),
+                    engine::BrowsePageRequest {
+                        profile_id: profile.clone(),
+                        database: database.clone(),
+                        table: table.clone(),
+                        sort: effective_sort,
+                        offset: browse_state.offset,
+                        page_size: browse_state.page_size,
+                        filters: browse_state.filters.clone(),
+                        refresh,
+                    },
+                    cursor,
+                    keyset,
+                )
+            } else {
+                engine
+                    .browse_page_in_session_with_sorts(
+                        session_id.clone(),
+                        profile.clone(),
+                        database.clone(),
+                        table.clone(),
+                        diff_request.clone(),
+                        multi_sorts,
+                        refresh,
+                        None,
+                    )
+                    .map(|page| my_dbms_ffi::KeysetBrowsePageRecord {
+                        page,
+                        next_primary_key: None,
+                    })
+                    .map_err(|error| error.to_string())
+            }
             .and_then(|record| {
                 let next_primary_key = record.next_primary_key;
                 let page = record.page;
@@ -2598,6 +2733,18 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                 reset_row_detail_state(s);
                 let same_table = s.grid_key.as_deref() == Some(key.as_str());
                 install_grid_page(&mut s.grid, &key, same_table, prepared, has_primary_key);
+                let to_sort_dir = |direction: &TableSortDirection| match direction {
+                    TableSortDirection::Ascending => SortDir::Ascending,
+                    TableSortDirection::Descending => SortDir::Descending,
+                };
+                let sort_keys = s
+                    .browse
+                    .sort
+                    .iter()
+                    .chain(s.browse.secondary_sorts.iter())
+                    .map(|key| (key.column.clone(), to_sort_dir(&key.direction)))
+                    .collect();
+                s.grid.set_database_sort_keys(sort_keys);
                 clear_local_sort(s);
                 if let Some((page, compared_to, visible)) = prepared_diff {
                     install_browse_diff_prepared(
@@ -2779,6 +2926,9 @@ fn request_table_sort(s: &mut State, column: &str, direction: SortDir, _tx: &mut
         }
         return;
     }
+    // A new primary replaces the whole in-memory priority list. Only the
+    // primary is durable (F-025); secondary keys never reach that preference.
+    s.browse.secondary_sorts.clear();
     s.browse.sort = Some(TableSortInput {
         column: column.to_owned(),
         direction: match direction {
@@ -2786,6 +2936,35 @@ fn request_table_sort(s: &mut State, column: &str, direction: SortDir, _tx: &mut
             SortDir::Descending => TableSortDirection::Descending,
         },
     });
+    s.browse.offset = 0;
+    persist_database_sort(s, s.browse.sort.clone());
+    request_table_page(s, false, s.browse.sort.clone());
+}
+
+/// Appends (or retargets) one secondary server sort key. The list is strictly
+/// process-lifetime per-tab state; nothing here calls the durable preference
+/// writer, so a relaunch restores only the primary database sort.
+fn request_secondary_table_sort(s: &mut State, column: &str, direction: SortDir, _tx: &mut Tx) {
+    if s.browse.local_sort_enabled {
+        return;
+    }
+    let direction = match direction {
+        SortDir::Ascending => TableSortDirection::Ascending,
+        SortDir::Descending => TableSortDirection::Descending,
+    };
+    if let Some(existing) = s
+        .browse
+        .secondary_sorts
+        .iter_mut()
+        .find(|sort| sort.column == column)
+    {
+        existing.direction = direction;
+    } else {
+        s.browse.secondary_sorts.push(TableSortInput {
+            column: column.to_owned(),
+            direction,
+        });
+    }
     s.browse.offset = 0;
     request_table_page(s, false, s.browse.sort.clone());
 }
@@ -2801,6 +2980,10 @@ fn header_menu_sort(
         grid::HeaderSortScope::Database => {
             clear_local_sort(s);
             request_table_sort(s, column, direction, tx);
+        }
+        grid::HeaderSortScope::SecondaryDatabase => {
+            clear_local_sort(s);
+            request_secondary_table_sort(s, column, direction, tx);
         }
         grid::HeaderSortScope::CurrentPage => {
             if s.grid.local_sort_source(column, direction).is_none() {
@@ -2826,10 +3009,12 @@ fn clear_table_sort(s: &mut State) {
         }
         return;
     }
-    if s.browse.sort.is_some() {
+    if s.browse.sort.is_some() || !s.browse.secondary_sorts.is_empty() {
         s.browse.sort = None;
+        s.browse.secondary_sorts.clear();
         s.browse.offset = 0;
         clear_local_sort(s);
+        persist_database_sort(s, None);
         request_table_page(s, false, None);
     }
 }
@@ -2886,7 +3071,7 @@ fn query_header_menu_sort(
         return;
     }
     match scope {
-        grid::HeaderSortScope::Database => {}
+        grid::HeaderSortScope::Database | grid::HeaderSortScope::SecondaryDatabase => {}
         grid::HeaderSortScope::CurrentPage => schedule_query_local_sort(s, column, direction),
         grid::HeaderSortScope::Clear => clear_query_sort(s),
     }
@@ -11435,6 +11620,105 @@ mod tests {
     }
 
     #[test]
+    fn durable_browse_sort_restores_on_reopen_and_stays_table_scoped() {
+        use my_dbms_ffi::TableSortDirection;
+        let engine = isolated_test_engine("durable-sort-restore");
+        let profile = engine
+            .save_profile(my_dbms_ffi::ConnectionProfileInput {
+                id: "pref-profile".into(),
+                name: "pref-profile".into(),
+                host: "localhost".into(),
+                port: 3306,
+                username: "u".into(),
+                password: String::new(),
+                replace_saved_password: true,
+                access_mode: ProfileAccessMode::ReadOnly,
+                tls_mode: ProfileTlsMode::Required,
+                default_database: None,
+                folder: None,
+                engine: ProfileEngine::MySql,
+                d1_account_id: None,
+            })
+            .expect("profile saves");
+        let sort = TableSortInput {
+            column: "event_time".into(),
+            direction: TableSortDirection::Descending,
+        };
+        engine
+            .save_table_browse_preference(
+                profile.id.clone(),
+                "tenant".into(),
+                "events".into(),
+                TableBrowsePreferenceRecord {
+                    filters: Vec::new(),
+                    sort: Some(sort.clone()),
+                },
+            )
+            .expect("preference saves");
+
+        let saved = engine
+            .read_table_browse_preference(profile.id.clone(), "tenant".into(), "events".into())
+            .expect("read")
+            .expect("present");
+        let mut fresh = browse::BrowseState::default();
+        fresh.local_sort = Some(TableSortInput {
+            column: "note".into(),
+            direction: TableSortDirection::Ascending,
+        });
+        assert!(apply_saved_browse_sort(&mut fresh, Some(saved)));
+        assert_eq!(fresh.sort, Some(sort.clone()));
+        assert!(
+            fresh.secondary_sorts.is_empty(),
+            "the durable preference cannot restore in-memory secondary sorts"
+        );
+        assert_eq!(
+            fresh.local_sort.as_ref().map(|value| value.column.as_str()),
+            Some("note"),
+            "the durable record carries only the database sort"
+        );
+
+        for (other_profile, other_database, other_table) in [
+            ("other-profile", "tenant", "events"),
+            ("pref-profile", "other-tenant", "events"),
+            ("pref-profile", "tenant", "other_table"),
+        ] {
+            assert!(engine
+                .read_table_browse_preference(
+                    other_profile.into(),
+                    other_database.into(),
+                    other_table.into()
+                )
+                .ok()
+                .flatten()
+                .is_none());
+        }
+
+        let mut with_memory_sort = browse::BrowseState::default();
+        with_memory_sort.sort = Some(TableSortInput {
+            column: "id".into(),
+            direction: TableSortDirection::Ascending,
+        });
+        assert!(!apply_saved_browse_sort(
+            &mut with_memory_sort,
+            Some(TableBrowsePreferenceRecord {
+                filters: Vec::new(),
+                sort: Some(sort.clone()),
+            })
+        ));
+        assert_eq!(
+            with_memory_sort
+                .sort
+                .as_ref()
+                .map(|value| value.column.as_str()),
+            Some("id"),
+            "in-memory per-tab sort wins over the durable default"
+        );
+        let mut unsaved = browse::BrowseState::default();
+        assert!(!apply_saved_browse_sort(&mut unsaved, None));
+        assert!(unsaved.sort.is_none());
+    }
+
+    #[test]
     fn page_local_sort_is_cleared_when_next_page_is_requested() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
@@ -11456,6 +11740,96 @@ mod tests {
         assert!(!state.browse.local_sort_enabled);
         assert!(!state.grid.local_sort_enabled());
         assert!(state.local_sort_generation > generation);
+    }
+
+    #[test]
+    fn secondary_database_sorts_extend_primary_and_clear_resets_everything() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("secondary-sort-list"));
+        let mut tx = Tx::default();
+
+        header_menu_sort(
+            &mut state,
+            "tenant_id",
+            grid::HeaderSortScope::Database,
+            SortDir::Ascending,
+            &mut tx,
+        );
+        assert_eq!(
+            state.browse.sort.as_ref().map(|sort| sort.column.as_str()),
+            Some("tenant_id")
+        );
+        assert!(state.browse.secondary_sorts.is_empty());
+
+        header_menu_sort(
+            &mut state,
+            "event_time",
+            grid::HeaderSortScope::SecondaryDatabase,
+            SortDir::Descending,
+            &mut tx,
+        );
+        header_menu_sort(
+            &mut state,
+            "id",
+            grid::HeaderSortScope::SecondaryDatabase,
+            SortDir::Ascending,
+            &mut tx,
+        );
+        assert_eq!(
+            state
+                .browse
+                .secondary_sorts
+                .iter()
+                .map(|sort| sort.column.as_str())
+                .collect::<Vec<_>>(),
+            vec!["event_time", "id"]
+        );
+        assert_eq!(
+            state.browse.secondary_sorts[0].direction,
+            TableSortDirection::Descending
+        );
+
+        header_menu_sort(
+            &mut state,
+            "event_time",
+            grid::HeaderSortScope::SecondaryDatabase,
+            SortDir::Ascending,
+            &mut tx,
+        );
+        assert_eq!(state.browse.secondary_sorts.len(), 2, "no duplicate keys");
+        assert_eq!(
+            state.browse.secondary_sorts[0].direction,
+            TableSortDirection::Ascending,
+            "retargeting keeps priority position"
+        );
+
+        header_menu_sort(
+            &mut state,
+            "created_at",
+            grid::HeaderSortScope::Database,
+            SortDir::Descending,
+            &mut tx,
+        );
+        assert!(
+            state.browse.secondary_sorts.is_empty(),
+            "a new primary starts a fresh priority list"
+        );
+
+        header_menu_sort(
+            &mut state,
+            "event_time",
+            grid::HeaderSortScope::SecondaryDatabase,
+            SortDir::Descending,
+            &mut tx,
+        );
+        assert_eq!(state.browse.secondary_sorts.len(), 1);
+        clear_table_sort(&mut state);
+        assert!(state.browse.sort.is_none());
+        assert!(
+            state.browse.secondary_sorts.is_empty(),
+            "Clear Sort resets the whole in-memory list"
+        );
     }
 
     fn keyset_test_cursor(value: &str) -> Vec<PrimaryKeyValueInput> {
