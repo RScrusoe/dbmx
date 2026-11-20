@@ -159,6 +159,10 @@ pub trait CellEditorApi: Send + Sync + 'static {
         target: &CellTarget,
         input: CellUpdateInput,
     ) -> Result<String, CellEditorError>;
+    /// Superseded in production by the guarded engine entry point, which
+    /// performs the conflict check and write in one transaction. Retained for
+    /// controller tests that exercise the old confirmation plumbing.
+    #[cfg(test)]
     fn update_cell(
         &self,
         target: &CellTarget,
@@ -208,6 +212,7 @@ impl CellEditorApi for FfiCellEditorApi {
             .map_err(|_| CellEditorError::ApiFailure)
     }
 
+    #[cfg(test)]
     fn update_cell(
         &self,
         target: &CellTarget,
@@ -411,13 +416,18 @@ impl CellEditorController {
         }
         self.generation = self.gate.issue();
         Ok(CellUpdateRequest {
+            #[cfg(test)]
             target: self.target.clone(),
+            #[cfg(test)]
             value: pending.value,
+            #[cfg(test)]
             generation: self.generation,
+            #[cfg(test)]
             gate: self.gate.clone(),
         })
     }
 
+    #[cfg(test)]
     pub fn run_confirmed_update(
         api: &dyn CellEditorApi,
         request: CellUpdateRequest,
@@ -432,6 +442,7 @@ impl CellEditorController {
 
     /// Successful updates are accepted only for the still active inspector
     /// context. Connector-specific write result checks remain in the engine.
+    #[cfg(test)]
     pub fn accept_update(&mut self, result: CellUpdateResult) -> Result<(), CellEditorError> {
         if !self.matches(&result.request.target, result.request.generation)
             || self.value != result.request.value
@@ -504,12 +515,17 @@ pub struct CellPreviewResult {
 }
 
 pub struct CellUpdateRequest {
+    #[cfg(test)]
     target: CellTarget,
+    #[cfg(test)]
     value: CellValue,
+    #[cfg(test)]
     generation: u64,
+    #[cfg(test)]
     gate: CancellationGate,
 }
 
+#[cfg(test)]
 pub struct CellUpdateResult {
     request: CellUpdateRequest,
     result: Result<(), CellEditorError>,

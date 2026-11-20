@@ -18,7 +18,7 @@ use thiserror::Error;
 pub const COMPONENT_NAME: &str = "persistence";
 
 /// Latest schema owned by this crate.
-pub const CURRENT_SCHEMA_VERSION: u32 = 17;
+pub const CURRENT_SCHEMA_VERSION: u32 = 18;
 pub const MAX_RECENT_DATABASES_PER_PROFILE: usize = 5;
 const MAX_RECENT_DATABASES_PER_PROFILE_SQL: i64 = 5;
 pub const MAX_RECENT_QUICK_CONNECTS: usize = 10;
@@ -44,6 +44,12 @@ const MAX_SAVED_SNIPPETS_SQL: i64 = 200;
 pub const COLOR_TAG_PALETTE: [&str; 8] = [
     "red", "orange", "yellow", "green", "blue", "purple", "pink", "gray",
 ];
+
+/// Rune-only environment labels. Stored in a dedicated table keyed by profile
+/// ID, like color tags. `unset` is represented by the absence of a row, so the
+/// stored values are bounded to these three tokens only. Display-only: a label
+/// never changes a profile's explicit access mode.
+pub const ENVIRONMENT_LABELS: [&str; 3] = ["dev", "staging", "production"];
 
 /// Page-size presets the table grid allows, mirrored from
 /// `my_dbms_connectors::ALLOWED_PAGE_ROWS` since persistence must not depend
@@ -137,6 +143,8 @@ pub enum PersistenceError {
     InvalidSavedSnippet,
     #[error("color tag is invalid")]
     InvalidColorTag,
+    #[error("environment label is invalid")]
+    InvalidEnvironmentLabel,
 }
 
 impl From<rusqlite::Error> for PersistenceError {
@@ -372,6 +380,14 @@ pub const APP_MIGRATIONS: &[Migration] = &[
                   color TEXT NOT NULL CHECK(color IN (
                       'red', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'gray'
                   ))
+              );",
+    },
+    Migration {
+        version: 18,
+        name: "create Rune-only connection environment labels",
+        sql: "CREATE TABLE connection_environments (
+                  profile_id TEXT PRIMARY KEY NOT NULL REFERENCES connection_profiles(profile_id) ON DELETE CASCADE,
+                  environment TEXT NOT NULL CHECK(environment IN ('dev', 'staging', 'production'))
               );",
     },
 ];
@@ -2875,6 +2891,12 @@ impl PersistentStore {
     pub const fn connection_color_tags(&mut self) -> ConnectionColorTagRepository<'_> {
         ConnectionColorTagRepository { store: self }
     }
+
+    /// Creates a typed repository for display-only connection environment labels.
+    #[must_use]
+    pub const fn connection_environments(&mut self) -> ConnectionEnvironmentRepository<'_> {
+        ConnectionEnvironmentRepository { store: self }
+    }
 }
 
 /// Combines a row count and its measured text bytes into the size estimate the
@@ -4035,6 +4057,135 @@ fn validate_color_tag(
     }
 }
 
+/// A Rune-only environment label assignment for a connection profile.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct EnvironmentLabelAssignment {
+    pub profile_id: ConnectionProfileId,
+    pub environment: String,
+}
+
+/// Typed repository for display-only, Rune-only per-profile environment labels.
+///
+/// A label is an explicit user preference stored in its own table keyed by
+/// profile ID. It is never written to the shared UniFFI `ConnectionProfile`
+/// record and never alters the profile's explicit access mode.
+pub struct ConnectionEnvironmentRepository<'a> {
+    store: &'a mut PersistentStore,
+}
+
+impl ConnectionEnvironmentRepository<'_> {
+    /// Sets or replaces a profile's environment label.
+    ///
+    /// # Errors
+    /// Returns [`PersistenceError::InvalidEnvironmentLabel`] for an invalid
+    /// profile ID or a value outside [`ENVIRONMENT_LABELS`], or a redacted
+    /// write error.
+    pub fn set(
+        &mut self,
+        profile_id: &ConnectionProfileId,
+        environment: &str,
+    ) -> Result<(), PersistenceError> {
+        validate_environment_label(profile_id, environment)?;
+        self.store
+            .connection
+            .execute(
+                "INSERT INTO connection_environments(profile_id, environment) VALUES (?1, ?2)
+                 ON CONFLICT(profile_id) DO UPDATE SET environment = excluded.environment",
+                (profile_id.as_str(), environment),
+            )
+            .map(|_| ())
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Reads a profile's environment label, if one has been set.
+    ///
+    /// # Errors
+    /// Returns [`PersistenceError::InvalidEnvironmentLabel`] for an invalid
+    /// profile ID or a redacted query error.
+    pub fn get(
+        &self,
+        profile_id: &ConnectionProfileId,
+    ) -> Result<Option<String>, PersistenceError> {
+        validate_environment_label(profile_id, "dev")?;
+        let mut statement = self
+            .store
+            .connection
+            .prepare_cached("SELECT environment FROM connection_environments WHERE profile_id = ?1")
+            .map_err(PersistenceError::OperationFailed)?;
+        let mut rows = statement
+            .query([profile_id.as_str()])
+            .map_err(PersistenceError::OperationFailed)?;
+        rows.next()
+            .map_err(PersistenceError::OperationFailed)?
+            .map(|row| {
+                row.get::<_, String>(0)
+                    .map_err(PersistenceError::OperationFailed)
+            })
+            .transpose()
+    }
+
+    /// Clears a profile's label (the `unset` state) and reports whether it existed.
+    ///
+    /// # Errors
+    /// Returns a redacted error on invalid input or a failed deletion.
+    pub fn remove(&mut self, profile_id: &ConnectionProfileId) -> Result<bool, PersistenceError> {
+        validate_environment_label(profile_id, "dev")?;
+        self.store
+            .connection
+            .execute(
+                "DELETE FROM connection_environments WHERE profile_id = ?1",
+                [profile_id.as_str()],
+            )
+            .map(|changed| changed != 0)
+            .map_err(PersistenceError::OperationFailed)
+    }
+
+    /// Lists every assigned label in one bounded read for the connection sidebar.
+    ///
+    /// # Errors
+    /// Returns a redacted error when the query cannot be completed.
+    pub fn list_all(&self) -> Result<Vec<EnvironmentLabelAssignment>, PersistenceError> {
+        let mut statement = self
+            .store
+            .connection
+            .prepare_cached(
+                "SELECT profile_id, environment FROM connection_environments ORDER BY profile_id ASC",
+            )
+            .map_err(PersistenceError::OperationFailed)?;
+        let assignments = statement
+            .query_map([], |row| {
+                Ok(EnvironmentLabelAssignment {
+                    profile_id: ConnectionProfileId::new(row.get::<_, String>(0)?),
+                    environment: row.get(1)?,
+                })
+            })
+            .map_err(PersistenceError::OperationFailed)?
+            .collect::<Result<_, _>>()
+            .map_err(PersistenceError::OperationFailed)?;
+        Ok(assignments)
+    }
+}
+
+/// Returns whether `environment` is one of the approved display-only labels.
+#[must_use]
+pub fn is_valid_environment_label(environment: &str) -> bool {
+    ENVIRONMENT_LABELS.contains(&environment)
+}
+
+fn validate_environment_label(
+    profile_id: &ConnectionProfileId,
+    environment: &str,
+) -> Result<(), PersistenceError> {
+    let valid_profile = !profile_id.as_str().is_empty()
+        && profile_id.as_str().len() <= 128
+        && !profile_id.as_str().contains('\0');
+    if valid_profile && is_valid_environment_label(environment) {
+        Ok(())
+    } else {
+        Err(PersistenceError::InvalidEnvironmentLabel)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -4281,6 +4432,7 @@ mod tests {
             [
                 "app_settings",
                 "connection_color_tags",
+                "connection_environments",
                 "connection_profiles",
                 "credentials",
                 "database_catalog_cache",
@@ -7442,6 +7594,132 @@ mod tests {
         store.connection_color_tags().set(&preprod, "green")?;
         store.connection_profiles().delete(&preprod)?;
         assert_eq!(store.connection_color_tags().list_all()?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn environment_labels_round_trip_validate_clear_and_cascade() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        seed_profile(&mut store, "prod")?;
+        seed_profile(&mut store, "stage")?;
+        let prod = ConnectionProfileId::new("prod");
+        let stage = ConnectionProfileId::new("stage");
+
+        assert!(is_valid_environment_label("production"));
+        assert!(!is_valid_environment_label("unset"));
+        assert!(!is_valid_environment_label("PRODUCTION"));
+
+        assert_eq!(store.connection_environments().get(&prod)?, None);
+        store.connection_environments().set(&prod, "production")?;
+        store.connection_environments().set(&stage, "staging")?;
+        assert_eq!(
+            store.connection_environments().get(&prod)?.as_deref(),
+            Some("production")
+        );
+        store.connection_environments().set(&prod, "dev")?;
+        assert_eq!(
+            store.connection_environments().get(&prod)?.as_deref(),
+            Some("dev")
+        );
+
+        let all = store.connection_environments().list_all()?;
+        assert_eq!(all.len(), 2);
+        assert!(all.contains(&EnvironmentLabelAssignment {
+            profile_id: prod.clone(),
+            environment: "dev".into(),
+        }));
+
+        assert!(matches!(
+            store
+                .connection_environments()
+                .set(&prod, "production-read-only"),
+            Err(PersistenceError::InvalidEnvironmentLabel)
+        ));
+        assert!(matches!(
+            store
+                .connection_environments()
+                .set(&ConnectionProfileId::new(""), "dev"),
+            Err(PersistenceError::InvalidEnvironmentLabel)
+        ));
+
+        assert!(store.connection_environments().remove(&prod)?);
+        assert_eq!(store.connection_environments().get(&prod)?, None);
+        assert!(!store.connection_environments().remove(&prod)?);
+        store.connection_environments().set(&stage, "staging")?;
+        store.connection_profiles().delete(&stage)?;
+        assert!(store.connection_environments().list_all()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn environment_label_never_changes_explicit_access_mode() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = ConnectionProfile::new(
+            ConnectionProfileId::new("rw-profile"),
+            "Read write",
+            "db.example.test",
+            3306,
+            "writer",
+            AccessMode::ReadWrite,
+            TlsMode::Required,
+            None,
+        );
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new("secret"))?;
+        let id = ConnectionProfileId::new("rw-profile");
+        store.connection_environments().set(&id, "production")?;
+        let reloaded = store
+            .connection_profiles()
+            .read(&id)?
+            .expect("profile exists");
+        assert_eq!(reloaded.access_mode(), AccessMode::ReadWrite);
+        assert_eq!(reloaded, profile);
+        store.connection_environments().remove(&id)?;
+        let still = store
+            .connection_profiles()
+            .read(&id)?
+            .expect("profile exists");
+        assert_eq!(still.access_mode(), AccessMode::ReadWrite);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_17_to_18_adds_environment_labels_idempotently() -> Result<(), PersistenceError> {
+        let connection =
+            rusqlite::Connection::open_in_memory().map_err(PersistenceError::OpenFailed)?;
+        for migration in &APP_MIGRATIONS[..17] {
+            connection.execute_batch(migration.sql)?;
+        }
+        connection.pragma_update(None, "user_version", 17)?;
+        connection.execute_batch(
+            "INSERT INTO connection_profiles(
+                 profile_id, name, host, port, username, access_mode, tls_mode,
+                 default_database, folder, engine, d1_account_id
+             ) VALUES ('legacy', 'Legacy', 'db.internal', 3306, 'reader',
+                       'read_only', 'required', 'tenant', NULL, 'mysql', NULL);",
+        )?;
+        let mut store = PersistentStore { connection };
+        store.migrate(APP_MIGRATIONS)?;
+        assert_eq!(store.schema_version()?, CURRENT_SCHEMA_VERSION);
+        store.migrate(APP_MIGRATIONS)?;
+        assert_eq!(store.schema_version()?, CURRENT_SCHEMA_VERSION);
+
+        let profile = store
+            .connection_profiles()
+            .read(&ConnectionProfileId::new("legacy"))?
+            .expect("legacy profile survived migration");
+        assert_eq!(profile.name(), "Legacy");
+        assert_eq!(profile.access_mode(), AccessMode::ReadOnly);
+
+        let id = ConnectionProfileId::new("legacy");
+        store.connection_environments().set(&id, "production")?;
+        assert_eq!(
+            store.connection_environments().get(&id)?.as_deref(),
+            Some("production")
+        );
+        store.connection_profiles().delete(&id)?;
+        assert!(store.connection_environments().list_all()?.is_empty());
         Ok(())
     }
 

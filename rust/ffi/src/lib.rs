@@ -53,8 +53,8 @@ mod query_continuation;
 
 pub use explain::{build_explain_sql, plan_from_page};
 pub use my_dbms_connectors::{
-    query_is_read_only, write_touched_tables, ExplainPlan, ExplainPlanNode, MysqlCancelOutcome,
-    MAX_EXPLAIN_NODES,
+    query_is_read_only, write_touched_tables, ExplainPlan, ExplainPlanNode,
+    GuardedCellUpdateOutcome, MysqlCancelOutcome, MAX_EXPLAIN_NODES,
 };
 pub use preferences::{valid_color_tag, ColorTagRecord, PinnedTableRecord, SavedSnippetRecord};
 pub use query_continuation::{
@@ -3390,6 +3390,79 @@ impl ExplorerEngine {
             ),
         }
         .map_err(|error| map_row_delete_error(&error))
+    }
+}
+
+/// Rust-only optimistic-concurrency cell write. This is intentionally outside
+/// the `#[uniffi::export] impl ExplorerEngine` block: it is called only by the
+/// Rune app, and neither the Swift ABI nor the exported `update_cell` path is
+/// changed.
+impl ExplorerEngine {
+    /// Locks and re-reads the target row in one transaction with the write.
+    /// `loaded_value` is the value captured when the page opened; a changed
+    /// server value yields a typed conflict and no write unless the caller
+    /// explicitly passes `overwrite = true`.
+    pub fn update_cell_guarded(
+        &self,
+        session_id: String,
+        profile_id: String,
+        database: String,
+        table: String,
+        input: CellUpdateInput,
+        loaded_value: Option<String>,
+        overwrite: bool,
+    ) -> Result<GuardedCellUpdateOutcome, ExplorerError> {
+        validate_session_id(&session_id)?;
+        validate_profile_id(&profile_id)?;
+        if self.profile_access_mode(&profile_id)? == AccessMode::ReadOnly {
+            return Err(ExplorerError::ReadOnly);
+        }
+        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+        let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+        let primary_keys = self.primary_keys_for_table(
+            &profile_id,
+            &database,
+            &table,
+            &explorer,
+            map_cell_update_error,
+        )?;
+        let request = cell_update_request(input);
+        let outcome = match &explorer {
+            ProfileExplorer::MySql(mysql) => {
+                self.runtime
+                    .block_on(mysql.update_cell_guarded_with_columns(
+                        &database,
+                        &table,
+                        columns.as_slice(),
+                        primary_keys.as_slice(),
+                        &request,
+                        loaded_value.as_deref(),
+                        overwrite,
+                    ))
+            }
+            ProfileExplorer::D1(d1) => {
+                // D1 batches are transactional, but SQLite has no row locks or
+                // `SELECT ... FOR UPDATE`; keep its previous write behavior
+                // rather than dropping D1 cell edits.
+                self.runtime
+                    .block_on(d1.update_cell_with_columns(
+                        &database,
+                        &table,
+                        columns.as_slice(),
+                        primary_keys.as_slice(),
+                        &request,
+                    ))
+                    .map(|()| GuardedCellUpdateOutcome::Written)
+            }
+        }
+        .map_err(|error| map_cell_update_error(&error))?;
+        if outcome == GuardedCellUpdateOutcome::Written {
+            self.table_sessions
+                .lock()
+                .map_err(|_| ExplorerError::Initialization)?
+                .remove_table(&profile_id, &database, &table);
+        }
+        Ok(outcome)
     }
 }
 
@@ -7490,6 +7563,40 @@ mod tests {
                 },
             )
             .expect_err("read-only profile must reject the command");
+        assert!(matches!(error, ExplorerError::ReadOnly));
+    }
+
+    #[test]
+    fn read_only_profile_rejects_guarded_cell_update_before_connecting() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let profile = engine.save_profile(input("")).expect("profile saves");
+
+        let error = engine
+            .update_cell_guarded(
+                "tab-a".to_owned(),
+                profile.id,
+                "tenant_a".to_owned(),
+                "orders".to_owned(),
+                CellUpdateInput {
+                    target_column: "status".to_owned(),
+                    primary_key_values: vec![PrimaryKeyValueInput {
+                        column: "id".to_owned(),
+                        value: "1".to_owned(),
+                    }],
+                    new_value: Some("shipped".to_owned()),
+                },
+                Some("pending".to_owned()),
+                false,
+            )
+            .expect_err("read-only profile must reject the guarded write");
         assert!(matches!(error, ExplorerError::ReadOnly));
     }
 

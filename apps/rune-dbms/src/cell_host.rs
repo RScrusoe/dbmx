@@ -52,29 +52,16 @@ impl CellEditorHost for State {
             });
         });
     }
-    fn dispatch_cell_update(&mut self, request: CellUpdateRequest) {
-        let Some(engine) = self.engine.clone() else {
-            return;
-        };
-        let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
-            return;
-        };
-        let session = self.cell_editor_session;
-        std::thread::spawn(move || {
-            let result =
-                CellEditorController::run_confirmed_update(&FfiCellEditorApi::new(engine), request);
-            handle.update(move |s, _| {
-                if s.cell_editor_session == session && s.cell_editor.is_some() {
-                    update_completed(s, result);
-                    if s.cell_editor.as_ref().is_some_and(|m| m.closed) {
-                        s.cell_editor = None;
-                        if let Some(table) = s.table.clone() {
-                            choose_table(s, table, true);
-                        }
-                    }
-                }
-            });
-        });
+    fn dispatch_cell_update(&mut self, _request: CellUpdateRequest) {
+        dispatch_guarded(self, false);
+    }
+    fn dispatch_conflict_overwrite(&mut self) {
+        dispatch_guarded(self, true);
+    }
+    fn reload_cell_editor_table(&mut self) {
+        if let Some(table) = self.table.clone() {
+            choose_table(self, table, true);
+        }
     }
     fn close_cell_editor(&mut self) {
         if let Some(model) = self.cell_editor.as_mut() {
@@ -84,6 +71,52 @@ impl CellEditorHost for State {
         self.cell_editor_session = self.cell_editor_session.wrapping_add(1);
     }
 }
+
+/// Runs the guarded write off the UI thread. The engine re-reads and locks the
+/// row with `SELECT ... FOR UPDATE` inside the same transaction as the UPDATE;
+/// a conflict never reaches the write statement.
+fn dispatch_guarded(s: &mut State, overwrite: bool) {
+    let Some(engine) = s.engine.clone() else {
+        return;
+    };
+    let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+        return;
+    };
+    let session = s.cell_editor_session;
+    let Some((target, input, loaded)) = s.cell_editor.as_ref().and_then(guard_input_from_model)
+    else {
+        if let Some(model) = s.cell_editor.as_mut() {
+            model.saving = false;
+            model.error = Some("This cell cannot be safely targeted by primary key.".into());
+        }
+        return;
+    };
+    std::thread::spawn(move || {
+        let outcome = engine
+            .update_cell_guarded(
+                target.session_id.clone(),
+                target.profile_id.clone(),
+                target.database.clone(),
+                target.table.clone(),
+                input,
+                loaded,
+                overwrite,
+            )
+            .map_err(|_| CellEditorError::ApiFailure);
+        handle.update(move |s, _| {
+            if s.cell_editor_session == session && s.cell_editor.is_some() {
+                guarded_update_completed(s, outcome);
+                if s.cell_editor.as_ref().is_some_and(|m| m.closed) {
+                    s.cell_editor = None;
+                    if let Some(table) = s.table.clone() {
+                        choose_table(s, table, true);
+                    }
+                }
+            }
+        });
+    });
+}
+
 pub(crate) fn open(s: &mut State, row: usize, column: usize) {
     let (Some(profile), Some(database), Some(table)) =
         (s.profile.clone(), s.database.clone(), s.table.clone())

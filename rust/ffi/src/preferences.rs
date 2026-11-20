@@ -7,7 +7,8 @@
 
 use crate::{ExplorerEngine, ExplorerError};
 use my_dbms_persistence::{
-    is_valid_color_tag, ColorTagAssignment, ConnectionProfileId, PersistenceError,
+    is_valid_color_tag, is_valid_environment_label, ColorTagAssignment, ConnectionProfileId,
+    EnvironmentLabelAssignment, PersistenceError,
 };
 
 /// A user-authored pinned table exposed to the Rune app.
@@ -33,11 +34,19 @@ pub struct ColorTagRecord {
     pub color: String,
 }
 
+/// A display-only per-profile environment label exposed to the Rune app.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnvironmentLabelRecord {
+    pub profile_id: String,
+    pub environment: String,
+}
+
 fn map_error(error: PersistenceError, invalid: ExplorerError) -> ExplorerError {
     match error {
         PersistenceError::InvalidPinnedTable
         | PersistenceError::InvalidSavedSnippet
-        | PersistenceError::InvalidColorTag => invalid,
+        | PersistenceError::InvalidColorTag
+        | PersistenceError::InvalidEnvironmentLabel => invalid,
         _ => ExplorerError::Persistence,
     }
 }
@@ -182,6 +191,60 @@ impl ExplorerEngine {
             })
             .collect())
     }
+
+    // ----- F-101: display-only environment labels ---------------------------
+
+    /// Reads one profile's environment label, if set.
+    pub fn environment_label(&self, profile_id: String) -> Result<Option<String>, ExplorerError> {
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        let id = ConnectionProfileId::new(profile_id);
+        store
+            .connection_environments()
+            .get(&id)
+            .map_err(|error| map_error(error, ExplorerError::InvalidProfile))
+    }
+
+    /// Sets or replaces a profile's environment label. Display only: this never
+    /// reads or changes the profile's explicit access mode.
+    pub fn set_environment_label(
+        &self,
+        profile_id: String,
+        environment: String,
+    ) -> Result<(), ExplorerError> {
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        let id = ConnectionProfileId::new(profile_id);
+        store
+            .connection_environments()
+            .set(&id, &environment)
+            .map_err(|error| map_error(error, ExplorerError::InvalidProfile))
+    }
+
+    /// Clears a profile's label (`unset`) and reports whether it existed.
+    pub fn remove_environment_label(&self, profile_id: String) -> Result<bool, ExplorerError> {
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        let id = ConnectionProfileId::new(profile_id);
+        store
+            .connection_environments()
+            .remove(&id)
+            .map_err(|error| map_error(error, ExplorerError::InvalidProfile))
+    }
+
+    /// Loads every environment label in one bounded read, for decorating the
+    /// connection sidebar.
+    pub fn all_environment_labels(&self) -> Result<Vec<EnvironmentLabelRecord>, ExplorerError> {
+        let mut store = self.store.lock().map_err(|_| ExplorerError::Persistence)?;
+        let labels = store
+            .connection_environments()
+            .list_all()
+            .map_err(|_| ExplorerError::Persistence)?;
+        Ok(labels
+            .into_iter()
+            .map(|label: EnvironmentLabelAssignment| EnvironmentLabelRecord {
+                profile_id: label.profile_id.as_str().to_owned(),
+                environment: label.environment,
+            })
+            .collect())
+    }
 }
 
 /// Rune-only helper: true when `color` is an approved palette token. The tab
@@ -189,6 +252,13 @@ impl ExplorerEngine {
 #[must_use]
 pub fn valid_color_tag(color: &str) -> bool {
     is_valid_color_tag(color)
+}
+
+/// Rune-only helper: true when `environment` is an approved display-only label.
+#[allow(dead_code)] // wiring API: hosts validate before persisting a label
+#[must_use]
+pub fn valid_environment_label(environment: &str) -> bool {
+    is_valid_environment_label(environment)
 }
 
 #[cfg(test)]
@@ -286,5 +356,61 @@ mod tests {
         assert_eq!(state.color_tag(id).unwrap(), None);
         assert!(valid_color_tag("blue"));
         assert!(!valid_color_tag("chartreuse"));
+    }
+
+    #[test]
+    fn environment_label_round_trip_through_engine() {
+        let (_dir, state) = engine();
+        let id = profile(&state, "prod");
+        assert_eq!(state.environment_label(id.clone()).unwrap(), None);
+        state
+            .set_environment_label(id.clone(), "production".into())
+            .unwrap();
+        assert_eq!(
+            state.environment_label(id.clone()).unwrap().as_deref(),
+            Some("production")
+        );
+        state
+            .set_environment_label(id.clone(), "staging".into())
+            .unwrap();
+        let all = state.all_environment_labels().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(
+            all[0],
+            EnvironmentLabelRecord {
+                profile_id: id.clone(),
+                environment: "staging".into()
+            }
+        );
+        assert!(state.remove_environment_label(id.clone()).unwrap());
+        assert_eq!(state.environment_label(id).unwrap(), None);
+        assert!(valid_environment_label("dev"));
+        assert!(!valid_environment_label("unset"));
+    }
+
+    #[test]
+    fn environment_label_does_not_change_access_mode() {
+        let (_dir, state) = engine();
+        let id = profile(&state, "rw");
+        let before = state
+            .list_profiles()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == id)
+            .unwrap();
+        state
+            .set_environment_label(id.clone(), "production".into())
+            .unwrap();
+        let after = state
+            .list_profiles()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == id)
+            .unwrap();
+        assert_eq!(before.access_mode, after.access_mode);
+        assert_eq!(
+            before, after,
+            "a display label must not alter the profile record"
+        );
     }
 }

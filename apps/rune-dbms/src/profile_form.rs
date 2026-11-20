@@ -29,6 +29,60 @@ pub enum ProfileTlsMode {
     Disabled,
 }
 
+/// Display-only environment label for a profile. `Unset` maps to no persisted
+/// row; it never changes the profile's explicit access mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileEnvironment {
+    Unset,
+    Dev,
+    Staging,
+    Production,
+}
+
+impl ProfileEnvironment {
+    pub const LABELS: [&'static str; 4] = ["Unset", "Dev", "Staging", "Production"];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unset => Self::LABELS[0],
+            Self::Dev => Self::LABELS[1],
+            Self::Staging => Self::LABELS[2],
+            Self::Production => Self::LABELS[3],
+        }
+    }
+
+    /// Stable token persisted in the Rune-only keyed store, or `None` for unset.
+    #[allow(dead_code)] // wiring API: consumed by profile_editor::environment_token
+    pub fn token(self) -> Option<&'static str> {
+        match self {
+            Self::Unset => None,
+            Self::Dev => Some("dev"),
+            Self::Staging => Some("staging"),
+            Self::Production => Some("production"),
+        }
+    }
+
+    /// Build from a persisted token; unknown tokens fall back to `Unset`.
+    pub fn from_token(token: Option<&str>) -> Self {
+        match token {
+            Some("dev") => Self::Dev,
+            Some("staging") => Self::Staging,
+            Some("production") => Self::Production,
+            _ => Self::Unset,
+        }
+    }
+
+    /// Short badge copy for the connection sidebar.
+    pub fn badge(self) -> Option<&'static str> {
+        match self {
+            Self::Unset => None,
+            Self::Dev => Some("DEV"),
+            Self::Staging => Some("STAGE"),
+            Self::Production => Some("PROD"),
+        }
+    }
+}
+
 /// Editable profile draft. Credential fields are intentionally never exposed
 /// through `Debug`.
 #[derive(Clone, PartialEq, Eq)]
@@ -250,5 +304,28 @@ mod tests {
         };
         let dbg = format!("{:?}", draft);
         assert!(!dbg.contains("secret-token"));
+    }
+
+    #[test]
+    fn environment_label_tokens_round_trip_and_unknown_falls_back_to_unset() {
+        for env in [
+            ProfileEnvironment::Unset,
+            ProfileEnvironment::Dev,
+            ProfileEnvironment::Staging,
+            ProfileEnvironment::Production,
+        ] {
+            assert_eq!(ProfileEnvironment::from_token(env.token()), env);
+            assert_eq!(env.label(), ProfileEnvironment::LABELS[env as usize]);
+        }
+        assert_eq!(
+            ProfileEnvironment::from_token(None),
+            ProfileEnvironment::Unset
+        );
+        assert_eq!(
+            ProfileEnvironment::from_token(Some("qa")),
+            ProfileEnvironment::Unset
+        );
+        assert_eq!(ProfileEnvironment::Unset.badge(), None);
+        assert_eq!(ProfileEnvironment::Production.badge(), Some("PROD"));
     }
 }

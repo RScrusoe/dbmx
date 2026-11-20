@@ -242,6 +242,11 @@ pub trait QueryConsoleHost: 'static {
     /// overrides this with the same worker pattern it uses for `dispatch_query`.
     fn dispatch_explain(&mut self, _request: super::ExplainExecutionRequest) {}
 
+    /// Open a new SQL console tab with the exact SQL that produced the current
+    /// result, prefilled but never run. The default no-op keeps existing hosts
+    /// and tests unchanged; the app host routes this through tab creation.
+    fn open_sql_in_new_console_tab(&mut self, _sql: String) {}
+
     /// Explicit MySQL server-side stop for the active run. The host discovers
     /// the server connection id and issues the engine-owned KILL QUERY on a
     /// worker, then calls [`server_cancel_completed`]. The default no-op keeps
@@ -390,6 +395,31 @@ pub fn server_cancel_completed<H: QueryConsoleHost>(
             host.query_model_mut().message = "Could not stop the query on the server.".into();
         }
     }
+}
+
+/// Single-line presentation of the exact run SQL. Only the display is bounded;
+/// the label and tooltip keep the original bytes, and Copy uses them verbatim.
+fn sql_result_preview(sql: &str) -> String {
+    const PREVIEW_CHARS: usize = 120;
+    let mut preview: String = sql
+        .chars()
+        .take(PREVIEW_CHARS)
+        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+        .collect();
+    if sql.chars().count() > PREVIEW_CHARS {
+        preview.push('…');
+    }
+    preview
+}
+
+/// Open a new console tab with the exact SQL of the installed result. The new
+/// tab owns only the text: no run is dispatched and no result is pinned.
+pub fn open_in_new_console_tab<H: QueryConsoleHost>(host: &mut H) {
+    let sql = host.query_model().last_run_sql.clone();
+    if sql.is_empty() {
+        return;
+    }
+    host.open_sql_in_new_console_tab(sql);
 }
 
 /// Mount inside the host's existing editor/results splitter.
@@ -582,6 +612,48 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
             .child(load_more_button)
     };
 
+    let result_sql = if model.last_run_sql.is_empty() {
+        el().key("query-result-sql-hidden").h(0.0)
+    } else {
+        let exact = model.last_run_sql.clone();
+        let copy_exact = exact.clone();
+        row()
+            .key("query-result-sql")
+            .w_full()
+            .center_y()
+            .gap(6.0)
+            .child(
+                text("SQL")
+                    .font(TextStyle::new(11.0, 620.0))
+                    .color(t.text_faint),
+            )
+            .child(
+                text(sql_result_preview(&exact))
+                    .key("query-result-sql-text")
+                    .label(exact.clone())
+                    .help(exact)
+                    .font(TextStyle::new(11.0, 430.0).mono())
+                    .color(t.text_muted)
+                    .min_w(0.0),
+            )
+            .child(
+                Button::new("Copy SQL")
+                    .variant(ButtonVariant::Ghost)
+                    .help("Copy the exact SQL that produced this result")
+                    .on_press_tx(move |_: &mut H, tx: &mut Tx| tx.copy(copy_exact.clone()))
+                    .build(kit)
+                    .key("query-result-sql-copy"),
+            )
+            .child(
+                Button::new("Open in new console tab")
+                    .variant(ButtonVariant::Ghost)
+                    .help("Prefill a new console tab with this exact SQL")
+                    .on_press(|host: &mut H| open_in_new_console_tab(host))
+                    .build(kit)
+                    .key("query-open-in-new-tab"),
+            )
+    };
+
     let completion_position = match (
         cx.caret("sql-editor"),
         cx.window_layout("query-editor-frame"),
@@ -727,6 +799,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
         )
         .child(toolbar)
         .child(status)
+        .child(result_sql)
         .child(super::explain_view::plan_view::<H>(host, kit))
 }
 
@@ -3132,6 +3205,87 @@ mod tests {
             .elements()
             .iter()
             .any(|element| element.key.as_deref() == Some("query-stop-server"))
+    }
+
+    #[test]
+    fn result_sql_label_keeps_exact_bytes_and_copy_is_verbatim() {
+        let mut host = FormatHost::default();
+        let exact = "SELECT  'a' \nFROM t;   ".to_owned();
+        host.model.last_run_sql = exact.clone();
+        let mut runtime = Runtime::new(
+            host,
+            |host, cx| {
+                let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+                view(host, cx, &kit)
+            },
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let label = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("query-result-sql-text"))
+            .expect("mounted exact-SQL label");
+        assert_eq!(label.label.as_deref(), Some(exact.as_str()));
+        assert_ne!(
+            label.text.as_deref(),
+            Some(exact.as_str()),
+            "display is bounded"
+        );
+
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("query-result-sql-copy"))
+            .expect("mounted copy action")
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_move(point.0, point.1);
+        runtime.frame(0.1);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some(exact.as_str())
+        );
+    }
+
+    #[test]
+    fn open_action_uses_the_exact_stored_sql() {
+        #[derive(Default)]
+        struct OpenHost {
+            model: QueryConsoleModel,
+            opened: Vec<String>,
+        }
+        impl QueryConsoleHost for OpenHost {
+            fn query_model(&self) -> &QueryConsoleModel {
+                &self.model
+            }
+            fn query_model_mut(&mut self) -> &mut QueryConsoleModel {
+                &mut self.model
+            }
+            fn query_context(&self) -> Option<QueryContext> {
+                None
+            }
+            fn dispatch_query(&mut self, _: QueryExecutionRequest) {}
+            fn stop_query_worker(&mut self, _: u64) {}
+            fn install_query_page(&mut self, _: my_dbms_ffi::TablePageRecord) {}
+            fn open_sql_in_new_console_tab(&mut self, sql: String) {
+                self.opened.push(sql);
+            }
+        }
+        let mut host = OpenHost::default();
+        host.model.last_run_sql = "SELECT  1;\n-- exact  ".into();
+        open_in_new_console_tab(&mut host);
+        assert_eq!(host.opened, ["SELECT  1;\n-- exact  "]);
+
+        host.model.last_run_sql.clear();
+        open_in_new_console_tab(&mut host);
+        assert_eq!(host.opened.len(), 1, "no empty tab on an idle console");
     }
 
     #[test]

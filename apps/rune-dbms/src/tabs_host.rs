@@ -422,6 +422,32 @@ pub(super) fn open_table_in_new_tab(state: &mut State, table: String) {
     super::choose_table(state, table, false);
 }
 
+/// Open a new SQL console tab carrying only the exact SQL bytes. `add` snapshots
+/// the active tab, so generation/result isolation is unchanged; nothing here
+/// dispatches a run or pins the previous tab's result to the new tab.
+pub(super) fn open_sql_console_with_sql(state: &mut State, sql: String) {
+    if !state.tabs.as_ref().is_some_and(TabWorkspace::can_add) {
+        return;
+    }
+    add(state);
+    if let Some(tabs) = state.tabs.as_mut() {
+        let tab = tabs.active_mut();
+        tab.route = "sql".to_owned();
+        tab.sql = sql.clone();
+    }
+    state.route = Route::Sql;
+    refresh_presentations(state);
+    state.query_model.editor = rune::TextEdit::new(sql);
+    state.query_model.last_run_sql.clear();
+    state.query_model.result_rows = 0;
+    state.query_model.has_more = false;
+    state.query_model.load_more_in_flight = false;
+    state.query_model.error = None;
+    state.query_model.message = "Write a query and press Command-Return".into();
+    state.query_grid = grid::GridState::default();
+    persist_navigation(state);
+}
+
 pub(super) fn duplicate(state: &mut State) {
     // A no-op (blank tab or tab cap) must not snapshot the active tab:
     // snapshot_active takes the query grid and clears the SQL editor, and the

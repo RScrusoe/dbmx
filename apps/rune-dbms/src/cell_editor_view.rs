@@ -6,15 +6,19 @@
 //! keeps the editable value in one `TextEdit`; JSON formatting happens only at
 //! explicit mode/save boundaries and tree rendering stays capped.
 
+#[cfg(test)]
+use super::cell_editor::CellUpdateResult;
 use super::{
     cell_editor::{
         CellEditorController, CellEditorError, CellPreviewRequest, CellPreviewResult,
-        CellReadRequest, CellReadResult, CellTarget, CellUpdateRequest, CellUpdateResult,
-        CellValue, PendingCellUpdate,
+        CellReadRequest, CellReadResult, CellTarget, CellUpdateRequest, CellValue,
+        PendingCellUpdate,
     },
     grid::GridState,
 };
-use my_dbms_ffi::{PrimaryKeyValueInput, ProfileAccessMode};
+use my_dbms_ffi::{
+    CellUpdateInput, GuardedCellUpdateOutcome, PrimaryKeyValueInput, ProfileAccessMode,
+};
 use rune::{col, rich, row, text, Cx, El, ScrollSpec, Span, TextEdit, TextStyle};
 #[allow(unused_imports)]
 use rune_kit::syntax::{self, Highlighter, SyntaxTheme};
@@ -75,6 +79,21 @@ pub enum CellEditorMode {
     Text,
     Json,
     Tree,
+}
+
+/// Read-only three-way comparison shown when a guarded save detects that the
+/// server value changed since this page was loaded. `None` means SQL NULL.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CellConflict {
+    pub loaded: Option<String>,
+    pub server: Option<String>,
+    pub mine: Option<String>,
+}
+
+fn conflict_display(value: &Option<String>) -> String {
+    value
+        .as_deref()
+        .map_or_else(|| "(SQL NULL)".to_owned(), ToOwned::to_owned)
 }
 
 fn automatic_copy_payload(text: &str, incomplete: bool, is_null: bool) -> Option<String> {
@@ -559,6 +578,10 @@ pub struct CellEditorModel {
     pub message: String,
     pub error: Option<String>,
     pub confirmation: Option<PendingCellUpdate>,
+    /// Value observed when the cell was loaded; the guard compares against it.
+    pub loaded_value: Option<String>,
+    /// Present only while the user is resolving a detected write conflict.
+    pub conflict: Option<CellConflict>,
     pub match_count: usize,
     pub timestamp_preview: Option<TimestampPreview>,
     pub collapsed_json_paths: BTreeSet<String>,
@@ -606,6 +629,10 @@ impl CellEditorModel {
             CellValue::Text(value) => value.clone(),
         };
         let initial_json = pretty_json(&raw_editor_text);
+        let loaded_value = match &initial {
+            CellValue::Null => None,
+            CellValue::Text(value) => Some(value.clone()),
+        };
         let editor_text = initial_json.clone().unwrap_or(raw_editor_text);
         let controller = target
             .clone()
@@ -641,6 +668,8 @@ impl CellEditorModel {
             },
             error: None,
             confirmation: None,
+            loaded_value,
+            conflict: None,
             match_count: 0,
             timestamp_preview: None,
             collapsed_json_paths: BTreeSet::new(),
@@ -662,6 +691,7 @@ impl CellEditorModel {
     pub fn draft_changed(&mut self) {
         self.pending_auto_copy = None;
         self.confirmation = None;
+        self.conflict = None;
         self.error = None;
         self.update_match_count();
         if let Some(controller) = self.controller.as_mut() {
@@ -757,6 +787,11 @@ pub trait CellEditorHost: 'static {
     fn dispatch_cell_read(&mut self, request: CellReadRequest);
     fn dispatch_cell_preview(&mut self, request: CellPreviewRequest);
     fn dispatch_cell_update(&mut self, request: CellUpdateRequest);
+    /// Explicit "Overwrite" choice on the conflict sheet. Hosts without a
+    /// worker keep the no-op default (used by view-only tests).
+    fn dispatch_conflict_overwrite(&mut self) {}
+    /// "Keep mine + reload" refreshes the table snapshot, keeping the draft.
+    fn reload_cell_editor_table(&mut self) {}
     fn close_cell_editor(&mut self);
 }
 
@@ -785,6 +820,12 @@ pub fn read_completed<H: CellEditorHost>(host: &mut H, result: CellReadResult) {
                     model.editor = TextEdit::new(pretty.unwrap_or_else(|| value.clone()));
                 }
             }
+            let loaded = match controller.value() {
+                CellValue::Null => None,
+                CellValue::Text(value) => Some(value.clone()),
+            };
+            model.loaded_value = loaded;
+            model.conflict = None;
             model.pending_auto_copy = if model.has_automatically_copied {
                 None
             } else {
@@ -820,6 +861,7 @@ pub fn preview_completed<H: CellEditorHost>(host: &mut H, result: CellPreviewRes
     }
 }
 
+#[cfg(test)]
 pub fn update_completed<H: CellEditorHost>(host: &mut H, result: CellUpdateResult) {
     let model = host.cell_editor_mut();
     let Some(controller) = model.controller.as_mut() else {
@@ -850,6 +892,94 @@ fn set_error(model: &mut CellEditorModel, error: CellEditorError) {
     model.error = Some(error.message().into());
 }
 
+/// Immutable worker input for the optimistic-concurrency guard. The proposed
+/// value is compacted exactly as `begin_confirm` compacts it, so the guard
+/// compares and writes the same value the SQL preview described.
+pub fn guard_input_from_model(
+    model: &CellEditorModel,
+) -> Option<(CellTarget, CellUpdateInput, Option<String>)> {
+    let target = model.target.clone()?;
+    let input = CellUpdateInput {
+        target_column: target.target_column.clone(),
+        primary_key_values: target.primary_key_values.clone(),
+        new_value: (!model.is_null).then(|| compact_json(&model.editor.text)),
+    };
+    Some((target, input, model.loaded_value.clone()))
+}
+
+/// Accept a completed guarded write on the Rune thread. Nothing is written
+/// until this outcome is known, and a conflict only presents the comparison.
+pub fn guarded_update_completed<H: CellEditorHost>(
+    host: &mut H,
+    outcome: Result<GuardedCellUpdateOutcome, CellEditorError>,
+) {
+    let model = host.cell_editor_mut();
+    match outcome {
+        Ok(GuardedCellUpdateOutcome::Written) => {
+            let column = model
+                .target
+                .as_ref()
+                .map_or("column", |target| target.target_column.as_str());
+            model.confirmation = None;
+            model.conflict = None;
+            model.saving = false;
+            model.error = None;
+            model.message = format!("Updated {column}.");
+            model.closed = true;
+        }
+        Ok(GuardedCellUpdateOutcome::Conflict {
+            loaded,
+            server,
+            mine,
+        }) => {
+            model.saving = false;
+            model.confirmation = None;
+            model.error = None;
+            model.loaded_value = server.clone();
+            model.conflict = Some(CellConflict {
+                loaded,
+                server,
+                mine,
+            });
+            model.message =
+                "This cell changed since it was loaded. Nothing was written.".to_owned();
+        }
+        Err(error) => {
+            model.saving = false;
+            set_error(model, error);
+        }
+    }
+}
+
+/// Install a server value into the read-only comparison resolution without
+/// writing anything. The controller is kept in sync so a later preview still
+/// compares against the captured original.
+fn install_conflict_value(model: &mut CellEditorModel, value: &CellValue) {
+    model.is_null = matches!(value, CellValue::Null);
+    let (text, pretty) = match value {
+        CellValue::Null => (String::new(), None),
+        CellValue::Text(value) => {
+            let pretty = pretty_json(value);
+            (pretty.clone().unwrap_or_else(|| value.clone()), pretty)
+        }
+    };
+    model.mode = if pretty.is_some() {
+        CellEditorMode::Tree
+    } else {
+        CellEditorMode::Text
+    };
+    model.editor = TextEdit::new(text);
+    model.loaded_value = match value {
+        CellValue::Null => None,
+        CellValue::Text(value) => Some(value.clone()),
+    };
+    if let Some(controller) = model.controller.as_mut() {
+        let _ = controller.edit(value.clone());
+    }
+    model.update_match_count();
+    model.parsed_json = RefCell::new(None);
+}
+
 fn insert_newline(model: &mut CellEditorModel) {
     model.editor.insert("\n");
     model.draft_changed();
@@ -863,9 +993,12 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
     let model = host.cell_editor();
     let parsed_json = model.parsed_json();
     let t = &kit.c;
-    let can_preview =
-        model.editable() && model.confirmation.is_none() && model.mode != CellEditorMode::Tree;
+    let can_preview = model.editable()
+        && model.confirmation.is_none()
+        && model.conflict.is_none()
+        && model.mode != CellEditorMode::Tree;
     let has_confirmation = model.confirmation.is_some();
+    let has_conflict = model.conflict.is_some();
     let find_disabled = model.find.text.is_empty() || model.match_count == 0;
     let match_count_label = if model.find.text.is_empty() {
         String::new()
@@ -978,10 +1111,10 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
         "Set SQL NULL"
     })
     .variant(ButtonVariant::Neutral)
-    .disabled(!model.editable())
+    .disabled(!model.editable() || has_conflict)
     .on_press(|host: &mut H| {
         let model = host.cell_editor_mut();
-        if model.editable() {
+        if model.editable() && model.conflict.is_none() {
             model.is_null = !model.is_null;
             model.draft_changed();
         }
@@ -1193,6 +1326,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                             )
                             .disabled(
                                 !model.editable()
+                                    || has_conflict
                                     || model.is_null
                                     || model.mode == CellEditorMode::Tree,
                             )
@@ -1308,6 +1442,109 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                         ),
                 ),
         );
+    }
+
+    if let Some(conflict) = &model.conflict {
+        let mut sheet = col()
+            .key("cell-editor-conflict")
+            .w_full()
+            .padding(10.0)
+            .radius(6.0)
+            .fill(t.layer_01)
+            .border(1.0, t.border_muted)
+            .child(
+                text("The server value changed since this page was loaded. Nothing was written.")
+                    .key("cell-editor-conflict-title")
+                    .font(TextStyle::new(12.0, 600.0))
+                    .color(t.warning.fg)
+                    .w_full()
+                    .wrap(),
+            );
+        for (label, key, value) in [
+            ("Loaded", "cell-editor-conflict-loaded", &conflict.loaded),
+            (
+                "Server now",
+                "cell-editor-conflict-server",
+                &conflict.server,
+            ),
+            ("Mine", "cell-editor-conflict-mine", &conflict.mine),
+        ] {
+            sheet = sheet.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        text(label)
+                            .font(TextStyle::new(12.0, 600.0))
+                            .color(t.text_muted)
+                            .w(80.0),
+                    )
+                    .child(
+                        text(conflict_display(value))
+                            .key(key)
+                            .font(TextStyle::new(11.0, 430.0).mono())
+                            .color(t.text_base)
+                            .w_full()
+                            .wrap()
+                            .wrap_anywhere(),
+                    ),
+            );
+        }
+        sheet = sheet.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    Button::new("Keep mine + reload")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|host: &mut H| {
+                            {
+                                let model = host.cell_editor_mut();
+                                if let Some(conflict) = model.conflict.take() {
+                                    model.loaded_value = conflict.server;
+                                    model.message =
+                                        "Kept your value. Review the updated table, then save again."
+                                            .into();
+                                }
+                            }
+                            host.reload_cell_editor_table();
+                        })
+                        .build(kit),
+                )
+                .child(
+                    Button::new("Use server")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|host: &mut H| {
+                            let server = host.cell_editor_mut().conflict.take().map(|conflict| {
+                                conflict.server.map_or(CellValue::Null, CellValue::Text)
+                            });
+                            if let Some(server) = server {
+                                let model = host.cell_editor_mut();
+                                install_conflict_value(model, &server);
+                                model.message = "Server value loaded. Nothing was written.".into();
+                            }
+                        })
+                        .build(kit),
+                )
+                .child(
+                    Button::new("Overwrite")
+                        .variant(ButtonVariant::Submit)
+                        .on_press(|host: &mut H| {
+                            {
+                                let model = host.cell_editor_mut();
+                                model.conflict = None;
+                                model.saving = true;
+                                model.error = None;
+                                model.message = "Saving cell…".into();
+                            }
+                            host.dispatch_conflict_overwrite();
+                        })
+                        .build(kit),
+                ),
+        );
+        body = body.child(sheet);
     }
     with_cell_morph(body, model.target.as_ref(), cx.is_reduced_motion())
 }
@@ -3068,6 +3305,77 @@ mod tests {
         host
     }
 
+    struct ConflictHost {
+        model: CellEditorModel,
+        overwrites: usize,
+        reloads: usize,
+    }
+
+    impl CellEditorHost for ConflictHost {
+        fn cell_editor(&self) -> &CellEditorModel {
+            &self.model
+        }
+        fn cell_editor_mut(&mut self) -> &mut CellEditorModel {
+            &mut self.model
+        }
+        fn dispatch_cell_read(&mut self, _request: CellReadRequest) {}
+        fn dispatch_cell_preview(&mut self, _request: CellPreviewRequest) {}
+        fn dispatch_cell_update(&mut self, _request: CellUpdateRequest) {}
+        fn dispatch_conflict_overwrite(&mut self) {
+            self.overwrites += 1;
+        }
+        fn reload_cell_editor_table(&mut self) {
+            self.reloads += 1;
+        }
+        fn close_cell_editor(&mut self) {}
+    }
+
+    fn conflict_runtime(conflict: CellConflict) -> rune::Runtime<ConflictHost> {
+        let mut model = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Text("loaded".into()),
+            false,
+            false,
+        );
+        model.editor.replace_text("mine");
+        let mut host = ConflictHost {
+            model,
+            overwrites: 0,
+            reloads: 0,
+        };
+        guarded_update_completed(
+            &mut host,
+            Ok(GuardedCellUpdateOutcome::Conflict {
+                loaded: conflict.loaded,
+                server: conflict.server,
+                mine: conflict.mine,
+            }),
+        );
+        let mut runtime = rune::Runtime::new(
+            host,
+            |host: &ConflictHost, cx: &mut Cx<ConflictHost>| view(host, cx, &Kit::neutral(true)),
+            (900.0, 720.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        runtime
+    }
+
+    fn click_conflict_button(runtime: &mut rune::Runtime<ConflictHost>, label: &str) {
+        let button = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.role == "button" && element.label.as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("button {label:?} is present"));
+        let point = (
+            button.rect[0] + button.rect[2] / 2.0,
+            button.rect[1] + button.rect[3] / 2.0,
+        );
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+    }
+
     fn normal_confirmation_runtime() -> rune::Runtime<Host> {
         let mut model = CellEditorModel::new(
             Some(target(ProfileAccessMode::ReadWrite)),
@@ -3127,5 +3435,97 @@ mod tests {
             .elements()
             .iter()
             .all(|element| element.key.as_deref() != Some("cell-editor-where-warning")));
+    }
+
+    #[test]
+    fn conflict_sheet_shows_three_read_only_values_and_writes_nothing_until_chosen() {
+        let runtime = conflict_runtime(CellConflict {
+            loaded: Some("loaded".into()),
+            server: Some("server now".into()),
+            mine: Some("mine".into()),
+        });
+        let text = |key: &str| {
+            runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .expect(key)
+                .text
+                .clone()
+        };
+        assert_eq!(
+            text("cell-editor-conflict-loaded").as_deref(),
+            Some("loaded")
+        );
+        assert_eq!(
+            text("cell-editor-conflict-server").as_deref(),
+            Some("server now")
+        );
+        assert_eq!(text("cell-editor-conflict-mine").as_deref(), Some("mine"));
+        assert_eq!(runtime.state.overwrites, 0);
+        assert!(!runtime.state.model.closed);
+        assert!(runtime.state.model.conflict.is_some());
+    }
+
+    #[test]
+    fn overwrite_choice_writes_only_after_explicit_user_action() {
+        let mut runtime = conflict_runtime(CellConflict {
+            loaded: Some("loaded".into()),
+            server: Some("server".into()),
+            mine: Some("mine".into()),
+        });
+        click_conflict_button(&mut runtime, "Overwrite");
+        assert_eq!(runtime.state.overwrites, 1);
+        assert!(runtime.state.model.conflict.is_none());
+        assert!(runtime.state.model.saving);
+    }
+
+    #[test]
+    fn use_server_loads_server_value_without_writing() {
+        let mut runtime = conflict_runtime(CellConflict {
+            loaded: Some("loaded".into()),
+            server: Some("server value".into()),
+            mine: Some("mine".into()),
+        });
+        click_conflict_button(&mut runtime, "Use server");
+        assert_eq!(runtime.state.overwrites, 0);
+        assert!(runtime.state.model.conflict.is_none());
+        assert_eq!(runtime.state.model.editor.text, "server value");
+        assert_eq!(
+            runtime.state.model.loaded_value.as_deref(),
+            Some("server value")
+        );
+    }
+
+    #[test]
+    fn keep_mine_and_reload_preserves_draft_and_refreshes_table() {
+        let mut runtime = conflict_runtime(CellConflict {
+            loaded: Some("loaded".into()),
+            server: Some("server".into()),
+            mine: Some("mine".into()),
+        });
+        click_conflict_button(&mut runtime, "Keep mine + reload");
+        assert_eq!(runtime.state.reloads, 1);
+        assert_eq!(runtime.state.overwrites, 0);
+        assert_eq!(runtime.state.model.editor.text, "mine");
+        assert_eq!(runtime.state.model.loaded_value.as_deref(), Some("server"));
+    }
+
+    #[test]
+    fn unchanged_guard_outcome_closes_the_editor_without_a_conflict_sheet() {
+        let mut host = ConflictHost {
+            model: CellEditorModel::new(
+                Some(target(ProfileAccessMode::ReadWrite)),
+                CellValue::Text("loaded".into()),
+                false,
+                false,
+            ),
+            overwrites: 0,
+            reloads: 0,
+        };
+        guarded_update_completed(&mut host, Ok(GuardedCellUpdateOutcome::Written));
+        assert!(host.model.closed);
+        assert!(host.model.conflict.is_none());
+        assert_eq!(host.overwrites, 0);
     }
 }

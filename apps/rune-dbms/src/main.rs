@@ -554,6 +554,13 @@ impl profile_editor::ProfileEditorHost for State {
         } else {
             None
         };
+        let environment_token = if action == profile_editor::ProfileEditorAction::Save {
+            self.profile_editor
+                .as_ref()
+                .and_then(|editor| editor.environment_token().map(str::to_owned))
+        } else {
+            None
+        };
         let mutation_generation = mutation
             .as_ref()
             .map(|(id, ticket)| (id.clone(), ticket.id()));
@@ -582,6 +589,28 @@ impl profile_editor::ProfileEditorHost for State {
             } else {
                 None
             };
+            if action == profile_editor::ProfileEditorAction::Save {
+                if let Ok(engine::ProfileEditorResult::Saved(saved)) = &result {
+                    let persisted = match environment_token.as_deref() {
+                        Some(token) => tag_engine
+                            .set_environment_label(saved.id.clone(), token.to_owned())
+                            .is_ok(),
+                        None => tag_engine
+                            .remove_environment_label(saved.id.clone())
+                            .is_ok(),
+                    };
+                    if persisted {
+                        connections::set_environment_labels(
+                            tag_engine
+                                .all_environment_labels()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|label| (label.profile_id, label.environment))
+                                .collect(),
+                        );
+                    }
+                }
+            }
             handle.update(move |state, _| {
                 if let Some((id, tag)) = applied_tag {
                     match tag {
@@ -763,6 +792,9 @@ impl query::query_view::QueryConsoleHost for State {
                 query::query_view::explain_completed(state, generation, plan);
             });
         });
+    }
+    fn open_sql_in_new_console_tab(&mut self, sql: String) {
+        tabs_host::open_sql_console_with_sql(self, sql);
     }
     fn dispatch_stop_server_query(&mut self, profile_id: String, generation: u64) {
         let Some(engine) = self.engine.clone() else {
@@ -1516,8 +1548,15 @@ fn open_edit_profile(s: &mut State) {
         Some(engine) => engine.color_tag(profile.id.clone()).ok().flatten(),
         None => s.color_tags.get(&profile.id).cloned(),
     };
+    let environment = match s.engine.as_ref() {
+        Some(engine) => engine.environment_label(profile.id.clone()).ok().flatten(),
+        None => connections::environment_label(&profile.id),
+    };
     if let Some(editor) = s.profile_editor.as_mut() {
         editor.set_color_tag(tag);
+        editor.set_environment(profile_form::ProfileEnvironment::from_token(
+            environment.as_deref(),
+        ));
     }
 }
 
@@ -1800,6 +1839,14 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64, recent_revisio
                         .into_iter()
                         .map(|tag| (tag.profile_id, tag.color))
                         .collect();
+                    connections::set_environment_labels(
+                        engine
+                            .all_environment_labels()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|label| (label.profile_id, label.environment))
+                            .collect(),
+                    );
                     state.engine = Some(engine);
                     state.settings.settings.default_timestamp_mode = timestamp_mode;
                     state.profiles = profiles;
@@ -9281,6 +9328,37 @@ mod tests {
             .find(|element| element.key.as_deref() == Some("browse-stop-loading"))
             .expect("stop control is mounted");
         assert_eq!(stop.help.as_deref(), Some("Stop loading this page"));
+    }
+
+    #[test]
+    fn open_in_new_console_tab_prefills_exact_sql_without_running() {
+        let mut state = State::default();
+        tabs_host::initialize(&mut state, None);
+        let old_id = state.tabs.as_ref().unwrap().active().id.clone();
+        state.route = Route::Sql;
+        let exact = "SELECT  1;\n-- produced this result  ";
+        state.query_model.last_run_sql = exact.into();
+        state.query_model.editor = rune::TextEdit::new("old draft");
+        let before_count = state.tabs.as_ref().unwrap().tabs().len();
+        let before_generation = state.query_generation;
+
+        query::query_view::open_in_new_console_tab(&mut state);
+
+        let tabs = state.tabs.as_ref().unwrap();
+        assert_eq!(tabs.tabs().len(), before_count + 1);
+        let new_tab = tabs.active();
+        assert_eq!(new_tab.route, "sql");
+        assert_eq!(new_tab.sql, exact);
+        assert_eq!(state.route, Route::Sql);
+        assert_eq!(state.query_model.editor.text, exact);
+        assert!(state.query_model.last_run_sql.is_empty());
+        assert!(state.query_model.run_started_at.is_none());
+        assert!(state.query_model.active_token.is_none());
+        assert_ne!(state.query_generation, before_generation);
+
+        tabs_host::select(&mut state, &old_id);
+        assert_eq!(state.query_model.editor.text, "old draft");
+        assert_eq!(state.route, Route::Sql);
     }
 
     #[test]

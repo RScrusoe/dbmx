@@ -162,6 +162,22 @@ pub enum TableCellValue {
     Json { value: String, truncated: bool },
 }
 
+/// Rust-only outcome of one optimistic-concurrency cell write. Deliberately
+/// not a `UniFFI` record: only the Rune app calls the guarded entry point, so
+/// the Swift ABI is unchanged.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GuardedCellUpdateOutcome {
+    /// The value still matched the loaded snapshot and the `UPDATE` committed.
+    Written,
+    /// The server value changed since the page was loaded. Nothing was written;
+    /// the UI can present the three values and ask for an explicit choice.
+    Conflict {
+        loaded: Option<String>,
+        server: Option<String>,
+        mine: Option<String>,
+    },
+}
+
 /// One complete index definition as reported by `information_schema`.
 ///
 /// `cardinality` repeats per indexed column on the wire; it aggregates to the
@@ -1947,6 +1963,134 @@ impl DatabaseExplorer for MySqlExplorer {
         tokio::time::timeout(self.query_timeout, transaction)
             .await
             .map_err(|_| ConnectorError::OperationTimedOut { operation })?
+    }
+}
+
+impl MySqlExplorer {
+    /// Rust-only optimistic-concurrency cell update.
+    ///
+    /// One transaction acquires the connection, locks and re-reads the target
+    /// row with `SELECT ... FOR UPDATE`, compares it to the value the page was
+    /// loaded with, and only then runs the `UPDATE` on that same connection.
+    /// A changed value returns a typed conflict and the transaction is dropped
+    /// without any write. `overwrite` is the explicit user choice to write
+    /// anyway. The existing read-only policy is enforced before any database
+    /// work, so this entry point cannot bypass it.
+    pub async fn update_cell_guarded_with_columns(
+        &self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        primary_key_columns: &[String],
+        request: &CellUpdateRequest,
+        loaded_value: Option<&str>,
+        overwrite: bool,
+    ) -> Result<GuardedCellUpdateOutcome, ConnectorError> {
+        guard_cell_update(self.access_mode, database, table, request)?;
+
+        let read_plan = build_cell_read_for_update_query(
+            database,
+            table,
+            columns,
+            primary_key_columns,
+            &CellReadRequest {
+                target_column: request.target_column.clone(),
+                primary_key_values: request.primary_key_values.clone(),
+            },
+        )?;
+        let update_plan =
+            build_cell_update_query(database, table, columns, primary_key_columns, request)?;
+
+        let operation = "guarded update table cell";
+        let map_db = |error: sqlx::Error| map_sqlx_error(&error, operation);
+        let read_sql = read_plan.sql;
+        let update_sql = update_plan.sql;
+        let key_values: Vec<String> = request
+            .primary_key_values
+            .iter()
+            .map(|key| key.value.clone())
+            .collect();
+        let loaded = loaded_value.map(str::to_owned);
+        let mine = request.new_value.clone();
+        let primary_key_count = primary_key_columns.len();
+        let diagnostics = &self.diagnostics;
+        let request = request.clone();
+
+        tokio::time::timeout(self.query_timeout, async {
+            let mut transaction = self.pool.begin().await.map_err(map_db)?;
+
+            let mut read_query = sqlx::query_as::<_, (Option<String>, i64)>(&read_sql);
+            for value in &key_values {
+                read_query = read_query.bind(value.as_str());
+            }
+            let read_span = diagnostics.begin_statement(
+                "guard read table cell",
+                Some(database),
+                Some(table),
+                &read_sql,
+                key_values.len(),
+            );
+            let read_result = read_query
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(map_db);
+            let read_result = complete_diagnostic(diagnostics, read_span, read_result, |row| {
+                DiagnosticDetails {
+                    rows: Some(u64::from(row.is_some())),
+                    columns: Some(2),
+                    ..DiagnosticDetails::default()
+                }
+            })?;
+            let Some((server, server_bytes)) = read_result else {
+                return Err(ConnectorError::RowCountMismatch {
+                    expected: 1,
+                    actual: 0,
+                });
+            };
+            if server_bytes > i64::from(MAX_CELL_UPDATE_VALUE_BYTES) {
+                return Err(ConnectorError::BoundExceeded {
+                    kind: "cell value",
+                    maximum: MAX_CELL_UPDATE_VALUE_BYTES,
+                });
+            }
+            if !overwrite && server.as_deref() != loaded_value {
+                // Dropping the transaction rolls back the row lock. No UPDATE
+                // statement is ever built or executed on this path.
+                return Ok(GuardedCellUpdateOutcome::Conflict {
+                    loaded,
+                    server,
+                    mine,
+                });
+            }
+
+            let mut update_query = sqlx::query(&update_sql).bind(request.new_value.as_deref());
+            for value in &key_values {
+                update_query = update_query.bind(value.as_str());
+            }
+            let update_span = diagnostics.begin_statement(
+                operation,
+                Some(database),
+                Some(table),
+                &update_sql,
+                primary_key_count.saturating_add(1),
+            );
+            let update_result = update_query
+                .execute(&mut *transaction)
+                .await
+                .map_err(map_db);
+            let update_result =
+                complete_diagnostic(diagnostics, update_span, update_result, |done| {
+                    DiagnosticDetails {
+                        rows: Some(done.rows_affected()),
+                        ..DiagnosticDetails::default()
+                    }
+                })?;
+            require_single_row_affected(update_result.rows_affected())?;
+            transaction.commit().await.map_err(map_db)?;
+            Ok(GuardedCellUpdateOutcome::Written)
+        })
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut { operation })?
     }
 }
 
@@ -5221,6 +5365,21 @@ fn build_cell_update_query(
     })
 }
 
+/// Same bounded projection as an ordinary complete-cell read, plus a row lock
+/// held until the guarded write's transaction ends.
+fn build_cell_read_for_update_query(
+    database: &str,
+    table: &str,
+    columns: &[ColumnDescription],
+    primary_key_columns: &[String],
+    request: &CellReadRequest,
+) -> Result<CellUpdateQueryPlan, ConnectorError> {
+    let read = build_cell_read_query(database, table, columns, primary_key_columns, request)?;
+    Ok(CellUpdateQueryPlan {
+        sql: format!("{} FOR UPDATE", read.sql),
+    })
+}
+
 fn build_cell_read_query(
     database: &str,
     table: &str,
@@ -5429,10 +5588,10 @@ mod tests {
 
     use super::TableCellValue;
     use super::{
-        bounded_bytes_preview, bounded_text_preview, build_cell_read_query,
-        build_cell_update_query, build_create_table_sql_query, build_export_query,
-        build_keyset_page_query, build_page_query, build_row_delete_statements, cell_cursor_text,
-        foreign_key_target, full_projections, group_index_rows, guard_row_delete,
+        bounded_bytes_preview, bounded_text_preview, build_cell_read_for_update_query,
+        build_cell_read_query, build_cell_update_query, build_create_table_sql_query,
+        build_export_query, build_keyset_page_query, build_page_query, build_row_delete_statements,
+        cell_cursor_text, foreign_key_target, full_projections, group_index_rows, guard_row_delete,
         keyset_browse_key, mysql_column_kind, preview_cell_update_sql, preview_projections,
         preview_row_delete_sql, projection_for_column, quote_identifier, render_page_sql,
         render_statement_preview, require_single_row_affected, single_column_foreign_keys,
@@ -6836,6 +6995,52 @@ mod tests {
             .await
             .expect_err("read-only policy must reject writes");
         assert_eq!(error, ConnectorError::ReadOnly);
+    }
+
+    #[tokio::test]
+    async fn read_only_explorer_rejects_guarded_cell_update_before_database_work() {
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .connect_lazy("mysql://invalid:invalid@127.0.0.1:1/unused")
+            .expect("lazy pool should parse without connecting");
+        let explorer = MySqlExplorer::from_pool_with_access_mode(pool, AccessMode::ReadOnly);
+        let error = explorer
+            .update_cell_guarded_with_columns(
+                "tenant",
+                "people",
+                &columns(),
+                &["id".to_owned()],
+                &CellUpdateRequest {
+                    target_column: "display`name".to_owned(),
+                    primary_key_values: vec![primary_key("id", "7")],
+                    new_value: Some("mine".to_owned()),
+                },
+                Some("loaded".into()),
+                false,
+            )
+            .await
+            .expect_err("read-only policy must reject the guarded write too");
+        assert_eq!(error, ConnectorError::ReadOnly);
+    }
+
+    #[test]
+    fn guarded_read_locks_the_reread_row_in_one_statement() {
+        let request = CellReadRequest {
+            target_column: "display`name".to_owned(),
+            primary_key_values: vec![primary_key("id", "7")],
+        };
+        let locked = build_cell_read_for_update_query(
+            "tenant",
+            "people",
+            &columns(),
+            &["id".to_owned()],
+            &request,
+        )
+        .expect("guarded read query");
+        let plain =
+            build_cell_read_query("tenant", "people", &columns(), &["id".to_owned()], &request)
+                .expect("plain read query");
+        assert_eq!(locked.sql, format!("{} FOR UPDATE", plain.sql));
+        assert!(locked.sql.ends_with("WHERE `id` = ? LIMIT 1 FOR UPDATE"));
     }
 
     fn lazy_explorer() -> MySqlExplorer {
@@ -10137,5 +10342,132 @@ mod tests {
             );
             assert!(keyset_page.next_primary_key.is_none(), "table {table}");
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "live MySQL write-conflict guard; run via make test-integration"]
+    async fn guarded_cell_update_writes_only_for_the_loaded_value() {
+        let explorer = MySqlExplorer::connect(&live_config())
+            .await
+            .expect("integration database should connect");
+        let columns = explorer
+            .describe_table("mydbms_it", "composite_pk")
+            .await
+            .expect("describe fixture table");
+        let primary_keys = explorer
+            .describe_primary_key("mydbms_it", "composite_pk")
+            .await
+            .expect("describe fixture primary key");
+        // The one fixture row no other live write test mutates; its note is
+        // NULL, so restore keeps the row exactly as seeded.
+        let keys = vec![
+            primary_key("tenant_id", "1"),
+            primary_key("external_id", "beta"),
+        ];
+        let read_request = CellReadRequest {
+            target_column: "note".to_owned(),
+            primary_key_values: keys.clone(),
+        };
+        let read = || {
+            explorer.read_cell_with_columns(
+                "mydbms_it",
+                "composite_pk",
+                &columns,
+                &primary_keys,
+                &read_request,
+            )
+        };
+        let before = read().await.expect("read fixture row");
+        let request = CellUpdateRequest {
+            target_column: "note".to_owned(),
+            primary_key_values: keys,
+            new_value: Some("guarded-write".to_owned()),
+        };
+        let restore = CellUpdateRequest {
+            new_value: before.clone(),
+            ..request.clone()
+        };
+
+        assert_eq!(
+            explorer
+                .update_cell_guarded_with_columns(
+                    "mydbms_it",
+                    "composite_pk",
+                    &columns,
+                    &primary_keys,
+                    &request,
+                    before.as_deref(),
+                    false,
+                )
+                .await
+                .expect("matching guard"),
+            super::GuardedCellUpdateOutcome::Written
+        );
+        assert_eq!(
+            read().await.expect("reread"),
+            Some("guarded-write".to_owned())
+        );
+        explorer
+            .update_cell_with_columns(
+                "mydbms_it",
+                "composite_pk",
+                &columns,
+                &primary_keys,
+                &restore,
+            )
+            .await
+            .expect("restore fixture");
+
+        let stale = explorer
+            .update_cell_guarded_with_columns(
+                "mydbms_it",
+                "composite_pk",
+                &columns,
+                &primary_keys,
+                &request,
+                Some("definitely stale"),
+                false,
+            )
+            .await
+            .expect("conflicting guard");
+        assert_eq!(
+            stale,
+            super::GuardedCellUpdateOutcome::Conflict {
+                loaded: Some("definitely stale".to_owned()),
+                server: before.clone(),
+                mine: Some("guarded-write".to_owned()),
+            }
+        );
+        assert_eq!(read().await.expect("no write on conflict"), before);
+
+        assert_eq!(
+            explorer
+                .update_cell_guarded_with_columns(
+                    "mydbms_it",
+                    "composite_pk",
+                    &columns,
+                    &primary_keys,
+                    &request,
+                    Some("definitely stale"),
+                    true,
+                )
+                .await
+                .expect("explicit overwrite"),
+            super::GuardedCellUpdateOutcome::Written
+        );
+        assert_eq!(
+            read().await.expect("overwrote"),
+            Some("guarded-write".to_owned())
+        );
+        explorer
+            .update_cell_with_columns(
+                "mydbms_it",
+                "composite_pk",
+                &columns,
+                &primary_keys,
+                &restore,
+            )
+            .await
+            .expect("restore fixture after overwrite");
     }
 }

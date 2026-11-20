@@ -14,7 +14,9 @@ use rune_kit::{
 };
 
 use crate::connection_import::parse_url_form;
-use crate::profile_form::{ProfileAccessMode, ProfileEngine, ProfileForm, ProfileTlsMode};
+use crate::profile_form::{
+    ProfileAccessMode, ProfileEngine, ProfileEnvironment, ProfileForm, ProfileTlsMode,
+};
 
 /// A D1 test failure must not read as a MySQL failure, matching Swift's
 /// redacted connection-test error. Keep this verbatim for parity.
@@ -74,6 +76,20 @@ pub fn color_tag_hex(token: &str) -> Option<&'static str> {
 #[allow(dead_code)] // wiring API: consumed by the tab strip for accessibility labels
 pub fn color_tag_name(token: &str) -> &'static str {
     color_tag_label(Some(token))
+}
+
+/// Badge copy and color for a persisted environment token. Returns `None` for
+/// unset or unknown tokens so no badge is rendered.
+pub fn environment_badge(token: &str) -> Option<(&'static str, &'static str)> {
+    let environment = ProfileEnvironment::from_token(Some(token));
+    let text = environment.badge()?;
+    let color = match environment {
+        ProfileEnvironment::Dev => "#0090FF",
+        ProfileEnvironment::Staging => "#F5A623",
+        ProfileEnvironment::Production => "#E5484D",
+        ProfileEnvironment::Unset => return None,
+    };
+    Some((text, color))
 }
 
 /// Short, engine-neutral, redacted messages produced by the host completion
@@ -152,6 +168,10 @@ pub struct ProfileEditorState {
     /// dedicated app-state repository (never the shared profile record).
     pub color_tag: Option<String>,
     pub color_select_open: bool,
+    /// Display-only environment label, persisted through the same Rune-only
+    /// keyed store as color tags. Never changes the explicit access mode.
+    pub environment: ProfileEnvironment,
+    pub environment_select_open: bool,
     /// Inline DB-URL import field. A successful import replaces this draft with
     /// a prefilled copy for review; it never saves or connects on its own.
     pub url_import_open: bool,
@@ -215,6 +235,8 @@ impl ProfileEditorState {
             tls_select_open: false,
             color_tag: None,
             color_select_open: false,
+            environment: ProfileEnvironment::Unset,
+            environment_select_open: false,
             url_import_open: false,
             url_import_text: TextEdit::new(""),
         }
@@ -228,6 +250,22 @@ impl ProfileEditorState {
 
     pub fn color_tag(&self) -> Option<&str> {
         self.color_tag.as_deref()
+    }
+
+    /// Load a persisted display-only label when opening a saved profile.
+    #[allow(dead_code)] // wiring API: main.rs loads the label from the engine
+    pub fn set_environment(&mut self, environment: ProfileEnvironment) {
+        self.environment = environment;
+    }
+
+    pub fn environment(&self) -> ProfileEnvironment {
+        self.environment
+    }
+
+    /// Token to persist, or `None` when the user chose `Unset`.
+    #[allow(dead_code)] // wiring API: main.rs saves/clears the token after profile save
+    pub fn environment_token(&self) -> Option<&'static str> {
+        self.environment.token()
     }
 
     pub fn sync_form(&mut self) {
@@ -485,6 +523,40 @@ pub fn view<S: ProfileEditorHost>(state: &S, kit: &Kit, layer: &mut Vec<El>) -> 
             })
             .build(kit, layer),
         Some("Makes this connection's tabs easy to spot (for example prod vs preprod)."),
+        kit,
+    ));
+    body = body.child(field(
+        "Environment",
+        Select::new("profile-environment", &ProfileEnvironment::LABELS)
+            .current(Some(editor.environment().label()))
+            .appearance(SelectAppearance::Field)
+            .width(320.0)
+            .disabled(saving)
+            .label("Environment label")
+            .open(editor.environment_select_open)
+            .on_toggle(|s: &mut S| {
+                let editor = s.profile_editor_mut();
+                editor.environment_select_open = !editor.environment_select_open;
+            })
+            .on_close(|s: &mut S| s.profile_editor_mut().environment_select_open = false)
+            .on_choose(|s: &mut S, value, _| {
+                let editor = s.profile_editor_mut();
+                if let Some(index) = ProfileEnvironment::LABELS
+                    .iter()
+                    .position(|label| *label == value)
+                {
+                    editor.environment = match index {
+                        1 => ProfileEnvironment::Dev,
+                        2 => ProfileEnvironment::Staging,
+                        3 => ProfileEnvironment::Production,
+                        _ => ProfileEnvironment::Unset,
+                    };
+                }
+                editor.environment_select_open = false;
+                editor.draft_changed();
+            })
+            .build(kit, layer),
+        Some("A visual label only. It does not change access permissions."),
         kit,
     ));
     body = body.child(field(
@@ -868,6 +940,36 @@ mod tests {
         assert_eq!(editor.color_tag(), Some("gray"));
         editor.set_color_tag(Some("invalid".into()));
         assert_eq!(editor.color_tag(), None, "unknown tokens are dropped");
+    }
+
+    #[test]
+    fn environment_selector_persists_token_without_touching_access_mode() {
+        let mut editor = ProfileEditorState::default();
+        assert_eq!(editor.environment(), ProfileEnvironment::Unset);
+        assert_eq!(editor.environment_token(), None);
+        let access_mode = editor.form.access_mode;
+
+        editor.set_environment(ProfileEnvironment::Production);
+        assert_eq!(editor.environment_token(), Some("production"));
+        assert_eq!(
+            environment_badge("production").map(|(text, _)| text),
+            Some("PROD")
+        );
+        assert_eq!(
+            editor.form.access_mode, access_mode,
+            "label is display only"
+        );
+
+        editor.set_environment(ProfileEnvironment::Unset);
+        assert_eq!(editor.environment_token(), None);
+        assert_eq!(editor.form.access_mode, access_mode);
+        assert_eq!(environment_badge("unset"), None);
+        assert_eq!(environment_badge("unknown"), None);
+        assert_eq!(environment_badge("dev").map(|(text, _)| text), Some("DEV"));
+        assert_eq!(
+            environment_badge("staging").map(|(text, _)| text),
+            Some("STAGE")
+        );
     }
 
     #[test]
