@@ -2012,8 +2012,32 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                 let count = state.grid_state().selected_row_indices().len().max(1);
                 actions.push(cell_menu::CellMenuIntent::DeleteRow(count));
             }
+            // Same typed serializer, visible-column scope and truncation gate
+            // as the export chooser. Render once while the menu is built so a
+            // truncated preview disables the item instead of copying a lie.
+            let markdown_copy = state
+                .grid_state()
+                .selected_rows_typed(
+                    state.grid_state().table_key.as_str(),
+                    TypedExportFormat::Markdown,
+                    &ExportOptions::default(),
+                )
+                .ok();
             for action in actions {
                 let item_target = target.clone();
+                if action == cell_menu::CellMenuIntent::CopyValue {
+                    let copied_markdown = markdown_copy.clone();
+                    menu = menu.item(
+                        MenuItem::new("Copy as Markdown")
+                            .disabled(copied_markdown.is_none())
+                            .on_select_tx(move |state: &mut S, tx| {
+                                if let Some(text) = &copied_markdown {
+                                    tx.copy(text.clone());
+                                }
+                                state.grid_state_mut().cell_menu = None;
+                            }),
+                    );
+                }
                 menu = menu.item(MenuItem::new(action.label()).on_select_tx(
                     move |state: &mut S, tx| {
                         callback(state, item_target.clone(), action, tx);
@@ -3457,6 +3481,49 @@ mod tests {
         runtime.frame(1.0 / 120.0);
         runtime.pointer_up(point.0, point.1);
         runtime.frame(1.0 / 120.0);
+    }
+
+    #[test]
+    fn cell_menu_copy_as_markdown_copies_an_escaped_gfm_table() {
+        let mut page = activation_page();
+        if let Some(chunk) = page.column_chunks.get_mut(0) {
+            chunk.null_bitmap = vec![0b10];
+        }
+        if let Some(chunk) = page.column_chunks.get_mut(1) {
+            chunk.string_values = vec!["first row".into(), "a|b\\c\nx\r\ny".into()];
+        }
+        let mut state = CellMenuState {
+            grid: GridState::default(),
+            intents: Vec::new(),
+        };
+        state
+            .grid
+            .install_page(prepare_page("profile/db/table", &page, None).unwrap());
+        let column_id = state.grid.column_identity_at(1).unwrap().to_owned();
+        let mut runtime = rune::Runtime::new(
+            state,
+            cell_menu_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        let elements = open_cell_menu(&mut runtime, &column_id);
+        assert!(
+            elements.iter().any(|element| {
+                element.role == "menuitem" && element.label.as_deref() == Some("Copy as Markdown")
+            }),
+            "Copy as Markdown is mounted in the cell menu"
+        );
+        choose_menu_item(&mut runtime, "Copy as Markdown");
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("| id | note |\n| --- | --- |\n| NULL | a\\|b\\\\c<br>x<br>y |\n")
+        );
+        assert!(
+            runtime.state.intents.is_empty(),
+            "no host intent is dispatched"
+        );
     }
 
     fn activation_page() -> TablePageRecord {

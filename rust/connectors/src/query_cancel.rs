@@ -165,3 +165,115 @@ mod tests {
         assert!(!is_cancel_permission_error(None));
     }
 }
+
+/// Live repro for Q12: Stop (`KILL QUERY`) then an immediate browse on a pool
+/// forced to one connection. A delayed or misdirected kill flag must not
+/// interrupt the browse that inherits the cancelled connection.
+#[cfg(test)]
+mod live_tests {
+    use std::{env, time::Duration};
+
+    use my_dbms_domain::{AccessMode, ConnectionConfig, QueryRequest, TableBrowseRequest, TlsMode};
+    use sqlx::mysql::MySqlPoolOptions;
+
+    use super::{cancel_mysql_query, MysqlCancelOutcome};
+    use crate::{mysql_connect_options, DatabaseExplorer, MySqlExplorer};
+
+    const FIXTURE_DB: &str = "mydbms_it";
+    const TABLE: &str = "types_kitchen";
+
+    fn env_or(name: &str, fallback: &str) -> String {
+        env::var(name).unwrap_or_else(|_| fallback.to_owned())
+    }
+
+    fn live_config() -> ConnectionConfig {
+        ConnectionConfig {
+            host: env_or("MYSQL_TEST_HOST", "127.0.0.1"),
+            port: env::var("MYSQL_TEST_PORT")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(13306),
+            username: env_or("MYSQL_TEST_USERNAME", "root"),
+            password: env_or("MYSQL_TEST_PASSWORD", "mydbms-test"),
+            access_mode: AccessMode::ReadWrite,
+            tls_mode: TlsMode::Disabled,
+            connect_timeout_secs: None,
+            query_timeout_secs: None,
+        }
+    }
+
+    fn browse_request() -> TableBrowseRequest {
+        TableBrowseRequest {
+            offset: 0,
+            page_size: 25,
+            sort: None,
+            filters: Vec::new(),
+            default_sort: None,
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live MySQL (MYDBMS_TEST_MYSQL_URL / MYSQL_TEST_*)"]
+    async fn stop_then_immediate_browse_does_not_interrupt_reused_connection() {
+        let config = live_config();
+        let pool = MySqlPoolOptions::new()
+            .max_connections(1)
+            .min_connections(1)
+            .connect_with(mysql_connect_options(&config))
+            .await
+            .expect("live MySQL should accept the single pooled connection");
+        assert_eq!(
+            pool.size(),
+            1,
+            "the repro needs exactly one pooled connection"
+        );
+        let explorer = MySqlExplorer::from_pool(pool);
+
+        // One long-running statement owns the only pooled connection. `join!`
+        // keeps it concurrent with Stop without borrowing a 'static future.
+        let long_request = QueryRequest {
+            sql: "SELECT SLEEP(3)".to_owned(),
+            row_limit: 1,
+        };
+        let long_query = explorer.execute_query(FIXTURE_DB, &long_request);
+        let stop_and_browse = async {
+            let connection_id = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(id) = explorer.last_query_connection_id() {
+                        return id;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the running query must capture its server connection id");
+
+            let outcome = cancel_mysql_query(&config, connection_id)
+                .await
+                .expect("KILL QUERY should reach the server");
+            assert_eq!(outcome, MysqlCancelOutcome::Killed);
+
+            // No yield or delay: the browse waits for the one connection and
+            // must not inherit a kill flag or be killed by a late KILL.
+            let page = explorer
+                .fetch_page(FIXTURE_DB, TABLE, &browse_request())
+                .await;
+            assert!(
+                page.is_ok(),
+                "immediate browse after Stop must not be interrupted: {page:?}"
+            );
+        };
+        let (query_result, ()) = tokio::join!(long_query, stop_and_browse);
+        // The interrupted statement may fail; the browse must not.
+        let _ = query_result;
+
+        // A follow-up browse proves no delayed kill landed on the reused socket.
+        let second = explorer
+            .fetch_page(FIXTURE_DB, TABLE, &browse_request())
+            .await;
+        assert!(
+            second.is_ok(),
+            "reused connection must stay healthy after Stop: {second:?}"
+        );
+    }
+}

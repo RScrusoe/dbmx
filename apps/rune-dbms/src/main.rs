@@ -81,6 +81,8 @@ mod timestamp_controls_host;
 mod timestamp_formatter;
 mod timestamp_host;
 mod toast_host;
+#[cfg(test)]
+mod wide_frame_bench;
 // The adapter exposes typed raw cells/identities for the next clipboard and inspector slices.
 #[allow(dead_code)]
 mod grid;
@@ -5262,6 +5264,13 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             })
             .build(&k)
             .key("export-copy-json");
+        let markdown = Button::new("Copy as Markdown")
+            .variant(ButtonVariant::Neutral)
+            .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                copy_selected_export(state, tx, grid::TypedExportFormat::Markdown, true)
+            })
+            .build(&k)
+            .key("export-copy-markdown");
         let save_csv = Button::new("Export CSV…")
             .variant(ButtonVariant::Neutral)
             .on_press_tx(|state: &mut State, tx: &mut Tx| {
@@ -5276,6 +5285,13 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             })
             .build(&k)
             .key("export-save-json");
+        let save_markdown = Button::new("Export Markdown…")
+            .variant(ButtonVariant::Neutral)
+            .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                save_selected_export(state, tx, grid::TypedExportFormat::Markdown, true)
+            })
+            .build(&k)
+            .key("export-save-markdown");
         let sql_supported = s.route == Route::Browse && s.table.is_some();
         let sql = Button::new("Copy as INSERT SQL")
             .variant(ButtonVariant::Neutral)
@@ -5356,6 +5372,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                         })
                         .child(csv)
                         .child(json)
+                        .child(row().gap(8.0).child(markdown).child(save_markdown))
                         .child(save_csv)
                         .child(save_json)
                         .child(sql)
@@ -5698,6 +5715,7 @@ fn save_selected_export(
             grid::TypedExportFormat::Json => "json",
             grid::TypedExportFormat::JsonLines => "jsonl",
             grid::TypedExportFormat::InsertSql => "sql",
+            grid::TypedExportFormat::Markdown => "md",
         };
         let dialog = FileDialogOptions {
             title: "Export selected rows".into(),
@@ -5755,6 +5773,7 @@ fn save_selected_export(
                 grid::TypedExportFormat::Json => "json",
                 grid::TypedExportFormat::JsonLines => "jsonl",
                 grid::TypedExportFormat::InsertSql => "sql",
+                grid::TypedExportFormat::Markdown => "md",
             };
             let options = FileDialogOptions {
                 title: "Export selected rows".into(),
@@ -12496,6 +12515,30 @@ mod tests {
             "copied csv: {csv:?}"
         );
         assert!(!csv.starts_with("id,event,"));
+    }
+
+    #[test]
+    fn mounted_selected_export_copies_markdown_table() {
+        let clipboard = rune::clipboard::memory();
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let row = state.grid.row_identity_at(1).unwrap().to_owned();
+        state.grid.table_state_mut().select(row);
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(false, 1.0));
+        runtime.use_clipboard(&clipboard);
+        click_element(&mut runtime, "browse-export-open");
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("export-copy-markdown")));
+        click_element(&mut runtime, "export-copy-markdown");
+        settle_worker(&mut runtime);
+        let markdown = clipboard.text().expect("Markdown copied").to_string();
+        assert!(
+            markdown.starts_with("| id | event | state | created_at | payload |\n| --- |"),
+            "copied markdown: {markdown:?}"
+        );
+        assert!(markdown.contains("| 1002 | payment.authorized |"));
     }
 
     #[test]

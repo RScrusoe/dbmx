@@ -65,6 +65,7 @@ pub enum TypedExportFormat {
     Json,
     JsonLines,
     InsertSql,
+    Markdown,
 }
 
 /// Typed bounded-page input. Each cell is a raw value (`None` is SQL NULL),
@@ -208,6 +209,54 @@ pub fn export_typed_page(
             }
             out.push_str(";\n");
             Ok(out)
+        }
+        TypedExportFormat::Markdown => {
+            let mut out = String::new();
+            out.push('|');
+            for &ci in &columns {
+                out.push(' ');
+                write_markdown_cell(&mut out, &page.columns[ci].name);
+                out.push_str(" |");
+            }
+            out.push('\n');
+            out.push('|');
+            for _ in &columns {
+                out.push_str(" --- |");
+            }
+            out.push('\n');
+            for &ri in &rows {
+                out.push('|');
+                for &ci in &columns {
+                    out.push(' ');
+                    match page.rows[ri][ci].as_deref() {
+                        None => out.push_str("NULL"),
+                        Some(value) => write_markdown_cell(&mut out, value),
+                    }
+                    out.push_str(" |");
+                }
+                out.push('\n');
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// GFM table cell escaping: backslash and pipe are escaped, and CR/LF pairs
+/// become a single `<br>` so one row stays on one source line.
+fn write_markdown_cell(out: &mut String, value: &str) {
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("<br>");
+            }
+            '\n' => out.push_str("<br>"),
+            c => out.push(c),
         }
     }
 }
@@ -1305,6 +1354,65 @@ mod tests {
         assert_eq!(
             export_typed_page(&page, &[0], TypedExportFormat::InsertSql, &scoped).unwrap(),
             "INSERT INTO `user``events` (`name`, `note`) VALUES\n('O''Reilly\\\\ok', NULL);\n"
+        );
+    }
+
+    fn markdown_page() -> TypedExportPage {
+        TypedExportPage {
+            table: "t".into(),
+            columns: vec![
+                ExportColumn {
+                    name: "id".into(),
+                    data_type: "BIGINT".into(),
+                    kind: ColumnKind::SignedInteger,
+                    is_primary_key: true,
+                },
+                ExportColumn {
+                    name: "note".into(),
+                    data_type: "TEXT".into(),
+                    kind: ColumnKind::Text,
+                    is_primary_key: false,
+                },
+            ],
+            rows: vec![
+                vec![Some("1".into()), Some("a|b\\c\nx\r\ny".into())],
+                vec![Some("2".into()), None],
+            ],
+            truncated: vec![vec![false, false], vec![false, false]],
+        }
+    }
+
+    #[test]
+    fn markdown_typed_export_matches_golden() {
+        let out = export_typed_page(
+            &markdown_page(),
+            &[0, 1],
+            TypedExportFormat::Markdown,
+            &ExportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "| id | note |\n| --- | --- |\n| 1 | a\\|b\\\\c<br>x<br>y |\n| 2 | NULL |\n"
+        );
+    }
+
+    #[test]
+    fn markdown_export_uses_visible_columns_and_rejects_truncation() {
+        let mut page = markdown_page();
+        let options = ExportOptions {
+            column_scope: Some(vec![1, 0, 1]),
+            include_primary_key: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            export_typed_page(&page, &[0], TypedExportFormat::Markdown, &options).unwrap(),
+            "| note |\n| --- |\n| a\\|b\\\\c<br>x<br>y |\n"
+        );
+        page.truncated[0][1] = true;
+        assert_eq!(
+            export_typed_page(&page, &[0], TypedExportFormat::Markdown, &options),
+            Err(ExportError::TruncatedPreview)
         );
     }
 

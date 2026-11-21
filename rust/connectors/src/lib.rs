@@ -2,6 +2,7 @@
 
 use std::{
     fmt::Write as _,
+    future::Future,
     io::ErrorKind,
     sync::Mutex,
     time::{Duration, Instant},
@@ -18,7 +19,7 @@ use sqlx::{
         MySql, MySqlColumn, MySqlConnectOptions, MySqlConnection, MySqlDatabaseError, MySqlPool,
         MySqlPoolOptions, MySqlRow, MySqlSslMode,
     },
-    pool::PoolConnection,
+    pool::{PoolConnection, PoolConnectionMetadata},
     Column as _, Executor as _, Row, Statement as _, TypeInfo as _,
 };
 use thiserror::Error;
@@ -89,6 +90,11 @@ pub const DEFAULT_QUERY_TIMEOUT_SECS: u32 = 15;
 /// sorts can take far longer than an ordinary bounded page query.
 const EXPLICIT_SORT_QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_POOL_CONNECTIONS: u32 = 4;
+/// An idle connection older than this is pinged once before it is handed out.
+/// Back-to-back queries never pay for a ping; 240s idle reaping stays in place.
+const LIVENESS_PING_IDLE_THRESHOLD: Duration = Duration::from_secs(30);
+const LIVENESS_PING_TIMEOUT: Duration = Duration::from_secs(2);
 // Drops pool connections that sat idle for this long before the MySQL
 // server's own `wait_timeout` kills them from underneath us, so acquiring a
 // connection never races a server-side close. No ping is added to the hot
@@ -362,6 +368,52 @@ fn map_sqlx_error(error: &sqlx::Error, operation: &'static str) -> ConnectorErro
     }
 }
 
+/// Pool counters sampled at the moment an acquire timed out. Kept as a small
+/// value type so the saturation rule is unit-testable without a live server.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PoolStateAtFailure {
+    pub size: u32,
+    pub idle: u32,
+}
+
+fn is_pool_saturated(state: PoolStateAtFailure) -> bool {
+    state.size >= MAX_POOL_CONNECTIONS && state.idle == 0
+}
+
+/// Maps one `sqlx` failure using the owning pool's state at failure time.
+///
+/// A `PoolTimedOut` with every connection checked out and none idle means the
+/// pool is merely saturated: the timeout-class error is returned so callers
+/// keep the healthy pool and skip the fresh-state retry. Any other
+/// `PoolTimedOut` (the pool is below its cap, so a connect is hanging on a
+/// dropped VPN) stays `ConnectionFailed` with today's retry/reconnect path.
+/// Callers without pool state keep the historical mapping verbatim.
+pub fn map_sqlx_error_with_pool_state(
+    error: &sqlx::Error,
+    operation: &'static str,
+    state: Option<PoolStateAtFailure>,
+) -> ConnectorError {
+    if matches!(error, sqlx::Error::PoolTimedOut) && state.is_some_and(is_pool_saturated) {
+        return ConnectorError::OperationTimedOut { operation };
+    }
+    map_sqlx_error(error, operation)
+}
+
+fn map_acquire_error(
+    pool: &MySqlPool,
+    error: &sqlx::Error,
+    operation: &'static str,
+) -> ConnectorError {
+    map_sqlx_error_with_pool_state(
+        error,
+        operation,
+        Some(PoolStateAtFailure {
+            size: pool.size(),
+            idle: u32::try_from(pool.num_idle()).unwrap_or(u32::MAX),
+        }),
+    )
+}
+
 /// Minimal explorer interface, allowing callers to inject a fake in tests.
 #[allow(async_fn_in_trait)]
 pub trait DatabaseExplorer {
@@ -569,6 +621,11 @@ impl MySqlExplorer {
         self.pool.size()
     }
 
+    #[cfg(test)]
+    pub(crate) fn pool_for_test(&self) -> &MySqlPool {
+        &self.pool
+    }
+
     /// Opens a pool using a caller-owned diagnostics recorder. The recorder is
     /// off by default; cloning this shared handle occurs only during pool
     /// construction, never per query.
@@ -580,6 +637,15 @@ impl MySqlExplorer {
     pub async fn connect_with_diagnostics(
         config: &ConnectionConfig,
         diagnostics: std::sync::Arc<DiagnosticsRecorder>,
+    ) -> Result<Self, ConnectorError> {
+        Self::connect_with_liveness_threshold(config, diagnostics, LIVENESS_PING_IDLE_THRESHOLD)
+            .await
+    }
+
+    async fn connect_with_liveness_threshold(
+        config: &ConnectionConfig,
+        diagnostics: std::sync::Arc<DiagnosticsRecorder>,
+        idle_threshold: Duration,
     ) -> Result<Self, ConnectorError> {
         let started = Instant::now();
         let tls_mode = match config.tls_mode {
@@ -622,10 +688,13 @@ impl MySqlExplorer {
         // page by a full handshake. One keeps a connection ready for the page
         // that opens first; the pool grows on demand for concurrent queries.
         let pool_options = MySqlPoolOptions::new()
-            .max_connections(4)
+            .max_connections(MAX_POOL_CONNECTIONS)
             .min_connections(1)
             .acquire_timeout(ACQUIRE_TIMEOUT)
             .test_before_acquire(false)
+            .before_acquire(move |connection, metadata| {
+                before_acquire_liveness_with_threshold(connection, &metadata, idle_threshold)
+            })
             .idle_timeout(Some(POOL_IDLE_TIMEOUT))
             .max_lifetime(Some(POOL_MAX_LIFETIME));
         // Server-side enforcement, not just client policy: every connection a
@@ -784,7 +853,7 @@ impl MySqlExplorer {
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "acquire connection",
             })?
-            .map_err(|error| map_sqlx_error(&error, "acquire connection"))
+            .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))
     }
 
     /// Runs the measured `COUNT(*)` for one already-built count query.
@@ -1131,7 +1200,7 @@ impl MySqlExplorer {
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "acquire connection",
             })?
-            .map_err(|error| map_sqlx_error(&error, "acquire connection"))?;
+            .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
         let connection_acquire_ms = elapsed_ms(acquire_started);
 
         // Capture the exact connection that will run this statement so the
@@ -1328,7 +1397,7 @@ impl MySqlExplorer {
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "acquire connection",
             })?
-            .map_err(|error| map_sqlx_error(&error, "acquire connection"))?;
+            .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
         let connection_acquire_ms = elapsed_ms(acquire_started);
 
         fetch_keyset_page_rows(
@@ -1621,7 +1690,7 @@ impl DatabaseExplorer for MySqlExplorer {
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "acquire connection",
             })?
-            .map_err(|error| map_sqlx_error(&error, "acquire connection"))?;
+            .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
         let connection_acquire_ms = elapsed_ms(acquire_started);
 
         let metadata_started = Instant::now();
@@ -1695,7 +1764,7 @@ impl DatabaseExplorer for MySqlExplorer {
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "acquire connection",
             })?
-            .map_err(|error| map_sqlx_error(&error, "acquire connection"))?;
+            .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
         let connection_acquire_ms = elapsed_ms(acquire_started);
 
         fetch_page_rows(
@@ -1733,7 +1802,7 @@ impl DatabaseExplorer for MySqlExplorer {
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "acquire connection",
             })?
-            .map_err(|error| map_sqlx_error(&error, "acquire connection"))?;
+            .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
         let connection_acquire_ms = elapsed_ms(acquire_started);
 
         fetch_page_rows(
@@ -1771,7 +1840,7 @@ impl DatabaseExplorer for MySqlExplorer {
             .map_err(|_| ConnectorError::OperationTimedOut {
                 operation: "acquire connection",
             })?
-            .map_err(|error| map_sqlx_error(&error, "acquire connection"))?;
+            .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
         let connection_acquire_ms = elapsed_ms(acquire_started);
 
         fetch_export_page_rows(
@@ -2754,6 +2823,62 @@ fn apply_read_only_session<'connection>(
             .execute(connection)
             .await?;
         Ok(())
+    })
+}
+
+/// Whether one pooled connection is old enough at the idle queue to warrant a
+/// liveness ping. Back-to-back acquisitions are always below the threshold.
+#[cfg(test)]
+fn should_liveness_ping(idle_for: Duration) -> bool {
+    idle_for >= LIVENESS_PING_IDLE_THRESHOLD
+}
+
+/// Runs `ping` only for idle-enough connections. Returning `true` keeps the
+/// connection; `false` tells sqlx to replace just that connection. The probe
+/// is injected so the zero-ping hot path is unit-testable without a server.
+async fn liveness_probe<F, Fut>(idle_for: Duration, threshold: Duration, ping: F) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    if idle_for < threshold {
+        return true;
+    }
+    ping().await
+}
+
+/// A ping succeeds only when the query itself succeeded inside the deadline.
+/// A fast SQL error (dead socket) is just as much a failure as a timeout.
+fn ping_succeeded<T>(
+    outcome: &Result<Result<T, sqlx::Error>, tokio::time::error::Elapsed>,
+) -> bool {
+    matches!(outcome, Ok(Ok(_)))
+}
+
+async fn ping_connection(connection: &mut MySqlConnection) -> bool {
+    ping_succeeded(
+        &tokio::time::timeout(
+            LIVENESS_PING_TIMEOUT,
+            sqlx::query("SELECT 1").execute(&mut *connection),
+        )
+        .await,
+    )
+}
+
+/// `before_acquire` hook: ping a stale idle connection under a short timeout.
+/// A failure returns `Ok(false)` so sqlx discards and replaces that one
+/// connection — pool hygiene only, never a profile reconnect.
+fn before_acquire_liveness_with_threshold<'connection>(
+    connection: &'connection mut MySqlConnection,
+    metadata: &PoolConnectionMetadata,
+    threshold: Duration,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<bool, sqlx::Error>> + Send + 'connection>> {
+    let idle_for = metadata.idle_for;
+    Box::pin(async move {
+        Ok(liveness_probe(idle_for, threshold, || async {
+            ping_connection(connection).await
+        })
+        .await)
     })
 }
 
@@ -5858,7 +5983,13 @@ pub const fn domain_component() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
 
     use my_dbms_domain::{
         AccessMode, CellReadRequest, CellUpdateRequest, ConnectionConfig, FilterOperator,
@@ -5873,15 +6004,17 @@ mod tests {
         build_export_query, build_keyset_page_query, build_page_query, build_row_delete_statements,
         cell_cursor_text, decode_hex_cell, foreign_key_target, full_projections, group_index_rows,
         guard_row_delete, guarded_conflict_server, guarded_value_unchanged, hex_cell_literal,
-        keyset_browse_key, mysql_column_kind, preview_cell_update_sql, preview_projections,
-        preview_row_delete_sql, projection_for_column, quote_identifier, render_page_sql,
-        render_statement_preview, require_single_row_affected, single_column_foreign_keys,
-        sql_literal, validate_bound, validate_cell_read_request, validate_cell_update_request,
+        keyset_browse_key, liveness_probe, map_sqlx_error_with_pool_state, mysql_column_kind,
+        ping_succeeded, preview_cell_update_sql, preview_projections, preview_row_delete_sql,
+        projection_for_column, quote_identifier, render_page_sql, render_statement_preview,
+        require_single_row_affected, should_liveness_ping, single_column_foreign_keys, sql_literal,
+        validate_bound, validate_cell_read_request, validate_cell_update_request,
         validate_export_request, validate_page_request, validate_query_request,
         validate_query_statement, validate_row_delete_request, validate_visible_columns,
-        ColumnDescription, ConnectorError, DatabaseExplorer, MySqlExplorer, ALLOWED_EXPORT_ROWS,
-        ALLOWED_PAGE_ROWS, COUNT_QUERY_TIMEOUT, EXACT_COUNT_ROW_LIMIT, MAX_EXPORT_ROWS,
-        MAX_PAGE_ROWS, MAX_QUERY_ROWS, MAX_ROW_DELETE_COUNT,
+        ColumnDescription, ConnectorError, DatabaseExplorer, MySqlExplorer, PoolStateAtFailure,
+        ALLOWED_EXPORT_ROWS, ALLOWED_PAGE_ROWS, COUNT_QUERY_TIMEOUT, EXACT_COUNT_ROW_LIMIT,
+        LIVENESS_PING_IDLE_THRESHOLD, MAX_EXPORT_ROWS, MAX_PAGE_ROWS, MAX_QUERY_ROWS,
+        MAX_ROW_DELETE_COUNT,
     };
 
     fn query_request(sql: &str) -> my_dbms_domain::QueryRequest {
@@ -9017,6 +9150,106 @@ mod tests {
     }
 
     #[test]
+    fn pool_timed_out_saturation_is_a_timeout_not_a_dead_connection() {
+        let saturated = PoolStateAtFailure { size: 4, idle: 0 };
+        assert_eq!(
+            map_sqlx_error_with_pool_state(
+                &sqlx::Error::PoolTimedOut,
+                "acquire connection",
+                Some(saturated)
+            ),
+            ConnectorError::OperationTimedOut {
+                operation: "acquire connection"
+            }
+        );
+        // Below the cap, or with an idle connection available, the connect is
+        // hanging on a dead network path: keep today's connection failure.
+        for state in [
+            PoolStateAtFailure { size: 3, idle: 0 },
+            PoolStateAtFailure { size: 4, idle: 1 },
+        ] {
+            assert_eq!(
+                map_sqlx_error_with_pool_state(
+                    &sqlx::Error::PoolTimedOut,
+                    "acquire connection",
+                    Some(state)
+                ),
+                ConnectorError::ConnectionFailed {
+                    operation: "acquire connection"
+                },
+                "state {state:?}"
+            );
+        }
+        assert_eq!(
+            map_sqlx_error_with_pool_state(&sqlx::Error::PoolTimedOut, "acquire connection", None),
+            ConnectorError::ConnectionFailed {
+                operation: "acquire connection"
+            }
+        );
+        for error in [
+            sqlx::Error::PoolClosed,
+            sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "connection reset",
+            )),
+        ] {
+            assert_eq!(
+                map_sqlx_error_with_pool_state(&error, "acquire connection", Some(saturated)),
+                ConnectorError::ConnectionFailed {
+                    operation: "acquire connection"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn liveness_ping_is_skipped_for_back_to_back_connections() {
+        assert!(!should_liveness_ping(Duration::from_secs(29)));
+        assert!(should_liveness_ping(LIVENESS_PING_IDLE_THRESHOLD));
+        assert!(should_liveness_ping(Duration::from_secs(31)));
+        assert!(ping_succeeded(&Ok(Ok(()))));
+        assert!(!ping_succeeded::<()>(&Ok(Err(sqlx::Error::PoolClosed))));
+    }
+
+    #[tokio::test]
+    async fn liveness_probe_only_pings_stale_idle_connections() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ping = || {
+            let calls = Arc::clone(&calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        };
+        assert!(
+            liveness_probe(
+                Duration::from_millis(1),
+                LIVENESS_PING_IDLE_THRESHOLD,
+                &ping
+            )
+            .await
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "hot path must not ping");
+        assert!(
+            liveness_probe(
+                LIVENESS_PING_IDLE_THRESHOLD,
+                LIVENESS_PING_IDLE_THRESHOLD,
+                &ping
+            )
+            .await
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !liveness_probe(
+                LIVENESS_PING_IDLE_THRESHOLD,
+                LIVENESS_PING_IDLE_THRESHOLD,
+                || async { false }
+            )
+            .await
+        );
+    }
+
+    #[test]
     fn connection_failure_logging_uses_stable_network_categories() {
         assert_eq!(
             super::mysql_connection_failure_kind(&sqlx::Error::Io(std::io::Error::new(
@@ -10730,6 +10963,99 @@ mod tests {
             connect_timeout_secs: None,
             query_timeout_secs: None,
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "live MySQL pool saturation; run via make test-integration"]
+    async fn saturated_pool_keeps_its_connections_and_reports_only_a_timeout() {
+        use super::MAX_POOL_CONNECTIONS;
+
+        let explorer = MySqlExplorer::connect(&live_config())
+            .await
+            .expect("integration database should connect");
+        let mut held = Vec::new();
+        for _ in 0..MAX_POOL_CONNECTIONS {
+            held.push(
+                explorer
+                    .pool_for_test()
+                    .acquire()
+                    .await
+                    .expect("hold every pooled connection"),
+            );
+        }
+        assert_eq!(explorer.open_connection_count(), MAX_POOL_CONNECTIONS);
+        let request = TableBrowseRequest {
+            offset: 0,
+            page_size: super::ALLOWED_PAGE_ROWS[0],
+            sort: None,
+            filters: Vec::new(),
+            default_sort: None,
+        };
+        let error = explorer
+            .fetch_page("mydbms_it", "types_kitchen", &request)
+            .await
+            .expect_err("a fully checked-out pool times out on acquire");
+        assert_eq!(
+            error,
+            ConnectorError::OperationTimedOut {
+                operation: "acquire connection"
+            }
+        );
+        assert_eq!(
+            explorer.open_connection_count(),
+            MAX_POOL_CONNECTIONS,
+            "a saturated but healthy pool must not be rebuilt"
+        );
+        drop(held);
+    }
+
+    #[tokio::test]
+    #[ignore = "live MySQL idle liveness; run via make test-integration"]
+    async fn killed_idle_connection_is_replaced_without_a_query_error() {
+        use sqlx::Connection as _;
+
+        let config = live_config();
+        // Threshold zero forces the real before_acquire ping on every acquire;
+        // production always uses the 30s threshold.
+        let explorer = MySqlExplorer::connect_with_liveness_threshold(
+            &config,
+            Arc::new(super::DiagnosticsRecorder::new()),
+            Duration::ZERO,
+        )
+        .await
+        .expect("integration database should connect");
+        explorer
+            .execute_query(
+                "mydbms_it",
+                &super::QueryRequest {
+                    sql: "SELECT 1".to_owned(),
+                    row_limit: 1,
+                },
+            )
+            .await
+            .expect("warm the pooled connection");
+        let id = explorer
+            .last_query_connection_id()
+            .expect("the warm query captured its server connection id");
+        let options = super::mysql_connect_options(&config);
+        let mut killer = sqlx::mysql::MySqlConnection::connect_with(&options)
+            .await
+            .expect("separate killer connection opens");
+        sqlx::raw_sql(&format!("KILL {id}"))
+            .execute(&mut killer)
+            .await
+            .expect("server kills the idle pooled connection");
+        let page = explorer
+            .execute_query(
+                "mydbms_it",
+                &super::QueryRequest {
+                    sql: "SELECT 1".to_owned(),
+                    row_limit: 1,
+                },
+            )
+            .await
+            .expect("the dead connection is replaced silently by before_acquire");
+        assert_eq!(page.rows.len(), 1);
     }
 
     #[tokio::test]

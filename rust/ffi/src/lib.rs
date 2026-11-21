@@ -7963,6 +7963,23 @@ mod tests {
     }
 
     #[test]
+    fn pooled_acquire_timeout_never_triggers_a_fresh_state_retry() {
+        // A saturated pool maps to OperationTimedOut in the connector; the
+        // engine must keep its healthy cached pool instead of rebuilding it.
+        assert!(!super::is_retryable_browse_error(
+            &ConnectorError::OperationTimedOut {
+                operation: "acquire connection"
+            }
+        ));
+        assert!(matches!(
+            super::map_connector_error(&ConnectorError::OperationTimedOut {
+                operation: "acquire connection"
+            }),
+            ExplorerError::OperationTimedOut
+        ));
+    }
+
+    #[test]
     fn write_invalidation_drops_only_the_written_database_scope() {
         let directory = tempfile::tempdir().expect("temporary state directory");
         let engine = ExplorerEngine::open(
