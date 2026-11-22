@@ -59,6 +59,7 @@ pub enum Action {
     ProfileColumnData,
     OpenSettings,
     OpenDiagnostics,
+    RefreshObjectCatalog,
 }
 
 impl Action {
@@ -95,6 +96,7 @@ impl Action {
             Self::ProfileColumnData => "Profile column data…",
             Self::OpenSettings => "Open Settings",
             Self::OpenDiagnostics => "Open Diagnostics",
+            Self::RefreshObjectCatalog => "Refresh object catalog",
         }
     }
 
@@ -116,6 +118,7 @@ impl Action {
             }
             Self::OpenSettings => "Show application settings",
             Self::OpenDiagnostics => "Inspect SQL, latency, cache, and connection activity",
+            Self::RefreshObjectCatalog => "Refetch this database's object-name catalog",
         }
     }
 
@@ -135,6 +138,7 @@ impl Action {
             Self::ProfileColumnData => "profileColumnData",
             Self::OpenSettings => "openSettings",
             Self::OpenDiagnostics => "openDiagnostics",
+            Self::RefreshObjectCatalog => "refreshObjectCatalog",
         }
     }
 }
@@ -223,16 +227,116 @@ impl Item {
     }
 }
 
+/// F5: where an object-name result should go. Tables use the existing palette
+/// table destination; source-bearing objects need the F4 read-only viewer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObjectTarget {
+    Table {
+        database: Database,
+        name: String,
+    },
+    Source {
+        kind: String,
+        schema: String,
+        name: String,
+        owner_table: Option<String>,
+        qualified_name: String,
+    },
+}
+
+/// One searchable object result plus its destination intent. `Item.search_text`
+/// carries the kind and owner so the existing palette filter finds objects by
+/// name without any new palette chrome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectPaletteItem {
+    pub item: Item,
+    pub target: ObjectTarget,
+}
+
+/// Builds bounded, in-memory-searchable palette rows from one object catalog.
+/// Does not fetch, cache or persist anything.
+#[must_use]
+pub fn object_catalog_items(
+    profile_id: &str,
+    database_name: &str,
+    objects: &[my_dbms_ffi::object_search::ObjectRecord],
+) -> Vec<ObjectPaletteItem> {
+    objects
+        .iter()
+        .map(|object| {
+            let search_text = match object.kind.as_str() {
+                "TRIGGER" => format!(
+                    "{} {} {} {}",
+                    object.kind,
+                    object.name,
+                    object.owner_table.as_deref().unwrap_or(""),
+                    object.qualified_name
+                ),
+                _ => format!("{} {} {}", object.kind, object.name, object.qualified_name),
+            };
+            let target = if object.kind == "TABLE" {
+                ObjectTarget::Table {
+                    database: Database {
+                        profile_id: profile_id.to_owned(),
+                        name: database_name.to_owned(),
+                    },
+                    name: object.name.clone(),
+                }
+            } else {
+                ObjectTarget::Source {
+                    kind: object.kind.clone(),
+                    schema: object.schema.clone(),
+                    name: object.name.clone(),
+                    owner_table: object.owner_table.clone(),
+                    qualified_name: object.qualified_name.clone(),
+                }
+            };
+            let item = Item {
+                id: format!("obj:{}:{}", object.kind, object.qualified_name),
+                title: object.name.clone(),
+                subtitle: Some(format!(
+                    "{}{}",
+                    object.kind,
+                    object
+                        .owner_table
+                        .as_ref()
+                        .map(|owner| format!(" · {owner}"))
+                        .unwrap_or_default()
+                )),
+                destination: Destination::Table(Table {
+                    database: Database {
+                        profile_id: profile_id.to_owned(),
+                        name: database_name.to_owned(),
+                    },
+                    name: object.name.clone(),
+                }),
+                recency_rank: None,
+                frequency: None,
+                search_text: Some(search_text),
+            };
+            ObjectPaletteItem { item, target }
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Layer {
     Default,
     Connections,
-    BrowseDatabases { profile_id: String },
-    BrowseTables { database: Database },
+    BrowseDatabases {
+        profile_id: String,
+    },
+    BrowseTables {
+        database: Database,
+    },
     RecentTables,
     Databases,
-    Tables { database: Database },
+    Tables {
+        database: Database,
+    },
     Actions,
+    /// F5: current-database object-name catalog, entered with `obj:`.
+    Objects,
 }
 
 impl Layer {
@@ -246,6 +350,7 @@ impl Layer {
             Self::Databases => "Databases".into(),
             Self::Tables { .. } => "Tables".into(),
             Self::Actions => "Actions".into(),
+            Self::Objects => "Objects".into(),
         }
     }
 }
@@ -264,7 +369,8 @@ impl Query {
             | Layer::BrowseTables { .. }
             | Layer::Tables { .. }
             | Layer::RecentTables
-            | Layer::Actions => Self {
+            | Layer::Actions
+            | Layer::Objects => Self {
                 layer: current.clone(),
                 text: raw.into(),
             },
@@ -287,6 +393,19 @@ impl Query {
                     return Self {
                         layer: Layer::Connections,
                         text: raw[prefix.len()..].into(),
+                    };
+                }
+                if lower.starts_with("obj:") {
+                    let rest = &raw[4..];
+                    if matches!(current, Layer::Objects) || !rest.is_empty() {
+                        return Self {
+                            layer: Layer::Objects,
+                            text: rest.into(),
+                        };
+                    }
+                    return Self {
+                        layer: Layer::Default,
+                        text: String::new(),
                     };
                 }
                 if lower.starts_with("db:") {
@@ -316,6 +435,7 @@ impl Query {
             Layer::Connections
             | Layer::Databases
             | Layer::Actions
+            | Layer::Objects
             | Layer::Tables { .. }
             | Layer::RecentTables => Some(Layer::Default),
             Layer::BrowseDatabases { .. } => Some(Layer::Connections),
@@ -558,6 +678,47 @@ fn localized_standard_cmp(a: &str, b: &str) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use my_dbms_ffi::object_search::ObjectRecord;
+
+    #[test]
+    fn object_catalog_items_search_by_kind_name_and_owner_and_preserve_targets() {
+        let objects = vec![
+            ObjectRecord {
+                kind: "TABLE".into(),
+                schema: "tenant".into(),
+                name: "events".into(),
+                owner_table: None,
+                qualified_name: "`tenant`.`events`".into(),
+            },
+            ObjectRecord {
+                kind: "TRIGGER".into(),
+                schema: "tenant".into(),
+                name: "trg_audit".into(),
+                owner_table: Some("events".into()),
+                qualified_name: "`tenant`.`trg_audit`".into(),
+            },
+        ];
+        let rows = object_catalog_items("p", "tenant", &objects);
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(rows[0].target, ObjectTarget::Table { .. }));
+        assert!(matches!(rows[1].target, ObjectTarget::Source { .. }));
+        assert_eq!(rows[0].item.title, "events");
+        assert!(rows[1]
+            .item
+            .search_text
+            .as_deref()
+            .is_some_and(|text| text.contains("TRIGGER")
+                && text.contains("trg_audit")
+                && text.contains("events")));
+
+        let ranked = Model::default().rank(
+            &rows.iter().map(|row| row.item.clone()).collect::<Vec<_>>(),
+            "trg",
+        );
+        assert_eq!(ranked.items.len(), 1);
+        assert_eq!(ranked.items[0].title, "trg_audit");
+    }
+
     fn item(title: &str, rank: Option<i64>, freq: Option<i64>) -> Item {
         Item {
             id: title.into(),
@@ -569,6 +730,42 @@ mod tests {
             search_text: None,
         }
     }
+    #[test]
+    fn object_prefix_enters_and_exits_the_objects_layer() {
+        assert_eq!(
+            Query::parse("obj:trg", &Layer::Default),
+            Query {
+                layer: Layer::Objects,
+                text: "trg".into()
+            }
+        );
+        assert_eq!(
+            Query::parse("OBJ:view", &Layer::Default).layer,
+            Layer::Objects
+        );
+        assert_eq!(
+            Query::parse("", &Layer::Objects),
+            Query {
+                layer: Layer::Objects,
+                text: String::new()
+            }
+        );
+        // Bare prefix is the kill switch: it never enters an empty layer.
+        assert_eq!(
+            Query::parse("obj:", &Layer::Default),
+            Query {
+                layer: Layer::Default,
+                text: String::new()
+            }
+        );
+        assert_eq!(Query::exit(&Layer::Objects), Some(Layer::Default));
+        assert_eq!(Layer::Objects.label(), "Objects");
+        assert_eq!(
+            Item::action(Action::RefreshObjectCatalog).destination,
+            Destination::Action(Action::RefreshObjectCatalog)
+        );
+    }
+
     #[test]
     fn prefixes_and_back_navigation_match_swift() {
         assert_eq!(

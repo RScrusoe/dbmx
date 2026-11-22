@@ -1,6 +1,9 @@
 //! Rune application adapters for the existing navigation palette and evidence pad.
 use super::*;
-use command_palette::{Action, Database, Destination, Item, Layer, Model, Profile, Query, Table};
+use crate::overview::schema_diagnostics;
+use command_palette::{
+    Action, Database, Destination, Item, Layer, Model, ObjectTarget, Profile, Query, Table,
+};
 use command_palette_view::{CommandPaletteHost, CommandPaletteViewState};
 use scratchpad::{
     InvestigationScratchpad, ScratchpadEntry, ScratchpadEntryId, ScratchpadRowLocation,
@@ -736,6 +739,19 @@ fn candidates(state: &State) -> Vec<Item> {
             }
         }
         Layer::Actions => items.extend(action_candidates()),
+        Layer::Objects => {
+            items.push(Item::action(Action::RefreshObjectCatalog));
+            if let (Some(profile), Some(database)) = (&state.profile, &state.database) {
+                if let Some(catalog) = schema_diagnostics::object_catalog::cached(profile, database)
+                {
+                    items.extend(
+                        command_palette::object_catalog_items(profile, database, &catalog.objects)
+                            .into_iter()
+                            .map(|row| row.item),
+                    );
+                }
+            }
+        }
     }
     items
 }
@@ -847,6 +863,227 @@ fn load_table_catalog(state: &mut State, database: Database, refresh: bool) {
     });
 }
 
+/// Loads the bounded current-database object catalog on first use or explicit
+/// refresh. Generation, layer and (profile, database) fence every late result.
+fn load_object_catalog(state: &mut State, refresh: bool) {
+    let (Some(profile), Some(database)) = (state.profile.clone(), state.database.clone()) else {
+        state.palette_error = Some("Object catalog needs a connection and database.".into());
+        return;
+    };
+    // An explicit refresh must drop the process-lifetime snapshot; a first use
+    // keeps the cached copy and never rewrites it implicitly.
+    if refresh {
+        schema_diagnostics::object_catalog::invalidate();
+    }
+    if !refresh && schema_diagnostics::object_catalog::cached(&profile, &database).is_some() {
+        rerank(state);
+        return;
+    }
+    let Some(engine) = state.engine.clone() else {
+        state.palette_error = Some("Object catalog unavailable: engine is not ready.".into());
+        return;
+    };
+    let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+        state.palette_error = Some("Object catalog unavailable: app handle is missing.".into());
+        return;
+    };
+    let generation = next_generation(&mut state.palette_generation);
+    state.palette_loading = true;
+    state.palette_error = None;
+    let identity = (profile.clone(), database.clone());
+    std::thread::spawn(move || {
+        let result = engine.object_catalog(profile, database);
+        handle.update(move |state, _| {
+            if !state.palette_open
+                || state.palette_generation != generation
+                || !matches!(state.palette_layer, Layer::Objects)
+            {
+                return;
+            }
+            let current = match (&state.profile, &state.database) {
+                (Some(profile), Some(database)) => (profile.clone(), database.clone()),
+                _ => return,
+            };
+            if current != identity {
+                return;
+            }
+            state.palette_loading = false;
+            match result {
+                Ok(catalog) => {
+                    if catalog.unsupported {
+                        state.palette_error =
+                            Some("Object search is unsupported for this connection.".into());
+                    } else {
+                        schema_diagnostics::object_catalog::store(
+                            &identity.0,
+                            &identity.1,
+                            catalog,
+                        );
+                        state.palette_error = None;
+                    }
+                }
+                Err(error) => {
+                    state.palette_error = Some(format!(
+                        "Object catalog could not be read: {}",
+                        crate::overview::cross_tenant_compare::compare_error_message(&error)
+                    ));
+                }
+            }
+            rerank(state);
+        });
+    });
+}
+
+/// Object rows carry a placeholder `Destination::Table`, so the target is
+/// recovered from the bounded catalog instead of trusting that destination.
+fn object_target_for_item(state: &State, item: &Item) -> Option<ObjectTarget> {
+    if !item.id.starts_with("obj:") {
+        return None;
+    }
+    let profile = state.profile.as_deref()?;
+    let database = state.database.as_deref()?;
+    let catalog = schema_diagnostics::object_catalog::cached(profile, database)?;
+    command_palette::object_catalog_items(profile, database, &catalog.objects)
+        .into_iter()
+        .find(|row| row.item.id == item.id)
+        .map(|row| row.target)
+}
+
+fn select_table_destination(state: &mut State, table: Table, keep_open: bool) {
+    if state.profile.as_deref() == Some(table.database.profile_id.as_str())
+        && state.database.as_deref() == Some(table.database.name.as_str())
+    {
+        let already_retained =
+            state.table.as_deref() == Some(table.name.as_str()) && state.has_page;
+        if !already_retained {
+            choose_table(state, table.name, false);
+        }
+    } else {
+        open_table_destination(state, table);
+    }
+    if !keep_open {
+        state.palette_dismiss();
+    }
+}
+
+fn select_object_target(state: &mut State, target: ObjectTarget, keep_open: bool) {
+    match target {
+        ObjectTarget::Table { database, name } => {
+            select_table_destination(state, Table { database, name }, keep_open);
+            return;
+        }
+        ObjectTarget::Source {
+            kind,
+            schema,
+            name,
+            owner_table,
+            qualified_name,
+        } => {
+            if kind == "TRIGGER" {
+                let Some(table) = owner_table.filter(|table| !table.is_empty()) else {
+                    state.status = "Unavailable: this trigger has no owner table.".into();
+                    if !keep_open {
+                        state.palette_dismiss();
+                    }
+                    return;
+                };
+                let (Some(profile), Some(database)) =
+                    (state.profile.clone(), state.database.clone())
+                else {
+                    state.status = "Unavailable: select a connection and database first.".into();
+                    if !keep_open {
+                        state.palette_dismiss();
+                    }
+                    return;
+                };
+                let intent = schema_diagnostics::TriggerIntent::from_user_action();
+                schema_diagnostics::request_triggers_for_target(
+                    state, intent, profile, database, table,
+                );
+            } else {
+                open_object_source(state, kind, schema, name, qualified_name);
+            }
+        }
+    }
+    if !keep_open {
+        state.palette_dismiss();
+    }
+}
+
+/// Opens the F-119 read-only viewer for a named object. Only views have a
+/// definition reachable through the existing engine entry point; the bounded
+/// name catalog carries no body for routines or events.
+fn open_object_source(
+    state: &mut State,
+    kind: String,
+    schema: String,
+    name: String,
+    qualified_name: String,
+) {
+    let (Some(profile), Some(database)) = (state.profile.clone(), state.database.clone()) else {
+        state.status = "Unavailable: select a connection and database first.".into();
+        return;
+    };
+    let identity = (profile.clone(), database.clone());
+    let fetch_definition = kind == "VIEW";
+    let generation = {
+        let source = &mut state.overview.object_source;
+        source.identity = Some(identity.clone());
+        source.kind = kind;
+        source.schema = schema;
+        source.name = name.clone();
+        source.qualified_name = qualified_name;
+        source.source = None;
+        source.error = None;
+        source.loading = false;
+        next_generation(&mut source.generation)
+    };
+    state.route = Route::Overview;
+    if !fetch_definition {
+        return;
+    }
+    let Some(engine) = state.engine.clone() else {
+        state.overview.object_source.error =
+            Some("Definition unavailable — the engine is not ready.".into());
+        return;
+    };
+    let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+        state.overview.object_source.error =
+            Some("Definition unavailable — app handle is missing.".into());
+        return;
+    };
+    state.overview.object_source.loading = true;
+    std::thread::spawn(move || {
+        let result = engine.create_table_sql(profile, database, name);
+        handle.update(move |state, _| complete_object_source(state, identity, generation, result));
+    });
+}
+
+fn complete_object_source(
+    state: &mut State,
+    identity: (String, String),
+    generation: u64,
+    result: Result<String, my_dbms_ffi::ExplorerError>,
+) {
+    let source = &mut state.overview.object_source;
+    if source.generation != generation || source.identity.as_ref() != Some(&identity) {
+        return;
+    }
+    source.loading = false;
+    match result {
+        Ok(sql) => {
+            source.source = Some(sql);
+            source.error = None;
+        }
+        Err(error) => {
+            source.error = Some(format!(
+                "Definition could not be read: {}",
+                crate::overview::cross_tenant_compare::compare_error_message(&error)
+            ));
+        }
+    }
+}
+
 impl CommandPaletteHost for State {
     fn palette_view_state(&self) -> &CommandPaletteViewState {
         &self.palette_ui
@@ -882,8 +1119,15 @@ impl CommandPaletteHost for State {
         {
             load_table_catalog(self, database, false);
         }
+        if matches!(self.palette_layer, Layer::Objects) {
+            load_object_catalog(self, false);
+        }
     }
     fn palette_select(&mut self, item: Item, keep_open: bool) {
+        if let Some(target) = object_target_for_item(self, &item) {
+            select_object_target(self, target, keep_open);
+            return;
+        }
         match item.destination {
             Destination::Connection(profile) => {
                 switch_layer(
@@ -922,23 +1166,7 @@ impl CommandPaletteHost for State {
                 }
             },
             Destination::Table(table) | Destination::RecentDestination { table, .. } => {
-                if self.profile.as_deref() == Some(table.database.profile_id.as_str())
-                    && self.database.as_deref() == Some(table.database.name.as_str())
-                {
-                    let already_retained =
-                        self.table.as_deref() == Some(table.name.as_str()) && self.has_page;
-                    if !already_retained {
-                        choose_table(self, table.name, false);
-                    }
-                    if !keep_open {
-                        self.palette_dismiss();
-                    }
-                } else {
-                    open_table_destination(self, table);
-                    if !keep_open {
-                        self.palette_dismiss();
-                    }
-                }
+                select_table_destination(self, table, keep_open)
             }
             Destination::Action(action) => match action {
                 Action::BrowseTable => {
@@ -1045,6 +1273,7 @@ impl CommandPaletteHost for State {
                         open_diagnostics(self);
                     }
                 }
+                Action::RefreshObjectCatalog => load_object_catalog(self, true),
             },
             Destination::Tab { context_id, .. } => {
                 tabs_host::select(self, &context_id);
@@ -1094,6 +1323,7 @@ impl CommandPaletteHost for State {
             Layer::BrowseTables { database } | Layer::Tables { database } => {
                 load_table_catalog(self, database, true)
             }
+            Layer::Objects => load_object_catalog(self, true),
             _ => {}
         }
     }
@@ -1441,6 +1671,98 @@ pub(super) fn capture_inspector_cell(state: &mut State, row: usize, column: usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    use my_dbms_ffi::object_search::{ObjectCatalog, ObjectRecord};
+
+    fn object_record(kind: &str, name: &str, owner: Option<&str>) -> ObjectRecord {
+        ObjectRecord {
+            kind: kind.into(),
+            schema: "tenant".into(),
+            name: name.into(),
+            owner_table: owner.map(str::to_owned),
+            qualified_name: format!("`tenant`.`{name}`"),
+        }
+    }
+
+    fn find_object_item(state: &State, title: &str) -> Item {
+        candidates(state)
+            .into_iter()
+            .find(|item| item.title == title)
+            .unwrap()
+    }
+
+    #[test]
+    fn object_catalog_palette_lists_and_dispatches_every_target_kind() {
+        schema_diagnostics::object_catalog::invalidate();
+        let mut state = State::default();
+        state.profile = Some("obj-wiring-profile".into());
+        state.database = Some("tenant".into());
+        state.table = Some("events".into());
+        state.has_page = true;
+        state.palette_layer = Layer::Objects;
+        state.palette_open = true;
+        schema_diagnostics::object_catalog::store(
+            "obj-wiring-profile",
+            "tenant",
+            ObjectCatalog {
+                objects: vec![
+                    object_record("TABLE", "events", None),
+                    object_record("TRIGGER", "trg_audit", Some("events")),
+                    object_record("ROUTINE", "calculate_tax", None),
+                ],
+                ..ObjectCatalog::default()
+            },
+        );
+
+        let items = candidates(&state);
+        assert_eq!(items.len(), 4, "explicit refresh plus three objects");
+        assert!(items.iter().any(|item| {
+            matches!(
+                item.destination,
+                Destination::Action(Action::RefreshObjectCatalog)
+            )
+        }));
+        assert!(items.iter().any(|item| item.title == "events"));
+
+        // A table result uses the existing retained-page path.
+        let item = find_object_item(&state, "events");
+        CommandPaletteHost::palette_select(&mut state, item, false);
+        assert_eq!(state.table.as_deref(), Some("events"));
+        assert!(
+            !state.palette_open,
+            "selection dismisses an unpinned palette"
+        );
+
+        // A trigger routes to the F-119 read-only viewer, ignoring the
+        // placeholder Destination::Table carried by the catalog row.
+        state.palette_open = true;
+        state.palette_layer = Layer::Objects;
+        let item = find_object_item(&state, "trg_audit");
+        CommandPaletteHost::palette_select(&mut state, item, false);
+        assert_eq!(state.route, Route::Overview);
+        assert_eq!(
+            state.overview.triggers.identity,
+            Some((
+                "obj-wiring-profile".into(),
+                "tenant".into(),
+                "events".into()
+            ))
+        );
+
+        // Other source objects open the read-only object-source viewer.
+        state.palette_open = true;
+        state.palette_layer = Layer::Objects;
+        let item = find_object_item(&state, "calculate_tax");
+        CommandPaletteHost::palette_select(&mut state, item, false);
+        assert_eq!(state.route, Route::Overview);
+        assert_eq!(state.overview.object_source.kind, "ROUTINE");
+        assert_eq!(state.overview.object_source.name, "calculate_tax");
+        assert_eq!(state.overview.object_source.source, None);
+        assert_eq!(
+            state.overview.object_source.identity,
+            Some(("obj-wiring-profile".into(), "tenant".into()))
+        );
+        schema_diagnostics::object_catalog::invalidate();
+    }
 
     #[test]
     fn palette_catalog_success_clears_stale_browse_error_and_restores_connection_health() {

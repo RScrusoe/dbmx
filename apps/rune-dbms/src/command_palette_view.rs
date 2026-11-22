@@ -465,6 +465,7 @@ fn empty_message(layer: &Layer) -> String {
             format!("No tables match {}", database.name)
         }
         Layer::Actions => "No matching action".into(),
+        Layer::Objects => "No objects match".into(),
     }
 }
 
@@ -480,6 +481,7 @@ fn layer_hint(layer: &Layer) -> String {
         Layer::Databases => "Search databases — Enter opens its tables".into(),
         Layer::Tables { database } => format!("Tables in {}", database.name),
         Layer::Actions => "Run an action".into(),
+        Layer::Objects => "Search objects — Enter opens the result".into(),
     }
 }
 

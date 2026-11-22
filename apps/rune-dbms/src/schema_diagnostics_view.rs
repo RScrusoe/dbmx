@@ -308,6 +308,114 @@ pub(crate) fn triggers_view(state: &TriggerState, k: &rune_kit::Kit) -> El {
     body.child(list)
 }
 
+// -- F5/F-120: read-only viewer for a named object's definition --------------
+
+/// In-memory presentation state for one explicitly opened object. No durable
+/// state, no execution path, and zero height until an object is selected.
+#[derive(Default)]
+pub(crate) struct ObjectSourceState {
+    pub identity: Option<(String, String)>,
+    pub kind: String,
+    pub schema: String,
+    pub name: String,
+    pub qualified_name: String,
+    pub source: Option<String>,
+    pub error: Option<String>,
+    pub loading: bool,
+    pub generation: u64,
+}
+
+pub(crate) fn invalidate_object_source(state: &mut ObjectSourceState) {
+    state.identity = None;
+    state.kind.clear();
+    state.schema.clear();
+    state.name.clear();
+    state.qualified_name.clear();
+    state.source = None;
+    state.error = None;
+    state.loading = false;
+}
+
+pub(crate) fn object_source_view(state: &ObjectSourceState, k: &rune_kit::Kit) -> El {
+    if state.identity.is_none() {
+        return el().key("object-source-empty").h(0.0);
+    }
+    let mut body = col()
+        .key("object-source-view")
+        .w_full()
+        .gap(8.0)
+        .padding(14.0)
+        .radius(8.0)
+        .fill(k.c.layer_02)
+        .child(
+            col()
+                .w_full()
+                .gap(3.0)
+                .child(
+                    text(format!("{} · {}", state.kind, state.name))
+                        .font(TextStyle::new(17.0, 650.0))
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(format!(
+                        "{} · read-only · never executed",
+                        state.qualified_name
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap_anywhere(),
+                ),
+        );
+    if state.loading {
+        return body.child(
+            text("Reading definition…")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    }
+    if let Some(error) = &state.error {
+        return body.child(
+            text(error)
+                .font(k.ty.small)
+                .color(k.c.danger.fg)
+                .w_full()
+                .wrap_anywhere()
+                .key("object-source-error-banner"),
+        );
+    }
+    let Some(source) = &state.source else {
+        return body.child(
+            text("The bounded object-name catalog carries names only; no definition is available for this object kind.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap_anywhere()
+                .key("object-source-empty-body"),
+        );
+    };
+    body = body.child(
+        text(source)
+            .font(k.ty.mono)
+            .color(k.c.text_base)
+            .w_full()
+            .wrap_anywhere()
+            .max_h(320.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .key("object-source-text"),
+    );
+    let copy = source.clone();
+    body.child(
+        Button::new("Copy definition")
+            .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                tx.copy(copy.clone());
+            })
+            .build(k)
+            .key("object-source-copy"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +500,57 @@ mod tests {
         assert!(!unavailable_texts
             .iter()
             .any(|text| text.contains("could not be read in time")));
+    }
+
+    fn render_object(state: ObjectSourceState) -> Vec<String> {
+        fn test_view(state: &ObjectSourceState, _: &mut Cx<ObjectSourceState>) -> El {
+            object_source_view(state, &Kit::neutral(true))
+        }
+        let mut runtime =
+            rune::Runtime::new(state, test_view, (900.0, 620.0), rune::Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime
+            .elements()
+            .iter()
+            .filter_map(|element| element.text.as_deref().map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn unopened_object_source_has_no_geometry_and_no_text() {
+        assert!(render_object(ObjectSourceState::default()).is_empty());
+    }
+
+    #[test]
+    fn named_object_shows_only_metadata_when_the_catalog_carried_no_body() {
+        let texts = render_object(ObjectSourceState {
+            identity: Some(("p".into(), "tenant".into())),
+            kind: "ROUTINE".into(),
+            name: "calculate_tax".into(),
+            qualified_name: "`tenant`.`calculate_tax`".into(),
+            ..ObjectSourceState::default()
+        });
+        assert!(texts
+            .iter()
+            .any(|text| text.contains("ROUTINE · calculate_tax")));
+        assert!(texts.iter().any(|text| text.contains("names only")));
+        assert!(!texts.iter().any(|text| text.contains("Copy definition")));
+    }
+
+    #[test]
+    fn fetched_view_definition_is_shown_read_only() {
+        let texts = render_object(ObjectSourceState {
+            identity: Some(("p".into(), "tenant".into())),
+            kind: "VIEW".into(),
+            name: "active_users".into(),
+            qualified_name: "`tenant`.`active_users`".into(),
+            source: Some("CREATE VIEW active_users AS SELECT id FROM users".into()),
+            ..ObjectSourceState::default()
+        });
+        assert!(texts
+            .iter()
+            .any(|text| text.contains("CREATE VIEW active_users")));
+        assert!(texts.iter().any(|text| text.contains("Copy definition")));
+        assert!(!texts.iter().any(|text| text.contains("names only")));
     }
 }

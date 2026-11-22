@@ -49,6 +49,7 @@ pub mod cross_tenant_compare;
 pub mod data_quality;
 mod explain;
 mod foreign_key_queries;
+pub mod object_search;
 mod preferences;
 mod profile_explorer;
 mod query_continuation;

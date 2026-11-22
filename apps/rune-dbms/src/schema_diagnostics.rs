@@ -12,6 +12,56 @@ use std::sync::{
     Arc,
 };
 
+/// F5 process-lifetime object-name catalog cache. Never written to disk, never
+/// keyed by anything but the active (profile, database) pair, and only filled by
+/// an explicit palette load/refresh.
+pub(crate) mod object_catalog {
+    use my_dbms_ffi::object_search::ObjectCatalog;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    type Key = (String, String);
+
+    #[derive(Default)]
+    struct Cache {
+        entries: HashMap<Key, ObjectCatalog>,
+        context: Option<Key>,
+    }
+
+    fn cache() -> &'static Mutex<Cache> {
+        static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(Cache::default()))
+    }
+
+    /// Returns a snapshot only when it belongs to the current context. A
+    /// profile/database change drops stale entries so nothing can bleed across
+    /// tenants; a first use returns `None` and is the only implicit load point.
+    pub(crate) fn cached(profile: &str, database: &str) -> Option<ObjectCatalog> {
+        let key = (profile.to_owned(), database.to_owned());
+        let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
+        if cache.context.as_ref() != Some(&key) {
+            cache.entries.clear();
+            cache.context = Some(key.clone());
+        }
+        cache.entries.get(&key).cloned()
+    }
+
+    /// Installs a catalog after an explicit load or refresh.
+    pub(crate) fn store(profile: &str, database: &str, catalog: ObjectCatalog) {
+        let key = (profile.to_owned(), database.to_owned());
+        let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
+        cache.context = Some(key.clone());
+        cache.entries.insert(key, catalog);
+    }
+
+    /// Explicit refresh: drops every process-lifetime entry.
+    pub(crate) fn invalidate() {
+        let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
+        cache.entries.clear();
+        cache.context = None;
+    }
+}
+
 const SCAN_UNAVAILABLE: &str =
     "Schema scan is unavailable — the engine is not ready. Reconnect, then retry.";
 const TRIGGERS_UNAVAILABLE: &str =
@@ -303,6 +353,40 @@ mod tests {
             explanation: "Two indexes cover the same columns.".into(),
             suggested_sql: None,
         }
+    }
+
+    #[test]
+    fn object_catalog_loads_once_refreshes_explicitly_and_never_bleeds_contexts() {
+        object_catalog::invalidate();
+        assert!(object_catalog::cached("p", "d").is_none());
+        object_catalog::store(
+            "p",
+            "d",
+            my_dbms_ffi::object_search::ObjectCatalog {
+                rows_examined: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            object_catalog::cached("p", "d").map(|catalog| catalog.rows_examined),
+            Some(1),
+            "first use loads once, later use reads the cached snapshot"
+        );
+        assert!(
+            object_catalog::cached("p", "other").is_none(),
+            "a database change drops the old snapshot"
+        );
+        object_catalog::store(
+            "p",
+            "other",
+            my_dbms_ffi::object_search::ObjectCatalog {
+                rows_examined: 2,
+                ..Default::default()
+            },
+        );
+        object_catalog::invalidate();
+        assert!(object_catalog::cached("p", "other").is_none());
+        object_catalog::invalidate();
     }
 
     #[test]
