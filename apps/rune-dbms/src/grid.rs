@@ -351,8 +351,15 @@ impl GridState {
         self.pending_cell_activation = None;
         self.header_menu = None;
         self.cell_menu = None;
-        self.find_query.clear();
-        self.find_matches.clear();
+        // A refresh of the same table keeps the user's find query and rebuilds
+        // the lens over the new rows. A table/tab switch or a schema change
+        // still clears it — those are different row sets and column meanings.
+        if !new_table && !schema_changed {
+            self.find_matches = self.visible_find_matches();
+        } else {
+            self.find_query.clear();
+            self.find_matches.clear();
+        }
         self.find_current = 0;
         self.refresh_find_indexes();
         if let Some((name, direction)) = prepared.effective_sort {
@@ -2680,6 +2687,37 @@ mod tests {
                 "visible row {visible} differs from the derived mapping"
             );
         }
+    }
+
+    #[test]
+    fn same_table_refresh_keeps_find_and_rebuilds_the_lens() {
+        let mut grid = GridState::default();
+        let key = "profile/db/table";
+        grid.install_page(
+            prepare_page(
+                key,
+                &text_page(&[Some("first row"), Some("other")], &[], 0),
+                None,
+            )
+            .unwrap(),
+        );
+        grid.set_find_query("first".into());
+        assert_eq!(grid.find_count(), 1);
+        assert_eq!(grid.visible_row_count(), 1);
+
+        // A fresh page of the same table moves the match to a different row.
+        let refreshed = text_page(&[Some("other"), Some("first row again")], &[], 0);
+        grid.install_page(prepare_page(key, &refreshed, None).unwrap());
+        assert_eq!(grid.find_query(), "first", "refresh must not silence find");
+        assert_eq!(grid.find_count(), 1);
+        assert_eq!(grid.visible_row_count(), 1);
+        assert!(grid.find_hit(1, 0), "hit follows the new page rows");
+        assert!(!grid.find_hit(0, 0));
+
+        // A different table is a genuinely different row set: find is cleared.
+        grid.install_page(prepare_page("profile/db/other", &refreshed, None).unwrap());
+        assert!(grid.find_query().is_empty());
+        assert_eq!(grid.find_count(), 0);
     }
 
     #[test]

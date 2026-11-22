@@ -1,11 +1,16 @@
 //! Mounts typed grid cell intents onto the existing Browse and SQL workspaces.
 use super::*;
 use crate::cell_editor::{CellEditorController, CellReadResult};
-use crate::grid::cell_menu::{CellMenuIntent as Intent, CellTarget, CellValue, RelatedTable};
+use crate::grid::cell_menu::{
+    set_sql_result_menu, CellMenuIntent as Intent, CellTarget, CellValue, RelatedTable,
+};
 use crate::grid::GridStateAccess;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_READ_ID: AtomicU64 = AtomicU64::new(1);
+
+const SQL_MISSING_PRIMARY_KEY_MESSAGE: &str =
+    "This query must select the table's primary-key columns before a row can be captured.";
 
 #[cfg(test)]
 thread_local! {
@@ -82,6 +87,7 @@ fn canonical(value: &CellValue) -> cell_filter_actions::CanonicalCellValue {
 /// schema tier. This is the seam `GridStateAccess::related_table_for` delegates
 /// to; the default grid behavior stays unchanged for every other host.
 pub(super) fn related_table_for(state: &State, target: &CellTarget) -> Option<RelatedTable> {
+    set_sql_result_menu(state.route == Route::Sql);
     if state.route == Route::Sql
         || !matches!(target.value, CellValue::Complete(_) | CellValue::Truncated)
     {
@@ -417,10 +423,7 @@ fn perform(
                     .query_grid
                     .cell_is_truncated(target.source_row, *index)
             }) {
-                state.error = Some(
-                    "Scratchpad capture needs complete primary-key values; rerun this query first."
-                        .into(),
-                );
+                state.error = Some(SQL_MISSING_PRIMARY_KEY_MESSAGE.into());
                 return;
             }
             let row_values = (0..columns.len())
@@ -436,7 +439,7 @@ fn perform(
                 state.error = Some("SQL result source context is no longer present.".into());
                 return;
             };
-            let entry = scratchpad::ScratchpadEntry::capture(
+            let entry = scratchpad::ScratchpadEntry::capture_sql_result(
                 state.table.clone().unwrap_or_else(|| "SQL result".into()),
                 target.column_name.clone(),
                 raw.as_deref(),
@@ -827,6 +830,55 @@ mod tests {
         assert!(related_table_for(&state, &target).is_none());
         state.route = Route::Sql;
         assert!(related_table_for(&state, &target).is_none());
+    }
+
+    #[test]
+    fn sql_route_host_omits_unusable_actions_and_reports_missing_pk_columns() {
+        assert_eq!(
+            SQL_MISSING_PRIMARY_KEY_MESSAGE,
+            "This query must select the table's primary-key columns before a row can be captured."
+        );
+        let mut state = fixture();
+        state.route = Route::Sql;
+        let target = menu_target(&state.grid, 0, 0);
+        assert!(related_table_for(&state, &target).is_none());
+        let actions = crate::grid::cell_menu::actions_for_target_with_related(&target, None);
+        set_sql_result_menu(false);
+        assert!(!actions
+            .iter()
+            .any(|action| matches!(action, Intent::Filter(_))));
+        assert!(!actions.contains(&Intent::OpenRelatedRow));
+        assert!(actions.contains(&Intent::CopyFilterClause));
+
+        perform(
+            &mut state,
+            &target,
+            Intent::Filter(FilterOperator::Equal),
+            canonical(&target.value),
+            &mut Tx::default(),
+        );
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Browse filters cannot be applied to SQL result cells.")
+        );
+
+        let no_key = crate::grid::cell_menu::CellTarget {
+            table_key: "query:p:d:1".into(),
+            schema_generation: 1,
+            source_row: 0,
+            schema_column: 1,
+            column_identity: "column".into(),
+            column_name: "note".into(),
+            data_type: "TEXT".into(),
+            value: CellValue::Complete("value".into()),
+        };
+        state.error = None;
+        crate::grid::cell_menu::set_sql_result_menu(true);
+        let sql_actions = crate::grid::cell_menu::actions_for_target_with_related(&no_key, None);
+        crate::grid::cell_menu::set_sql_result_menu(false);
+        assert!(!sql_actions
+            .iter()
+            .any(|action| matches!(action, Intent::Filter(_))));
     }
 
     #[test]

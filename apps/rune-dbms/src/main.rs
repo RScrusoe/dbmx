@@ -469,6 +469,9 @@ struct State {
     complete_table_export_ui: complete_table_export_dispatch::UiState,
     row_count: row_count_host::HostState,
     browse_refresh: browse_refresh_host::HostState,
+    /// True while the page request was started by the auto-refresh poll, so its
+    /// failure can raise a supplementary toast without touching inline status.
+    auto_refresh_pending: bool,
     table_sidebar: table_sidebar_host::HostState,
     sidebar_bypass_target: Option<(String, String, String)>,
     table_sidebar_highlight: Option<String>,
@@ -1104,6 +1107,23 @@ fn toast_export_failed(state: &mut State) {
     state.toasts.push(
         "Export failed",
         Some(EXPORT_WRITE_FAILURE_MESSAGE.to_owned()),
+        browse_refresh_host::monotonic_now(),
+    );
+}
+
+/// Supplementary copy-done feedback. The inline footer status remains the
+/// source of truth; toasts are the short-lived bounded notification layer.
+fn toast_copy_done(state: &mut State, title: &'static str) {
+    state
+        .toasts
+        .push(title, None, browse_refresh_host::monotonic_now());
+}
+
+/// Background auto-refresh failed while a retained page stayed installed.
+fn toast_refresh_failed(state: &mut State) {
+    state.toasts.push(
+        "Refresh failed",
+        Some("The retained table data was not changed.".to_owned()),
         browse_refresh_host::monotonic_now(),
     );
 }
@@ -2912,6 +2932,7 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                     }
                 });
                 s.loading = false;
+                s.auto_refresh_pending = false;
                 s.browse.filter_loading = false;
                 s.table_load_started_at = None;
                 s.table_load_elapsed_secs = 0;
@@ -2944,6 +2965,10 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                 }
                 s.error = Some(e);
                 s.loading = false;
+                if s.auto_refresh_pending {
+                    toast_refresh_failed(s);
+                }
+                s.auto_refresh_pending = false;
                 s.browse.filter_loading = false;
                 s.table_load_started_at = None;
                 s.table_load_elapsed_secs = 0;
@@ -3273,6 +3298,7 @@ fn copy_grid_selection(s: &mut State, tx: &mut Tx) {
             }
             s.status = "Selected rows copied".into();
             s.error = None;
+            toast_copy_done(s, "Rows copied");
         }
         Err(grid::ExportError::EmptySelection) => {
             s.error = Some("Select one or more rows to copy".into());
@@ -3512,6 +3538,26 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
+    // TablePlus-style page navigation; only the table route, never behind a
+    // modal or while typing.
+    if s.route == Route::Browse
+        && !modal_open
+        && !typing_in_text_input
+        && s.table.is_some()
+        && ((event.mods.cmd && matches!(event.key, rune::Key::Right)) || event.is_command('→'))
+    {
+        next_page(s);
+        return true;
+    }
+    if s.route == Route::Browse
+        && !modal_open
+        && !typing_in_text_input
+        && s.table.is_some()
+        && ((event.mods.cmd && matches!(event.key, rune::Key::Left)) || event.is_command('←'))
+    {
+        previous_page(s);
+        return true;
+    }
     for index in 1..=8usize {
         if event.is_command(char::from(b'0' + index as u8)) && !modal_open {
             if let Some(id) = s
@@ -3584,6 +3630,10 @@ fn escape_state(state: &State, focused: Option<&str>) -> escape_routing::State {
 fn route_escape(state: &mut State, focused: Option<&str>) -> bool {
     use escape_routing::Action;
 
+    // A presented alert owns Escape; no layer beneath it may consume the key.
+    if state.diagnostics.confirmation.is_some() {
+        return false;
+    }
     if state.overview.data_quality.open {
         overview::data_quality::close(state);
         return true;
@@ -5614,6 +5664,7 @@ fn finish_current_view_sql_copy(
             state.status = CURRENT_VIEW_SQL_COPY_TITLE.into();
             state.status_detail = Some(CURRENT_VIEW_SQL_COPY_DETAIL.into());
             state.export_open = false;
+            toast_copy_done(state, "SQL copied");
         }
         Err(message) => set_current_view_sql_error(state, from_export, message),
     }
@@ -6337,6 +6388,14 @@ fn copy_inspector_field(s: &mut State, row: usize, column: usize, tx: &mut Tx) {
         "SQL NULL copied"
     }
     .into();
+    toast_copy_done(
+        s,
+        if value.is_some() {
+            "Field copied"
+        } else {
+            "NULL copied"
+        },
+    );
 }
 
 fn copy_inspector_row(s: &mut State, row: usize, tx: &mut Tx) {
@@ -6502,6 +6561,7 @@ fn shell_poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if auto_refresh && state.route == Route::Browse && state.has_page && !state.loading {
         request_table_page(state, true, None);
+        state.auto_refresh_pending = true;
     }
 
     let monotonic = browse_refresh_host::monotonic_now();
@@ -9734,6 +9794,60 @@ mod tests {
         state.dispatch_explain(request);
         assert!(!state.query_model.controller.explain_running());
         assert!(state.query_model.controller.explain_error().is_some());
+    }
+
+    #[test]
+    fn alert_owns_escape_before_global_comparison_and_quality_overlays() {
+        let mut state = State::default();
+        state.diagnostics.confirmation = Some(diagnostics_host::Confirmation::Start);
+        state.overview.data_quality.open = true;
+        state.compare_open = true;
+        assert!(!route_escape(&mut state, None));
+        assert!(state.overview.data_quality.open);
+        assert!(state.compare_open);
+    }
+
+    #[test]
+    fn copy_and_background_refresh_toasts_are_supplementary() {
+        let mut state = State::default();
+        toast_copy_done(&mut state, "Rows copied");
+        toast_refresh_failed(&mut state);
+        assert_eq!(state.toasts.records.len(), 2);
+        assert_eq!(state.toasts.records[0].title, "Rows copied");
+        assert_eq!(state.toasts.records[1].title, "Refresh failed");
+        assert!(state.toasts.records[1].description.is_some());
+    }
+
+    #[test]
+    fn cmd_arrow_page_shortcuts_are_browse_only_and_modal_safe() {
+        let mut state = State::default();
+        state.route = Route::Browse;
+        state.table = Some("events".into());
+        let mut tx = Tx::default();
+        let next = rune::KeyEvent {
+            key: Key::Right,
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        };
+        let previous = rune::KeyEvent {
+            key: Key::Left,
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        };
+        assert!(copy_shortcut(&mut state, &next, &mut tx));
+        let advanced = state.browse.offset;
+        assert!(advanced > 0);
+        assert!(copy_shortcut(&mut state, &previous, &mut tx));
+        assert!(state.browse.offset < advanced);
+
+        state.palette_open = true;
+        let before = state.browse.offset;
+        assert!(!copy_shortcut(&mut state, &next, &mut tx));
+        assert_eq!(state.browse.offset, before);
     }
 
     #[test]

@@ -17,6 +17,13 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// 0 = System, 1 = Light, 2 = Dark.
 static ACTIVE_THEME_MODE: AtomicU8 = AtomicU8::new(0);
 
+/// Test-only serialization for writes to the process-wide mode. In test builds
+/// every setter call takes this lock — including hosts outside this module —
+/// so a test's write→assert window cannot be clobbered by a parallel test.
+/// Release builds keep the lock-free atomic accessor unchanged.
+#[cfg(test)]
+pub(crate) static THEME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn theme_mode_code(mode: ThemeMode) -> u8 {
     match mode {
         ThemeMode::System => 0,
@@ -25,9 +32,15 @@ fn theme_mode_code(mode: ThemeMode) -> u8 {
     }
 }
 
+fn store_active_theme_mode(mode: ThemeMode) {
+    ACTIVE_THEME_MODE.store(theme_mode_code(mode), Ordering::Release);
+}
+
 /// Keep the render-time accessor in sync with the persisted preference.
 pub fn set_active_theme_mode(mode: ThemeMode) {
-    ACTIVE_THEME_MODE.store(theme_mode_code(mode), Ordering::Release);
+    #[cfg(test)]
+    let _guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    store_active_theme_mode(mode);
 }
 
 pub fn active_theme_mode() -> ThemeMode {
@@ -396,27 +409,24 @@ mod tests {
         }
     }
 
-    #[cfg(test)]
-    static THEME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn active_theme_mode_accessor_defaults_to_system_and_tracks_updates() {
-        let _guard = THEME_TEST_LOCK.lock().unwrap();
-        set_active_theme_mode(ThemeMode::System);
+        let _guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        store_active_theme_mode(ThemeMode::System);
         assert_eq!(active_theme_mode(), ThemeMode::System);
-        set_active_theme_mode(ThemeMode::Dark);
+        store_active_theme_mode(ThemeMode::Dark);
         assert_eq!(active_theme_mode(), ThemeMode::Dark);
-        set_active_theme_mode(ThemeMode::Light);
+        store_active_theme_mode(ThemeMode::Light);
         assert_eq!(active_theme_mode(), ThemeMode::Light);
-        set_active_theme_mode(ThemeMode::System);
+        store_active_theme_mode(ThemeMode::System);
         assert_eq!(active_theme_mode(), ThemeMode::System);
     }
 
     #[test]
     fn active_theme_mode_is_process_wide_across_threads() {
-        let _guard = THEME_TEST_LOCK.lock().unwrap();
-        set_active_theme_mode(ThemeMode::System);
-        std::thread::spawn(|| set_active_theme_mode(ThemeMode::Dark))
+        let _guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        store_active_theme_mode(ThemeMode::System);
+        std::thread::spawn(|| store_active_theme_mode(ThemeMode::Dark))
             .join()
             .unwrap();
         assert_eq!(active_theme_mode(), ThemeMode::Dark);
@@ -426,7 +436,7 @@ mod tests {
         })
         .join()
         .unwrap();
-        set_active_theme_mode(ThemeMode::System);
+        store_active_theme_mode(ThemeMode::System);
     }
 
     #[test]

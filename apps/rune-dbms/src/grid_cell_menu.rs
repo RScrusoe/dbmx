@@ -7,6 +7,18 @@
 use super::{is_timestamp_type, GridState};
 use crate::filter_editor::{available_operators, FilterOperator};
 use my_dbms_ffi::TableColumnRecord;
+use std::cell::Cell;
+
+thread_local! {
+    /// Set by the host's FK seam, which the grid calls on every cell-menu
+    /// build. It carries the active route to this menu builder without changing
+    /// the grid's generic API.
+    static SQL_RESULT_MENU: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn set_sql_result_menu(is_sql_result: bool) {
+    SQL_RESULT_MENU.with(|flag| flag.set(is_sql_result));
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CellValue {
@@ -140,35 +152,38 @@ pub(super) fn actions_for_target(target: &CellTarget) -> Vec<CellMenuIntent> {
 /// cell carries (or can resolve) a complete value. NULL cells fall back to the
 /// existing menu; truncated previews are included because the host resolves the
 /// full value before any action runs.
-pub(super) fn actions_for_target_with_related(
+pub(crate) fn actions_for_target_with_related(
     target: &CellTarget,
     related: Option<&RelatedTable>,
 ) -> Vec<CellMenuIntent> {
     let mut actions = vec![CellMenuIntent::Open];
-    if related.is_some() && !matches!(target.value, CellValue::Null) {
+    let sql_result = SQL_RESULT_MENU.with(Cell::get);
+    if !sql_result && related.is_some() && !matches!(target.value, CellValue::Null) {
         actions.push(CellMenuIntent::OpenRelatedRow);
     }
-    match target.value {
-        CellValue::Null => {
-            actions.push(CellMenuIntent::Filter(FilterOperator::IsNull));
-            actions.push(CellMenuIntent::Filter(FilterOperator::IsNotNull));
-        }
-        CellValue::Complete(_) | CellValue::Truncated => {
-            let column = TableColumnRecord {
-                name: target.column_name.clone(),
-                data_type: target.data_type.clone(),
-                nullable: true,
-                column_key: String::new(),
-                is_auto_increment: false,
-            };
-            actions.extend(
-                available_operators(Some(&column))
-                    .into_iter()
-                    .filter(|operator| {
-                        operator.requires_value() && !operator.requires_second_value()
-                    })
-                    .map(CellMenuIntent::Filter),
-            );
+    if !sql_result {
+        match target.value {
+            CellValue::Null => {
+                actions.push(CellMenuIntent::Filter(FilterOperator::IsNull));
+                actions.push(CellMenuIntent::Filter(FilterOperator::IsNotNull));
+            }
+            CellValue::Complete(_) | CellValue::Truncated => {
+                let column = TableColumnRecord {
+                    name: target.column_name.clone(),
+                    data_type: target.data_type.clone(),
+                    nullable: true,
+                    column_key: String::new(),
+                    is_auto_increment: false,
+                };
+                actions.extend(
+                    available_operators(Some(&column))
+                        .into_iter()
+                        .filter(|operator| {
+                            operator.requires_value() && !operator.requires_second_value()
+                        })
+                        .map(CellMenuIntent::Filter),
+                );
+            }
         }
     }
     actions.extend([
@@ -243,6 +258,51 @@ mod tests {
         target.value = CellValue::Truncated;
         assert!(actions_for_target_with_related(&target, Some(&related()))
             .contains(&CellMenuIntent::OpenRelatedRow));
+        set_sql_result_menu(true);
+        let sql_actions = actions_for_target_with_related(&target, Some(&related()));
+        set_sql_result_menu(false);
+        assert!(!sql_actions.contains(&CellMenuIntent::OpenRelatedRow));
+        assert!(!sql_actions
+            .iter()
+            .any(|action| matches!(action, CellMenuIntent::Filter(_))));
+        assert!(sql_actions.contains(&CellMenuIntent::CopyFilterClause));
+    }
+
+    #[test]
+    fn sql_result_menu_omits_guaranteed_failures_and_keeps_the_filter_handoff() {
+        for value in [
+            CellValue::Null,
+            CellValue::Complete("42".into()),
+            CellValue::Truncated,
+        ] {
+            let target = CellTarget {
+                table_key: "query:p:d:1".into(),
+                schema_generation: 1,
+                source_row: 0,
+                schema_column: 0,
+                column_identity: "column".into(),
+                column_name: "customer_id".into(),
+                data_type: "BIGINT".into(),
+                value: value.clone(),
+            };
+            set_sql_result_menu(true);
+            let sql = actions_for_target_with_related(&target, Some(&related()));
+            set_sql_result_menu(false);
+            assert!(
+                !sql.iter()
+                    .any(|action| matches!(action, CellMenuIntent::Filter(_))),
+                "SQL results have no browse filters to apply"
+            );
+            assert!(!sql.contains(&CellMenuIntent::OpenRelatedRow));
+            assert!(sql.contains(&CellMenuIntent::CopyFilterClause));
+            let browse = actions_for_target_with_related(&target, Some(&related()));
+            assert!(browse
+                .iter()
+                .any(|action| matches!(action, CellMenuIntent::Filter(_))));
+            if !matches!(value, CellValue::Null) {
+                assert!(browse.contains(&CellMenuIntent::OpenRelatedRow));
+            }
+        }
     }
 
     #[test]

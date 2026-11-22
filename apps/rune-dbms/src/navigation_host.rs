@@ -1424,6 +1424,16 @@ impl ScratchpadHost for State {
     }
     fn scratchpad_navigate(&mut self, entry: ScratchpadEntry) {
         self.pending_scratchpad_return = None;
+        if entry.sql_result_source {
+            self.status = match entry.primary_key_clause() {
+                Some(clause) => format!(
+                    "This capture came from SQL results, not a table. Copy its primary-key clause to find the row: {clause}"
+                ),
+                None => "This SQL result capture has no primary-key columns; there is no table to open."
+                    .to_owned(),
+            };
+            return;
+        }
         let target_tab = self.tabs.as_ref().and_then(|tabs| {
             tabs.tabs()
                 .iter()
@@ -2266,6 +2276,61 @@ mod tests {
         assert_eq!(state.database.as_deref(), Some("fixture_database"));
         assert!(state.pending_scratchpad_return.is_some());
         assert!(!state.has_page);
+    }
+
+    #[test]
+    fn mounted_sql_result_scratchpad_click_keeps_the_active_tab_context() {
+        use rune::{Env, Runtime};
+        use rune_kit::Kit;
+
+        let mut state = State::default();
+        super::super::fixture_null_scratchpad_scene(&mut state);
+        tabs_host::initialize(&mut state, None);
+        state.profile = Some("fixture-profile".into());
+        state.database = Some("fixture_database".into());
+        state.table = Some("fixture_events".into());
+        tabs_host::navigation_changed(&mut state);
+        let identity_before = tabs_host::active_tab_id(&state);
+        let entry = ScratchpadEntry::capture_sql_result(
+            "SQL result",
+            "note",
+            Some("captured"),
+            "fixture-profile",
+            "fixture_database",
+            &[(0, "id".into())],
+            &[Some("3".into()), Some("captured".into())],
+        );
+        let entry_key = format!("scratchpad-entry-{:?}", entry.id);
+        state.scratchpad.add(entry);
+        state.scratchpad_ui.selected_entry_id = None;
+
+        let mut runtime = Runtime::new(
+            state,
+            |host, cx| {
+                let mut overlays = Vec::new();
+                crate::scratchpad_view::view(host, cx, &Kit::neutral(true), &mut overlays)
+            },
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let item = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(entry_key.as_str()))
+            .expect("SQL result scratchpad entry is mounted");
+        let (x, y) = (item.rect[0] + 20.0, item.rect[1] + item.rect[3] / 2.0);
+        runtime.pointer_down(x, y);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 120.0);
+
+        assert_eq!(tabs_host::active_tab_id(&runtime.state), identity_before);
+        assert_eq!(runtime.state.profile.as_deref(), Some("fixture-profile"));
+        assert_eq!(runtime.state.database.as_deref(), Some("fixture_database"));
+        assert_eq!(runtime.state.table.as_deref(), Some("fixture_events"));
+        assert!(runtime.state.status.contains("`id` = '3'"));
+        assert!(runtime.state.pending_scratchpad_return.is_none());
     }
 
     #[test]

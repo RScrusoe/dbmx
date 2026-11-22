@@ -48,6 +48,11 @@ pub struct ScratchpadEntry {
     /// Unix epoch milliseconds, captured at creation.
     pub captured_at_millis: u128,
     pub provenance: ScratchpadProvenance,
+    /// Ad-hoc SQL result capture: there is no table to navigate back to, so
+    /// the panel must never switch tables for this entry.
+    pub sql_result_source: bool,
+    /// Pre-rendered equality clause so `copy_value` can return a borrowed str.
+    pk_clause: Option<String>,
 }
 
 impl ScratchpadEntry {
@@ -90,11 +95,66 @@ impl ScratchpadEntry {
                 database_name: database_name.into(),
                 primary_key_values,
             },
+            sql_result_source: false,
+            pk_clause: None,
         }
+    }
+
+    /// Captures a SQL result cell. The synthetic table label is display-only:
+    /// `sql_result_source` marks the entry non-navigable, and Copy yields the
+    /// primary-key equality clause needed to find the row in a real table.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_sql_result(
+        table_name: impl Into<String>,
+        column_name: impl Into<String>,
+        raw_value: Option<&str>,
+        profile_id: impl Into<String>,
+        database_name: impl Into<String>,
+        primary_key_columns: &[(usize, String)],
+        row_values: &[Option<String>],
+    ) -> Self {
+        let mut entry = Self::capture(
+            table_name,
+            column_name,
+            raw_value,
+            profile_id,
+            database_name,
+            primary_key_columns,
+            row_values,
+        );
+        entry.sql_result_source = true;
+        entry.pk_clause = entry.primary_key_clause();
+        entry
+    }
+
+    /// Copyable primary-key equality clause for a SQL result capture.
+    pub fn primary_key_clause(&self) -> Option<String> {
+        if self.provenance.primary_key_values.is_empty() {
+            return None;
+        }
+        Some(
+            self.provenance
+                .primary_key_values
+                .iter()
+                .map(|key| {
+                    format!(
+                        "`{}` = '{}'",
+                        key.column.replace('`', "``"),
+                        key.value.replace('\\', "\\\\").replace('\'', "''")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" AND "),
+        )
     }
 
     /// Raw copy representation; SQL NULL copies exactly `NULL`.
     pub fn copy_value(&self) -> &str {
+        if self.sql_result_source {
+            // The panel only holds a `&str`; render the clause eagerly in the
+            // entry itself so its existing Copy button stays honest.
+            return self.pk_clause.as_deref().unwrap_or(&self.value);
+        }
         if self.is_null_value {
             "NULL"
         } else {
@@ -203,6 +263,51 @@ mod tests {
             &[(0, "tenant_id".into()), (1, "event_id".into())],
             &[Some("t-1".into()), Some("42".into()), Some(value.into())],
         )
+    }
+
+    #[test]
+    fn sql_result_capture_is_marked_and_copies_the_primary_key_clause() {
+        let sql = ScratchpadEntry::capture_sql_result(
+            "SQL result",
+            "status",
+            Some("paid"),
+            "profile-1",
+            "tenant-a",
+            &[(0, "tenant_id".into()), (1, "event_id".into())],
+            &[Some("t-1".into()), Some("42".into()), Some("paid".into())],
+        );
+        assert!(sql.sql_result_source);
+        assert!(!entry("paid").sql_result_source);
+        assert_eq!(
+            sql.copy_value(),
+            "`tenant_id` = 't-1' AND `event_id` = '42'"
+        );
+        assert_eq!(entry("paid").copy_value(), "paid");
+        let no_key = ScratchpadEntry::capture_sql_result(
+            "SQL result",
+            "status",
+            Some("paid"),
+            "profile-1",
+            "tenant-a",
+            &[],
+            &[],
+        );
+        assert_eq!(no_key.copy_value(), "paid");
+        assert!(no_key.primary_key_clause().is_none());
+    }
+
+    #[test]
+    fn primary_key_clause_escapes_identifiers_and_quotes() {
+        let sql = ScratchpadEntry::capture_sql_result(
+            "SQL result",
+            "name",
+            Some("x"),
+            "p",
+            "d",
+            &[(0, "we`ird".into())],
+            &[Some("O'Brien\\x".into())],
+        );
+        assert_eq!(sql.copy_value(), "`we``ird` = 'O''Brien\\\\x'");
     }
 
     #[test]

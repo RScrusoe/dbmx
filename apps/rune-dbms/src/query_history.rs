@@ -15,6 +15,13 @@ use std::time::Duration;
 
 /// Maximum retained completed runs per profile/database key.
 pub const HISTORY_CAPACITY: usize = 200;
+/// Hard cap on one stored SQL statement, including the truncation marker.
+pub const MAX_SQL_BYTES_PER_ENTRY: usize = 64 * 1024;
+/// Hard cap on SQL bytes retained across every context.
+pub const MAX_TOTAL_SQL_BYTES: usize = 4 * 1024 * 1024;
+/// Hard cap on retained (profile, database) contexts.
+pub const MAX_HISTORY_KEYS: usize = 64;
+const TRUNCATION_MARKER: &str = "… [truncated]";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryStatus {
@@ -76,6 +83,26 @@ pub fn preview_sql(sql: &str, max_chars: usize) -> String {
     }
     let prefix: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
     format!("{prefix}…")
+}
+
+/// Caps one statement on a character boundary so copy still returns exactly the
+/// stored bytes and no partial scalar is produced.
+fn bounded_sql(sql: &str) -> Arc<str> {
+    if sql.len() <= MAX_SQL_BYTES_PER_ENTRY {
+        return Arc::from(sql);
+    }
+    let keep = MAX_SQL_BYTES_PER_ENTRY.saturating_sub(TRUNCATION_MARKER.len());
+    let mut text = String::with_capacity(MAX_SQL_BYTES_PER_ENTRY);
+    let mut used = 0usize;
+    for character in sql.chars() {
+        if used + character.len_utf8() > keep {
+            break;
+        }
+        text.push(character);
+        used += character.len_utf8();
+    }
+    text.push_str(TRUNCATION_MARKER);
+    Arc::from(text)
 }
 
 /// A user-authored saved SQL snippet, mirrored from the persistence record.
@@ -143,24 +170,92 @@ struct HistoryKey {
     database: String,
 }
 
-/// Bounded process-memory ring, one deque per (profile, database) pair.
+/// Bounded process-memory ring, one deque per (profile, database) pair. Byte
+/// totals and an LRU key order keep both long statements and many tenant
+/// contexts from growing without bound.
 #[derive(Default)]
 pub struct QueryHistory {
     by_key: HashMap<HistoryKey, VecDeque<HistoryEntry>>,
+    key_lru: VecDeque<HistoryKey>,
+    total_bytes: usize,
 }
 
 impl QueryHistory {
-    /// Append a run as the newest entry and evict the oldest beyond the cap.
-    pub fn record(&mut self, entry: HistoryEntry) {
+    /// Append a run as the newest entry. Count, per-entry SQL bytes, total SQL
+    /// bytes and context count are all bounded; eviction drops the oldest run
+    /// of the least recently written context first.
+    pub fn record(&mut self, mut entry: HistoryEntry) {
         let key = HistoryKey {
             profile_id: entry.profile_id.clone(),
             database: entry.database.clone(),
         };
-        let runs = self.by_key.entry(key).or_default();
-        runs.push_front(entry);
-        while runs.len() > HISTORY_CAPACITY {
-            runs.pop_back();
+        entry.sql = bounded_sql(&entry.sql);
+        let bytes = entry.sql.len();
+
+        self.key_lru.retain(|candidate| candidate != &key);
+        self.key_lru.push_front(key.clone());
+        while self.by_key.len() >= MAX_HISTORY_KEYS && !self.by_key.contains_key(&key) {
+            self.evict_oldest_context();
         }
+
+        let runs = self.by_key.entry(key.clone()).or_default();
+        runs.push_front(entry);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.evict_until_bounded(&key);
+    }
+
+    fn evict_until_bounded(&mut self, newest: &HistoryKey) {
+        loop {
+            let too_many_runs = self
+                .by_key
+                .values()
+                .any(|runs| runs.len() > HISTORY_CAPACITY);
+            let too_many_bytes = self.total_bytes > MAX_TOTAL_SQL_BYTES;
+            if !too_many_runs && !too_many_bytes {
+                return;
+            }
+            let victim = self
+                .key_lru
+                .iter()
+                .rev()
+                .find(|key| {
+                    *key != newest && self.by_key.get(*key).is_some_and(|runs| !runs.is_empty())
+                })
+                .cloned()
+                .or_else(|| {
+                    self.key_lru
+                        .iter()
+                        .rev()
+                        .find(|key| self.by_key.get(*key).is_some_and(|runs| !runs.is_empty()))
+                        .cloned()
+                });
+            let Some(victim) = victim else {
+                return;
+            };
+            if let Some(runs) = self.by_key.get_mut(&victim) {
+                if let Some(removed) = runs.pop_back() {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.sql.len());
+                }
+            }
+        }
+    }
+
+    fn evict_oldest_context(&mut self) {
+        let Some(victim) = self
+            .key_lru
+            .iter()
+            .rev()
+            .find(|key| self.by_key.contains_key(*key))
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(runs) = self.by_key.remove(&victim) {
+            for entry in runs {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.sql.len());
+            }
+        }
+        self.key_lru.retain(|key| key != &victim);
     }
 
     /// Newest-first view of the runs for one connection context.
@@ -249,6 +344,74 @@ mod tests {
             oldest.sql.as_ref(),
             "SELECT 5",
             "the five oldest runs were evicted"
+        );
+    }
+
+    #[test]
+    fn per_entry_sql_is_byte_capped_and_copy_returns_exact_stored_bytes() {
+        let plain = "SELECT  'a' \nFROM t;  ";
+        let mut history = QueryHistory::default();
+        history.record(entry(plain, "p", "db", 1));
+        let stored = history.recent("p", "db").next().expect("entry");
+        assert_eq!(
+            stored.copy_text(),
+            plain,
+            "copy stays byte-exact under the cap"
+        );
+
+        let oversized = format!("SELECT '{}'", "é".repeat(MAX_SQL_BYTES_PER_ENTRY));
+        history.record(entry(&oversized, "p", "db", 2));
+        let capped = history.recent("p", "db").next().expect("entry");
+        assert!(capped.sql.len() <= MAX_SQL_BYTES_PER_ENTRY);
+        assert!(capped.sql.ends_with(TRUNCATION_MARKER));
+        assert_eq!(
+            capped.copy_text(),
+            capped.sql.as_ref(),
+            "copy returns exactly what was stored, never a re-derived string"
+        );
+        assert!(capped.sql.is_char_boundary(capped.sql.len()));
+    }
+
+    #[test]
+    fn total_byte_budget_evicts_oldest_entries_before_the_count_cap() {
+        let mut history = QueryHistory::default();
+        let statement = "x".repeat(MAX_SQL_BYTES_PER_ENTRY - TRUNCATION_MARKER.len());
+        let needed = MAX_TOTAL_SQL_BYTES / statement.len() + 2;
+        for seq in 0..needed {
+            history.record(entry(
+                &format!("{statement}{seq:04}"),
+                "p",
+                "db",
+                seq as u64,
+            ));
+        }
+        assert!(history.total_bytes <= MAX_TOTAL_SQL_BYTES);
+        assert!(history.len_for("p", "db") < HISTORY_CAPACITY);
+        let newest = history.recent("p", "db").next().expect("newest");
+        assert!(newest.sql.contains(&format!("{:04}", needed - 1)));
+        let oldest = history.recent("p", "db").last().expect("oldest");
+        assert!(
+            !oldest.sql.contains("0000"),
+            "the oldest runs were byte-evicted"
+        );
+    }
+
+    #[test]
+    fn context_count_is_bounded_and_drops_the_least_recently_written_key() {
+        let mut history = QueryHistory::default();
+        for index in 0..(MAX_HISTORY_KEYS + 5) {
+            history.record(entry(
+                &format!("SELECT {index}"),
+                &format!("p{index}"),
+                "db",
+                index as u64,
+            ));
+        }
+        assert_eq!(history.by_key.len(), MAX_HISTORY_KEYS);
+        assert_eq!(history.len_for("p0", "db"), 0);
+        assert_eq!(
+            history.len_for(&format!("p{}", MAX_HISTORY_KEYS + 4), "db"),
+            1
         );
     }
 

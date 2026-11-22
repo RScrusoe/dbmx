@@ -85,6 +85,8 @@ fn display_key(key: &str) -> String {
         "space" => "Space".into(),
         "up" => "↑".into(),
         "down" => "↓".into(),
+        "right" => "→".into(),
+        "left" => "←".into(),
         "-" => "−".into(),
         single if single.len() == 1 && single.as_bytes()[0].is_ascii_alphabetic() => {
             (single.as_bytes()[0] as char)
@@ -277,6 +279,22 @@ pub static CATALOG: &[Keybind] = &[
         detail: "Focus the grid find field.",
         source: "main.rs",
         probe: "is_command('f')",
+    },
+    Keybind {
+        action: "Next page",
+        chords: &[Chord::cmd("right")],
+        route: Route::TableBrowse,
+        detail: "Load the next page of the open table.",
+        source: "main.rs",
+        probe: "Key::Right",
+    },
+    Keybind {
+        action: "Previous page",
+        chords: &[Chord::cmd("left")],
+        route: Route::TableBrowse,
+        detail: "Load the previous page of the open table.",
+        source: "main.rs",
+        probe: "Key::Left",
     },
     Keybind {
         action: "Back / forward through table history",

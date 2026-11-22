@@ -282,6 +282,7 @@ pub(super) fn restore_active(state: &mut State, request_page: bool) {
         return;
     };
     let previous_profile = state.profile.clone();
+    let previous_overview_identity = super::overview::overview_identity(state);
     super::invalidate_query_context(state);
     if let Some(runtime) = state.query_tab_runtime.remove(&tab.id) {
         runtime.apply_query_context(state);
@@ -304,6 +305,14 @@ pub(super) fn restore_active(state: &mut State, request_page: bool) {
     );
     state.database = tab.identity.database.clone();
     state.table = tab.identity.table.clone();
+    // Compare and data-quality overlays are mounted globally, so a result
+    // already displayed under the previous tab would otherwise survive the
+    // switch. Clear only these overlays; the main overview stays untouched.
+    if super::overview::overview_identity(state) != previous_overview_identity {
+        super::overview::cross_tenant_compare::close(state);
+        super::overview::cross_tenant_compare::invalidate(state);
+        super::overview::data_quality::invalidate(state);
+    }
     // Catalog arrays are presentation state shared by the current context.
     // Swap them from the matching process caches (or clear them) immediately
     // so a cross-profile tab never briefly displays the previous tab's names.
@@ -1008,6 +1017,25 @@ mod tests {
             QueryConsoleModel::default().row_limit
         );
         assert_eq!(state.query_model.row_limit, 200);
+    }
+
+    #[test]
+    fn switching_tabs_clears_global_compare_and_data_quality_results() {
+        let mut state = workspace(startup_session::SavedSessionTab {
+            profile_id: "second-profile".into(),
+            database_name: Some("second-db".into()),
+            table_name: Some("second-table".into()),
+        });
+        state.compare.result =
+            Some(my_dbms_ffi::cross_tenant_compare::DatabaseComparison::default());
+        state.compare_open = true;
+        state.overview.data_quality.open = true;
+
+        select(&mut state, "rune-tab-2");
+
+        assert!(state.compare.result.is_none());
+        assert!(!state.compare_open);
+        assert!(!state.overview.data_quality.open);
     }
 
     #[test]
