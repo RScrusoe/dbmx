@@ -1,5 +1,6 @@
 //! Rune rendering for the Swift Diagnostics workspace. The host passes a
 //! narrow set of typed callbacks; this module has no dependency on app State.
+use crate::ai_context::{build_prompt, PromptContext};
 use crate::diagnostics::{CaptureState, Event, Model, PlanLabPhase, PlanLabState};
 use crate::explain_learning::InsightTone;
 use rune::{col, icon, row, spacer, text, El, TextEdit, TextStyle, Tx};
@@ -444,17 +445,28 @@ fn metric_strip(m: &Model, k: &rune_kit::Kit) -> El {
             "Outcomes" => (k.c.text_base, status_tint),
             _ => (k.c.text_base, k.c.text_muted),
         };
-        strip = strip.child(
-            col()
-                .min_w(150.0)
-                .gap(3.0)
-                .padding(9.0)
-                .border(1.0, k.c.border_muted)
-                .clip_rounded(6.0)
-                .child(text(title).font(k.ty.small).color(k.c.text_muted))
-                .child(text(value).font(k.ty.body).color(value_color))
-                .child(text(sub).font(k.ty.small).color(sub_color).wrap_anywhere()),
-        );
+        let help = match title {
+            "Total latency p50 / p95" => Some(
+                "p50: half of operations took no longer than this. p95: 19 in 20 took no longer than this.",
+            ),
+            "Cache" => Some("a miss means data was fetched from MySQL"),
+            "Health" => Some("dropped = the bounded trace reached its limit"),
+            _ => None,
+        };
+        let card = col()
+            .min_w(150.0)
+            .gap(3.0)
+            .padding(9.0)
+            .border(1.0, k.c.border_muted)
+            .clip_rounded(6.0)
+            .child(text(title).font(k.ty.small).color(k.c.text_muted))
+            .child(text(value).font(k.ty.body).color(value_color))
+            .child(text(sub).font(k.ty.small).color(sub_color).wrap_anywhere());
+        strip = strip.child(if let Some(help) = help {
+            card.help(help)
+        } else {
+            card
+        });
     }
     strip
 }
@@ -544,10 +556,21 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
     }
 
     section = section.child(
-        text("EXPLAIN estimates a plan without running the query. EXPLAIN ANALYZE executes the SELECT and compares the estimate with the rows it actually read.")
-            .font(k.ty.small)
-            .color(t.text_muted)
-            .wrap_anywhere(),
+        col()
+            .w_full()
+            .gap(2.0)
+            .child(
+                text("EXPLAIN uses stored statistics, which can be stale. ANALYZE runs the SELECT, so it costs real time.")
+                    .font(k.ty.small)
+                    .color(t.text_muted)
+                    .wrap_anywhere(),
+            )
+            .child(
+                text("It compares the optimizer's guess with the rows the plan actually produced. With LIMIT, a gap can simply mean execution stopped early.")
+                    .font(k.ty.small)
+                    .color(t.text_muted)
+                    .wrap_anywhere(),
+            ),
     );
 
     let mut buttons = row().w_full().flex_wrap().center_y().gap(8.0);
@@ -873,6 +896,15 @@ fn detail_view<H: 'static>(m: &Model, e: &Event, k: &rune_kit::Kit, a: Actions<H
     } else {
         copy_parameters.disabled(true).build(k)
     });
+    let ai_prompt = event_ai_prompt(e);
+    d = d.child(
+        Button::new("Copy prompt for AI")
+            .variant(ButtonVariant::Neutral)
+            .help("Copy a redacted prompt with this event's context, outcome, and SQL")
+            .on_press_tx(move |_: &mut H, tx: &mut Tx| tx.copy(ai_prompt.clone()))
+            .build(k)
+            .key("diagnostics-event-ai-prompt"),
+    );
     d = d.child(section(
         "Cache and explorer pool",
         &cache_explorer_text(e),
@@ -904,6 +936,45 @@ fn context(e: &Event) -> String {
 }
 fn is_engine_signal(e: &Event) -> bool {
     e.sql.starts_with("(engine signal")
+}
+
+fn event_ai_prompt(e: &Event) -> String {
+    let mut details = vec![
+        ("operation", e.operation.clone()),
+        ("context", context(e)),
+        ("outcome", e.outcome.clone()),
+        ("duration", duration(e.duration_us)),
+        (
+            "rows / columns / bytes",
+            format!(
+                "{} / {} / {}",
+                opt_count(e.rows),
+                opt_count(e.columns),
+                e.bytes.map(bytes).unwrap_or_else(|| "—".into()),
+            ),
+        ),
+        ("meaning", explanation(e)),
+        ("cache and pool", cache_explorer_text(e)),
+        (
+            "parameters",
+            if e.parameters.is_empty() {
+                "(none)".to_owned()
+            } else {
+                format!("{} bound parameter(s), values masked", e.parameters.len())
+            },
+        ),
+    ];
+    if let Some(err) = &e.error {
+        details.push(("error category", err.clone()));
+    }
+    build_prompt(&PromptContext {
+        title: "Diagnostics event review",
+        sql: Some(&e.sql),
+        mode: None,
+        details,
+        raw: None,
+        ask: "Explain what happened here in beginner terms, whether this outcome looks expected, and 2-3 concrete checks I should run next. Do not invent schema details.",
+    })
 }
 
 fn explanation(e: &Event) -> String {
@@ -1381,6 +1452,114 @@ mod tests {
         rt.elements()
             .into_iter()
             .any(|e| e.text.as_deref() == Some(needle))
+    }
+
+    #[test]
+    fn explain_copy_uses_two_accurate_wrapped_lines() {
+        use rune::{Env, Runtime};
+        let mut rt = Runtime::new(
+            lab_with_context(false),
+            render_lab,
+            (900.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .collect();
+        assert!(texts.iter().any(|t| t == "EXPLAIN uses stored statistics, which can be stale. ANALYZE runs the SELECT, so it costs real time."));
+        assert!(texts.iter().any(|t| t == "It compares the optimizer's guess with the rows the plan actually produced. With LIMIT, a gap can simply mean execution stopped early."));
+        assert!(!texts
+            .iter()
+            .any(|t| t.contains("estimates a plan without running")));
+    }
+
+    #[test]
+    fn event_ai_prompt_button_copies_bounded_redacted_context() {
+        use rune::{Env, Runtime};
+        let mut model = Model::default();
+        let mut e = test_event(
+            "run query",
+            "SELECT * FROM users WHERE note = 'password=supersecret123xyz'",
+        );
+        e.outcome = "Failure".into();
+        e.duration_us = 12_000;
+        e.rows = Some(2);
+        e.columns = Some(3);
+        e.bytes = Some(1024);
+        e.error = Some("Timeout".into());
+        e.cache = Some("Miss".into());
+        e.explorer_reused = Some(true);
+        model.events.push(e);
+        model.selected = Some(1);
+        fn render(model: &Model, cx: &mut rune::Cx<Model>) -> El {
+            let k = crate::settings_view::appearance::base_kit_for_cx(cx);
+            let e = model
+                .selected
+                .and_then(|id| model.events.iter().find(|x| x.id == id))
+                .expect("selected event");
+            detail_view(model, e, &k, Actions::<Model>::default())
+        }
+        let mut rt = Runtime::new(model, render, (900.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("diagnostics-event-ai-prompt"))
+            .expect("mounted event AI prompt button")
+            .rect;
+        let (x, y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        rt.pointer_move(x, y);
+        rt.frame(0.1);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        let prompt = clipboard.text().unwrap_or_default();
+        assert!(prompt.starts_with("# Diagnostics event review\n"));
+        for expected in [
+            "SQL:\n",
+            "operation: run query",
+            "outcome: Failure",
+            "error category: Timeout",
+            "values masked",
+            "concrete checks",
+            "[redacted]",
+        ] {
+            assert!(prompt.contains(expected), "missing {expected}: {}", prompt.as_str());
+        }
+        assert!(!prompt.contains("supersecret123xyz"));
+    }
+
+    #[test]
+    fn metric_cards_gloss_p95_cache_misses_and_dropped_events() {
+        use rune::{Cx, Env, Runtime};
+        fn render(model: &Model, cx: &mut Cx<Model>) -> El {
+            metric_strip(model, &crate::settings_view::appearance::base_kit_for_cx(cx))
+        }
+        let mut rt = Runtime::new(
+            Model::default(),
+            render,
+            (1280.0, 100.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let help: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.help)
+            .collect();
+        assert!(help.iter().any(|h| h.contains("half of operations took no longer than this")
+            && h.contains("19 in 20 took no longer than this")));
+        assert!(help
+            .iter()
+            .any(|h| h.contains("a miss means data was fetched from MySQL")));
+        assert!(help
+            .iter()
+            .any(|h| h.contains("dropped = the bounded trace reached its limit")));
     }
 
     #[test]

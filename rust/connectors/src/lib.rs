@@ -3744,6 +3744,15 @@ fn describe_explain_node(
     let mut qualifiers = Vec::new();
     for key in ["table_name", "access_type", "key", "id", "select_id"] {
         if let Some(value) = object.get(key) {
+            if key == "key"
+                && value.is_null()
+                && object
+                    .get("access_type")
+                    .is_some_and(|access| !access.is_null())
+            {
+                qualifiers.push("key: none".to_owned());
+                continue;
+            }
             let text = match value {
                 serde_json::Value::String(s) => s.clone(),
                 serde_json::Value::Number(n) => n.to_string(),
@@ -10213,6 +10222,33 @@ mod tests {
             );
         }
         assert!(details.contains("filtered: 9.5%"));
+    }
+
+    #[test]
+    fn parse_explain_plan_marks_null_key_as_none_when_access_type_is_present() {
+        let json = r#"{
+            "query_block": {
+                "table": {
+                    "table_name": "orders",
+                    "access_type": "ref",
+                    "key": null,
+                    "filtered": "8.50"
+                }
+            }
+        }"#;
+        let plan = super::parse_explain_plan(json, false).expect("valid JSON plan");
+        let table = &plan.root.expect("root has a node").children[0].children[0];
+        let detail = table.detail.as_deref().expect("table has a detail");
+        assert!(detail.contains("key: none"), "detail: {detail}");
+        assert!(detail.contains("orders"), "detail: {detail}");
+
+        // Without an access type there is no access path to describe, so a
+        // null key stays out of the detail.
+        let no_access = r#"{"query_block":{"table":{"table_name":"orders","key":null}}}"#;
+        let plan = super::parse_explain_plan(no_access, false).expect("valid JSON plan");
+        let table = &plan.root.expect("root has a node").children[0].children[0];
+        let detail = table.detail.as_deref().unwrap_or("");
+        assert!(!detail.contains("key: none"), "detail: {detail}");
     }
 
     #[test]

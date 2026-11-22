@@ -39,6 +39,11 @@ const COLUMN_NULL_WIDTH: f32 = 55.0;
 const COLUMN_KEY_WIDTH: f32 = 65.0;
 const INDEX_TYPE_WIDTH: f32 = 90.0;
 const INDEX_CARDINALITY_WIDTH: f32 = 115.0;
+const CARDINALITY_HELP: &str =
+    "roughly how many distinct values the index expects — higher means more selective";
+const DATA_FREE_HELP: &str = "space MySQL may reclaim with OPTIMIZE TABLE";
+const AVG_ROW_LENGTH_HELP: &str = "average stored bytes per row";
+const BTREE_HELP: &str = "the usual balanced-tree index";
 #[cfg(test)]
 const COLUMN_FIXED_WIDTH: f32 =
     COLUMN_NUMBER_WIDTH + COLUMN_TYPE_WIDTH + COLUMN_NULL_WIDTH + COLUMN_KEY_WIDTH + 4.0 * 8.0;
@@ -478,12 +483,18 @@ fn view_body(s: &State, k: &rune_kit::Kit) -> El {
                 .padding(8.0)
                 .radius(6.0)
                 .fill(k.c.layer_02)
-                .child(
-                    text(label)
+                .child({
+                    let label_name = label;
+                    let label = text(label)
                         .w(PROPERTY_LABEL_WIDTH)
                         .color(k.c.text_muted)
-                        .wrap(),
-                )
+                        .wrap();
+                    match label_name {
+                        "Avg row length" => label.help(AVG_ROW_LENGTH_HELP),
+                        "Data free (reclaimable)" => label.help(DATA_FREE_HELP),
+                        _ => label,
+                    }
+                })
                 .child(
                     text(property_value(value))
                         .grow(1.0)
@@ -616,7 +627,11 @@ fn view_body(s: &State, k: &rune_kit::Kit) -> El {
                 .child(text("Name").grow(1.0).min_w(0.0))
                 .child(text("Columns").grow(1.0).min_w(0.0))
                 .child(text("Type").w(INDEX_TYPE_WIDTH))
-                .child(text("Cardinality (est.)").w(INDEX_CARDINALITY_WIDTH)),
+                .child(
+                    text("Cardinality (est.)")
+                        .w(INDEX_CARDINALITY_WIDTH)
+                        .help(CARDINALITY_HELP),
+                ),
         );
     }
     for index in &data.indexes {
@@ -662,14 +677,19 @@ fn view_body(s: &State, k: &rune_kit::Kit) -> El {
                         .color(k.c.text_muted)
                         .wrap_anywhere(),
                 )
-                .child(
-                    text(&index.index_type)
+                .child({
+                    let index_type = text(&index.index_type)
                         .w(INDEX_TYPE_WIDTH)
                         .min_w(0.0)
                         .font(k.ty.small)
                         .color(k.c.text_muted)
-                        .wrap_anywhere(),
-                )
+                        .wrap_anywhere();
+                    if index.index_type.eq_ignore_ascii_case("BTREE") {
+                        index_type.help(BTREE_HELP)
+                    } else {
+                        index_type
+                    }
+                })
                 .child(
                     text(count(index.cardinality))
                         .w(INDEX_CARDINALITY_WIDTH)
@@ -997,5 +1017,34 @@ mod tests {
         assert!(texts
             .iter()
             .any(|text| text.contains("STALE_ENGINE_MARKER")));
+    }
+
+    #[test]
+    fn opaque_stats_labels_carry_plain_language_help() {
+        let mut s = installed_state();
+        let mut data = s.overview.data.take().unwrap();
+        data.stats.avg_row_length = Some(120);
+        data.stats.data_free = Some(4096);
+        data.indexes.push(my_dbms_ffi::TableIndexRecord {
+            name: "ix_created_at".into(),
+            columns: vec!["created_at".into()],
+            is_unique: false,
+            is_primary: false,
+            index_type: "BTREE".into(),
+            cardinality: Some(42),
+        });
+        s.overview.data = Some(data);
+        let mut runtime =
+            rune::Runtime::new(s, crate::view, (900.0, 620.0), rune::Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let help: Vec<String> = runtime
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.help)
+            .collect();
+        assert!(help.iter().any(|text| text == CARDINALITY_HELP));
+        assert!(help.iter().any(|text| text == DATA_FREE_HELP));
+        assert!(help.iter().any(|text| text == AVG_ROW_LENGTH_HELP));
+        assert!(help.iter().any(|text| text == BTREE_HELP));
     }
 }

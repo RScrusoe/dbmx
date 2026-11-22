@@ -4,6 +4,7 @@
 //! palette action. Every metric exposes its exact SQL as copy-only text; this
 //! view has no execution path, no retained-cache write, and no durable state.
 
+use crate::ai_context::{build_prompt, PromptContext};
 use crate::overview::data_quality;
 use crate::*;
 use my_dbms_ffi::data_quality::{ColumnDataQualityProfile, MAX_PROFILE_SAMPLE_ROWS};
@@ -112,6 +113,71 @@ pub(crate) fn orphan_copy_keys(
         .enumerate()
         .map(|(index, count)| format!("data-quality-orphan-copy-{}-{index}", count.column))
         .collect()
+}
+
+const AI_PROMPT_HELP: &str = "Copy a focused explanation prompt for these data-quality numbers";
+
+/// Bounded, secret-free prompt for every number currently on screen.
+fn data_quality_ai_prompt(s: &State) -> String {
+    let state = &s.overview.data_quality;
+    let mut details: Vec<(&str, String)> = Vec::new();
+    let mut lines = Vec::<String>::new();
+    if let Some(profile) = &state.result {
+        details.push(("Database", profile.database.clone()));
+        details.push(("Table", profile.table.clone()));
+        details.push(("Column", profile.column.clone()));
+        details.push(("Rows sampled", profile.sampled_rows.to_string()));
+        let status = if profile.cancelled {
+            "Cancelled"
+        } else if profile.exact {
+            "Exact"
+        } else {
+            "Sampled"
+        };
+        details.push(("Status", status.to_owned()));
+        lines.push(format!("Sample SQL: {}", profile.sample_sql));
+        lines.extend(
+            profile
+                .metrics
+                .iter()
+                .filter(|metric| metric.available)
+                .map(|metric| format!("{}: {} | SQL: {}", metric.label, metric.value, metric.sql)),
+        );
+    } else {
+        if let Some(database) = &s.database {
+            details.push(("Database", database.clone()));
+        }
+        if let Some(table) = &s.table {
+            details.push(("Table", table.clone()));
+        }
+        if let Some(column) = &state.selected_column {
+            details.push(("Column", column.clone()));
+        }
+    }
+    if let Some(counts) = &state.orphan_result {
+        for count in counts {
+            lines.push(format!(
+                "{} → {}.{} — {} orphans · {} rows read · {} | SQL: {}",
+                count.column,
+                count.referenced_table,
+                count.referenced_column,
+                count.orphans,
+                count.sampled_rows,
+                if count.exact { "exact" } else { "sampled" },
+                count.sql
+            ));
+        }
+    }
+    let raw = lines.join("\n");
+    let ctx = PromptContext {
+        title: "Understand data-quality numbers",
+        sql: None,
+        mode: None,
+        details,
+        raw: Some(&raw),
+        ask: "Explain what each number means in beginner terms, which are real problems, and 2-3 concrete checks.",
+    };
+    build_prompt(&ctx)
 }
 
 fn orphan_section(s: &State, k: &Kit) -> El {
@@ -374,6 +440,19 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
                 .key("data-quality-clear"),
         );
     }
+    if state.result.is_some() || state.orphan_result.is_some() {
+        let prompt = data_quality_ai_prompt(s);
+        actions = actions.child(
+            Button::new("Copy prompt for AI")
+                .variant(ButtonVariant::Ghost)
+                .help(AI_PROMPT_HELP)
+                .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                    tx.copy(prompt.clone());
+                })
+                .build(k)
+                .key("data-quality-ai-prompt"),
+        );
+    }
     panel = panel.child(actions).child(
         text("Read-only · SQL is copied, never executed.")
             .font(k.ty.small)
@@ -395,8 +474,9 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
 mod tests {
     use super::*;
     use my_dbms_ffi::data_quality::{
-        ColumnDataQualityProfile, DataQualityMetric, DataQualityMetricKind,
+        ColumnDataQualityProfile, DataQualityMetric, DataQualityMetricKind, OrphanForeignKeyCount,
     };
+    use rune::{Cx, Env, Runtime};
 
     fn profile(exact: bool, cancelled: bool) -> ColumnDataQualityProfile {
         ColumnDataQualityProfile {
@@ -457,7 +537,6 @@ mod tests {
 
     #[test]
     fn orphan_copy_keys_are_stable_and_unique() {
-        use my_dbms_ffi::data_quality::OrphanForeignKeyCount;
         let counts = vec![
             OrphanForeignKeyCount {
                 column: "customer_id".into(),
@@ -490,5 +569,64 @@ mod tests {
             keys.iter().collect::<std::collections::HashSet<_>>().len(),
             keys.len()
         );
+    }
+
+    fn mounted_ai_prompt() -> String {
+        fn view_fn(state: &State, _: &mut Cx<State>) -> El {
+            view(state, &Kit::neutral(true))
+        }
+        let pii = "jane.doe@example.com";
+        let mut sample = profile(false, false);
+        sample.metrics[0].sql = format!("SELECT COUNT(*) FROM sample WHERE email = '{pii}'");
+        let orphan = OrphanForeignKeyCount {
+            column: "customer_id".into(),
+            referenced_table: "customers".into(),
+            referenced_column: "id".into(),
+            orphans: 3,
+            exact: true,
+            sampled_rows: 40,
+            sql: format!("SELECT * FROM events WHERE owner = '{pii}'"),
+        };
+        let mut s = State::default();
+        s.database = Some("tenant_a".into());
+        s.table = Some("events".into());
+        s.overview.data_quality.open = true;
+        s.overview.data_quality.result = Some(sample);
+        s.overview.data_quality.orphan_result = Some(vec![orphan]);
+        let mut runtime = Runtime::new(s, view_fn, (900.0, 760.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("data-quality-ai-prompt"))
+            .expect("mounted data-quality AI prompt button")
+            .rect;
+        let (x, y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_move(x, y);
+        runtime.frame(0.1);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        clipboard.text().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn data_quality_ai_prompt_button_mounts_with_bounded_redacted_context() {
+        let prompt = mounted_ai_prompt();
+        assert!(prompt.starts_with("# Understand data-quality numbers\n"));
+        assert!(prompt.contains("Database: tenant_a"));
+        assert!(prompt.contains("Table: events"));
+        assert!(prompt.contains("Column: email"));
+        assert!(prompt.contains("Rows sampled: 12"));
+        assert!(prompt.contains("Status: Sampled"));
+        assert!(prompt.contains("NULL %: 0.00%"));
+        assert!(prompt.contains("customer_id → customers.id"));
+        assert!(prompt.contains("40 rows read"));
+        assert!(prompt.contains("Explain what each number means in beginner terms"));
+        assert!(prompt.contains("2-3 concrete checks"));
+        assert!(prompt.contains("[redacted]"));
+        assert!(!prompt.contains("jane.doe@example.com"));
     }
 }

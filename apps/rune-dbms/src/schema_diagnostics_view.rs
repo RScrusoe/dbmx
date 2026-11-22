@@ -210,6 +210,30 @@ fn finding_ai_prompt(
     build_prompt(&ctx)
 }
 
+/// Bounded, secret-free prompt for a database object's source. Redaction is
+/// applied by `build_prompt` to both the metadata and the raw definition.
+fn object_ai_prompt(
+    kind: &str,
+    qualified_name: &str,
+    extra_details: Vec<(&str, String)>,
+    source: &str,
+) -> String {
+    let mut details = vec![
+        ("Kind", kind.to_owned()),
+        ("Object", qualified_name.to_owned()),
+    ];
+    details.extend(extra_details);
+    let ctx = PromptContext {
+        title: "Understand this database object",
+        sql: None,
+        mode: None,
+        details,
+        raw: Some(source),
+        ask: "Explain what this object does in plain English, when it runs, and any side effects.",
+    };
+    build_prompt(&ctx)
+}
+
 // -- F4 phase 1: read-only trigger source viewer -----------------------------
 
 /// Renders the last explicit trigger read. When no read has been requested the
@@ -351,6 +375,32 @@ pub(crate) fn triggers_view(state: &TriggerState, k: &rune_kit::Kit) -> El {
                 .build(k)
                 .key(format!("trigger-copy-{}", trigger.name)),
         );
+        let qualified_name = state
+            .identity
+            .as_ref()
+            .map(|(_, database, _)| format!("`{database}`.`{}`", trigger.name))
+            .unwrap_or_else(|| trigger.name.clone());
+        let mut extra = Vec::<(&str, String)>::new();
+        if !trigger.timing.is_empty() {
+            extra.push(("Timing", trigger.timing.clone()));
+        }
+        if !trigger.event.is_empty() {
+            extra.push(("Event", trigger.event.clone()));
+        }
+        if !trigger.orientation.is_empty() {
+            extra.push(("Orientation", trigger.orientation.clone()));
+        }
+        let prompt = object_ai_prompt("TRIGGER", &qualified_name, extra, &trigger.source);
+        card = card.child(
+            Button::new("Copy prompt for AI")
+                .variant(ButtonVariant::Ghost)
+                .help("Copy a focused explanation prompt for this trigger")
+                .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                    tx.copy(prompt.clone());
+                })
+                .build(k)
+                .key("trigger-source-ai-prompt"),
+        );
         list = list.child(card);
     }
     body.child(list)
@@ -454,13 +504,29 @@ pub(crate) fn object_source_view(state: &ObjectSourceState, k: &rune_kit::Kit) -
             .key("object-source-text"),
     );
     let copy = source.clone();
+    let prompt = object_ai_prompt(&state.kind, &state.qualified_name, Vec::new(), source);
     body.child(
-        Button::new("Copy definition")
-            .on_press_tx(move |_: &mut State, tx: &mut Tx| {
-                tx.copy(copy.clone());
-            })
-            .build(k)
-            .key("object-source-copy"),
+        row()
+            .w_full()
+            .gap(8.0)
+            .child(
+                Button::new("Copy definition")
+                    .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                        tx.copy(copy.clone());
+                    })
+                    .build(k)
+                    .key("object-source-copy"),
+            )
+            .child(
+                Button::new("Copy prompt for AI")
+                    .variant(ButtonVariant::Ghost)
+                    .help("Copy a focused explanation prompt for this definition")
+                    .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                        tx.copy(prompt.clone());
+                    })
+                    .build(k)
+                    .key("object-source-ai-prompt"),
+            ),
     )
 }
 
@@ -531,6 +597,93 @@ mod tests {
         assert!(prompt.contains("Explain this schema finding in beginner terms"));
         assert!(prompt.contains("[redacted]"));
         assert!(!prompt.contains("supersecret123xyz"));
+    }
+
+    fn click_and_read(
+        state: State,
+        view_fn: fn(&State, &mut Cx<State>) -> El,
+        key: &str,
+    ) -> String {
+        let mut runtime = Runtime::new(state, view_fn, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("mounted prompt button {key}"))
+            .rect;
+        let (x, y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_move(x, y);
+        runtime.frame(0.1);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        clipboard.text().unwrap_or_default().to_string()
+    }
+
+    fn trigger_view_fn(state: &State, _: &mut Cx<State>) -> El {
+        triggers_view(&state.overview.triggers, &Kit::neutral(true))
+    }
+
+    fn object_view_fn(state: &State, _: &mut Cx<State>) -> El {
+        object_source_view(&state.overview.object_source, &Kit::neutral(true))
+    }
+
+    #[test]
+    fn trigger_ai_prompt_button_mounts_with_bounded_redacted_source() {
+        let pii = "jane.doe@example.com";
+        let mut s = State::default();
+        s.overview.triggers = TriggerState {
+            data: Some(vec![TriggerRecord {
+                name: "trg_after_update".into(),
+                event: "UPDATE".into(),
+                timing: "AFTER".into(),
+                orientation: "ROW".into(),
+                source: format!("SET NEW.owner = '{pii}'"),
+                source_truncated: false,
+            }]),
+            identity: Some(("profile-a".into(), "tenant_a".into(), "events".into())),
+            ..TriggerState::default()
+        };
+        let prompt = click_and_read(s, trigger_view_fn, "trigger-source-ai-prompt");
+        assert!(prompt.starts_with("# Understand this database object\n"));
+        assert!(prompt.contains("Kind: TRIGGER"));
+        assert!(prompt.contains("Object: `tenant_a`.`trg_after_update`"));
+        assert!(prompt.contains("Timing: AFTER"));
+        assert!(prompt.contains("Event: UPDATE"));
+        assert!(prompt.contains("Orientation: ROW"));
+        assert!(prompt.contains("SET NEW.owner ="));
+        assert!(prompt.contains("when it runs"));
+        assert!(prompt.contains("side effects"));
+        assert!(prompt.contains("[redacted]"));
+        assert!(!prompt.contains(pii));
+    }
+
+    #[test]
+    fn object_source_ai_prompt_button_mounts_with_bounded_redacted_definition() {
+        let pii = "jane.doe@example.com";
+        let mut s = State::default();
+        s.overview.object_source = ObjectSourceState {
+            identity: Some(("p".into(), "tenant".into())),
+            kind: "VIEW".into(),
+            name: "active_users".into(),
+            qualified_name: "`tenant`.`active_users`".into(),
+            source: Some(format!(
+                "CREATE VIEW active_users AS SELECT '{pii}' AS owner_email"
+            )),
+            ..ObjectSourceState::default()
+        };
+        let prompt = click_and_read(s, object_view_fn, "object-source-ai-prompt");
+        assert!(prompt.starts_with("# Understand this database object\n"));
+        assert!(prompt.contains("Kind: VIEW"));
+        assert!(prompt.contains("Object: `tenant`.`active_users`"));
+        assert!(prompt.contains("CREATE VIEW active_users"));
+        assert!(prompt.contains("plain English"));
+        assert!(prompt.contains("when it runs"));
+        assert!(prompt.contains("[redacted]"));
+        assert!(!prompt.contains(pii));
     }
 
     fn test_view(state: &TriggerState, _cx: &mut Cx<TriggerState>) -> El {

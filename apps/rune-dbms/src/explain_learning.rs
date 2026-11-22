@@ -15,8 +15,7 @@ const MAX_TEXT: usize = 160;
 const MAX_SUMMARY_NODES: usize = 4096;
 const MAX_GLOSSARY: usize = 6;
 
-/// Presentation intent of an insight. `Info` is part of the stable API even
-/// though the current signal set does not emit it yet.
+/// Presentation intent of an insight.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InsightTone {
@@ -131,7 +130,7 @@ fn filesort(text: &str) -> bool {
     text.contains("filesort")
 }
 
-fn low_filtered(text: &str) -> bool {
+fn filtered_value(text: &str) -> Option<f64> {
     for (idx, _) in text.match_indices("filtered") {
         if idx > 0 && text.as_bytes()[idx - 1].is_ascii_alphanumeric() {
             continue;
@@ -146,12 +145,10 @@ fn low_filtered(text: &str) -> bool {
             }
         }
         if let Ok(value) = number.parse::<f64>() {
-            if value < 50.0 {
-                return true;
-            }
+            return Some(value);
         }
     }
-    false
+    None
 }
 
 fn format_ratio(value: f64) -> String {
@@ -211,8 +208,10 @@ fn classify(node: &ExplainPlanNode, analyze: bool) -> Option<(Signal, Option<Str
     if filesort(&text) {
         return Some((Signal::Filesort, None));
     }
-    if low_filtered(&text) {
-        return Some((Signal::LowFiltered, None));
+    if let Some(value) = filtered_value(&text) {
+        if value < 50.0 {
+            return Some((Signal::LowFiltered, Some(compact_number(value))));
+        }
     }
     if let Some(gap) = estimate_gap(node, analyze) {
         return Some((Signal::EstimateGap, Some(gap)));
@@ -232,9 +231,9 @@ fn tone_of(signal: Signal) -> InsightTone {
         Signal::HashJoin
         | Signal::Temporary
         | Signal::Filesort
-        | Signal::LowFiltered
         | Signal::EstimateGap
         | Signal::IndexScan => InsightTone::Warn,
+        Signal::LowFiltered => InsightTone::Info,
         Signal::GoodLookup => InsightTone::Good,
     }
 }
@@ -272,10 +271,16 @@ fn insight_for(signal: Signal, gap: Option<&str>) -> PlanInsight {
             InsightTone::Warn,
         ),
         Signal::LowFiltered => (
-            "Low filter selectivity",
-            "The condition discards most of the rows that were scanned".to_owned(),
-            "Index the filtered column so fewer rows are scanned.".to_owned(),
-            InsightTone::Warn,
+            "Selective filter",
+            gap.map_or(
+                "A selective condition is expected to pass few scanned rows".to_owned(),
+                |value| {
+                    format!("About {value}% of scanned rows are expected to pass this condition")
+                },
+            ),
+            "If this table is also fully scanned, index the filtered column; otherwise no action."
+                .to_owned(),
+            InsightTone::Info,
         ),
         Signal::EstimateGap => (
             "Estimate gap",
@@ -590,10 +595,24 @@ mod tests {
     }
 
     #[test]
+    fn connector_key_none_detail_yields_no_index_insight() {
+        // Detail exactly as produced by the connector's `describe_explain_node`
+        // for a JSON node whose `key` is null while `access_type` is present.
+        let insight =
+            node_insight(&node("TABLE", Some("orders · ref · key: none")), false).unwrap();
+        assert_eq!(insight.title, "No index chosen");
+        assert_eq!(insight.tone, InsightTone::Bad);
+    }
+
+    #[test]
     fn low_filtered_signal() {
         let insight = node_insight(&node("TABLE", Some("orders · filtered: 8.5%")), false).unwrap();
-        assert_eq!(insight.tone, InsightTone::Warn);
-        assert!(insight.meaning.contains("discards"));
+        assert_eq!(insight.tone, InsightTone::Info);
+        assert_eq!(insight.title, "Selective filter");
+        assert!(insight
+            .meaning
+            .contains("About 8.5% of scanned rows are expected to pass this condition"));
+        assert!(insight.next_step.contains("otherwise no action"));
 
         let high = node_insight(
             &node("TABLE", Some("orders · ref · idx_orders · filtered: 85%")),
@@ -638,29 +657,40 @@ mod tests {
                 "ORDERING OPERATION",
                 "orders · ref · idx_orders · Using filesort",
                 "Filesort",
+                InsightTone::Warn,
             ),
             (
                 "GROUPING OPERATION",
                 "orders · ref · idx_orders · Using temporary",
                 "Temporary table",
+                InsightTone::Warn,
             ),
             (
                 "NESTED LOOP",
                 "orders · eq_ref · PRIMARY · Using join buffer (hash join)",
                 "Hash join / join buffer",
+                InsightTone::Warn,
             ),
             (
                 "TABLE",
                 "orders · ref · idx_orders · filtered: 12%",
-                "Low filter selectivity",
+                "Selective filter",
+                InsightTone::Info,
             ),
         ];
-        for (operation, detail, expected_title) in cases {
+        for (operation, detail, expected_title, expected_tone) in cases {
             let insight = node_insight(&node(operation, Some(detail)), false)
                 .unwrap_or_else(|| panic!("no insight for {detail}"));
             assert_eq!(insight.title, expected_title, "detail: {detail}");
-            assert_eq!(insight.tone, InsightTone::Warn, "detail: {detail}");
+            assert_eq!(insight.tone, expected_tone, "detail: {detail}");
         }
+        let selective = node_insight(
+            &node("TABLE", Some("orders · ref · idx_orders · filtered: 12%")),
+            false,
+        )
+        .unwrap();
+        assert!(selective.meaning.contains("About 12% of scanned rows"));
+        assert!(selective.next_step.contains("fully scanned"));
     }
 
     #[test]

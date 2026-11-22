@@ -7,6 +7,7 @@
 
 use super::query_view::{caret_utf16, QueryConsoleHost};
 use super::{explain_target, PrepareExplain, QueryConsoleController, StatementSelection};
+use crate::explain_learning::{node_insight, InsightTone};
 use my_dbms_ffi::{ExplainPlan, ExplainPlanNode};
 use rune::{col, el, row, text, El, ScrollSpec, TextStyle};
 use rune_kit::{Button, ButtonVariant, Kit};
@@ -192,6 +193,7 @@ fn render_plan<H: QueryConsoleHost>(
     }
     header = header.child(rune::spacer().grow(1.0)).child(
         text("cost · rows")
+            .help("cost is the optimizer's relative estimate, not milliseconds; ~rows is its guess; actual is measured only by EXPLAIN ANALYZE")
             .font(TextStyle::new(10.0, 430.0))
             .color(t.text_faint),
     );
@@ -207,7 +209,7 @@ fn render_plan<H: QueryConsoleHost>(
             stick_bottom: false,
         });
     if let Some(root) = &plan.root {
-        body = append_node::<H>(body, root, 0, controller, kit);
+        body = append_node::<H>(body, root, 0, plan.analyze, controller, kit);
     }
 
     col()
@@ -224,6 +226,7 @@ fn append_node<H: QueryConsoleHost>(
     mut out: El,
     node: &ExplainPlanNode,
     depth: usize,
+    analyze: bool,
     controller: &QueryConsoleController,
     kit: &Kit,
 ) -> El {
@@ -310,9 +313,35 @@ fn append_node<H: QueryConsoleHost>(
     }
     out = out.child(line);
 
+    if let Some(insight) = node_insight(node, analyze) {
+        let tint = match insight.tone {
+            InsightTone::Good => t.success.fg,
+            InsightTone::Info => t.text_accent,
+            InsightTone::Warn => t.warning.fg,
+            InsightTone::Bad => t.danger.fg,
+        };
+        let indent = (depth + 1) as f32 * INDENT_PX;
+        out = out.child(
+            text(format!("{} — {}", insight.title, insight.meaning))
+                .key(format!("explain-insight-{}", node.id))
+                .font(kit.ty.small)
+                .color(tint)
+                .pl(indent)
+                .wrap_anywhere(),
+        );
+        out = out.child(
+            text(format!("Try: {}", insight.next_step))
+                .key(format!("explain-insight-next-{}", node.id))
+                .font(kit.ty.small)
+                .color(t.text_muted)
+                .pl(indent)
+                .wrap_anywhere(),
+        );
+    }
+
     if has_children && expanded {
         for child in &node.children {
-            out = append_node::<H>(out, child, depth + 1, controller, kit);
+            out = append_node::<H>(out, child, depth + 1, analyze, controller, kit);
         }
     }
     out
@@ -351,6 +380,86 @@ mod tests {
         );
         assert_eq!(root.estimated_cost, Some(2.4));
         assert_eq!(root.actual_rows, Some(12));
+    }
+
+    #[derive(Default)]
+    struct PlanHost {
+        model: crate::query::query_view::QueryConsoleModel,
+    }
+
+    impl QueryConsoleHost for PlanHost {
+        fn query_model(&self) -> &crate::query::query_view::QueryConsoleModel {
+            &self.model
+        }
+        fn query_model_mut(&mut self) -> &mut crate::query::query_view::QueryConsoleModel {
+            &mut self.model
+        }
+        fn query_context(&self) -> Option<crate::query::QueryContext> {
+            None
+        }
+        fn dispatch_query(&mut self, _: crate::query::QueryExecutionRequest) {}
+        fn stop_query_worker(&mut self, _: u64) {}
+        fn install_query_page(&mut self, _: my_dbms_ffi::TablePageRecord) {}
+    }
+
+    #[test]
+    fn plan_view_mounts_plain_english_insight_lines() {
+        use rune::{Cx, Env, Runtime};
+        fn render(host: &PlanHost, cx: &mut Cx<PlanHost>) -> El {
+            let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+            plan_view::<PlanHost>(host, &kit)
+        }
+        let mut host = PlanHost::default();
+        let plan = ExplainPlan {
+            root: Some(ExplainPlanNode {
+                id: 7,
+                operation: "TABLE".into(),
+                detail: Some("customers · ALL · NULL".into()),
+                ..Default::default()
+            }),
+            node_count: 1,
+            truncated: false,
+            analyze: false,
+        };
+        let context = crate::query::QueryContext {
+            profile_id: "test-profile".into(),
+            database: "test-db".into(),
+            access_mode: my_dbms_ffi::ProfileAccessMode::ReadOnly,
+        };
+        let generation =
+            match host
+                .model
+                .controller
+                .prepare_explain(&context, "SELECT 1".into(), false)
+            {
+                crate::query::PrepareExplain::Dispatch(request) => request.generation,
+                other => panic!("expected an armed explain request, got {other:?}"),
+            };
+        assert!(host
+            .model
+            .controller
+            .accept_explain_result(generation, Ok(plan)));
+
+        let mut rt = Runtime::new(host, render, (900.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let elements = rt.elements();
+        for key in [
+            "explain-plan-tree",
+            "explain-insight-7",
+            "explain-insight-next-7",
+        ] {
+            assert!(
+                elements.iter().any(|e| e.key.as_deref() == Some(key)),
+                "missing key {key}"
+            );
+        }
+        assert!(elements
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Full table scan — Reads every row of the table")));
+        assert!(elements
+            .iter()
+            .any(|e| e.text.as_deref()
+                == Some("Try: Add an index on the column you filter or join by.")));
     }
 
     #[test]
