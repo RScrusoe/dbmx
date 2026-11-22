@@ -392,20 +392,22 @@ pub fn summarize(plan: &ExplainPlan) -> PlanSummary {
 
     for_each_node(plan, |node| {
         collect_tables(node, &mut tables);
-        if let Some((signal, gap)) = classify(node, plan.analyze) {
+        if estimate.is_none() {
+            if let Some(gap) = estimate_gap(node, plan.analyze) {
+                estimate = Some(estimate_summary(node, gap.as_str()));
+            }
+        }
+        if let Some((signal, _gap)) = classify(node, plan.analyze) {
             if signal == Signal::FullScan {
                 full_scans += 1;
             } else if matches!(tone_of(signal), InsightTone::Warn | InsightTone::Bad) {
                 warnings += 1;
             }
-            if signal == Signal::EstimateGap && estimate.is_none() {
-                estimate = Some(estimate_summary(node, gap.as_deref().unwrap_or("?")));
-            }
         }
     });
 
     let table_count = tables.len();
-    let mut headline = format!(
+    let headline = format!(
         "{} table{} · {} full scan{} · {} warning{}",
         table_count,
         if table_count == 1 { "" } else { "s" },
@@ -414,10 +416,6 @@ pub fn summarize(plan: &ExplainPlan) -> PlanSummary {
         warnings,
         if warnings == 1 { "" } else { "s" },
     );
-    if let Some(estimate) = &estimate {
-        headline.push_str(" · ");
-        headline.push_str(estimate);
-    }
 
     PlanSummary {
         headline: clamp(headline),
@@ -730,7 +728,6 @@ mod tests {
         let summary = summarize(&plan);
         let note = summary.estimate_vs_actual.unwrap();
         assert!(note.contains("estimate 10 vs actual 200"));
-        assert!(summary.headline.contains("estimate 10 vs actual 200"));
     }
 
     #[test]
@@ -807,5 +804,26 @@ mod tests {
         };
         let summary = summarize(&plan);
         assert!(summary.headline.len() <= MAX_TEXT);
+    }
+    #[test]
+    fn estimate_gap_is_reported_even_when_a_stronger_signal_dominates() {
+        let plan = ExplainPlan {
+            root: Some(ExplainPlanNode {
+                id: 1,
+                operation: "Table scan on events".into(),
+                detail: Some("access_type: ALL".into()),
+                estimated_rows: Some(12_000.0),
+                actual_rows: Some(480_112),
+                ..Default::default()
+            }),
+            node_count: 1,
+            truncated: false,
+            analyze: true,
+        };
+        let summary = summarize(&plan);
+        assert_eq!(summary.full_scans, 1);
+        let gap = summary.estimate_vs_actual.expect("estimate gap surfaced");
+        assert!(gap.contains("12,000") || gap.contains("12000"), "{gap}");
+        assert!(gap.contains("480"), "{gap}");
     }
 }

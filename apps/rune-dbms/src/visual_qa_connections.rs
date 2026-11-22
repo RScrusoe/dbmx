@@ -280,6 +280,51 @@ fn narrow_landing_footer_actions_are_visible_before_scrolling() {
     }
 }
 
+fn state_diagnostics_plan_lab() -> State {
+    let mut state = state_diagnostics_normal();
+    state.diagnostics.plan_lab.context = Some(diagnostics::PlanLabContext {
+        tab: "tab-fixture".into(),
+        tab_session: "session-fixture".into(),
+        profile: "Fixture connection".into(),
+        database: "fixture_database".into(),
+        table: "fixture_events".into(),
+    });
+    let plan = my_dbms_ffi::ExplainPlan {
+        root: Some(my_dbms_ffi::ExplainPlanNode {
+            id: 1,
+            operation: "Table scan on fixture_events".into(),
+            detail: Some(
+                "table: fixture_events  access_type: ALL  key: none  filtered: 12.00".into(),
+            ),
+            estimated_cost: Some(1240.5),
+            estimated_rows: Some(12000.0),
+            actual_rows: Some(480112),
+            actual_time_ms: Some(1250.75),
+            children: vec![my_dbms_ffi::ExplainPlanNode {
+                id: 2,
+                operation: "Filter: (event = 'signup_completed')".into(),
+                detail: Some("Using filesort; Using temporary".into()),
+                estimated_rows: Some(1440.0),
+                actual_rows: Some(840),
+                children: vec![],
+                ..Default::default()
+            }],
+        }),
+        node_count: 2,
+        truncated: false,
+        analyze: true,
+    };
+    state.diagnostics.plan_lab.result = Some(diagnostics::build_plan_lab_result(
+        &plan,
+        "SELECT * FROM fixture_database.fixture_events WHERE event = 'signup_completed'".into(),
+        true,
+        "fixture_database".into(),
+        "fixture_events".into(),
+        "MySQL 8.0.36".into(),
+    ));
+    state
+}
+
 fn state_diagnostics_normal() -> State {
     let mut state = State::default();
     crate::fixture_diagnostics_scene(&mut state);
@@ -344,6 +389,7 @@ fn visual_qa_connections_capture() {
         ("diagnostics-loading", state_diagnostics_loading),
         ("diagnostics-error", state_diagnostics_error),
         ("diagnostics-off", state_diagnostics_off),
+        ("diagnostics-plan-lab", state_diagnostics_plan_lab),
     ];
 
     for (width, height) in [(900u32, 620u32), (1280u32, 800u32)] {

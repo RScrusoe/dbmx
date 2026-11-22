@@ -16,6 +16,169 @@ impl diagnostics_host::Host for State {
             .map(|e| Arc::new(diagnostics::FfiApi(e)) as Arc<dyn diagnostics::Api>)
             .unwrap_or_else(|| Arc::new(AbsentApi))
     }
+
+    /// Plan-lab EXPLAIN runs on its own worker and token. It never calls the
+    /// query console's `prepare_explain`/`dispatch_explain`, so an active SQL
+    /// console query is neither superseded nor cancelled.
+    fn diagnostics_plan_lab_explain(
+        &mut self,
+        analyze: bool,
+        generation: u64,
+        token: query::QueryExecutionToken,
+    ) {
+        let session = self.diagnostics.session();
+        let Some(context) = self.diagnostics.plan_lab.context.clone() else {
+            return;
+        };
+        let refuse = |state: &mut State, message: &str| {
+            let _ = state.diagnostics.plan_lab.settle(
+                generation,
+                session,
+                &context,
+                Err(message.to_owned()),
+            );
+        };
+        let Some(engine) = self.engine.clone() else {
+            refuse(self, "The explain plan could not be started.");
+            return;
+        };
+        let profile_id = context.profile.clone();
+        let Some(profile) = self.profiles.iter().find(|p| p.id == profile_id) else {
+            refuse(self, "The explain plan could not be started.");
+            return;
+        };
+        let engine_kind = profile.engine;
+        let Some(request) = self.displayed_browse_request.clone() else {
+            refuse(
+                self,
+                "The current view is no longer available for an explain.",
+            );
+            return;
+        };
+        let installed = SelectedExportContext::capture(self);
+        let matches_installed = request.context.tab == installed.tab
+            && request.context.session == installed.session
+            && request.context.profile == installed.profile
+            && request.context.database == installed.database
+            && request.context.table == installed.table;
+        if !matches_installed
+            || self.database.as_deref() != Some(context.database.as_str())
+            || self.table.as_deref() != Some(context.table.as_str())
+        {
+            refuse(self, "The current view changed. Run the explain again.");
+            return;
+        }
+        let columns = self.grid.column_metadata();
+        if columns.is_empty() {
+            refuse(
+                self,
+                "The current view is no longer available for an explain.",
+            );
+            return;
+        }
+        let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+            refuse(self, "The explain plan could not be started.");
+            return;
+        };
+
+        let database = context.database.clone();
+        let table = context.table.clone();
+        let worker_context = context.clone();
+        std::thread::spawn(move || {
+            // `None` means the token cancelled the request; the engine's own
+            // ANALYZE policy gate is re-checked here before any worker exists.
+            let outcome: Option<diagnostics::PlanLabOutcome> = (|| {
+                let sql = match engine.render_browse_sql(
+                    database.clone(),
+                    table.clone(),
+                    columns,
+                    request.input,
+                ) {
+                    Ok(sql) => sql,
+                    Err(_) => {
+                        return Some(Err(
+                            "The SQL for the current view could not be generated.".to_owned()
+                        ));
+                    }
+                };
+                if analyze && !my_dbms_ffi::query_is_read_only(&sql) {
+                    return Some(Err(
+                        "Explain analyze only runs for read-only statements.".to_owned()
+                    ));
+                }
+                let api = query::FfiQueryApi::new(&engine);
+                let explain_request = query::ExplainExecutionRequest {
+                    generation,
+                    profile_id: profile_id.clone(),
+                    database: database.clone(),
+                    sql: sql.clone(),
+                    analyze,
+                    token,
+                };
+                match query::execute_explain_request(&api, &explain_request) {
+                    Ok(Some(plan)) => Some(Ok(diagnostics::build_plan_lab_result(
+                        &plan,
+                        sql,
+                        analyze,
+                        database.clone(),
+                        table.clone(),
+                        format!("{engine_kind:?}"),
+                    ))),
+                    Ok(None) => None,
+                    Err(error) => Some(Err(query::safe_error_message(error, engine_kind))),
+                }
+            })();
+            handle.update(move |state, _| {
+                let session = state.diagnostics.session();
+                match outcome {
+                    None => {
+                        let _ = state.diagnostics.plan_lab.settle_cancelled(
+                            generation,
+                            session,
+                            &worker_context,
+                        );
+                    }
+                    Some(outcome) => {
+                        let _ = state.diagnostics.plan_lab.settle(
+                            generation,
+                            session,
+                            &worker_context,
+                            outcome,
+                        );
+                    }
+                }
+            });
+        });
+    }
+}
+
+/// Recompute whether the Diagnostics route has a live browse view to explain.
+/// Tab/session/profile/database changes fence and clear retained plan work.
+pub(super) fn refresh_plan_lab_context(state: &mut State) {
+    if state.route != Route::Diagnostics || !state.diagnostics.visible {
+        return;
+    }
+    let available = state.engine.is_some()
+        && state.has_page
+        && state.displayed_browse_request.is_some()
+        && state.table.is_some()
+        && state.grid.column_count() > 0;
+    let context = if available {
+        let captured = SelectedExportContext::capture(state);
+        Some(crate::diagnostics::PlanLabContext {
+            tab: captured.tab,
+            tab_session: captured.session,
+            profile: captured.profile.unwrap_or_default(),
+            database: captured.database.unwrap_or_default(),
+            table: captured.table.unwrap_or_default(),
+        })
+    } else {
+        None
+    };
+    if state.diagnostics.plan_lab.context != context {
+        state.diagnostics.plan_lab.invalidate();
+        state.diagnostics.plan_lab.context = context;
+    }
 }
 
 pub(super) struct AbsentApi;
@@ -153,6 +316,7 @@ pub(super) fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     if state.route != Route::Diagnostics && state.diagnostics.visible {
         state.diagnostics.close();
     }
+    refresh_plan_lab_context(state);
     let now_ms = (now.max(0.0) * 1000.0) as u64;
     let started = state.diagnostics.request_poll(now_ms);
     drain(state, tx);

@@ -3753,6 +3753,7 @@ fn open_diagnostics(s: &mut State) {
     }
     change_route(s, Route::Diagnostics);
     s.diagnostics.open();
+    diagnostics_dispatch::refresh_plan_lab_context(s);
 }
 
 fn next_page(s: &mut State) {

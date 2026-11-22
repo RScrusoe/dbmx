@@ -3,13 +3,14 @@
 //! Findings are grouped by severity and every suggested fix is copy-only text:
 //! this view has no execution path and no durable state.
 
+use crate::ai_context::{build_prompt, PromptContext};
 use crate::overview::schema_diagnostics::{
     scan_unavailable_message, suggestion_text, ScanState, TriggerState,
 };
 use crate::*;
 use my_dbms_ffi::{SchemaFindingRecord, SchemaFindingSeverity};
 use rune::{col, el, row, text, El, ScrollSpec, TextStyle};
-use rune_kit::Button;
+use rune_kit::{Button, ButtonVariant};
 
 const VIEW_TITLE: &str = "Schema diagnostics";
 const VIEW_SUBTITLE: &str = "Read-only metadata check of the current database";
@@ -148,6 +149,24 @@ pub(crate) fn view(scan: &ScanState, k: &rune_kit::Kit) -> El {
                             .key(format!("schema-scan-copy-{index}")),
                     );
             }
+            let prompt = finding_ai_prompt(
+                finding,
+                scan.identity
+                    .as_ref()
+                    .map(|(_, database)| database.as_str()),
+                data.tables_examined,
+                data.rows_examined,
+            );
+            card = card.child(
+                Button::new("Copy prompt for AI")
+                    .variant(ButtonVariant::Ghost)
+                    .help("Copy a focused explanation prompt for this finding")
+                    .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                        tx.copy(prompt.clone());
+                    })
+                    .build(k)
+                    .key(format!("schema-scan-ai-{index}")),
+            );
             body = body.child(card);
         }
     }
@@ -160,6 +179,35 @@ pub(crate) fn view(scan: &ScanState, k: &rune_kit::Kit) -> El {
         );
     }
     body
+}
+
+/// Builds a bounded, secret-free prompt for one schema finding. The suggested
+/// DDL already shown on screen is the only `raw` text supplied.
+fn finding_ai_prompt(
+    finding: &SchemaFindingRecord,
+    database: Option<&str>,
+    tables_examined: u32,
+    rows_examined: u32,
+) -> String {
+    let mut details: Vec<(&str, String)> = Vec::new();
+    details.push(("Table", finding.object_name.clone()));
+    if let Some(database) = database {
+        details.push(("Database", database.to_owned()));
+    }
+    details.push(("Finding", finding.check_id.clone()));
+    details.push(("Description", finding.explanation.clone()));
+    details.push(("Tables examined", tables_examined.to_string()));
+    details.push(("Rows examined", rows_examined.to_string()));
+    let ctx = PromptContext {
+        title: "Understand this schema finding",
+        sql: None,
+        mode: None,
+        details,
+        raw: suggestion_text(finding),
+        ask:
+            "Explain this schema finding in beginner terms, why it matters, and 2-3 concrete fixes.",
+    };
+    build_prompt(&ctx)
 }
 
 // -- F4 phase 1: read-only trigger source viewer -----------------------------
@@ -421,7 +469,69 @@ mod tests {
     use super::*;
     use crate::overview::schema_diagnostics::TriggerState;
     use my_dbms_ffi::triggers::TriggerRecord;
+    use rune::{Cx, Env, Runtime};
     use rune_kit::Kit;
+
+    fn mounted_finding_prompt(scan: ScanState) -> String {
+        fn view_fn(state: &State, _: &mut Cx<State>) -> El {
+            view(&state.overview.scan, &Kit::neutral(true))
+        }
+        let state = State {
+            overview: crate::overview::OverviewState {
+                scan,
+                ..crate::overview::OverviewState::default()
+            },
+            ..State::default()
+        };
+        let mut runtime = Runtime::new(state, view_fn, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("schema-scan-ai-0"))
+            .expect("mounted schema AI prompt button")
+            .rect;
+        let (x, y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_move(x, y);
+        runtime.frame(0.1);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        clipboard.text().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn schema_finding_ai_prompt_button_mounts_with_bounded_redacted_context() {
+        let secret = "password=supersecret123xyz";
+        let scan = ScanState {
+            identity: Some(("profile-a".into(), "tenant_a".into())),
+            data: Some(my_dbms_ffi::SchemaScanRecord {
+                findings: vec![SchemaFindingRecord {
+                    check_id: "missing-index".into(),
+                    severity: SchemaFindingSeverity::Warning,
+                    object_name: "events".into(),
+                    explanation: "The events table has no index on created_at.".into(),
+                    suggested_sql: Some(format!("CREATE INDEX ix_created_at -- {secret}")),
+                }],
+                tables_examined: 12,
+                rows_examined: 3400,
+                truncated: false,
+            }),
+            ..ScanState::default()
+        };
+        let prompt = mounted_finding_prompt(scan);
+        assert!(prompt.starts_with("# Understand this schema finding\n"));
+        assert!(prompt.contains("Table: events"));
+        assert!(prompt.contains("Database: tenant_a"));
+        assert!(prompt.contains("The events table has no index"));
+        assert!(prompt.contains("Tables examined: 12"));
+        assert!(prompt.contains("Rows examined: 3400"));
+        assert!(prompt.contains("Explain this schema finding in beginner terms"));
+        assert!(prompt.contains("[redacted]"));
+        assert!(!prompt.contains("supersecret123xyz"));
+    }
 
     fn test_view(state: &TriggerState, _cx: &mut Cx<TriggerState>) -> El {
         triggers_view(state, &Kit::neutral(true))

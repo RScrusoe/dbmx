@@ -1,6 +1,7 @@
 //! Rune rendering for the Swift Diagnostics workspace. The host passes a
 //! narrow set of typed callbacks; this module has no dependency on app State.
-use crate::diagnostics::{CaptureState, Event, Model};
+use crate::diagnostics::{CaptureState, Event, Model, PlanLabPhase, PlanLabState};
+use crate::explain_learning::InsightTone;
 use rune::{col, icon, row, spacer, text, El, TextEdit, TextStyle, Tx};
 use rune_kit::{Button, ButtonVariant, TextInput};
 use rune_theme_opencode::icons;
@@ -43,6 +44,11 @@ pub struct Actions<H: 'static> {
     pub reset_filters: Option<fn(&mut H)>,
     pub set_operation: Option<fn(&mut H, String)>,
     pub copy_parameters: Option<fn(&mut H, u64)>,
+    pub plan_lab_explain: Option<fn(&mut H)>,
+    pub plan_lab_analyze: Option<fn(&mut H)>,
+    pub plan_lab_cancel: Option<fn(&mut H)>,
+    pub plan_lab_toggle_raw: Option<fn(&mut H)>,
+    pub plan_lab_copy_prompt: Option<fn(&mut H, &mut Tx)>,
 }
 
 /// Render the host's diagnostics snapshot and editor. Pass the same
@@ -54,6 +60,7 @@ pub fn view<H: 'static>(
     k: &rune_kit::Kit,
     actions: Actions<H>,
     application_logs: El,
+    plan_lab: &PlanLabState,
 ) -> El {
     let mut root = col().w_full().h_full().gap(0.0);
     let mut head = row()
@@ -152,6 +159,11 @@ pub fn view<H: 'static>(
     );
     head = head.child(application_logs);
     root = root.child(head).child(metric_strip(model, k));
+    // Mount the lab only for a live browse context. Without a table context it
+    // has zero geometry, so existing diagnostics captures are unchanged.
+    if plan_lab.context.is_some() {
+        root = root.child(plan_lab_view::<H>(plan_lab, k, &actions));
+    }
     if model.loading {
         root = root.child(
             text("Loading diagnostics…")
@@ -449,6 +461,253 @@ fn metric_strip(m: &Model, k: &rune_kit::Kit) -> El {
     strip
 }
 
+/// Query plan lab for the current browse context. All plan text is precomputed
+/// by the host; this function only lays out bounded, immutable presentation
+/// data and wires explicit intent callbacks.
+fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<H>) -> El {
+    let t = &k.c;
+    let mut section = col()
+        .key("plan-lab-section")
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .radius(9.0)
+        .fill(t.layer_01)
+        .border(1.0, t.border_muted);
+
+    let title = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text("Query plan lab")
+                .font(TextStyle::new(15.0, 650.0))
+                .color(t.text_base),
+        );
+    let title = match lab.context.as_ref() {
+        Some(context) if !context.database.is_empty() || !context.table.is_empty() => title.child(
+            text(format!("{} · {}", context.database, context.table))
+                .font(k.ty.small)
+                .color(t.text_muted),
+        ),
+        _ => title,
+    };
+    section = section.child(title).child(
+        text("EXPLAIN estimates a plan without running the query. EXPLAIN ANALYZE executes the SELECT and compares the estimate with the rows it actually read.")
+            .font(k.ty.small)
+            .color(t.text_muted)
+            .wrap_anywhere(),
+    );
+
+    let mut buttons = row().w_full().flex_wrap().center_y().gap(8.0);
+    let explain = Button::new("Explain")
+        .variant(ButtonVariant::Neutral)
+        .help("Estimate the plan for this table's current view without running it");
+    buttons = buttons.child(if let Some(f) = a.plan_lab_explain {
+        explain.on_press(f).build(k).key("plan-lab-explain")
+    } else {
+        explain.disabled(true).build(k).key("plan-lab-explain")
+    });
+    let analyze = Button::new("Explain analyze (runs the SELECT)")
+        .variant(ButtonVariant::Neutral)
+        .help("Execute the SELECT and compare estimates with actual rows");
+    buttons = buttons.child(if let Some(f) = a.plan_lab_analyze {
+        analyze.on_press(f).build(k).key("plan-lab-analyze")
+    } else {
+        analyze.disabled(true).build(k).key("plan-lab-analyze")
+    });
+    if lab.phase == PlanLabPhase::Running {
+        let status = if lab.running_analyze {
+            "EXPLAIN ANALYZE is executing the SELECT…"
+        } else {
+            "Building query plan…"
+        };
+        section = section.child(
+            text(status)
+                .key("plan-lab-running")
+                .font(TextStyle::new(12.0, 600.0))
+                .color(t.warning.fg),
+        );
+        let cancel = Button::new("Cancel").variant(ButtonVariant::Neutral);
+        buttons = buttons.child(if let Some(f) = a.plan_lab_cancel {
+            cancel.on_press(f).build(k).key("plan-lab-cancel")
+        } else {
+            cancel.disabled(true).build(k).key("plan-lab-cancel")
+        });
+    }
+    section = section.child(buttons);
+
+    if let Some(error) = &lab.error {
+        section = section.child(
+            text(error)
+                .key("plan-lab-error")
+                .color(t.danger.fg)
+                .wrap_anywhere(),
+        );
+    }
+
+    if let Some(result) = &lab.result {
+        section = section.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .items_start()
+                .child(
+                    text("SQL")
+                        .font(k.ty.small)
+                        .color(t.text_faint),
+                )
+                .child(
+                    text(&result.sql)
+                        .key("plan-lab-sql")
+                        .font(k.ty.small)
+                        .color(t.text_muted)
+                        .wrap_anywhere(),
+                ),
+        );
+        section = section.child(
+            text(&result.summary.headline)
+                .key("plan-lab-summary")
+                .font(TextStyle::new(13.0, 600.0))
+                .color(t.text_base)
+                .wrap_anywhere(),
+        );
+        if let Some(gap) = result.summary.estimate_vs_actual.as_deref() {
+            section = section.child(
+                text(gap)
+                    .key("plan-lab-estimate-gap")
+                    .font(TextStyle::new(12.0, 600.0))
+                    .color(t.warning.fg)
+                    .wrap_anywhere(),
+            );
+        }
+        if result.plan_truncated {
+            section = section.child(
+                text("The engine truncated the plan; details may be incomplete.")
+                    .font(k.ty.small)
+                    .color(t.warning.fg),
+            );
+        }
+        for (index, insight) in result.insights.iter().enumerate() {
+            let (label, tint) = match insight.tone {
+                InsightTone::Good => ("good", t.success.fg),
+                InsightTone::Info => ("info", t.text_accent),
+                InsightTone::Warn => ("warn", t.warning.fg),
+                InsightTone::Bad => ("bad", t.danger.fg),
+            };
+            section = section.child(
+                col()
+                    .key(format!("plan-lab-insight-{index}"))
+                    .w_full()
+                    .gap(3.0)
+                    .padding(8.0)
+                    .radius(6.0)
+                    .fill(t.layer_02)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(6.0)
+                            .child(
+                                text(label.to_uppercase())
+                                    .font(TextStyle::new(10.0, 650.0))
+                                    .color(tint),
+                            )
+                            .child(
+                                text(&insight.title)
+                                    .font(TextStyle::new(12.0, 600.0))
+                                    .color(t.text_base),
+                            ),
+                    )
+                    .child(
+                        text(&insight.meaning)
+                            .font(k.ty.small)
+                            .color(t.text_muted)
+                            .wrap_anywhere(),
+                    )
+                    .child(
+                        text(format!("Try: {}", insight.next_step))
+                            .font(k.ty.small)
+                            .color(t.text_accent)
+                            .wrap_anywhere(),
+                    ),
+            );
+        }
+        if !result.glossary.is_empty() {
+            let mut glossary = col()
+                .key("plan-lab-glossary")
+                .w_full()
+                .gap(4.0)
+                .child(text("Signals in this plan").font(k.ty.body).color(t.text_base));
+            for (term, definition) in &result.glossary {
+                glossary = glossary.child(
+                    text(format!("{term}: {definition}"))
+                        .font(k.ty.small)
+                        .color(t.text_muted)
+                        .wrap_anywhere(),
+                );
+            }
+            section = section.child(glossary);
+        }
+        let mut footer = row().gap(8.0).flex_wrap().center_y();
+        if result.raw.is_some() {
+            let (label, help) = if lab.raw_expanded {
+                ("Hide raw plan", "Collapse the bounded plan data")
+            } else {
+                ("View raw plan", "Show the bounded plan data returned by the engine")
+            };
+            let toggle = Button::new(label).variant(ButtonVariant::Ghost).help(help);
+            footer = footer.child(if let Some(f) = a.plan_lab_toggle_raw {
+                toggle.on_press(f).build(k).key("plan-lab-raw-toggle")
+            } else {
+                toggle.disabled(true).build(k).key("plan-lab-raw-toggle")
+            });
+        }
+        let copy = Button::new("Copy prompt for AI")
+            .variant(ButtonVariant::Neutral)
+            .help("Copy a redacted prompt with this SQL and plan");
+        footer = footer.child(if let Some(f) = a.plan_lab_copy_prompt {
+            copy.on_press_tx(f).build(k).key("plan-lab-copy-prompt")
+        } else {
+            copy.disabled(true).build(k).key("plan-lab-copy-prompt")
+        });
+        section = section.child(footer);
+        if let Some(raw) = &result.raw {
+            if lab.raw_expanded {
+                section = section.child(
+                    col()
+                        .key("plan-lab-raw")
+                        .w_full()
+                        .max_h(220.0)
+                        .padding(10.0)
+                        .scroll(rune::ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .border(1.0, t.border_muted)
+                        .radius(6.0)
+                        .fill(t.layer_02)
+                        .child(
+                            text(raw)
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(t.text_muted)
+                                .wrap_anywhere(),
+                        ),
+                );
+            }
+        }
+    } else if lab.phase != PlanLabPhase::Running {
+        section = section.child(
+            text("Run Explain or Explain analyze to see the plan for this table's current view.")
+                .key("plan-lab-empty")
+                .font(k.ty.small)
+                .color(t.text_muted)
+                .wrap_anywhere(),
+        );
+    }
+    section
+}
+
 fn detail_view<H: 'static>(m: &Model, e: &Event, k: &rune_kit::Kit, a: Actions<H>) -> El {
     let mut d = col()
         .grow(1.0)
@@ -659,6 +918,109 @@ fn format_event_time(timestamp_ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostics::{build_plan_lab_result, PlanLabContext, PlanLabPhase};
+
+    fn lab_with_context(result: bool) -> PlanLabState {
+        use my_dbms_ffi::{ExplainPlan, ExplainPlanNode};
+        let mut lab = PlanLabState::default();
+        lab.context = Some(PlanLabContext {
+            database: "tenant".into(),
+            table: "orders".into(),
+            ..Default::default()
+        });
+        if result {
+            let plan = ExplainPlan {
+                root: Some(ExplainPlanNode {
+                    id: 1,
+                    operation: "TABLE".into(),
+                    detail: Some("orders · ALL · NULL · Using filesort".into()),
+                    ..Default::default()
+                }),
+                node_count: 1,
+                truncated: false,
+                analyze: false,
+            };
+            lab.result = Some(build_plan_lab_result(
+                &plan,
+                "SELECT * FROM orders".into(),
+                false,
+                "tenant".into(),
+                "orders".into(),
+                "MySql".into(),
+            ));
+            lab.phase = PlanLabPhase::Done;
+        }
+        lab
+    }
+
+    fn render_lab(lab: &PlanLabState, cx: &mut rune::Cx<PlanLabState>) -> El {
+        let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+        plan_lab_view::<PlanLabState>(lab, &kit, &Actions::<PlanLabState>::default())
+    }
+
+    #[test]
+    fn plan_lab_view_renders_bounded_result_keys() {
+        use rune::{Env, Runtime};
+        let mut rt = Runtime::new(
+            lab_with_context(true),
+            render_lab,
+            (900.0, 700.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let keys: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.key)
+            .collect();
+        for key in [
+            "plan-lab-section",
+            "plan-lab-explain",
+            "plan-lab-analyze",
+            "plan-lab-summary",
+            "plan-lab-insight-0",
+            "plan-lab-glossary",
+            "plan-lab-raw-toggle",
+            "plan-lab-copy-prompt",
+        ] {
+            assert!(keys.iter().any(|k| k == key), "missing key {key}");
+        }
+        assert!(!keys.iter().any(|k| k == "plan-lab-raw"));
+    }
+
+    #[test]
+    fn plan_lab_view_shows_empty_state_and_running_label() {
+        use rune::{Env, Runtime};
+        let mut empty = Runtime::new(
+            lab_with_context(false),
+            render_lab,
+            (900.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        empty.frame(0.0);
+        assert!(empty
+            .elements()
+            .into_iter()
+            .any(|e| e.key.as_deref() == Some("plan-lab-empty")));
+
+        let mut running_state = lab_with_context(false);
+        running_state.phase = PlanLabPhase::Running;
+        running_state.running_analyze = true;
+        let mut running = Runtime::new(
+            running_state,
+            render_lab,
+            (900.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        running.frame(0.0);
+        let elements = running.elements();
+        assert!(elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("plan-lab-running")));
+        assert!(elements
+            .iter()
+            .any(|e| e.text.as_deref() == Some("EXPLAIN ANALYZE is executing the SELECT…")));
+    }
 
     #[test]
     fn narrow_metric_strip_wheel_reveals_final_metric() {

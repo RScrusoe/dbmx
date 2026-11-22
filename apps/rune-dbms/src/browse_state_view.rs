@@ -4,10 +4,11 @@
 //! stay meaningful; only the composition and visual weight change.
 
 use my_dbms_ffi::{TableFilterInput, TableFilterOperator};
-use rune::{col, icon, row, text, El, Icon, TextStyle};
+use rune::{col, icon, row, text, El, Icon, TextStyle, Tx};
 use rune_kit::{Button, ButtonVariant, Kit};
 
 use crate::{
+    ai_context::{build_prompt, PromptContext},
     cancel_and_load_without_filters, request_table_page, retry_without_filters, State,
     SLOW_LOAD_ESCAPE_SECS,
 };
@@ -135,6 +136,20 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
     }
     body = body.child(actions);
 
+    if slow || failed {
+        let prompt = browse_ai_prompt(s);
+        body = body.child(
+            Button::new("Copy prompt for AI")
+                .variant(ButtonVariant::Ghost)
+                .help("Copy a focused explanation prompt for this load")
+                .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                    tx.copy(prompt.clone());
+                })
+                .build(k)
+                .key("browse-page-copy-ai-prompt"),
+        );
+    }
+
     if slow {
         body = body.child(
             text("You can keep waiting — the current request is still running.")
@@ -176,6 +191,60 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
                         .child(body),
                 ),
         )
+}
+
+/// Builds a bounded, secret-free prompt for the slow/failed load card. The
+/// generated browse SQL is rendered on demand by the engine and is not retained
+/// in `State`, so no `raw` section is supplied here.
+fn browse_ai_prompt(s: &State) -> String {
+    let mut details: Vec<(&str, String)> = Vec::new();
+    if let Some(profile) = s.profile.as_deref() {
+        details.push(("Profile", profile.to_owned()));
+    }
+    if let Some(database) = s.database.as_deref() {
+        details.push(("Database", database.to_owned()));
+    }
+    details.push((
+        "Table",
+        s.table.as_deref().unwrap_or("this table").to_owned(),
+    ));
+    details.push(("Elapsed seconds", s.table_load_elapsed_secs.to_string()));
+    details.push((
+        "Status",
+        if s.status.trim().is_empty() {
+            "none".to_owned()
+        } else {
+            s.status.trim().to_owned()
+        },
+    ));
+    if let Some(error) = s.error.as_deref() {
+        details.push(("Error", error.to_owned()));
+    }
+    let filters: Vec<String> = s
+        .browse
+        .filters
+        .iter()
+        .take(MAX_FILTER_LINES)
+        .map(filter_line)
+        .collect();
+    if !filters.is_empty() {
+        details.push(("Filters", filters.join(" | ")));
+    }
+    if let Some(sort) = s.browse.sort.as_ref() {
+        details.push((
+            "Sort",
+            format!("{} {}", sort.column, sort_direction(sort.direction)),
+        ));
+    }
+    let ctx = PromptContext {
+        title: "Why this table load is slow (or failed)",
+        sql: None,
+        mode: None,
+        details,
+        raw: None,
+        ask: "Given the table, filters, timing and error, explain the likely cause, what these filters mean for the query, and what I should try next. Be concrete and beginner friendly.",
+    };
+    build_prompt(&ctx)
 }
 
 fn applied_filters(s: &State, k: &Kit, slow: bool) -> El {
@@ -302,6 +371,62 @@ fn operator_label(operator: TableFilterOperator) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::{Cx, Env, Runtime};
+
+    fn mounted_prompt_text(state: State) -> String {
+        fn test_view(state: &State, _: &mut Cx<State>) -> El {
+            view(state, &Kit::neutral(true))
+        }
+        let mut runtime = Runtime::new(state, test_view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("browse-page-copy-ai-prompt"))
+            .expect("mounted browse AI prompt button")
+            .rect;
+        let (x, y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_move(x, y);
+        runtime.frame(0.1);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        clipboard.text().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn slow_load_ai_prompt_button_mounts_with_bounded_redacted_context() {
+        let secret = "password=supersecret123xyz";
+        let state = State {
+            profile: Some("profile-a".into()),
+            database: Some("tenant_a".into()),
+            table: Some("candidates".into()),
+            table_load_elapsed_secs: SLOW_LOAD_ESCAPE_SECS,
+            loading: true,
+            browse: crate::browse::BrowseState {
+                filters: vec![TableFilterInput {
+                    column: "notes".into(),
+                    operator: TableFilterOperator::Contains,
+                    value: Some(secret.into()),
+                    second_value: None,
+                }],
+                ..crate::browse::BrowseState::default()
+            },
+            ..State::default()
+        };
+        let prompt = mounted_prompt_text(state);
+        assert!(prompt.starts_with("# Why this table load is slow (or failed)\n"));
+        assert!(prompt.contains("Profile: profile-a"));
+        assert!(prompt.contains("Database: tenant_a"));
+        assert!(prompt.contains("Table: candidates"));
+        assert!(prompt.contains("Filters:"));
+        assert!(prompt.contains("notes"));
+        assert!(prompt.contains("Given the table, filters, timing and error"));
+        assert!(prompt.contains("[redacted]"));
+        assert!(!prompt.contains("supersecret123xyz"));
+    }
 
     #[test]
     fn filter_line_shows_column_operator_and_value() {

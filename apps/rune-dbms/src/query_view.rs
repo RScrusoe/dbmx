@@ -25,6 +25,7 @@ use super::{
     QueryContext, QueryExecutionRequest, QueryExecutionToken, QueryRunResult, StatementSelection,
     MAX_QUERY_ROWS,
 };
+use crate::ai_context::{build_prompt, PromptContext};
 use crate::grid::{inspector::InspectorValueStyle, GridState, HeaderSortScope};
 use crate::query_history::{HistoryEntry, HistoryStatus, QueryHistory, SnippetDraft};
 use rune::{col, el, row, text, Cx, El, Icon, Key, ScrollSpec, TextEdit, TextStyle, Tx};
@@ -446,6 +447,33 @@ pub fn server_cancel_completed<H: QueryConsoleHost>(
     }
 }
 
+/// Builds a bounded, secret-free prompt for the installed query result. No
+/// result or plan text is retained as a string in the model, so only `sql` and
+/// the bounded completion metadata are supplied.
+fn query_result_ai_prompt(model: &QueryConsoleModel) -> String {
+    let mut details: Vec<(&str, String)> = Vec::new();
+    details.push(("Row count", model.result_rows.to_string()));
+    details.push(("Result", model.message.clone()));
+    if let Some(error) = model.error.as_deref() {
+        details.push(("Error", error.to_owned()));
+    }
+    if model.has_more {
+        details.push((
+            "Notice",
+            "The result is bounded; more rows are available through Load more.".to_owned(),
+        ));
+    }
+    let ctx = PromptContext {
+        title: "Understand this query result",
+        sql: Some(&model.last_run_sql),
+        mode: None,
+        details,
+        raw: None,
+        ask: "Explain what this query does in beginner terms, any performance concern, and 2-3 improvements.",
+    };
+    build_prompt(&ctx)
+}
+
 /// Single-line presentation of the exact run SQL. Only the display is bounded;
 /// the label and tooltip keep the original bytes, and Copy uses them verbatim.
 fn sql_result_preview(sql: &str) -> String {
@@ -693,6 +721,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
     } else {
         let exact = model.last_run_sql.clone();
         let copy_exact = exact.clone();
+        let ai_prompt = query_result_ai_prompt(model);
         let mut sql_row = row()
             .key("query-result-sql")
             .w_full()
@@ -739,6 +768,14 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                     .on_press(|host: &mut H| open_in_new_console_tab(host))
                     .build(kit)
                     .key("query-open-in-new-tab"),
+            )
+            .child(
+                Button::new("Copy prompt for AI")
+                    .variant(ButtonVariant::Ghost)
+                    .help("Copy a focused explanation prompt for this result")
+                    .on_press_tx(move |_: &mut H, tx: &mut Tx| tx.copy(ai_prompt.clone()))
+                    .build(kit)
+                    .key("query-result-ai-prompt"),
             )
     };
 
@@ -3417,6 +3454,49 @@ mod tests {
                 .iter()
                 .any(|element| element.key.as_deref() == Some("query-load-more")));
         }
+    }
+
+    #[test]
+    fn result_ai_prompt_button_mounts_with_bounded_redacted_context() {
+        let secret = "password=supersecret123xyz";
+        let mut host = FormatHost::default();
+        host.model.last_run_sql = format!("SELECT * FROM users WHERE note = '{secret}'");
+        host.model.result_rows = 1;
+        host.model.message = "1 statement complete · 1 row · 12 ms".to_owned();
+        host.model.has_more = true;
+        let mut runtime = Runtime::new(
+            host,
+            |host, cx| {
+                let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+                view(host, cx, &kit)
+            },
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("query-result-ai-prompt"))
+            .expect("mounted query AI prompt button")
+            .rect;
+        let (x, y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_move(x, y);
+        runtime.frame(0.1);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        let prompt = clipboard.text().unwrap_or_default();
+        assert!(prompt.starts_with("# Understand this query result\n"));
+        assert!(prompt.contains("SQL:\n"));
+        assert!(prompt.contains("Row count: 1"));
+        assert!(prompt.contains("12 ms"));
+        assert!(prompt.contains("The result is bounded"));
+        assert!(prompt.contains("Explain what this query does in beginner terms"));
+        assert!(prompt.contains("[redacted]"));
+        assert!(!prompt.contains("supersecret123xyz"));
     }
 
     #[test]

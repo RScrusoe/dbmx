@@ -26,8 +26,10 @@
 //! // Route/window close: s.diagnostics.close(); capture continues and the trace is retained.
 //! ```
 
-use crate::diagnostics::{self, Action, CaptureState, Model, WorkerResult};
+use crate::ai_context::{self, PromptContext};
+use crate::diagnostics::{self, Action, CaptureState, Model, PlanLabState, WorkerResult};
 use crate::diagnostics_view::{self, Actions};
+use crate::query::QueryExecutionToken;
 use my_dbms_ffi::DiagnosticsSnapshotRecord;
 use rune::{col, row, text, Cx, El, Key, KeyEvent, TextEdit, TextStyle, Tx};
 use rune_kit::{Button, ButtonVariant, Kit};
@@ -96,6 +98,9 @@ pub struct HostState {
     queued: VecDeque<Queued>,
     reviewed_sql: Option<(u64, String)>,
     pub last_poll_ms: Option<u64>,
+    /// Query plan lab: a separate, bounded EXPLAIN projection that never
+    /// touches the SQL console's controller, token, or cancellation path.
+    pub plan_lab: PlanLabState,
     /// Optional because constructing the macOS log service can fail on a
     /// restricted or unsupported host. No log operation runs until requested.
     pub application_logs: Option<diagnostics_view::application_logs_host::HostState>,
@@ -117,6 +122,7 @@ impl Default for HostState {
             queued: VecDeque::new(),
             reviewed_sql: None,
             last_poll_ms: None,
+            plan_lab: PlanLabState::default(),
             application_logs: None,
             application_logs_error: None,
         }
@@ -141,7 +147,11 @@ impl HostState {
             .retain(|item| matches!(item.effect, Effect::Action(_)));
         self.confirmation = None;
         self.reviewed_sql = None;
+        self.plan_lab.invalidate();
         self.model.set_visible(false);
+    }
+    pub fn session(&self) -> u64 {
+        self.session
     }
     pub fn open(&mut self) {
         if !self.visible {
@@ -295,6 +305,17 @@ pub trait Host: 'static {
     fn diagnostics(&self) -> &HostState;
     fn diagnostics_mut(&mut self) -> &mut HostState;
     fn diagnostics_api(&self) -> Arc<dyn diagnostics::Api>;
+    /// Dispatch one EXPLAIN / EXPLAIN ANALYZE for the current browse view on
+    /// the dedicated plan-lab path. The host must never route this through the
+    /// SQL console controller or its cancellation token. Default keeps test
+    /// hosts inert.
+    fn diagnostics_plan_lab_explain(
+        &mut self,
+        _analyze: bool,
+        _generation: u64,
+        _token: QueryExecutionToken,
+    ) {
+    }
     fn application_logs(&self) -> Option<&diagnostics_view::application_logs_host::HostState> {
         self.diagnostics().application_logs.as_ref()
     }
@@ -340,8 +361,14 @@ pub fn view<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
             toggle_slow: Some(toggle_slow::<H>),
             reset_filters: Some(reset_filters::<H>),
             set_operation: Some(set_operation::<H>),
+            plan_lab_explain: Some(plan_lab_explain::<H>),
+            plan_lab_analyze: Some(plan_lab_analyze::<H>),
+            plan_lab_cancel: Some(plan_lab_cancel::<H>),
+            plan_lab_toggle_raw: Some(plan_lab_toggle_raw::<H>),
+            plan_lab_copy_prompt: Some(plan_lab_copy_prompt::<H>),
         },
         application_logs,
+        &state.plan_lab,
     );
     let _ = cx;
     if let Some(which) = state.confirmation {
@@ -625,6 +652,69 @@ fn set_operation<H: Host>(h: &mut H, value: String) {
     }
     h.diagnostics_mut().model.filter.operation = (!value.is_empty()).then_some(value);
 }
+fn arm_plan_lab<H: Host>(h: &mut H, analyze: bool) -> Option<(u64, QueryExecutionToken)> {
+    if !h.diagnostics().visible {
+        return None;
+    }
+    let context = h.diagnostics().plan_lab.context.clone()?;
+    let session = h.diagnostics().session();
+    let armed = h
+        .diagnostics_mut()
+        .plan_lab
+        .begin(context, session, analyze);
+    Some(armed)
+}
+fn plan_lab_explain<H: Host>(h: &mut H) {
+    if let Some((generation, token)) = arm_plan_lab::<H>(h, false) {
+        h.diagnostics_plan_lab_explain(false, generation, token);
+    }
+}
+fn plan_lab_analyze<H: Host>(h: &mut H) {
+    if let Some((generation, token)) = arm_plan_lab::<H>(h, true) {
+        h.diagnostics_plan_lab_explain(true, generation, token);
+    }
+}
+fn plan_lab_cancel<H: Host>(h: &mut H) {
+    if h.diagnostics().visible {
+        h.diagnostics_mut().plan_lab.cancel();
+    }
+}
+fn plan_lab_toggle_raw<H: Host>(h: &mut H) {
+    if h.diagnostics().visible {
+        let lab = &mut h.diagnostics_mut().plan_lab;
+        lab.raw_expanded = !lab.raw_expanded;
+    }
+}
+fn plan_lab_copy_prompt<H: Host>(h: &mut H, tx: &mut Tx) {
+    if !h.diagnostics().visible {
+        return;
+    }
+    let Some(result) = h.diagnostics().plan_lab.result.as_ref() else {
+        return;
+    };
+    let mode = if result.analyze {
+        "EXPLAIN ANALYZE"
+    } else {
+        "EXPLAIN"
+    };
+    let mut details = vec![
+        ("table", result.table.clone()),
+        ("database", result.database.clone()),
+        ("engine", result.engine.clone()),
+    ];
+    if let Some(note) = &result.summary.estimate_vs_actual {
+        details.push(("estimate vs actual", note.clone()));
+    }
+    let prompt = ai_context::build_prompt(&PromptContext {
+        title: "Query plan review",
+        sql: Some(&result.sql),
+        mode: Some(mode),
+        details,
+        raw: result.raw.as_deref(),
+        ask: "Explain this plan in beginner terms: name the single biggest bottleneck and suggest 2-3 concrete index or query changes. Do not invent schema details.",
+    });
+    tx.copy(prompt);
+}
 fn cancel<H: Host>(h: &mut H) {
     if !h.diagnostics().visible {
         return;
@@ -856,6 +946,41 @@ pub fn deliver_copy(
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    #[test]
+    fn plan_lab_actions_arm_cancel_and_toggle_on_the_dedicated_path() {
+        use crate::diagnostics::PlanLabContext;
+        let mut host = RuntimeHost {
+            state: HostState::default(),
+            api: Arc::new(FakeApi::default()),
+        };
+        host.state.open();
+        host.state.plan_lab.context = Some(PlanLabContext {
+            database: "tenant".into(),
+            table: "orders".into(),
+            ..Default::default()
+        });
+        plan_lab_explain::<RuntimeHost>(&mut host);
+        assert_eq!(
+            host.state.plan_lab.phase,
+            crate::diagnostics::PlanLabPhase::Running
+        );
+        assert!(!host.state.plan_lab.running_analyze);
+        let first_generation = host.state.plan_lab.generation;
+
+        plan_lab_analyze::<RuntimeHost>(&mut host);
+        assert!(host.state.plan_lab.running_analyze);
+        assert_ne!(host.state.plan_lab.generation, first_generation);
+
+        plan_lab_toggle_raw::<RuntimeHost>(&mut host);
+        assert!(host.state.plan_lab.raw_expanded);
+
+        plan_lab_cancel::<RuntimeHost>(&mut host);
+        assert_eq!(
+            host.state.plan_lab.phase,
+            crate::diagnostics::PlanLabPhase::Idle
+        );
+    }
+
     #[test]
     fn lifecycle_dispatch_is_single_flight_and_stale_work_is_rejected() {
         let mut h = HostState::default();

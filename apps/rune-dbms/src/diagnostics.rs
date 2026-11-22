@@ -422,9 +422,376 @@ pub fn apply_local(m: &mut Model, a: Action) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Query plan lab (F-121 / T-114)
+//
+// The plan lab is a separate, bounded projection of an EXPLAIN plan. It never
+// shares the SQL console's controller, token, or cancellation path. All state
+// here is session-only and fenced by generation, diagnostics session, and the
+// browse context that produced the statement.
+// ---------------------------------------------------------------------------
+
+use crate::explain_learning::{self, PlanInsight, PlanSummary};
+use crate::query::QueryExecutionToken;
+use my_dbms_ffi::{ExplainPlan, ExplainPlanNode};
+
+pub const PLAN_RAW_LIMIT: usize = 16 * 1024;
+const MAX_INSIGHT_NODES: usize = 512;
+const MAX_RAW_DEPTH: usize = 24;
+const MAX_RAW_CHILDREN: usize = 32;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlanLabPhase {
+    #[default]
+    Idle,
+    Running,
+    Done,
+    Error,
+}
+
+/// Identity of the browse context the lab statement was rendered from. Route
+/// is deliberately absent: the lab runs from Diagnostics over a Browse page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlanLabContext {
+    pub tab: String,
+    pub tab_session: String,
+    pub profile: String,
+    pub database: String,
+    pub table: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlanLabResult {
+    pub sql: String,
+    pub analyze: bool,
+    pub database: String,
+    pub table: String,
+    pub engine: String,
+    pub summary: PlanSummary,
+    pub insights: Vec<PlanInsight>,
+    pub glossary: Vec<(String, String)>,
+    pub raw: Option<String>,
+    pub plan_truncated: bool,
+}
+
+pub type PlanLabOutcome = Result<PlanLabResult, String>;
+
+#[derive(Clone, Debug)]
+pub struct PlanLabState {
+    pub context: Option<PlanLabContext>,
+    pub phase: PlanLabPhase,
+    pub result: Option<PlanLabResult>,
+    pub error: Option<String>,
+    pub raw_expanded: bool,
+    pub generation: u64,
+    pub session: u64,
+    pub running_analyze: bool,
+    token: Option<QueryExecutionToken>,
+}
+
+impl Default for PlanLabState {
+    fn default() -> Self {
+        Self {
+            context: None,
+            phase: PlanLabPhase::Idle,
+            result: None,
+            error: None,
+            raw_expanded: false,
+            generation: 0,
+            session: 0,
+            running_analyze: false,
+            token: None,
+        }
+    }
+}
+
+impl PlanLabState {
+    /// Arm one request. Returns the generation and the fresh token the worker
+    /// must carry; no other query path sees either value.
+    pub fn begin(
+        &mut self,
+        context: PlanLabContext,
+        session: u64,
+        analyze: bool,
+    ) -> (u64, QueryExecutionToken) {
+        self.context = Some(context);
+        self.session = session;
+        self.generation = self.generation.wrapping_add(1);
+        self.phase = PlanLabPhase::Running;
+        self.result = None;
+        self.error = None;
+        self.raw_expanded = false;
+        self.running_analyze = analyze;
+        let token = QueryExecutionToken::new();
+        self.token = Some(token.clone());
+        (self.generation, token)
+    }
+
+    pub fn is_current(&self, generation: u64, session: u64, context: &PlanLabContext) -> bool {
+        self.phase == PlanLabPhase::Running
+            && self.generation == generation
+            && self.session == session
+            && self.context.as_ref() == Some(context)
+    }
+
+    pub fn settle(
+        &mut self,
+        generation: u64,
+        session: u64,
+        context: &PlanLabContext,
+        outcome: PlanLabOutcome,
+    ) -> bool {
+        if !self.is_current(generation, session, context) {
+            return false;
+        }
+        self.token = None;
+        match outcome {
+            Ok(result) => {
+                self.result = Some(result);
+                self.error = None;
+                self.phase = PlanLabPhase::Done;
+            }
+            Err(message) => {
+                self.result = None;
+                self.error = Some(message);
+                self.phase = PlanLabPhase::Error;
+            }
+        }
+        true
+    }
+
+    pub fn settle_cancelled(
+        &mut self,
+        generation: u64,
+        session: u64,
+        context: &PlanLabContext,
+    ) -> bool {
+        if !self.is_current(generation, session, context) {
+            return false;
+        }
+        self.token = None;
+        self.phase = PlanLabPhase::Idle;
+        true
+    }
+
+    /// Explicit Cancel: stop the in-flight worker and fence its late result.
+    pub fn cancel(&mut self) {
+        if let Some(token) = self.token.take() {
+            token.cancel();
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.phase = PlanLabPhase::Idle;
+        self.result = None;
+        self.error = None;
+        self.raw_expanded = false;
+    }
+
+    /// Context, route, tab, profile, or database changed. Drop retained work
+    /// and results so nothing from the previous context can be displayed.
+    pub fn invalidate(&mut self) {
+        if let Some(token) = self.token.take() {
+            token.cancel();
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.context = None;
+        self.phase = PlanLabPhase::Idle;
+        self.result = None;
+        self.error = None;
+        self.raw_expanded = false;
+    }
+}
+
+/// Turn a bounded typed plan into the presentation data the lab renders. All
+/// text is derived from the already-bounded model; no engine or SQL is touched.
+pub fn build_plan_lab_result(
+    plan: &ExplainPlan,
+    sql: String,
+    analyze: bool,
+    database: String,
+    table: String,
+    engine: String,
+) -> PlanLabResult {
+    let summary = explain_learning::summarize(plan);
+    let mut insights: Vec<PlanInsight> = Vec::new();
+    if let Some(root) = &plan.root {
+        let mut stack: Vec<&ExplainPlanNode> = vec![root];
+        let mut visited = 0usize;
+        while let Some(node) = stack.pop() {
+            if visited >= MAX_INSIGHT_NODES {
+                break;
+            }
+            visited += 1;
+            if let Some(insight) = explain_learning::node_insight(node, analyze) {
+                insights.push(insight);
+            }
+            for child in node.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+    let glossary = explain_learning::glossary(plan);
+    let raw = raw_plan_json(plan);
+    PlanLabResult {
+        sql,
+        analyze,
+        database,
+        table,
+        engine,
+        summary,
+        insights,
+        glossary,
+        raw,
+        plan_truncated: plan.truncated,
+    }
+}
+
+fn raw_node(node: &ExplainPlanNode, depth: usize) -> serde_json::Value {
+    let mut children = Vec::new();
+    if depth < MAX_RAW_DEPTH {
+        for child in node.children.iter().take(MAX_RAW_CHILDREN) {
+            children.push(raw_node(child, depth + 1));
+        }
+    }
+    serde_json::json!({
+        "operation": node.operation,
+        "detail": node.detail,
+        "estimated_cost": node.estimated_cost,
+        "estimated_rows": node.estimated_rows,
+        "actual_rows": node.actual_rows,
+        "actual_time_ms": node.actual_time_ms,
+        "children": children,
+    })
+}
+
+/// The typed plan carries no raw server text, so expose a bounded JSON
+/// projection of exactly the fields the engine returned.
+fn raw_plan_json(plan: &ExplainPlan) -> Option<String> {
+    let root = plan.root.as_ref()?;
+    let value = serde_json::json!({
+        "analyze": plan.analyze,
+        "node_count": plan.node_count,
+        "truncated": plan.truncated,
+        "root": raw_node(root, 0),
+    });
+    let text = serde_json::to_string_pretty(&value).ok()?;
+    Some(bounded_text(text, PLAN_RAW_LIMIT))
+}
+
+fn bounded_text(mut text: String, limit: usize) -> String {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut cut = limit;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    text.push_str("\n…[truncated]…");
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan_lab_node() -> ExplainPlanNode {
+        ExplainPlanNode {
+            id: 1,
+            operation: "TABLE".into(),
+            detail: Some("orders · ALL · NULL · Using filesort".into()),
+            estimated_rows: Some(10.0),
+            actual_rows: Some(200),
+            ..Default::default()
+        }
+    }
+
+    fn plan_lab_plan(analyze: bool) -> ExplainPlan {
+        ExplainPlan {
+            root: Some(plan_lab_node()),
+            node_count: 1,
+            truncated: false,
+            analyze,
+        }
+    }
+
+    #[test]
+    fn plan_lab_result_uses_explain_learning_and_bounds_raw() {
+        let result = build_plan_lab_result(
+            &plan_lab_plan(true),
+            "SELECT * FROM orders".into(),
+            true,
+            "tenant".into(),
+            "orders".into(),
+            "MySql".into(),
+        );
+        assert!(result.summary.headline.contains("1 full scan"));
+        assert!(!result.insights.is_empty());
+        assert_eq!(result.insights[0].title, "Full table scan");
+        assert!(!result.glossary.is_empty());
+        let raw = result.raw.unwrap();
+        assert!(raw.contains("\"operation\": \"TABLE\""));
+        assert!(raw.len() <= PLAN_RAW_LIMIT);
+        assert!(result.sql.contains("SELECT"));
+    }
+
+    #[test]
+    fn plan_lab_begin_settle_and_cancel_are_generation_and_session_fenced() {
+        let mut lab = PlanLabState::default();
+        let context = PlanLabContext {
+            table: "orders".into(),
+            ..Default::default()
+        };
+        let (generation, token) = lab.begin(context.clone(), 7, false);
+        assert_eq!(lab.phase, PlanLabPhase::Running);
+        assert!(lab.is_current(generation, 7, &context));
+        assert!(!lab.is_current(generation, 8, &context));
+
+        let outcome = Ok(build_plan_lab_result(
+            &plan_lab_plan(false),
+            "SELECT 1".into(),
+            false,
+            "db".into(),
+            "orders".into(),
+            "MySql".into(),
+        ));
+        assert!(!lab.settle(generation, 8, &context, outcome.clone()));
+        assert!(lab.settle(generation, 7, &context, outcome));
+        assert_eq!(lab.phase, PlanLabPhase::Done);
+        assert!(token.is_cancelled() == false);
+
+        let (generation, token) = lab.begin(context.clone(), 7, true);
+        lab.cancel();
+        assert!(token.is_cancelled());
+        assert_eq!(lab.phase, PlanLabPhase::Idle);
+        assert!(!lab.settle(generation, 7, &context, Err("late".into())));
+    }
+
+    #[test]
+    fn plan_lab_invalidate_clears_context_result_and_pending() {
+        let mut lab = PlanLabState::default();
+        let context = PlanLabContext {
+            table: "orders".into(),
+            ..Default::default()
+        };
+        let (generation, token) = lab.begin(context.clone(), 3, false);
+        lab.invalidate();
+        assert!(token.is_cancelled());
+        assert!(lab.context.is_none());
+        assert!(lab.result.is_none());
+        assert!(!lab.settle(
+            generation,
+            3,
+            &context,
+            Ok(build_plan_lab_result(
+                &plan_lab_plan(false),
+                "SELECT 1".into(),
+                false,
+                "db".into(),
+                "orders".into(),
+                "MySql".into()
+            ))
+        ));
+    }
 
     #[test]
     fn slow_filter_defaults_to_500ms_threshold() {
