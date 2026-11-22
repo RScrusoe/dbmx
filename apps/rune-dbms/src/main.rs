@@ -1,6 +1,7 @@
 mod browse;
 mod browse_presentation_host;
 mod browse_refresh_host;
+mod browse_state_view;
 #[cfg(test)]
 mod cache_acceptance_tests;
 mod cell_editor;
@@ -5092,88 +5093,8 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .child(selection_segment)
             .child(status_bar_view);
         content = content.child(footer);
-    } else if let Some(table) = s.table.as_deref() {
-        let slow_load = s.loading && s.table_load_elapsed_secs >= SLOW_LOAD_ESCAPE_SECS;
-        let loading_copy = if s.loading {
-            if slow_load {
-                format!(
-                    "Still running after {}s. The saved filters may be slow — you can stop and load without them.",
-                    s.table_load_elapsed_secs
-                )
-            } else {
-                "Loading table…".to_owned()
-            }
-        } else {
-            s.status.clone()
-        };
-        let failed = !s.loading && s.error.is_some();
-        let can_retry_without_filters =
-            failed && (!s.browse.filters.is_empty() || s.browse.sort.is_some());
-        let state_title = if failed {
-            "Couldn't load table".to_owned()
-        } else {
-            format!("{table} · No page loaded")
-        };
-        let mut empty = col()
-            .key("browse-page-unavailable")
-            .w_full()
-            .gap(8.0)
-            .padding(16.0)
-            .child(
-                text(state_title)
-                    .font(k.ty.ui_medium)
-                    .key("browse-page-state-title"),
-            );
-        empty = empty.child(
-            text(loading_copy)
-                .font(k.ty.body)
-                .color(k.c.text_muted)
-                .wrap_anywhere(),
-        );
-        if let Some(error) = s.error.as_deref() {
-            empty = empty.child(
-                text(error)
-                    .key("browse-page-error")
-                    .font(k.ty.body)
-                    .color(k.c.danger.fg)
-                    .wrap_anywhere(),
-            );
-        }
-        empty = empty.child(
-            row().w_full().child(
-                Button::new("Retry loading table")
-                    .variant(ButtonVariant::Neutral)
-                    .disabled(s.loading)
-                    .on_press(|state: &mut State| {
-                        request_table_page(state, false, state.browse.sort.clone())
-                    })
-                    .build(&k)
-                    .key("browse-page-retry"),
-            ),
-        );
-        if can_retry_without_filters {
-            empty = empty.child(
-                row().w_full().child(
-                    Button::new("Retry without filters")
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(retry_without_filters)
-                        .build(&k)
-                        .key("browse-page-retry-without-filters"),
-                ),
-            );
-        }
-        if slow_load {
-            empty = empty.child(
-                row().w_full().child(
-                    Button::new("Stop and load without filters")
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(cancel_and_load_without_filters)
-                        .build(&k)
-                        .key("load-without-filters"),
-                ),
-            );
-        }
-        content = content.child(empty);
+    } else if s.table.is_some() {
+        content = content.child(browse_state_view::view(s, &k));
     } else {
         content = content.child(
             text(if s.loading {
