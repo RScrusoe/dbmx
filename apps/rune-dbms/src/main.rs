@@ -27,6 +27,7 @@ mod visual_qa_modals;
 mod visual_qa_workspace;
 #[rustfmt::skip]
 mod diagnostics_view;
+mod ai_context;
 mod auto_refresh;
 mod cheat_sheet;
 mod complete_table_export;
@@ -34,6 +35,7 @@ mod complete_table_export_dispatch;
 mod complete_table_export_host;
 mod engine;
 mod escape_routing;
+mod explain_learning;
 mod export_host;
 mod filter_editor;
 mod filter_editor_view;
@@ -470,9 +472,10 @@ struct State {
     complete_table_export_ui: complete_table_export_dispatch::UiState,
     row_count: row_count_host::HostState,
     browse_refresh: browse_refresh_host::HostState,
-    /// True while the page request was started by the auto-refresh poll, so its
-    /// failure can raise a supplementary toast without touching inline status.
-    auto_refresh_pending: bool,
+    /// Generation of the in-flight auto-refresh page request, so only that
+    /// request's failure can raise a supplementary toast. Stale completions
+    /// clear it even when they are fenced out by a context change.
+    auto_refresh_pending: Option<u64>,
     table_sidebar: table_sidebar_host::HostState,
     sidebar_bypass_target: Option<(String, String, String)>,
     table_sidebar_highlight: Option<String>,
@@ -1521,16 +1524,23 @@ fn query_completion_is_current(
         && state.query_model.controller.generation() == controller_generation
 }
 
+fn change_route(s: &mut State, route: Route) {
+    if s.route != route {
+        s.auto_refresh_pending = None;
+    }
+    s.route = route;
+}
+
 fn show_browse(s: &mut State) {
-    s.route = Route::Browse;
+    change_route(s, Route::Browse);
     tabs_host::navigation_changed(s);
 }
 fn show_sql(s: &mut State) {
-    s.route = Route::Sql;
+    change_route(s, Route::Sql);
     tabs_host::navigation_changed(s);
 }
 fn show_settings(s: &mut State) {
-    s.route = Route::Settings;
+    change_route(s, Route::Settings);
     if !s.settings_loaded && !s.settings.loading && !s.settings.load_failed {
         if s.engine.is_some() {
             s.settings_loaded = true;
@@ -1575,6 +1585,7 @@ fn return_to_connections(s: &mut State) {
     stash_active_browse_state(s);
     overview::invalidate_overview(s);
     invalidate_query_context(s);
+    s.auto_refresh_pending = None;
     s.retained_data_error = None;
     s.retained_page_status = None;
     next_generation(&mut s.quick_connect_generation);
@@ -2023,6 +2034,7 @@ fn begin_profile_connection(s: &mut State, id: String) {
 }
 
 fn choose_profile(s: &mut State, id: String) {
+    s.auto_refresh_pending = None;
     next_generation(&mut s.quick_connect_generation);
     s.quick_connect_pending = None;
     s.quick_connect_error = None;
@@ -2181,6 +2193,7 @@ fn complete_database_catalog_load(
 thread_local! { static ACTIVE_HANDLE: std::sync::Mutex<Option<rune::AppHandle<State>>> = const { std::sync::Mutex::new(None) }; }
 
 fn choose_database(s: &mut State, name: String) {
+    s.auto_refresh_pending = None;
     reset_row_detail_state(s);
     overview::invalidate_overview(s);
     invalidate_query_context(s);
@@ -2338,6 +2351,7 @@ fn reset_row_detail_state(s: &mut State) {
 }
 
 fn choose_table(s: &mut State, name: String, refresh: bool) {
+    s.auto_refresh_pending = None;
     s.table_sidebar_highlight = None;
     overview::invalidate_overview(s);
     reset_row_detail_state(s);
@@ -2574,6 +2588,14 @@ fn take_pending_recent_visit(
 
 fn request_table_page(s: &mut State, refresh: bool, sort: Option<TableSortInput>) {
     request_table_page_inner(s, refresh, sort, false);
+}
+
+/// Poll-driven refresh. Remember the request generation so only its own
+/// completion can clear the flag or raise the supplementary failure toast.
+fn request_auto_refresh_page(s: &mut State) {
+    let generation_before = s.page_generation;
+    request_table_page(s, true, None);
+    s.auto_refresh_pending = (s.page_generation != generation_before).then_some(s.page_generation);
 }
 
 /// Filter-driven reload. The request keeps its generation token but uses a
@@ -2831,6 +2853,10 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
         timestamp_handle,
         refresh_status,
     } = completion;
+    let is_auto_refresh = s.auto_refresh_pending == Some(generation);
+    if is_auto_refresh {
+        s.auto_refresh_pending = None;
+    }
     if page_completion_is_current(
         s,
         &profile,
@@ -2933,7 +2959,6 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                     }
                 });
                 s.loading = false;
-                s.auto_refresh_pending = false;
                 s.browse.filter_loading = false;
                 s.table_load_started_at = None;
                 s.table_load_elapsed_secs = 0;
@@ -2966,10 +2991,9 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                 }
                 s.error = Some(e);
                 s.loading = false;
-                if s.auto_refresh_pending {
+                if is_auto_refresh {
                     toast_refresh_failed(s);
                 }
-                s.auto_refresh_pending = false;
                 s.browse.filter_loading = false;
                 s.table_load_started_at = None;
                 s.table_load_elapsed_secs = 0;
@@ -3495,16 +3519,19 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if event.is_command('t') && !modal_open {
+        s.auto_refresh_pending = None;
         tabs_host::add(s);
         overview::invalidate_overview(s);
         return true;
     }
     if event.is_command('d') && !modal_open {
+        s.auto_refresh_pending = None;
         tabs_host::duplicate(s);
         overview::invalidate_overview(s);
         return true;
     }
     if event.is_command('w') && !modal_open {
+        s.auto_refresh_pending = None;
         let id = s
             .tabs
             .as_ref()
@@ -3567,6 +3594,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
                 .and_then(|tabs| tabs.tabs().get(index - 1))
                 .map(|tab| tab.id.clone())
             {
+                s.auto_refresh_pending = None;
                 tabs_host::select(s, &id);
                 overview::invalidate_overview(s);
             }
@@ -3574,6 +3602,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     if event.mods.ctrl && matches!(event.key, rune::Key::Tab) && !modal_open {
+        s.auto_refresh_pending = None;
         tabs_host::switch_by_cycle(s, !event.mods.shift);
         overview::invalidate_overview(s);
         return true;
@@ -3719,10 +3748,10 @@ fn route_escape(state: &mut State, focused: Option<&str>) -> bool {
 fn open_diagnostics(s: &mut State) {
     if s.route == Route::Diagnostics {
         s.diagnostics.close();
-        s.route = Route::Browse;
+        change_route(s, Route::Browse);
         return;
     }
-    s.route = Route::Diagnostics;
+    change_route(s, Route::Diagnostics);
     s.diagnostics.open();
 }
 
@@ -6481,8 +6510,7 @@ fn shell_poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         settings_view::SettingsHost::dispatch_settings(state, action);
     }
     if auto_refresh && state.route == Route::Browse && state.has_page && !state.loading {
-        request_table_page(state, true, None);
-        state.auto_refresh_pending = true;
+        request_auto_refresh_page(state);
     }
 
     let monotonic = browse_refresh_host::monotonic_now();
@@ -9144,6 +9172,127 @@ mod tests {
             "a load failure with no installed page belongs only to the failed pane"
         );
         assert_eq!(state.error.as_deref(), Some("page load failed"));
+    }
+
+    #[test]
+    fn stale_auto_refresh_completion_clears_pending_flag() {
+        let app = App::new(AppSpec::new("test", (100.0, 100.0), State::default, view));
+        let handle = app.handle();
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.page_generation = 7;
+        state.auto_refresh_pending = Some(7);
+        let key = grid_table_key("fixture-profile", "fixture_database", "fixture_events");
+        let presentation_key = tabs_host::contextual_ui_key(
+            &state,
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+        );
+        let displayed_request = TableBrowseInput {
+            offset: 0,
+            page_size: BrowsePageSize::TwentyFive,
+            filters: Vec::new(),
+            sort: None,
+            default_sort: None,
+        };
+        let stale =
+            grid::prepare_page("browse:auto-refresh", &no_primary_key_page("stale"), None).unwrap();
+
+        complete_table_page(
+            &mut state,
+            PageCompletion {
+                profile: "fixture-profile".into(),
+                database: "fixture_database".into(),
+                table: "fixture_events".into(),
+                tab_id: "a-different-tab".into(),
+                session_id: "a-different-session".into(),
+                generation: 7,
+                key,
+                presentation_key,
+                displayed_request,
+                result: Ok((stale, false, false, 1, 0, None, None)),
+                timestamp_handle: handle,
+                refresh_status: None,
+            },
+        );
+
+        assert_eq!(state.auto_refresh_pending, None);
+        assert!(
+            state.toasts.records.is_empty(),
+            "a fenced auto-refresh completion must not raise a toast"
+        );
+    }
+
+    #[test]
+    fn auto_refresh_failure_toasts_only_for_its_own_generation() {
+        let app = App::new(AppSpec::new("test", (100.0, 100.0), State::default, view));
+        let handle = app.handle();
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.page_generation = 8;
+        state.auto_refresh_pending = Some(7);
+        let tab_id = tabs_host::active_tab_id(&state);
+        let session_id = tabs_host::active_session_id(&state);
+        let key = grid_table_key("fixture-profile", "fixture_database", "fixture_events");
+        let presentation_key = tabs_host::contextual_ui_key(
+            &state,
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+        );
+        let displayed_request = TableBrowseInput {
+            offset: 0,
+            page_size: BrowsePageSize::TwentyFive,
+            filters: Vec::new(),
+            sort: None,
+            default_sort: None,
+        };
+
+        complete_table_page(
+            &mut state,
+            PageCompletion {
+                profile: "fixture-profile".into(),
+                database: "fixture_database".into(),
+                table: "fixture_events".into(),
+                tab_id: tab_id.clone(),
+                session_id: session_id.clone(),
+                generation: 8,
+                key: key.clone(),
+                presentation_key: presentation_key.clone(),
+                displayed_request: displayed_request.clone(),
+                result: Err("an unrelated page failed".into()),
+                timestamp_handle: handle.clone(),
+                refresh_status: None,
+            },
+        );
+        assert_eq!(state.auto_refresh_pending, Some(7));
+        assert!(
+            state.toasts.records.is_empty(),
+            "a later unrelated failure must not inherit the auto-refresh toast"
+        );
+
+        state.page_generation = 7;
+        complete_table_page(
+            &mut state,
+            PageCompletion {
+                profile: "fixture-profile".into(),
+                database: "fixture_database".into(),
+                table: "fixture_events".into(),
+                tab_id,
+                session_id,
+                generation: 7,
+                key,
+                presentation_key,
+                displayed_request,
+                result: Err("auto refresh failed".into()),
+                timestamp_handle: handle,
+                refresh_status: None,
+            },
+        );
+        assert_eq!(state.auto_refresh_pending, None);
+        assert_eq!(state.toasts.records.len(), 1);
+        assert_eq!(state.toasts.records[0].title, "Refresh failed");
     }
 
     #[test]

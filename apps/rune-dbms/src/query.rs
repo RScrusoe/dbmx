@@ -83,7 +83,7 @@ pub struct QueryExecutionToken {
 }
 
 impl QueryExecutionToken {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
             continuation_failure: Arc::new(AtomicU8::new(0)),

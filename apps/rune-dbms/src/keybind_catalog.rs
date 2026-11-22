@@ -330,6 +330,22 @@ pub static CATALOG: &[Keybind] = &[
     },
     // SQL console
     Keybind {
+        action: "Find in SQL results",
+        chords: &[Chord::cmd("f")],
+        route: Route::SqlConsole,
+        detail: "Open the query result find field.",
+        source: "main.rs",
+        probe: "open_query_find(s);",
+    },
+    Keybind {
+        action: "Copy SQL grid selection",
+        chords: &[Chord::cmd("c")],
+        route: Route::SqlConsole,
+        detail: "Copy the focused query-grid selection.",
+        source: "main.rs",
+        probe: "Some(if s.route == Route::Sql { \"query-grid\" }",
+    },
+    Keybind {
         action: "Run statement",
         chords: &[Chord::cmd("enter")],
         route: Route::SqlConsole,
@@ -572,6 +588,23 @@ mod tests {
             assert!(actions.contains(&expected), "catalog missing {expected}");
         }
         assert!(all().len() >= 25);
+    }
+
+    #[test]
+    fn sql_console_find_and_grid_copy_are_catalogued() {
+        let find = all()
+            .iter()
+            .find(|entry| entry.action == "Find in SQL results")
+            .expect("Cmd+F query find must be in CATALOG");
+        assert_eq!(find.route, Route::SqlConsole);
+        assert_eq!(find.chords.first(), Some(&Chord::cmd("f")));
+
+        let copy = all()
+            .iter()
+            .find(|entry| entry.action == "Copy SQL grid selection")
+            .expect("Cmd+C query-grid copy must be in CATALOG");
+        assert_eq!(copy.route, Route::SqlConsole);
+        assert_eq!(copy.chords.first(), Some(&Chord::cmd("c")));
     }
 
     #[test]
