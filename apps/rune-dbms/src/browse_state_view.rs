@@ -3,6 +3,7 @@
 //! Keeps the existing element keys so the runtime tests and visual-QA captures
 //! stay meaningful; only the composition and visual weight change.
 
+use my_dbms_ffi::{TableFilterInput, TableFilterOperator};
 use rune::{col, icon, row, text, El, Icon, TextStyle};
 use rune_kit::{Button, ButtonVariant, Kit};
 
@@ -11,7 +12,9 @@ use crate::{
     SLOW_LOAD_ESCAPE_SECS,
 };
 
-const CARD_MAX_WIDTH: f32 = 520.0;
+const CARD_MAX_WIDTH: f32 = 560.0;
+const MAX_FILTER_LINES: usize = 4;
+const MAX_VALUE_CHARS: usize = 48;
 
 pub(crate) fn view(s: &State, k: &Kit) -> El {
     let loading = s.loading;
@@ -46,48 +49,38 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
     };
     let marker_color = if failed { k.c.danger.fg } else { k.c.bg_accent };
 
-    let mut card = col()
-        .gap(16.0)
-        .padding(28.0)
-        .max_w(CARD_MAX_WIDTH)
-        .radius(14.0)
-        .fill(k.c.layer_02)
-        .border(1.0, k.c.border_base)
-        .child(
-            row()
-                .gap(14.0)
-                .center_y()
-                .child(
-                    row()
-                        .w(48.0)
-                        .h(48.0)
-                        .center()
-                        .radius(12.0)
-                        .fill(k.alpha(marker_color, 0.12))
-                        .child(icon(marker, 24.0).color(marker_color)),
-                )
-                .child(
-                    text(title)
-                        .role("heading")
-                        .level(2)
-                        .font(TextStyle::new(18.0, 650.0))
-                        .color(k.c.text_base)
-                        .wrap()
-                        .key("browse-page-state-title"),
-                ),
-        )
-        .child(
-            text(detail)
-                .font(k.ty.body)
+    let mut body = col().gap(12.0).grow(1.0).min_w(0.0).child(
+        text(title)
+            .role("heading")
+            .level(2)
+            .font(TextStyle::new(17.0, 650.0))
+            .color(k.c.text_base)
+            .wrap()
+            .key("browse-page-state-title"),
+    );
+
+    if !loading && !failed && !s.status.trim().is_empty() {
+        body = body.child(
+            text(s.status.clone())
+                .font(k.ty.small)
                 .color(k.c.text_muted)
-                .wrap()
-                .key("browse-page-detail"),
+                .wrap(),
         );
+    }
+
+    body = body.child(
+        text(detail)
+            .font(k.ty.body)
+            .color(k.c.text_muted)
+            .wrap()
+            .key("browse-page-detail"),
+    );
 
     if let Some(error) = s.error.as_deref() {
-        card = card.child(
+        body = body.child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(10.0)
                 .padding(12.0)
                 .radius(9.0)
@@ -106,7 +99,11 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
         );
     }
 
-    let mut actions = row().gap(8.0).flex_wrap().pt(2.0);
+    if (slow || failed) && (!s.browse.filters.is_empty() || s.browse.sort.is_some()) {
+        body = body.child(applied_filters(s, k, slow));
+    }
+
+    let mut actions = row().gap(8.0).flex_wrap();
     if slow {
         actions = actions.child(
             Button::new("Stop and load without filters")
@@ -136,7 +133,16 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
             );
         }
     }
-    card = card.child(actions);
+    body = body.child(actions);
+
+    if slow {
+        body = body.child(
+            text("You can keep waiting — the current request is still running.")
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap(),
+        );
+    }
 
     col()
         .key("browse-page-unavailable")
@@ -144,5 +150,198 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
         .grow(1.0)
         .center()
         .padding(24.0)
-        .child(card)
+        .child(
+            col()
+                .gap(0.0)
+                .w_full()
+                .padding(24.0)
+                .max_w(CARD_MAX_WIDTH)
+                .radius(14.0)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_base)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(14.0)
+                        .items_start()
+                        .child(
+                            row()
+                                .w(44.0)
+                                .h(44.0)
+                                .center()
+                                .radius(11.0)
+                                .fill(k.alpha(marker_color, 0.12))
+                                .child(icon(marker, 22.0).color(marker_color)),
+                        )
+                        .child(body),
+                ),
+        )
+}
+
+fn applied_filters(s: &State, k: &Kit, slow: bool) -> El {
+    let label = if slow {
+        "Filters applied to this load"
+    } else {
+        "Filters applied"
+    };
+    let block = col().gap(6.0).w_full().min_w(0.0).child(
+        text(label)
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .key("browse-page-filters-label"),
+    );
+
+    let mut list = col()
+        .gap(4.0)
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .radius(8.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base);
+
+    for filter in s.browse.filters.iter().take(MAX_FILTER_LINES) {
+        list = list.child(
+            text(filter_line(filter))
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .wrap()
+                .key(format!("browse-page-filter-{}", filter.column)),
+        );
+    }
+    if s.browse.filters.len() > MAX_FILTER_LINES {
+        list = list.child(
+            text(format!(
+                "… and {} more",
+                s.browse.filters.len() - MAX_FILTER_LINES
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_faint),
+        );
+    }
+    if let Some(sort) = s.browse.sort.as_ref() {
+        list = list.child(
+            text(format!(
+                "Sort: {} {}",
+                sort.column,
+                sort_direction(sort.direction)
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap()
+            .key("browse-page-sort"),
+        );
+    }
+    block.child(list)
+}
+
+fn filter_line(filter: &TableFilterInput) -> String {
+    let mut line = format!("{}  {}", filter.column, operator_label(filter.operator));
+    if let Some(value) = filter.value.as_deref() {
+        line.push_str("  ");
+        line.push_str(&truncate(value, MAX_VALUE_CHARS));
+    }
+    if let Some(second) = filter.second_value.as_deref() {
+        line.push_str(" … ");
+        line.push_str(&truncate(second, MAX_VALUE_CHARS));
+    }
+    line
+}
+
+fn truncate(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_owned();
+    }
+    let mut out: String = value.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn sort_direction(direction: my_dbms_ffi::TableSortDirection) -> &'static str {
+    use my_dbms_ffi::TableSortDirection;
+    match direction {
+        TableSortDirection::Ascending => "↑",
+        TableSortDirection::Descending => "↓",
+    }
+}
+
+fn operator_label(operator: TableFilterOperator) -> &'static str {
+    use TableFilterOperator as Op;
+    match operator {
+        Op::Contains => "contains",
+        Op::DoesNotContain => "does not contain",
+        Op::StartsWith => "starts with",
+        Op::DoesNotStartWith => "does not start with",
+        Op::EndsWith => "ends with",
+        Op::DoesNotEndWith => "does not end with",
+        Op::MatchesRegex => "matches regex",
+        Op::DoesNotMatchRegex => "does not match regex",
+        Op::Equal => "=",
+        Op::NotEqual => "≠",
+        Op::In => "in",
+        Op::NotIn => "not in",
+        Op::GreaterThan => ">",
+        Op::GreaterOrEqual => "≥",
+        Op::LessThan => "<",
+        Op::LessOrEqual => "≤",
+        Op::Between => "between",
+        Op::NotBetween => "not between",
+        Op::IsEmpty => "is empty",
+        Op::IsNotEmpty => "is not empty",
+        Op::IsTrue => "is true",
+        Op::IsFalse => "is false",
+        Op::JsonContains => "json contains",
+        Op::JsonDoesNotContain => "json does not contain",
+        Op::HasJsonPath => "has json path",
+        Op::DoesNotHaveJsonPath => "does not have json path",
+        Op::IsNull => "is null",
+        Op::IsNotNull => "is not null",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_line_shows_column_operator_and_value() {
+        let filter = TableFilterInput {
+            column: "tenant_id".into(),
+            operator: TableFilterOperator::Equal,
+            value: Some("42".into()),
+            second_value: None,
+        };
+        assert_eq!(filter_line(&filter), "tenant_id  =  42");
+    }
+
+    #[test]
+    fn filter_line_truncates_long_values_at_a_char_boundary() {
+        let filter = TableFilterInput {
+            column: "notes".into(),
+            operator: TableFilterOperator::Contains,
+            value: Some("x".repeat(200)),
+            second_value: None,
+        };
+        let line = filter_line(&filter);
+        assert!(line.contains('…'));
+        assert!(line.chars().count() < 100);
+    }
+
+    #[test]
+    fn null_operator_and_between_values_are_represented() {
+        assert_eq!(
+            operator_label(TableFilterOperator::IsNotNull),
+            "is not null"
+        );
+        let filter = TableFilterInput {
+            column: "created_at".into(),
+            operator: TableFilterOperator::Between,
+            value: Some("2026-01-01".into()),
+            second_value: Some("2026-12-31".into()),
+        };
+        assert_eq!(
+            filter_line(&filter),
+            "created_at  between  2026-01-01 … 2026-12-31"
+        );
+    }
 }

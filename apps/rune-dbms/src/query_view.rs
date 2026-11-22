@@ -322,6 +322,12 @@ pub fn query_completed<H: QueryConsoleHost>(
         model.load_more_unavailable = true;
         model.error = Some(message.to_owned());
         model.message = message.to_owned();
+        // The failed page left both result gates armed. Clear them here: an
+        // armed token reads as an in-flight query, which would pause browse
+        // auto-refresh forever. The controller keeps its Succeeded state and
+        // buffered continuation, and a late duplicate page is fenced off.
+        model.active_token = None;
+        model.controller.abandon_failed_continuation();
         return;
     }
     let accepted = host
@@ -3386,6 +3392,10 @@ mod tests {
             );
             assert_eq!(host.model.error.as_deref(), Some(expected));
             assert!(host.model.load_more_unavailable);
+            assert!(
+                host.model.active_token.is_none(),
+                "a failed continuation must not strand the run token and pause auto-refresh"
+            );
             load_more(&mut host);
             assert!(
                 !host.model.load_more_in_flight,

@@ -13906,6 +13906,29 @@ mod tests {
             .text
             .as_deref()
             .is_some_and(|t| t.contains("Still running after"))));
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("browse-page-filters-label")
+                    && e.text.as_deref() == Some("Filters applied to this load")),
+            "the slow-load card must name the applied filters"
+        );
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("browse-page-filter-id")
+                    && e.text
+                        .as_deref()
+                        .is_some_and(|t| t.contains("id") && t.contains("999"))),
+            "the actual filter column and value must be visible"
+        );
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("browse-page-sort")
+                    && e.text.as_deref().is_some_and(|t| t.contains("created_at"))),
+            "the applied sort must be visible alongside the filter"
+        );
 
         let generation = runtime.state.page_generation;
         click_browse_control(&mut runtime, "load-without-filters");

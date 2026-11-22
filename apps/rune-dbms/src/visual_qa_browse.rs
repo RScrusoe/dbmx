@@ -45,6 +45,45 @@ fn disconnected() -> State {
     s.status = "Not connected · choose a connection to continue".into();
     s
 }
+fn failed() -> State {
+    let mut s = table();
+    s.has_page = false;
+    s.loading = false;
+    s.status = "Browse failed".into();
+    s.error = Some("database connection failed".into());
+    s.browse.filters = vec![TableFilterInput {
+        column: "tenant_id".into(),
+        operator: TableFilterOperator::Equal,
+        value: Some("42".into()),
+        second_value: None,
+    }];
+    s
+}
+fn slow_filters() -> State {
+    let mut s = table();
+    s.has_page = false;
+    s.loading = true;
+    s.table_load_elapsed_secs = 10;
+    s.browse.filters = vec![
+        TableFilterInput {
+            column: "tenant_id".into(),
+            operator: TableFilterOperator::Equal,
+            value: Some("42".into()),
+            second_value: None,
+        },
+        TableFilterInput {
+            column: "event".into(),
+            operator: TableFilterOperator::Contains,
+            value: Some("signup_completed".into()),
+            second_value: None,
+        },
+    ];
+    s.browse.sort = Some(TableSortInput {
+        column: "created_at".into(),
+        direction: TableSortDirection::Descending,
+    });
+    s
+}
 fn filters() -> State {
     let mut s = table();
     for _ in 0..7 {
@@ -158,6 +197,8 @@ fn visual_qa_browse_capture() {
         ("table-search-empty", search_empty),
         ("table-find", find),
         ("table-disconnected", disconnected),
+        ("table-failed", failed),
+        ("table-slow-filters", slow_filters),
         ("table-multiple-filters", filters),
         ("table-sorted-on-page", sorted),
         ("table-later-page", later_page),

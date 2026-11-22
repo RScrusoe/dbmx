@@ -769,6 +769,14 @@ impl QueryConsoleController {
         true
     }
 
+    /// Drop the one-shot result gate after a continuation page failed. The run
+    /// already succeeded: keep that terminal state and its buffered page, and
+    /// clear only the stale token so it no longer reads as in-flight and a late
+    /// duplicate page result is fenced off.
+    pub fn abandon_failed_continuation(&mut self) {
+        self.active_token = None;
+    }
+
     /// Build the next continuation page request for the current run. Returns
     /// `None` when there is no live continuation or the run is not successful.
     pub fn prepare_load_more(&mut self) -> Option<QueryExecutionRequest> {
@@ -1407,6 +1415,40 @@ mod tests {
         // A continuation page keeps the original buffer alive.
         assert!(controller.accept_result(more_request.generation, Ok(more)));
         assert!(controller.has_continuation());
+    }
+
+    #[test]
+    fn failed_continuation_clears_token_without_touching_succeeded_state() {
+        let mut controller = QueryConsoleController::new();
+        let api = ContinuingApi::new();
+        let first = first_continuation_run(&mut controller, &api);
+        assert!(matches!(
+            controller.state(),
+            QueryConsoleState::Succeeded { .. }
+        ));
+
+        let more_request = controller.prepare_load_more().unwrap();
+        assert!(controller.active_token.is_some());
+
+        controller.abandon_failed_continuation();
+        assert!(controller.active_token.is_none());
+        assert!(
+            matches!(controller.state(), QueryConsoleState::Succeeded { .. }),
+            "the terminal state survives a failed page"
+        );
+        assert!(controller.has_continuation(), "the buffered page survives");
+        assert_eq!(more_request.generation, first.generation);
+
+        // A late/duplicate page result for the abandoned token is ignored.
+        assert!(!controller.accept_result(
+            more_request.generation,
+            Ok(QueryRunResult {
+                page: bounded_page(50, false),
+                statements_completed: 1,
+                continuation_guard: None,
+                rerun_notice: None,
+            })
+        ));
     }
 
     #[test]
