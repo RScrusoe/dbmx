@@ -29,6 +29,7 @@ pub mod cross_tenant_compare;
 pub mod d1;
 pub mod data_quality;
 pub mod diagnostics;
+pub mod explain_tree;
 pub mod object_search;
 pub mod query_cancel;
 pub mod schema_diagnostics;

@@ -2865,3 +2865,57 @@ async fn delete_rows_rolls_back_when_any_row_is_missing() {
         .expect("read after rollback");
     assert_eq!(survivor.as_deref(), Some("last"));
 }
+
+fn first_plan_cell(page: &TablePage) -> String {
+    assert_eq!(page.rows.len(), 1, "EXPLAIN returns exactly one row");
+    match &page.rows[0][0] {
+        TableCellValue::Json { value, truncated } | TableCellValue::Text { value, truncated } => {
+            assert!(
+                !truncated,
+                "the plan cell must not be truncated in this fixture"
+            );
+            value.clone()
+        }
+        other => panic!("unexpected EXPLAIN result cell: {other:?}"),
+    }
+}
+
+/// Live proof for the F-121 plan lab and the SQL-console Explain actions:
+/// plain EXPLAIN returns JSON, EXPLAIN ANALYZE returns TREE (`MySQL` 8 rejects
+/// FORMAT=JSON with ANALYZE), and both parse into the same typed plan shape.
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn explain_and_explain_analyze_return_parseable_live_plans() {
+    fn has_actual_rows(node: &my_dbms_connectors::ExplainPlanNode) -> bool {
+        node.actual_rows.is_some() || node.children.iter().any(has_actual_rows)
+    }
+    let explorer = live_explorer().await;
+    let sql = format!("SELECT * FROM `{FIXTURE_DB}`.`types_kitchen` ORDER BY id LIMIT 5");
+
+    let plain_page = run_query(&explorer, &format!("EXPLAIN FORMAT=JSON {sql}")).await;
+    let plain_json = first_plan_cell(&plain_page);
+    let plain_plan = my_dbms_connectors::parse_explain_plan(&plain_json, false)
+        .expect("MySQL 8 EXPLAIN FORMAT=JSON must parse");
+    assert!(
+        plain_plan.root.is_some(),
+        "plain plan must have a root node"
+    );
+    assert!(!plain_plan.analyze);
+
+    let analyzed_page = run_query(&explorer, &format!("EXPLAIN ANALYZE {sql}")).await;
+    let tree = first_plan_cell(&analyzed_page);
+    assert!(
+        tree.trim_start().starts_with("->"),
+        "EXPLAIN ANALYZE must return TREE output, got: {tree}"
+    );
+    let analyze_plan = my_dbms_connectors::explain_tree::parse_explain_tree_plan(&tree, true);
+    assert!(
+        analyze_plan.root.is_some(),
+        "ANALYZE plan must have a root node"
+    );
+    assert!(analyze_plan.analyze);
+    assert!(
+        analyze_plan.root.as_ref().is_some_and(has_actual_rows),
+        "ANALYZE must report at least one measured row count: {tree}"
+    );
+}

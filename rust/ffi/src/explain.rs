@@ -3,7 +3,8 @@
 //! Nothing in this module is exposed through `UniFFI`: the Swift ABI is
 //! untouched. The Rune console calls the `ExplorerEngine` entry point in
 //! `lib.rs`, which uses these helpers to build the prefixed SQL, enforce the
-//! ANALYZE policy gate, and project the bounded JSON plan into a typed tree.
+//! ANALYZE policy gate, and project either the bounded JSON plan (plain EXPLAIN)
+//! or the TREE output (EXPLAIN ANALYZE) into a typed tree.
 
 use my_dbms_connectors::{ExplainPlan, TableCellValue, TablePage};
 
@@ -26,8 +27,10 @@ pub fn build_explain_sql(sql: &str, analyze: bool) -> Result<String, ()> {
     if analyze && !my_dbms_connectors::query_is_read_only(sql) {
         return Err(());
     }
+    // MySQL rejects FORMAT=JSON/TRADITIONAL on EXPLAIN ANALYZE; TREE format is
+    // always used and returns one Text cell (not JSON). Plain EXPLAIN stays JSON.
     Ok(if analyze {
-        format!("EXPLAIN ANALYZE FORMAT=JSON {sql}")
+        format!("EXPLAIN ANALYZE {sql}")
     } else {
         format!("EXPLAIN FORMAT=JSON {sql}")
     })
@@ -37,17 +40,18 @@ pub fn build_explain_sql(sql: &str, analyze: bool) -> Result<String, ()> {
 /// `ExplorerError` so a truncated plan is never reported as malformed JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExplainPlanError {
-    /// The cell was not a valid bounded JSON plan document.
+    /// The cell was not a valid bounded JSON or TREE plan document.
     Decode,
     /// The connector truncated the plan cell before the FFI saw it. A partial
     /// JSON document would fail strict validation, so parsing is not attempted.
     TooLarge,
 }
 
-/// Check the cell's own truncation flag before strict parsing. Real plans often
-/// exceed the ordinary 1 KiB grid-cell preview, and a truncated document is
-/// never valid JSON; feeding it to `parse_explain_plan` produces a misleading
-/// generic decode error for most real plans.
+/// Check the cell's own truncation flag before parsing. Real plans often
+/// exceed the ordinary 1 KiB grid-cell preview, and a truncated document would
+/// produce a misleading generic decode error for most real plans. Plain
+/// `EXPLAIN FORMAT=JSON` carries a JSON cell; `EXPLAIN ANALYZE` always returns
+/// TREE text, so the two formats use different bounded parsers.
 pub fn plan_from_page_detailed(
     page: &TablePage,
     analyze: bool,
@@ -57,7 +61,7 @@ pub fn plan_from_page_detailed(
         .first()
         .and_then(|row| row.first())
         .ok_or(ExplainPlanError::Decode)?;
-    let (json, truncated) = match cell {
+    let (text, truncated) = match cell {
         TableCellValue::Json { value, truncated } | TableCellValue::Text { value, truncated } => {
             (value.as_str(), *truncated)
         }
@@ -67,14 +71,20 @@ pub fn plan_from_page_detailed(
     if truncated {
         return Err(ExplainPlanError::TooLarge);
     }
-    my_dbms_connectors::parse_explain_plan(json, analyze).map_err(|_| ExplainPlanError::Decode)
+    if analyze {
+        Ok(my_dbms_connectors::explain_tree::parse_explain_tree_plan(
+            text, analyze,
+        ))
+    } else {
+        my_dbms_connectors::parse_explain_plan(text, analyze).map_err(|_| ExplainPlanError::Decode)
+    }
 }
 
-/// Projects the first cell of a bounded `EXPLAIN FORMAT=JSON` result into the
-/// typed plan tree. The single JSON cell is the only supported shape; anything
-/// else is a redacted decode failure. A truncated cell maps to `Explorer` so it
-/// is distinguishable from a malformed plan (`QueryDecode`) without changing
-/// the exported `ExplorerError` enum.
+/// Projects the first cell of a bounded EXPLAIN result into the typed plan
+/// tree: a JSON cell for plain `EXPLAIN FORMAT=JSON`, a TREE text cell for
+/// `EXPLAIN ANALYZE`. Any other shape is a redacted decode failure. A truncated
+/// cell maps to `Explorer` so it is distinguishable from a malformed plan
+/// (`QueryDecode`) without changing the exported `ExplorerError` enum.
 ///
 /// # Errors
 /// Returns `ExplorerError::QueryDecode` for a missing or malformed plan cell,
@@ -99,14 +109,24 @@ mod tests {
     }
 
     #[test]
+    fn analyze_sql_never_requests_an_invalid_format() {
+        let analyze_sql = build_explain_sql("SELECT * FROM t", true).unwrap();
+        assert_eq!(analyze_sql, "EXPLAIN ANALYZE SELECT * FROM t");
+        assert!(!analyze_sql.contains("FORMAT"), "{analyze_sql}");
+        let plain_sql = build_explain_sql("SELECT * FROM t", false).unwrap();
+        assert_eq!(plain_sql, "EXPLAIN FORMAT=JSON SELECT * FROM t");
+        assert!(plain_sql.contains("FORMAT=JSON"));
+    }
+
+    #[test]
     fn analyze_prefix_is_allowed_only_for_policy_read_statements() {
         assert_eq!(
             build_explain_sql("SELECT * FROM t", true).unwrap(),
-            "EXPLAIN ANALYZE FORMAT=JSON SELECT * FROM t"
+            "EXPLAIN ANALYZE SELECT * FROM t"
         );
         assert_eq!(
             build_explain_sql("WITH c AS (SELECT 1) SELECT * FROM c", true).unwrap(),
-            "EXPLAIN ANALYZE FORMAT=JSON WITH c AS (SELECT 1) SELECT * FROM c"
+            "EXPLAIN ANALYZE WITH c AS (SELECT 1) SELECT * FROM c"
         );
         for sql in [
             "UPDATE t SET x = 1",
@@ -154,6 +174,38 @@ mod tests {
             let plan = plan_from_page(&page_with_cell(cell), false).unwrap();
             assert!(plan.root.is_some());
         }
+    }
+
+    #[test]
+    fn plan_from_page_uses_tree_parser_for_analyze_cells() {
+        let tree = "\
+-> Filter: (t3.i > 8)  (cost=1.75 rows=5) (actual time=0.019..0.021 rows=6 loops=1)\
+    \n    -> Table scan on t3  (cost=1.75 rows=15) (actual time=0.017..0.019 rows=15 loops=1)";
+        let page = page_with_cell(TableCellValue::Text {
+            value: tree.into(),
+            truncated: false,
+        });
+        let plan = plan_from_page(&page, true).unwrap();
+        assert!(plan.analyze);
+        assert_eq!(plan.node_count, 2);
+        let root = plan.root.unwrap();
+        assert_eq!(root.operation, "Filter: (t3.i > 8)");
+        assert_eq!(root.actual_rows, Some(6));
+        assert!((root.actual_time_ms.unwrap() - 21.0).abs() < 0.000_001);
+        assert_eq!(root.children[0].operation, "Table scan on t3");
+        assert_eq!(root.children[0].actual_rows, Some(15));
+    }
+
+    #[test]
+    fn truncated_analyze_cells_are_still_reported_as_too_large() {
+        let page = page_with_cell(TableCellValue::Text {
+            value: "-> Filter: (".into(),
+            truncated: true,
+        });
+        assert!(matches!(
+            plan_from_page_detailed(&page, true),
+            Err(ExplainPlanError::TooLarge)
+        ));
     }
 
     #[test]
