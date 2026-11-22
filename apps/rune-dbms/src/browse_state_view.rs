@@ -134,13 +134,11 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
             );
         }
     }
-    body = body.child(actions);
-
     if slow || failed {
         let prompt = browse_ai_prompt(s);
-        body = body.child(
+        actions = actions.child(
             Button::new("Copy prompt for AI")
-                .variant(ButtonVariant::Ghost)
+                .variant(ButtonVariant::Neutral)
                 .help("Copy a focused explanation prompt for this load")
                 .on_press_tx(move |_: &mut State, tx: &mut Tx| {
                     tx.copy(prompt.clone());
@@ -149,6 +147,7 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
                 .key("browse-page-copy-ai-prompt"),
         );
     }
+    body = body.child(actions);
 
     if slow {
         body = body.child(

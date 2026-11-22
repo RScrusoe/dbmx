@@ -861,9 +861,9 @@ fn detail_view<H: 'static>(m: &Model, e: &Event, k: &rune_kit::Kit, a: Actions<H
     if !is_engine_signal(e) {
         let copy = Button::new("Copy Raw SQL…").variant(ButtonVariant::Neutral);
         d = d.child(if let Some(f) = a.copy_sql_after_confirmation {
-            copy.on_press(f).build(k)
+            copy.on_press(f).build(k).self_start()
         } else {
-            copy.disabled(true).build(k)
+            copy.disabled(true).build(k).self_start()
         });
     }
     let mut parameter_value = row().w_full().gap(10.0).center_y().child(
@@ -892,9 +892,9 @@ fn detail_view<H: 'static>(m: &Model, e: &Event, k: &rune_kit::Kit, a: Actions<H
     let copy_parameters = Button::new("Copy Parameters").variant(ButtonVariant::Neutral);
     d = d.child(if let Some(f) = a.copy_parameters {
         let id = e.id;
-        copy_parameters.on_press(move |s: &mut H| f(s, id)).build(k)
+        copy_parameters.on_press(move |s: &mut H| f(s, id)).build(k).self_start()
     } else {
-        copy_parameters.disabled(true).build(k)
+        copy_parameters.disabled(true).build(k).self_start()
     });
     let ai_prompt = event_ai_prompt(e);
     d = d.child(
@@ -903,6 +903,7 @@ fn detail_view<H: 'static>(m: &Model, e: &Event, k: &rune_kit::Kit, a: Actions<H
             .help("Copy a redacted prompt with this event's context, outcome, and SQL")
             .on_press_tx(move |_: &mut H, tx: &mut Tx| tx.copy(ai_prompt.clone()))
             .build(k)
+            .self_start()
             .key("diagnostics-event-ai-prompt"),
     );
     d = d.child(section(
