@@ -4,9 +4,10 @@
 //! `MYDBMS_TEST_MYSQL_URL` / `MYSQL_TEST_*` variables); every test is
 //! individually ignored so plain `cargo test` stays hermetic.
 
-use std::env;
+use std::{env, sync::atomic::AtomicBool};
 
 use my_dbms_connectors::{
+    data_quality::{DataQualityInput, DataQualityMetricKind},
     ColumnDescription, ConnectorError, DatabaseExplorer, MySqlExplorer, TableCellValue, TablePage,
     MAX_QUERY_ROWS,
 };
@@ -2917,5 +2918,95 @@ async fn explain_and_explain_analyze_return_parseable_live_plans() {
     assert!(
         analyze_plan.root.as_ref().is_some_and(has_actual_rows),
         "ANALYZE must report at least one measured row count: {tree}"
+    );
+}
+
+/// F-108 data-quality profiling must run end-to-end against a live table,
+/// including the keyless duplicate-key sample. The regression this pins: the
+/// derived sample used to project only `dq_value` while the outer `GROUP BY`
+/// referenced every key column, so `MySQL` rejected the statement with error
+/// 1054 and the whole profile failed on every table.
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn profile_column_data_quality_runs_on_keyed_and_keyless_tables() {
+    let explorer = live_explorer().await;
+    let cancelled = AtomicBool::new(false);
+
+    // A table WITH a primary key: the duplicate-key metric stays in the result
+    // but is reported unavailable and is never executed.
+    let keyed_columns = explorer
+        .describe_table(FIXTURE_DB, "types_kitchen")
+        .await
+        .expect("describe types_kitchen");
+    let keyed_profile = explorer
+        .profile_column_data_quality(
+            DataQualityInput {
+                database: FIXTURE_DB,
+                table: "types_kitchen",
+                column: "short_text",
+                columns: &keyed_columns,
+                filters: &[],
+                has_primary_key: keyed_columns
+                    .iter()
+                    .any(|column| column.column_key.eq_ignore_ascii_case("PRI")),
+            },
+            &cancelled,
+            None,
+        )
+        .await
+        .expect("data-quality profile on a keyed table must succeed");
+    assert_eq!(keyed_profile.database, FIXTURE_DB);
+    assert_eq!(keyed_profile.table, "types_kitchen");
+    assert_eq!(keyed_profile.column, "short_text");
+    assert_eq!(keyed_profile.sampled_rows, 4, "four seeded kitchen rows");
+    assert!(keyed_profile.exact, "four rows are below the sample cap");
+    assert!(!keyed_profile.cancelled);
+    assert_eq!(keyed_profile.metrics.len(), 6);
+    let duplicate = keyed_profile
+        .metrics
+        .iter()
+        .find(|metric| metric.kind == DataQualityMetricKind::DuplicateKey)
+        .expect("duplicate-key metric line is always present");
+    assert!(!duplicate.available);
+    assert!(duplicate.value.is_empty());
+    assert!(duplicate.sql.contains("GROUP BY"));
+
+    // A keyless table: the duplicate-key check actually executes and returns
+    // a sane bounded count (all three seeded rows are distinct).
+    let keyless_columns = explorer
+        .describe_table(FIXTURE_DB, "no_pk")
+        .await
+        .expect("describe no_pk");
+    let keyless_profile = explorer
+        .profile_column_data_quality(
+            DataQualityInput {
+                database: FIXTURE_DB,
+                table: "no_pk",
+                column: "label",
+                columns: &keyless_columns,
+                filters: &[],
+                has_primary_key: false,
+            },
+            &cancelled,
+            None,
+        )
+        .await
+        .expect("data-quality profile on a keyless table must succeed");
+    assert_eq!(keyless_profile.sampled_rows, 3, "three seeded keyless rows");
+    assert!(keyless_profile.exact);
+    let duplicate = keyless_profile
+        .metrics
+        .iter()
+        .find(|metric| metric.kind == DataQualityMetricKind::DuplicateKey)
+        .expect("duplicate-key metric on a keyless table");
+    assert!(duplicate.available);
+    assert_eq!(duplicate.value, "0", "all three keyless rows are distinct");
+    assert!(duplicate.sql.contains("GROUP BY"));
+    assert!(
+        keyless_profile
+            .metrics
+            .iter()
+            .all(|metric| metric.available),
+        "every metric applies to a keyless table"
     );
 }

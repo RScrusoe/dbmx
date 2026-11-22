@@ -12809,7 +12809,7 @@ mod tests {
             "{sql}"
         );
         assert!(
-            sql.contains("LOCATE('O''Reilly\\\\path', `event`) > 0"),
+            sql.contains("LOCATE('O''Reilly\\path', `event`) > 0"),
             "{sql}"
         );
         assert!(

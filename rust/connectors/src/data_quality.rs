@@ -196,6 +196,46 @@ pub fn sample_select_sql(input: &DataQualityInput<'_>) -> Result<String, Connect
     Ok(sql)
 }
 
+/// Builds the bounded derived sample used only by the duplicate-key check.
+///
+/// Unlike [`sample_select_sql`], this projects every candidate key column so
+/// the outer `GROUP BY` references columns that actually exist in the derived
+/// table (the generic sample exposes only `dq_value`, which made `MySQL` reject
+/// the statement with error 1054). The picked column is additionally aliased
+/// as `dq_value` for consistency with the other metrics.
+///
+/// # Errors
+///
+/// Returns [`ConnectorError::InvalidQuery`] when there are no key columns,
+/// otherwise the same validation and bound errors as [`sample_select_sql`].
+fn duplicate_key_sample_sql(input: &DataQualityInput<'_>) -> Result<String, ConnectorError> {
+    if input.columns.is_empty() {
+        return Err(ConnectorError::InvalidQuery);
+    }
+    validate_input(input)?;
+    let mut projection = input
+        .columns
+        .iter()
+        .map(|column| quote_identifier(&column.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = write!(
+        projection,
+        ", {} AS dq_value",
+        quote_identifier(input.column)
+    );
+    let where_clause = inlined_filter_clause(input.columns, input.filters)?;
+    let mut sql = format!(
+        "SELECT {projection} FROM {}.{}{}",
+        quote_identifier(input.database),
+        quote_identifier(input.table),
+        where_clause
+    );
+    let _ = write!(sql, " LIMIT {MAX_PROFILE_SAMPLE_ROWS}");
+    check_sql_bounds(&sql)?;
+    Ok(sql)
+}
+
 fn check_sql_bounds(sql: &str) -> Result<(), ConnectorError> {
     if sql.len() > MAX_PROFILE_SQL_CHARS || !query_is_read_only(sql) {
         return Err(ConnectorError::InvalidQuery);
@@ -240,9 +280,13 @@ pub fn metric_sql(
                 .map(|column| quote_identifier(&column.name))
                 .collect::<Vec<_>>()
                 .join(", ");
+            if keys.is_empty() {
+                return Err(ConnectorError::InvalidQuery);
+            }
+            let key_sample = duplicate_key_sample_sql(input)?;
             format!(
                 "SELECT COUNT(*) AS dq_duplicate_keys FROM \
-                 (SELECT 1 FROM {derived} GROUP BY {keys} HAVING COUNT(*) > 1) AS dq_dupes"
+                 (SELECT 1 FROM ({key_sample}) AS dq_sample GROUP BY {keys} HAVING COUNT(*) > 1) AS dq_dupes"
             )
         }
     };
@@ -346,6 +390,17 @@ fn apply_metric(
     });
 }
 
+/// The metrics that will actually issue a query for this request. The
+/// duplicate-key check is skipped when the table already has a primary key;
+/// its result line is still emitted with `available = false` so the UI can
+/// explain why it does not apply.
+fn metrics_to_execute(input: &DataQualityInput<'_>) -> Vec<DataQualityMetricKind> {
+    DataQualityMetricKind::all()
+        .into_iter()
+        .filter(|kind| *kind != DataQualityMetricKind::DuplicateKey || !input.has_primary_key)
+        .collect()
+}
+
 /// One bounded orphan-count result for a single-column foreign key.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OrphanForeignKeyCount {
@@ -443,13 +498,21 @@ impl MySqlExplorer {
             ..ColumnDataQualityProfile::default()
         };
 
+        let executable = metrics_to_execute(&input);
         for kind in DataQualityMetricKind::all() {
             if cancelled.load(Ordering::Relaxed) {
                 profile.cancelled = true;
                 break;
             }
-            let available = kind != DataQualityMetricKind::DuplicateKey || !input.has_primary_key;
+            let available = executable.contains(&kind);
             let sql = metric_sql(&input, kind)?;
+            if !available {
+                // Keep the metric line (with its copyable SQL) in the result so
+                // the UI can explain why it does not apply, but never run a
+                // query for an inapplicable metric.
+                apply_metric(&mut profile, kind, sql, &[], false);
+                continue;
+            }
             let request = QueryRequest {
                 sql: sql.clone(),
                 row_limit: 1,
@@ -601,7 +664,12 @@ mod tests {
             let sql = metric_sql(&context, kind).unwrap();
             assert!(sql.starts_with("SELECT "), "{}", kind.id());
             assert!(sql.contains("dq_sample"), "{}", kind.id());
-            assert!(sql.contains(&sample), "{}", kind.id());
+            if kind == DataQualityMetricKind::DuplicateKey {
+                // The duplicate-key check uses its own key-projecting sample.
+                assert!(sql.contains(&duplicate_key_sample_sql(&context).unwrap()));
+            } else {
+                assert!(sql.contains(&sample), "{}", kind.id());
+            }
             assert!(sql.len() <= MAX_PROFILE_SQL_CHARS, "{}", kind.id());
             assert!(query_is_read_only(&sql), "{}", kind.id());
             assert!(!sql.contains(';'), "{}", kind.id());
@@ -670,17 +738,89 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_key_sql_is_emitted_only_for_keyless_tables() {
+    fn duplicate_key_sql_projects_every_group_by_column() {
         let filters: Vec<TableFilter> = Vec::new();
         let cols = columns();
-        let mut context = input("email", &filters, &cols);
+        let context = input("email", &filters, &cols);
         let sql = metric_sql(&context, DataQualityMetricKind::DuplicateKey).unwrap();
         assert!(sql.contains("GROUP BY"));
         assert!(sql.contains("HAVING COUNT(*) > 1"));
-        context.has_primary_key = true;
-        // The statement itself is still safe; availability is decided by the
-        // engine so the UI can show "not applicable" without another query.
-        assert!(metric_sql(&context, DataQualityMetricKind::DuplicateKey).is_ok());
+
+        // The derived sample must expose every column the GROUP BY references,
+        // otherwise MySQL rejects the statement with error 1054. Extract both
+        // lists from the generated SQL so this asserts the real statement shape.
+        let group_by = sql
+            .split("GROUP BY ")
+            .nth(1)
+            .expect("GROUP BY present")
+            .split(" HAVING")
+            .next()
+            .expect("GROUP BY list terminated by HAVING");
+        let derived = sql
+            .split("SELECT 1 FROM (")
+            .nth(1)
+            .expect("derived sample present")
+            .split(") AS dq_sample")
+            .next()
+            .expect("derived sample aliased as dq_sample");
+        for column in &cols {
+            let quoted = quote_identifier(&column.name);
+            assert!(group_by.contains(&quoted), "GROUP BY missing {quoted}");
+            assert!(derived.contains(&quoted), "derived sample missing {quoted}");
+        }
+        assert!(derived.contains(&format!("LIMIT {MAX_PROFILE_SAMPLE_ROWS}")));
+        assert!(derived.contains("`email` AS dq_value"));
+
+        // Availability is an engine decision, not a statement-generation one.
+        let mut with_pk = context;
+        with_pk.has_primary_key = true;
+        assert!(metric_sql(&with_pk, DataQualityMetricKind::DuplicateKey).is_ok());
+    }
+
+    #[test]
+    fn unavailable_metrics_are_kept_but_never_executed() {
+        let filters: Vec<TableFilter> = Vec::new();
+        let cols = columns();
+        let mut keyless = input("email", &filters, &cols);
+        keyless.has_primary_key = false;
+        assert_eq!(
+            metrics_to_execute(&keyless),
+            DataQualityMetricKind::all().to_vec()
+        );
+
+        let mut with_pk = input("email", &filters, &cols);
+        with_pk.has_primary_key = true;
+        let executable = metrics_to_execute(&with_pk);
+        assert_eq!(executable.len(), MAX_PROFILE_METRICS - 1);
+        assert!(!executable.contains(&DataQualityMetricKind::DuplicateKey));
+
+        // The skipped metric still produces a result line with copyable SQL
+        // and an empty value, so the UI can explain why it does not apply.
+        let dupe_sql = metric_sql(&with_pk, DataQualityMetricKind::DuplicateKey).unwrap();
+        let mut profile = ColumnDataQualityProfile::default();
+        apply_metric(
+            &mut profile,
+            DataQualityMetricKind::DuplicateKey,
+            dupe_sql.clone(),
+            &[],
+            false,
+        );
+        let kept = profile.metrics.last().expect("skipped metric kept");
+        assert_eq!(kept.kind, DataQualityMetricKind::DuplicateKey);
+        assert!(!kept.available);
+        assert!(kept.value.is_empty());
+        assert_eq!(kept.sql, dupe_sql);
+    }
+
+    #[test]
+    fn duplicate_key_sql_rejects_an_empty_key_list() {
+        let filters: Vec<TableFilter> = Vec::new();
+        let no_columns: Vec<ColumnDescription> = Vec::new();
+        let context = input("email", &filters, &no_columns);
+        assert_eq!(
+            duplicate_key_sample_sql(&context),
+            Err(ConnectorError::InvalidQuery)
+        );
     }
 
     #[test]

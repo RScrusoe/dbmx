@@ -4,7 +4,7 @@ use std::{
     fmt::Write as _,
     future::Future,
     io::ErrorKind,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -41,6 +41,68 @@ use diagnostics::{DiagnosticDetails, DiagnosticOutcome, DiagnosticsRecorder};
 
 /// Stable identifier for this workspace component.
 pub const COMPONENT_NAME: &str = "connectors";
+
+/// The numeric prefix of a `MySQL` `SELECT VERSION()` string. Distribution
+/// suffixes such as `-log` or `-MariaDB` are intentionally ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ServerVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+impl ServerVersion {
+    /// `EXPLAIN ANALYZE` was introduced in `MySQL` 8.0.18.
+    pub const EXPLAIN_ANALYZE_MIN: Self = Self {
+        major: 8,
+        minor: 0,
+        patch: 18,
+    };
+
+    /// `EXPLAIN FORMAT=TREE` was introduced in `MySQL` 8.0.16.
+    pub const EXPLAIN_TREE_MIN: Self = Self {
+        major: 8,
+        minor: 0,
+        patch: 16,
+    };
+
+    #[must_use]
+    pub fn supports_explain_analyze(self) -> bool {
+        self >= Self::EXPLAIN_ANALYZE_MIN
+    }
+
+    #[must_use]
+    pub fn supports_explain_tree(self) -> bool {
+        self >= Self::EXPLAIN_TREE_MIN
+    }
+}
+
+fn parse_version_component(raw: Option<&str>) -> Option<u32> {
+    let Some(raw) = raw else {
+        return Some(0);
+    };
+    let digits = raw
+        .as_bytes()
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digits == 0 {
+        return None;
+    }
+    raw[..digits].parse().ok()
+}
+
+/// Parses the leading `major.minor.patch` of a server version string. Missing
+/// trailing components default to zero; non-numeric text is rejected.
+#[must_use]
+pub fn parse_mysql_version(text: &str) -> Option<ServerVersion> {
+    let mut components = text.trim().split('.');
+    Some(ServerVersion {
+        major: parse_version_component(components.next())?,
+        minor: parse_version_component(components.next())?,
+        patch: parse_version_component(components.next())?,
+    })
+}
 
 /// Catalog results are bounded in memory, while remaining large enough for the
 /// multi-tenant clusters this application is designed to inspect.
@@ -608,6 +670,9 @@ pub struct MySqlExplorer {
     /// kept only for the lifetime of the process; never persisted. Captured so
     /// an explicit `KILL QUERY` can target the connection running a query.
     query_connection_id: std::sync::Arc<Mutex<Option<u64>>>,
+    /// Process-lifetime memo of `SELECT VERSION()` for this profile. Shared
+    /// across clones; never persisted and never prewarmed.
+    server_version: std::sync::Arc<OnceLock<ServerVersion>>,
 }
 
 impl MySqlExplorer {
@@ -755,6 +820,7 @@ impl MySqlExplorer {
             diagnostics,
             query_timeout,
             query_connection_id: std::sync::Arc::new(Mutex::new(None)),
+            server_version: std::sync::Arc::new(OnceLock::new()),
         })
     }
 
@@ -767,6 +833,7 @@ impl MySqlExplorer {
             diagnostics: std::sync::Arc::new(DiagnosticsRecorder::new()),
             query_timeout: Duration::from_secs(u64::from(DEFAULT_QUERY_TIMEOUT_SECS)),
             query_connection_id: std::sync::Arc::new(Mutex::new(None)),
+            server_version: std::sync::Arc::new(OnceLock::new()),
         }
     }
 
@@ -779,7 +846,27 @@ impl MySqlExplorer {
             diagnostics: std::sync::Arc::new(DiagnosticsRecorder::new()),
             query_timeout: Duration::from_secs(u64::from(DEFAULT_QUERY_TIMEOUT_SECS)),
             query_connection_id: std::sync::Arc::new(Mutex::new(None)),
+            server_version: std::sync::Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Reads and parses the server version once per profile, memoizing the
+    /// result for the lifetime of the process. A failed query is not memoized,
+    /// so a transient connection problem can be retried on the next call.
+    pub async fn server_version(&self) -> Option<ServerVersion> {
+        if let Some(version) = self.server_version.get() {
+            return Some(*version);
+        }
+        let raw: Option<String> = sqlx::query_scalar("SELECT VERSION()")
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()?;
+        let version = parse_mysql_version(raw.as_deref()?)?;
+        // Two concurrent callers may both fetch; either value is identical and
+        // `OnceLock` keeps the first one deterministically.
+        let _ = self.server_version.set(version);
+        Some(version)
     }
 
     /// Records the server connection id of the pooled connection that is about
@@ -4509,7 +4596,23 @@ pub struct PageQueryPlan<'a> {
 fn explained_row_estimate(row: &MySqlRow) -> u64 {
     let examined: i64 = row.try_get("rows").ok().flatten().unwrap_or(0);
     let examined = u64::try_from(examined).unwrap_or(0);
-    let retained_percent: f64 = row.try_get("filtered").ok().flatten().unwrap_or(100.0);
+    // MySQL reports `filtered` as DECIMAL, which sqlx 0.8 refuses to decode as
+    // `f64` (and whose `String::compatible` also rejects DECIMAL). Its wire
+    // form is an ASCII length-encoded string, so an unchecked text read plus
+    // parse surfaces the optimizer's filtering instead of silently falling
+    // back to 100%.
+    let filtered = row
+        .try_get_unchecked::<Option<String>, _>("filtered")
+        .ok()
+        .flatten();
+    estimate_from_explained_rows(examined, filtered.as_deref())
+}
+
+fn estimate_from_explained_rows(examined: u64, filtered: Option<&str>) -> u64 {
+    let retained_percent = filtered
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(100.0);
     let retained = (retained_percent / 100.0).clamp(0.0, 1.0);
     #[allow(
         clippy::cast_precision_loss,
@@ -5174,22 +5277,12 @@ pub fn render_page_sql(
     Ok(inline_query_parameters(&plan.sql, &literals))
 }
 
+/// Inlines an executed filter value as a `MySQL` string literal. Quote-doubling
+/// is the only escaping that is valid under both the default SQL mode and
+/// `NO_BACKSLASH_ESCAPES`: backslashes stay literal, so a value containing `\`
+/// or a real newline is not silently reinterpreted when server mode changes.
 fn mysql_string_literal(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '\0' => escaped.push_str("\\0"),
-            '\u{0008}' => escaped.push_str("\\b"),
-            '\t' => escaped.push_str("\\t"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\u{001a}' => escaped.push_str("\\Z"),
-            '\\' => escaped.push_str("\\\\"),
-            '\'' => escaped.push_str("''"),
-            _ => escaped.push(character),
-        }
-    }
-    format!("'{escaped}'")
+    format!("'{}'", value.replace('\'', "''"))
 }
 
 fn inline_query_parameters(sql: &str, literals: &[String]) -> String {
@@ -5594,13 +5687,26 @@ fn decode_temporal_bytes(
     })
 }
 
+fn is_mysql_text_date(value: &[u8]) -> bool {
+    value.len() == 10
+        && (value.iter().all(u8::is_ascii_digit)
+            || (value[4] == b'-'
+                && value[7] == b'-'
+                && value
+                    .iter()
+                    .enumerate()
+                    .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())))
+}
+
 fn decode_mysql_date(value: &[u8]) -> Option<String> {
     // MySQL wires a zero-date as a single zero length byte; render its
     // canonical text instead of failing the page (F-031).
     if value.first() == Some(&0) {
         return Some("0000-00-00".to_owned());
     }
-    if value.len() == 10 && value.iter().all(u8::is_ascii_digit) {
+    // The text protocol sends DATE as `YYYY-MM-DD`. Detect that shape before
+    // the binary path so its ASCII bytes are never read as little-endian ints.
+    if is_mysql_text_date(value) {
         return std::str::from_utf8(value).ok().map(str::to_owned);
     }
     let payload = value
@@ -5647,11 +5753,19 @@ fn decode_mysql_datetime(value: &[u8]) -> Option<String> {
     let minute = payload[5];
     let second = payload[6];
     let mut rendered = format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}");
-    if length >= 11 {
-        if payload.len() < 11 {
-            return None;
-        }
-        let micros = u32::from_le_bytes([payload[7], payload[8], payload[9], payload[10]]);
+    // MySQL's binary DATETIME adds 1 byte of fraction for fsp 1-2 (length 8),
+    // 2 bytes for fsp 3-4 (length 9) and 4 bytes for fsp 5-6 (length 11). sqlx
+    // reads the tail as one little-endian microsecond value, so do the same.
+    let fraction_len = if matches!(length, 8 | 9 | 11) {
+        usize::from(length) - 7
+    } else {
+        0
+    };
+    if fraction_len > 0 {
+        let tail = payload.get(7..7 + fraction_len)?;
+        let micros = tail.iter().enumerate().fold(0u32, |value, (index, byte)| {
+            value | (u32::from(*byte) << (8 * index))
+        });
         if micros > 0 {
             write!(&mut rendered, ".{micros:06}").expect("writing to a String cannot fail");
         }
@@ -7272,7 +7386,7 @@ mod tests {
 
         assert_eq!(
             render_page_sql("tenant`archive", "order`items", &columns, &request).unwrap(),
-            "SELECT `id`, `display?``name` FROM `tenant``archive`.`order``items` WHERE LOCATE('O''Reilly\\\\path\\n', `display?``name`) > 0 AND `id` > '7' ORDER BY `order``items`.`display?``name` ASC LIMIT 25 OFFSET 50"
+            "SELECT `id`, `display?``name` FROM `tenant``archive`.`order``items` WHERE LOCATE('O''Reilly\\path\n', `display?``name`) > 0 AND `id` > '7' ORDER BY `order``items`.`display?``name` ASC LIMIT 25 OFFSET 50"
         );
     }
 
@@ -10368,17 +10482,16 @@ mod tests {
     }
 
     #[test]
-    fn mysql_date_does_not_reject_invalid_utf8() {
-        // Only the all-ASCII-digit 10-byte input takes the UTF-8 passthrough,
-        // so a 10-byte payload with an invalid trailing byte falls through to
-        // the binary rendering instead of returning None. This pins the
-        // pre-existing semantic both `String::from_utf8(..).ok()` and
-        // `std::str::from_utf8(..).ok()` share: date text is never
-        // UTF-8-validated, unlike datetime text.
+    fn mysql_date_text_protocol_dashed_date_is_returned_verbatim() {
+        // The text protocol's `YYYY-MM-DD` shape must not be reinterpreted as
+        // a binary payload (which used to render the garbage "12338-50-52").
         assert_eq!(
-            super::decode_mysql_date(&[b'2', b'0', b'2', b'4', b'-', b'0', b'1', b'-', b'1', 0xFF])
-                .as_deref(),
-            Some("12338-50-52")
+            super::decode_mysql_date(b"2024-01-15").as_deref(),
+            Some("2024-01-15")
+        );
+        assert_eq!(
+            super::decode_mysql_date(b"0000-00-00").as_deref(),
+            Some("0000-00-00")
         );
     }
 
@@ -10410,6 +10523,18 @@ mod tests {
         assert_eq!(
             super::decode_mysql_datetime(&[7, 0xE8, 0x07, 1, 15, 10, 20, 30]).as_deref(),
             Some("2024-01-15 10:20:30")
+        );
+        // fsp 1-2: a one-byte fractional tail (length 8).
+        assert_eq!(
+            super::decode_mysql_datetime(&[8, 0xE8, 0x07, 1, 15, 10, 20, 30, 45]).as_deref(),
+            Some("2024-01-15 10:20:30.000045")
+        );
+        // fsp 3-4: a two-byte fractional tail (length 9). The fraction is
+        // carried in the same string used by browse and export rendering.
+        assert_eq!(
+            super::decode_mysql_datetime(&[9, 0xE8, 0x07, 1, 15, 10, 20, 30, 0x39, 0x30])
+                .as_deref(),
+            Some("2024-01-15 10:20:30.012345")
         );
         assert_eq!(
             super::decode_mysql_datetime(&[
@@ -10503,6 +10628,123 @@ mod tests {
         );
         assert_eq!(super::decode_mysql_date(&[]), None);
         assert_eq!(super::decode_mysql_datetime(&[]), None);
+    }
+
+    #[test]
+    fn mysql_datetime_fraction_survives_in_browse_and_export_text() {
+        // Browse and export both render the `DateTime(String)` produced by the
+        // decoder, so a dropped fraction would be visible in either surface.
+        for (payload, expected) in [
+            (
+                &[9u8, 0xE8, 0x07, 1, 15, 10, 20, 30, 0x39, 0x30][..],
+                "2024-01-15 10:20:30.012345",
+            ),
+            (
+                &[8u8, 0xE8, 0x07, 1, 15, 10, 20, 30, 45][..],
+                "2024-01-15 10:20:30.000045",
+            ),
+        ] {
+            let rendered = super::decode_mysql_datetime(payload).expect("datetime must decode");
+            assert_eq!(rendered, expected);
+            assert!(rendered.contains('.'));
+        }
+    }
+
+    #[test]
+    fn explained_row_estimate_uses_decimal_filtered_text() {
+        // A realistic EXPLAIN `filtered` DECIMAL string must scale the estimate.
+        assert_eq!(
+            super::estimate_from_explained_rows(10_000, Some("12.00")),
+            1_200
+        );
+        assert_eq!(
+            super::estimate_from_explained_rows(10_000, Some("9.50")),
+            950
+        );
+        // Missing, malformed and non-finite values keep the old 100% fallback.
+        assert_eq!(super::estimate_from_explained_rows(10_000, None), 10_000);
+        assert_eq!(
+            super::estimate_from_explained_rows(10_000, Some("n/a")),
+            10_000
+        );
+        assert_eq!(
+            super::estimate_from_explained_rows(10_000, Some("NaN")),
+            10_000
+        );
+        // Percentages are clamped to the retained fraction's valid range.
+        assert_eq!(
+            super::estimate_from_explained_rows(10_000, Some("150.00")),
+            10_000
+        );
+        assert_eq!(
+            super::estimate_from_explained_rows(10_000, Some("-5.00")),
+            0
+        );
+    }
+
+    #[test]
+    fn mysql_string_literal_escapes_only_quotes() {
+        // Quote doubling is valid in every SQL mode; backslashes and real
+        // newlines stay literal so `NO_BACKSLASH_ESCAPES` cannot change meaning.
+        assert_eq!(super::mysql_string_literal("O'Reilly"), "'O''Reilly'");
+        assert_eq!(super::mysql_string_literal("a\\b\nc"), "'a\\b\nc'");
+        assert_eq!(super::mysql_string_literal("plain"), "'plain'");
+    }
+
+    #[test]
+    fn parse_mysql_version_reads_numeric_prefix() {
+        let parse = super::parse_mysql_version;
+        assert_eq!(
+            parse("8.0.36"),
+            Some(super::ServerVersion {
+                major: 8,
+                minor: 0,
+                patch: 36,
+            })
+        );
+        assert_eq!(
+            parse("8.0.18-commercial"),
+            Some(super::ServerVersion {
+                major: 8,
+                minor: 0,
+                patch: 18,
+            })
+        );
+        assert_eq!(
+            parse("5.7.44-log"),
+            Some(super::ServerVersion {
+                major: 5,
+                minor: 7,
+                patch: 44,
+            })
+        );
+        assert_eq!(
+            parse("8.0"),
+            Some(super::ServerVersion {
+                major: 8,
+                minor: 0,
+                patch: 0,
+            })
+        );
+        assert_eq!(parse(""), None);
+        assert_eq!(parse("garbage"), None);
+        assert_eq!(parse("8.x.1"), None);
+    }
+
+    #[test]
+    fn server_version_capabilities_match_explain_minimums() {
+        let v = |major, minor, patch| super::ServerVersion {
+            major,
+            minor,
+            patch,
+        };
+        assert!(v(8, 0, 16).supports_explain_tree());
+        assert!(!v(8, 0, 15).supports_explain_tree());
+        assert!(v(8, 0, 18).supports_explain_analyze());
+        assert!(v(9, 1, 0).supports_explain_analyze());
+        assert!(!v(8, 0, 17).supports_explain_analyze());
+        assert!(!v(5, 7, 44).supports_explain_analyze());
+        assert!(!v(5, 7, 44).supports_explain_tree());
     }
 
     #[test]

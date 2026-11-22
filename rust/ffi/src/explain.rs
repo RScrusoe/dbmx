@@ -6,7 +6,7 @@
 //! ANALYZE policy gate, and project either the bounded JSON plan (plain EXPLAIN)
 //! or the TREE output (EXPLAIN ANALYZE) into a typed tree.
 
-use my_dbms_connectors::{ExplainPlan, TableCellValue, TablePage};
+use my_dbms_connectors::{ExplainPlan, ServerVersion, TableCellValue, TablePage};
 
 use crate::ExplorerError;
 
@@ -34,6 +34,56 @@ pub fn build_explain_sql(sql: &str, analyze: bool) -> Result<String, ()> {
     } else {
         format!("EXPLAIN FORMAT=JSON {sql}")
     })
+}
+
+/// Failure modes for the version-aware EXPLAIN SQL builder.
+// Additive API: callers adopt this helper when they have a server version; the
+// pre-existing signature stays intact for current callers and tests.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplainSqlVersionError {
+    /// ANALYZE was requested for a statement the read-only policy refuses.
+    NonReadStatement,
+    /// The connected server is known and predates `EXPLAIN ANALYZE`.
+    AnalyzeUnsupported,
+}
+
+impl ExplainSqlVersionError {
+    /// Stable, user-facing message suitable for the console.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NonReadStatement => "EXPLAIN ANALYZE requires a single read statement",
+            Self::AnalyzeUnsupported => "EXPLAIN ANALYZE requires MySQL 8.0.18+",
+        }
+    }
+}
+
+/// Additive, version-aware form of [`build_explain_sql`]. Callers that know the
+/// server version (via `MySqlExplorer::server_version()`) can refuse ANALYZE
+/// on servers older than 8.0.18 with a clear message instead of surfacing a
+/// server syntax error. An unknown version keeps the original behavior, so
+/// existing callers and tests are unaffected.
+///
+/// # Errors
+/// Returns `Err` when ANALYZE is requested for a non-read statement or on a
+/// known server too old for `EXPLAIN ANALYZE`.
+#[allow(dead_code)]
+pub fn build_explain_sql_with_version(
+    sql: &str,
+    analyze: bool,
+    version: Option<&ServerVersion>,
+) -> Result<String, ExplainSqlVersionError> {
+    if analyze {
+        if !my_dbms_connectors::query_is_read_only(sql) {
+            return Err(ExplainSqlVersionError::NonReadStatement);
+        }
+        if version.is_some_and(|version| !version.supports_explain_analyze()) {
+            return Err(ExplainSqlVersionError::AnalyzeUnsupported);
+        }
+    }
+    build_explain_sql(sql, analyze).map_err(|()| ExplainSqlVersionError::NonReadStatement)
 }
 
 /// Rust-only failure modes for projecting an EXPLAIN page. Kept separate from
@@ -144,6 +194,46 @@ mod tests {
             // flow through the connector's own policy, so it is built here.
             assert!(build_explain_sql(sql, false).is_ok());
         }
+    }
+
+    fn version(major: u32, minor: u32, patch: u32) -> ServerVersion {
+        ServerVersion {
+            major,
+            minor,
+            patch,
+        }
+    }
+
+    #[test]
+    fn version_aware_analyze_refused_on_servers_older_than_8_0_18() {
+        let old = version(8, 0, 17);
+        let error = build_explain_sql_with_version("SELECT * FROM t", true, Some(&old))
+            .expect_err("8.0.17 predates EXPLAIN ANALYZE");
+        assert_eq!(error, ExplainSqlVersionError::AnalyzeUnsupported);
+        assert_eq!(error.message(), "EXPLAIN ANALYZE requires MySQL 8.0.18+");
+
+        let supported = version(8, 0, 18);
+        assert_eq!(
+            build_explain_sql_with_version("SELECT * FROM t", true, Some(&supported)).unwrap(),
+            "EXPLAIN ANALYZE SELECT * FROM t"
+        );
+    }
+
+    #[test]
+    fn version_aware_keeps_original_behavior_for_unknown_versions_and_plain_explain() {
+        assert_eq!(
+            build_explain_sql_with_version("SELECT * FROM t", true, None).unwrap(),
+            build_explain_sql("SELECT * FROM t", true).unwrap()
+        );
+        let ancient = version(5, 7, 44);
+        assert_eq!(
+            build_explain_sql_with_version("SELECT * FROM t", false, Some(&ancient)).unwrap(),
+            "EXPLAIN FORMAT=JSON SELECT * FROM t"
+        );
+        assert_eq!(
+            build_explain_sql_with_version("UPDATE t SET x = 1", true, Some(&ancient)),
+            Err(ExplainSqlVersionError::NonReadStatement)
+        );
     }
 
     fn page_with_cell(cell: TableCellValue) -> TablePage {
