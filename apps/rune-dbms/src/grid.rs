@@ -1391,6 +1391,26 @@ pub fn build_with_header_menu_actions_and_timestamps<S: GridStateAccess + 'stati
     )
 }
 
+/// Render-only flattening of embedded line breaks in a cell preview. The stored
+/// display string is never mutated: copy, export, find, autofit and the inspector
+/// keep the exact value. Only the text placed in a grid cell is flattened, so a
+/// preview carrying CR/LF stays on one line at the table's standard row height.
+fn flatten_cell_display(value: &str) -> Cow<'_, str> {
+    if !value
+        .as_bytes()
+        .iter()
+        .any(|byte| matches!(byte, b'\r' | b'\n'))
+    {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(
+        value
+            .replace("\r\n", " ")
+            .replace('\r', " ")
+            .replace('\n', " "),
+    )
+}
+
 /// Mount menu surfaces above surrounding toolbars while keeping their point anchors
 /// in the grid's local coordinate system. Existing builders keep local surfaces.
 pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
@@ -1499,6 +1519,8 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                 added,
                 hit,
             } = view;
+            let display = flatten_cell_display(value);
+            let value = display.as_ref();
             if on_cell_open.is_some() || on_cell_intent.is_some() {
                 let value = value.to_owned();
                 let content = text(value.clone())
@@ -3481,6 +3503,52 @@ mod tests {
         runtime.frame(1.0 / 120.0);
         runtime.pointer_up(point.0, point.1);
         runtime.frame(1.0 / 120.0);
+    }
+
+    #[test]
+    fn cell_with_cr_lf_tab_renders_single_line_at_standard_row_height() {
+        let page = text_page(
+            &[Some("plain row"), Some("first\nsecond\r\nthird\tfourth")],
+            &[],
+            0,
+        );
+        let mut state = CellMenuState {
+            grid: GridState::default(),
+            intents: Vec::new(),
+        };
+        state
+            .grid
+            .install_page(prepare_page("profile/db/notes", &page, None).unwrap());
+        let mut runtime = rune::Runtime::new(
+            state,
+            cell_menu_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let plain = elements
+            .iter()
+            .find(|element| element.text.as_deref() == Some("plain row"))
+            .expect("plain single-line cell is rendered");
+        let multiline = elements
+            .iter()
+            .find(|element| {
+                element
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.contains("first"))
+            })
+            .expect("cell with embedded control characters is rendered");
+        let shown = multiline.text.as_deref().unwrap();
+        assert!(
+            !shown.contains('\n') && !shown.contains('\r'),
+            "cell must render on one line, got {shown:?}"
+        );
+        assert_eq!(
+            multiline.rect[3], plain.rect[3],
+            "control characters must not grow the row height"
+        );
     }
 
     #[test]

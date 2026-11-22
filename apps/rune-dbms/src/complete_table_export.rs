@@ -8,7 +8,7 @@
 
 use crate::grid::TypedExportFormat;
 use my_dbms_ffi::{
-    ColumnChunk, ColumnKind, ExplorerEngine, PrimaryKeyValueInput, TableExportInput,
+    ColumnChunk, ColumnKind, ExplorerEngine, ExportSnapshot, PrimaryKeyValueInput, TableExportInput,
 };
 #[allow(unused_imports)]
 use std::fs::{self, File, OpenOptions};
@@ -120,6 +120,15 @@ impl std::fmt::Display for PageLoadFailure {
 
 impl std::error::Error for PageLoadFailure {}
 
+/// Rows written plus whether the one-connection consistent read view was
+/// unavailable. The fallback still exports the same bytes; the flag only adds
+/// a plain note to the completion message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExportOutcome {
+    pub rows: usize,
+    pub snapshot_unavailable: bool,
+}
+
 /// Adapter for the existing generated Rust FFI. Keep one instance for the
 /// export so schema metadata remains available on FFI pages that omit it after
 /// the first response. The adapter reads only `export_table_page` records.
@@ -129,9 +138,12 @@ pub struct FfiPageSource<'a> {
     pub database: String,
     pub table: String,
     columns: Option<Vec<CompleteTableColumn>>,
+    snapshot: Option<ExportSnapshot>,
+    snapshot_unavailable: bool,
 }
 
 impl<'a> FfiPageSource<'a> {
+    #[cfg(test)]
     pub fn new(
         engine: &'a ExplorerEngine,
         profile_id: String,
@@ -144,27 +156,67 @@ impl<'a> FfiPageSource<'a> {
             database,
             table,
             columns: None,
+            snapshot: None,
+            snapshot_unavailable: false,
         }
+    }
+
+    /// Pins one connection and starts a consistent read view before the first
+    /// page. If the server cannot provide one, the ordinary per-page path is
+    /// used and the outcome records the fallback for the completion message.
+    pub fn with_snapshot(
+        engine: &'a ExplorerEngine,
+        profile_id: String,
+        database: String,
+        table: String,
+    ) -> Self {
+        let snapshot = engine
+            .begin_export_snapshot(profile_id.clone())
+            .ok()
+            .flatten();
+        let snapshot_unavailable = snapshot.is_none();
+        Self {
+            engine,
+            profile_id,
+            database,
+            table,
+            columns: None,
+            snapshot,
+            snapshot_unavailable,
+        }
+    }
+
+    pub fn snapshot_unavailable(&self) -> bool {
+        self.snapshot_unavailable
     }
 
     pub fn load_page(
         &mut self,
         request: &ExportPageRequest,
     ) -> Result<CompleteTablePage, PageLoadFailure> {
-        let record = self
-            .engine
-            .export_table_page(
+        let input = TableExportInput {
+            after_primary_key: request.after_primary_key.clone(),
+            offset: request.offset,
+            page_size: request.page_size,
+        };
+        let record = match self.snapshot.as_mut() {
+            Some(snapshot) => self.engine.export_table_page_in_snapshot(
+                snapshot,
                 self.profile_id.clone(),
                 self.database.clone(),
                 self.table.clone(),
-                TableExportInput {
-                    after_primary_key: request.after_primary_key.clone(),
-                    offset: request.offset,
-                    page_size: request.page_size,
-                },
+                input,
                 None,
-            )
-            .map_err(|_| ())?;
+            ),
+            None => self.engine.export_table_page(
+                self.profile_id.clone(),
+                self.database.clone(),
+                self.table.clone(),
+                input,
+                None,
+            ),
+        }
+        .map_err(|_| ())?;
         if let Some(columns) = record.columns {
             self.columns = Some(
                 columns

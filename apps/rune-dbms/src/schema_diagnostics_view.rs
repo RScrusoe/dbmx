@@ -3,10 +3,12 @@
 //! Findings are grouped by severity and every suggested fix is copy-only text:
 //! this view has no execution path and no durable state.
 
-use crate::overview::schema_diagnostics::{scan_unavailable_message, suggestion_text, ScanState};
+use crate::overview::schema_diagnostics::{
+    scan_unavailable_message, suggestion_text, ScanState, TriggerState,
+};
 use crate::*;
 use my_dbms_ffi::{SchemaFindingRecord, SchemaFindingSeverity};
-use rune::{col, row, text, El, TextStyle};
+use rune::{col, el, row, text, El, ScrollSpec, TextStyle};
 use rune_kit::Button;
 
 const VIEW_TITLE: &str = "Schema diagnostics";
@@ -158,4 +160,237 @@ pub(crate) fn view(scan: &ScanState, k: &rune_kit::Kit) -> El {
         );
     }
     body
+}
+
+// -- F4 phase 1: read-only trigger source viewer -----------------------------
+
+/// Renders the last explicit trigger read. When no read has been requested the
+/// element is zero-height, so captures without triggers stay unchanged and no
+/// sidebar or overview geometry is altered.
+pub(crate) fn triggers_view(state: &TriggerState, k: &rune_kit::Kit) -> El {
+    if state.identity.is_none() && state.data.is_none() && !state.loading && state.error.is_none() {
+        return el().key("triggers-empty").h(0.0);
+    }
+    let mut body = col()
+        .key("triggers-view")
+        .w_full()
+        .gap(8.0)
+        .padding(14.0)
+        .radius(8.0)
+        .fill(k.c.layer_02);
+    let table = state
+        .identity
+        .as_ref()
+        .map_or("this table", |(_, _, table)| table.as_str());
+    body = body.child(
+        col()
+            .w_full()
+            .gap(3.0)
+            .child(
+                text(format!("Triggers · {table}"))
+                    .font(TextStyle::new(17.0, 650.0))
+                    .color(k.c.text_base),
+            )
+            .child(
+                text("Read-only · fetched on demand · never executed")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            ),
+    );
+    if state.loading {
+        return body.child(
+            text("Reading trigger metadata…")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    }
+    if state.unavailable {
+        return body.child(
+            text("Triggers are unavailable — reconnect, then use View triggers again.")
+                .font(k.ty.small)
+                .color(k.c.warning.fg)
+                .w_full()
+                .wrap_anywhere()
+                .key("triggers-unavailable-banner"),
+        );
+    }
+    if let Some(error) = &state.error {
+        return body.child(
+            text(error)
+                .font(k.ty.small)
+                .color(k.c.danger.fg)
+                .w_full()
+                .wrap_anywhere()
+                .key("triggers-error-banner"),
+        );
+    }
+    let Some(data) = &state.data else {
+        return body.child(
+            text("No trigger metadata was read.")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    };
+    if data.is_empty() {
+        return body.child(
+            text("No triggers are defined for this table.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key("triggers-none"),
+        );
+    }
+    body = body.child(
+        text(format!("{} triggers", data.len()))
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base),
+    );
+    let mut list = col()
+        .w_full()
+        .min_h(0.0)
+        .max_h(320.0)
+        .gap(8.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    for trigger in data {
+        let mut card = col()
+            .w_full()
+            .gap(6.0)
+            .padding(10.0)
+            .radius(6.0)
+            .fill(k.c.layer_01)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        text(&trigger.name)
+                            .font(TextStyle::new(13.0, 600.0))
+                            .color(k.c.text_base)
+                            .wrap_anywhere(),
+                    )
+                    .child(
+                        text(format!(
+                            "{} {} · {}",
+                            trigger.timing, trigger.event, trigger.orientation
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap_anywhere(),
+                    ),
+            )
+            .child(
+                text(&trigger.source)
+                    .font(k.ty.mono)
+                    .color(k.c.text_base)
+                    .w_full()
+                    .wrap_anywhere()
+                    .key(format!("trigger-source-{}", trigger.name)),
+            );
+        if trigger.source_truncated {
+            card = card.child(
+                text("Source was truncated by the bounded read.")
+                    .font(k.ty.small)
+                    .color(k.c.warning.fg),
+            );
+        }
+        let copy_source = trigger.source.clone();
+        card = card.child(
+            Button::new("Copy source")
+                .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                    tx.copy(copy_source.clone());
+                })
+                .build(k)
+                .key(format!("trigger-copy-{}", trigger.name)),
+        );
+        list = list.child(card);
+    }
+    body.child(list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overview::schema_diagnostics::TriggerState;
+    use my_dbms_ffi::triggers::TriggerRecord;
+    use rune_kit::Kit;
+
+    fn test_view(state: &TriggerState, _cx: &mut Cx<TriggerState>) -> El {
+        triggers_view(state, &Kit::neutral(true))
+    }
+
+    fn render(state: TriggerState) -> Vec<String> {
+        let mut runtime =
+            rune::Runtime::new(state, test_view, (900.0, 620.0), rune::Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime
+            .elements()
+            .iter()
+            .filter_map(|element| element.text.as_deref().map(str::to_owned))
+            .collect()
+    }
+
+    fn state_with(triggers: Vec<TriggerRecord>) -> TriggerState {
+        TriggerState {
+            data: Some(triggers),
+            identity: Some(("profile-a".into(), "tenant_a".into(), "events".into())),
+            ..TriggerState::default()
+        }
+    }
+
+    #[test]
+    fn no_trigger_read_renders_no_geometry_and_no_text() {
+        let texts = render(TriggerState::default());
+        assert!(
+            texts.is_empty(),
+            "an untouched table has no trigger section"
+        );
+    }
+
+    #[test]
+    fn empty_result_renders_a_small_notice_only_after_an_explicit_read() {
+        let texts = render(state_with(Vec::new()));
+        assert!(texts
+            .iter()
+            .any(|text| text.contains("No triggers are defined")));
+        assert!(texts.iter().any(|text| text.contains("Triggers · events")));
+    }
+
+    #[test]
+    fn trigger_source_is_shown_read_only_alongside_its_metadata() {
+        let texts = render(state_with(vec![TriggerRecord {
+            name: "trg_after_update".into(),
+            event: "UPDATE".into(),
+            timing: "AFTER".into(),
+            orientation: "ROW".into(),
+            source: "SET NEW.updated_at = NOW()".into(),
+            source_truncated: false,
+        }]));
+        assert!(texts.iter().any(|text| text.contains("trg_after_update")));
+        assert!(texts.iter().any(|text| text.contains("AFTER UPDATE · ROW")));
+        assert!(texts
+            .iter()
+            .any(|text| text.contains("SET NEW.updated_at = NOW()")));
+        assert!(texts.iter().any(|text| text.contains("Copy source")));
+    }
+
+    #[test]
+    fn error_and_unavailable_states_render_distinct_banners() {
+        let mut error_state = state_with(Vec::new());
+        error_state.error = Some("Triggers could not be read in time. Try again.".into());
+        let error_texts = render(error_state);
+        assert!(error_texts
+            .iter()
+            .any(|text| text.contains("could not be read in time")));
+
+        let mut unavailable = state_with(Vec::new());
+        unavailable.unavailable = true;
+        let unavailable_texts = render(unavailable);
+        assert!(unavailable_texts
+            .iter()
+            .any(|text| text.contains("unavailable")));
+        assert!(!unavailable_texts
+            .iter()
+            .any(|text| text.contains("could not be read in time")));
+    }
 }

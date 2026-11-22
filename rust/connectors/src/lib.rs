@@ -31,6 +31,7 @@ pub mod data_quality;
 pub mod diagnostics;
 pub mod query_cancel;
 pub mod schema_diagnostics;
+pub mod triggers;
 
 pub use query_cancel::{cancel_mysql_query, MysqlCancelOutcome};
 
@@ -91,6 +92,11 @@ pub const DEFAULT_QUERY_TIMEOUT_SECS: u32 = 15;
 const EXPLICIT_SORT_QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_POOL_CONNECTIONS: u32 = 4;
+/// One repeatable read view for the whole multi-page export. `READ ONLY` is
+/// compatible with the session-level read-only default applied at connect.
+const EXPORT_SNAPSHOT_START: &str = "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY";
+const EXPORT_SNAPSHOT_ROLLBACK: &str = "ROLLBACK";
+const EXPORT_SNAPSHOT_WARNINGS: &str = "SELECT @@warning_count";
 /// An idle connection older than this is pinged once before it is handed out.
 /// Back-to-back queries never pay for a ping; 240s idle reaping stays in place.
 const LIVENESS_PING_IDLE_THRESHOLD: Duration = Duration::from_secs(30);
@@ -2745,6 +2751,156 @@ async fn fetch_export_page_rows(
     })
 }
 
+/// One connection pinned for the duration of a complete-table export.
+///
+/// The connection is acquired once and held across every page, so
+/// `START TRANSACTION WITH CONSISTENT SNAPSHOT` gives all pages one repeatable
+/// read view. Dropping the session always returns the connection to the pool:
+/// the open transaction is rolled back first, synchronously when the drop
+/// happens off a runtime thread and via a spawned cleanup otherwise. That
+/// makes finish, cancel, and error paths release identically without requiring
+/// every caller to remember an explicit close.
+pub struct ExportSnapshotSession {
+    connection: Option<PoolConnection<MySql>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Drop for ExportSnapshotSession {
+    fn drop(&mut self) {
+        let Some(mut connection) = self.connection.take() else {
+            return;
+        };
+        let runtime = self.runtime.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            runtime.spawn(async move {
+                let _ = sqlx::query(EXPORT_SNAPSHOT_ROLLBACK)
+                    .execute(&mut *connection)
+                    .await;
+            });
+        } else {
+            runtime.block_on(async {
+                let _ = sqlx::query(EXPORT_SNAPSHOT_ROLLBACK)
+                    .execute(&mut *connection)
+                    .await;
+            });
+        }
+    }
+}
+
+impl ExportSnapshotSession {
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_page(
+        &mut self,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        primary_key_columns: &[String],
+        request: &TableExportRequest,
+        diagnostics: &DiagnosticsRecorder,
+        query_timeout: Duration,
+    ) -> Result<TableExportPage, ConnectorError> {
+        validate_identifier(database, "database")?;
+        validate_identifier(table, "table")?;
+        validate_export_request(request)?;
+        let connection = self
+            .connection
+            .as_mut()
+            .ok_or(ConnectorError::ConnectionFailed {
+                operation: "export snapshot page",
+            })?;
+        fetch_export_page_rows(
+            connection,
+            database,
+            table,
+            columns,
+            primary_key_columns,
+            request,
+            FetchedMetadataTiming {
+                connection_acquire_ms: 0,
+                metadata_ms: 0,
+                metadata_query_count: 0,
+            },
+            diagnostics,
+            query_timeout,
+        )
+        .await
+    }
+}
+
+impl MySqlExplorer {
+    /// Starts one repeatable read view on a pinned connection.
+    ///
+    /// `Ok(None)` means a snapshot is unavailable (for example a non-InnoDB
+    /// table silently ignores `WITH CONSISTENT SNAPSHOT`, reported through
+    /// `@@warning_count`, or the server rejects the statement). The caller then
+    /// continues with the ordinary per-page export. Real connection failures
+    /// stay errors so they are not mistaken for a benign fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns a connection or timeout error when the pinned connection cannot
+    /// be acquired. An unsupported or rejected snapshot returns `Ok(None)`.
+    pub async fn begin_export_snapshot(
+        &self,
+    ) -> Result<Option<ExportSnapshotSession>, ConnectorError> {
+        let mut connection = tokio::time::timeout(self.query_timeout, self.pool.acquire())
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "acquire connection",
+            })?
+            .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
+        if sqlx::query(EXPORT_SNAPSHOT_START)
+            .execute(&mut *connection)
+            .await
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let warnings: i64 = sqlx::query_scalar(EXPORT_SNAPSHOT_WARNINGS)
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap_or(1);
+        if warnings > 0 {
+            let _ = sqlx::query(EXPORT_SNAPSHOT_ROLLBACK)
+                .execute(&mut *connection)
+                .await;
+            return Ok(None);
+        }
+        Ok(Some(ExportSnapshotSession {
+            connection: Some(connection),
+            runtime: tokio::runtime::Handle::current(),
+        }))
+    }
+
+    /// Fetches one export page on the connection pinned by `session`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation, query, decode, and timeout errors as the
+    /// ordinary export page path.
+    pub async fn fetch_export_page_in_snapshot(
+        &self,
+        session: &mut ExportSnapshotSession,
+        database: &str,
+        table: &str,
+        columns: &[ColumnDescription],
+        primary_key_columns: &[String],
+        request: &TableExportRequest,
+    ) -> Result<TableExportPage, ConnectorError> {
+        session
+            .fetch_page(
+                database,
+                table,
+                columns,
+                primary_key_columns,
+                request,
+                &self.diagnostics,
+                self.query_timeout,
+            )
+            .await
+    }
+}
+
 /// Renders the last row's primary-key cells as the next page's cursor.
 ///
 /// The cursor is ordered exactly as the key ordering is, so a composite key
@@ -3348,6 +3504,60 @@ fn is_plain_identifier(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Schema-definition verbs. `COMMIT`/`ROLLBACK` and other transaction-control
+/// statements are deliberately absent: the SQL console pins no session, so
+/// they cannot change any pending transaction and need no invalidation.
+const DDL_VERBS: [&str; 5] = ["create", "alter", "drop", "truncate", "rename"];
+
+/// Reports whether one statement is schema-definition (DDL) text. Reads, DML,
+/// and transaction-control statements report false. Unparseable or
+/// multi-statement text reports false.
+#[must_use]
+pub fn query_is_ddl(sql: &str) -> bool {
+    let Some(scanned) = scan_read_statement(sql) else {
+        return false;
+    };
+    let trimmed = scanned.statement.trim();
+    let Some(first_word) = trimmed
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .find(|word| !word.is_empty())
+    else {
+        return false;
+    };
+    DDL_VERBS.contains(&first_word.to_ascii_lowercase().as_str())
+}
+
+/// The single table a DDL statement certainly names, when that can be proven
+/// from the statement text alone. Only the plain `ALTER/DROP/TRUNCATE/CREATE
+/// TABLE <name>` forms with an unqualified name are recognized. Everything
+/// else — views, indexes, routines, qualified names, multi-table DDL,
+/// executable comments, or unparsed text — returns `None` so the caller falls
+/// back to whole-database invalidation. Returning a wrong table would leave
+/// stale metadata, which is worse than one extra reload.
+#[must_use]
+pub fn ddl_touched_tables(sql: &str) -> Option<Vec<String>> {
+    let scanned = scan_read_statement(sql)?;
+    if scanned.has_executable_comment {
+        return None;
+    }
+    let mut tokens = scanned.statement.split_whitespace();
+    let verb = tokens.next()?.to_ascii_lowercase();
+    if !matches!(verb.as_str(), "create" | "alter" | "drop" | "truncate") {
+        return None;
+    }
+    if !tokens.next()?.eq_ignore_ascii_case("table") {
+        return None;
+    }
+    let mut candidate = tokens.next()?;
+    while matches!(
+        candidate.to_ascii_lowercase().as_str(),
+        "if" | "not" | "exists"
+    ) {
+        candidate = tokens.next()?;
+    }
+    Some(vec![plain_table_name(candidate)?])
 }
 
 // ---------------------------------------------------------------------------
@@ -6335,6 +6545,77 @@ mod tests {
         ] {
             assert_eq!(
                 super::write_touched_tables(sql),
+                None,
+                "expected conservative fallback: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_is_ddl_marks_only_schema_definition_verbs() {
+        for sql in [
+            "CREATE TABLE t (id INT)",
+            "alter table orders add column c int",
+            "DROP TABLE IF EXISTS orders",
+            "TRUNCATE TABLE orders",
+            "RENAME TABLE orders TO orders_v2",
+            "/* note */ ALTER TABLE `orders` ADD COLUMN c INT;",
+        ] {
+            assert!(super::query_is_ddl(sql), "expected DDL: {sql}");
+            assert!(
+                super::query_may_write(sql),
+                "DDL must also be a write: {sql}"
+            );
+        }
+        for sql in [
+            "SELECT * FROM orders",
+            "UPDATE orders SET note = 'x'",
+            "INSERT INTO orders VALUES (1)",
+            "DELETE FROM orders",
+            "COMMIT",
+            "ROLLBACK",
+            "START TRANSACTION",
+            "ANALYZE TABLE orders",
+            "SET @x = 1",
+            ";;;",
+            "ALTER TABLE orders ADD COLUMN c INT; DROP TABLE orders",
+        ] {
+            assert!(!super::query_is_ddl(sql), "expected non-DDL: {sql}");
+        }
+    }
+
+    #[test]
+    fn ddl_touched_tables_names_only_certain_single_table_ddl() {
+        for (sql, table) in [
+            ("CREATE TABLE orders (id INT)", "orders"),
+            ("create table if not exists `orders` (id INT)", "orders"),
+            ("ALTER TABLE orders ADD COLUMN c INT", "orders"),
+            ("alter table `orders` drop column c;", "orders"),
+            ("DROP TABLE orders", "orders"),
+            ("DROP TABLE IF EXISTS orders", "orders"),
+            ("TRUNCATE TABLE orders", "orders"),
+            ("/* note */ ALTER TABLE orders ADD COLUMN c INT", "orders"),
+        ] {
+            assert_eq!(
+                super::ddl_touched_tables(sql).as_deref(),
+                Some([table.to_owned()].as_slice()),
+                "expected only {table}: {sql}"
+            );
+        }
+        for sql in [
+            "CREATE VIEW v AS SELECT 1",
+            "CREATE INDEX idx ON orders (id)",
+            "DROP INDEX idx ON orders",
+            "ALTER TABLE db.orders ADD COLUMN c INT",
+            "DROP TABLE t1, t2",
+            "RENAME TABLE orders TO orders_v2",
+            "/*!80000 ALTER TABLE orders ADD COLUMN c INT */",
+            "ALTER TABLE orders ADD COLUMN c INT; DROP TABLE orders",
+            "COMMIT",
+            ";;;",
+        ] {
+            assert_eq!(
+                super::ddl_touched_tables(sql),
                 None,
                 "expected conservative fallback: {sql}"
             );
@@ -11410,5 +11691,164 @@ mod tests {
         assert_matching_guard_writes(&fixture, before.as_deref()).await;
         assert_stale_guard_conflicts(&fixture, before.as_deref()).await;
         assert_explicit_overwrite_writes(&fixture).await;
+    }
+
+    async fn snapshot_fixture_table(explorer: &MySqlExplorer, table: &str) -> String {
+        let database =
+            std::env::var("MYSQL_TEST_DATABASE").expect("MYSQL_TEST_DATABASE must be set");
+        let mut connection = explorer
+            .pool_for_test()
+            .acquire()
+            .await
+            .expect("acquire fixture connection");
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{database}`.`{table}`"))
+            .execute(&mut *connection)
+            .await;
+        sqlx::query(&format!(
+            "CREATE TABLE `{database}`.`{table}` (id INT NOT NULL) ENGINE=InnoDB"
+        ))
+        .execute(&mut *connection)
+        .await
+        .expect("create snapshot fixture");
+        database
+    }
+
+    fn snapshot_id_column() -> Vec<ColumnDescription> {
+        vec![ColumnDescription {
+            name: "id".to_owned(),
+            data_type: "int".to_owned(),
+            nullable: false,
+            column_key: String::new(),
+            is_auto_increment: false,
+        }]
+    }
+
+    #[tokio::test]
+    #[ignore = "live MySQL export snapshot; run via make test-integration"]
+    async fn export_snapshot_offset_pages_skip_no_rows_when_inserts_race() {
+        let explorer = MySqlExplorer::connect(&live_config())
+            .await
+            .expect("integration database should connect");
+        let table = format!("mydbms_snapshot_export_{}", std::process::id());
+        let database = snapshot_fixture_table(&explorer, &table).await;
+        let mut connection = explorer
+            .pool_for_test()
+            .acquire()
+            .await
+            .expect("acquire seed connection");
+        for id in 0..50 {
+            sqlx::query(&format!("INSERT INTO `{database}`.`{table}` VALUES ({id})"))
+                .execute(&mut *connection)
+                .await
+                .expect("seed snapshot fixture");
+        }
+        drop(connection);
+
+        let columns = snapshot_id_column();
+        let mut session = explorer
+            .begin_export_snapshot()
+            .await
+            .expect("snapshot should start")
+            .expect("InnoDB fixture should provide a snapshot");
+        {
+            let mut writer = explorer
+                .pool_for_test()
+                .acquire()
+                .await
+                .expect("acquire concurrent writer");
+            for id in 50..70 {
+                sqlx::query(&format!("INSERT INTO `{database}`.`{table}` VALUES ({id})"))
+                    .execute(&mut *writer)
+                    .await
+                    .expect("insert during export");
+            }
+        }
+
+        let mut seen = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let request = TableExportRequest {
+                after_primary_key: None,
+                offset,
+                page_size: 7,
+            };
+            let page = explorer
+                .fetch_export_page_in_snapshot(
+                    &mut session,
+                    &database,
+                    &table,
+                    &columns,
+                    &[],
+                    &request,
+                )
+                .await
+                .expect("read pinned export page");
+            for row in &page.rows {
+                let TableCellValue::SignedInteger(id) = row[0] else {
+                    panic!("snapshot fixture id should decode as a signed integer");
+                };
+                seen.push(id);
+            }
+            if !page.has_more {
+                break;
+            }
+            offset += page.rows.len() as u64;
+        }
+        drop(session);
+        seen.sort_unstable();
+        assert_eq!(seen, (0..50).collect::<Vec<i64>>());
+
+        let mut connection = explorer
+            .pool_for_test()
+            .acquire()
+            .await
+            .expect("acquire cleanup connection");
+        let _ = sqlx::query(&format!("DROP TABLE `{database}`.`{table}`"))
+            .execute(&mut *connection)
+            .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "live MySQL export snapshot; run via make test-integration"]
+    async fn dropping_export_snapshot_releases_its_connection_to_the_pool() {
+        use super::MAX_POOL_CONNECTIONS;
+
+        let explorer = MySqlExplorer::connect(&live_config())
+            .await
+            .expect("integration database should connect");
+        let mut held = Vec::new();
+        for _ in 0..MAX_POOL_CONNECTIONS - 1 {
+            held.push(
+                explorer
+                    .pool_for_test()
+                    .acquire()
+                    .await
+                    .expect("hold all but one pooled connection"),
+            );
+        }
+        let session = explorer
+            .begin_export_snapshot()
+            .await
+            .expect("snapshot should start")
+            .expect("snapshot should use the last pooled connection");
+        drop(session);
+
+        let mut released = tokio::time::timeout(Duration::from_secs(3), async {
+            explorer
+                .pool_for_test()
+                .acquire()
+                .await
+                .expect("dropped session must return its connection")
+        })
+        .await
+        .expect("snapshot cleanup must not block pool reuse");
+        let in_transaction: i64 = sqlx::query_scalar("SELECT @@in_transaction")
+            .fetch_one(&mut *released)
+            .await
+            .expect("read transaction state");
+        assert_eq!(
+            in_transaction, 0,
+            "snapshot transaction must be rolled back"
+        );
     }
 }

@@ -6,8 +6,8 @@
 //! mounted when the active shell owner is ready.
 
 use crate::complete_table_export::{
-    self, CompleteTableExportError, CompleteTableFormat, ExportPageRequest, FfiPageSource,
-    LARGE_TABLE_WARNING_THRESHOLD,
+    self, CompleteTableExportError, CompleteTableFormat, ExportOutcome, ExportPageRequest,
+    FfiPageSource, LARGE_TABLE_WARNING_THRESHOLD,
 };
 use my_dbms_ffi::ExplorerEngine;
 use rune::{col, row, text, Cx, El, TextStyle, Tx};
@@ -108,6 +108,7 @@ pub struct HostState {
     session: u64,
     cancel: Option<Arc<AtomicBool>>,
     error: Option<&'static str>,
+    snapshot_note: bool,
     pending_destination: Option<PathBuf>,
     destination: Option<PathBuf>,
 }
@@ -122,6 +123,7 @@ impl Default for HostState {
             session: 0,
             cancel: None,
             error: None,
+            snapshot_note: false,
             pending_destination: None,
             destination: None,
         }
@@ -164,6 +166,7 @@ impl HostState {
         }
         self.phase = Phase::Idle;
         self.error = None;
+        self.snapshot_note = false;
         self.pending_destination = None;
         self.destination = None;
     }
@@ -237,6 +240,7 @@ impl HostState {
             self.generation = self.generation.wrapping_add(1);
             self.phase = Phase::Idle;
             self.error = None;
+            self.snapshot_note = false;
             self.pending_destination = None;
             self.destination = None;
         }
@@ -290,11 +294,21 @@ impl HostState {
         }
     }
     pub fn finish(&mut self, token: Token, result: Result<usize, CompleteTableExportError>) {
+        self.finish_with_note(token, result, false);
+    }
+
+    pub fn finish_with_note(
+        &mut self,
+        token: Token,
+        result: Result<usize, CompleteTableExportError>,
+        snapshot_unavailable: bool,
+    ) {
         if !self.current(token) || !matches!(self.phase, Phase::Running { .. }) {
             return;
         }
         self.cancel = None;
         self.pending_destination = None;
+        self.snapshot_note = snapshot_unavailable;
         match result {
             Ok(rows) => self.phase = Phase::Complete { rows },
             Err(CompleteTableExportError::Cancelled) => {
@@ -482,14 +496,15 @@ pub fn section<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit, actions: Actions<H>
         }
         Phase::Complete { rows } => {
             let filename = destination_filename(state).unwrap_or("export file");
-            body = body.child(
-                text(format!(
-                    "Exported {} rows to {}.",
-                    grouped_count(*rows as u64),
-                    filename
-                ))
-                .color(kit.c.success.fg),
+            let mut message = format!(
+                "Exported {} rows to {}.",
+                grouped_count(*rows as u64),
+                filename
             );
+            if state.snapshot_note {
+                message.push_str(" Snapshot unavailable; rows may change during export.");
+            }
+            body = body.child(text(message).color(kit.c.success.fg));
             let again = Button::new("Export another").variant(ButtonVariant::Neutral);
             body = body.child(if let Some(f) = actions.restart {
                 again.on_press(f).build(kit).key("complete-export-again")
@@ -585,30 +600,39 @@ pub fn destination_answer<H: Host>(
 }
 
 /// Worker entry point. It only captures immutable request data before starting;
-/// all page reads, decoding, serialization, and file writes happen here.
-pub fn run_export_worker(
+/// all page reads, decoding, serialization, file writes, and the one-connection
+/// consistent read view happen here. The outcome also reports whether the
+/// snapshot was unavailable and the ordinary page-by-page path was used. The
+/// snapshot guard lives in `source` and is dropped here on success,
+/// cancellation, and error alike.
+pub fn run_export_worker_with_outcome(
     engine: Arc<ExplorerEngine>,
     context: ExportContext,
     format: Format,
     path: &Path,
     cancelled: &AtomicBool,
     progress: &mut dyn FnMut(usize),
-) -> Result<usize, CompleteTableExportError> {
-    let mut source = FfiPageSource::new(
+) -> Result<ExportOutcome, CompleteTableExportError> {
+    let mut source = FfiPageSource::with_snapshot(
         &engine,
         context.profile_id,
         context.database,
         context.table.clone(),
     );
     let mut loader = |request: &ExportPageRequest| source.load_page(request);
-    run_export_with_loader(
+    let rows = run_export_with_loader(
         &context.table,
         format,
         path,
         cancelled,
         &mut loader,
         progress,
-    )
+    )?;
+    drop(loader);
+    Ok(ExportOutcome {
+        rows,
+        snapshot_unavailable: source.snapshot_unavailable(),
+    })
 }
 
 /// Shared worker path for production FFI and deterministic fake page sources.
@@ -1021,6 +1045,35 @@ mod tests {
             click(&mut failed_rt, "complete-export-retry");
             assert_eq!(failed_rt.state.state.phase(), &Phase::Idle);
         }
+    }
+
+    #[test]
+    fn snapshot_fallback_adds_one_plain_note_without_changing_export_bytes() {
+        let mut host = runtime_host(None);
+        let token = host.state.request().unwrap();
+        let (_, _) = host
+            .state
+            .destination_selected(token, PathBuf::from("/tmp/orders.csv"))
+            .unwrap();
+        assert!(host.state.begin_worker(token).is_some());
+        host.state.finish_with_note(token, Ok(42), true);
+        let mut rt = Runtime::new(host, runtime_view, (900.0, 620.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        let visible = rt
+            .elements()
+            .iter()
+            .filter_map(|element| element.text.as_deref())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(visible.contains("Exported 42 rows to orders.csv."));
+        assert!(visible.contains("Snapshot unavailable; rows may change during export."));
+        assert!(!visible.contains("failed"), "fallback is not a failure");
+        click(&mut rt, "complete-export-again");
+        let mut restarted = runtime_host(None);
+        let next = restarted.state.request().unwrap();
+        assert!(restarted.state.begin_worker(next).is_some());
+        restarted.state.finish(next, Ok(1));
+        assert!(!restarted.state.snapshot_note);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 use crate::overview::cross_tenant_compare::compare_error_message;
 use crate::*;
-use my_dbms_ffi::{ExplorerError, SchemaFindingRecord, SchemaScanRecord};
+use my_dbms_ffi::{triggers::TriggerRecord, ExplorerError, SchemaFindingRecord, SchemaScanRecord};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -14,6 +14,8 @@ use std::sync::{
 
 const SCAN_UNAVAILABLE: &str =
     "Schema scan is unavailable — the engine is not ready. Reconnect, then retry.";
+const TRIGGERS_UNAVAILABLE: &str =
+    "Triggers are unavailable — the engine is not ready. Reconnect, then retry.";
 
 pub(crate) fn scan_unavailable_message() -> &'static str {
     SCAN_UNAVAILABLE
@@ -137,6 +139,155 @@ pub(crate) fn complete(
 /// Exact copy payload for one suggested fix. Copying never executes SQL.
 pub(crate) fn suggestion_text(finding: &SchemaFindingRecord) -> Option<&str> {
     finding.suggested_sql.as_deref()
+}
+
+// -- F4 phase 1: on-demand, read-only triggers for one table ----------------
+
+/// In-memory state of one explicit trigger read. No durable state and no
+/// automatic fetch: only [`request_triggers`] / [`request_triggers_for_target`]
+/// can start one, and both require a private user-action intent.
+#[derive(Default)]
+pub(crate) struct TriggerState {
+    pub data: Option<Vec<TriggerRecord>>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub unavailable: bool,
+    pub generation: u64,
+    /// Profile, database and table the snapshot or in-flight read belongs to.
+    pub identity: Option<(String, String, String)>,
+    /// Flipped on context change so the worker's bounded read stops early.
+    pub cancellation: Option<Arc<AtomicBool>>,
+}
+
+/// Explicit user intent. The private field keeps lifecycle and background
+/// paths from starting a trigger read by accident.
+pub(crate) struct TriggerIntent(());
+
+impl TriggerIntent {
+    pub(crate) fn from_user_action() -> Self {
+        Self(())
+    }
+}
+
+pub(crate) fn trigger_identity(s: &State) -> Option<(String, String, String)> {
+    Some((s.profile.clone()?, s.database.clone()?, s.table.clone()?))
+}
+
+/// Redacted, action-specific copy for a failed trigger read. No SQL or server
+/// text can reach this mapping: the FFI error enum carries no such data.
+pub(crate) fn trigger_error_message(error: &ExplorerError) -> &'static str {
+    match error {
+        ExplorerError::OperationTimedOut => "Triggers could not be read in time. Try again.",
+        ExplorerError::Connection | ExplorerError::Initialization => {
+            "Triggers are unavailable on this connection. Reconnect and try again."
+        }
+        ExplorerError::InvalidQuery | ExplorerError::ReadOnly => {
+            "Trigger metadata cannot be read with this connection policy."
+        }
+        ExplorerError::ProfileNotFound | ExplorerError::InvalidProfile => {
+            "The connection profile is invalid. Choose a valid profile and try again."
+        }
+        ExplorerError::Persistence | ExplorerError::InvalidConnectionTimeout => {
+            "Application state could not be read. Try again."
+        }
+        ExplorerError::QueryDecode => "Trigger metadata could not be decoded. Try again.",
+        ExplorerError::Explorer
+        | ExplorerError::InvalidCellUpdate
+        | ExplorerError::InvalidRowDelete
+        | ExplorerError::RowCountMismatch => {
+            "Triggers could not be read. Check the connection and try again."
+        }
+    }
+}
+
+/// Drops every in-process trigger artifact and stops an in-flight read.
+pub(crate) fn invalidate_triggers(state: &mut TriggerState) {
+    if let Some(flag) = state.cancellation.take() {
+        flag.store(true, Ordering::Release);
+    }
+    state.data = None;
+    state.error = None;
+    state.unavailable = false;
+    state.loading = false;
+    state.identity = None;
+    next_generation(&mut state.generation);
+}
+
+/// Overview action: reads triggers for the table currently on screen.
+pub(crate) fn request_triggers(s: &mut State, _intent: TriggerIntent) {
+    let Some(identity) = trigger_identity(s) else {
+        return;
+    };
+    begin_trigger_request(s, identity);
+}
+
+/// Table context-menu action: targets the row's table explicitly and opens the
+/// overview so the existing read-only viewer is visible. Still one table, on
+/// demand, with the same fencing as the overview path.
+pub(crate) fn request_triggers_for_target(
+    s: &mut State,
+    intent: TriggerIntent,
+    profile: String,
+    database: String,
+    table: String,
+) {
+    s.route = Route::Overview;
+    // The current-table path carries the same identity as the menu target;
+    // routing through it keeps the explicit-action contract in one place.
+    if trigger_identity(s).as_ref() == Some(&(profile.clone(), database.clone(), table.clone())) {
+        request_triggers(s, intent);
+        return;
+    }
+    begin_trigger_request(s, (profile, database, table));
+}
+
+fn begin_trigger_request(s: &mut State, identity: (String, String, String)) {
+    let engine = s.engine.clone();
+    let handle = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone()));
+    let state = &mut s.overview.triggers;
+    if state.loading {
+        return;
+    }
+    state.identity = Some(identity.clone());
+    state.error = None;
+    state.unavailable = false;
+    state.data = None;
+    let (Some(engine), Some(handle)) = (engine, handle) else {
+        state.loading = false;
+        state.unavailable = true;
+        state.error = Some(TRIGGERS_UNAVAILABLE.into());
+        return;
+    };
+    let generation = next_generation(&mut state.generation);
+    let flag = Arc::new(AtomicBool::new(false));
+    let worker_flag = Arc::clone(&flag);
+    state.loading = true;
+    state.cancellation = Some(flag);
+    let (profile, database, table) = identity.clone();
+    std::thread::spawn(move || {
+        let result =
+            engine.triggers_for_table_with_cancel(profile, database, table, worker_flag.as_ref());
+        handle.update(move |s, _| complete_triggers(s, identity, generation, result));
+    });
+}
+
+pub(crate) fn complete_triggers(
+    s: &mut State,
+    identity: (String, String, String),
+    generation: u64,
+    result: Result<Vec<TriggerRecord>, ExplorerError>,
+) {
+    let state = &mut s.overview.triggers;
+    if state.generation != generation || state.identity.as_ref() != Some(&identity) {
+        return;
+    }
+    state.loading = false;
+    state.unavailable = false;
+    state.cancellation = None;
+    match result {
+        Ok(data) => state.data = Some(data),
+        Err(error) => state.error = Some(trigger_error_message(&error).into()),
+    }
 }
 
 #[cfg(test)]
@@ -321,5 +472,141 @@ mod tests {
             Some("ALTER TABLE `events` DROP INDEX `ix_old`;")
         );
         assert_eq!(suggestion_text(&finding()), None);
+    }
+
+    fn trigger(name: &str) -> TriggerRecord {
+        TriggerRecord {
+            name: name.into(),
+            event: "BEFORE".into(),
+            timing: "INSERT".into(),
+            orientation: "ROW".into(),
+            source: "SET NEW.x = 1".into(),
+            source_truncated: false,
+        }
+    }
+
+    #[test]
+    fn trigger_default_state_has_no_data_and_never_fetches_automatically() {
+        let mut s = State::default();
+        assert!(s.overview.triggers.data.is_none());
+        assert!(!s.overview.triggers.loading);
+        assert!(s.overview.triggers.identity.is_none());
+        let generation = s.overview.triggers.generation;
+        // No intent token can be built from a lifecycle path; a bare context
+        // change leaves the trigger state completely untouched.
+        invalidate_triggers(&mut s.overview.triggers);
+        assert_eq!(s.overview.triggers.generation, generation.wrapping_add(1));
+        assert!(s.overview.triggers.data.is_none());
+    }
+
+    #[test]
+    fn trigger_request_without_engine_sets_unavailable_not_a_silent_no_op() {
+        let mut s = State::default();
+        s.profile = Some("profile-a".into());
+        s.database = Some("tenant_a".into());
+        s.table = Some("events".into());
+        assert!(s.engine.is_none());
+        request_triggers(&mut s, TriggerIntent::from_user_action());
+        assert!(s.overview.triggers.unavailable);
+        assert!(!s.overview.triggers.loading);
+        assert_eq!(
+            s.overview.triggers.error.as_deref(),
+            Some(TRIGGERS_UNAVAILABLE)
+        );
+        assert_eq!(
+            s.overview.triggers.identity,
+            Some(("profile-a".into(), "tenant_a".into(), "events".into()))
+        );
+    }
+
+    #[test]
+    fn target_request_opens_overview_and_records_explicit_identity() {
+        let mut s = State::default();
+        s.route = Route::Browse;
+        request_triggers_for_target(
+            &mut s,
+            TriggerIntent::from_user_action(),
+            "profile-a".into(),
+            "tenant_b".into(),
+            "events".into(),
+        );
+        assert_eq!(s.route, Route::Overview);
+        assert_eq!(
+            s.overview.triggers.identity,
+            Some(("profile-a".into(), "tenant_b".into(), "events".into()))
+        );
+    }
+
+    #[test]
+    fn stale_trigger_completion_cannot_install_results() {
+        let mut s = State::default();
+        let identity = ("profile-a".into(), "tenant_a".into(), "events".into());
+        s.overview.triggers.identity = Some(identity.clone());
+        s.overview.triggers.loading = true;
+        let stale = s.overview.triggers.generation.wrapping_add(1);
+        complete_triggers(
+            &mut s,
+            identity,
+            stale,
+            Ok(vec![trigger("trg_after_update")]),
+        );
+        assert!(s.overview.triggers.data.is_none());
+        assert!(s.overview.triggers.loading);
+    }
+
+    #[test]
+    fn current_trigger_completion_installs_data_and_clears_loading() {
+        let mut s = State::default();
+        let identity = ("profile-a".into(), "tenant_a".into(), "events".into());
+        s.overview.triggers.identity = Some(identity.clone());
+        s.overview.triggers.loading = true;
+        let generation = s.overview.triggers.generation;
+        complete_triggers(
+            &mut s,
+            identity,
+            generation,
+            Ok(vec![trigger("trg_after_update")]),
+        );
+        assert!(!s.overview.triggers.loading);
+        assert_eq!(s.overview.triggers.data.as_ref().map(Vec::len), Some(1));
+        assert_eq!(
+            s.overview.triggers.data.as_ref().unwrap()[0].name,
+            "trg_after_update"
+        );
+    }
+
+    #[test]
+    fn context_change_cancels_an_in_flight_trigger_read() {
+        let mut owner = State::default();
+        let state = &mut owner.overview.triggers;
+        let flag = Arc::new(AtomicBool::new(false));
+        state.cancellation = Some(Arc::clone(&flag));
+        state.loading = true;
+        state.data = Some(vec![trigger("old")]);
+        invalidate_triggers(state);
+        assert!(flag.load(Ordering::Acquire));
+        assert!(state.cancellation.is_none());
+        assert!(!state.loading);
+        assert!(state.data.is_none());
+    }
+
+    #[test]
+    fn trigger_errors_map_to_distinct_redacted_messages() {
+        let errors = [
+            ExplorerError::OperationTimedOut,
+            ExplorerError::Connection,
+            ExplorerError::ReadOnly,
+            ExplorerError::ProfileNotFound,
+            ExplorerError::QueryDecode,
+            ExplorerError::Explorer,
+        ];
+        let mut messages = std::collections::HashSet::new();
+        for error in errors {
+            let message = trigger_error_message(&error);
+            assert!(messages.insert(message), "each error has distinct copy");
+            assert!(!message.contains("SET NEW"));
+            assert!(!message.contains("password"));
+            assert!(!message.contains("secret"));
+        }
     }
 }

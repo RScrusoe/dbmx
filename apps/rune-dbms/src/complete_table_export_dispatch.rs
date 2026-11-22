@@ -219,16 +219,35 @@ pub(super) fn apply_progress(state: &mut State, tab_id: &str, token: Token, rows
     state.complete_table_export.progress(token, rows);
 }
 
+#[cfg(test)]
 pub(super) fn apply_finish(
     state: &mut State,
     tab_id: &str,
     token: Token,
     result: Result<usize, complete_table_export::CompleteTableExportError>,
 ) {
+    apply_finish_with_note(state, tab_id, token, result.map(|rows| (rows, false)));
+}
+
+fn apply_finish_with_note(
+    state: &mut State,
+    tab_id: &str,
+    token: Token,
+    result: Result<(usize, bool), complete_table_export::CompleteTableExportError>,
+) {
     if !accept_export_callback(state, tab_id, token) {
         return;
     }
-    state.complete_table_export.finish(token, result);
+    match result {
+        Ok((rows, snapshot_unavailable)) => {
+            state
+                .complete_table_export
+                .finish_with_note(token, Ok(rows), snapshot_unavailable)
+        }
+        Err(error) => state
+            .complete_table_export
+            .finish_with_note(token, Err(error), false),
+    }
 }
 
 pub(super) fn cancel(state: &mut State) {
@@ -390,7 +409,7 @@ impl Host for State {
             return;
         };
         std::thread::spawn(move || {
-            let result = complete_table_export_host::run_export_worker(
+            let result = complete_table_export_host::run_export_worker_with_outcome(
                 engine,
                 request.context,
                 request.format,
@@ -404,7 +423,12 @@ impl Host for State {
                 },
             );
             handle.update(move |state, _| {
-                apply_finish(state, &tab_id, token, result);
+                apply_finish_with_note(
+                    state,
+                    &tab_id,
+                    token,
+                    result.map(|outcome| (outcome.rows, outcome.snapshot_unavailable)),
+                );
             });
         });
     }

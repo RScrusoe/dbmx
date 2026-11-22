@@ -53,6 +53,7 @@ mod preferences;
 mod profile_explorer;
 mod query_continuation;
 mod schema_diagnostics;
+pub mod triggers;
 
 pub use explain::{build_explain_sql, plan_from_page};
 pub use my_dbms_connectors::{
@@ -3977,6 +3978,102 @@ impl ExplorerEngine {
     }
 }
 
+/// Rust-only guard holding the one connection pinned for a complete-table
+/// export. Deliberately not a `UniFFI` record: only the Rune export worker uses
+/// it, so the Swift ABI is untouched.
+pub struct ExportSnapshot {
+    inner: my_dbms_connectors::ExportSnapshotSession,
+}
+
+/// Rust-only transaction-snapshot export entry points. Outside every
+/// `#[uniffi::export] impl`; the Swift ABI and the ordinary `export_table_page`
+/// path are unchanged.
+impl ExplorerEngine {
+    /// Pins one read-only connection and starts a single consistent read view.
+    /// `Ok(None)` means the server cannot provide one and the caller should
+    /// continue with the ordinary per-page export.
+    ///
+    /// # Errors
+    ///
+    /// Returns a profile, connection, or explorer error when the pinned
+    /// connection cannot be acquired; an unsupported snapshot is `Ok(None)`.
+    // Owned id is part of the Rust-only ABI consumed by the Rune app.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn begin_export_snapshot(
+        &self,
+        profile_id: String,
+    ) -> Result<Option<ExportSnapshot>, ExplorerError> {
+        validate_profile_id(&profile_id)?;
+        let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+        let ProfileExplorer::MySql(mysql) = explorer else {
+            return Ok(None);
+        };
+        let inner = self
+            .runtime
+            .block_on(mysql.begin_export_snapshot())
+            .map_err(|error| map_export_error(&error))?;
+        Ok(inner.map(|inner| ExportSnapshot { inner }))
+    }
+
+    /// Fetches one whole-row export page on the connection pinned by `snapshot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same profile, metadata, and connector errors as the ordinary
+    /// `export_table_page` path.
+    // Owned inputs are part of the Rust-only ABI consumed by the Rune app.
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+    pub fn export_table_page_in_snapshot(
+        &self,
+        snapshot: &mut ExportSnapshot,
+        profile_id: String,
+        database: String,
+        table: String,
+        input: TableExportInput,
+        known_schema_generation: Option<u64>,
+    ) -> Result<TableExportPageRecord, ExplorerError> {
+        catch_export_panic(
+            std::panic::AssertUnwindSafe(|| {
+                validate_profile_id(&profile_id)?;
+                let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
+                let ProfileExplorer::MySql(mysql) = &explorer else {
+                    return Err(ExplorerError::Explorer);
+                };
+                let columns = self.columns_for_table(&profile_id, &database, &table, &explorer)?;
+                let primary_keys = self
+                    .primary_keys_for_table(
+                        &profile_id,
+                        &database,
+                        &table,
+                        &explorer,
+                        map_cell_update_error,
+                    )
+                    .ok()
+                    .map(|keys| keys.as_ref().clone())
+                    .unwrap_or_default();
+                let request = export_request(input);
+                self.runtime
+                    .block_on(async {
+                        mysql
+                            .fetch_export_page_in_snapshot(
+                                &mut snapshot.inner,
+                                &database,
+                                &table,
+                                columns.as_slice(),
+                                primary_keys.as_slice(),
+                                &request,
+                            )
+                            .await
+                            .map(|page| export_page_record(page, false, 0))
+                            .map_err(|error| map_export_error(&error))
+                    })
+                    .map(|record| export_page_for_known_schema(record, known_schema_generation))
+            }),
+            ExplorerError::Initialization,
+        )
+    }
+}
+
 /// Rust-only optimistic-concurrency cell write. This is intentionally outside
 /// the `#[uniffi::export] impl ExplorerEngine` block: it is called only by the
 /// Rune app, and neither the Swift ABI nor the exported `update_cell` path is
@@ -4110,6 +4207,11 @@ impl ExplorerEngine {
         };
         let invalidation = plan_write_invalidation(&input.sql);
         let may_write = !matches!(invalidation, WriteInvalidation::NotAWrite);
+        let failed_ddl_metadata = if may_write {
+            plan_failed_statement_metadata_invalidation(&input.sql)
+        } else {
+            WriteInvalidation::NotAWrite
+        };
         let display_row_limit = input.row_limit;
         let fetch_cap = if may_write {
             display_row_limit
@@ -4124,12 +4226,26 @@ impl ExplorerEngine {
         let registered =
             run_token.and_then(|token| self.register_query_run_connection_id(&profile_id, token));
         let slot = registered.as_ref().map(|(slot, _)| Arc::clone(slot));
-        let page = self.runtime.block_on(async {
+        let page = match self.runtime.block_on(async {
             explorer
                 .execute_query_with_connection_id(&database, &request, fetch_cap, slot.as_ref())
                 .await
                 .map_err(|error| map_query_error(&error))
-        })?;
+        }) {
+            Ok(page) => page,
+            Err(error) => {
+                if !matches!(failed_ddl_metadata, WriteInvalidation::NotAWrite) {
+                    // Keep the statement error primary; the metadata-only
+                    // invalidation still completes before it is returned.
+                    let _ = self.invalidate_failed_ddl_metadata(
+                        &profile_id,
+                        &database,
+                        &failed_ddl_metadata,
+                    );
+                }
+                return Err(error);
+            }
+        };
         let _run_id_guard = registered.map(|(_, guard)| guard);
         match invalidation {
             WriteInvalidation::NotAWrite => {}
@@ -4380,6 +4496,12 @@ impl ExplorerEngine {
             None
         };
         let invalidation = plan_write_invalidation(&input.sql);
+        let may_write = !matches!(invalidation, WriteInvalidation::NotAWrite);
+        let failed_ddl_metadata = if may_write {
+            plan_failed_statement_metadata_invalidation(&input.sql)
+        } else {
+            WriteInvalidation::NotAWrite
+        };
         let (explorer, pool_reused, connection_ms) = self.explorer_for_profile(&profile_id)?;
         let request = QueryRequest {
             sql: input.sql,
@@ -4392,7 +4514,7 @@ impl ExplorerEngine {
         let registered =
             run_token.and_then(|token| self.register_query_run_connection_id(&profile_id, token));
         let slot = registered.as_ref().map(|(slot, _)| Arc::clone(slot));
-        let page = self.runtime.block_on(async {
+        let page = match self.runtime.block_on(async {
             explorer
                 .execute_query_with_connection_id(
                     &database,
@@ -4403,7 +4525,21 @@ impl ExplorerEngine {
                 .await
                 .map(|page| table_page_record(page, pool_reused, connection_ms))
                 .map_err(|error| map_query_error(&error))
-        })?;
+        }) {
+            Ok(page) => page,
+            Err(error) => {
+                if !matches!(failed_ddl_metadata, WriteInvalidation::NotAWrite) {
+                    // Keep the statement error primary; the metadata-only
+                    // invalidation still completes before it is returned.
+                    let _ = self.invalidate_failed_ddl_metadata(
+                        &profile_id,
+                        &database,
+                        &failed_ddl_metadata,
+                    );
+                }
+                return Err(error);
+            }
+        };
         let _run_id_guard = registered.map(|(_, guard)| guard);
         match invalidation {
             WriteInvalidation::NotAWrite => {}
@@ -4646,6 +4782,20 @@ fn plan_write_invalidation(sql: &str) -> WriteInvalidation {
         return WriteInvalidation::NotAWrite;
     }
     match my_dbms_connectors::write_touched_tables(sql) {
+        Some(tables) => WriteInvalidation::Tables(tables),
+        None => WriteInvalidation::WholeDatabase,
+    }
+}
+
+/// Metadata-only invalidation plan for a statement that failed. Only DDL is
+/// relevant: a failed or partially applied DDL can leave stale schema/PK
+/// memos, but retained page snapshots must survive. `COMMIT`/`ROLLBACK` are
+/// not DDL (and the console pins no session), so they are no-ops here.
+fn plan_failed_statement_metadata_invalidation(sql: &str) -> WriteInvalidation {
+    if !my_dbms_connectors::query_may_write(sql) || !my_dbms_connectors::query_is_ddl(sql) {
+        return WriteInvalidation::NotAWrite;
+    }
+    match my_dbms_connectors::ddl_touched_tables(sql) {
         Some(tables) => WriteInvalidation::Tables(tables),
         None => WriteInvalidation::WholeDatabase,
     }
@@ -5874,6 +6024,32 @@ impl ExplorerEngine {
             .remove_database(profile_id, database);
         self.invalidate_cached_table_catalog(profile_id, database)?;
         Ok(())
+    }
+
+    /// Metadata-only counterpart of [`Self::invalidate_database_scope`] for a
+    /// statement that failed. Drops the in-process column/PK memos for the
+    /// touched tables (or the whole database when they are unknown) and the
+    /// table-name catalog, but never touches retained browse sessions, so a
+    /// return to a visited table still uses its page snapshot. Completes
+    /// synchronously before the failed statement's error is returned.
+    fn invalidate_failed_ddl_metadata(
+        &self,
+        profile_id: &str,
+        database: &str,
+        plan: &WriteInvalidation,
+    ) -> Result<(), ExplorerError> {
+        match plan {
+            WriteInvalidation::NotAWrite => {}
+            WriteInvalidation::Tables(tables) => {
+                for table in tables {
+                    self.invalidate_cached_columns(profile_id, database, table)?;
+                }
+            }
+            WriteInvalidation::WholeDatabase => {
+                self.invalidate_database_schema(profile_id, database)?;
+            }
+        }
+        self.invalidate_cached_table_catalog(profile_id, database)
     }
 
     fn read_cached_database_catalog(
@@ -7816,13 +7992,14 @@ mod tests {
         column_chunks, column_record, diagnostics_snapshot_record, engine_health_for_version,
         estimate_continuation_bytes, estimate_extra_sorts_bytes, estimate_table_session_bytes,
         explorer_error_kind, filter_database_catalog, filter_summary_json, offset_bucket,
-        page_for_known_schema, plan_write_invalidation, profile_from_input, profile_record,
-        sanitize_usage_event, table_filter_operator, table_overview_record, table_page_record,
-        table_schema_generation, table_sort_from_input, test_draft_connection, truncate_to,
-        usage_transition_kinds, validate_app_setting, validate_database_name, validate_profile_id,
-        validate_session_id, BrowsePageSize, BufferedUsageEvent, CachedDatabaseCatalog,
-        CachedTableCatalog, CellReadInput, CellUpdateInput, ColumnChunk, ColumnDescription,
-        ColumnKind, CompletionCacheEntry, CompletionMemo, ConnectionProfileInput, ConnectorError,
+        page_for_known_schema, plan_failed_statement_metadata_invalidation,
+        plan_write_invalidation, profile_from_input, profile_record, sanitize_usage_event,
+        table_filter_operator, table_overview_record, table_page_record, table_schema_generation,
+        table_sort_from_input, test_draft_connection, truncate_to, usage_transition_kinds,
+        validate_app_setting, validate_database_name, validate_profile_id, validate_session_id,
+        BrowsePageSize, BufferedUsageEvent, CachedDatabaseCatalog, CachedTableCatalog,
+        CellReadInput, CellUpdateInput, ColumnChunk, ColumnDescription, ColumnKind,
+        CompletionCacheEntry, CompletionMemo, ConnectionProfileInput, ConnectorError,
         ContinuationFetchOutcome, ContinuationStartOutcome, EngineHealth, EngineHealthError,
         EngineStatus, ExplorerEngine, ExplorerError, ForeignKeyDescription, MysqlCancelOutcome,
         PoolMemo, PrimaryKeyValueInput, ProfileAccessMode, ProfileEngine, ProfileTarget,
@@ -11453,6 +11630,219 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    #[test]
+    fn failed_statement_metadata_plan_only_targets_ddl() {
+        // Failed DDL with a provable single target invalidates only that table.
+        for (sql, table) in [
+            ("ALTER TABLE orders ADD COLUMN c INT", "orders"),
+            ("CREATE TABLE orders (id INT)", "orders"),
+            ("DROP TABLE IF EXISTS orders", "orders"),
+            ("TRUNCATE TABLE orders", "orders"),
+        ] {
+            assert_eq!(
+                plan_failed_statement_metadata_invalidation(sql),
+                WriteInvalidation::Tables(vec![table.to_owned()]),
+                "{sql}"
+            );
+        }
+        // Unknown DDL targets fall back to whole-database metadata.
+        for sql in [
+            "CREATE VIEW v AS SELECT 1",
+            "DROP INDEX idx ON orders",
+            "RENAME TABLE orders TO orders_v2",
+        ] {
+            assert_eq!(
+                plan_failed_statement_metadata_invalidation(sql),
+                WriteInvalidation::WholeDatabase,
+                "{sql}"
+            );
+        }
+        // The console runs each statement on a pooled connection with a
+        // per-run token; no session is pinned across statements. COMMIT and
+        // ROLLBACK therefore cannot touch a pending transaction and are no-ops
+        // on the failed path. Reads and DML never invalidate metadata either.
+        for sql in [
+            "COMMIT",
+            "ROLLBACK",
+            "commit;",
+            "ROLLBACK WORK",
+            "START TRANSACTION",
+            "SELECT * FROM orders",
+            "UPDATE orders SET note = 'x'",
+            "INSERT INTO orders VALUES (1)",
+            // Executable comments are stripped before classification, so they
+            // never reach the write path at all.
+            "/*!80000 ALTER TABLE orders ADD COLUMN c INT */",
+            ";;;",
+        ] {
+            assert_eq!(
+                plan_failed_statement_metadata_invalidation(sql),
+                WriteInvalidation::NotAWrite,
+                "{sql}"
+            );
+        }
+    }
+
+    struct FailedDdlFixture {
+        _directory: tempfile::TempDir,
+        engine: Arc<ExplorerEngine>,
+        profile_id: String,
+        orders_key: (String, String, String),
+        customers_key: (String, String, String),
+        retained: TableSessionKey,
+        retained_input: TableBrowseInput,
+    }
+
+    fn failed_ddl_fixture() -> FailedDdlFixture {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let profile = engine.save_profile(input("")).expect("profile saves");
+        let columns = fixture_columns();
+        for table in ["orders", "customers"] {
+            engine
+                .write_cached_schema(&profile.id, "tenant_a", table, &columns, None, &[])
+                .expect("cache write should succeed");
+        }
+        let orders_key = (
+            profile.id.clone(),
+            "tenant_a".to_owned(),
+            "orders".to_owned(),
+        );
+        let customers_key = (
+            profile.id.clone(),
+            "tenant_a".to_owned(),
+            "customers".to_owned(),
+        );
+        for key in [&orders_key, &customers_key] {
+            assert!(engine
+                .cached_columns(key, &profile.id, "tenant_a", &key.2)
+                .expect("read should succeed")
+                .is_some());
+        }
+
+        let retained = session_key_parts("tab-1", &profile.id, "tenant_a", "orders");
+        let retained_input = bare_browse_input(0);
+        engine
+            .table_sessions
+            .lock()
+            .expect("sessions should unlock")
+            .insert(
+                retained.clone(),
+                retained_input.clone(),
+                Arc::new(tiny_page(7)),
+            );
+        engine
+            .write_cached_table_catalog(
+                &profile.id,
+                "tenant_a",
+                &["orders".to_owned(), "customers".to_owned()],
+                false,
+            )
+            .expect("catalog write should succeed");
+
+        FailedDdlFixture {
+            _directory: directory,
+            engine,
+            profile_id: profile.id,
+            orders_key,
+            customers_key,
+            retained,
+            retained_input,
+        }
+    }
+
+    #[test]
+    fn failed_ddl_known_table_drops_only_its_metadata_memo() {
+        let fixture = failed_ddl_fixture();
+        fixture
+            .engine
+            .invalidate_failed_ddl_metadata(
+                &fixture.profile_id,
+                "tenant_a",
+                &WriteInvalidation::Tables(vec!["orders".to_owned()]),
+            )
+            .expect("metadata invalidation should succeed");
+
+        assert!(!fixture
+            .engine
+            .schema_memo
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&fixture.orders_key));
+        assert!(fixture
+            .engine
+            .schema_memo
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&fixture.customers_key));
+        assert_eq!(
+            fixture
+                .engine
+                .cached_table_catalog(&fixture.profile_id, "tenant_a")
+                .expect("catalog read should succeed"),
+            None
+        );
+        assert_eq!(
+            fixture
+                .engine
+                .table_sessions
+                .lock()
+                .unwrap()
+                .probe(&fixture.retained, &fixture.retained_input),
+            Some(7),
+            "retained page snapshot must survive failed DDL"
+        );
+    }
+
+    #[test]
+    fn failed_ddl_unknown_tables_drops_all_metadata_but_keeps_snapshots() {
+        let fixture = failed_ddl_fixture();
+        fixture
+            .engine
+            .invalidate_failed_ddl_metadata(
+                &fixture.profile_id,
+                "tenant_a",
+                &WriteInvalidation::WholeDatabase,
+            )
+            .expect("metadata invalidation should succeed");
+
+        for key in [&fixture.orders_key, &fixture.customers_key] {
+            assert!(!fixture
+                .engine
+                .schema_memo
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(key));
+        }
+        assert_eq!(
+            fixture
+                .engine
+                .cached_table_catalog(&fixture.profile_id, "tenant_a")
+                .expect("catalog read should succeed"),
+            None
+        );
+        assert_eq!(
+            fixture
+                .engine
+                .table_sessions
+                .lock()
+                .unwrap()
+                .probe(&fixture.retained, &fixture.retained_input),
+            Some(7),
+            "retained page snapshot must survive whole-database metadata invalidation"
+        );
     }
 
     #[test]

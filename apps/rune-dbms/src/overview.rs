@@ -57,6 +57,8 @@ pub(crate) struct OverviewState {
     pub scan: schema_diagnostics::ScanState,
     /// Explicit column data-quality profile. Memory-only, user-opened.
     pub data_quality: data_quality::DataQualityState,
+    /// F4 phase 1: on-demand, read-only trigger source for one table.
+    pub triggers: schema_diagnostics::TriggerState,
 }
 
 pub(crate) fn overview_identity(s: &State) -> Option<(String, String, String)> {
@@ -77,6 +79,7 @@ pub(crate) fn invalidate_overview(s: &mut State) {
     s.overview.identity = None;
     next_generation(&mut s.overview.generation);
     schema_diagnostics::invalidate(&mut s.overview.scan);
+    schema_diagnostics::invalidate_triggers(&mut s.overview.triggers);
     cross_tenant_compare::invalidate(s);
     data_quality::invalidate(s);
 }
@@ -252,6 +255,13 @@ fn section_header(
     }
 }
 pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
+    view_body(s, k).child(schema_diagnostics_view::triggers_view(
+        &s.overview.triggers,
+        k,
+    ))
+}
+
+fn view_body(s: &State, k: &rune_kit::Kit) -> El {
     let mut body = col()
         .w_full()
         .max_w(1000.0)

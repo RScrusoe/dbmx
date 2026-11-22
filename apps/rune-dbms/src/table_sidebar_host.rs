@@ -6,6 +6,9 @@ use rune::{PopupItem, PopupMenu, Tx};
 const QUERY_TOP_100_ID: &str = "query-top-100-rows";
 const QUERY_TOP_100_TITLE: &str = "Query Top 100 Rows";
 const TOP_ROWS_LIMIT: u32 = 100;
+/// F4 phase 1: read-only, on-demand trigger viewer for the selected table.
+const VIEW_TRIGGERS_ID: &str = "view-triggers";
+const VIEW_TRIGGERS_TITLE: &str = "View triggers";
 
 thread_local! {
     /// Engine of the most recently resolved context-menu target on this UI
@@ -96,7 +99,9 @@ pub(super) fn menu() -> PopupMenu {
         .item(PopupItem::new("export-jsonl", "Export JSON Lines…"))
         .item(PopupItem::new("export-sql", "Export SQL INSERTs…"));
     if MENU_ENGINE.with(|engine| engine.get()) != Some(ProfileEngine::D1) {
-        menu = menu.item(PopupItem::new(QUERY_TOP_100_ID, QUERY_TOP_100_TITLE));
+        menu = menu
+            .item(PopupItem::new(VIEW_TRIGGERS_ID, VIEW_TRIGGERS_TITLE))
+            .item(PopupItem::new(QUERY_TOP_100_ID, QUERY_TOP_100_TITLE));
     }
     menu
 }
@@ -150,6 +155,18 @@ pub(super) fn dispatch(state: &mut State, target: Target, picked: Option<&str>, 
         Some("forget-saved-filters") => forget_saved_filters(state, target.clone()),
         Some("toggle-pin-table") => toggle_pin(state, &target),
         Some("toggle-table-grouping") => toggle_grouping(state),
+        Some(VIEW_TRIGGERS_ID) => {
+            if profile_engine(state, &target.profile_id) == Some(ProfileEngine::D1) {
+                return;
+            }
+            crate::overview::schema_diagnostics::request_triggers_for_target(
+                state,
+                crate::overview::schema_diagnostics::TriggerIntent::from_user_action(),
+                target.profile_id.clone(),
+                target.database.clone(),
+                target.table.clone(),
+            );
+        }
         Some(QUERY_TOP_100_ID) => {
             if profile_engine(state, &target.profile_id) == Some(ProfileEngine::D1) {
                 return;
@@ -454,8 +471,9 @@ mod tests {
             .item(PopupItem::new("export-json", "Export JSON…"))
             .item(PopupItem::new("export-jsonl", "Export JSON Lines…"))
             .item(PopupItem::new("export-sql", "Export SQL INSERTs…"))
+            .item(PopupItem::new(VIEW_TRIGGERS_ID, VIEW_TRIGGERS_TITLE))
             .item(PopupItem::new(QUERY_TOP_100_ID, QUERY_TOP_100_TITLE));
-        assert_eq!(mysql_menu, expected, "new action is the last menu item");
+        assert_eq!(mysql_menu, expected, "new actions are the last menu items");
 
         let d1 = state_for(ProfileEngine::D1);
         let _ = target(&d1, "events").expect("target");
@@ -463,6 +481,49 @@ mod tests {
             menu().find(QUERY_TOP_100_ID).is_none(),
             "MySQL-only action is absent for D1"
         );
+        assert!(
+            menu().find(VIEW_TRIGGERS_ID).is_none(),
+            "trigger viewer is absent for D1"
+        );
+    }
+
+    #[test]
+    fn view_triggers_menu_action_opens_the_read_only_viewer_without_a_fetch() {
+        let mut state = state_for(ProfileEngine::MySql);
+        let target = target(&state, "events").expect("target");
+        dispatch(
+            &mut state,
+            target,
+            Some(VIEW_TRIGGERS_ID),
+            &mut Tx::default(),
+        );
+        assert_eq!(state.route, Route::Overview);
+        assert_eq!(
+            state.overview.triggers.identity,
+            Some(("p".into(), "db".into(), "events".into()))
+        );
+        assert!(
+            state.overview.triggers.data.is_none(),
+            "dispatch only requests; it never fetches on the UI thread"
+        );
+        // The engine is absent in this fixture, so the explicit action reports
+        // an unavailable state rather than silently doing nothing.
+        assert!(state.overview.triggers.unavailable);
+    }
+
+    #[test]
+    fn view_triggers_dispatch_is_inert_for_d1() {
+        let mut state = state_for(ProfileEngine::D1);
+        let target = target(&state, "events").expect("target");
+        let route = state.route;
+        dispatch(
+            &mut state,
+            target,
+            Some(VIEW_TRIGGERS_ID),
+            &mut Tx::default(),
+        );
+        assert_eq!(state.route, route);
+        assert!(state.overview.triggers.identity.is_none());
     }
 
     #[test]
