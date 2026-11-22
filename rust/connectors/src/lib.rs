@@ -3754,8 +3754,45 @@ fn describe_explain_node(
             }
         }
     }
+    if explain_flag(object.get("using_filesort")) {
+        qualifiers.push("Using filesort".to_owned());
+    }
+    if explain_flag(object.get("using_temporary_table")) {
+        qualifiers.push("Using temporary".to_owned());
+    }
+    if let Some(join_buffer) = object.get("using_join_buffer").and_then(explain_text) {
+        let join_buffer = join_buffer.trim();
+        if !join_buffer.is_empty() && !join_buffer.eq_ignore_ascii_case("no") {
+            qualifiers.push(format!("Using join buffer ({join_buffer})"));
+        }
+    }
+    if let Some(filtered) = object.get("filtered").and_then(explain_number) {
+        qualifiers.push(format!("filtered: {filtered}%"));
+    }
     let detail = (!qualifiers.is_empty()).then(|| qualifiers.join(" · "));
     (operation, detail)
+}
+
+fn explain_flag(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        Some(serde_json::Value::Bool(flag)) => *flag,
+        Some(serde_json::Value::String(text)) => {
+            matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes"
+            )
+        }
+        Some(serde_json::Value::Number(number)) => number.as_f64().is_some_and(|n| n > 0.0),
+        _ => false,
+    }
+}
+
+fn explain_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
 }
 
 fn explain_number(value: &serde_json::Value) -> Option<f64> {
@@ -10111,6 +10148,71 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("orders"));
+    }
+
+    #[test]
+    fn parse_explain_plan_surfaces_filesort_temporary_hash_join_and_filtered() {
+        // Realistic MySQL 8 `EXPLAIN FORMAT=JSON` shape: boolean
+        // `using_filesort` / `using_temporary_table`, string
+        // `using_join_buffer`, and string `filtered` percentages.
+        fn collect(node: &super::ExplainPlanNode, out: &mut String) {
+            if let Some(detail) = &node.detail {
+                out.push_str(detail);
+                out.push('\n');
+            }
+            for child in &node.children {
+                collect(child, out);
+            }
+        }
+        let json = r#"{
+            "query_block": {
+                "select_id": 1,
+                "cost_info": { "query_cost": "1042.10" },
+                "ordering_operation": {
+                    "using_filesort": true,
+                    "using_temporary_table": true,
+                    "nested_loop": [
+                        {
+                            "table": {
+                                "table_name": "orders",
+                                "access_type": "ALL",
+                                "rows": 5000,
+                                "filtered": "12.00",
+                                "cost_info": { "query_cost": "940.00" }
+                            }
+                        },
+                        {
+                            "using_join_buffer": "hash join",
+                            "table": {
+                                "table_name": "line_items",
+                                "access_type": "ALL",
+                                "key": null,
+                                "rows": 8000,
+                                "filtered": "9.50",
+                                "cost_info": { "query_cost": "100.00" }
+                            }
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let plan = super::parse_explain_plan(json, false).expect("valid JSON plan");
+        let mut details = String::new();
+        if let Some(root) = &plan.root {
+            collect(root, &mut details);
+        }
+        for qualifier in [
+            "Using filesort",
+            "Using temporary",
+            "Using join buffer (hash join)",
+            "filtered: 12%",
+        ] {
+            assert!(
+                details.contains(qualifier),
+                "expected {qualifier:?} in parsed details:\n{details}"
+            );
+        }
+        assert!(details.contains("filtered: 9.5%"));
     }
 
     #[test]

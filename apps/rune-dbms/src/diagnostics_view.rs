@@ -159,11 +159,9 @@ pub fn view<H: 'static>(
     );
     head = head.child(application_logs);
     root = root.child(head).child(metric_strip(model, k));
-    // Mount the lab only for a live browse context. Without a table context it
-    // has zero geometry, so existing diagnostics captures are unchanged.
-    if plan_lab.context.is_some() {
-        root = root.child(plan_lab_view::<H>(plan_lab, k, &actions));
-    }
+    // Always mount the lab so an unavailable browse context is explained
+    // instead of collapsing into a section with no geometry.
+    root = root.child(plan_lab_view::<H>(plan_lab, k, &actions));
     if model.loading {
         root = root.child(
             text("Loading diagnostics…")
@@ -461,11 +459,31 @@ fn metric_strip(m: &Model, k: &rune_kit::Kit) -> El {
     strip
 }
 
+fn plan_button<H: 'static>(
+    button: Button,
+    callback: Option<fn(&mut H)>,
+    enabled: bool,
+    k: &rune_kit::Kit,
+    key: &'static str,
+) -> El {
+    let active = enabled && callback.is_some();
+    let button = button.disabled(!active);
+    let button = if active {
+        button.on_press(callback.expect("checked above"))
+    } else {
+        button
+    };
+    button.build(k).key(key)
+}
+
 /// Query plan lab for the current browse context. All plan text is precomputed
 /// by the host; this function only lays out bounded, immutable presentation
 /// data and wires explicit intent callbacks.
 fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<H>) -> El {
     let t = &k.c;
+    let has_context = lab.context.is_some();
+    let actions_enabled = has_context && !lab.cancel_pending;
+
     let mut section = col()
         .key("plan-lab-section")
         .w_full()
@@ -475,7 +493,7 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
         .fill(t.layer_01)
         .border(1.0, t.border_muted);
 
-    let title = row()
+    let mut title = row()
         .w_full()
         .center_y()
         .gap(8.0)
@@ -484,15 +502,48 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
                 .font(TextStyle::new(15.0, 650.0))
                 .color(t.text_base),
         );
-    let title = match lab.context.as_ref() {
-        Some(context) if !context.database.is_empty() || !context.table.is_empty() => title.child(
-            text(format!("{} · {}", context.database, context.table))
+    if let Some(context) = lab.context.as_ref() {
+        if !context.database.is_empty() || !context.table.is_empty() {
+            title = title.child(
+                text(format!("{} · {}", context.database, context.table))
+                    .font(k.ty.small)
+                    .color(t.text_muted),
+            );
+        }
+    }
+    section = section.child(title);
+
+    if !has_context {
+        section = section.child(
+            text("Load a table page to enable Explain")
+                .key("plan-lab-no-context")
                 .font(k.ty.small)
-                .color(t.text_muted),
-        ),
-        _ => title,
-    };
-    section = section.child(title).child(
+                .color(t.text_muted)
+                .wrap_anywhere(),
+        );
+        let mut buttons = row().w_full().flex_wrap().center_y().gap(8.0);
+        buttons = buttons.child(plan_button(
+            Button::new("Explain")
+                .variant(ButtonVariant::Neutral)
+                .help("Estimate the plan for this table's current view without running it"),
+            a.plan_lab_explain,
+            false,
+            k,
+            "plan-lab-explain",
+        ));
+        buttons = buttons.child(plan_button(
+            Button::new("Explain analyze (runs the SELECT)")
+                .variant(ButtonVariant::Neutral)
+                .help("Execute the SELECT and compare estimates with actual rows"),
+            a.plan_lab_analyze,
+            false,
+            k,
+            "plan-lab-analyze",
+        ));
+        return section.child(buttons);
+    }
+
+    section = section.child(
         text("EXPLAIN estimates a plan without running the query. EXPLAIN ANALYZE executes the SELECT and compares the estimate with the rows it actually read.")
             .font(k.ty.small)
             .color(t.text_muted)
@@ -500,40 +551,52 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
     );
 
     let mut buttons = row().w_full().flex_wrap().center_y().gap(8.0);
-    let explain = Button::new("Explain")
-        .variant(ButtonVariant::Neutral)
-        .help("Estimate the plan for this table's current view without running it");
-    buttons = buttons.child(if let Some(f) = a.plan_lab_explain {
-        explain.on_press(f).build(k).key("plan-lab-explain")
-    } else {
-        explain.disabled(true).build(k).key("plan-lab-explain")
-    });
-    let analyze = Button::new("Explain analyze (runs the SELECT)")
-        .variant(ButtonVariant::Neutral)
-        .help("Execute the SELECT and compare estimates with actual rows");
-    buttons = buttons.child(if let Some(f) = a.plan_lab_analyze {
-        analyze.on_press(f).build(k).key("plan-lab-analyze")
-    } else {
-        analyze.disabled(true).build(k).key("plan-lab-analyze")
-    });
-    if lab.phase == PlanLabPhase::Running {
-        let status = if lab.running_analyze {
-            "EXPLAIN ANALYZE is executing the SELECT…"
+    buttons = buttons.child(plan_button(
+        Button::new("Explain")
+            .variant(ButtonVariant::Neutral)
+            .help("Estimate the plan for this table's current view without running it"),
+        a.plan_lab_explain,
+        actions_enabled,
+        k,
+        "plan-lab-explain",
+    ));
+    buttons = buttons.child(plan_button(
+        Button::new("Explain analyze (runs the SELECT)")
+            .variant(ButtonVariant::Neutral)
+            .help("Execute the SELECT and compare estimates with actual rows"),
+        a.plan_lab_analyze,
+        actions_enabled,
+        k,
+        "plan-lab-analyze",
+    ));
+    if lab.phase == PlanLabPhase::Running || lab.cancel_pending {
+        let (status, key) = if lab.cancel_pending {
+            (
+                "Stopping — the SELECT may still be running until the worker returns.",
+                "plan-lab-stopping",
+            )
+        } else if lab.running_analyze {
+            (
+                "EXPLAIN ANALYZE is executing the SELECT…",
+                "plan-lab-running",
+            )
         } else {
-            "Building query plan…"
+            ("Building query plan…", "plan-lab-running")
         };
         section = section.child(
             text(status)
-                .key("plan-lab-running")
+                .key(key)
                 .font(TextStyle::new(12.0, 600.0))
-                .color(t.warning.fg),
+                .color(t.warning.fg)
+                .wrap_anywhere(),
         );
-        let cancel = Button::new("Cancel").variant(ButtonVariant::Neutral);
-        buttons = buttons.child(if let Some(f) = a.plan_lab_cancel {
-            cancel.on_press(f).build(k).key("plan-lab-cancel")
-        } else {
-            cancel.disabled(true).build(k).key("plan-lab-cancel")
-        });
+        buttons = buttons.child(plan_button(
+            Button::new("Cancel").variant(ButtonVariant::Neutral),
+            a.plan_lab_cancel,
+            lab.phase == PlanLabPhase::Running,
+            k,
+            "plan-lab-cancel",
+        ));
     }
     section = section.child(buttons);
 
@@ -696,7 +759,7 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
                 );
             }
         }
-    } else if lab.phase != PlanLabPhase::Running {
+    } else if lab.phase != PlanLabPhase::Running && !lab.cancel_pending {
         section = section.child(
             text("Run Explain or Explain analyze to see the plan for this table's current view.")
                 .key("plan-lab-empty")
@@ -1020,6 +1083,102 @@ mod tests {
         assert!(elements
             .iter()
             .any(|e| e.text.as_deref() == Some("EXPLAIN ANALYZE is executing the SELECT…")));
+    }
+
+    fn noop_explain(_: &mut PlanLabState) {}
+    fn noop_analyze(_: &mut PlanLabState) {}
+    fn noop_cancel(_: &mut PlanLabState) {}
+
+    fn render_enabled_lab(lab: &PlanLabState, cx: &mut rune::Cx<PlanLabState>) -> El {
+        let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+        let actions = Actions::<PlanLabState> {
+            plan_lab_explain: Some(noop_explain),
+            plan_lab_analyze: Some(noop_analyze),
+            plan_lab_cancel: Some(noop_cancel),
+            ..Default::default()
+        };
+        plan_lab_view::<PlanLabState>(lab, &kit, &actions)
+    }
+
+    #[test]
+    fn plan_lab_cancel_pending_disables_actions_and_reports_stopping() {
+        use rune::{Env, Runtime};
+        let mut lab = lab_with_context(false);
+        lab.phase = PlanLabPhase::Running;
+        lab.running_analyze = true;
+        lab.cancel();
+        assert!(lab.cancel_pending);
+
+        let mut rt = Runtime::new(
+            lab,
+            render_enabled_lab,
+            (900.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let stopping = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("plan-lab-stopping"))
+            .expect("honest stopping status");
+        assert_eq!(
+            stopping.text.as_deref(),
+            Some("Stopping — the SELECT may still be running until the worker returns.")
+        );
+        assert!(!elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("plan-lab-running")));
+        assert!(!elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("plan-lab-empty")));
+
+        let focusable = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .focusable
+        };
+        assert!(
+            !focusable("plan-lab-explain"),
+            "Explain must stay disabled while the worker is stopping"
+        );
+        assert!(
+            !focusable("plan-lab-analyze"),
+            "Analyze must stay disabled while the worker is stopping"
+        );
+        assert!(!focusable("plan-lab-cancel"), "Cancel was already requested");
+    }
+
+    #[test]
+    fn plan_lab_no_context_mounts_reason_with_disabled_actions() {
+        use rune::{Env, Runtime};
+        let mut rt = Runtime::new(
+            PlanLabState::default(),
+            render_enabled_lab,
+            (900.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let elements = rt.elements();
+        assert!(elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("plan-lab-section")));
+        let reason = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("plan-lab-no-context"))
+            .expect("no-context reason");
+        assert_eq!(
+            reason.text.as_deref(),
+            Some("Load a table page to enable Explain")
+        );
+        for key in ["plan-lab-explain", "plan-lab-analyze"] {
+            let button = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"));
+            assert!(!button.focusable, "{key} must be disabled without a context");
+        }
     }
 
     #[test]

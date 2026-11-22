@@ -653,7 +653,7 @@ fn set_operation<H: Host>(h: &mut H, value: String) {
     h.diagnostics_mut().model.filter.operation = (!value.is_empty()).then_some(value);
 }
 fn arm_plan_lab<H: Host>(h: &mut H, analyze: bool) -> Option<(u64, QueryExecutionToken)> {
-    if !h.diagnostics().visible {
+    if !h.diagnostics().visible || h.diagnostics().plan_lab.cancel_pending {
         return None;
     }
     let context = h.diagnostics().plan_lab.context.clone()?;
@@ -975,6 +975,17 @@ mod tests {
         assert!(host.state.plan_lab.raw_expanded);
 
         plan_lab_cancel::<RuntimeHost>(&mut host);
+        assert_eq!(
+            host.state.plan_lab.phase,
+            crate::diagnostics::PlanLabPhase::Idle
+        );
+        assert!(host.state.plan_lab.cancel_pending);
+
+        // A second Explain cannot start a concurrent query while the cancelled
+        // worker has not reported that it returned.
+        let generation_after_cancel = host.state.plan_lab.generation;
+        plan_lab_explain::<RuntimeHost>(&mut host);
+        assert_eq!(host.state.plan_lab.generation, generation_after_cancel);
         assert_eq!(
             host.state.plan_lab.phase,
             crate::diagnostics::PlanLabPhase::Idle
@@ -1365,6 +1376,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mounted_diagnostics_plan_lab_explains_missing_context() {
+        use rune::{Env, Runtime};
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut rt = Runtime::new(render_host(), runtime_view, size, Env::new(true, 1.0));
+            rt.frame(1.0);
+            let elements = rt.elements();
+            assert!(
+                elements
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("plan-lab-section")),
+                "the plan lab section must be mounted even without a table page"
+            );
+            assert!(elements.iter().any(|e| {
+                e.key.as_deref() == Some("plan-lab-no-context")
+                    && e.text.as_deref() == Some("Load a table page to enable Explain")
+            }));
+            assert!(rt.state.state.plan_lab.context.is_none());
+        }
+    }
+
     fn click_key(rt: &mut rune::Runtime<RuntimeHost>, key: &str) {
         let rect = rt
             .elements()
@@ -1397,6 +1429,10 @@ mod tests {
                 rune::Env::new(true, 1.0),
             );
             rt.frame(1.0);
+            // The plan lab section keeps its geometry even without a browse
+            // context, so scroll the scrollable detail pane to the action row.
+            rt.wheel_xy(size.0 - 180.0, size.1 / 2.0, 0.0, -300.0);
+            rt.frame(1.0 / 60.0);
             let rect = rt
                 .elements()
                 .into_iter()

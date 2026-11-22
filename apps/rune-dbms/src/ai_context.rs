@@ -259,8 +259,57 @@ fn collect_long_tokens(bytes: &[u8], ranges: &mut Vec<(usize, usize)>) {
     }
 }
 
-/// Replaces secrets, connection strings, emails and long opaque tokens with
-/// `[redacted]`. Text without matches is returned byte-for-byte unchanged.
+fn is_categorical_literal(content: &[u8]) -> bool {
+    if content.is_empty() || content.len() > 12 {
+        return false;
+    }
+    if !content
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return false;
+    }
+    content.iter().any(|b| b.is_ascii_alphabetic()) || content.len() <= 4
+}
+
+fn collect_quoted_literals(bytes: &[u8], ranges: &mut Vec<(usize, usize)>) {
+    for quote in [b'\'', b'"'] {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] != quote {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < bytes.len() {
+                if bytes[j] == quote {
+                    if j + 1 < bytes.len() && bytes[j + 1] == quote {
+                        j += 2;
+                        continue;
+                    }
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !closed {
+                i = start + 1;
+                continue;
+            }
+            let content = &bytes[start + 1..j];
+            if !content.is_empty() && !is_categorical_literal(content) {
+                ranges.push((start, j + 1));
+            }
+            i = j + 1;
+        }
+    }
+}
+
+/// Replaces secrets, connection strings, emails, long opaque tokens and PII
+/// bearing quoted literals with `[redacted]`. Unmatched text is byte-for-byte
+/// unchanged.
 fn redact(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -269,6 +318,7 @@ fn redact(input: &str) -> String {
     collect_emails(bytes, &mut ranges);
     collect_assignments(input, &mut ranges);
     collect_long_tokens(bytes, &mut ranges);
+    collect_quoted_literals(bytes, &mut ranges);
     if ranges.is_empty() {
         return input.to_owned();
     }
@@ -375,6 +425,7 @@ pub fn build_prompt(ctx: &PromptContext<'_>) -> String {
     suffix.push_str(&redact(ask));
     suffix.push('\n');
 
+    let body_budget = MAX_PROMPT_BYTES.saturating_sub(suffix.len());
     let mut out = prefix;
     if let Some(raw) = ctx.raw {
         let redacted = redact(raw);
@@ -384,24 +435,23 @@ pub fn build_prompt(ctx: &PromptContext<'_>) -> String {
             .collect::<Vec<_>>()
             .join("\n");
         out.push_str("Raw:\n");
-        let budget =
-            MAX_PROMPT_BYTES.saturating_sub(out.len() + suffix.len() + TRUNCATION_MARKER.len());
+        let budget = body_budget.saturating_sub(out.len() + TRUNCATION_MARKER.len());
         let mut raw_part = truncate_chars(&lines, budget);
         if raw_part.len() < lines.len() {
             raw_part.push_str(TRUNCATION_MARKER);
         }
         out.push_str(&raw_part);
     }
-    out.push_str(&suffix);
 
-    if out.len() > MAX_PROMPT_BYTES {
-        let mut cut = MAX_PROMPT_BYTES.saturating_sub(TRUNCATION_MARKER.len());
+    if out.len() > body_budget {
+        let mut cut = body_budget.saturating_sub(TRUNCATION_MARKER.len());
         while cut > 0 && !out.is_char_boundary(cut) {
             cut -= 1;
         }
         out.truncate(cut);
         out.push_str(TRUNCATION_MARKER);
     }
+    out.push_str(&suffix);
     out
 }
 
@@ -492,6 +542,51 @@ mod tests {
     }
 
     #[test]
+    fn redacts_quoted_pii_literals() {
+        let sql = "SELECT * FROM candidates WHERE name = 'Jane Doe' AND employer = 'Acme Corp' AND phone = '+1 555 123 4567'";
+        let out = build_prompt(&context("t", Some(sql), None, vec![], None, "a"));
+        for pii in ["Jane Doe", "Acme Corp", "+1 555 123 4567"] {
+            assert!(!out.contains(pii), "leaked: {pii}");
+        }
+        assert!(out.matches(REDACTION).count() >= 3);
+    }
+
+    #[test]
+    fn redacts_literal_with_escaped_quotes() {
+        let sql = "SELECT * FROM candidates WHERE last_name = 'O''Brien'";
+        let out = build_prompt(&context("t", Some(sql), None, vec![], None, "a"));
+        assert!(!out.contains("O''Brien"));
+        assert!(!out.contains("Brien"));
+        assert!(out.contains(REDACTION));
+    }
+
+    #[test]
+    fn redacts_long_pii_literal() {
+        let pii = "1234 Elm Street, Apt 5B, Springfield, IL 62704";
+        let sql = format!("SELECT * FROM candidates WHERE address = '{pii}'");
+        let out = build_prompt(&context("t", Some(&sql), None, vec![], None, "a"));
+        assert!(!out.contains(pii));
+        assert!(out.contains(REDACTION));
+    }
+
+    #[test]
+    fn redacts_double_quoted_pii_identifier() {
+        let sql = "SELECT * FROM t WHERE \"Jane Doe\" = 1";
+        let out = build_prompt(&context("t", Some(sql), None, vec![], None, "a"));
+        assert!(!out.contains("Jane Doe"));
+        assert!(out.contains(REDACTION));
+    }
+
+    #[test]
+    fn preserves_short_categorical_literals() {
+        let sql =
+            "SELECT \"id\" FROM orders WHERE status = 'active' AND flag = 'Y' AND code = 'NEW'";
+        let out = build_prompt(&context("t", Some(sql), None, vec![], None, "a"));
+        assert!(out.contains(sql));
+        assert!(!out.contains(REDACTION));
+    }
+
+    #[test]
     fn preserves_plain_text_byte_for_byte() {
         let raw = "table customers · ALL\nfiltered: 85%\nkey: idx_orders";
         let out = build_prompt(&context("t", None, None, vec![], Some(raw), "a"));
@@ -517,6 +612,16 @@ mod tests {
         assert!(out.len() <= MAX_PROMPT_BYTES);
         assert!(out.contains(TRUNCATION_MARKER));
         assert!(out.contains("\nAsk:\na\n"));
+    }
+
+    #[test]
+    fn large_sql_without_raw_keeps_complete_ask() {
+        let ask = "KEEP THIS ASK INTACT";
+        let sql = format!("SELECT {} FROM t", "x".repeat(20_000));
+        let out = build_prompt(&context("t", Some(&sql), None, vec![], None, ask));
+        assert!(out.len() <= MAX_PROMPT_BYTES);
+        assert!(out.contains(TRUNCATION_MARKER));
+        assert!(out.ends_with("\nAsk:\nKEEP THIS ASK INTACT\n"));
     }
 
     #[test]

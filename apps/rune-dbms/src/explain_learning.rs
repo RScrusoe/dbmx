@@ -181,6 +181,19 @@ fn estimate_gap(node: &ExplainPlanNode, analyze: bool) -> Option<String> {
     }
 }
 
+fn zero_actual_note(node: &ExplainPlanNode, analyze: bool) -> Option<String> {
+    if !analyze {
+        return None;
+    }
+    match (node.estimated_rows, node.actual_rows) {
+        (Some(estimated), Some(0)) if estimated >= 100.0 => Some(clamp(format!(
+            "estimate {} vs actual 0",
+            compact_number(estimated)
+        ))),
+        _ => None,
+    }
+}
+
 fn classify(node: &ExplainPlanNode, analyze: bool) -> Option<(Signal, Option<String>)> {
     let text = node_text(node);
     if full_scan(&text) {
@@ -395,6 +408,8 @@ pub fn summarize(plan: &ExplainPlan) -> PlanSummary {
         if estimate.is_none() {
             if let Some(gap) = estimate_gap(node, plan.analyze) {
                 estimate = Some(estimate_summary(node, gap.as_str()));
+            } else if let Some(note) = zero_actual_note(node, plan.analyze) {
+                estimate = Some(note);
             }
         }
         if let Some((signal, _gap)) = classify(node, plan.analyze) {
@@ -614,6 +629,41 @@ mod tests {
     }
 
     #[test]
+    fn connector_explain_details_drive_the_four_quality_insights() {
+        // Details exactly as produced by the connector's `describe_explain_node`
+        // for MySQL 8's `using_filesort`, `using_temporary_table`,
+        // `using_join_buffer` and `filtered` JSON properties.
+        let cases = [
+            (
+                "ORDERING OPERATION",
+                "orders · ref · idx_orders · Using filesort",
+                "Filesort",
+            ),
+            (
+                "GROUPING OPERATION",
+                "orders · ref · idx_orders · Using temporary",
+                "Temporary table",
+            ),
+            (
+                "NESTED LOOP",
+                "orders · eq_ref · PRIMARY · Using join buffer (hash join)",
+                "Hash join / join buffer",
+            ),
+            (
+                "TABLE",
+                "orders · ref · idx_orders · filtered: 12%",
+                "Low filter selectivity",
+            ),
+        ];
+        for (operation, detail, expected_title) in cases {
+            let insight = node_insight(&node(operation, Some(detail)), false)
+                .unwrap_or_else(|| panic!("no insight for {detail}"));
+            assert_eq!(insight.title, expected_title, "detail: {detail}");
+            assert_eq!(insight.tone, InsightTone::Warn, "detail: {detail}");
+        }
+    }
+
+    #[test]
     fn estimate_gap_signal_only_with_analyze() {
         let n = with_rows(
             node("TABLE", Some("orders · ref · idx_orders")),
@@ -655,6 +705,29 @@ mod tests {
             Some(120),
         );
         assert_eq!(node_insight(&zero, true).unwrap().tone, InsightTone::Good);
+
+        // A zero actual cannot produce a ratio, but a large estimate still
+        // deserves a plain note in the whole-plan summary.
+        let zero_actual = with_rows(
+            node("TABLE", Some("orders · ref · idx")),
+            Some(1000.0),
+            Some(0),
+        );
+        assert_eq!(
+            node_insight(&zero_actual, true).unwrap().tone,
+            InsightTone::Good
+        );
+        let plan = ExplainPlan {
+            root: Some(zero_actual),
+            node_count: 1,
+            truncated: false,
+            analyze: true,
+        };
+        let note = summarize(&plan)
+            .estimate_vs_actual
+            .expect("zero-actual estimate note");
+        assert!(note.contains("estimate 1000 vs actual 0"), "{note}");
+        assert!(!note.contains("off"), "no ratio should be reported: {note}");
     }
 
     #[test]

@@ -483,9 +483,15 @@ pub struct PlanLabState {
     pub result: Option<PlanLabResult>,
     pub error: Option<String>,
     pub raw_expanded: bool,
+    /// Set the moment Cancel is pressed and cleared only when the worker
+    /// actually returns. Explain and Analyze stay disabled while it is set so
+    /// a cancelled SELECT cannot overlap a newly dispatched one.
+    pub cancel_pending: bool,
     pub generation: u64,
     pub session: u64,
     pub running_analyze: bool,
+    /// Generation of the fenced request whose late completion settles Cancel.
+    cancel_generation: Option<u64>,
     token: Option<QueryExecutionToken>,
 }
 
@@ -497,9 +503,11 @@ impl Default for PlanLabState {
             result: None,
             error: None,
             raw_expanded: false,
+            cancel_pending: false,
             generation: 0,
             session: 0,
             running_analyze: false,
+            cancel_generation: None,
             token: None,
         }
     }
@@ -522,6 +530,8 @@ impl PlanLabState {
         self.error = None;
         self.raw_expanded = false;
         self.running_analyze = analyze;
+        self.cancel_pending = false;
+        self.cancel_generation = None;
         let token = QueryExecutionToken::new();
         self.token = Some(token.clone());
         (self.generation, token)
@@ -541,6 +551,13 @@ impl PlanLabState {
         context: &PlanLabContext,
         outcome: PlanLabOutcome,
     ) -> bool {
+        // A worker can return with a result (for example a connector error that
+        // raced the Cancel). Its generation is already fenced, so the outcome is
+        // discarded, but the return still settles the pending cancel.
+        if self.cancel_pending && self.cancel_generation == Some(generation) {
+            self.cancel_pending = false;
+            self.cancel_generation = None;
+        }
         if !self.is_current(generation, session, context) {
             return false;
         }
@@ -566,18 +583,30 @@ impl PlanLabState {
         session: u64,
         context: &PlanLabContext,
     ) -> bool {
-        if !self.is_current(generation, session, context) {
+        if !self.cancel_pending
+            || self.cancel_generation != Some(generation)
+            || self.session != session
+            || self.context.as_ref() != Some(context)
+        {
             return false;
         }
         self.token = None;
-        self.phase = PlanLabPhase::Idle;
+        self.cancel_pending = false;
+        self.cancel_generation = None;
         true
     }
 
-    /// Explicit Cancel: stop the in-flight worker and fence its late result.
+    /// Explicit Cancel: fence the in-flight worker's late result and hold the
+    /// actions disabled until that worker reports that it actually returned.
+    /// The blocking FFI call cannot be interrupted, so the SELECT may still be
+    /// running after this returns.
     pub fn cancel(&mut self) {
         if let Some(token) = self.token.take() {
             token.cancel();
+        }
+        if self.phase == PlanLabPhase::Running {
+            self.cancel_pending = true;
+            self.cancel_generation = Some(self.generation);
         }
         self.generation = self.generation.wrapping_add(1);
         self.phase = PlanLabPhase::Idle;
@@ -598,6 +627,8 @@ impl PlanLabState {
         self.result = None;
         self.error = None;
         self.raw_expanded = false;
+        self.cancel_pending = false;
+        self.cancel_generation = None;
     }
 }
 
@@ -613,6 +644,8 @@ pub fn build_plan_lab_result(
 ) -> PlanLabResult {
     let summary = explain_learning::summarize(plan);
     let mut insights: Vec<PlanInsight> = Vec::new();
+    let mut counts: Vec<usize> = Vec::new();
+    let mut seen: HashMap<(String, String), usize> = HashMap::new();
     if let Some(root) = &plan.root {
         let mut stack: Vec<&ExplainPlanNode> = vec![root];
         let mut visited = 0usize;
@@ -622,11 +655,23 @@ pub fn build_plan_lab_result(
             }
             visited += 1;
             if let Some(insight) = explain_learning::node_insight(node, analyze) {
-                insights.push(insight);
+                let key = (insight.title.clone(), insight.meaning.clone());
+                if let Some(&index) = seen.get(&key) {
+                    counts[index] += 1;
+                } else {
+                    seen.insert(key, insights.len());
+                    insights.push(insight);
+                    counts.push(1);
+                }
             }
             for child in node.children.iter().rev() {
                 stack.push(child);
             }
+        }
+    }
+    for (insight, count) in insights.iter_mut().zip(counts) {
+        if count > 1 {
+            insight.title.push_str(&format!(" ×{count}"));
         }
     }
     let glossary = explain_learning::glossary(plan);
@@ -791,6 +836,127 @@ mod tests {
                 "MySql".into()
             ))
         ));
+    }
+
+    #[test]
+    fn plan_lab_cancel_pending_holds_until_the_worker_settles() {
+        let mut lab = PlanLabState::default();
+        let context = PlanLabContext {
+            table: "orders".into(),
+            ..Default::default()
+        };
+        let (generation, token) = lab.begin(context.clone(), 7, true);
+        assert!(!lab.cancel_pending);
+
+        lab.cancel();
+        assert!(token.is_cancelled());
+        assert!(lab.cancel_pending);
+        assert_eq!(lab.phase, PlanLabPhase::Idle);
+
+        // A late error result from the cancelled worker is fenced from display
+        // but still counts as the worker settling, releasing the pending flag.
+        assert!(!lab.settle(generation, 7, &context, Err("late".into())));
+        assert!(!lab.cancel_pending);
+        assert!(lab.error.is_none());
+        assert!(lab.result.is_none());
+    }
+
+    #[test]
+    fn plan_lab_settle_cancelled_is_generation_session_and_context_fenced() {
+        let mut lab = PlanLabState::default();
+        let context = PlanLabContext {
+            table: "orders".into(),
+            ..Default::default()
+        };
+        let (generation, _token) = lab.begin(context.clone(), 7, false);
+        lab.cancel();
+        assert!(lab.cancel_pending);
+
+        assert!(!lab.settle_cancelled(generation, 8, &context));
+        assert!(!lab.settle_cancelled(generation.wrapping_add(1), 7, &context));
+        assert!(!lab.settle_cancelled(generation, 7, &PlanLabContext::default()));
+        assert!(
+            lab.cancel_pending,
+            "mismatched settles must not release cancel"
+        );
+
+        assert!(lab.settle_cancelled(generation, 7, &context));
+        assert!(!lab.cancel_pending);
+    }
+
+    #[test]
+    fn stale_cancelled_completion_does_not_release_a_newer_request() {
+        let mut lab = PlanLabState::default();
+        let context = PlanLabContext {
+            table: "orders".into(),
+            ..Default::default()
+        };
+        let (first, _) = lab.begin(context.clone(), 7, false);
+        lab.cancel();
+        assert!(lab.cancel_pending);
+
+        // Arming a new request clears the old cancel state; a fresh Cancel then
+        // tracks only the newer generation.
+        let (second, _) = lab.begin(context.clone(), 7, false);
+        assert!(!lab.cancel_pending);
+        lab.cancel();
+        assert!(lab.cancel_pending);
+
+        assert!(!lab.settle_cancelled(first, 7, &context));
+        assert!(
+            lab.cancel_pending,
+            "the first worker's completion must not release the second cancel"
+        );
+        assert!(lab.settle_cancelled(second, 7, &context));
+        assert!(!lab.cancel_pending);
+    }
+
+    #[test]
+    fn plan_lab_result_dedups_identical_insights_and_keeps_distinct_signals() {
+        fn scan_node(id: u64) -> ExplainPlanNode {
+            ExplainPlanNode {
+                id,
+                operation: "TABLE".into(),
+                detail: Some("orders · ALL · NULL · Using filesort".into()),
+                ..Default::default()
+            }
+        }
+        let mut root = scan_node(1);
+        root.children = vec![
+            scan_node(2),
+            scan_node(3),
+            ExplainPlanNode {
+                id: 4,
+                operation: "Sort".into(),
+                detail: Some("Using filesort".into()),
+                ..Default::default()
+            },
+        ];
+        let plan = ExplainPlan {
+            root: Some(root),
+            node_count: 4,
+            truncated: false,
+            analyze: false,
+        };
+        let result = build_plan_lab_result(
+            &plan,
+            "SELECT 1".into(),
+            false,
+            "db".into(),
+            "orders".into(),
+            "MySql".into(),
+        );
+        assert_eq!(
+            result.summary.full_scans, 3,
+            "summary counters stay per-node"
+        );
+        assert_eq!(
+            result.insights.len(),
+            2,
+            "identical scans collapse while the filesort signal stays distinct"
+        );
+        assert_eq!(result.insights[0].title, "Full table scan ×3");
+        assert_eq!(result.insights[1].title, "Filesort");
     }
 
     #[test]
