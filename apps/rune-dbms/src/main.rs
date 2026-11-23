@@ -2870,6 +2870,25 @@ struct PageCompletion {
     refresh_status: Option<String>,
 }
 
+/// A fresh page install focuses the selected filter value, as Swift does on a
+/// fresh tab, cached context switch or same-tab table change. Same-table
+/// refreshes and any other focused text surface keep their own focus.
+fn focus_filter_after_page_install(s: &mut State) {
+    if any_overlay_open(s)
+        || s.grid_find_visible
+        || s.query_find_visible
+        || s.table_search.focused
+        || s.database_search.focused
+        || s.query_model.editor.focused
+        || s.inspector_filter.focused
+        || s.query_inspector_filter.focused
+        || filter_editor_focused(s)
+    {
+        return;
+    }
+    s.filter_editor.focus_selected_row();
+}
+
 fn complete_table_page(s: &mut State, completion: PageCompletion) {
     let PageCompletion {
         profile,
@@ -2958,7 +2977,8 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                 }
                 s.grid.set_find_query(s.grid_find_text.text.clone());
                 s.grid_key = Some(key.clone());
-                if s.filter_editor_key.as_deref() != Some(key.as_str()) {
+                let filter_context_changed = s.filter_editor_key.as_deref() != Some(key.as_str());
+                if filter_context_changed {
                     let columns = s.grid.column_metadata();
                     s.filter_editor
                         .restore(&columns, &s.browse.filters, &s.browse.filter_draft);
@@ -3012,6 +3032,9 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                 }
                 browse_refresh_host::install_estimate(s);
                 queue_timestamp_reformat(s, timestamp_handle.clone());
+                if filter_context_changed || !same_table {
+                    focus_filter_after_page_install(s);
+                }
             }
             Err(e) => {
                 navigation_host::page_failed(s, &tab_id, &profile, &database, &table);
@@ -3459,6 +3482,13 @@ fn filter_editor_focused(s: &State) -> bool {
             .any(|row| row.value_edit.focused || row.second_value_edit.focused)
 }
 
+/// Cmd+R means "apply the filter draft", so a filter value or a find-in-results
+/// field must not swallow it. Sidebar/database searches and unrelated inputs
+/// keep their own shortcuts.
+fn apply_filter_shortcut_focus_allowed(s: &State) -> bool {
+    filter_editor_focused(s) || s.grid_find_text.focused || s.query_find_text.focused
+}
+
 fn text_input_owns_focus(s: &State, tx: &Tx) -> bool {
     let focused_key = tx.focused();
     let key_is_text_input = focused_key.is_some_and(|key| {
@@ -3518,8 +3548,51 @@ fn any_overlay_open(s: &State) -> bool {
         || s.diagnostics.confirmation.is_some()
 }
 
+/// Row-detail arrows are claimed before Rune's focus traversal: the shell's
+/// root element calls this from its own `on_key`. The global `on_key` calls it
+/// too for keys that arrive with no focused element. Every text field, search
+/// box, modal and the palette keep their own arrows.
+fn route_inspector_arrows(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    use escape_routing::arrow_key_owner;
+
+    if event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.logo {
+        return false;
+    }
+    let delta = match event.key {
+        rune::Key::Up => -1,
+        rune::Key::Down => 1,
+        _ => return false,
+    };
+    if any_overlay_open(s) || text_input_owns_focus(s, tx) {
+        return false;
+    }
+    let owner = arrow_key_owner(&escape_state(s, tx.focused()));
+    if owner.is_palette_owner() || !owner.is_panel_owner() {
+        return false;
+    }
+    walk_inspector_row(s, delta);
+    true
+}
+
+/// Global Command-Return runs the statement at the caret, matching Swift's
+/// keyboard shortcut on Run even when the results grid owns focus. The editor
+/// is the only surface that may run a selection, so collapse any stale
+/// selection for this call and restore it afterwards.
+fn run_current_statement_globally(s: &mut State) {
+    let anchor = s.query_model.editor.anchor;
+    let focus = s.query_model.editor.focus;
+    s.query_model.editor.set_caret(focus);
+    query::query_view::run_selection(s);
+    let editor = &mut s.query_model.editor;
+    editor.anchor = anchor;
+    editor.focus = focus;
+}
+
 fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     let modal_open = any_overlay_open(s);
+    if route_inspector_arrows(s, event, tx) {
+        return true;
+    }
     let can_open_sheet = !text_input_owns_focus(s, tx) && !modal_open;
     if cheat_sheet::handle_key(&mut s.cheat_sheet_open, event, can_open_sheet) {
         return true;
@@ -3600,9 +3673,18 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         && s.route == Route::Browse
         && s.table.is_some()
         && !modal_open
-        && (!typing_in_text_input || filter_editor_focused(s))
+        && (!typing_in_text_input || apply_filter_shortcut_focus_allowed(s))
     {
         apply_filter_draft(s);
+        return true;
+    }
+    if s.route == Route::Sql
+        && event.mods.cmd
+        && matches!(event.key, rune::Key::Enter)
+        && !modal_open
+        && !typing_in_text_input
+    {
+        run_current_statement_globally(s);
         return true;
     }
     if event.is_command('f') && !typing_in_text_input && !modal_open {
@@ -4465,6 +4547,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .key("app-mounted-overlays")
         .w_full()
         .h_full()
+        .on_key(|state: &mut State, event: &rune::KeyEvent, tx: &mut Tx| {
+            route_inspector_arrows(state, event, tx)
+        })
         .on_window_focus(|state: &mut State, focused, _| {
             browse_refresh_host::set_window_visible(state, focused);
         })
@@ -5165,6 +5250,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             first_row: (s.grid.row_count() > 0).then_some(s.browse.offset + 1),
             rows_on_page: s.grid.row_count(),
             total: bar_total,
+            count_help: row_count_host::Host::row_count_host(s).state().help_text(),
             enabled_filters,
             sort: bar_sort,
             freshness: s
@@ -10885,6 +10971,83 @@ mod tests {
     }
 
     #[test]
+    fn mounted_command_r_from_grid_find_still_applies_the_filter_draft() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("command-r-grid-find"));
+        state.filter_editor.restore(
+            &state.grid.column_metadata(),
+            &[],
+            &[filter_editor::FilterRowDraft {
+                enabled: true,
+                column: "event".into(),
+                operator: filter_editor::FilterOperator::Equal,
+                value: "invoice.created".into(),
+                second_value: String::new(),
+            }],
+        );
+        state.browse.offset = 25;
+        let before = state.page_generation;
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        runtime.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.grid_find_text.focused);
+
+        runtime.key(KeyEvent {
+            key: Key::Command('r'),
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+
+        assert!(runtime.state.grid_find_text.focused);
+        assert!(runtime.state.page_generation > before);
+        assert_eq!(runtime.state.browse.offset, 0);
+        assert_eq!(runtime.state.browse.filters.len(), 1);
+        assert_eq!(runtime.state.browse.filters[0].column, "event");
+        assert_eq!(
+            runtime.state.filter_editor.applied,
+            runtime.state.browse.filters
+        );
+        assert_eq!(runtime.state.status, filter_host::FILTER_APPLIED_STATUS);
+    }
+
+    #[test]
+    fn mounted_command_enter_from_query_results_runs_the_current_statement() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        state.engine = Some(isolated_test_engine("global-command-enter"));
+        let mut runtime = Runtime::new(state, view, (1000.0, 720.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        click_element(&mut runtime, "query-grid");
+        assert!(!runtime.state.query_model.editor.focused);
+
+        runtime.key(KeyEvent {
+            key: Key::Enter,
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+
+        assert!(runtime
+            .state
+            .query_model
+            .last_run_sql
+            .contains("SELECT id, email FROM customers WHERE id = 42"));
+        assert!(matches!(
+            runtime.state.query_model.controller.state(),
+            query::QueryConsoleState::Running { .. }
+        ));
+    }
+
+    #[test]
     fn shortcut_command_r_reports_filter_validation_errors_without_refetching() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
@@ -14006,6 +14169,78 @@ mod tests {
     }
 
     #[test]
+    fn page_install_focuses_the_selected_filter_value_unless_another_surface_owns_keys() {
+        let app = App::new(AppSpec::new("test", (100.0, 100.0), State::default, view));
+        let handle = app.handle();
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.page_generation = 2;
+        // Force the filter restore path that a fresh table/context install takes.
+        state.filter_editor_key = None;
+        let tab_id = tabs_host::active_tab_id(&state);
+        let session_id = tabs_host::active_session_id(&state);
+        let key = grid_table_key("fixture-profile", "fixture_database", "fixture_events");
+        let presentation_key = tabs_host::contextual_ui_key(
+            &state,
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+        );
+        let displayed_request = TableBrowseInput {
+            offset: 0,
+            page_size: BrowsePageSize::TwentyFive,
+            filters: Vec::new(),
+            sort: None,
+            default_sort: None,
+        };
+        let install = |state: &mut State, handle: &rune::AppHandle<State>, generation| {
+            let page =
+                grid::prepare_page("browse:filter-focus", &no_primary_key_page("focus"), None)
+                    .unwrap();
+            complete_table_page(
+                state,
+                PageCompletion {
+                    profile: "fixture-profile".into(),
+                    database: "fixture_database".into(),
+                    table: "fixture_events".into(),
+                    tab_id: tab_id.clone(),
+                    session_id: session_id.clone(),
+                    generation,
+                    key: key.clone(),
+                    presentation_key: presentation_key.clone(),
+                    displayed_request: displayed_request.clone(),
+                    result: Ok((page, false, false, 1, 0, None, None)),
+                    timestamp_handle: handle.clone(),
+                    refresh_status: None,
+                },
+            );
+        };
+
+        install(&mut state, &handle, 2);
+        let selected = state.filter_editor.selected_row.unwrap();
+        let row = state
+            .filter_editor
+            .rows
+            .iter()
+            .find(|row| row.id == selected)
+            .unwrap();
+        assert!(
+            row.value_edit.focused,
+            "page install focuses the filter value"
+        );
+
+        state.page_generation = 3;
+        state.filter_editor_key = None;
+        state.filter_editor.rows[0].value_edit.focused = false;
+        state.grid_find_visible = true;
+        install(&mut state, &handle, 3);
+        assert!(
+            !state.filter_editor.rows[0].value_edit.focused,
+            "an open find field keeps its own focus"
+        );
+    }
+
+    #[test]
     fn mounted_multi_filter_editor_applies_only_on_action_and_restores_per_table_drafts() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
@@ -15281,6 +15516,14 @@ mod escape_routing_runtime_tests {
         runtime.frame(1.0 / 60.0);
     }
 
+    fn press_key(runtime: &mut Runtime<State>, key: Key) {
+        runtime.key(KeyEvent {
+            key,
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+    }
+
     fn click(runtime: &mut Runtime<State>, key: &str) {
         let rect = runtime
             .elements()
@@ -15366,6 +15609,57 @@ mod escape_routing_runtime_tests {
         assert!(!runtime.state.grid_find_visible);
         assert!(runtime.state.grid_find_text.text.is_empty());
         assert!(runtime.state.inspector.is_some());
+    }
+
+    #[test]
+    fn mounted_inspector_arrows_walk_rows_and_move_grid_selection() {
+        let mut state = State::default();
+        fixture_inspector_scene(&mut state);
+        let mut runtime = mounted(state);
+        assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 2);
+
+        press_key(&mut runtime, Key::Down);
+        assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 3);
+        assert_eq!(runtime.state.grid.selected_row_indices(), [3]);
+        press_key(&mut runtime, Key::Up);
+        assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 2);
+        assert_eq!(runtime.state.grid.selected_row_indices(), [2]);
+
+        for _ in 0..8 {
+            press_key(&mut runtime, Key::Up);
+        }
+        assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 0);
+        for _ in 0..20 {
+            press_key(&mut runtime, Key::Down);
+        }
+        assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 11);
+    }
+
+    #[test]
+    fn mounted_inspector_arrows_yield_to_find_search_and_modals() {
+        let mut state = State::default();
+        fixture_inspector_scene(&mut state);
+        let mut runtime = mounted(state);
+        click(&mut runtime, "browse-find-toggle");
+        click(&mut runtime, "browse-grid-find");
+        assert!(runtime.state.grid_find_text.focused);
+        press_key(&mut runtime, Key::Down);
+        assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 2);
+
+        let mut state = State::default();
+        fixture_inspector_scene(&mut state);
+        state.table_search.replace_text("invoice");
+        let mut runtime = mounted(state);
+        click(&mut runtime, "table-search");
+        press_key(&mut runtime, Key::Down);
+        assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 2);
+
+        let mut state = State::default();
+        fixture_inspector_scene(&mut state);
+        state.palette_open = true;
+        let mut runtime = mounted(state);
+        press_key(&mut runtime, Key::Down);
+        assert_eq!(runtime.state.inspector.as_ref().unwrap().row_index, 2);
     }
 
     #[test]

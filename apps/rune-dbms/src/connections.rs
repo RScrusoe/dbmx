@@ -887,7 +887,7 @@ fn destination_card(
         .opacity(if is_opening { 0.6 } else { 1.0 })
         .role("button")
         .label(label)
-        .help("Double-click to open this saved table with fresh browse controls")
+        .help(quick_connect_help(destination))
         .on_double_press_tx(move |state: &mut State, _| {
             if state.quick_connect_pending.is_none() {
                 crate::open_quick_connect(state, saved_for_mouse.clone());
@@ -974,6 +974,15 @@ fn destination_card(
                         ),
                 ),
         )
+}
+
+/// Swift's `NewTabView` help text names the exact destination. Keep the
+/// database and table names from the saved record in the tooltip.
+fn quick_connect_help(destination: &RecentQuickConnectRecord) -> String {
+    format!(
+        "Double-click to open {}.{} with fresh browse controls",
+        destination.database_name, destination.table_name
+    )
 }
 
 fn access_mode_label(mode: ProfileAccessMode) -> &'static str {
@@ -1157,6 +1166,19 @@ mod tests {
         let available = available_destinations(&profiles, &destinations);
         assert_eq!(available.len(), 1);
         assert_eq!(available[0].profile_id, "kept");
+    }
+
+    #[test]
+    fn quick_connect_help_names_the_saved_destination() {
+        let destination = RecentQuickConnectRecord {
+            profile_id: "p".into(),
+            database_name: "tenant_07".into(),
+            table_name: "audit_log".into(),
+        };
+        assert_eq!(
+            quick_connect_help(&destination),
+            "Double-click to open tenant_07.audit_log with fresh browse controls"
+        );
     }
 
     #[test]

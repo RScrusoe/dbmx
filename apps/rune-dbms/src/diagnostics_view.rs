@@ -1,7 +1,10 @@
 //! Rune rendering for the Swift Diagnostics workspace. The host passes a
 //! narrow set of typed callbacks; this module has no dependency on app State.
 use crate::ai_context::{build_prompt, PromptContext};
-use crate::diagnostics::{CaptureState, Event, Metrics, Model, PlanLabPhase, PlanLabState};
+use crate::diagnostics::{
+    cache_detail, cache_explorer_text, outcomes_detail, CaptureState, Event, Metrics, Model,
+    OPERATION_KIND_LABELS, PlanLabPhase, PlanLabState,
+};
 use crate::explain_learning::InsightTone;
 use rune::{col, icon, row, spacer, text, El, TextEdit, TextStyle, Tx};
 use rune_kit::{Button, ButtonVariant, TextInput};
@@ -428,19 +431,17 @@ pub fn view<H: 'static>(
     root.child(split)
 }
 
-/// First 12 distinct operation names, plus the active filter even when it
-/// sorts beyond that window so it can always be deselected.
+/// The full fixed operation-kind set in a stable order, plus the active filter
+/// when it is outside that set so it can always be seen and deselected. Bounded
+/// by the fixed-kind count plus at most one active filter.
 fn operation_filter_names(model: &Model) -> Vec<String> {
-    let mut names: Vec<String> = model.events.iter().map(|e| e.operation.clone()).collect();
-    names.sort();
-    names.dedup();
-    let mut visible: Vec<String> = names.into_iter().take(12).collect();
+    let mut names: Vec<String> = OPERATION_KIND_LABELS.iter().map(|s| s.to_string()).collect();
     if let Some(selected) = model.filter.operation.as_ref() {
-        if !visible.iter().any(|n| n == selected) {
-            visible.push(selected.clone());
+        if !names.iter().any(|n| n == selected) {
+            names.push(selected.clone());
         }
     }
-    visible
+    names
 }
 
 fn any_event_has_parameters(model: &Model) -> bool {
@@ -462,16 +463,6 @@ fn filter_pill(e: El, active: bool, k: &rune_kit::Kit) -> El {
 
 fn filter_pill_label(label: String, ink: rune::Color) -> impl FnOnce(TextStyle, rune::Color) -> El {
     move |font, _| text(label).font(font).color(ink).key("label")
-}
-
-fn cache_explorer_text(e: &Event) -> String {
-    format!(
-        "Cache state: {} · Explorer pool reused: {}",
-        e.cache.as_deref().unwrap_or("Not applicable"),
-        e.explorer_reused
-            .map(|v| if v { "yes" } else { "no" })
-            .unwrap_or("unavailable")
-    )
 }
 
 fn metric_strip(m: &Model, k: &rune_kit::Kit) -> El {
@@ -500,7 +491,7 @@ fn metric_strip(m: &Model, k: &rune_kit::Kit) -> El {
             } else {
                 format!("{} successes", x.successes)
             },
-            format!("{} failed · {} timed out", x.errors, x.timeouts),
+            outcomes_detail(x),
         ),
         (
             "Operation mix",
@@ -529,7 +520,7 @@ fn metric_strip(m: &Model, k: &rune_kit::Kit) -> El {
         (
             "Cache",
             format!("{} hits · {} misses", x.cache_hits, x.cache_misses),
-            format!("{} evictions", x.cache_evictions),
+            cache_detail(x),
         ),
         (
             "Explorer pool",
@@ -1493,6 +1484,32 @@ mod tests {
     }
 
     #[test]
+    fn outcomes_and_cache_cards_show_cancellations_and_cache_bytes() {
+        use rune::{Cx, Env, Runtime};
+        fn render(model: &Model, cx: &mut Cx<Model>) -> El {
+            metric_strip(model, &crate::settings_view::appearance::base_kit_for_cx(cx))
+        }
+        let mut model = Model::default();
+        model.metrics.errors = 2;
+        model.metrics.timeouts = 1;
+        model.metrics.cancellations = 3;
+        model.metrics.cache_hits = 4;
+        model.metrics.cache_misses = 5;
+        model.metrics.cache_evictions = 6;
+        model.metrics.cache_bytes = Some(864);
+        let mut rt = Runtime::new(model, render, (1280.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .collect();
+        assert!(texts.iter().any(|t| t == "2 failed · 1 timed out · 3 cancelled"));
+        assert!(texts.iter().any(|t| t == "864 bytes · 6 evictions"));
+        assert!(!texts.iter().any(|t| t == "2 failed · 1 timed out"));
+    }
+
+    #[test]
     fn empty_timeline_instructions_follow_capture_and_loading_state() {
         let mut model = Model::default();
         assert!(empty_timeline_message(&model).starts_with("Start capture"));
@@ -1760,26 +1777,28 @@ mod tests {
     }
 
     #[test]
-    fn selected_operation_filter_is_visible_even_beyond_the_first_twelve() {
+    fn operation_filter_lists_the_full_fixed_kind_set_with_active_filter_visible() {
         let mut model = Model::default();
         for i in 0..15 {
             model
                 .events
                 .push(test_event(&format!("op-{i:02}"), "SELECT 1"));
         }
+        let fixed: Vec<String> = OPERATION_KIND_LABELS.iter().map(|s| s.to_string()).collect();
         let names = operation_filter_names(&model);
-        assert_eq!(names.len(), 12);
-        assert!(!names.iter().any(|n| n == "op-14"));
+        assert_eq!(names, fixed, "stable, bounded order regardless of seen events");
+        assert!(!names.iter().any(|n| n.starts_with("op-")));
 
         model.filter.operation = Some("op-14".into());
         let names = operation_filter_names(&model);
-        assert!(names.iter().any(|n| n == "op-14"));
-        assert_eq!(names.len(), 13);
+        assert_eq!(names[..fixed.len()], fixed);
+        assert_eq!(names.last().map(String::as_str), Some("op-14"));
+        assert_eq!(names.len(), 11);
 
-        model.filter.operation = Some("op-00".into());
+        model.filter.operation = Some("Query".into());
         let names = operation_filter_names(&model);
-        assert_eq!(names.iter().filter(|n| *n == "op-00").count(), 1);
-        assert_eq!(names.len(), 12);
+        assert_eq!(names.iter().filter(|n| *n == "Query").count(), 1);
+        assert_eq!(names.len(), 10, "a fixed kind is never duplicated");
     }
 
     #[test]
@@ -1804,7 +1823,12 @@ mod tests {
         e.cache = Some("Eviction".into());
         let text = cache_explorer_text(&e);
         assert!(text.contains("Cache state: Eviction"), "{text}");
+        assert!(text.contains("Cache evictions: 1"), "{text}");
         assert!(!text.contains("Evictions"), "{text}");
+
+        e.cache = Some("Hit".into());
+        let text = cache_explorer_text(&e);
+        assert!(text.contains("Cache evictions: 0"), "{text}");
 
         e.cache = None;
         let text = cache_explorer_text(&e);

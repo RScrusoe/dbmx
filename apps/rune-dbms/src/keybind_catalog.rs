@@ -410,9 +410,9 @@ pub static CATALOG: &[Keybind] = &[
         action: "Run statement",
         chords: &[Chord::cmd("enter")],
         route: Route::SqlConsole,
-        detail: "Run the statement at the caret.",
-        source: "query_view.rs",
-        probe: "StatementSelection::Current",
+        detail: "Run the statement at the caret, with focus in the SQL editor or anywhere in the SQL console.",
+        source: "main.rs",
+        probe: "run_current_statement_globally(s);",
     },
     Keybind {
         action: "Format SQL",

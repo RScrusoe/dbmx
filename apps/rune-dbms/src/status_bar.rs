@@ -4,7 +4,7 @@
 //! a mounted app; [`view`] only turns an already-decided snapshot into elements.
 //! No state, no I/O, and no new dependency live in this module.
 
-use crate::row_count_host::CountValue;
+use crate::row_count_host::{abbreviated, CountValue, EXACT_HELP};
 use my_dbms_ffi::TableSortDirection;
 use rune::{el, row, text, El, Tx};
 use rune_kit::{Button, ButtonVariant, Kit};
@@ -40,6 +40,9 @@ pub struct StatusBarSnapshot {
     pub rows_on_page: usize,
     /// The server's row count, exact or estimated. `None` before it resolves.
     pub total: Option<CountValue>,
+    /// Tooltip for the count, decided by `RowCountState::help_text()`. Optional
+    /// so hosts that have not wired it yet keep the older summary tooltip.
+    pub count_help: Option<String>,
     /// Retained only because `main.rs` still constructs these fields; the bar
     /// no longer renders filter/sort summaries. Owner can drop them together
     /// with the snapshot construction in `main.rs`.
@@ -80,11 +83,7 @@ pub fn row_count_text(
         return "No matching rows".to_owned();
     };
     let last = first + rows_on_page as u64 - 1;
-    let range = if rows_on_page == 1 {
-        first.to_string()
-    } else {
-        format!("{first}–{last}")
-    };
+    let range = format!("Rows {first}–{last}");
     match total {
         Some(CountValue {
             value,
@@ -93,7 +92,10 @@ pub fn row_count_text(
         Some(CountValue {
             value,
             is_exact: false,
-        }) if value > 0 => format!("{range} of ≈{}", grouped(value)),
+        }) if value > 0 => format!("{range} of ~{}", abbreviated(value)),
+        // The live snapshot exposes only resolved totals, so a loaded page
+        // without one is the pending estimate. Swift marks that "of …".
+        None => format!("{range} of …"),
         _ => range,
     }
 }
@@ -105,7 +107,7 @@ pub fn exact_action_label(total: Option<CountValue>, loading: bool) -> Option<&'
         Some(CountValue { .. }) if loading => Some("Counting…"),
         Some(CountValue {
             is_exact: false, ..
-        }) => Some("Count exact"),
+        }) => Some("Get exact count"),
         Some(CountValue { is_exact: true, .. }) => Some("Recount"),
         None => None,
     }
@@ -201,7 +203,7 @@ pub fn view<H: Host>(bar: &StatusBarSnapshot, _host: &H, kit: &Kit) -> El {
         text(row_count_text(bar.first_row, bar.rows_on_page, bar.total))
             .font(kit.ty.caption())
             .color(kit.c.text_muted)
-            .help(summary_text(bar))
+            .help(bar.count_help.clone().unwrap_or_else(|| summary_text(bar)))
             .key("status-bar-count"),
     );
     if let Some(notice) = bar.notice.as_deref() {
@@ -226,7 +228,7 @@ pub fn view<H: Host>(bar: &StatusBarSnapshot, _host: &H, kit: &Kit) -> El {
             Button::new(label)
                 .variant(ButtonVariant::Ghost)
                 .control_size(rune_kit::ControlSize::Mini)
-                .help("Measure or re-measure the exact rows these filters match")
+                .help(EXACT_HELP)
                 .disabled(bar.exact_count_loading)
                 .on_press_tx(|host: &mut H, tx| host.request_exact_count(tx))
                 .build(kit)
@@ -299,11 +301,31 @@ mod tests {
     }
 
     #[test]
-    fn estimated_total_is_marked_without_the_old_tilde_or_zero() {
+    fn estimated_total_is_abbreviated_without_the_old_symbol() {
         let text = row_count_text(Some(1), 16, bar().total);
-        assert_eq!(text, "1–16 of ≈1,240");
-        assert!(!text.contains("of ~"));
-        assert!(!text.contains("≈0"));
+        assert_eq!(text, "Rows 1–16 of ~1.2K");
+        assert!(!text.contains("≈"));
+        assert!(!text.contains("of ~0"));
+    }
+
+    #[test]
+    fn pending_total_uses_the_swift_ellipsis_marker() {
+        assert_eq!(row_count_text(Some(1), 16, None), "Rows 1–16 of …");
+    }
+
+    #[test]
+    fn single_row_range_keeps_the_rows_prefix() {
+        assert_eq!(
+            row_count_text(
+                Some(7),
+                1,
+                Some(CountValue {
+                    value: 7,
+                    is_exact: true,
+                })
+            ),
+            "Rows 7–7 of 7"
+        );
     }
 
     #[test]
@@ -312,7 +334,10 @@ mod tests {
             value: 1_240,
             is_exact: true,
         };
-        assert_eq!(row_count_text(Some(1), 16, Some(total)), "1–16 of 1,240");
+        assert_eq!(
+            row_count_text(Some(1), 16, Some(total)),
+            "Rows 1–16 of 1,240"
+        );
         assert_eq!(exact_action_label(Some(total), false), Some("Recount"));
     }
 
@@ -322,8 +347,11 @@ mod tests {
             value: 0,
             is_exact: false,
         };
-        assert_eq!(row_count_text(Some(1), 16, Some(zero)), "1–16");
-        assert_eq!(exact_action_label(Some(zero), false), Some("Count exact"));
+        assert_eq!(row_count_text(Some(1), 16, Some(zero)), "Rows 1–16");
+        assert_eq!(
+            exact_action_label(Some(zero), false),
+            Some("Get exact count")
+        );
     }
 
     #[test]
@@ -334,7 +362,7 @@ mod tests {
     #[test]
     fn count_and_freshness_are_present_without_filter_or_sort_summaries() {
         let summary = summary_text(&bar());
-        assert!(summary.contains("1–16 of ≈1,240"));
+        assert!(summary.contains("Rows 1–16 of ~1.2K"));
         assert!(summary.contains("Updated 2m ago"));
         assert!(!summary.contains("1 filter"));
         assert!(!summary.contains("sorted:"));
@@ -380,7 +408,7 @@ mod tests {
         };
         assert_eq!(
             exact_action_label(Some(estimate), false),
-            Some("Count exact")
+            Some("Get exact count")
         );
         assert_eq!(exact_action_label(Some(estimate), true), Some("Counting…"));
         assert_eq!(exact_action_label(Some(exact), false), Some("Recount"));
@@ -429,7 +457,7 @@ mod tests {
         let elements = render(bar()).elements();
         assert!(elements.iter().any(|element| {
             element.key.as_deref() == Some("status-bar-exact-count")
-                && element.label.as_deref() == Some("Count exact")
+                && element.label.as_deref() == Some("Get exact count")
         }));
 
         let mut exact = bar();
@@ -442,5 +470,38 @@ mod tests {
             element.key.as_deref() == Some("status-bar-exact-count")
                 && element.label.as_deref() == Some("Recount")
         }));
+    }
+
+    #[test]
+    fn count_help_from_the_row_count_state_is_mounted_as_the_tooltip() {
+        let help = "Approximately 1.2K rows match the current filters. This is the server's estimate: use Get exact count to measure the matching set.";
+        let mut bar = bar();
+        bar.count_help = Some(help.to_owned());
+        let count = render(bar)
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("status-bar-count"))
+            .expect("count element");
+        assert_eq!(count.help.as_deref(), Some(help));
+    }
+
+    #[test]
+    fn exact_count_button_help_is_specific_for_both_labels() {
+        for total in [
+            bar().total.expect("estimate"),
+            CountValue {
+                value: 1_240,
+                is_exact: true,
+            },
+        ] {
+            let mut bar = bar();
+            bar.total = Some(total);
+            let button = render(bar)
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("status-bar-exact-count"))
+                .expect("exact count button");
+            assert_eq!(button.help.as_deref(), Some(EXACT_HELP));
+        }
     }
 }

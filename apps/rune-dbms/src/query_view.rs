@@ -19,7 +19,10 @@
 //!    The request token is also cancelled by the controller and prevents later
 //!    statements from starting; an in-flight synchronous FFI call may finish.
 
-use super::query_completion::{accept_selected, handle_key, CompletionHost, CompletionState};
+use super::query_completion::{
+    accept_selected, completion_row_key, handle_key, CompletionHost, CompletionState,
+    COMPLETION_LIST_KEY,
+};
 use super::{
     explain_target, PrepareExplain, PrepareQuery, QueryConsoleController, QueryConsoleState,
     QueryContext, QueryExecutionRequest, QueryExecutionToken, QueryRunResult, StatementSelection,
@@ -785,7 +788,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
         cx.window_layout("sql-editor-scroll"),
     ) {
         (Some(caret), Some(frame), Some(viewport)) if model.completion.visible => {
-            Some(completion_placement(caret, frame, viewport, 360.0, 148.0))
+            Some(completion_placement(caret, frame, viewport, 320.0, 180.0))
         }
         (None, Some(frame), Some(viewport)) if model.completion.visible => Some(
             // An unfocused editor has no drawn caret to read. Preserve a visible
@@ -794,8 +797,8 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                 [viewport[0], viewport[1], 0.0, 0.0],
                 frame,
                 viewport,
-                360.0,
-                148.0,
+                320.0,
+                180.0,
             ),
         ),
         _ => None,
@@ -905,7 +908,9 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                             .on_submit(|host: &mut H, _| {
                                 host.query_model_mut().editor.insert("\n");
                             })
-                            .on_input_key(|host: &mut H, event, _| handle_editor_key(host, event)),
+                            .on_input_key(|host: &mut H, event, tx| {
+                                handle_editor_key(host, event, tx)
+                            }),
                         ),
                 )
                 .child(gutter)
@@ -1366,23 +1371,30 @@ fn completion_popup<H: QueryConsoleHost + CompletionHost>(host: &H, kit: &Kit, d
         return col().key("query-completion-hidden").h(0.0);
     }
     let t = &kit.c;
+    // Swift mounts every suggestion in an NSScrollView and reveals the
+    // selected row. Bound the popup to roughly the Swift panel's 320x180 and
+    // let Rune scroll the overflow rather than hiding items past row six.
     let mut popup = col()
-        .key("query-completion-popup")
-        .w(360.0)
-        .max_h(148.0)
+        .key(COMPLETION_LIST_KEY)
+        .w(320.0)
+        .min_h(0.0)
+        .max_h(180.0)
         .padding(4.0)
         .radius(7.0)
         .fill(t.layer_02)
         .border(1.0, t.border_muted)
-        .gap(2.0);
-    for (index, item) in state.items.iter().take(6).enumerate() {
+        .gap(2.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    for (index, item) in state.items.iter().enumerate() {
         let selected = index == state.selected_index;
         let label = item.label.clone();
         let detail = item.detail.clone();
         let color = completion_label_color(item.kind, dark, t.text_base);
         popup = popup.child(
             row()
-                .key(format!("query-completion-{index}"))
+                .key(completion_row_key(index))
                 .w_full()
                 .h(22.0)
                 .center_y()
@@ -1643,6 +1655,7 @@ pub fn format_editor<H: QueryConsoleHost>(host: &mut H) {
 fn handle_editor_key<H: QueryConsoleHost + CompletionHost>(
     host: &mut H,
     event: &rune::KeyEvent,
+    tx: &mut Tx,
 ) -> bool {
     // Check the selection chord before the plain one: Command–Return also
     // matches Command–Shift–Return unless the shift case is handled first.
@@ -1658,7 +1671,7 @@ fn handle_editor_key<H: QueryConsoleHost + CompletionHost>(
         format_editor(host);
         return true;
     }
-    let consumed = handle_key(host, event);
+    let consumed = handle_key(host, event, tx);
     if !consumed
         && matches!(&event.key, rune::Key::Escape)
         && matches!(
@@ -2154,9 +2167,11 @@ mod tests {
         host.model.editor = TextEdit::new("select a from t");
 
         // Rendering and ordinary/unrelated keys never format the draft.
+        let mut tx = Tx::default();
         assert!(!handle_editor_key(
             &mut host,
-            &KeyEvent::from(Key::Text("x".into()))
+            &KeyEvent::from(Key::Text("x".into())),
+            &mut tx
         ));
         assert!(!handle_editor_key(
             &mut host,
@@ -2166,7 +2181,8 @@ mod tests {
                     cmd: true,
                     ..Mods::default()
                 },
-            }
+            },
+            &mut tx
         ));
         assert_eq!(host.model.editor.text, "select a from t");
 
@@ -2180,7 +2196,8 @@ mod tests {
                     shift: true,
                     ..Mods::default()
                 },
-            }
+            },
+            &mut tx
         ));
         assert_eq!(host.model.editor.text, "SELECT a\nFROM t");
     }
@@ -2647,6 +2664,7 @@ mod tests {
         use rune::{Key, KeyEvent, Mods};
 
         let source = "SELECT 1;\nSELECT 2;";
+        let mut tx = Tx::default();
         let mut selection_host = host_with_selection(source, "SELECT 2");
         assert!(handle_editor_key(
             &mut selection_host,
@@ -2657,7 +2675,8 @@ mod tests {
                     shift: true,
                     ..Mods::default()
                 },
-            }
+            },
+            &mut tx
         ));
         assert_eq!(selection_host.dispatched[0].statements, ["SELECT 2"]);
 
@@ -2672,7 +2691,8 @@ mod tests {
                     cmd: true,
                     ..Mods::default()
                 },
-            }
+            },
+            &mut tx
         ));
         assert_eq!(current_host.dispatched[0].statements, ["SELECT 1"]);
     }
@@ -3918,5 +3938,123 @@ mod tests {
         let keys = mounted_keys(&runtime);
         assert!(keys.iter().any(|key| key == "query-running-spinner-static"));
         assert!(!keys.iter().any(|key| key == "query-running-spinner"));
+    }
+
+    fn completion_host(count: usize) -> QueryRunHost {
+        use my_dbms_ffi::{SqlCompletionKind, SqlCompletionRecord};
+
+        let mut host = QueryRunHost {
+            context: Some(selection_context()),
+            ..QueryRunHost::default()
+        };
+        host.model.editor = TextEdit::new("SELECT us");
+        host.model.editor.set_caret("SELECT us".len());
+        host.model.completion.items = (0..count)
+            .map(|index| SqlCompletionRecord {
+                kind: SqlCompletionKind::Table,
+                label: format!("item{index:02}"),
+                detail: String::new(),
+            })
+            .collect();
+        host.model.completion.visible = true;
+        host
+    }
+
+    fn mounted_element(rt: &Runtime<QueryRunHost>, key: &str) -> rune::runtime::ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing mounted element {key}"))
+    }
+
+    #[test]
+    fn completion_popup_mounts_every_item_inside_a_bounded_scroller() {
+        use crate::query::MAX_COMPLETIONS;
+
+        let runtime =
+            query_console_runtime(completion_host(MAX_COMPLETIONS), (900.0, 620.0), false);
+        let keys = mounted_keys(&runtime);
+        assert!(keys.iter().any(|key| key == COMPLETION_LIST_KEY));
+        for index in 0..MAX_COMPLETIONS {
+            assert!(
+                keys.iter().any(|key| key == &completion_row_key(index)),
+                "completion row {index} was not mounted"
+            );
+        }
+
+        let popup = mounted_element(&runtime, COMPLETION_LIST_KEY);
+        assert!(
+            popup.rect[3] <= 182.0,
+            "popup must stay bounded: {:?}",
+            popup.rect
+        );
+        let overflow = mounted_element(&runtime, &completion_row_key(MAX_COMPLETIONS - 1));
+        assert!(
+            overflow.rect[1] >= popup.rect[1] + popup.rect[3] - 1.0,
+            "the last row must overflow the bounded scroller: {:?} in {:?}",
+            overflow.rect,
+            popup.rect
+        );
+    }
+
+    #[test]
+    fn arrow_navigation_past_row_six_reveals_the_selected_row() {
+        use crate::query::MAX_COMPLETIONS;
+        use rune::KeyEvent;
+
+        let mut runtime =
+            query_console_runtime(completion_host(MAX_COMPLETIONS), (900.0, 620.0), false);
+        let popup = mounted_element(&runtime, COMPLETION_LIST_KEY);
+        let offscreen = mounted_element(&runtime, &completion_row_key(20));
+        assert!(
+            offscreen.rect[1] >= popup.rect[1] + popup.rect[3] - 1.0,
+            "row 20 starts below the popup viewport"
+        );
+
+        runtime.update(|host, tx| {
+            for _ in 0..20 {
+                assert!(handle_editor_key(host, &KeyEvent::from(Key::Down), tx));
+            }
+            assert_eq!(host.model.completion.selected_index, 20);
+        });
+        runtime.frame(0.0);
+
+        let popup = mounted_element(&runtime, COMPLETION_LIST_KEY);
+        let selected = mounted_element(&runtime, &completion_row_key(20));
+        assert!(
+            selected.scrolled[1] > 0.0,
+            "down-arrow navigation must scroll the popup: {:?}",
+            selected.scrolled
+        );
+        assert!(
+            selected.rect[1] >= popup.rect[1] - 1.0
+                && selected.rect[1] + selected.rect[3] <= popup.rect[1] + popup.rect[3] + 1.0,
+            "row 20 must be revealed: {:?} in {:?}",
+            selected.rect,
+            popup.rect
+        );
+
+        runtime.update(|host, tx| {
+            for _ in 0..13 {
+                assert!(handle_editor_key(host, &KeyEvent::from(Key::Up), tx));
+            }
+            assert_eq!(host.model.completion.selected_index, 7);
+        });
+        runtime.frame(0.0);
+
+        let popup = mounted_element(&runtime, COMPLETION_LIST_KEY);
+        let selected = mounted_element(&runtime, &completion_row_key(7));
+        assert!(
+            selected.rect[1] >= popup.rect[1] - 1.0
+                && selected.rect[1] + selected.rect[3] <= popup.rect[1] + popup.rect[3] + 1.0,
+            "up-arrow navigation past row six must reveal row 7: {:?} in {:?}",
+            selected.rect,
+            popup.rect
+        );
+        assert!(
+            selected.scrolled[1] < 20.0 * 24.0,
+            "moving back up must scroll the popup back toward the top: {:?}",
+            selected.scrolled
+        );
     }
 }

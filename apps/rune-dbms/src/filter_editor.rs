@@ -298,6 +298,24 @@ impl FilterEditorModel {
         }
     }
 
+    /// Move focus to the selected row's value field after a page install. The
+    /// caller gates this so an open modal or another focused text surface keeps
+    /// its own keyboard. Returns false when there is no row to focus.
+    pub fn focus_selected_row(&mut self) -> bool {
+        let Some(id) = self.selected_row else {
+            return false;
+        };
+        let Some(row) = self.rows.iter_mut().find(|row| row.id == id) else {
+            return false;
+        };
+        let edit = &mut row.value_edit;
+        let end = edit.text.len();
+        edit.focused = true;
+        edit.anchor = end;
+        edit.focus = end;
+        true
+    }
+
     pub fn install_applied(&mut self, columns: &[TableColumnRecord], filters: &[TableFilterInput]) {
         self.applied = filters.to_vec();
         let rebuilt = filters

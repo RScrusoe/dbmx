@@ -15,9 +15,9 @@ use std::sync::Arc;
 
 const MAX_COUNT_CACHE: usize = 64;
 const MAX_ID_LEN: usize = 256;
-const PENDING_TEXT: &str = "Counting…";
-const EXACT_HELP: &str =
-    "Count exact — measure the exact rows these filters match. Large tables may take a few seconds.";
+const PENDING_TEXT: &str = "of …";
+pub(crate) const EXACT_HELP: &str =
+    "Measure the exact rows these filters match. Large tables may take a few seconds.";
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct CountContext {
@@ -142,7 +142,7 @@ impl RowCountState {
             // An estimate of zero contradicts a loaded page; report no total
             // rather than a confidently wrong "of ~0".
             Self::Available(CountValue { value: 0, .. }) => None,
-            Self::Available(count) => Some(format!("of ≈{}", exact(count.value))),
+            Self::Available(count) => Some(format!("of ~{}", abbreviated(count.value))),
         }
     }
 
@@ -155,7 +155,7 @@ impl RowCountState {
                 exact(count.value)
             )),
             Self::Available(count) => Some(format!(
-                "About {} rows match the current filters (server estimate). Use Count exact to measure the matching set.",
+                "Approximately {} rows match the current filters. This is the server's estimate: use Get exact count to measure the matching set.",
                 abbreviated(count.value)
             )),
         }
@@ -179,7 +179,7 @@ fn grouped(value: u64) -> String {
     result
 }
 
-fn abbreviated(value: u64) -> String {
+pub(crate) fn abbreviated(value: u64) -> String {
     for (threshold, suffix) in [(1_000_000_000u64, "B"), (1_000_000, "M"), (1_000, "K")] {
         if value >= threshold {
             let scaled = value as f64 / threshold as f64;
@@ -612,7 +612,7 @@ pub fn control<H: Host>(host: &H, kit: &Kit) -> El {
         } else if state.offers_recount() {
             "Recount"
         } else {
-            "Count exact"
+            "Get exact count"
         };
         let button = Button::new(label)
             .variant(ButtonVariant::Ghost)
@@ -932,11 +932,11 @@ mod tests {
     #[test]
     fn labels_mark_estimates_and_never_claim_a_zero_total() {
         for (value, label) in [
-            (999, "of ≈999"),
-            (1_200, "of ≈1,200"),
-            (45_000, "of ≈45,000"),
-            (1_234_567, "of ≈1,234,567"),
-            (3_400_000_000, "of ≈3,400,000,000"),
+            (999, "of ~999"),
+            (1_200, "of ~1.2K"),
+            (45_000, "of ~45K"),
+            (1_234_567, "of ~1.2M"),
+            (3_400_000_000, "of ~3.4B"),
         ] {
             assert_eq!(
                 RowCountState::Available(CountValue {
@@ -958,16 +958,46 @@ mod tests {
         );
         assert_eq!(
             RowCountState::Pending.footer_text().as_deref(),
-            Some("Counting…")
+            Some("of …")
         );
         assert_eq!(RowCountState::Unavailable.footer_text(), None);
-        assert!(RowCountState::Available(CountValue {
-            value: 5_000_000,
-            is_exact: false
-        })
-        .help_text()
-        .unwrap()
-        .contains("estimate"));
+    }
+
+    #[test]
+    fn footer_and_help_text_match_the_swift_wording_exactly() {
+        let estimate = RowCountState::Available(CountValue {
+            value: 1_200,
+            is_exact: false,
+        });
+        assert_eq!(estimate.footer_text().as_deref(), Some("of ~1.2K"));
+        assert_eq!(
+            estimate.help_text().as_deref(),
+            Some("Approximately 1.2K rows match the current filters. This is the server's estimate: use Get exact count to measure the matching set.")
+        );
+
+        assert_eq!(
+            RowCountState::Pending.footer_text().as_deref(),
+            Some("of …")
+        );
+        assert_eq!(
+            RowCountState::Pending.help_text().as_deref(),
+            Some("Counting the rows these filters match…")
+        );
+
+        let exact = RowCountState::Available(CountValue {
+            value: 1_240,
+            is_exact: true,
+        });
+        assert_eq!(exact.footer_text().as_deref(), Some("of 1,240"));
+        assert_eq!(
+            exact.help_text().as_deref(),
+            Some("1,240 rows match the current filters.")
+        );
+
+        assert_eq!(
+            EXACT_HELP,
+            "Measure the exact rows these filters match. Large tables may take a few seconds."
+        );
     }
 
     #[test]
@@ -1021,7 +1051,7 @@ mod tests {
         assert!(runtime
             .elements()
             .iter()
-            .any(|element| element.text.as_deref() == Some("Count exact")));
+            .any(|element| element.text.as_deref() == Some("Get exact count")));
         assert_eq!(runtime.state.exact_calls, 0);
         click(&mut runtime, "status-footer-exact-count");
         assert_eq!(runtime.state.exact_calls, 1);

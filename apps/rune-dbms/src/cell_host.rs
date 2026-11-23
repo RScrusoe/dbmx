@@ -2,6 +2,7 @@
 use crate::*;
 use cell_editor::*;
 use cell_editor_view::*;
+use my_dbms_ffi::GuardedCellWriteOutcome;
 impl CellEditorHost for State {
     fn cell_editor(&self) -> &CellEditorModel {
         self.cell_editor.as_ref().expect("mounted editor")
@@ -105,16 +106,34 @@ fn dispatch_guarded(s: &mut State, overwrite: bool) {
             .map_err(map_guarded_write_error);
         handle.update(move |s, _| {
             if s.cell_editor_session == session && s.cell_editor.is_some() {
-                guarded_update_completed(s, outcome);
-                if s.cell_editor.as_ref().is_some_and(|m| m.closed) {
-                    s.cell_editor = None;
-                    if let Some(table) = s.table.clone() {
-                        choose_table(s, table, true);
-                    }
-                }
+                finish_guarded_update(s, outcome);
             }
         });
     });
+}
+
+/// Accept the write result and promote its success copy into the one-shot
+/// footer status. The following page install consumes that status, so the
+/// confirmation survives exactly one refresh and never goes stale.
+fn finish_guarded_update(
+    s: &mut State,
+    outcome: Result<GuardedCellWriteOutcome, GuardedWriteError>,
+) {
+    guarded_update_completed(s, outcome);
+    let success_status = s
+        .cell_editor
+        .as_ref()
+        .filter(|model| model.closed)
+        .map(|model| model.message.clone());
+    if success_status.is_none() {
+        return;
+    }
+    s.cell_editor = None;
+    s.pending_refresh_status = success_status;
+    let Some(table) = s.table.clone() else {
+        return;
+    };
+    choose_table(s, table, true);
 }
 
 pub(crate) fn open(s: &mut State, row: usize, column: usize) {
@@ -222,6 +241,7 @@ fn queue_open_copy(session: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use my_dbms_ffi::GuardedCellWriteOutcome;
 
     fn model(truncated: bool, read_only: bool) -> CellEditorModel {
         let mut state = State::default();
@@ -300,6 +320,35 @@ mod tests {
             .unwrap()
             .timestamp_preview
             .is_none());
+    }
+
+    #[test]
+    fn successful_guarded_update_sets_one_shot_footer_status() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state, 0, 1);
+        // No table means no refresh to consume the status; check promotion alone.
+        state.table = None;
+
+        finish_guarded_update(&mut state, Ok(GuardedCellWriteOutcome::Written));
+
+        assert!(state.cell_editor.is_none());
+        assert_eq!(
+            state.pending_refresh_status.as_deref(),
+            Some("Updated event.")
+        );
+    }
+
+    #[test]
+    fn unsuccessful_guarded_update_leaves_the_footer_status_alone() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state, 0, 1);
+
+        finish_guarded_update(&mut state, Ok(GuardedCellWriteOutcome::GuardUnsupported));
+
+        assert!(state.cell_editor.is_some());
+        assert_eq!(state.pending_refresh_status, None);
     }
 
     #[test]

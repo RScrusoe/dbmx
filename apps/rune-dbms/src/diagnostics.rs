@@ -12,6 +12,57 @@ use std::sync::Arc;
 pub const EVENT_LIMIT: usize = 2_000;
 pub const TEXT_LIMIT: usize = 64 * 1024;
 
+/// Fixed, stable operation-kind labels, mirroring Swift's
+/// `DiagnosticsOperationKind.allCases` display names. The filter is bounded to
+/// this set instead of drifting with whichever operations happen to be seen.
+pub const OPERATION_KIND_LABELS: [&str; 10] = [
+    "Connection",
+    "Catalog",
+    "Schema",
+    "Browse",
+    "Query",
+    "Edit",
+    "Export",
+    "Autocomplete",
+    "Cache",
+    "Other",
+];
+
+/// Map a raw engine operation label onto one of the fixed operation kinds.
+/// Mirrors Swift's `DiagnosticsOperationKind.classifyEngineLabel`: cache
+/// signals are checked first so cache labels are not misread as browse or
+/// catalog work, and the remaining probes keep the same priority order.
+pub fn classify_operation(raw: &str) -> &'static str {
+    let value = raw.to_lowercase();
+    if value.contains("cache") {
+        "Cache"
+    } else if value.contains("connection") || value.contains("pool") {
+        "Connection"
+    } else if value.contains("catalog")
+        || value.contains("database")
+        || (value.contains("table") && value.contains("list"))
+    {
+        "Catalog"
+    } else if value.contains("describe")
+        || value.contains("schema")
+        || value.contains("create table")
+    {
+        "Schema"
+    } else if value.contains("browse") || value.contains("page") {
+        "Browse"
+    } else if value.contains("update") || value.contains("edit") {
+        "Edit"
+    } else if value.contains("export") {
+        "Export"
+    } else if value.contains("complete") {
+        "Autocomplete"
+    } else if value.contains("query") || value.contains("select") || value.contains("execute") {
+        "Query"
+    } else {
+        "Other"
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CaptureState {
     #[default]
@@ -110,8 +161,13 @@ impl Event {
     /// lowercase form. `cache` supplies precomputed lowercase search keys when
     /// the event came through the importer; otherwise keys are derived here.
     fn matches_prepared(&self, f: &Filter, q: &str, q_lower: &str, cache: Option<&Cached>) -> bool {
-        if f.operation.as_ref().is_some_and(|x| x != &self.operation) {
-            return false;
+        if let Some(op) = &f.operation {
+            // A pill may name a raw engine label or one of the fixed operation
+            // kinds. Both select the same event set, so neither form of the
+            // filter can silently show an empty timeline.
+            if op != &self.operation && op != classify_operation(&self.operation) {
+                return false;
+            }
         }
         if f.failures_only && self.outcome == "Success" {
             return false;
@@ -170,6 +226,42 @@ pub(crate) fn context_text(e: &Event) -> String {
     }
 }
 
+/// Outcomes card detail. The cancelled segment is omitted while the count is
+/// zero so traces captured by an engine without cancellation telemetry keep
+/// their established wording.
+pub fn outcomes_detail(x: &Metrics) -> String {
+    if x.cancellations == 0 {
+        format!("{} failed · {} timed out", x.errors, x.timeouts)
+    } else {
+        format!(
+            "{} failed · {} timed out · {} cancelled",
+            x.errors, x.timeouts, x.cancellations
+        )
+    }
+}
+
+/// Cache card detail. Byte totals are shown only when the engine supplied
+/// them; otherwise the eviction count stands alone as before.
+pub fn cache_detail(x: &Metrics) -> String {
+    match x.cache_bytes {
+        Some(bytes) => format!("{} · {} evictions", bytes_text(bytes), x.cache_evictions),
+        None => format!("{} evictions", x.cache_evictions),
+    }
+}
+
+/// Per-event cache eviction count. The generated record carries a cache state
+/// but no per-event eviction counter, so an eviction signal contributes one,
+/// matching Swift's boundary mapping.
+pub fn event_cache_evictions(e: &Event) -> u64 {
+    u64::from(e.cache.as_deref() == Some("Eviction"))
+}
+
+/// Per-event cache byte total. The generated record has no such field, so the
+/// value is unavailable; the detail row is rendered only when one is present.
+pub fn event_cache_bytes(_e: &Event) -> Option<u64> {
+    None
+}
+
 #[allow(dead_code)] // consumed by the view wiring in a later round
 fn opt_duration_us(v: Option<u64>) -> String {
     v.map(duration_text).unwrap_or_else(|| "—".into())
@@ -196,15 +288,23 @@ pub fn format_event_time(timestamp_ms: u64) -> String {
         .unwrap_or_else(|| format!("{timestamp_ms} ms since epoch"))
 }
 
-#[allow(dead_code)] // consumed by the lazy AI prompt helper
-fn cache_explorer_text(e: &Event) -> String {
-    format!(
-        "Cache state: {} · Explorer pool reused: {}",
-        e.cache.as_deref().unwrap_or("Not applicable"),
+/// Cache and explorer-pool summary shared by the detail pane and the AI prompt.
+pub fn cache_explorer_text(e: &Event) -> String {
+    let mut parts = vec![format!(
+        "Cache state: {}",
+        e.cache.as_deref().unwrap_or("Not applicable")
+    )];
+    if let Some(bytes) = event_cache_bytes(e) {
+        parts.push(format!("Cache bytes: {}", bytes_text(bytes)));
+    }
+    parts.push(format!("Cache evictions: {}", event_cache_evictions(e)));
+    parts.push(format!(
+        "Explorer pool reused: {}",
         e.explorer_reused
             .map(|v| if v { "yes" } else { "no" })
             .unwrap_or("unavailable")
-    )
+    ));
+    parts.join(" · ")
 }
 
 #[allow(dead_code)] // consumed by the lazy AI prompt helper
@@ -301,6 +401,7 @@ pub struct Metrics {
     pub successes: u64,
     pub errors: u64,
     pub timeouts: u64,
+    pub cancellations: u64,
     pub p50_us: Option<u64>,
     pub p95_us: Option<u64>,
     pub max_us: Option<u64>,
@@ -309,6 +410,10 @@ pub struct Metrics {
     pub bytes: Option<u64>,
     pub cache_hits: u64,
     pub cache_misses: u64,
+    /// Sum of event-level cache byte totals, `None` when the engine reports no
+    /// such value. The engine currently exposes retained trace bytes instead,
+    /// which is a different population and is not presented as cache bytes.
+    pub cache_bytes: Option<u64>,
     pub cache_evictions: u64,
     pub explorer_reused: u64,
     pub explorer_new: u64,
@@ -507,7 +612,7 @@ impl Model {
             },
             MetricCard {
                 value: format!("{} successes", x.successes),
-                sub: format!("{} failed · {} timed out", x.errors, x.timeouts),
+                sub: outcomes_detail(x),
             },
             MetricCard {
                 value: if x.operation_counts.is_empty() {
@@ -533,7 +638,7 @@ impl Model {
             },
             MetricCard {
                 value: format!("{} hits · {} misses", x.cache_hits, x.cache_misses),
-                sub: format!("{} evictions", x.cache_evictions),
+                sub: cache_detail(x),
             },
             MetricCard {
                 value: if x.explorer_reused + x.explorer_new == 0 {
@@ -703,6 +808,14 @@ impl Model {
         self.metrics.successes = x.success_count;
         self.metrics.errors = x.error_count;
         self.metrics.timeouts = x.timeout_count;
+        // The generated aggregate has no cancellation counter (Swift's bridge
+        // reports zero for the same reason). Derive it from retained outcomes
+        // so a future Cancelled outcome is reflected rather than dropped.
+        self.metrics.cancellations = self
+            .events
+            .iter()
+            .filter(|e| e.outcome == "Cancelled")
+            .count() as u64;
         self.metrics.p50_us = x.p50_duration_us;
         self.metrics.p95_us = x.p95_duration_us;
         self.metrics.max_us = x.maximum_duration_us;
@@ -711,6 +824,9 @@ impl Model {
         self.metrics.bytes = x.bytes_returned;
         self.metrics.cache_hits = x.cache_hits;
         self.metrics.cache_misses = x.cache_misses;
+        // DiagnosticsEventRecord carries a cache state but no per-event cache
+        // byte total, so no honest value can be imported yet.
+        self.metrics.cache_bytes = None;
         self.metrics.cache_evictions = x.cache_evictions;
         self.metrics.explorer_reused = x.explorer_reused_count;
         self.metrics.explorer_new = x.explorer_new_count;
@@ -1742,6 +1858,64 @@ mod tests {
             cache: None,
             explorer_reused: None,
         }
+    }
+
+    #[test]
+    fn operation_classification_matches_the_fixed_kind_set() {
+        assert_eq!(classify_operation("table_page_cache hit"), "Cache");
+        assert_eq!(classify_operation("explorer_pool_acquire"), "Connection");
+        assert_eq!(classify_operation("list databases"), "Catalog");
+        assert_eq!(classify_operation("describe table"), "Schema");
+        assert_eq!(classify_operation("fetch table page"), "Browse");
+        assert_eq!(classify_operation("update table cell"), "Edit");
+        assert_eq!(classify_operation("export rows"), "Export");
+        assert_eq!(classify_operation("autocomplete names"), "Autocomplete");
+        assert_eq!(classify_operation("run query"), "Query");
+        assert_eq!(classify_operation("op-14"), "Other");
+        assert_eq!(OPERATION_KIND_LABELS.len(), 10);
+    }
+
+    #[test]
+    fn fixed_kind_filter_preserves_raw_label_matching() {
+        let mut m = Model::default();
+        m.events = vec![
+            simple_event(1, "run query"),
+            simple_event(2, "fetch table page"),
+            simple_event(3, "table_page_cache hit"),
+        ];
+        let ids = |m: &Model| m.filtered().iter().map(|e| e.id).collect::<Vec<_>>();
+        m.filter.operation = Some("Query".into());
+        assert_eq!(ids(&m), vec![1]);
+        m.filter.operation = Some("run query".into());
+        assert_eq!(ids(&m), vec![1]);
+        m.filter.operation = Some("Browse".into());
+        assert_eq!(ids(&m), vec![2]);
+        m.filter.operation = Some("Cache".into());
+        assert_eq!(ids(&m), vec![3]);
+        m.filter.operation = Some("missing".into());
+        assert!(ids(&m).is_empty());
+    }
+
+    #[test]
+    fn outcome_and_cache_details_include_new_segments() {
+        let x = Metrics {
+            errors: 2,
+            timeouts: 1,
+            cache_hits: 4,
+            cache_misses: 5,
+            cache_evictions: 6,
+            ..Default::default()
+        };
+        assert_eq!(outcomes_detail(&x), "2 failed · 1 timed out");
+        assert_eq!(cache_detail(&x), "6 evictions");
+
+        let x = Metrics {
+            cancellations: 3,
+            cache_bytes: Some(864),
+            ..x
+        };
+        assert_eq!(outcomes_detail(&x), "2 failed · 1 timed out · 3 cancelled");
+        assert_eq!(cache_detail(&x), "864 bytes · 6 evictions");
     }
 
     #[test]

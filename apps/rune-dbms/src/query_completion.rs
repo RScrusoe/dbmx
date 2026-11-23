@@ -15,7 +15,14 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 pub const DEBOUNCE_SECONDS: f64 = 0.120;
-const POPUP_ROWS: usize = 6;
+/// Key of the bounded, scrolling popup mounted by `query_view`. `Tx` reveal
+/// requests name this scope so rows with identical keys elsewhere cannot be
+/// scrolled by completion navigation.
+pub const COMPLETION_LIST_KEY: &str = "query-completion-popup";
+
+pub fn completion_row_key(index: usize) -> String {
+    format!("query-completion-{index}")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletionSnapshot {
@@ -323,7 +330,7 @@ pub fn accept_selected<H: CompletionHost>(host: &mut H) {
 /// only when the popup consumes the event, preserving ordinary arrows/Return.
 /// While an IME composition is active, all keys belong to the input method's
 /// candidate picker, so the popup yields them to the editor instead.
-pub fn handle_key<H: CompletionHost>(host: &mut H, event: &KeyEvent) -> bool {
+pub fn handle_key<H: CompletionHost>(host: &mut H, event: &KeyEvent, tx: &mut Tx) -> bool {
     if host.query_model().editor.preedit.is_some() {
         return false;
     }
@@ -350,6 +357,10 @@ pub fn handle_key<H: CompletionHost>(host: &mut H, event: &KeyEvent) -> bool {
                 if let Some(index) = next {
                     state.selected_index = index;
                     state.explicit_selection = true;
+                    // Swift's `scrollRowToVisible` runs on every selection
+                    // move. Rune's reveal is a no-op for an already visible
+                    // row, so requesting it here keeps the same behavior.
+                    tx.scroll_into_view_in(COMPLETION_LIST_KEY, completion_row_key(index));
                     true
                 } else {
                     false
@@ -394,8 +405,10 @@ pub fn insert_completion(editor: &mut TextEdit, label: &str) {
     editor.insert(label);
 }
 
+/// Every mounted suggestion is keyboard-reachable. The model bounds the list
+/// to `MAX_COMPLETIONS`; the popup scrolls to reveal the selected row.
 pub fn visible_rows(state: &CompletionState) -> usize {
-    state.items.len().min(POPUP_ROWS)
+    state.items.len()
 }
 
 pub fn run_worker(
@@ -649,29 +662,57 @@ mod tests {
         host.model.editor = TextEdit::new("SELECT us");
         host.model.completion.items = vec![suggestion("users"), suggestion("usage")];
         host.model.completion.visible = true;
-        assert!(!handle_key(&mut host, &KeyEvent::from(Key::Enter)));
-        assert!(handle_key(&mut host, &KeyEvent::from(Key::Down)));
+        assert!(!handle_key(
+            &mut host,
+            &KeyEvent::from(Key::Enter),
+            &mut Tx::default(),
+        ));
+        assert!(handle_key(
+            &mut host,
+            &KeyEvent::from(Key::Down),
+            &mut Tx::default(),
+        ));
         assert!(host.model.completion.explicit_selection);
-        assert!(handle_key(&mut host, &KeyEvent::from(Key::Enter)));
+        assert!(handle_key(
+            &mut host,
+            &KeyEvent::from(Key::Enter),
+            &mut Tx::default(),
+        ));
         assert_eq!(host.model.editor.text, "SELECT usage");
         assert!(!host.model.completion.visible);
 
         host.model.editor = TextEdit::new("SELECT us");
         host.model.completion.items = vec![suggestion("users")];
         host.model.completion.visible = true;
-        assert!(handle_key(&mut host, &KeyEvent::from(Key::Tab)));
+        assert!(handle_key(
+            &mut host,
+            &KeyEvent::from(Key::Tab),
+            &mut Tx::default(),
+        ));
         assert_eq!(host.model.editor.text, "SELECT users");
 
         host.model.editor = TextEdit::new("SELECT us");
         host.model.completion.items = vec![suggestion("users")];
         host.model.completion.visible = true;
-        assert!(!handle_key(&mut host, &KeyEvent::from(Key::Up)));
-        assert!(!handle_key(&mut host, &KeyEvent::from(Key::Right)));
+        assert!(!handle_key(
+            &mut host,
+            &KeyEvent::from(Key::Up),
+            &mut Tx::default(),
+        ));
+        assert!(!handle_key(
+            &mut host,
+            &KeyEvent::from(Key::Right),
+            &mut Tx::default(),
+        ));
         assert!(!host.model.completion.visible);
 
         host.model.completion.items = vec![suggestion("users")];
         host.model.completion.visible = true;
-        assert!(handle_key(&mut host, &KeyEvent::from(Key::Escape)));
+        assert!(handle_key(
+            &mut host,
+            &KeyEvent::from(Key::Escape),
+            &mut Tx::default(),
+        ));
         assert!(!host.model.completion.visible);
     }
 
@@ -685,7 +726,11 @@ mod tests {
         host.model.completion.explicit_selection = true;
 
         for key in [Key::Up, Key::Down, Key::Enter, Key::Tab] {
-            assert!(!handle_key(&mut host, &KeyEvent::from(key)));
+            assert!(!handle_key(
+                &mut host,
+                &KeyEvent::from(key),
+                &mut Tx::default(),
+            ));
         }
         assert_eq!(host.model.editor.text, "SELECT us");
         assert!(host.model.completion.visible);
@@ -693,7 +738,11 @@ mod tests {
         assert!(host.model.completion.explicit_selection);
 
         host.model.editor.preedit = None;
-        assert!(handle_key(&mut host, &KeyEvent::from(Key::Down)));
+        assert!(handle_key(
+            &mut host,
+            &KeyEvent::from(Key::Down),
+            &mut Tx::default(),
+        ));
         assert_eq!(host.model.completion.selected_index, 1);
     }
 
@@ -718,25 +767,75 @@ mod tests {
     }
 
     #[test]
-    fn arrow_navigation_stays_inside_the_visible_completion_window() {
+    fn arrow_navigation_traverses_every_mounted_item_and_stops_at_the_edges() {
         let mut host = FakeHost::default();
         host.model.completion.items = (0..10).map(|i| suggestion(&format!("item{i}"))).collect();
         host.model.completion.visible = true;
-        assert_eq!(visible_rows(&host.model.completion), 6);
+        assert_eq!(visible_rows(&host.model.completion), 10);
 
-        for expected in 1..6 {
-            assert!(handle_key(&mut host, &KeyEvent::from(Key::Down)));
+        for expected in 1..10 {
+            assert!(handle_key(
+                &mut host,
+                &KeyEvent::from(Key::Down),
+                &mut Tx::default(),
+            ));
             assert_eq!(host.model.completion.selected_index, expected);
         }
-        assert!(!handle_key(&mut host, &KeyEvent::from(Key::Down)));
-        assert_eq!(host.model.completion.selected_index, 5);
+        assert!(!handle_key(
+            &mut host,
+            &KeyEvent::from(Key::Down),
+            &mut Tx::default(),
+        ));
+        assert_eq!(host.model.completion.selected_index, 9);
 
-        for expected in (0..5).rev() {
-            assert!(handle_key(&mut host, &KeyEvent::from(Key::Up)));
+        for expected in (0..9).rev() {
+            assert!(handle_key(
+                &mut host,
+                &KeyEvent::from(Key::Up),
+                &mut Tx::default(),
+            ));
             assert_eq!(host.model.completion.selected_index, expected);
         }
-        assert!(!handle_key(&mut host, &KeyEvent::from(Key::Up)));
+        assert!(!handle_key(
+            &mut host,
+            &KeyEvent::from(Key::Up),
+            &mut Tx::default(),
+        ));
         assert_eq!(host.model.completion.selected_index, 0);
+    }
+
+    #[test]
+    fn accepting_and_dismissing_still_work_after_navigating_past_row_six() {
+        let mut host = FakeHost::default();
+        host.model.editor = TextEdit::new("SELECT it");
+        host.model.completion.items = (0..MAX_COMPLETIONS)
+            .map(|index| suggestion(&format!("item{index}")))
+            .collect();
+        host.model.completion.visible = true;
+
+        for _ in 0..12 {
+            assert!(handle_key(
+                &mut host,
+                &KeyEvent::from(Key::Down),
+                &mut Tx::default(),
+            ));
+        }
+        assert_eq!(host.model.completion.selected_index, 12);
+        assert!(handle_key(
+            &mut host,
+            &KeyEvent::from(Key::Tab),
+            &mut Tx::default(),
+        ));
+        assert_eq!(host.model.editor.text, "SELECT item12");
+        assert!(!host.model.completion.visible);
+
+        host.model.completion.visible = true;
+        assert!(handle_key(
+            &mut host,
+            &KeyEvent::from(Key::Escape),
+            &mut Tx::default(),
+        ));
+        assert!(!host.model.completion.visible);
     }
 
     #[test]
@@ -752,7 +851,8 @@ mod tests {
                     ctrl: true,
                     ..Default::default()
                 },
-            }
+            },
+            &mut Tx::default()
         ));
         let now = 10.0;
         poll(&mut host, now, &mut Tx::default());

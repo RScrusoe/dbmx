@@ -523,7 +523,7 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
                 .build(k)
                 .key("database-chooser-reload"),
         );
-    let panel = col()
+    let mut panel = col()
         .key("database-chooser-dialog")
         .role("dialog")
         .label("Choose Database")
@@ -540,7 +540,18 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
         .border(1.0, k.c.border_muted)
         .shadow(18.0, 36.0, k.c.scrim.alpha(0.45))
         .child(header)
-        .child(search_row)
+        .child(search_row);
+    if !s.database_catalog_loading
+        && s.database_catalog_error.is_none()
+        && database_catalog_is_truncated(s)
+    {
+        panel = panel.child(catalog_truncation_notice(
+            "database-catalog-truncation-notice",
+            "Showing the supported first 5,000 databases. Filter to narrow the list.",
+            k,
+        ));
+    }
+    panel = panel
         .child(rows)
         .on_key(database_chooser_key)
         .modal(true, |s: &mut State| {
@@ -598,6 +609,41 @@ fn sidebar_divider(max_width: f32, kit: &rune_kit::Kit) -> El {
                 _ => {}
             }
         })
+}
+
+/// The engine bounds catalog reads to `MAX_LIST_RESULTS` (5,000). Until the FFI
+/// `has_more` flag is carried in `State`, a full-length catalog is the
+/// conservative signal that the visible list is a truncated prefix. Replace
+/// these two predicates with the corresponding `State` flags once wired.
+const CATALOG_TRUNCATION_THRESHOLD: usize = 5_000;
+
+fn table_catalog_is_truncated(s: &State) -> bool {
+    s.tables.len() >= CATALOG_TRUNCATION_THRESHOLD
+}
+
+fn database_catalog_is_truncated(s: &State) -> bool {
+    s.databases.len() >= CATALOG_TRUNCATION_THRESHOLD
+}
+
+/// Shared footnote/info panel for a capped catalog, mirroring Swift's
+/// `Label(..., systemImage: "magnifyingglass")` in secondary/footnote style.
+fn catalog_truncation_notice(key: &str, message: &str, k: &rune_kit::Kit) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .px(8.0)
+        .py(6.0)
+        .center_y()
+        .child(icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 12.0).color(k.c.text_muted))
+        .child(
+            text(message.to_owned())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .min_w(0.0),
+        )
 }
 
 /// Counts read as "1 table" / "0 tables" / "2 tables" everywhere the sidebar
@@ -783,7 +829,7 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
                 ),
         );
     }
-    col()
+    let mut sidebar = col()
         .h_full()
         .gap(8.0)
         .padding(10.0)
@@ -884,7 +930,15 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
                 .on_key(table_sidebar_navigation::on_search_key)
                 .build(k)
                 .key("table-search"),
-        )
+        );
+    if table_catalog_is_truncated(s) {
+        sidebar = sidebar.child(catalog_truncation_notice(
+            "table-catalog-truncation-notice",
+            "Showing the first 5,000 tables. Reload tables to check for catalog changes.",
+            k,
+        ));
+    }
+    sidebar
         .child(list.build(k).key("table-sidebar-list").grow(1.0).min_h(0.0))
         .child(
             Button::new("Settings")
@@ -2243,5 +2297,76 @@ mod table_sidebar_tests {
         );
         key(&mut runtime, Key::Enter);
         assert_eq!(runtime.state.table.as_deref(), Some("orders"));
+    }
+
+    #[test]
+    fn catalog_truncation_predicates_track_the_engine_cap() {
+        let full = vec!["n".to_owned(); CATALOG_TRUNCATION_THRESHOLD];
+        let mut state = State::default();
+        assert!(!table_catalog_is_truncated(&state));
+        assert!(!database_catalog_is_truncated(&state));
+        state.tables = full.clone();
+        assert!(table_catalog_is_truncated(&state));
+        state.databases = full;
+        assert!(database_catalog_is_truncated(&state));
+    }
+
+    #[test]
+    fn table_catalog_truncation_notice_appears_only_for_a_full_catalog() {
+        let mut state = sidebar_state();
+        state.tables = (0..CATALOG_TRUNCATION_THRESHOLD)
+            .map(|index| format!("table_{index}"))
+            .collect();
+        state.table = Some("table_0".into());
+        let runtime = mounted(state);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| { element.key.as_deref() == Some("table-catalog-truncation-notice") }));
+        assert!(runtime.elements().iter().any(|element| {
+            element.text.as_deref()
+                == Some(
+                    "Showing the first 5,000 tables. Reload tables to check for catalog changes.",
+                )
+        }));
+
+        let mut small = sidebar_state();
+        small.tables = vec!["table_0".into(), "table_1".into()];
+        small.table = Some("table_0".into());
+        let small_runtime = mounted(small);
+        assert!(!small_runtime
+            .elements()
+            .iter()
+            .any(|element| { element.key.as_deref() == Some("table-catalog-truncation-notice") }));
+    }
+
+    #[test]
+    fn database_catalog_truncation_notice_appears_only_for_a_full_catalog() {
+        let mut state = State::default();
+        state.profile = Some("p".into());
+        state.databases = (0..CATALOG_TRUNCATION_THRESHOLD)
+            .map(|index| format!("database_{index}"))
+            .collect();
+        state.database_select_open = true;
+        let mut runtime = Runtime::new(state, crate::view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("database-catalog-truncation-notice")
+        }));
+        assert!(runtime.elements().iter().any(|element| {
+            element.text.as_deref()
+                == Some("Showing the supported first 5,000 databases. Filter to narrow the list.")
+        }));
+
+        let mut small = State::default();
+        small.profile = Some("p".into());
+        small.databases = vec!["database_0".into(), "database_1".into()];
+        small.database_select_open = true;
+        let mut small_runtime =
+            Runtime::new(small, crate::view, (900.0, 620.0), Env::new(true, 1.0));
+        small_runtime.frame(0.0);
+        assert!(!small_runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("database-catalog-truncation-notice")
+        }));
     }
 }
