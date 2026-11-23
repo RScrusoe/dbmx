@@ -128,6 +128,12 @@ impl RowCountState {
         )
     }
 
+    /// Once an exact count is shown the action becomes a bounded recount rather
+    /// than disappearing, so the user can re-measure without a refresh.
+    pub fn offers_recount(self) -> bool {
+        matches!(self, Self::Available(CountValue { is_exact: true, .. }))
+    }
+
     pub fn footer_text(self) -> Option<String> {
         match self {
             Self::Unavailable => None,
@@ -371,7 +377,7 @@ impl HostState {
     }
 
     pub fn exact_request(&mut self) -> Option<WorkerRequest> {
-        if !self.state.offers_exact_count() || self.exact_loading {
+        if !(self.state.offers_exact_count() || self.state.offers_recount()) || self.exact_loading {
             return None;
         }
         let context = self.context.clone()?;
@@ -387,6 +393,29 @@ impl HostState {
         }
         self.exact_loading = false;
         self.operation_generation = self.operation_generation.wrapping_add(1);
+    }
+
+    /// Explicit refresh/filter-apply hook. Drops a displayed exact count and
+    /// fences any in-flight one so the cached estimate becomes visible again and
+    /// the exact action is offered for the new data. Context, filters, and the
+    /// bounded estimate cache are preserved so no page state is lost.
+    pub fn invalidate_exact(&mut self) {
+        if let Some(flag) = self.exact_cancel.take() {
+            flag.store(true, Ordering::Release);
+            self.operation_generation = self.operation_generation.wrapping_add(1);
+        }
+        self.exact_loading = false;
+        if matches!(
+            self.state,
+            RowCountState::Available(CountValue { is_exact: true, .. })
+        ) {
+            self.state = self
+                .key
+                .as_ref()
+                .and_then(|key| self.cache.get(key).copied())
+                .map(RowCountState::Available)
+                .unwrap_or(RowCountState::Unavailable);
+        }
     }
 
     pub fn invalidate(&mut self) {
@@ -559,8 +588,9 @@ pub trait Host: 'static {
 }
 
 /// Compact footer segment mirroring Swift: count text carries its full help
-/// description, and an exact action appears only while an estimate is shown.
-/// Kept for the mounted contract test; the app now renders `status_bar::view`.
+/// description, and a bounded exact/recount action stays available after a
+/// measurement. Kept for the mounted contract test; the app now renders
+/// `status_bar::view`.
 #[allow(dead_code)]
 pub fn control<H: Host>(host: &H, kit: &Kit) -> El {
     let state = host.row_count_host().state();
@@ -575,20 +605,23 @@ pub fn control<H: Host>(host: &H, kit: &Kit) -> El {
         }
         content = content.child(count);
     }
-    if state.offers_exact_count() {
+    if state.offers_exact_count() || state.offers_recount() {
         let loading = host.row_count_host().is_resolving_exact_count();
-        let button = Button::new(if loading {
+        let label = if loading {
             "Counting…"
+        } else if state.offers_recount() {
+            "Recount"
         } else {
             "Count exact"
-        })
-        .variant(ButtonVariant::Ghost)
-        .control_size(rune_kit::ControlSize::Mini)
-        .help(EXACT_HELP)
-        .disabled(loading)
-        .on_press_tx(|host: &mut H, tx| host.request_exact_row_count(tx))
-        .build(kit)
-        .key("status-footer-exact-count");
+        };
+        let button = Button::new(label)
+            .variant(ButtonVariant::Ghost)
+            .control_size(rune_kit::ControlSize::Mini)
+            .help(EXACT_HELP)
+            .disabled(loading)
+            .on_press_tx(|host: &mut H, tx| host.request_exact_row_count(tx))
+            .build(kit)
+            .key("status-footer-exact-count");
         content = content.child(button);
     }
     content
@@ -999,6 +1032,12 @@ mod tests {
                 is_exact: true,
             })
         );
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.text.as_deref() == Some("Recount")));
+        click(&mut runtime, "status-footer-exact-count");
+        assert_eq!(runtime.state.exact_calls, 2);
     }
 
     #[test]
@@ -1023,6 +1062,120 @@ mod tests {
             Some("tab-b")
         );
         assert_eq!(host.state(), RowCountState::Unavailable);
+    }
+
+    #[test]
+    fn completed_exact_count_can_be_requested_again_with_a_new_token() {
+        let mut host = HostState::default();
+        let estimate = host
+            .set_context(Some(context("tab", "events")), vec![])
+            .unwrap();
+        let key = estimate.key.clone();
+        host.complete(
+            estimate.token,
+            &key,
+            CountAction::Estimate,
+            Ok(CountValue {
+                value: 1_200,
+                is_exact: false,
+            }),
+        );
+        let first = host
+            .exact_request()
+            .expect("estimate offers an exact count");
+        let first_token = first.token;
+        assert!(host.complete_worker(first.completion(Ok(CountValue {
+            value: 1_100,
+            is_exact: true,
+        }))));
+        assert!(host.state().offers_recount());
+
+        let second = host
+            .exact_request()
+            .expect("a completed exact count can be re-measured");
+        assert!(second.token != first_token);
+        assert!(host.is_resolving_exact_count());
+        assert!(host.complete_worker(second.completion(Ok(CountValue {
+            value: 999,
+            is_exact: true,
+        }))));
+        assert_eq!(
+            host.state(),
+            RowCountState::Available(CountValue {
+                value: 999,
+                is_exact: true,
+            })
+        );
+        assert!(!host.is_resolving_exact_count());
+    }
+
+    #[test]
+    fn invalidate_exact_drops_the_result_and_restores_the_estimate() {
+        let mut host = HostState::default();
+        let estimate = host
+            .set_context(Some(context("tab", "events")), vec![])
+            .unwrap();
+        let key = estimate.key.clone();
+        host.complete(
+            estimate.token,
+            &key,
+            CountAction::Estimate,
+            Ok(CountValue {
+                value: 1_200,
+                is_exact: false,
+            }),
+        );
+        let exact = host.exact_request().unwrap();
+        host.complete_worker(exact.completion(Ok(CountValue {
+            value: 1_100,
+            is_exact: true,
+        })));
+        assert!(host.state().offers_recount());
+
+        host.invalidate_exact();
+        assert_eq!(
+            host.state(),
+            RowCountState::Available(CountValue {
+                value: 1_200,
+                is_exact: false,
+            })
+        );
+        assert!(host.state().offers_exact_count());
+        assert!(host.exact_request().is_some());
+    }
+
+    #[test]
+    fn invalidate_exact_fences_an_inflight_exact_worker() {
+        let mut host = HostState::default();
+        let estimate = host
+            .set_context(Some(context("tab", "events")), vec![])
+            .unwrap();
+        let key = estimate.key.clone();
+        host.complete(
+            estimate.token,
+            &key,
+            CountAction::Estimate,
+            Ok(CountValue {
+                value: 1_200,
+                is_exact: false,
+            }),
+        );
+        let exact = host.exact_request().unwrap();
+        let flag = exact.cancelled.clone();
+
+        host.invalidate_exact();
+        assert!(flag.load(Ordering::Acquire));
+        assert!(!host.is_resolving_exact_count());
+        assert!(host.state().offers_exact_count());
+        assert!(!host.complete(
+            exact.token,
+            &key,
+            CountAction::Exact,
+            Ok(CountValue {
+                value: 1_100,
+                is_exact: true,
+            })
+        ));
     }
 
     #[test]

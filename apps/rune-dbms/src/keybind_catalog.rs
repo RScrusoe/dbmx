@@ -318,10 +318,10 @@ pub static CATALOG: &[Keybind] = &[
     },
     // Table browse
     Keybind {
-        action: "Refresh table",
+        action: "Apply filters",
         chords: &[Chord::cmd("r")],
         route: Route::TableBrowse,
-        detail: "Explicitly refetch the open table page.",
+        detail: "Validate and apply the filter draft, then refetch the first page (same as Apply filters). The Refresh page button remains the explicit unchanged-filters refetch.",
         source: "main.rs",
         probe: "is_command('r')",
     },
@@ -339,7 +339,7 @@ pub static CATALOG: &[Keybind] = &[
         route: Route::TableBrowse,
         detail: "Load the next page of the open table.",
         source: "main.rs",
-        probe: "Key::Right",
+        probe: "next_page(s);",
     },
     Keybind {
         action: "Previous page",
@@ -347,7 +347,15 @@ pub static CATALOG: &[Keybind] = &[
         route: Route::TableBrowse,
         detail: "Load the previous page of the open table.",
         source: "main.rs",
-        probe: "Key::Left",
+        probe: "previous_page(s);",
+    },
+    Keybind {
+        action: "Exact count",
+        chords: &[Chord::cmd_shift("e")],
+        route: Route::TableBrowse,
+        detail: "Measure the exact rows the active filters match, same as the count action in the status bar.",
+        source: "main.rs",
+        probe: "fn exact_count_chord",
     },
     Keybind {
         action: "Back / forward through table history",
@@ -626,7 +634,7 @@ mod tests {
             "Duplicate tab",
             "Close tab",
             "Toggle scratchpad",
-            "Refresh table",
+            "Apply filters",
             "Find in results",
             "Copy selected rows",
             "Run statement",
@@ -658,6 +666,34 @@ mod tests {
             .expect("Cmd+C query-grid copy must be in CATALOG");
         assert_eq!(copy.route, Route::SqlConsole);
         assert_eq!(copy.chords.first(), Some(&Chord::cmd("c")));
+    }
+
+    #[test]
+    fn browse_paging_and_exact_count_chords_are_catalogued_once() {
+        for (action, chord) in [
+            ("Apply filters", Chord::cmd("r")),
+            ("Next page", Chord::cmd("right")),
+            ("Previous page", Chord::cmd("left")),
+            ("Exact count", Chord::cmd_shift("e")),
+        ] {
+            let matches = all()
+                .iter()
+                .filter(|entry| entry.action == action && entry.chords.contains(&chord))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                matches.len(),
+                1,
+                "{action} {chord:?} must appear exactly once"
+            );
+            assert_eq!(matches[0].route, Route::TableBrowse);
+            assert!(
+                all()
+                    .iter()
+                    .filter(|entry| entry.chords.contains(&chord))
+                    .all(|entry| entry.action == action),
+                "{chord:?} is claimed by another action"
+            );
+        }
     }
 
     #[test]

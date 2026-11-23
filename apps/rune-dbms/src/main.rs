@@ -1142,6 +1142,17 @@ fn toast_focus_chord(event: &rune::KeyEvent) -> bool {
         && (event.is_command('\'') || matches!(&event.key, rune::Key::Command(c) if *c == '"'))
 }
 
+/// Cmd/Ctrl-Shift-E — request the exact filtered row count. The text form
+/// covers OS layouts that deliver a shifted letter as text instead of a command.
+fn exact_count_chord(event: &rune::KeyEvent) -> bool {
+    event.mods.cmd
+        && event.mods.shift
+        && !event.mods.alt
+        && !event.mods.ctrl
+        && (event.is_command('e')
+            || matches!(&event.key, rune::Key::Text(key) if key.eq_ignore_ascii_case("e")))
+}
+
 fn freshness_label_for(age: Duration) -> String {
     let secs = age.as_secs();
     if secs < FRESHNESS_JUST_NOW_SECS {
@@ -2350,6 +2361,26 @@ fn reset_row_detail_state(s: &mut State) {
     s.inspector_filter.replace_text(String::new());
 }
 
+/// The keyboard equivalent of the filter editor's Apply button. Keeping the
+/// validate / mark-applied / effect sequence here means Cmd+R and the button
+/// cannot drift into different filter or paging behaviour.
+fn apply_filter_draft(s: &mut State) {
+    use filter_editor::FilterEditorEffect;
+    use filter_editor_view::FilterEditorHost;
+
+    let columns = s.filter_columns();
+    let prepared = s
+        .filter_editor
+        .prepare(&columns, |col, val| s.convert_filter_value(col, val));
+    match prepared {
+        Ok(filters) => {
+            s.filter_editor.mark_applied(filters.clone());
+            s.filter_editor_effect(FilterEditorEffect::Apply(filters));
+        }
+        Err(error) => s.filter_editor.validation = Some(error),
+    }
+}
+
 fn choose_table(s: &mut State, name: String, refresh: bool) {
     s.auto_refresh_pending = None;
     s.table_sidebar_highlight = None;
@@ -2646,6 +2677,7 @@ fn request_table_page_inner(
         return;
     };
     clear_local_sort(s);
+    s.row_count.invalidate_exact();
     browse_refresh_host::reconcile_count_context(s);
     let generation = next_generation(&mut s.page_generation);
     let tab_id = s
@@ -3295,6 +3327,13 @@ fn select_page_size(s: &mut State, value: &str, _tx: &mut Tx) {
     }
 }
 
+fn first_page(s: &mut State) {
+    s.browse.offset = 0;
+    if s.table.is_some() {
+        request_table_page(s, false, None);
+    }
+}
+
 fn previous_page(s: &mut State) {
     s.browse.offset = s.browse.offset.saturating_sub(s.browse.page_size_value());
     if s.table.is_some() {
@@ -3550,8 +3589,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         && !modal_open
         && !typing_in_text_input
     {
-        let table = s.table.clone().unwrap_or_default();
-        choose_table(s, table, true);
+        apply_filter_draft(s);
         return true;
     }
     if event.is_command('f') && !typing_in_text_input && !modal_open {
@@ -3586,6 +3624,15 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         && ((event.mods.cmd && matches!(event.key, rune::Key::Left)) || event.is_command('←'))
     {
         previous_page(s);
+        return true;
+    }
+    if exact_count_chord(event)
+        && s.route == Route::Browse
+        && !modal_open
+        && !typing_in_text_input
+        && s.table.is_some()
+    {
+        status_bar::Host::request_exact_count(s, tx);
         return true;
     }
     for index in 1..=8usize {
@@ -4708,7 +4755,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         let page_refresh = IconButton::new(&rune_theme_opencode::icons::REFRESH)
             .variant(IconButtonVariant::Ghost)
             .label("Refresh page")
-            .help("Reload the current page (⌘R)")
+            .help("Explicitly reload the current page without changing filters")
             .disabled(s.loading)
             .on_press(move |s: &mut State| {
                 if let Some(table) = refresh_table.clone() {
@@ -4737,20 +4784,40 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .on_close(|s: &mut State| s.page_size_select_open = false)
             .on_choose(select_page_size)
             .build(&k, overlays);
-        let previous = Button::new("Previous")
+        let first_page_button = Button::new("First page")
             .variant(ButtonVariant::Neutral)
             .control_size(rune_kit::ControlSize::Small)
+            .label_with(|font, ink| text("«").font(font).color(ink))
+            .help("First page")
+            .disabled(s.browse.offset == 0 || s.loading)
+            .on_press(first_page)
+            .build(&k)
+            .key("browse-page-first");
+        let previous = Button::new("Previous page")
+            .variant(ButtonVariant::Neutral)
+            .control_size(rune_kit::ControlSize::Small)
+            .label_with(|font, ink| text("‹").font(font).color(ink))
+            .help("Previous page (⌘←)")
             .disabled(s.browse.offset == 0 || s.loading)
             .on_press(previous_page)
             .build(&k)
             .key("browse-page-previous");
-        let next = Button::new("Next")
+        let next = Button::new("Next page")
             .variant(ButtonVariant::Neutral)
             .control_size(rune_kit::ControlSize::Small)
+            .label_with(|font, ink| text("›").font(font).color(ink))
+            .help("Next page (⌘→)")
             .disabled(!s.has_page || s.loading || !s.grid_has_more)
             .on_press(next_page)
             .build(&k)
             .key("browse-page-next");
+        let paging_cluster = row()
+            .key("browse-page-cluster")
+            .gap(2.0)
+            .center_y()
+            .child(first_page_button)
+            .child(previous)
+            .child(next);
         let filter_height =
             (56.0 + s.filter_editor.rows.len().min(3) as f32 * 34.0).clamp(90.0, 192.0);
         let filter_editor = filter_editor_view::view(s, cx, &k, overlays)
@@ -4884,6 +4951,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         let scratchpad_toggle = Button::new("Scratchpad")
             .variant(ButtonVariant::Ghost)
             .control_size(rune_kit::ControlSize::Small)
+            .help("Toggle investigation scratchpad (⇧⌘Y)")
             .on_press(|state: &mut State| state.scratchpad_open = !state.scratchpad_open)
             .build(&k)
             .key("toggle-scratchpad");
@@ -5113,16 +5181,16 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     .build(&k)
                     .key("browse-copy-sql"),
             )
-            .child(scratchpad_toggle)
             .child(size_select)
             .child(page_refresh)
             .child(page_stop)
-            .child(previous)
-            .child(next)
             .child(auto_controls)
-            // The status bar owns count, filters, sort, freshness and state;
-            // it trails the actionable controls so none are pushed off-screen.
+            // Paging stays beside the count at the right edge, out of the
+            // crowded action row; the scratchpad affordance sits at the far
+            // right so it mirrors the panel's trailing position.
             .child(selection_segment)
+            .child(paging_cluster)
+            .child(scratchpad_toggle)
             .child(status_bar_view);
         content = content.child(footer);
     } else if s.table.is_some() {
@@ -10509,7 +10577,7 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_command_r_requests_table_page_refresh() {
+    fn shortcut_command_r_applies_the_filter_draft_and_refetches() {
         let artifact_dir =
             std::env::temp_dir().join(format!("mydbms-rune-command-r-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&artifact_dir);
@@ -10525,12 +10593,58 @@ mod tests {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
         state.engine = Some(engine);
+        state.filter_editor.restore(
+            &state.grid.column_metadata(),
+            &[],
+            &[filter_editor::FilterRowDraft {
+                enabled: true,
+                column: "event".into(),
+                operator: filter_editor::FilterOperator::Equal,
+                value: "invoice.created".into(),
+                second_value: String::new(),
+            }],
+        );
+        state.browse.offset = 25;
         let before = state.page_generation;
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
         runtime.on_key = Some(copy_shortcut);
         runtime.frame(0.0);
         command(&mut runtime, 'r');
         assert!(runtime.state.page_generation > before);
+        assert_eq!(runtime.state.browse.offset, 0);
+        assert_eq!(runtime.state.browse.filters.len(), 1);
+        assert_eq!(runtime.state.browse.filters[0].column, "event");
+        assert_eq!(
+            runtime.state.filter_editor.applied,
+            runtime.state.browse.filters
+        );
+        assert_eq!(runtime.state.status, filter_host::FILTER_APPLIED_STATUS);
+    }
+
+    #[test]
+    fn shortcut_command_r_reports_filter_validation_errors_without_refetching() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("command-r-invalid-filter"));
+        state.filter_editor.restore(
+            &state.grid.column_metadata(),
+            &[],
+            &[filter_editor::FilterRowDraft {
+                enabled: true,
+                column: "event".into(),
+                operator: filter_editor::FilterOperator::Equal,
+                value: String::new(),
+                second_value: String::new(),
+            }],
+        );
+        let before = state.page_generation;
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        command(&mut runtime, 'r');
+        assert_eq!(runtime.state.page_generation, before);
+        assert!(runtime.state.filter_editor.validation.is_some());
+        assert!(runtime.state.browse.filters.is_empty());
     }
 
     fn isolated_test_engine(label: &str) -> Arc<ExplorerEngine> {
@@ -10572,7 +10686,7 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_command_r_refresh_is_scoped_to_browse_route() {
+    fn shortcut_command_r_apply_filters_is_scoped_to_browse_route() {
         let mut state = State::default();
         fixture_sql_scene(&mut state);
         assert!(state.table.is_some(), "SQL fixture retains the last table");
@@ -10585,14 +10699,14 @@ mod tests {
         command(&mut runtime, 'r');
         assert_eq!(
             runtime.state.page_generation, before,
-            "command-R outside Browse must not refresh a table that is not on screen"
+            "command-R outside Browse must not apply filters to a table that is not on screen"
         );
 
         runtime.update(|state, _| state.route = Route::Browse);
         command(&mut runtime, 'r');
         assert!(
             runtime.state.page_generation > before,
-            "command-R in Browse still refreshes the visible table"
+            "command-R in Browse still applies filters to the visible table"
         );
     }
 
@@ -10610,12 +10724,121 @@ mod tests {
         command(&mut runtime, 'r');
         assert_eq!(
             runtime.state.page_generation, before,
-            "command-R must not fire underneath an open modal"
+            "command-R must not apply filters underneath an open modal"
         );
 
         runtime.update(|state, _| state.palette_open = false);
         command(&mut runtime, 'r');
         assert!(runtime.state.page_generation > before);
+    }
+
+    #[test]
+    fn shortcut_command_arrows_drive_next_and_previous_page() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("command-arrow-paging"));
+        let mut tx = Tx::default();
+        let cmd = rune::Mods {
+            cmd: true,
+            ..Default::default()
+        };
+        let before = state.page_generation;
+        let right = rune::KeyEvent {
+            key: rune::Key::Right,
+            mods: cmd,
+        };
+        assert!(copy_shortcut(&mut state, &right, &mut tx));
+        assert!(state.page_generation > before);
+        assert_eq!(state.browse.offset, 25);
+
+        let after_next = state.page_generation;
+        let left = rune::KeyEvent {
+            key: rune::Key::Left,
+            mods: cmd,
+        };
+        assert!(copy_shortcut(&mut state, &left, &mut tx));
+        assert!(state.page_generation > after_next);
+        assert_eq!(state.browse.offset, 0);
+    }
+
+    #[test]
+    fn shortcut_shift_command_e_dispatches_the_exact_count_request() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("command-shift-e"));
+        let context = row_count_host::CountContext {
+            profile_id: "fixture-profile".into(),
+            database: "fixture_database".into(),
+            table: "fixture_events".into(),
+            session_id: tabs_host::active_session_id(&state),
+        };
+        let estimate = state
+            .row_count
+            .set_context(Some(context), vec![])
+            .expect("first context starts an estimate");
+        assert!(state.row_count.complete_worker(estimate.completion(Ok(
+            row_count_host::CountValue {
+                value: 1_234,
+                is_exact: false,
+            }
+        ))));
+        let stale = state
+            .row_count
+            .exact_request()
+            .expect("an estimate offers an exact count");
+        let stale_completion = stale.completion(Err(row_count_host::CountFailure));
+        assert!(state
+            .row_count
+            .complete_worker(row_count_host::WorkerCompletion {
+                token: stale_completion.token,
+                key: stale_completion.key.clone(),
+                action: stale_completion.action,
+                result: Err(row_count_host::CountFailure),
+            }));
+
+        let event = rune::KeyEvent {
+            key: rune::Key::Command('e'),
+            mods: rune::Mods {
+                cmd: true,
+                shift: true,
+                ..Default::default()
+            },
+        };
+        assert!(exact_count_chord(&event));
+        assert!(exact_count_chord(&rune::KeyEvent {
+            key: rune::Key::Text("E".into()),
+            mods: event.mods,
+        }));
+        let mut tx = Tx::default();
+        assert!(copy_shortcut(&mut state, &event, &mut tx));
+        assert!(
+            !state.row_count.complete_worker(stale_completion),
+            "the shortcut must consume the same request token as the count button"
+        );
+    }
+
+    #[test]
+    fn shortcut_shift_command_e_is_scoped_to_browse_and_outside_text_inputs() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("command-shift-e-guard"));
+        let event = rune::KeyEvent {
+            key: rune::Key::Command('e'),
+            mods: rune::Mods {
+                cmd: true,
+                shift: true,
+                ..Default::default()
+            },
+        };
+        let mut tx = Tx::default();
+        state.route = Route::Sql;
+        assert!(!copy_shortcut(&mut state, &event, &mut tx));
+        state.route = Route::Browse;
+        state.palette_open = true;
+        assert!(!copy_shortcut(&mut state, &event, &mut tx));
+        state.palette_open = false;
+        state.grid_find_text.focused = true;
+        assert!(!copy_shortcut(&mut state, &event, &mut tx));
     }
 
     #[test]
@@ -13616,6 +13839,49 @@ mod tests {
     }
 
     #[test]
+    fn browse_paging_cluster_is_compact_and_trails_the_action_row() {
+        let mut runtime = Runtime::new(
+            browse_controls_one_filter(),
+            view,
+            (1280.0, 800.0),
+            Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let element = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+        };
+        let first = element("browse-page-first");
+        let previous = element("browse-page-previous");
+        let next = element("browse-page-next");
+        let scratchpad = element("toggle-scratchpad");
+        let cluster = element("browse-page-cluster");
+        let page_size = element("page-size-trigger");
+
+        assert!(
+            cluster.rect[0] > page_size.rect[0],
+            "paging leaves the action row"
+        );
+        assert!(first.rect[0] < previous.rect[0] && previous.rect[0] < next.rect[0]);
+        assert!(
+            scratchpad.rect[0] > next.rect[0],
+            "the scratchpad affordance belongs at the right edge: {:?}",
+            scratchpad.rect
+        );
+        for item in [first, previous, next] {
+            assert!(item.help.is_some(), "{:?} needs a help label", item.key);
+            assert!(
+                !matches!(item.text.as_deref(), Some("Previous" | "Next")),
+                "paging controls must stay arrow-only"
+            );
+            assert!(item.rect[2] <= 40.0, "{:?} must stay compact", item.key);
+        }
+    }
+
+    #[test]
     fn mounted_browse_filter_png_and_tree_fit_narrow_and_wide_windows() {
         use rune::tooling::{headless, Args};
 
@@ -14238,20 +14504,41 @@ mod tests {
         };
         assert_eq!(text_of("browse-selection-count"), "2 selected");
         assert!(
-            elements
+            !elements
                 .iter()
-                .any(|e| e.text.as_deref() == Some("1 filter")),
-            "the filter chip must show the active filter count"
+                .any(|e| e.key.as_deref() == Some("status-bar-filter-chip")),
+            "the status bar no longer renders a filter chip"
         );
         assert!(
-            text_of("status-bar-sort").contains("created_at")
-                && text_of("status-bar-sort").contains("(page)")
+            !elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("status-bar-sort")),
+            "the status bar no longer renders a sort chip"
         );
+        assert!(
+            !elements.iter().any(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("status-bar"))
+                    && e.text.as_deref().is_some_and(|text| {
+                        let lower = text.to_ascii_lowercase();
+                        lower.contains("filter") || lower.contains("sorted:")
+                    })
+            }),
+            "no filter or sort text belongs in the status bar"
+        );
+        assert!(!text_of("status-bar-count").is_empty());
         assert!(
             !elements
                 .iter()
                 .any(|e| e.text.as_deref() == Some("Updated just now")),
             "just-now freshness is noise and must not be shown"
+        );
+        assert!(
+            !elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("status-bar-freshness-ring")),
+            "just-now freshness has no aging ring"
         );
     }
 

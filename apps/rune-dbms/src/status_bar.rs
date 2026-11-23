@@ -6,7 +6,7 @@
 
 use crate::row_count_host::CountValue;
 use my_dbms_ffi::TableSortDirection;
-use rune::{row, text, El, Tx};
+use rune::{el, row, text, El, Tx};
 use rune_kit::{Button, ButtonVariant, Kit};
 
 const JUST_NOW: &str = "Updated just now";
@@ -40,7 +40,12 @@ pub struct StatusBarSnapshot {
     pub rows_on_page: usize,
     /// The server's row count, exact or estimated. `None` before it resolves.
     pub total: Option<CountValue>,
+    /// Retained only because `main.rs` still constructs these fields; the bar
+    /// no longer renders filter/sort summaries. Owner can drop them together
+    /// with the snapshot construction in `main.rs`.
+    #[allow(dead_code)]
     pub enabled_filters: usize,
+    #[allow(dead_code)]
     pub sort: Option<SortSummary>,
     /// Precomputed relative label; `Updated just now` is filtered out as noise.
     pub freshness: Option<String>,
@@ -93,37 +98,39 @@ pub fn row_count_text(
     }
 }
 
-/// The exact-count action is only offered while the total is an estimate.
+/// The action stays available after an exact measurement so it can be bounded
+/// and re-issued for the same filters/context.
 pub fn exact_action_label(total: Option<CountValue>, loading: bool) -> Option<&'static str> {
     match total {
-        Some(CountValue {
-            is_exact: false, ..
-        }) if loading => Some("Counting…"),
+        Some(CountValue { .. }) if loading => Some("Counting…"),
         Some(CountValue {
             is_exact: false, ..
         }) => Some("Count exact"),
-        _ => None,
+        Some(CountValue { is_exact: true, .. }) => Some("Recount"),
+        None => None,
     }
 }
 
-pub fn filter_text(enabled_filters: usize) -> Option<String> {
-    match enabled_filters {
-        0 => None,
-        1 => Some("1 filter".to_owned()),
-        count => Some(format!("{count} filters")),
-    }
+/// Rune has no conic-arc primitive, so the age indicator is a round element
+/// whose border is the ring. Opacity, derived only from the already-computed
+/// "Updated Nm ago" label, carries freshness. It is fully static: no loop, no
+/// motion, and therefore nothing to disable under Reduce Motion.
+fn freshness_opacity(label: &str) -> f32 {
+    let minutes = label
+        .strip_prefix("Updated ")
+        .and_then(|rest| rest.strip_suffix(" ago"))
+        .and_then(|rest| rest.strip_suffix('m'))
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    0.95 - (minutes.min(30) as f32 / 30.0) * 0.6
 }
 
-pub fn sort_text(sort: &SortSummary) -> String {
-    let arrow = match sort.direction {
-        TableSortDirection::Ascending => "↑",
-        TableSortDirection::Descending => "↓",
-    };
-    let scope = match sort.scope {
-        SortScope::Database => String::new(),
-        SortScope::Page => " (page)".to_owned(),
-    };
-    format!("sorted: {} {}{}", sort.column, arrow, scope)
+fn freshness_ring(label: &str, kit: &Kit) -> El {
+    el().size(9.0, 9.0)
+        .radius(4.5)
+        .border(1.5, kit.c.text_accent)
+        .opacity(freshness_opacity(label))
+        .key("status-bar-freshness-ring")
 }
 
 /// Freshness is signal only once the page has actually aged. "Updated just now"
@@ -152,12 +159,6 @@ pub fn summary_text(bar: &StatusBarSnapshot) -> String {
         parts.push(state);
     }
     parts.push(row_count_text(bar.first_row, bar.rows_on_page, bar.total));
-    if let Some(filters) = filter_text(bar.enabled_filters) {
-        parts.push(filters);
-    }
-    if let Some(sort) = bar.sort.as_ref() {
-        parts.push(sort_text(sort));
-    }
     if let Some(freshness) = freshness_text(bar.freshness.as_deref()) {
         parts.push(freshness);
     }
@@ -203,25 +204,6 @@ pub fn view<H: Host>(bar: &StatusBarSnapshot, _host: &H, kit: &Kit) -> El {
             .help(summary_text(bar))
             .key("status-bar-count"),
     );
-    if let Some(label) = filter_text(bar.enabled_filters) {
-        content = content.child(
-            Button::new(label)
-                .variant(ButtonVariant::Neutral)
-                .control_size(rune_kit::ControlSize::Mini)
-                .help("Review the active filters")
-                .on_press_tx(|host: &mut H, tx| host.show_filters(tx))
-                .build(kit)
-                .key("status-bar-filter-chip"),
-        );
-    }
-    if let Some(sort) = bar.sort.as_ref() {
-        content = content.child(
-            text(sort_text(sort))
-                .font(kit.ty.caption())
-                .color(kit.c.text_muted)
-                .key("status-bar-sort"),
-        );
-    }
     if let Some(notice) = bar.notice.as_deref() {
         content = content.child(
             text(notice.to_owned())
@@ -231,6 +213,7 @@ pub fn view<H: Host>(bar: &StatusBarSnapshot, _host: &H, kit: &Kit) -> El {
         );
     }
     if let Some(freshness) = freshness_text(bar.freshness.as_deref()) {
+        content = content.child(freshness_ring(&freshness, kit));
         content = content.child(
             text(freshness)
                 .font(kit.ty.caption())
@@ -243,7 +226,7 @@ pub fn view<H: Host>(bar: &StatusBarSnapshot, _host: &H, kit: &Kit) -> El {
             Button::new(label)
                 .variant(ButtonVariant::Ghost)
                 .control_size(rune_kit::ControlSize::Mini)
-                .help("Measure the exact rows these filters match")
+                .help("Measure or re-measure the exact rows these filters match")
                 .disabled(bar.exact_count_loading)
                 .on_press_tx(|host: &mut H, tx| host.request_exact_count(tx))
                 .build(kit)
@@ -256,6 +239,7 @@ pub fn view<H: Host>(bar: &StatusBarSnapshot, _host: &H, kit: &Kit) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::{Cx, Env, Runtime};
 
     fn bar() -> StatusBarSnapshot {
         StatusBarSnapshot {
@@ -276,6 +260,44 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct BarHost {
+        snapshot: StatusBarSnapshot,
+        filter_reviews: usize,
+        exact_requests: usize,
+    }
+
+    impl Host for BarHost {
+        fn show_filters(&mut self, _tx: &mut Tx) {
+            self.filter_reviews += 1;
+        }
+        fn request_exact_count(&mut self, _tx: &mut Tx) {
+            self.exact_requests += 1;
+        }
+    }
+
+    fn bar_view(state: &BarHost, cx: &mut Cx<BarHost>) -> El {
+        view(
+            &state.snapshot,
+            state,
+            crate::settings_view::appearance::base_kit_for_cx(cx),
+        )
+    }
+
+    fn render(snapshot: StatusBarSnapshot) -> Runtime<BarHost> {
+        let mut runtime = Runtime::new(
+            BarHost {
+                snapshot,
+                ..BarHost::default()
+            },
+            bar_view,
+            (900.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        runtime
+    }
+
     #[test]
     fn estimated_total_is_marked_without_the_old_tilde_or_zero() {
         let text = row_count_text(Some(1), 16, bar().total);
@@ -285,13 +307,13 @@ mod tests {
     }
 
     #[test]
-    fn exact_total_has_no_action_or_estimate_marker() {
+    fn exact_total_has_no_estimate_marker_but_keeps_a_recount_action() {
         let total = CountValue {
             value: 1_240,
             is_exact: true,
         };
         assert_eq!(row_count_text(Some(1), 16, Some(total)), "1–16 of 1,240");
-        assert_eq!(exact_action_label(Some(total), false), None);
+        assert_eq!(exact_action_label(Some(total), false), Some("Recount"));
     }
 
     #[test]
@@ -310,22 +332,20 @@ mod tests {
     }
 
     #[test]
-    fn filtered_sorted_and_fresh_facts_are_all_present() {
+    fn count_and_freshness_are_present_without_filter_or_sort_summaries() {
         let summary = summary_text(&bar());
         assert!(summary.contains("1–16 of ≈1,240"));
-        assert!(summary.contains("1 filter"));
-        assert!(summary.contains("sorted: event_time ↓"));
         assert!(summary.contains("Updated 2m ago"));
+        assert!(!summary.contains("1 filter"));
+        assert!(!summary.contains("sorted:"));
         assert!(!summary.contains("Rows 1–16 loaded"));
         assert!(!summary.contains("Get exact count"));
     }
 
     #[test]
-    fn just_now_freshness_and_absent_facts_are_dropped() {
+    fn just_now_freshness_is_dropped_even_with_filters_and_sort_populated() {
         let mut bar = bar();
         bar.freshness = Some("Updated just now".to_owned());
-        bar.enabled_filters = 0;
-        bar.sort = None;
         let summary = summary_text(&bar);
         assert!(!summary.contains("Updated just now"));
         assert!(!summary.contains("filter"));
@@ -349,25 +369,78 @@ mod tests {
     }
 
     #[test]
-    fn exact_action_is_labelled_and_only_while_resolving() {
+    fn exact_action_labels_each_phase_including_recount() {
         let estimate = CountValue {
             value: 1_240,
             is_exact: false,
+        };
+        let exact = CountValue {
+            value: 1_240,
+            is_exact: true,
         };
         assert_eq!(
             exact_action_label(Some(estimate), false),
             Some("Count exact")
         );
         assert_eq!(exact_action_label(Some(estimate), true), Some("Counting…"));
+        assert_eq!(exact_action_label(Some(exact), false), Some("Recount"));
+        assert_eq!(exact_action_label(Some(exact), true), Some("Counting…"));
+        assert_eq!(exact_action_label(None, false), None);
     }
 
     #[test]
-    fn page_sort_scope_and_ascending_direction_are_shown() {
-        let sort = SortSummary {
-            column: "status".to_owned(),
-            direction: TableSortDirection::Ascending,
-            scope: SortScope::Page,
-        };
-        assert_eq!(sort_text(&sort), "sorted: status ↑ (page)");
+    fn rendered_bar_omits_filter_and_sort_chips_but_keeps_count_and_freshness() {
+        let runtime = render(bar());
+        let elements = runtime.elements();
+        assert!(!elements.iter().any(|element| matches!(
+            element.key.as_deref(),
+            Some("status-bar-filter-chip") | Some("status-bar-sort")
+        )));
+        assert!(!elements.iter().any(|element| element
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("filter") || text.contains("sorted:"))));
+        assert!(elements
+            .iter()
+            .any(|element| element.key.as_deref() == Some("status-bar-count")));
+        assert!(elements
+            .iter()
+            .any(|element| element.key.as_deref() == Some("status-bar-freshness")));
+    }
+
+    #[test]
+    fn freshness_ring_only_shows_for_aged_pages_and_fades_with_age() {
+        let elements = render(bar()).elements();
+        assert!(elements
+            .iter()
+            .any(|element| element.key.as_deref() == Some("status-bar-freshness-ring")));
+        assert!(freshness_opacity("Updated 1m ago") > freshness_opacity("Updated 25m ago"));
+
+        let mut fresh = bar();
+        fresh.freshness = Some("Updated just now".to_owned());
+        assert!(!render(fresh)
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("status-bar-freshness-ring")));
+    }
+
+    #[test]
+    fn rendered_exact_action_switches_from_count_to_recount() {
+        let elements = render(bar()).elements();
+        assert!(elements.iter().any(|element| {
+            element.key.as_deref() == Some("status-bar-exact-count")
+                && element.label.as_deref() == Some("Count exact")
+        }));
+
+        let mut exact = bar();
+        exact.total = Some(CountValue {
+            value: 1_240,
+            is_exact: true,
+        });
+        let elements = render(exact).elements();
+        assert!(elements.iter().any(|element| {
+            element.key.as_deref() == Some("status-bar-exact-count")
+                && element.label.as_deref() == Some("Recount")
+        }));
     }
 }
