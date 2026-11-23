@@ -1,5 +1,5 @@
 //! Passive line labels from the same editor's shaped, clipped visual fragments.
-use rune::{col, text, Color, Cx, El, TextStyle};
+use rune::{col, el, text, Color, Cx, El, TextStyle};
 
 pub(super) fn view<S>(cx: &Cx<S>, color: Color) -> El {
     let fragments = cx.visible_text_fragments("sql-editor");
@@ -26,6 +26,32 @@ pub(super) fn view<S>(cx: &Cx<S>, color: Color) -> El {
         }
     }
     gutter
+}
+
+/// Full-width, low-contrast band behind the caret's logical line. Placed by
+/// the shaped caret and fragment geometry so it tracks edits, wrap and scroll
+/// without estimating text metrics. Hidden until the editor has a drawn caret.
+pub(super) fn current_line_band<S>(cx: &Cx<S>, color: Color) -> El {
+    let hidden = || el().key("sql-current-line-hidden").h(0.0);
+    let (Some(caret), Some(frame)) = (
+        cx.caret("sql-editor"),
+        cx.window_layout("query-editor-frame"),
+    ) else {
+        return hidden();
+    };
+    let line = cx
+        .visible_text_fragments("sql-editor")
+        .into_iter()
+        .find(|f| caret[1] >= f.window_rect[1] && caret[1] < f.window_rect[1] + f.window_rect[3]);
+    let (y, height) = line
+        .map(|f| (f.window_rect[1], f.window_rect[3]))
+        .unwrap_or((caret[1], caret[3]));
+    el().key("sql-current-line")
+        .instant_changes()
+        .absolute(0.0, y - frame[1])
+        .w(frame[2])
+        .h(height.max(1.0))
+        .fill(color)
 }
 
 #[cfg(test)]

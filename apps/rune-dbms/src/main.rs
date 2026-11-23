@@ -2677,7 +2677,11 @@ fn request_table_page_inner(
         return;
     };
     clear_local_sort(s);
-    s.row_count.invalidate_exact();
+    // Only an explicit refresh invalidates a measured exact count. Pagination
+    // and sort changes reuse the same filtered set, so the exact count stays.
+    if refresh {
+        s.row_count.invalidate_exact();
+    }
     browse_refresh_host::reconcile_count_context(s);
     let generation = next_generation(&mut s.page_generation);
     let tab_id = s
@@ -3589,6 +3593,15 @@ fn run_current_statement_globally(s: &mut State) {
 }
 
 fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if let Some(editor) = s.cell_editor.as_mut() {
+        if event.is_command('f') {
+            cell_editor_view::focus_find(editor);
+            return true;
+        }
+        if event.is_command('c') && cell_editor_view::copy_all_if_unselected(editor, tx) {
+            return true;
+        }
+    }
     let modal_open = any_overlay_open(s);
     if route_inspector_arrows(s, event, tx) {
         return true;
@@ -4582,17 +4595,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         root.child(
             rune::el()
                 .key("scratchpad-floating-layer")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .padding(12.0)
-                .child(
-                    row()
-                        .w_full()
-                        .h_full()
-                        .justify_end()
-                        .child(panel.w(340.0).h_full()),
-                ),
+                .pin(None, None, Some(16.0), Some(16.0))
+                .max_w(340.0)
+                .child(panel.w(340.0)),
         )
     } else {
         root
@@ -4753,66 +4758,152 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .child(query_find_previous)
             .child(query_find_next)
             .child(query_find_clear);
-        let mut results = col()
-            .key("sql-results")
-            .w_full()
-            .grow(1.0)
-            .min_h(100.0)
-            .gap(6.0)
-            .child(
-                text(format!(
-                    "Results · {} {}{}",
-                    s.query_grid.row_count(),
-                    if s.query_grid.row_count() == 1 {
-                        "row"
-                    } else {
-                        "rows"
-                    },
-                    sort_suffix
-                ))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-            )
-            .child(
-                grid::build_with_header_menu_layer(
-                    s,
-                    &k,
-                    query_grid_sort,
-                    None,
-                    Some(query::query_view::inspect_query_row::<State>),
-                    None,
-                    Some(cell_menu_host::dispatch),
-                    Some(query_header_menu_sort),
-                    Some(query_header_timestamp_options),
-                    Some(query_header_timestamp_action),
-                    Some(overlays),
-                )
-                .key("query-grid")
-                .grow(1.0)
-                .min_h(0.0),
-            );
-        if s.query_find_visible {
-            results = results.child(query_find_controls);
-        }
-        results = results.child(
-            row()
+        let query_sort_footer = s.query_local_sort.as_ref().map(|sort| {
+            let direction = match sort.direction {
+                my_dbms_ffi::TableSortDirection::Ascending => "ascending",
+                my_dbms_ffi::TableSortDirection::Descending => "descending",
+            };
+            format!("Sorted by {} ({})", sort.column, direction)
+        });
+        let results = if s.query_grid.column_count() == 0 {
+            col()
+                .key("sql-results")
                 .w_full()
-                .gap(6.0)
-                .center_y()
+                .grow(1.0)
+                .min_h(100.0)
+                .gap(8.0)
+                .center()
                 .child(
-                    Button::new("Export selected…")
-                        .variant(ButtonVariant::Neutral)
-                        .disabled(s.query_grid.selected_row_indices().is_empty())
-                        .on_press(|state: &mut State| {
-                            state.export_open = true;
-                            state.export_include_headers = true;
-                            state.selected_export_error = None;
-                        })
-                        .build(&k)
-                        .key("query-export-open"),
+                    text("No result columns")
+                        .key("sql-results-empty-title")
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
                 )
-                .child(query_find_toggle),
-        );
+                .child(
+                    text("The statement ran but described no columns.")
+                        .key("sql-results-empty-detail")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                )
+        } else {
+            let selected_count = s.query_grid.selected_row_indices().len();
+            let mut results = col()
+                .key("sql-results")
+                .w_full()
+                .grow(1.0)
+                .min_h(100.0)
+                .gap(6.0)
+                .child(
+                    text(format!(
+                        "Results · {} {}{}",
+                        s.query_grid.row_count(),
+                        if s.query_grid.row_count() == 1 {
+                            "row"
+                        } else {
+                            "rows"
+                        },
+                        sort_suffix
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+                )
+                .child(
+                    grid::build_with_header_menu_layer(
+                        s,
+                        &k,
+                        query_grid_sort,
+                        None,
+                        Some(query::query_view::inspect_query_row::<State>),
+                        None,
+                        Some(cell_menu_host::dispatch),
+                        Some(query_header_menu_sort),
+                        Some(query_header_timestamp_options),
+                        Some(query_header_timestamp_action),
+                        Some(overlays),
+                    )
+                    .key("query-grid")
+                    .grow(1.0)
+                    .min_h(0.0),
+                );
+            let mut footer = row()
+                .key("query-results-footer")
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .px(8.0)
+                .py(3.0)
+                .child(
+                    text(if s.query_grid.row_count() == 0 {
+                        "No matching rows".to_owned()
+                    } else {
+                        format!("Rows 1–{}", s.query_grid.row_count())
+                    })
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .min_w(0.0)
+                    .truncate(),
+                );
+            if selected_count > 1 {
+                footer = footer.child(
+                    text(format!("{selected_count} selected"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            }
+            if let Some(sort) = query_sort_footer {
+                footer = footer.child(
+                    text(sort)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            }
+            results = results.child(
+                footer.child(el().grow(1.0)).child(
+                    text("Query results are read-only")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+            );
+            if s.query_find_visible {
+                results = results.child(query_find_controls);
+            }
+            results = results.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        Button::new("Export selected…")
+                            .variant(ButtonVariant::Neutral)
+                            .disabled(selected_count == 0)
+                            .on_press(|state: &mut State| {
+                                state.export_open = true;
+                                state.export_include_headers = true;
+                                state.selected_export_error = None;
+                            })
+                            .build(&k)
+                            .key("query-export-open"),
+                    )
+                    .child(
+                        Button::new("Scratchpad")
+                            .variant(ButtonVariant::Neutral)
+                            .help("Toggle investigation scratchpad (⇧⌘Y)")
+                            .on_press(|state: &mut State| {
+                                state.scratchpad_open = !state.scratchpad_open
+                            })
+                            .build(&k)
+                            .key("query-toggle-scratchpad"),
+                    )
+                    .child(query_find_toggle),
+            );
+            results
+        };
         let results = if s.query_inspector.is_some() {
             row()
                 .key("sql-grid-inspector")
@@ -6237,8 +6328,8 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(8.0)
-        .padding(8.0)
+        .gap(0.0)
+        .padding(6.0)
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         });
@@ -6248,6 +6339,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             continue;
         }
         visible_count += 1;
+        let is_null = cell.value.is_none();
         let (value, value_color) = match cell
             .value
             .as_deref()
@@ -6263,8 +6355,15 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             ),
             Some(value) => (value.to_owned(), kit.c.text_base),
         };
+        let value_font = if is_null {
+            kit.ty.small.mono().italic()
+        } else {
+            kit.ty.small.mono()
+        };
+        let muted_ink = kit.c.text_muted;
         let copy = Button::new("Copy")
             .variant(ButtonVariant::Ghost)
+            .control_size(rune_kit::ControlSize::Small)
             .disabled(cell.truncated)
             .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                 copy_inspector_field(state, row_index, column, tx)
@@ -6273,8 +6372,10 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             .key(format!("row-inspector-copy-{row_index}-{column}"));
         let capture = Button::new("Add")
             .variant(ButtonVariant::Ghost)
+            .control_size(rune_kit::ControlSize::Small)
             .help("Add this raw cell to the scratchpad")
             .disabled(cell.truncated)
+            .label_with(move |font, _| text("Add").font(font).color(muted_ink))
             .on_press(move |state: &mut State| {
                 navigation_host::capture_inspector_cell(state, row_index, column)
             })
@@ -6306,13 +6407,14 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             value_row = value_row.child(
                 text(value)
                     .key(format!("row-inspector-value-text-{column}"))
-                    .font(kit.ty.small.mono())
+                    .font(value_font)
                     .color(value_color)
                     .w_full()
                     .min_w(0.0)
                     .wrap()
                     .wrap_anywhere()
-                    .selectable(true),
+                    .selectable(true)
+                    .selection_color(kit.selection()),
             );
             col()
                 .key(format!("row-inspector-value-{column}"))
@@ -6323,6 +6425,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
         let toggle = json_tree.map(|_| {
             Button::new(if shows_raw { "Tree" } else { "Raw" })
                 .variant(ButtonVariant::Ghost)
+                .control_size(rune_kit::ControlSize::Small)
                 .help("Switch between the JSON tree and the raw value")
                 .on_press({
                     let column_name = cell.column_name.clone();
@@ -6349,79 +6452,73 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                 )
                 .key(format!("row-inspector-mode-{column}"))
         });
-        let mut header_row = row().w_full().center_y().gap(4.0).flex_wrap().child(
-            col()
-                .grow(1.0)
-                .min_w(140.0)
-                .child(
-                    text(cell.column_name.clone())
-                        .key(format!("row-inspector-column-name-{column}"))
-                        .w_full()
-                        .min_w(0.0)
-                        .wrap()
-                        .font(kit.ty.small)
-                        .color(kit.c.text_base),
-                )
-                .child(
-                    text(cell.data_type.clone())
-                        .w_full()
-                        .min_w(0.0)
-                        .truncate()
-                        .font(kit.ty.small)
-                        .color(kit.c.text_muted),
-                ),
+        let mut name_block = row().w(124.0).min_w(124.0).gap(4.0).center_y().child(
+            text(cell.column_name.clone())
+                .key(format!("row-inspector-column-name-{column}"))
+                .w_full()
+                .min_w(0.0)
+                .wrap()
+                .font(kit.ty.small)
+                .color(kit.c.text_base)
+                .selectable(true)
+                .selection_color(kit.selection()),
         );
         if let Some(chip) = pk_chip {
-            header_row = header_row.child(chip);
+            name_block = name_block.child(chip);
         }
         if let Some(chip) = mode_chip {
-            header_row = header_row.child(chip);
+            name_block = name_block.child(chip);
         }
-        header_row = header_row.child(capture).child(copy);
+        let mut actions = row().gap(2.0).center_y().child(capture).child(copy);
         if let Some(toggle) = toggle {
-            header_row = header_row.child(toggle);
+            actions = actions.child(toggle);
         }
+        let line = row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(name_block)
+            .child(presentation.grow(1.0).min_w(0.0));
         let mut field = col()
             .key(format!("row-inspector-field-{column}"))
             .w_full()
-            .gap(4.0)
-            .padding(8.0)
-            .radius(6.0)
-            .fill(kit.c.layer_01)
-            .border(1.0, kit.c.border_muted)
-            .child(header_row)
-            .child(presentation);
+            .gap(2.0)
+            .py(5.0);
+        if json_tree.is_some() && !shows_raw {
+            // A tree owns a fixed-height viewport, so keep its actions on the
+            // first line where they stay reachable inside the scroll clip.
+            field = field.child(line.child(actions));
+        } else {
+            field = field
+                .child(line)
+                .child(row().w_full().justify_end().child(actions));
+        }
         if let Some(caption) = caption {
             field = field.child(
                 text(caption)
                     .key(format!("row-inspector-caption-{column}"))
                     .font(kit.ty.small)
-                    .color(kit.c.text_muted),
+                    .color(kit.c.text_muted)
+                    .w_full()
+                    .min_w(0.0)
+                    .pl(110.0)
+                    .wrap(),
             );
         }
         if let Some(secondary) = cell.secondary_text.as_deref() {
             field = field.child(
-                row()
+                text(secondary.to_owned())
                     .key(format!("row-inspector-db-{column}"))
+                    .font(kit.ty.small.mono())
+                    .color(kit.c.text_muted)
                     .w_full()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        el().padding(2.0)
-                            .radius(3.0)
-                            .fill(kit.c.layer_02)
-                            .child(text("DB").font(kit.ty.small).color(kit.c.text_muted)),
-                    )
-                    .child(
-                        text(secondary.to_owned())
-                            .font(kit.ty.small.mono())
-                            .color(kit.c.text_muted)
-                            .w_full()
-                            .wrap()
-                            .wrap_anywhere(),
-                    ),
+                    .min_w(0.0)
+                    .pl(110.0)
+                    .wrap()
+                    .wrap_anywhere(),
             );
         }
+        field = field.child(el().h(1.0).w_full().fill(kit.c.border_muted));
         fields = fields.child(field);
     }
     if visible_count == 0 {
@@ -8720,6 +8817,66 @@ mod tests {
         assert_eq!(
             clipboard.text().as_deref().map(String::as_str),
             Some("NULL")
+        );
+    }
+
+    #[test]
+    fn mounted_row_inspector_is_a_flat_selectable_list_without_data_types_or_db_chips() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.inspector = grid::inspector::inspect_row(&state.grid, 0);
+        state.inspector.as_mut().unwrap().cells[3].secondary_text =
+            Some("2024-01-02 03:04:05".into());
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let fields = elements
+            .iter()
+            .filter(|element| {
+                element
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("row-inspector-field-"))
+            })
+            .collect::<Vec<_>>();
+        assert!(fields.len() > 1, "fixture must present several fields");
+        for field in fields {
+            assert!(
+                field.fill.a < 0.01 && field.radius.abs() < 0.5,
+                "field must be a flat row, not a card: {:?} fill={:?} radius={}",
+                field.key,
+                field.fill,
+                field.radius
+            );
+        }
+        assert!(!elements.iter().any(|element| matches!(
+            element.text.as_deref(),
+            Some("BIGINT" | "DATETIME" | "JSON")
+        )));
+        assert!(!elements
+            .iter()
+            .any(|element| element.text.as_deref() == Some("DB")));
+        let secondary = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("row-inspector-db-3"))
+            .expect("secondary timestamp stays as a muted caption");
+        assert_eq!(secondary.text.as_deref(), Some("2024-01-02 03:04:05"));
+        let name = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("row-inspector-column-name-0"))
+            .expect("selectable column name");
+        let rect = name.rect;
+        let y = rect[1] + rect[3] / 2.0;
+        runtime.pointer_down(rect[0] + 1.0, y);
+        runtime.pointer_move(rect[0] + rect[2] - 1.0, y);
+        runtime.pointer_up(rect[0] + rect[2] - 1.0, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some("row-inspector-column-name-0")
+                    && element.selected.is_some()
+            }),
+            "the column name must be selectable text"
         );
     }
 
@@ -11293,6 +11450,39 @@ mod tests {
     }
 
     #[test]
+    fn cell_editor_cmd_f_focuses_find_and_cmd_c_copies_the_whole_value() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.cell_editor = Some(cell_editor_view::CellEditorModel::new(
+            None,
+            cell_editor::CellValue::Text("whole value".into()),
+            false,
+            true,
+        ));
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        runtime.frame(0.0);
+
+        command(&mut runtime, 'f');
+        let editor = runtime
+            .state
+            .cell_editor
+            .as_ref()
+            .expect("editor stays open");
+        assert!(editor.find.focused, "Cmd+F focuses the editor's find field");
+        assert!(!editor.editor.focused);
+
+        command(&mut runtime, 'c');
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("whole value"),
+            "Cmd+C with no selection copies the whole cell value"
+        );
+    }
+
+    #[test]
     fn shortcut_command_shift_d_opens_diagnostics_for_command_key_form() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
@@ -12344,6 +12534,22 @@ mod tests {
             assert!(panel.rect[0] >= 0.0 && panel.rect[1] >= 0.0);
             assert!(panel.rect[0] + panel.rect[2] <= size.0 + 1.0);
             assert!(panel.rect[1] + panel.rect[3] <= size.1 + 1.0);
+            assert!(
+                (size.0 - 16.0 - (panel.rect[0] + panel.rect[2])).abs() <= 2.0,
+                "scratchpad must float 16pt from the trailing edge: {:?}",
+                panel.rect
+            );
+            assert!(
+                (size.1 - 16.0 - (panel.rect[1] + panel.rect[3])).abs() <= 2.0,
+                "scratchpad must float 16pt from the bottom edge: {:?}",
+                panel.rect
+            );
+            assert!(
+                panel.rect[3] < size.1 - 80.0,
+                "scratchpad height must be intrinsic, not full-height: {:?}",
+                panel.rect
+            );
+            assert!(panel.rect[2] <= 341.0, "scratchpad width stays 340pt");
             assert!(elements
                 .iter()
                 .any(|element| element.key.as_deref() == Some("browse-grid")));
@@ -15893,6 +16099,172 @@ mod unavailable_page_layout_tests {
 mod query_results_footer_tests {
     use super::*;
 
+    fn four_row_query_scene() -> State {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let page = TablePageRecord {
+            columns: Some(vec![TableColumnRecord {
+                name: "email".into(),
+                data_type: "VARCHAR(64)".into(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            }]),
+            column_chunks: vec![ColumnChunk {
+                kind: ColumnKind::Text,
+                null_bitmap: Vec::new(),
+                int64_values: Vec::new(),
+                float64_values: Vec::new(),
+                string_values: vec![
+                    "a@example.test".into(),
+                    "b@example.test".into(),
+                    "c@example.test".into(),
+                    "d@example.test".into(),
+                ],
+                binary_values: Vec::new(),
+                truncated_bitmap: Vec::new(),
+            }],
+            offset: 0,
+            page_size: 100,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 4,
+            column_count: 1,
+            schema_generation: 1,
+            effective_sort: None,
+        };
+        let prepared =
+            grid::prepare_page("query:footer-fixture", &page, None).expect("fixture page");
+        state.query_grid.install_page(prepared);
+        state
+    }
+
+    #[test]
+    fn mounted_sql_results_empty_columns_show_the_explicit_empty_state() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut state = State::default();
+            state.route = Route::Sql;
+            let mut rt = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            let elements = rt.elements();
+            assert!(elements.iter().any(|element| {
+                element.key.as_deref() == Some("sql-results-empty-title")
+                    && element.text.as_deref() == Some("No result columns")
+            }));
+            assert!(elements.iter().any(|element| {
+                element.key.as_deref() == Some("sql-results-empty-detail")
+                    && element.text.as_deref()
+                        == Some("The statement ran but described no columns.")
+            }));
+            assert!(!elements
+                .iter()
+                .any(|element| element.key.as_deref() == Some("query-grid")));
+            assert!(!elements
+                .iter()
+                .any(|element| element.key.as_deref() == Some("query-results-footer")));
+        }
+    }
+
+    #[test]
+    fn mounted_query_results_footer_is_bounded_and_reports_rows_selection_sort_and_read_only() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut state = four_row_query_scene();
+            state.query_local_sort = Some(TableSortInput {
+                column: "email".into(),
+                direction: TableSortDirection::Ascending,
+            });
+            state.query_local_sort_generation = state.query_generation;
+            let mut rt = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            let row_ids = (0..2)
+                .map(|index| {
+                    rt.state
+                        .query_grid
+                        .row_identity_at(index)
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>();
+            let mut rows = rt
+                .elements()
+                .into_iter()
+                .filter(|element| {
+                    element.role == "row"
+                        && element
+                            .key
+                            .as_ref()
+                            .is_some_and(|key| row_ids.contains(key))
+                })
+                .collect::<Vec<_>>();
+            rows.sort_by(|left, right| left.rect[1].total_cmp(&right.rect[1]));
+            assert_eq!(rows.len(), 2, "query grid must expose both fixture rows");
+            let x = rows[0].rect[0] + 30.0;
+            let y = rows[0].rect[1] + rows[0].rect[3] / 2.0;
+            let end = rows[1].rect[1] + rows[1].rect[3] / 2.0;
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_move(x, end);
+            rt.frame(1.0 / 60.0);
+            rt.pointer_up(x, end);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.query_grid.selected_row_indices().len(), 2);
+            let elements = rt.elements();
+            let footer = elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some("query-results-footer"))
+                .expect("mounted query results footer");
+            assert!(
+                footer.rect[3] <= 36.0,
+                "footer must stay one row: {:?}",
+                footer.rect
+            );
+            let texts = elements
+                .iter()
+                .filter(|element| element.path.contains("query-results-footer"))
+                .filter_map(|element| element.text.as_deref())
+                .collect::<Vec<_>>();
+            assert!(texts.contains(&"Rows 1–4"), "footer texts: {texts:?}");
+            assert!(texts.contains(&"2 selected"), "footer texts: {texts:?}");
+            assert!(
+                texts.contains(&"Sorted by email (ascending)"),
+                "footer texts: {texts:?}"
+            );
+            assert!(texts.contains(&"Query results are read-only"));
+        }
+    }
+
+    #[test]
+    fn mounted_query_results_scratchpad_button_toggles_the_same_panel() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut state = State::default();
+            fixture_sql_scene(&mut state);
+            let mut rt = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            let click = |rt: &mut rune::Runtime<State>| {
+                let rect = rt
+                    .elements()
+                    .into_iter()
+                    .find(|element| element.key.as_deref() == Some("query-toggle-scratchpad"))
+                    .expect("query scratchpad button")
+                    .rect;
+                rt.pointer_down(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+                rt.pointer_up(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+                rt.frame(0.1);
+            };
+            click(&mut rt);
+            assert!(rt.state.scratchpad_open);
+            assert!(rt
+                .elements()
+                .iter()
+                .any(|element| { element.key.as_deref() == Some("scratchpad-panel") }));
+            click(&mut rt);
+            assert!(!rt.state.scratchpad_open);
+        }
+    }
+
     #[test]
     fn singular_count_and_compact_export_preserve_selection_behavior() {
         for size in [(900.0, 620.0), (1280.0, 800.0)] {
@@ -15900,10 +16272,10 @@ mod query_results_footer_tests {
             empty.route = Route::Sql;
             let mut empty_rt = rune::Runtime::new(empty, view, size, rune::Env::new(true, 1.0));
             empty_rt.frame(0.0);
-            assert!(empty_rt
-                .elements()
-                .iter()
-                .any(|e| e.text.as_deref() == Some("Results · 0 rows")));
+            assert!(empty_rt.elements().iter().any(|e| {
+                e.key.as_deref() == Some("sql-results-empty-title")
+                    && e.text.as_deref() == Some("No result columns")
+            }));
             let mut state = State::default();
             fixture_sql_scene(&mut state);
             let mut rt = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.0));

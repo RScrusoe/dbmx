@@ -43,6 +43,17 @@ pub mod explain_view;
 /// request within that contract; the engine validates it independently too.
 pub const MAX_QUERY_ROWS: u32 = 500;
 
+/// A statement status page is a single `result` column. Swift labels these in
+/// the results toolbar so a non-SELECT acknowledgement is not read as data.
+pub fn is_statement_status_page(page: &TablePageRecord) -> bool {
+    page.column_count == 1
+        && page
+            .columns
+            .as_ref()
+            .and_then(|columns| columns.first())
+            .is_some_and(|column| column.name == "result")
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StatementSelection {
     Current,
@@ -973,7 +984,31 @@ fn query_error_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use my_dbms_ffi::TableColumnRecord;
     use std::sync::Mutex;
+
+    #[test]
+    fn statement_status_page_requires_a_single_result_column() {
+        let column = |name: &str| TableColumnRecord {
+            name: name.into(),
+            data_type: "text".into(),
+            nullable: true,
+            column_key: String::new(),
+            is_auto_increment: false,
+        };
+        let mut page = bounded_page(1, false);
+        page.column_count = 1;
+        page.columns = Some(vec![column("result")]);
+        assert!(is_statement_status_page(&page));
+
+        page.columns = Some(vec![column("id")]);
+        assert!(!is_statement_status_page(&page));
+        page.columns = Some(vec![column("result"), column("id")]);
+        page.column_count = 2;
+        assert!(!is_statement_status_page(&page));
+        page.columns = None;
+        assert!(!is_statement_status_page(&page));
+    }
 
     struct FakeApi {
         calls: Mutex<Vec<String>>,

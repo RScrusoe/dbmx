@@ -240,7 +240,16 @@ pub fn view<H: CommandPaletteHost>(host: &H, _: &mut Cx<H>, kit: &Kit) -> El {
         .child(card)
 }
 
+/// The view only borrows host state, so it cannot re-clamp on render. Clamp on
+/// each key event instead: cheap, and it covers Enter after an async catalog
+/// refresh returned fewer rows than the highlight was pointing at.
+fn clamp_highlight_to_results<H: CommandPaletteHost>(host: &mut H) {
+    let count = host.palette_results().items.len().min(RESULT_LIMIT);
+    host.palette_view_state_mut().highlight.clamp(count);
+}
+
 fn handle_key<H: CommandPaletteHost>(host: &mut H, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    clamp_highlight_to_results(host);
     match key_intent(&event.key, host.palette_view_state().query.text.is_empty()) {
         Some(PaletteKey::Down) => {
             move_highlight(host, 1, tx);
@@ -685,6 +694,51 @@ mod tests {
                 "a faded row must remain selectable"
             );
         }
+    }
+
+    #[test]
+    fn stale_highlight_is_clamped_after_results_shrink_and_enter_selects_the_last_row() {
+        let items = (0..5)
+            .map(|index| Item {
+                id: format!("action:{index}"),
+                title: format!("Row {index}"),
+                subtitle: None,
+                destination: Destination::Action(Action::NewTab),
+                recency_rank: None,
+                frequency: None,
+                search_text: None,
+            })
+            .collect();
+        let mut ui = CommandPaletteViewState::default();
+        ui.query.focused = true;
+        ui.highlight = PaletteHighlight::new(20);
+        let host = TestHost {
+            ui,
+            layer: Layer::Actions,
+            results: RankedResults {
+                items,
+                is_truncated: false,
+            },
+            selected: vec![],
+            dismissed: false,
+            back_handled: false,
+            query_changed_calls: 0,
+        };
+        let mut runtime = rune::Runtime::new(
+            host,
+            |host, cx| view(host, cx, &Kit::neutral(true)),
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        assert_eq!(runtime.state.ui.highlight.index, 20);
+        runtime.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        runtime.frame(0.1);
+        assert_eq!(runtime.state.ui.highlight.index, 4);
+        assert_eq!(runtime.state.selected, vec![("action:4".into(), false)]);
     }
 
     struct TestHost {

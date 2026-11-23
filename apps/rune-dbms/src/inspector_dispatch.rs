@@ -395,13 +395,15 @@ mod tests {
             let clipboard = rune::clipboard::memory();
             runtime.use_clipboard(&clipboard);
             runtime.frame(0.0);
+            runtime.frame(0.0);
             let rect = runtime
                 .elements()
-                .iter()
+                .into_iter()
                 .find(|e| e.key.as_deref() == Some("row-inspector-copy-2-4"))
                 .unwrap()
                 .rect;
             runtime.pointer_down(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+            runtime.frame(0.0);
             runtime.pointer_up(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
             runtime.frame(0.0);
             assert_eq!(

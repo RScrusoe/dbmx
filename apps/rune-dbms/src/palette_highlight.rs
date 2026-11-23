@@ -47,7 +47,9 @@ impl PaletteHighlight {
         self.should_scroll = false;
     }
 
-    #[cfg(test)]
+    /// Keep the highlight on a real row after the result list shrinks (for
+    /// example, an async catalog refresh). Swift does this whenever its list
+    /// changes; Rune clamps on the next key event with the current count.
     pub fn clamp(&mut self, count: usize) {
         self.index = if count == 0 {
             0

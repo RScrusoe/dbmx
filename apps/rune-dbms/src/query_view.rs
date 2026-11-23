@@ -32,7 +32,7 @@ use crate::ai_context::{build_prompt, PromptContext};
 use crate::grid::{inspector::InspectorValueStyle, GridState, HeaderSortScope};
 use crate::query_history::{HistoryEntry, HistoryStatus, QueryHistory, SnippetDraft};
 use rune::{col, el, row, text, Cx, El, Icon, Key, ScrollSpec, TextEdit, TextStyle, Tx};
-use rune_kit::{Button, ButtonVariant, Kit, TextInput};
+use rune_kit::{Button, ButtonVariant, Kit, Select, TextInput};
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
@@ -49,6 +49,8 @@ mod sql_highlighter;
 
 const ROW_LIMITS: [u32; 5] = [25, 50, 100, 200, MAX_QUERY_ROWS];
 const IDLE_PROMPT: &str = "Write a query and press Command-Return";
+const IDLE_PROMPT_SUGGESTIONS: &str =
+    "Suggestions include keywords, tables, and columns of referenced tables.";
 /// How long Stop keeps the server-side action available for the run it just
 /// handed off, while the database call may still be in flight.
 const SERVER_STOP_GRACE: Duration = Duration::from_secs(3);
@@ -153,6 +155,10 @@ fn editor_revision(editor: &TextEdit) -> u64 {
 pub struct QueryConsoleModel {
     pub editor: TextEdit,
     pub row_limit: u32,
+    /// Open state of the row-limit Select in the console header.
+    pub row_limit_select_open: bool,
+    /// Set when the installed result has exactly one `result` column.
+    pub result_is_status_page: bool,
     /// SQL submitted by the last run. Kept so a cleared editor can still show
     /// the Swift "previous run" hint; never persisted or logged.
     pub last_run_sql: String,
@@ -198,6 +204,8 @@ impl Default for QueryConsoleModel {
         Self {
             editor: TextEdit::new(""),
             row_limit: 200,
+            row_limit_select_open: false,
+            result_is_status_page: false,
             last_run_sql: String::new(),
             last_run_from_selection: false,
             controller: QueryConsoleController::new(),
@@ -373,6 +381,9 @@ pub fn query_completed<H: QueryConsoleHost>(
     model.active_token = None;
     match completed {
         Some(result) => {
+            if !was_load_more {
+                model.result_is_status_page = crate::query::is_statement_status_page(&result.page);
+            }
             model.result_rows = result.page.row_count as usize;
             model.has_more = result.page.has_more;
             model.message = completion_message_with_timing(
@@ -520,6 +531,7 @@ pub fn open_prefilled_sql_in_new_console_tab<H: QueryConsoleHost>(
 
 /// Mount inside the host's existing editor/results splitter.
 pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
+    let mut layer = Vec::new();
     let model = host.query_model();
     let running = matches!(model.controller.state(), QueryConsoleState::Running { .. });
     let current_enabled =
@@ -595,19 +607,27 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
         .on_press(|host: &mut H| format_editor(host))
         .build(kit)
         .key("query-format");
-    let limit = Button::new(format!("Limit {}", model.row_limit))
-        .variant(ButtonVariant::Neutral)
-        .help("Cycle the maximum rows returned by a query")
-        .on_press(|host: &mut H| {
+    let row_limit_options = ROW_LIMITS.map(|limit| limit.to_string());
+    let current_limit = model.row_limit.to_string();
+    let limit = Select::new("query-row-limit", &row_limit_options)
+        .label("Query row limit")
+        .current(Some(current_limit.as_str()))
+        .open(model.row_limit_select_open)
+        .on_toggle(|host: &mut H| {
             let model = host.query_model_mut();
-            let i = ROW_LIMITS
-                .iter()
-                .position(|limit| *limit == model.row_limit)
-                .unwrap_or(1);
-            model.row_limit = ROW_LIMITS[(i + 1) % ROW_LIMITS.len()];
+            model.row_limit_select_open = !model.row_limit_select_open;
         })
-        .build(kit)
-        .key("query-row-limit");
+        .on_close(|host: &mut H| host.query_model_mut().row_limit_select_open = false)
+        .on_choose(|host: &mut H, choice: &str, _| {
+            let model = host.query_model_mut();
+            if let Ok(limit) = choice.parse::<u32>() {
+                if ROW_LIMITS.contains(&limit) {
+                    model.row_limit = limit;
+                }
+            }
+            model.row_limit_select_open = false;
+        })
+        .build(kit, &mut layer);
     let history_button = Button::new("History")
         .variant(ButtonVariant::Neutral)
         .help("Recent queries for this profile and database")
@@ -686,9 +706,20 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
             .center()
             .py(6.0)
             .child(
-                text(IDLE_PROMPT)
-                    .font(TextStyle::new(14.0, 430.0))
-                    .color(t.text_muted),
+                col()
+                    .center()
+                    .gap(3.0)
+                    .child(
+                        text(IDLE_PROMPT)
+                            .font(TextStyle::new(14.0, 430.0))
+                            .color(t.text_muted),
+                    )
+                    .child(
+                        text(IDLE_PROMPT_SUGGESTIONS)
+                            .key("query-idle-prompt-suggestions")
+                            .font(TextStyle::new(11.0, 430.0))
+                            .color(t.text_faint),
+                    ),
             )
     } else {
         let mut status_row = row().w_full().center_y().gap(8.0).child(
@@ -709,14 +740,24 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                 "query-running-spinner",
             ));
         }
-        status_row
-            .child(
-                text(model.error.as_deref().unwrap_or(&model.message))
-                    .font(TextStyle::new(12.0, 430.0))
-                    .color(status_color)
-                    .w_full(),
-            )
-            .child(load_more_button)
+        status_row = status_row.child(
+            text(model.error.as_deref().unwrap_or(&model.message))
+                .font(TextStyle::new(12.0, 430.0))
+                .color(status_color)
+                .w_full(),
+        );
+        if model.result_is_status_page {
+            status_row = status_row.child(
+                text("Statement completed")
+                    .key("query-statement-status")
+                    .font(TextStyle::new(11.0, 430.0))
+                    .color(t.text_faint)
+                    .padding(3.0)
+                    .radius(4.0)
+                    .fill(t.layer_01),
+            );
+        }
+        status_row.child(load_more_button)
     };
 
     let result_sql = if model.last_run_sql.is_empty() {
@@ -805,6 +846,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
     };
 
     let gutter = sql_gutter::view(cx, t.text_faint);
+    let current_line = sql_gutter::current_line_band(cx, kit.selection().alpha(0.09));
 
     let mut toolbar = row()
         .w_full()
@@ -829,108 +871,113 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
                 .color(t.text_faint),
         );
 
-    col()
-        .key("query-console")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .gap(10.0)
-        .padding(14.0)
-        .fill(t.bg_base)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(
-                    text("SQL console")
-                        .role("heading")
-                        .level(1)
-                        .font(TextStyle::new(18.0, 650.0))
-                        .color(t.text_base),
-                )
-                .child(
-                    text(context_label)
-                        .font(TextStyle::new(11.0, 450.0))
-                        .color(t.text_muted),
-                )
-                .child(rune::spacer().grow(1.0))
-                .child(if let Some(hint) = previous_run_hint(model) {
-                    text(hint)
-                        .key("query-previous-run-hint")
-                        .font(TextStyle::new(11.0, 430.0))
-                        .color(t.text_faint)
-                } else {
-                    el().key("query-previous-run-hint-hidden").h(0.0)
-                })
-                .child(history_button)
-                .child(limit),
-        )
-        .child(
-            col()
-                .key("query-editor-frame")
-                .w_full()
-                .grow(1.0)
-                .min_h(120.0)
-                .padding(2.0)
-                .radius(9.0)
-                .fill(t.layer_01)
-                .border(1.0, t.border_muted)
-                .child(
-                    col()
-                        .key("sql-editor-scroll")
-                        .w_full()
-                        .h_full()
-                        .min_h(0.0)
-                        .padding(12.0)
-                        .pl(54.0)
-                        .scroll(ScrollSpec {
-                            stick_bottom: false,
-                        })
-                        .child(
-                            rune::text_input(
-                                &model.editor,
-                                TextStyle::new(13.0, 450.0).mono().lh(20.0),
-                            )
-                            .key("sql-editor")
-                            .w_full()
-                            .spans(sql_highlighter::spans(&model.editor.text, kit.dark))
-                            .color(t.text_base)
-                            .caret(t.text_base, kit.selection())
-                            .placeholder(
-                                "SELECT id, email FROM customers WHERE id = 42;",
-                                t.text_faint,
-                            )
-                            .on_edit(|host: &mut H| &mut host.query_model_mut().editor)
-                            // Rune's multiline paragraph submits plain Return by default.
-                            // Keep the SQL editor multiline, while Command–Return follows
-                            // the same current-statement action as the toolbar button.
-                            .on_submit(|host: &mut H, _| {
-                                host.query_model_mut().editor.insert("\n");
-                            })
-                            .on_input_key(|host: &mut H, event, tx| {
-                                handle_editor_key(host, event, tx)
-                            }),
-                        ),
-                )
-                .child(gutter)
-                .child(
-                    if let Some(placement) =
-                        completion_position.filter(|p| p.width > 0.0 && p.height > 0.0)
-                    {
-                        completion_popup(host, kit, kit.dark)
-                            .w(placement.width)
-                            .max_h(placement.height)
-                            .absolute(placement.x, placement.y)
+    rune_kit::root(
+        col()
+            .key("query-console")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .gap(10.0)
+            .padding(14.0)
+            .fill(t.bg_base)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        text("SQL console")
+                            .role("heading")
+                            .level(1)
+                            .font(TextStyle::new(18.0, 650.0))
+                            .color(t.text_base),
+                    )
+                    .child(
+                        text(context_label)
+                            .font(TextStyle::new(11.0, 450.0))
+                            .color(t.text_muted),
+                    )
+                    .child(rune::spacer().grow(1.0))
+                    .child(if let Some(hint) = previous_run_hint(model) {
+                        text(hint)
+                            .key("query-previous-run-hint")
+                            .font(TextStyle::new(11.0, 430.0))
+                            .color(t.text_faint)
                     } else {
-                        col().key("query-completion-hidden").h(0.0)
-                    },
-                ),
-        )
-        .child(toolbar)
-        .child(status)
-        .child(result_sql)
-        .child(super::explain_view::plan_view::<H>(host, kit))
+                        el().key("query-previous-run-hint-hidden").h(0.0)
+                    })
+                    .child(history_button)
+                    .child(limit),
+            )
+            .child(
+                col()
+                    .key("query-editor-frame")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(120.0)
+                    .padding(2.0)
+                    .radius(9.0)
+                    .fill(t.layer_01)
+                    .border(1.0, t.border_muted)
+                    // First child paints behind the text and line numbers.
+                    .child(current_line)
+                    .child(
+                        col()
+                            .key("sql-editor-scroll")
+                            .w_full()
+                            .h_full()
+                            .min_h(0.0)
+                            .padding(12.0)
+                            .pl(54.0)
+                            .scroll(ScrollSpec {
+                                stick_bottom: false,
+                            })
+                            .child(
+                                rune::text_input(
+                                    &model.editor,
+                                    TextStyle::new(13.0, 450.0).mono().lh(20.0),
+                                )
+                                .key("sql-editor")
+                                .w_full()
+                                .spans(sql_highlighter::spans(&model.editor.text, kit.dark))
+                                .color(t.text_base)
+                                .caret(t.text_base, kit.selection())
+                                .placeholder(
+                                    "SELECT id, email FROM customers WHERE id = 42;",
+                                    t.text_faint,
+                                )
+                                .on_edit(|host: &mut H| &mut host.query_model_mut().editor)
+                                // Rune's multiline paragraph submits plain Return by default.
+                                // Keep the SQL editor multiline, while Command–Return follows
+                                // the same current-statement action as the toolbar button.
+                                .on_submit(|host: &mut H, _| {
+                                    host.query_model_mut().editor.insert("\n");
+                                })
+                                .on_input_key(
+                                    |host: &mut H, event, tx| handle_editor_key(host, event, tx),
+                                ),
+                            ),
+                    )
+                    .child(gutter)
+                    .child(
+                        if let Some(placement) =
+                            completion_position.filter(|p| p.width > 0.0 && p.height > 0.0)
+                        {
+                            completion_popup(host, kit, kit.dark)
+                                .w(placement.width)
+                                .max_h(placement.height)
+                                .absolute(placement.x, placement.y)
+                        } else {
+                            col().key("query-completion-hidden").h(0.0)
+                        },
+                    ),
+            )
+            .child(toolbar)
+            .child(status)
+            .child(result_sql)
+            .child(super::explain_view::plan_view::<H>(host, kit)),
+        layer,
+    )
 }
 
 /// Load a historical statement back into the editor without running it.
@@ -4056,5 +4103,151 @@ mod tests {
             "moving back up must scroll the popup back toward the top: {:?}",
             selected.scrolled
         );
+    }
+
+    #[test]
+    fn current_line_band_tracks_the_caret_row() {
+        let mut host = QueryRunHost::default();
+        host.model.editor = TextEdit::new("SELECT 1;\nSELECT 2;\nSELECT 3;");
+        host.model.editor.focused = true;
+        host.model.editor.set_caret(0);
+        let mut runtime = query_console_runtime(host, (900.0, 620.0), false);
+        let first = mounted_element(&runtime, "sql-current-line");
+        assert!(
+            first.rect[3] >= 10.0 && first.rect[3] <= 30.0,
+            "band is one line tall: {:?}",
+            first.rect
+        );
+        let caret = mounted_element(&runtime, "sql-editor").caret.unwrap();
+        assert!(
+            caret[1] >= first.rect[1] - 1.0 && caret[1] <= first.rect[1] + first.rect[3] + 1.0,
+            "band covers the caret line: {:?} vs {:?}",
+            first.rect,
+            caret
+        );
+
+        runtime.update(|host, _| host.model.editor.set_caret("SELECT 1;\n".len()));
+        runtime.frame(1.0 / 60.0);
+        let second = mounted_element(&runtime, "sql-current-line");
+        let caret = mounted_element(&runtime, "sql-editor").caret.unwrap();
+        assert!(
+            second.rect[1] > first.rect[1] + 10.0,
+            "band follows the caret to the next row: {:?} -> {:?}",
+            first.rect,
+            second.rect
+        );
+        assert!(
+            caret[1] >= second.rect[1] - 1.0 && caret[1] <= second.rect[1] + second.rect[3] + 1.0,
+            "band still covers the moved caret: {:?} vs {:?}",
+            second.rect,
+            caret
+        );
+    }
+
+    #[test]
+    fn statement_status_page_mounts_a_status_label() {
+        let mut host = running_query_host();
+        let generation = host.dispatched[0].generation;
+        let mut page = result_page(1, false);
+        page.column_count = 1;
+        page.columns = Some(vec![query_column("result", "text")]);
+        query_completed(
+            &mut host,
+            generation,
+            Ok(QueryRunResult {
+                page,
+                statements_completed: 1,
+                continuation_guard: None,
+                rerun_notice: None,
+            }),
+        );
+        assert!(host.model.result_is_status_page);
+        let runtime = query_console_runtime(host, (900.0, 620.0), false);
+        let label = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("query-statement-status"))
+            .expect("statement status label");
+        assert_eq!(label.text.as_deref(), Some("Statement completed"));
+
+        let mut host = running_query_host();
+        let generation = host.dispatched[0].generation;
+        let mut page = result_page(1, false);
+        page.column_count = 1;
+        page.columns = Some(vec![query_column("id", "bigint")]);
+        query_completed(
+            &mut host,
+            generation,
+            Ok(QueryRunResult {
+                page,
+                statements_completed: 1,
+                continuation_guard: None,
+                rerun_notice: None,
+            }),
+        );
+        assert!(!host.model.result_is_status_page);
+        let runtime = query_console_runtime(host, (900.0, 620.0), false);
+        assert!(!mounted_keys(&runtime)
+            .iter()
+            .any(|key| key == "query-statement-status"));
+    }
+
+    #[test]
+    fn row_limit_select_offers_all_values_and_applies_the_chosen_one() {
+        let mut host = QueryRunHost::default();
+        host.model.row_limit = 50;
+        let mut runtime = query_console_runtime(host, (900.0, 620.0), false);
+        let trigger = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("query-row-limit-trigger"))
+            .expect("row limit select trigger");
+        assert_eq!(trigger.label.as_deref(), Some("Query row limit"));
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("value") && element.text.as_deref() == Some("50")
+        }));
+
+        runtime.update(|host, _| host.model.row_limit_select_open = true);
+        runtime.frame(1.0 / 60.0);
+        for value in ["25", "50", "100", "200", "500"] {
+            assert!(
+                runtime.elements().iter().any(|element| {
+                    element.role == "option" && element.label.as_deref() == Some(value)
+                }),
+                "row limit option {value} is missing"
+            );
+        }
+        let option = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.role == "option" && element.label.as_deref() == Some("500"))
+            .expect("500 option");
+        let (x, y) = (
+            option.rect[0] + option.rect[2] / 2.0,
+            option.rect[1] + option.rect[3] / 2.0,
+        );
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.model.row_limit, 500);
+        assert!(!runtime.state.model.row_limit_select_open);
+    }
+
+    #[test]
+    fn idle_prompt_shows_the_suggestions_second_line() {
+        let runtime = query_console_runtime(QueryRunHost::default(), (900.0, 620.0), false);
+        let second_line = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("query-idle-prompt-suggestions"))
+            .expect("idle suggestions line");
+        assert_eq!(
+            second_line.text.as_deref(),
+            Some("Suggestions include keywords, tables, and columns of referenced tables.")
+        );
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.text.as_deref() == Some(IDLE_PROMPT)));
     }
 }

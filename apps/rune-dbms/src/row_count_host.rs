@@ -1071,6 +1071,113 @@ mod tests {
     }
 
     #[test]
+    fn completed_exact_count_survives_unrelated_page_installs() {
+        let mut host = HostState::default();
+        let estimate = host
+            .set_context(Some(context("tab", "events")), vec![])
+            .unwrap();
+        let key = estimate.key.clone();
+        host.complete(
+            estimate.token,
+            &key,
+            CountAction::Estimate,
+            Ok(CountValue {
+                value: 1_200,
+                is_exact: false,
+            }),
+        );
+        let exact = host.exact_request().unwrap();
+        host.complete_worker(exact.completion(Ok(CountValue {
+            value: 1_100,
+            is_exact: true,
+        })));
+        let settled = RowCountState::Available(CountValue {
+            value: 1_100,
+            is_exact: true,
+        });
+        assert_eq!(host.state(), settled);
+
+        for _ in 0..3 {
+            host.reconcile_context(Some(context("tab", "events")), vec![]);
+            assert_eq!(host.state(), settled);
+            assert!(host
+                .set_context(Some(context("tab", "events")), vec![])
+                .is_none());
+            assert_eq!(host.state(), settled);
+        }
+
+        host.invalidate_exact();
+        assert_eq!(
+            host.state(),
+            RowCountState::Available(CountValue {
+                value: 1_200,
+                is_exact: false,
+            })
+        );
+        assert!(host.state().offers_exact_count());
+    }
+
+    #[test]
+    fn mounted_exact_count_stays_visible_until_an_explicit_refresh() {
+        let mut count = HostState::default();
+        let estimate = count
+            .set_context(Some(context("tab-a", "events")), vec![])
+            .unwrap();
+        assert!(count.complete_worker(estimate.completion(Ok(CountValue {
+            value: 4_212,
+            is_exact: false,
+        }))));
+        let exact = count.exact_request().unwrap();
+        assert!(count.complete_worker(exact.completion(Ok(CountValue {
+            value: 4_209,
+            is_exact: true,
+        }))));
+
+        let mut runtime = Runtime::new(
+            CountControlHost {
+                count,
+                exact_calls: 0,
+            },
+            count_control_view,
+            (420.0, 90.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let action = |rt: &Runtime<CountControlHost>| {
+            rt.elements()
+                .iter()
+                .find(|element| element.key.as_deref() == Some("status-footer-exact-count"))
+                .and_then(|element| element.label.as_deref().map(str::to_owned))
+        };
+        let has_text = |rt: &Runtime<CountControlHost>, text: &str| {
+            rt.elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some(text))
+        };
+        assert_eq!(action(&runtime).as_deref(), Some("Recount"));
+        assert!(has_text(&runtime, "of 4,209"));
+
+        // An unrelated page install for the same context keeps the result.
+        runtime.update(|state, _| {
+            state
+                .count
+                .reconcile_context(Some(context("tab-a", "events")), vec![]);
+            assert!(state
+                .count
+                .set_context(Some(context("tab-a", "events")), vec![])
+                .is_none());
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(action(&runtime).as_deref(), Some("Recount"));
+        assert!(has_text(&runtime, "of 4,209"));
+
+        runtime.update(|state, _| state.count.invalidate_exact());
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(action(&runtime).as_deref(), Some("Get exact count"));
+        assert!(has_text(&runtime, "of ~4.2K"));
+    }
+
+    #[test]
     fn fake_pageworker_completion_after_filter_reconcile_is_ignored() {
         let api = Arc::new(FakeCountApi::default());
         let mut host = HostState::default();

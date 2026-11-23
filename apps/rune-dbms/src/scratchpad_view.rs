@@ -67,8 +67,7 @@ pub fn view<H: ScratchpadHost>(host: &H, _: &mut Cx<H>, kit: &Kit, _: &mut Vec<E
         col()
             .key("scratchpad-empty")
             .w_full()
-            .grow(1.0)
-            .min_h(0.0)
+            .py(24.0)
             .center()
             .gap(8.0)
             .child(
@@ -85,8 +84,7 @@ pub fn view<H: ScratchpadHost>(host: &H, _: &mut Cx<H>, kit: &Kit, _: &mut Vec<E
         let mut list = col()
             .key("scratchpad-list")
             .w_full()
-            .grow(1.0)
-            .min_h(0.0)
+            .max_h(360.0)
             .gap(4.0)
             .padding(6.0)
             .scroll(ScrollSpec {
@@ -181,8 +179,6 @@ pub fn view<H: ScratchpadHost>(host: &H, _: &mut Cx<H>, kit: &Kit, _: &mut Vec<E
         .key("scratchpad-panel")
         .w_full()
         .max_w(340.0)
-        .h_full()
-        .min_h(0.0)
         .padding(12.0)
         .fill(colors.bg_base)
         .radius(12.0)

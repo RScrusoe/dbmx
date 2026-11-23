@@ -572,6 +572,22 @@ pub static CATALOG: &[Keybind] = &[
         source: "start_view.rs",
         probe: "fn database_chooser_key",
     },
+    Keybind {
+        action: "Find in cell editor",
+        chords: &[Chord::cmd("f")],
+        route: Route::Modals,
+        detail: "Focus the full-value editor's find field while the editor owns the keyboard.",
+        source: "main.rs",
+        probe: "cell_editor_view::focus_find(editor);",
+    },
+    Keybind {
+        action: "Copy cell value when unselected",
+        chords: &[Chord::cmd("c")],
+        route: Route::Modals,
+        detail: "Copy the whole cell value when the editor has no selection; a real selection still copies only itself.",
+        source: "main.rs",
+        probe: "cell_editor_view::copy_all_if_unselected(editor, tx)",
+    },
 ];
 
 pub fn all() -> &'static [Keybind] {

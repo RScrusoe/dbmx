@@ -1164,16 +1164,22 @@ pub fn prepare_page_with_timestamps(
     now: i64,
 ) -> Result<PreparedGridPage, GridError> {
     let table_key = table_key.into();
-    if page.row_count > page.page_size || page.column_chunks.len() != page.column_count as usize {
+    // A zero-row page carries no column chunks at all (chunks are column-wise
+    // slices of the rows), so its chunk count cannot match `column_count`.
+    // Validate chunk shape only for pages that actually contain rows.
+    let empty_page = page.row_count == 0;
+    if page.row_count > page.page_size
+        || (!empty_page && page.column_chunks.len() != page.column_count as usize)
+    {
         return Err(GridError::InvalidPageShape);
     }
 
-    // An empty result may report no columns and no chunks even though the
-    // caller already holds the schema. Reuse that schema so a zero-row page
-    // decodes into a valid empty grid instead of a decode failure. A page that
-    // carries its own metadata remains authoritative, and every non-empty page
-    // must still agree with its declared shape.
-    let shape_omitted = page.row_count == 0 && page.column_count == 0;
+    // An empty result may omit columns and chunks entirely, or declare the
+    // column count while still omitting metadata/chunks. Reuse the caller's
+    // cached schema in either case so a zero-row page decodes into a valid empty
+    // grid instead of a decode failure. A non-empty page that omits metadata,
+    // or whose metadata disagrees with its declared shape, is still rejected.
+    let shape_omitted = empty_page;
     let metadata = match &page.columns {
         Some(columns) if !columns.is_empty() => {
             if !shape_omitted && columns.len() != page.column_count as usize {
@@ -6115,5 +6121,99 @@ mod tests {
         sql_grid.select_column(0);
         assert_eq!(browse_grid.export_column_scope(), Some(vec![1]));
         assert_eq!(sql_grid.export_column_scope(), Some(vec![0]));
+    }
+
+    #[test]
+    fn zero_row_page_with_declared_columns_and_no_chunks_decodes_from_cache() {
+        // The exact shape that produced "The table page could not be decoded":
+        // a filter matching zero rows returns row_count=0, column_count=N, and
+        // NO column chunks (chunks are slices of rows). Assert both the omitted
+        // metadata and empty-metadata shapes.
+        let cached = vec![
+            TableColumnRecord {
+                name: "entity_id".into(),
+                data_type: "VARCHAR(36)".into(),
+                nullable: false,
+                column_key: "PRI".into(),
+                is_auto_increment: false,
+            },
+            TableColumnRecord {
+                name: "filter_id".into(),
+                data_type: "BIGINT".into(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+            TableColumnRecord {
+                name: "time_created".into(),
+                data_type: "DATETIME(6)".into(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+            TableColumnRecord {
+                name: "tenant_id".into(),
+                data_type: "BIGINT".into(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ];
+        for columns in [None, Some(Vec::new())] {
+            let page = TablePageRecord {
+                columns,
+                column_chunks: Vec::new(),
+                offset: 0,
+                page_size: 25,
+                has_more: false,
+                connection_acquire_ms: 0,
+                metadata_ms: 0,
+                query_decode_ms: 0,
+                pool_reused: false,
+                row_count: 0,
+                column_count: 4,
+                schema_generation: 1,
+                effective_sort: None,
+            };
+            let prepared = super::prepare_page_with_timestamps(
+                "profile:db:table",
+                &page,
+                Some(&cached),
+                crate::settings::TimestampDisplayMode::Raw,
+                0,
+            )
+            .expect("zero-row page with cached schema must decode");
+            let mut grid = GridState::default();
+            grid.install_page(prepared);
+            assert_eq!(grid.row_count(), 0);
+            assert_eq!(grid.column_metadata().len(), 4);
+        }
+    }
+
+    #[test]
+    fn non_empty_page_with_wrong_chunk_count_is_still_rejected() {
+        let page = TablePageRecord {
+            columns: None,
+            column_chunks: Vec::new(),
+            offset: 0,
+            page_size: 25,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 1,
+            column_count: 4,
+            schema_generation: 1,
+            effective_sort: None,
+        };
+        assert!(super::prepare_page_with_timestamps(
+            "profile:db:table",
+            &page,
+            None,
+            crate::settings::TimestampDisplayMode::Raw,
+            0,
+        )
+        .is_err());
     }
 }

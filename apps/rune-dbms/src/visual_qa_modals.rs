@@ -26,7 +26,7 @@ fn state_cell_editor_large_json() -> State {
             "{{\n  \"id\": 1001,\n  \"event\": \"invoice.created\",\n  \"metadata\": {{\n    \"tags\": [{tags}],\n    \"description\": \"{description}\"\n  }},\n  \"items\": [\n    {{ \"index\": 1, \"value\": \"synthetic\" }},\n    {{ \"index\": 2, \"value\": \"synthetic\" }},\n    {{ \"index\": 3, \"value\": \"synthetic\" }}\n  ]\n}}"
         );
         model.editor = TextEdit::new(json);
-        model.mode = CellEditorMode::Json;
+        model.mode = CellEditorMode::Text;
         model.is_null = false;
         model.truncated = false;
         model.loading = false;

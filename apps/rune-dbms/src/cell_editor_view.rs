@@ -77,7 +77,6 @@ pub fn with_source_cell_morph(
 pub enum CellEditorMode {
     #[default]
     Text,
-    Json,
     Tree,
 }
 
@@ -189,8 +188,9 @@ thread_local! {
     static JSON_SPANS: RefCell<Option<(String, SyntaxTheme, Rc<Vec<Span>>)>> = const { RefCell::new(None) };
 }
 
-fn editor_spans(source: &str, mode: CellEditorMode, kit: &Kit) -> Vec<Span> {
-    if mode != CellEditorMode::Json {
+fn editor_spans(source: &str, kit: &Kit) -> Vec<Span> {
+    if source.len() > 16 * 1024 * 1024 || serde_json::from_str::<serde_json::Value>(source).is_err()
+    {
         return Vec::new();
     }
     let theme = SyntaxTheme::from_kit(kit);
@@ -217,6 +217,14 @@ fn pretty_json(input: &str) -> Option<String> {
     }
     let value: serde_json::Value = serde_json::from_str(input).ok()?;
     serde_json::to_string_pretty(&value).ok()
+}
+
+/// Only objects and arrays have rows to expand. Scalars such as the plain number
+/// `3384364471276985052` are valid JSON but offer no tree, matching the row
+/// inspector's `tree_if_eligible` detector.
+fn json_tree_value(text: &str) -> Option<Rc<serde_json::Value>> {
+    let value = serde_json::from_str::<serde_json::Value>(text.trim()).ok()?;
+    (value.is_object() || value.is_array()).then(|| Rc::new(value))
 }
 
 fn compact_json(input: &str) -> String {
@@ -449,7 +457,7 @@ fn navigate_match(model: &mut CellEditorModel, forward: bool) {
         return;
     }
     if model.mode == CellEditorMode::Tree {
-        model.mode = CellEditorMode::Json;
+        model.mode = CellEditorMode::Text;
     }
     if matches.is_empty() {
         return;
@@ -603,12 +611,59 @@ impl CellEditorModel {
             }
         }
         drop(cached);
-        let value = serde_json::from_str::<serde_json::Value>(text)
-            .ok()
-            .map(Rc::new);
+        let value = json_tree_value(text);
         *self.parsed_json.borrow_mut() = Some((text.clone(), value.clone()));
         value
     }
+}
+
+/// Focus the Find field for Cmd+F. The host calls this from its global key
+/// handler before the modal guard, because the editor is mounted as an overlay
+/// and would otherwise never see the chord.
+pub fn focus_find(model: &mut CellEditorModel) {
+    model.editor.focused = false;
+    model.find.focused = true;
+}
+
+/// Copy the complete cell value when the focused editor field has no selected
+/// text, matching Swift's `onCopyAll`. Returns true when the clipboard was
+/// written so the caller can consume Cmd+C and avoid Rune's copy of the empty
+/// selection on the same key. Rune exposes field selection through
+/// `TextEdit::anchor`/`focus`; `Tx::text_selection` only covers `El::selectable`
+/// text, not a focused text field.
+pub fn copy_all_if_unselected(model: &CellEditorModel, tx: &mut rune::Tx) -> bool {
+    let focused = if model.find.focused {
+        &model.find
+    } else {
+        &model.editor
+    };
+    if focused.anchor != focused.focus
+        || model.truncated
+        || model.loading
+        || model.is_null
+        || model.editor.text.is_empty()
+    {
+        return false;
+    }
+    tx.copy(&model.editor.text);
+    true
+}
+
+/// Rune delivers keys to a focused text field before the app's global handler;
+/// claim the two Swift editor chords at that boundary too.
+fn cell_editor_input_key<H: CellEditorHost>(
+    host: &mut H,
+    event: &rune::KeyEvent,
+    tx: &mut rune::Tx,
+) -> bool {
+    if event.is_command('f') {
+        focus_find(host.cell_editor_mut());
+        return true;
+    }
+    if event.is_command('c') {
+        return copy_all_if_unselected(host.cell_editor(), tx);
+    }
+    false
 }
 
 impl CellEditorModel {
@@ -634,6 +689,11 @@ impl CellEditorModel {
             CellValue::Text(value) => Some(value.clone()),
         };
         let editor_text = initial_json.clone().unwrap_or(raw_editor_text);
+        let initial_mode = if json_tree_value(&editor_text).is_some() {
+            CellEditorMode::Tree
+        } else {
+            CellEditorMode::Text
+        };
         let controller = target
             .clone()
             .map(|target| CellEditorController::new(target, initial.clone(), truncated));
@@ -646,11 +706,7 @@ impl CellEditorModel {
             ),
             editor: TextEdit::new(editor_text),
             find: TextEdit::new(""),
-            mode: if initial_json.is_some() {
-                CellEditorMode::Tree
-            } else {
-                CellEditorMode::Text
-            },
+            mode: initial_mode,
             is_null: matches!(initial, CellValue::Null),
             target,
             controller,
@@ -812,12 +868,13 @@ pub fn read_completed<H: CellEditorHost>(host: &mut H, result: CellReadResult) {
                 CellValue::Text(value) => {
                     model.is_null = false;
                     let pretty = pretty_json(value);
-                    model.mode = if pretty.is_some() {
+                    let text = pretty.clone().unwrap_or_else(|| value.clone());
+                    model.mode = if json_tree_value(&text).is_some() {
                         CellEditorMode::Tree
                     } else {
                         CellEditorMode::Text
                     };
-                    model.editor = TextEdit::new(pretty.unwrap_or_else(|| value.clone()));
+                    model.editor = TextEdit::new(text);
                 }
             }
             let loaded = match controller.value() {
@@ -1017,14 +1074,11 @@ pub fn guarded_update_completed<H: CellEditorHost>(
 /// compares against the captured original.
 fn install_conflict_value(model: &mut CellEditorModel, value: &CellValue) {
     model.is_null = matches!(value, CellValue::Null);
-    let (text, pretty) = match value {
-        CellValue::Null => (String::new(), None),
-        CellValue::Text(value) => {
-            let pretty = pretty_json(value);
-            (pretty.clone().unwrap_or_else(|| value.clone()), pretty)
-        }
+    let text = match value {
+        CellValue::Null => String::new(),
+        CellValue::Text(value) => pretty_json(value).unwrap_or_else(|| value.clone()),
     };
-    model.mode = if pretty.is_some() {
+    model.mode = if json_tree_value(&text).is_some() {
         CellEditorMode::Tree
     } else {
         CellEditorMode::Text
@@ -1068,48 +1122,35 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
     } else {
         format!("{} matches", model.match_count)
     };
-    let switch_mode = Button::new(match model.mode {
-        CellEditorMode::Text => "JSON",
-        CellEditorMode::Json if parsed_json.is_some() => "Tree",
-        CellEditorMode::Json | CellEditorMode::Tree => "Text",
-    })
-    .variant(ButtonVariant::Neutral)
-    .disabled(model.loading)
-    .on_press(|host: &mut H| {
-        let model = host.cell_editor_mut();
-        match model.mode {
-            CellEditorMode::Text => {
-                if let Some(pretty) = pretty_json(&model.editor.text) {
-                    model.editor.replace_text(pretty);
-                    model.mode = CellEditorMode::Json;
-                    model.error = None;
-                    model.update_match_count();
-                } else {
-                    model.error = Some(
-                        "This value is not valid JSON. Switch to Text to save it as plain text."
-                            .into(),
-                    );
+    let json_tree_available = parsed_json.is_some();
+    let switch_mode = json_tree_available.then(|| {
+        Button::new(match model.mode {
+            CellEditorMode::Text => "Tree",
+            CellEditorMode::Tree => "Text",
+        })
+        .variant(ButtonVariant::Neutral)
+        .disabled(model.loading)
+        .on_press(|host: &mut H| {
+            let model = host.cell_editor_mut();
+            match model.mode {
+                CellEditorMode::Text => {
+                    if model.parsed_json().is_some() {
+                        model.mode = CellEditorMode::Tree;
+                        model.error = None;
+                    }
                 }
-            }
-            CellEditorMode::Json => {
-                if model.parsed_json().is_some() {
-                    model.mode = CellEditorMode::Tree;
-                } else {
+                CellEditorMode::Tree => {
+                    let compact = compact_json(&model.editor.text);
+                    if compact != model.editor.text {
+                        model.editor.replace_text(compact);
+                        model.draft_changed();
+                    }
                     model.mode = CellEditorMode::Text;
-                    model.error = None;
                 }
             }
-            CellEditorMode::Tree => {
-                let compact = compact_json(&model.editor.text);
-                if compact != model.editor.text {
-                    model.editor.replace_text(compact);
-                    model.draft_changed();
-                }
-                model.mode = CellEditorMode::Text;
-            }
-        }
-    })
-    .build(kit);
+        })
+        .build(kit)
+    });
     let copy = Button::new("Copy All")
         .variant(ButtonVariant::Neutral)
         .on_press_tx(|host: &mut H, tx: &mut rune::Tx| {
@@ -1206,8 +1247,10 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
             .font(TextStyle::new(15.0, 620.0))
             .color(t.text_base),
         )
-        .child(rune::spacer().grow(1.0))
-        .child(switch_mode);
+        .child(rune::spacer().grow(1.0));
+    if let Some(switch_mode) = switch_mode {
+        toolbar = toolbar.child(switch_mode);
+    }
     if model.mode == CellEditorMode::Tree {
         toolbar = toolbar
             .child(
@@ -1284,6 +1327,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                                 .color(t.text_base)
                                 .placeholder("Find in this value", t.text_faint)
                                 .on_edit(|host: &mut H| &mut host.cell_editor_mut().find)
+                                .on_input_key(cell_editor_input_key::<H>)
                                 .on_input_change(|host: &mut H, _| {
                                     host.cell_editor_mut().update_match_count();
                                 }),
@@ -1329,8 +1373,9 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                 .radius(8.0)
                 .fill(t.layer_01)
                 .border(1.0, t.border_muted)
-                .child(if model.mode == CellEditorMode::Tree {
-                    if let Some(value) = parsed_json.as_ref() {
+                .child(
+                    if let (CellEditorMode::Tree, Some(value)) = (model.mode, parsed_json.as_ref())
+                    {
                         let mut nodes = 0;
                         col()
                             .key("cell-editor-json-tree")
@@ -1351,55 +1396,50 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                                 &mut nodes,
                             ))
                     } else {
-                        text("Invalid JSON")
-                            .key("cell-editor-json-tree")
-                            .color(t.text_muted)
+                        col()
+                            .key("cell-editor-value-scroll")
                             .w_full()
                             .h_full()
-                    }
-                } else {
-                    col()
-                        .key("cell-editor-value-scroll")
-                        .w_full()
-                        .h_full()
-                        .min_h(0.0)
-                        .scroll(ScrollSpec {
-                            stick_bottom: false,
-                        })
-                        .child(
-                            rune::text_input(
-                                &model.editor,
-                                TextStyle::new(13.0, 450.0).mono().lh(20.0),
-                            )
-                            .spans(editor_spans(&model.editor.text, model.mode, kit))
-                            .key("cell-editor-text")
-                            .w_full()
-                            .min_h(value_viewport_height)
-                            .color(t.text_base)
-                            .caret(t.text_base, kit.selection())
-                            .placeholder(
-                                if model.is_null {
-                                    "SQL NULL"
-                                } else {
-                                    "Cell value"
-                                },
-                                t.text_faint,
-                            )
-                            .disabled(
-                                !model.editable()
-                                    || has_conflict
-                                    || model.is_null
-                                    || model.mode == CellEditorMode::Tree,
-                            )
-                            .on_edit(|host: &mut H| &mut host.cell_editor_mut().editor)
-                            .on_input_change(|host: &mut H, _| {
-                                host.cell_editor_mut().draft_changed();
+                            .min_h(0.0)
+                            .scroll(ScrollSpec {
+                                stick_bottom: false,
                             })
-                            .on_submit(|host: &mut H, _| {
-                                insert_newline(host.cell_editor_mut());
-                            }),
-                        )
-                }),
+                            .child(
+                                rune::text_input(
+                                    &model.editor,
+                                    TextStyle::new(13.0, 450.0).mono().lh(20.0),
+                                )
+                                .spans(editor_spans(&model.editor.text, kit))
+                                .key("cell-editor-text")
+                                .w_full()
+                                .min_h(value_viewport_height)
+                                .color(t.text_base)
+                                .caret(t.text_base, kit.selection())
+                                .placeholder(
+                                    if model.is_null {
+                                        "SQL NULL"
+                                    } else {
+                                        "Cell value"
+                                    },
+                                    t.text_faint,
+                                )
+                                .disabled(
+                                    !model.editable()
+                                        || has_conflict
+                                        || model.is_null
+                                        || model.mode == CellEditorMode::Tree,
+                                )
+                                .on_edit(|host: &mut H| &mut host.cell_editor_mut().editor)
+                                .on_input_key(cell_editor_input_key::<H>)
+                                .on_input_change(|host: &mut H, _| {
+                                    host.cell_editor_mut().draft_changed();
+                                })
+                                .on_submit(|host: &mut H, _| {
+                                    insert_newline(host.cell_editor_mut());
+                                }),
+                            )
+                    },
+                ),
         );
 
     if let Some(preview) = model
@@ -1657,7 +1697,7 @@ mod tests {
             ));
         }
         let kit = Kit::neutral(true);
-        let spans = editor_spans(source, CellEditorMode::Json, &kit);
+        let spans = editor_spans(source, &kit);
         assert!(!spans.is_empty());
         assert!(spans
             .iter()
@@ -1668,7 +1708,7 @@ mod tests {
                 && !span.mono
                 && span.bg.is_none()
                 && span.underline.is_none()));
-        assert!(editor_spans(source, CellEditorMode::Text, &kit).is_empty());
+        assert!(editor_spans("ordinary text", &kit).is_empty());
         assert_eq!(
             source,
             r#"{"名前":"é😀", "n": 12.5, "ok": true, "x": null}"#
@@ -1912,6 +1952,111 @@ mod tests {
         assert_eq!(model.mode, CellEditorMode::Tree);
         assert!(model.editor.text.contains('\n'));
         assert_eq!(model.editor.text, pretty_json(raw).unwrap());
+    }
+
+    #[test]
+    fn only_structured_json_offers_a_tree() {
+        assert!(json_tree_value("3384364471276985052").is_none());
+        assert!(json_tree_value("null").is_none());
+        assert!(json_tree_value("\"text\"").is_none());
+        assert!(json_tree_value("{invalid").is_none());
+        assert!(json_tree_value(r#"{"a":1}"#).is_some());
+        assert!(json_tree_value("[1,2]").is_some());
+    }
+
+    #[test]
+    fn plain_number_has_no_tree_mode_or_tree_controls() {
+        let model = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Text("3384364471276985052".into()),
+            false,
+            false,
+        );
+        assert_eq!(model.mode, CellEditorMode::Text);
+        let mut runtime = rune::Runtime::new(
+            Host { model },
+            tree_test_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let labels: Vec<&str> = elements
+            .iter()
+            .filter(|element| element.role == "button")
+            .filter_map(|element| element.label.as_deref())
+            .collect();
+        for label in ["Tree", "JSON", "Expand All", "Collapse All"] {
+            assert!(!labels.contains(&label), "unexpected control {label}");
+        }
+        assert!(labels.contains(&"Copy All"));
+        assert!(!elements
+            .iter()
+            .any(|element| element.key.as_deref() == Some("cell-editor-json-tree")));
+        assert!(elements
+            .iter()
+            .any(|element| element.key.as_deref() == Some("cell-editor-text")));
+    }
+
+    #[test]
+    fn structured_json_has_exactly_two_modes_and_tree_controls_only_in_tree() {
+        let model = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Text(r#"{"name":"value","items":[1,2]}"#.into()),
+            false,
+            false,
+        );
+        assert_eq!(model.mode, CellEditorMode::Tree);
+        let mount = |model| {
+            let mut runtime = rune::Runtime::new(
+                Host { model },
+                tree_test_view,
+                (900.0, 620.0),
+                rune::Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            runtime
+        };
+        let labels = |rt: &rune::Runtime<Host>| -> Vec<String> {
+            rt.elements()
+                .iter()
+                .filter(|element| element.role == "button")
+                .filter_map(|element| element.label.as_deref().map(str::to_owned))
+                .collect()
+        };
+        let has_key = |rt: &rune::Runtime<Host>, key: &str| {
+            rt.elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some(key))
+        };
+        let mut tree_runtime = mount(model);
+        let tree_labels = labels(&tree_runtime);
+        assert!(tree_labels.contains(&"Text".to_owned()));
+        assert!(tree_labels.contains(&"Expand All".to_owned()));
+        assert!(tree_labels.contains(&"Collapse All".to_owned()));
+        assert!(!tree_labels.contains(&"Tree".to_owned()));
+        assert!(!tree_labels.contains(&"JSON".to_owned()));
+        assert!(has_key(&tree_runtime, "cell-editor-json-tree"));
+
+        click_host_button(&mut tree_runtime, "Text");
+        assert_eq!(tree_runtime.state.model.mode, CellEditorMode::Text);
+        let mut text_runtime = mount(tree_runtime.state.model);
+        let text_labels = labels(&text_runtime);
+        assert!(text_labels.contains(&"Tree".to_owned()));
+        assert!(!text_labels.contains(&"Expand All".to_owned()));
+        assert!(!text_labels.contains(&"Collapse All".to_owned()));
+        assert!(!text_labels.contains(&"JSON".to_owned()));
+        assert!(!has_key(&text_runtime, "cell-editor-json-tree"));
+        assert!(has_key(&text_runtime, "cell-editor-text"));
+
+        click_host_button(&mut text_runtime, "Tree");
+        assert_eq!(text_runtime.state.model.mode, CellEditorMode::Tree);
+        let restored_runtime = mount(text_runtime.state.model);
+        let restored = labels(&restored_runtime);
+        assert!(restored.contains(&"Text".to_owned()));
+        assert!(restored.contains(&"Expand All".to_owned()));
+        assert!(restored.contains(&"Collapse All".to_owned()));
+        assert!(has_key(&restored_runtime, "cell-editor-json-tree"));
     }
 
     #[test]
@@ -2261,6 +2406,133 @@ mod tests {
     }
 
     #[test]
+    fn cmd_f_focuses_find_through_public_helper() {
+        use rune::{Key, KeyEvent};
+
+        let model = CellEditorModel::new(None, CellValue::Text("alpha beta".into()), false, true);
+        let mut runtime = rune::Runtime::new(
+            Host { model },
+            tree_test_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        assert!(
+            !runtime
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("cell-editor-find"))
+                .expect("Find input")
+                .focused
+        );
+
+        // This is the call the host's global key handler makes before its modal guard.
+        runtime.update(|state: &mut Host, _| focus_find(&mut state.model));
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.model.find.focused);
+        assert!(!runtime.state.model.editor.focused);
+        assert!(
+            runtime
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("cell-editor-find"))
+                .expect("Find input")
+                .focused
+        );
+
+        for character in "beta".chars() {
+            runtime.key(KeyEvent {
+                key: Key::Text(character.to_string()),
+                mods: Default::default(),
+            });
+        }
+        runtime.frame(2.0 / 60.0);
+        assert_eq!(runtime.state.model.find.text, "beta");
+        assert_eq!(runtime.state.model.editor.text, "alpha beta");
+    }
+
+    #[test]
+    fn cmd_c_copies_whole_value_only_with_an_empty_selection() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let value = "alpha beta";
+        let clipboard = rune::clipboard::memory();
+        let model = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Text(value.into()),
+            false,
+            false,
+        );
+        let mut runtime = rune::Runtime::new(
+            Host { model },
+            tree_test_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.use_clipboard(&clipboard);
+        runtime.frame(0.0);
+        let field = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("cell-editor-text"))
+            .expect("value field");
+        let point = (field.rect[0] + 10.0, field.rect[1] + 10.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.model.editor.focused);
+
+        // Direct helper call (the host's global-handler path), caret-only selection.
+        let mut copied = false;
+        runtime.update(|state: &mut Host, tx| {
+            copied = copy_all_if_unselected(&state.model, tx);
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(copied);
+        assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(value));
+
+        // A non-empty selection belongs to native copy, including on the direct path.
+        runtime.update(|state: &mut Host, _| {
+            state.model.editor.anchor = 0;
+            state.model.editor.focus = 5;
+        });
+        let mut copied = true;
+        runtime.update(|state: &mut Host, tx| {
+            copied = copy_all_if_unselected(&state.model, tx);
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(!copied);
+        assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(value));
+
+        let cmd_c = || KeyEvent {
+            key: Key::Command('c'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        runtime.update(|_, tx| tx.copy("sentinel"));
+        runtime.frame(1.0 / 60.0);
+        runtime.key(cmd_c());
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("alpha")
+        );
+
+        // Caret-only selection: the input-level handler claims Cmd+C before
+        // Rune can copy the empty selection over the complete value.
+        runtime.update(|state: &mut Host, _| {
+            state.model.editor.anchor = state.model.editor.focus;
+        });
+        runtime.update(|_, tx| tx.copy("sentinel"));
+        runtime.frame(1.0 / 60.0);
+        runtime.key(cmd_c());
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(value));
+    }
+
+    #[test]
     fn finding_in_default_tree_shows_json_without_changing_value() {
         let model = CellEditorModel::new(
             None,
@@ -2294,7 +2566,7 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert_eq!(runtime.state.model.mode, CellEditorMode::Tree);
         click_host_button(&mut runtime, "Next");
-        assert_eq!(runtime.state.model.mode, CellEditorMode::Json);
+        assert_eq!(runtime.state.model.mode, CellEditorMode::Text);
         assert!(runtime
             .elements()
             .iter()
@@ -2303,7 +2575,7 @@ mod tests {
         assert_eq!(runtime.state.model.editor.text, original);
         runtime.state.model.mode = CellEditorMode::Tree;
         click_host_button(&mut runtime, "Previous");
-        assert_eq!(runtime.state.model.mode, CellEditorMode::Json);
+        assert_eq!(runtime.state.model.mode, CellEditorMode::Text);
         assert_eq!(runtime.state.model.editor.selected(), "needle");
         assert_eq!(runtime.state.model.editor.text, original);
     }
