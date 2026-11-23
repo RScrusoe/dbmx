@@ -144,6 +144,7 @@ impl GridState {
 
 /// Decoded, bounded page projection. Construct this away from the UI thread;
 /// installing it only swaps vectors and resets small interaction state.
+#[derive(Debug)]
 pub struct PreparedGridPage {
     table_key: String,
     schema_generation: u64,
@@ -1143,6 +1144,15 @@ pub fn prepare_page(
     )
 }
 
+fn cached_metadata(
+    cached_columns: Option<&[TableColumnRecord]>,
+) -> Result<Vec<TableColumnRecord>, GridError> {
+    cached_columns
+        .filter(|columns| !columns.is_empty())
+        .map(|columns| columns.to_vec())
+        .ok_or(GridError::MissingColumnMetadata)
+}
+
 /// Decode and format one bounded page on its caller's worker. Raw values stay
 /// untouched in `raw_values`; only the presentation projection and find index
 /// see the rendered timestamp text.
@@ -1158,15 +1168,33 @@ pub fn prepare_page_with_timestamps(
         return Err(GridError::InvalidPageShape);
     }
 
+    // An empty result may report no columns and no chunks even though the
+    // caller already holds the schema. Reuse that schema so a zero-row page
+    // decodes into a valid empty grid instead of a decode failure. A page that
+    // carries its own metadata remains authoritative, and every non-empty page
+    // must still agree with its declared shape.
+    let shape_omitted = page.row_count == 0 && page.column_count == 0;
     let metadata = match &page.columns {
-        Some(columns) => columns.clone(),
-        None => cached_columns
-            .ok_or(GridError::MissingColumnMetadata)?
-            .to_vec(),
+        Some(columns) if !columns.is_empty() => {
+            if !shape_omitted && columns.len() != page.column_count as usize {
+                return Err(GridError::InvalidPageShape);
+            }
+            columns.clone()
+        }
+        Some(_) => {
+            if !shape_omitted {
+                return Err(GridError::InvalidPageShape);
+            }
+            cached_metadata(cached_columns)?
+        }
+        None => {
+            let cached = cached_metadata(cached_columns)?;
+            if !shape_omitted && cached.len() != page.column_count as usize {
+                return Err(GridError::InvalidPageShape);
+            }
+            cached
+        }
     };
-    if metadata.len() != page.column_count as usize {
-        return Err(GridError::InvalidPageShape);
-    }
 
     let columns: Vec<GridColumn> = metadata
         .into_iter()
@@ -1181,7 +1209,10 @@ pub fn prepare_page_with_timestamps(
             ),
             name: column.name.clone(),
             data_type: column.data_type.clone(),
-            kind: page.column_chunks[index].kind,
+            kind: page
+                .column_chunks
+                .get(index)
+                .map_or(ColumnKind::Text, |chunk| chunk.kind),
             primary_key: column.column_key == "PRI",
             metadata: column,
         })
@@ -1200,10 +1231,12 @@ pub fn prepare_page_with_timestamps(
         .collect::<Vec<_>>();
     // Columnar values are indexed by non-null slot; computing those slots once
     // per chunk avoids rescanning the null bitmap for every row and column.
-    let row_to_slot: Vec<Vec<usize>> = page
-        .column_chunks
-        .iter()
-        .map(|chunk| row_to_slots(chunk, row_count))
+    let row_to_slot: Vec<Vec<usize>> = (0..columns.len())
+        .map(|column| {
+            page.column_chunks
+                .get(column)
+                .map_or_else(Vec::new, |chunk| row_to_slots(chunk, row_count))
+        })
         .collect();
     let mut rows: Vec<GridRow> = (0..row_count)
         .map(|row| {
@@ -2512,6 +2545,133 @@ mod tests {
         .unwrap();
         assert_eq!(prepared.rows[0].values[0], "NULL");
         assert_eq!(prepared.rows[0].raw_values[0], None);
+    }
+
+    #[test]
+    fn zero_row_page_with_shape_omitted_reuses_cached_columns() {
+        let cached = page(&[]).columns.clone().unwrap();
+        let mut empty = page(&[]);
+        empty.columns = None;
+        empty.column_chunks.clear();
+        empty.column_count = 0;
+
+        let prepared = prepare_page_with_timestamps(
+            "profile/db/table",
+            &empty,
+            Some(&cached),
+            crate::settings::TimestampDisplayMode::Raw,
+            0,
+        )
+        .unwrap();
+        assert!(prepared.rows.is_empty());
+        assert_eq!(prepared.columns.len(), 1);
+        assert_eq!(prepared.columns[0].name, "id");
+
+        let mut state = GridState::default();
+        state.install_page(prepared);
+        assert_eq!(state.row_count(), 0);
+        assert_eq!(state.column_metadata().len(), 1);
+    }
+
+    #[test]
+    fn zero_row_page_keeps_its_own_metadata_without_cached_columns() {
+        let mut empty = page(&[]);
+        empty.column_chunks.clear();
+        empty.column_count = 0;
+        let prepared = prepare_page("profile/db/table", &empty, None).unwrap();
+        assert!(prepared.rows.is_empty());
+        assert_eq!(prepared.columns[0].name, "id");
+    }
+
+    #[test]
+    fn zero_row_page_without_any_column_metadata_reports_a_honest_error() {
+        let mut empty = page(&[]);
+        empty.columns = None;
+        empty.column_chunks.clear();
+        empty.column_count = 0;
+        assert!(matches!(
+            prepare_page("profile/db/table", &empty, None),
+            Err(GridError::MissingColumnMetadata)
+        ));
+
+        empty.columns = Some(Vec::new());
+        assert!(matches!(
+            prepare_page("profile/db/table", &empty, None),
+            Err(GridError::MissingColumnMetadata)
+        ));
+    }
+
+    #[test]
+    fn non_empty_malformed_pages_are_still_rejected() {
+        let mut too_many_columns = page(&[11]);
+        too_many_columns.column_count = 2;
+        assert!(matches!(
+            prepare_page("profile/db/table", &too_many_columns, None),
+            Err(GridError::InvalidPageShape)
+        ));
+
+        let mut missing_metadata = page(&[11]);
+        missing_metadata.columns = None;
+        let mut cached = page(&[]).columns.clone().unwrap();
+        cached.push(cached[0].clone());
+        assert!(matches!(
+            prepare_page("profile/db/table", &missing_metadata, Some(&cached)),
+            Err(GridError::InvalidPageShape)
+        ));
+
+        let mut shape_omitted = page(&[11]);
+        shape_omitted.columns = None;
+        shape_omitted.column_count = 0;
+        assert!(matches!(
+            prepare_page("profile/db/table", &shape_omitted, None),
+            Err(GridError::InvalidPageShape)
+        ));
+    }
+
+    #[test]
+    fn empty_page_mounted_grid_keeps_headers_with_no_rows() {
+        #[derive(Default)]
+        struct EmptyPageState {
+            grid: GridState,
+        }
+        impl GridStateAccess for EmptyPageState {
+            fn grid_state(&self) -> &GridState {
+                &self.grid
+            }
+            fn grid_state_mut(&mut self) -> &mut GridState {
+                &mut self.grid
+            }
+        }
+        fn view(state: &EmptyPageState, cx: &mut rune::Cx<EmptyPageState>) -> El {
+            let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+            build(state, &kit, |_, _, _, _| {})
+        }
+
+        let cached = page(&[]).columns.clone().unwrap();
+        let mut empty = page(&[]);
+        empty.columns = None;
+        empty.column_chunks.clear();
+        empty.column_count = 0;
+        let mut state = EmptyPageState::default();
+        state
+            .grid
+            .install_page(prepare_page("profile/db/table", &empty, Some(&cached)).unwrap());
+        let mut runtime =
+            rune::Runtime::new(state, view, (900.0, 620.0), rune::Env::new(false, 1.0));
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        assert!(
+            elements
+                .iter()
+                .any(|element| element.text.as_deref() == Some("id")),
+            "the cached column header stays visible on an empty page"
+        );
+        assert!(
+            !elements
+                .iter()
+                .any(|element| element.text.as_deref() == Some("NULL")),
+            "an empty page must not render placeholder cells"
+        );
     }
 
     #[test]

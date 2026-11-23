@@ -2791,7 +2791,7 @@ fn request_table_page_inner(
                 let prepared_diff = diff_page.map(|page| {
                     let visible = diff_baseline
                         .as_deref()
-                        .and_then(|previous| snapshot_diff::diff(previous, &page))
+                        .and_then(|previous| snapshot_diff::diff_across_requests(previous, &page))
                         .map(Arc::new);
                     (Arc::new(page), diff_baseline.clone(), visible)
                 });
@@ -2968,7 +2968,9 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                 s.retained_data_error = None;
                 s.retained_page_status = None;
                 s.set_connection_status(ConnectionStatus::Connected);
-                s.grid_has_more = has_more;
+                // An empty page has nothing to page forward from, even when a
+                // connector reports a continuation cursor.
+                s.grid_has_more = has_more && row_count > 0;
                 s.browse.offset = page_offset;
                 s.browse.keyset_cursor = next_primary_key;
                 s.current_view_sql_generation = s.current_view_sql_generation.wrapping_add(1);
@@ -3446,6 +3448,17 @@ fn route_escape_with_focus(state: &mut State, tx: &mut Tx) -> bool {
     handled
 }
 
+/// The filter editor owns the keyboard when any of its value fields or the
+/// legacy single-value filter field is focused. Unlike search boxes or the SQL
+/// editor, Cmd+R must still apply this text while the user is typing here.
+fn filter_editor_focused(s: &State) -> bool {
+    s.filter_value.focused
+        || s.filter_editor
+            .rows
+            .iter()
+            .any(|row| row.value_edit.focused || row.second_value_edit.focused)
+}
+
 fn text_input_owns_focus(s: &State, tx: &Tx) -> bool {
     let focused_key = tx.focused();
     let key_is_text_input = focused_key.is_some_and(|key| {
@@ -3587,7 +3600,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         && s.route == Route::Browse
         && s.table.is_some()
         && !modal_open
-        && !typing_in_text_input
+        && (!typing_in_text_input || filter_editor_focused(s))
     {
         apply_filter_draft(s);
         return true;
@@ -5035,14 +5048,22 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     .center()
                     .gap(8.0)
                     .child(
-                        text("This table has no rows")
-                            .font(TextStyle::new(15.0, 620.0))
-                            .color(k.c.text_base),
+                        text(if s.browse.filters.is_empty() {
+                            "This table has no rows"
+                        } else {
+                            "No rows match these filters"
+                        })
+                        .font(TextStyle::new(15.0, 620.0))
+                        .color(k.c.text_base),
                     )
                     .child(
-                        text("No rows loaded for this page. Adjust the filters or refresh to try again.")
-                            .font(k.ty.small)
-                            .color(k.c.text_muted),
+                        text(if s.browse.filters.is_empty() {
+                            "No rows loaded for this page. Adjust the filters or refresh to try again."
+                        } else {
+                            "Change or clear the filters, then refresh to try again."
+                        })
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
                     ),
             );
         }
@@ -9059,6 +9080,195 @@ mod tests {
             .expect("valid typed test page")
     }
 
+    fn cached_schema_page(events: &[(i64, &str)]) -> TablePageRecord {
+        let bitmap_len = events.len().div_ceil(8);
+        TablePageRecord {
+            columns: None,
+            column_chunks: vec![
+                ColumnChunk {
+                    kind: ColumnKind::SignedInteger,
+                    null_bitmap: vec![0; bitmap_len],
+                    int64_values: events.iter().map(|(id, _)| *id).collect(),
+                    float64_values: Vec::new(),
+                    string_values: Vec::new(),
+                    binary_values: Vec::new(),
+                    truncated_bitmap: Vec::new(),
+                },
+                ColumnChunk {
+                    kind: ColumnKind::Text,
+                    null_bitmap: vec![0; bitmap_len],
+                    int64_values: Vec::new(),
+                    float64_values: Vec::new(),
+                    string_values: events.iter().map(|(_, event)| (*event).into()).collect(),
+                    binary_values: Vec::new(),
+                    truncated_bitmap: vec![0; bitmap_len],
+                },
+            ],
+            offset: 0,
+            page_size: 25,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: events.len() as u32,
+            column_count: 2,
+            schema_generation: 1,
+            effective_sort: None,
+        }
+    }
+
+    fn diff_columns() -> Vec<TableColumnRecord> {
+        vec![
+            TableColumnRecord {
+                name: "id".into(),
+                data_type: "BIGINT".into(),
+                nullable: false,
+                column_key: "PRI".into(),
+                is_auto_increment: false,
+            },
+            TableColumnRecord {
+                name: "event".into(),
+                data_type: "VARCHAR(64)".into(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ]
+    }
+
+    fn diff_browse_request() -> TableBrowseInput {
+        TableBrowseInput {
+            offset: 0,
+            page_size: BrowsePageSize::TwentyFive,
+            sort: None,
+            filters: Vec::new(),
+            default_sort: None,
+        }
+    }
+
+    #[test]
+    fn repro_real_refresh_path_installs_diff_against_retained_page() {
+        let context = "tab/profile/database/table";
+        let key = grid_table_key("profile", "database", "table");
+        let mut state = State::default();
+
+        let before_record =
+            cached_schema_page(&[(1001, "invoice.created"), (1002, "payment.authorized")]);
+        let before_grid = grid::prepare_page_with_timestamps(
+            key.clone(),
+            &before_record,
+            Some(&diff_columns()),
+            settings::TimestampDisplayMode::Raw,
+            0,
+        )
+        .unwrap();
+        state.grid.install_page(before_grid);
+        state.grid_key = Some(key.clone());
+        let before = snapshot_diff::DiffPage::from_record(
+            context,
+            diff_browse_request(),
+            &diff_columns(),
+            &before_record,
+        )
+        .unwrap();
+        install_browse_diff_prepared(&mut state, context.into(), Arc::new(before), None, None);
+        assert!(state.grid.diff().is_none());
+
+        clear_browse_diff(&mut state, context);
+        let baseline = state.browse_presentation.comparison_baseline(context);
+        assert!(baseline.is_some(), "baseline must survive controls_changed");
+        let cached = state.grid.column_metadata();
+        let after_record = cached_schema_page(&[
+            (1001, "payment.authorized"),
+            (1002, "payment.authorized"),
+            (1013, "payment.captured"),
+        ]);
+        let after = snapshot_diff::DiffPage::from_record(
+            context,
+            diff_browse_request(),
+            &cached,
+            &after_record,
+        )
+        .expect("cached-schema refresh page must decode");
+        let visible = baseline
+            .as_deref()
+            .and_then(|previous| snapshot_diff::diff(previous, &after))
+            .map(Arc::new);
+        assert!(visible.is_some(), "refresh must compute a diff");
+
+        let prepared = grid::prepare_page_with_timestamps(
+            key.clone(),
+            &after_record,
+            Some(&cached),
+            settings::TimestampDisplayMode::Raw,
+            0,
+        )
+        .unwrap();
+        install_grid_page(&mut state.grid, &key, true, prepared, true);
+        install_browse_diff_prepared(
+            &mut state,
+            context.into(),
+            Arc::new(after),
+            baseline,
+            visible,
+        );
+        let installed = state.grid.diff().expect("refresh must install the diff");
+        assert_eq!(installed.added_rows, vec![2]);
+        assert_eq!(
+            installed.changed_cells,
+            vec![snapshot_diff::DiffCell { row: 0, column: 1 }]
+        );
+    }
+
+    #[test]
+    fn filter_apply_rehighlight_uses_previously_displayed_page() {
+        let context = "tab/profile/database/table";
+        let mut state = State::default();
+        let before = snapshot_diff::DiffPage::from_record(
+            context,
+            diff_browse_request(),
+            &diff_columns(),
+            &cached_schema_page(&[(1, "old")]),
+        )
+        .unwrap();
+        install_browse_diff_prepared(&mut state, context.into(), Arc::new(before), None, None);
+
+        clear_browse_diff(&mut state, context);
+        let baseline = state
+            .browse_presentation
+            .comparison_baseline(context)
+            .unwrap();
+        let mut request = diff_browse_request();
+        request.filters.push(my_dbms_ffi::TableFilterInput {
+            column: "event".into(),
+            operator: my_dbms_ffi::TableFilterOperator::Contains,
+            value: Some("new".into()),
+            second_value: None,
+        });
+        request.offset = 25;
+        let mut current_record = cached_schema_page(&[(1, "new")]);
+        current_record.offset = 25;
+        let current = snapshot_diff::DiffPage::from_record(
+            context,
+            request,
+            &diff_columns(),
+            &current_record,
+        )
+        .unwrap();
+        let visible = snapshot_diff::diff_across_requests(&baseline, &current).map(Arc::new);
+        let visible = visible.expect("filter apply must compare with the retained page");
+        assert_eq!(
+            visible.changed_cells,
+            vec![snapshot_diff::DiffCell { row: 0, column: 1 }]
+        );
+        state.grid.install_diff(Some(visible));
+        assert_eq!(
+            state.grid.diff().unwrap().changed_cells,
+            vec![snapshot_diff::DiffCell { row: 0, column: 1 }]
+        );
+    }
+
     #[test]
     fn newer_request_generation_supersedes_older_same_target_result() {
         let mut generation = 0;
@@ -9167,6 +9377,59 @@ mod tests {
             },
         );
         assert_eq!(state.status, "Rows 1–1 loaded");
+    }
+
+    #[test]
+    fn complete_table_page_installs_an_empty_page_with_sane_paging_state() {
+        let app = App::new(AppSpec::new("test", (100.0, 100.0), State::default, view));
+        let handle = app.handle();
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.page_generation = 2;
+        state.browse.offset = 25;
+        let tab_id = tabs_host::active_tab_id(&state);
+        let session_id = tabs_host::active_session_id(&state);
+        let key = grid_table_key("fixture-profile", "fixture_database", "fixture_events");
+        let presentation_key = tabs_host::contextual_ui_key(
+            &state,
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+        );
+        let displayed_request = TableBrowseInput {
+            offset: 0,
+            page_size: BrowsePageSize::TwentyFive,
+            filters: Vec::new(),
+            sort: None,
+            default_sort: None,
+        };
+        let empty = grid::prepare_page(key.clone(), &primary_key_page(&[]), None).unwrap();
+
+        complete_table_page(
+            &mut state,
+            PageCompletion {
+                profile: "fixture-profile".into(),
+                database: "fixture_database".into(),
+                table: "fixture_events".into(),
+                tab_id,
+                session_id,
+                generation: 2,
+                key,
+                presentation_key,
+                displayed_request,
+                result: Ok((empty, false, true, 0, 0, None, None)),
+                timestamp_handle: handle,
+                refresh_status: None,
+            },
+        );
+
+        assert!(state.has_page);
+        assert_eq!(state.grid.row_count(), 0);
+        assert_eq!(state.browse.offset, 0);
+        assert!(!state.grid_has_more);
+        assert_eq!(state.status, "No rows on this page");
+        assert!(state.error.is_none());
+        assert!(!state.loading);
     }
 
     #[test]
@@ -10950,29 +11213,51 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_command_r_while_filter_draft_focused_does_not_refresh() {
+    fn shortcut_command_r_while_filter_draft_focused_applies_the_draft_and_refreshes() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
         state.engine = Some(isolated_test_engine("command-r-filter-draft"));
+        state.filter_editor.restore(
+            &state.grid.column_metadata(),
+            &[],
+            &[filter_editor::FilterRowDraft {
+                enabled: true,
+                column: "event".into(),
+                operator: filter_editor::FilterOperator::Equal,
+                value: "invoice.created".into(),
+                second_value: String::new(),
+            }],
+        );
         let before = state.page_generation;
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
         runtime.on_key = Some(copy_shortcut);
         runtime.frame(0.0);
         click_element(&mut runtime, "filter-value");
-        assert!(
-            runtime
-                .state
-                .filter_editor
-                .rows
-                .iter()
-                .any(|row| row.value_edit.focused)
-                || runtime.state.filter_value.focused
-                || runtime.elements().iter().any(|element| element.focused
-                    && element
-                        .key
-                        .as_deref()
-                        .is_some_and(|key| key.starts_with("filter-value")))
+        assert!(filter_editor_focused(&runtime.state));
+
+        command(&mut runtime, 'r');
+
+        assert!(runtime.state.page_generation > before);
+        assert_eq!(runtime.state.browse.filters.len(), 1);
+        assert_eq!(runtime.state.browse.filters[0].column, "event");
+        assert_eq!(
+            runtime.state.filter_editor.applied,
+            runtime.state.browse.filters
         );
+    }
+
+    #[test]
+    fn shortcut_command_r_in_unrelated_text_input_does_not_refresh() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("command-r-unrelated-input"));
+        let before = state.page_generation;
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        click_element(&mut runtime, "table-search");
+        assert!(runtime.state.table_search.focused);
+        assert!(!filter_editor_focused(&runtime.state));
 
         command(&mut runtime, 'r');
 
@@ -14607,6 +14892,35 @@ mod tests {
                 .any(|e| e.key.as_deref() == Some("browse-empty-state")),
             "an error takes precedence over the empty state"
         );
+    }
+
+    #[test]
+    fn filtered_empty_page_shows_a_no_matching_rows_state_not_a_decode_error() {
+        let key = grid_table_key("fixture-profile", "fixture_database", "fixture_events");
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.browse.filters = vec![my_dbms_ffi::TableFilterInput {
+            column: "id".into(),
+            operator: TableFilterOperator::Equal,
+            value: Some("8244".into()),
+            second_value: None,
+        }];
+        state
+            .grid
+            .install_page(grid::prepare_page(key.clone(), &primary_key_page(&[]), None).unwrap());
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(false, 1.0));
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let labels: Vec<_> = elements
+            .iter()
+            .filter_map(|element| element.text.as_deref())
+            .collect();
+        assert!(labels.contains(&"No rows match these filters"));
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("browse-empty-state")));
+        assert!(!labels.contains(&"The table page could not be decoded"));
     }
 
     #[test]

@@ -167,7 +167,40 @@ fn bit(bitmap: &[u8], index: usize) -> bool {
 /// Compares only pages with the same tab/table context and complete browse
 /// request (offset, size, filters, sort, and fallback sort).
 pub fn diff(previous: &DiffPage, current: &DiffPage) -> Option<SnapshotDiff> {
-    if previous.context != current.context || previous.request != current.request {
+    if previous.request != current.request {
+        return None;
+    }
+    compare_identity(previous, current)
+}
+
+/// Compares the retained page with a refreshed or filter-applied page. Those
+/// pages legitimately carry a different browse request, so request equality is
+/// not required; the table context and column schema still must match. Rows
+/// are paired by primary key, so a genuinely different row set produces added
+/// rows rather than a wall of changed-cell noise.
+pub fn diff_across_requests(previous: &DiffPage, current: &DiffPage) -> Option<SnapshotDiff> {
+    if previous.context != current.context
+        || previous.columns.len() != current.columns.len()
+        || previous
+            .columns
+            .iter()
+            .zip(current.columns.iter())
+            .any(|(old, new)| {
+                old.name != new.name
+                    || old.data_type != new.data_type
+                    || old.column_key != new.column_key
+            })
+    {
+        return None;
+    }
+    if previous.request == current.request {
+        return diff(previous, current);
+    }
+    compare_identity(previous, current)
+}
+
+fn compare_identity(previous: &DiffPage, current: &DiffPage) -> Option<SnapshotDiff> {
+    if previous.context != current.context {
         return None;
     }
     let primary_keys: Vec<_> = current
@@ -389,6 +422,42 @@ mod tests {
         assert!(d.added_rows.is_empty());
         assert!(d.changed_cells.is_empty());
         assert!(d.changed_cell_set.is_empty());
+    }
+
+    #[test]
+    fn filter_and_offset_changes_still_highlight_by_stable_row_identity() {
+        let old = page("ctx", vec![row(1, RawCell::Text("old".into(), false))]);
+        let mut new = page(
+            "ctx",
+            vec![
+                row(1, RawCell::Text("new".into(), false)),
+                row(2, RawCell::Null),
+            ],
+        );
+        new.request.filters.push(my_dbms_ffi::TableFilterInput {
+            column: "value".into(),
+            operator: my_dbms_ffi::TableFilterOperator::Contains,
+            value: Some("new".into()),
+            second_value: None,
+        });
+        new.request.offset = 25;
+        assert!(
+            diff(&old, &new).is_none(),
+            "strict diff still honors request"
+        );
+        let across = diff_across_requests(&old, &new).unwrap();
+        assert_eq!(across.added_rows, vec![1]);
+        assert_eq!(across.changed_cells, vec![DiffCell { row: 0, column: 1 }]);
+
+        let mut other_table = new.clone();
+        other_table.context = "other".into();
+        assert!(diff_across_requests(&old, &other_table).is_none());
+        other_table.context = "ctx".into();
+        other_table.columns[1].data_type = "BLOB".into();
+        assert!(
+            diff_across_requests(&old, &other_table).is_none(),
+            "a changed schema must not produce false-positive highlights"
+        );
     }
 
     #[test]
