@@ -1,7 +1,10 @@
 //! Per-tab SQL presentation state. Pages and editor buffers are moved between
 //! the active shell and this bounded map, so a tab switch does not clone rows.
 
-use crate::{grid::GridState, query::query_view::QueryConsoleModel};
+use crate::{
+    grid::GridState,
+    query::{query_view::QueryConsoleModel, QueryControllerSession},
+};
 use my_dbms_ffi::TableSortInput;
 use rune::TextEdit;
 
@@ -13,6 +16,14 @@ pub struct QueryTabRuntime {
     pub error: Option<String>,
     pub result_rows: usize,
     pub has_more: bool,
+    // Identity of the installed result and its buffered continuation. Without
+    // these, a different tab's SQL or continuation guard survives a switch and
+    // can be installed under this tab's result.
+    pub last_run_sql: String,
+    pub last_run_from_selection: bool,
+    pub result_is_status_page: bool,
+    pub load_more_unavailable: bool,
+    pub controller_session: QueryControllerSession,
     // Find and page-local sort describe the installed result, so they belong to
     // the tab that owns that result rather than the shared app state. The
     // snapshot/restore helpers below are the seam for the tabs host wiring.
@@ -30,6 +41,11 @@ pub struct QueryTabRuntime {
 
 impl QueryTabRuntime {
     pub fn take(grid: GridState, model: &mut QueryConsoleModel) -> Self {
+        let controller_session = model.controller.take_session();
+        // The hidden tab's Load more worker is fenced by the tab switch, so no
+        // completion will clear this flag. Drop it now or the button stays dead
+        // when the tab returns.
+        model.load_more_in_flight = false;
         Self {
             grid,
             editor: std::mem::replace(&mut model.editor, TextEdit::new("")),
@@ -38,6 +54,11 @@ impl QueryTabRuntime {
             error: model.error.take(),
             result_rows: model.result_rows,
             has_more: model.has_more,
+            last_run_sql: std::mem::take(&mut model.last_run_sql),
+            last_run_from_selection: model.last_run_from_selection,
+            result_is_status_page: model.result_is_status_page,
+            load_more_unavailable: model.load_more_unavailable,
+            controller_session,
             query_find_text: TextEdit::new(""),
             query_find_visible: false,
             query_find_generation: 0,
@@ -53,6 +74,12 @@ impl QueryTabRuntime {
         model.error = self.error;
         model.result_rows = self.result_rows;
         model.has_more = self.has_more;
+        model.last_run_sql = self.last_run_sql;
+        model.last_run_from_selection = self.last_run_from_selection;
+        model.result_is_status_page = self.result_is_status_page;
+        model.load_more_unavailable = self.load_more_unavailable;
+        model.load_more_in_flight = false;
+        model.controller.restore_session(self.controller_session);
         self.grid
     }
 

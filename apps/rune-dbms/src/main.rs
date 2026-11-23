@@ -749,9 +749,11 @@ impl query::query_view::QueryConsoleHost for State {
             self.query_model.controller.set_engine(profile.engine);
         }
         let Some(engine) = self.engine.clone() else {
+            settle_unstarted_query(self, "the database engine is unavailable.");
             return;
         };
         let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+            settle_unstarted_query(self, "the application is not ready.");
             return;
         };
         let context_key = (request.profile_id.clone(), request.database.clone());
@@ -1495,6 +1497,22 @@ fn generation_is_current(current: u64, request: u64) -> bool {
     current == request
 }
 
+/// A query that never reached a worker has no completion to settle it. Mirror
+/// the Explain dispatch path: settle Running to Failed with the real cause so
+/// the spinner cannot latch and browse auto-refresh is not paused by an armed
+/// token. The controller token stays armed for an explicitly delivered error.
+fn settle_unstarted_query(s: &mut State, cause: &str) {
+    let message = format!("Query could not be started — {cause}");
+    s.query_model
+        .controller
+        .settle_unstarted_query(message.as_str());
+    s.query_model.message = message.clone();
+    s.query_model.error = Some(message);
+    s.query_model.active_token = None;
+    s.query_model.load_more_in_flight = false;
+    s.query_model.load_more_unavailable = true;
+}
+
 fn invalidate_query_context(s: &mut State) {
     if let Some(model) = s.cell_editor.as_mut() {
         model.cancel();
@@ -1503,6 +1521,10 @@ fn invalidate_query_context(s: &mut State) {
     s.cell_editor_session = s.cell_editor_session.wrapping_add(1);
     s.query_model.controller.cancel();
     s.query_model.active_token = None;
+    // Any Load more request from the context being left is fenced, so its
+    // completion cannot clear the flag. Reset it here as well as in the tab
+    // runtime so invalidation paths without a snapshot cannot strand it.
+    s.query_model.load_more_in_flight = false;
     s.query_model.run_started_at = None;
     s.query_model.last_run_context = None;
     s.query_model.last_run_from_selection = false;
@@ -3509,6 +3531,7 @@ fn text_input_owns_focus(s: &State, tx: &Tx) -> bool {
                 | "sql-editor"
                 | "row-inspector-filter"
                 | "query-inspector-filter"
+                | "diagnostics-search"
         ) || key.starts_with("filter-value-")
     });
     key_is_text_input
@@ -3524,18 +3547,41 @@ fn text_input_owns_focus(s: &State, tx: &Tx) -> bool {
         || s.query_model.editor.focused
         || s.query_inspector_filter.focused
         || s.inspector_filter.focused
+        || s.diagnostics.search.focused
+}
+
+/// SQL console fields outside the editor (find, inspector filter) keep the
+/// global Cmd+Return action. The editor has its own handler; unrelated inputs
+/// and modals stay excluded by the caller.
+fn sql_console_field_focused(s: &State, tx: &Tx) -> bool {
+    tx.focused().is_some_and(|key| key.starts_with("query-"))
+        || s.query_find_text.focused
+        || s.query_inspector_filter.focused
+        || s.query_model.editor.focused
 }
 
 fn escape_text_input(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if matches!(event.key, rune::Key::Escape) && !event.mods.cmd && !event.mods.alt {
-        route_escape_with_focus(state, tx)
-    } else {
-        false
+        return route_escape_with_focus(state, tx);
     }
+    // Rune delivers Enter to the focused text input before the global on_key
+    // hook. The SQL find field keeps the console's Cmd+Return action, so run
+    // the statement here instead of letting the field swallow the chord.
+    if state.route == Route::Sql
+        && state.query_find_text.focused
+        && event.mods.cmd
+        && matches!(event.key, rune::Key::Enter)
+    {
+        run_current_statement_globally(state);
+        return true;
+    }
+    false
 }
 
 /// Every root-level modal/overlay that owns the keyboard. Global chords must
-/// not fire behind one of these or stack a second surface on top of it.
+/// not fire behind one of these or stack a second surface on top of it. The
+/// scratchpad and database dropdown are non-modal floating panels, so they stay
+/// out of this set; their own confirmation dialogs are still listed.
 fn any_overlay_open(s: &State) -> bool {
     s.cheat_sheet_open
         || s.palette_open
@@ -3548,8 +3594,6 @@ fn any_overlay_open(s: &State) -> bool {
         || s.row_delete_preview.is_some()
         || s.profile_editor.is_some()
         || s.database_select_open
-        || s.database_dropdown_open
-        || s.scratchpad_open
         || s.scratchpad_ui.clear_confirmation_open
         || s.overview.data_quality.open
         || s.diagnostics.confirmation.is_some()
@@ -3618,7 +3662,8 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
-    if s.toasts.focus_within(tx.focused()) && !event.mods.cmd && !event.mods.alt {
+    if s.toasts.focus_within(tx.focused()) && !event.mods.cmd && !event.mods.ctrl && !event.mods.alt
+    {
         if matches!(event.key, rune::Key::Tab) {
             if s.toasts.cycle(!event.mods.shift) {
                 return true;
@@ -3652,7 +3697,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         diagnostics_dispatch::drain(s, tx);
         return true;
     }
-    if event.is_command('k') && !modal_open {
+    if event.is_command('k') && !event.mods.shift && !modal_open {
         navigation_host::show_palette(s);
         return true;
     }
@@ -3698,7 +3743,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         && event.mods.cmd
         && matches!(event.key, rune::Key::Enter)
         && !modal_open
-        && !typing_in_text_input
+        && (!typing_in_text_input || sql_console_field_focused(s, tx))
     {
         run_current_statement_globally(s);
         return true;
@@ -10466,6 +10511,53 @@ mod tests {
     }
 
     #[test]
+    fn mounted_query_dispatch_without_an_engine_settles_running_with_the_cause() {
+        let mut state = State::default();
+        state.profiles.push(ConnectionProfileRecord {
+            id: "profile-1".into(),
+            name: "Synthetic".into(),
+            host: "a.invalid".into(),
+            port: 3306,
+            username: "reader".into(),
+            access_mode: ProfileAccessMode::ReadOnly,
+            tls_mode: ProfileTlsMode::Required,
+            default_database: None,
+            folder: None,
+            engine: ProfileEngine::MySql,
+            d1_account_id: None,
+        });
+        state.profile = Some("profile-1".into());
+        state.database = Some("tenant".into());
+        state.route = Route::Sql;
+        state.query_model.editor = TextEdit::new("SELECT 1");
+        assert!(state.engine.is_none());
+
+        let mut runtime = Runtime::new(state, view, (1000.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        click_element(&mut runtime, "query-run-current");
+
+        let model = &runtime.state.query_model;
+        assert!(
+            !matches!(
+                model.controller.state(),
+                query::QueryConsoleState::Running { .. }
+            ),
+            "an undispatched run must not stay latched as Running"
+        );
+        assert!(matches!(
+            model.controller.state(),
+            query::QueryConsoleState::Failed { .. }
+        ));
+        assert!(
+            model.message.contains("engine is unavailable"),
+            "message must name the cause, got {:?}",
+            model.message
+        );
+        assert!(model.error.is_some());
+        assert!(model.active_token.is_none());
+    }
+
+    #[test]
     fn alert_owns_escape_before_global_comparison_and_quality_overlays() {
         let mut state = State::default();
         state.diagnostics.confirmation = Some(diagnostics_host::Confirmation::Start);
@@ -11199,6 +11291,10 @@ mod tests {
         let mut state = State::default();
         fixture_sql_scene(&mut state);
         state.engine = Some(isolated_test_engine("global-command-enter"));
+        // The real app always has an active handle. Install one so dispatch
+        // hands the run to a worker instead of settling it as undispatched.
+        let sink = App::new(AppSpec::new("test", (100.0, 100.0), State::default, view));
+        ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = Some(sink.handle()));
         let mut runtime = Runtime::new(state, view, (1000.0, 720.0), Env::new(true, 1.0));
         runtime.on_key = Some(copy_shortcut);
         runtime.frame(0.0);
@@ -11223,6 +11319,193 @@ mod tests {
             runtime.state.query_model.controller.state(),
             query::QueryConsoleState::Running { .. }
         ));
+        ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = None);
+        drop(sink);
+    }
+
+    #[test]
+    fn mounted_command_shift_k_requests_diagnostics_clear_without_opening_palette() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.route = Route::Diagnostics;
+        state.diagnostics.open();
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+
+        runtime.key(KeyEvent {
+            key: Key::Command('k'),
+            mods: rune::Mods {
+                cmd: true,
+                shift: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+
+        assert_eq!(
+            runtime.state.diagnostics.confirmation,
+            Some(diagnostics_host::Confirmation::Clear)
+        );
+        assert!(!runtime.state.palette_open);
+        assert!(!runtime
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("command-palette-overlay")));
+    }
+
+    #[test]
+    fn mounted_command_r_with_scratchpad_open_applies_filter_and_keeps_panel() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("command-r-scratchpad"));
+        state.filter_editor.restore(
+            &state.grid.column_metadata(),
+            &[],
+            &[filter_editor::FilterRowDraft {
+                enabled: true,
+                column: "event".into(),
+                operator: filter_editor::FilterOperator::Equal,
+                value: "invoice.created".into(),
+                second_value: String::new(),
+            }],
+        );
+        state.scratchpad_open = true;
+        state.browse.offset = 25;
+        let before = state.page_generation;
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        command(&mut runtime, 'r');
+
+        assert!(runtime.state.scratchpad_open);
+        assert!(runtime.state.page_generation > before);
+        assert_eq!(runtime.state.status, filter_host::FILTER_APPLIED_STATUS);
+
+        runtime.key(KeyEvent {
+            key: Key::Escape,
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            !runtime.state.scratchpad_open,
+            "Escape still hides the non-modal scratchpad through its own route"
+        );
+    }
+
+    #[test]
+    fn mounted_ctrl_tab_with_toast_focus_cycles_tabs_not_toasts() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        tabs_host::add(&mut state);
+        let initial_tab = state.tabs.as_ref().unwrap().active().id.clone();
+        let now = browse_refresh_host::monotonic_now();
+        state.toasts.push("older", None, now);
+        let newest = state.toasts.push("newest", None, now);
+        state.toasts.focus_newest(None);
+
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("toast-focus-anchor") && e.focused));
+
+        runtime.key(KeyEvent {
+            key: Key::Tab,
+            mods: rune::Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+
+        assert_ne!(
+            runtime.state.tabs.as_ref().unwrap().active().id,
+            initial_tab,
+            "Ctrl-Tab must reach the tab-cycle handler"
+        );
+        assert_eq!(
+            runtime.state.toasts.focus.sequence,
+            Some(newest),
+            "the focused toast must not cycle on Ctrl-Tab"
+        );
+    }
+
+    #[test]
+    fn mounted_command_enter_from_query_find_runs_the_current_statement() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        state.engine = Some(isolated_test_engine("global-command-enter-query-find"));
+        let sink = App::new(AppSpec::new("test", (100.0, 100.0), State::default, view));
+        ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = Some(sink.handle()));
+        let mut runtime = Runtime::new(state, view, (1000.0, 720.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        command(&mut runtime, 'f');
+        assert!(runtime.state.query_find_text.focused);
+        assert_eq!(runtime.state.route, Route::Sql);
+
+        runtime.key(KeyEvent {
+            key: Key::Enter,
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+
+        assert!(
+            runtime
+                .state
+                .query_model
+                .last_run_sql
+                .contains("SELECT id, email FROM customers WHERE id = 42"),
+            "sql={:?} msg={:?} err={:?} focused={:?}",
+            runtime.state.query_model.last_run_sql,
+            runtime.state.query_model.message,
+            runtime.state.query_model.error,
+            runtime.state.query_find_text.focused
+        );
+        assert!(runtime.state.query_find_text.focused);
+    }
+
+    #[test]
+    fn mounted_diagnostics_search_focus_blocks_global_chords() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.route = Route::Diagnostics;
+        state.diagnostics.open();
+        let mut runtime = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        click_element(&mut runtime, "diagnostics-search");
+        assert!(runtime.state.diagnostics.search.focused);
+
+        let shift_cmd = || rune::Mods {
+            cmd: true,
+            shift: true,
+            ..Default::default()
+        };
+        runtime.key(KeyEvent {
+            key: Key::Command('p'),
+            mods: shift_cmd(),
+        });
+        runtime.frame(1.0 / 60.0);
+        runtime.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: shift_cmd(),
+        });
+        runtime.frame(1.0 / 60.0);
+
+        assert_eq!(
+            runtime.state.diagnostics.model.state,
+            diagnostics::CaptureState::Off
+        );
+        assert_eq!(runtime.state.diagnostics.confirmation, None);
+        assert!(!runtime.state.diagnostics.model.filter.failures_only);
+        assert!(runtime.state.diagnostics.take_effect().is_none());
     }
 
     #[test]
@@ -17033,6 +17316,7 @@ mod connection_status_tests {
 mod query_tab_isolation_tests {
     use super::*;
     use my_dbms_ffi::{ColumnChunk, ColumnKind, TableColumnRecord};
+    use rune::{Env, Runtime};
 
     fn two_sql_tabs() -> State {
         let mut state = State::default();
@@ -17221,6 +17505,285 @@ mod query_tab_isolation_tests {
             "the first tab's run survives the switch in process memory"
         );
         assert_eq!(history.len_for("p1", "db_b"), 1);
+    }
+
+    fn click(runtime: &mut Runtime<State>, key: &str) {
+        runtime.frame(0.0);
+        let point = runtime
+            .find(key)
+            .unwrap_or_else(|| panic!("expected visible control {key}"));
+        runtime.pointer_down(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+    }
+
+    fn two_sql_tabs_with_profiles() -> State {
+        let mut state = State::default();
+        state.profiles.push(ConnectionProfileRecord {
+            id: "p1".into(),
+            name: "Synthetic".into(),
+            host: "a.invalid".into(),
+            port: 3306,
+            username: "reader".into(),
+            access_mode: ProfileAccessMode::ReadOnly,
+            tls_mode: ProfileTlsMode::Required,
+            default_database: None,
+            folder: None,
+            engine: ProfileEngine::MySql,
+            d1_account_id: None,
+        });
+        tabs_host::initialize(
+            &mut state,
+            Some(startup_session::SavedSession {
+                tabs: vec![
+                    startup_session::SavedSessionTab {
+                        profile_id: "p1".into(),
+                        database_name: Some("db_a".into()),
+                        table_name: None,
+                    },
+                    startup_session::SavedSessionTab {
+                        profile_id: "p1".into(),
+                        database_name: Some("db_b".into()),
+                        table_name: None,
+                    },
+                ],
+                active_tab_index: 0,
+            }),
+        );
+        for index in 0..2 {
+            let id = state.tabs.as_ref().unwrap().tabs()[index].id.clone();
+            let _ = state.tabs.as_mut().unwrap().select_id(&id);
+            state.tabs.as_mut().unwrap().active_mut().route = "sql".into();
+        }
+        let first = state.tabs.as_ref().unwrap().tabs()[0].id.clone();
+        let _ = state.tabs.as_mut().unwrap().select_id(&first);
+        state.profile = Some("p1".into());
+        state.database = Some("db_a".into());
+        state.route = Route::Sql;
+        state
+    }
+
+    fn working_engine(label: &str) -> Arc<ExplorerEngine> {
+        let dir =
+            std::env::temp_dir().join(format!("mydbms-rune-tab-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        ExplorerEngine::open(dir.join("state.sqlite").to_string_lossy().into_owned())
+            .expect("isolated test engine")
+    }
+
+    fn worker_sink() -> App<State> {
+        let app = App::new(AppSpec::new(
+            "query tab worker sink",
+            (100.0, 100.0),
+            State::default,
+            view,
+        ));
+        ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = Some(app.handle()));
+        app
+    }
+
+    fn more_page() -> TablePageRecord {
+        TablePageRecord {
+            columns: None,
+            column_chunks: vec![],
+            offset: 0,
+            page_size: 25,
+            has_more: true,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: true,
+            row_count: 25,
+            column_count: 0,
+            schema_generation: 0,
+            effective_sort: None,
+        }
+    }
+
+    fn install_continuation_result(state: &mut State, database: &str, sql: &str, guard_id: u64) {
+        let context = query::QueryContext {
+            profile_id: "p1".into(),
+            database: database.into(),
+            access_mode: ProfileAccessMode::ReadOnly,
+        };
+        let request = match state.query_model.controller.prepare(
+            &context,
+            sql,
+            0,
+            query::StatementSelection::All,
+            25,
+        ) {
+            query::PrepareQuery::Dispatch(request) => request,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let page = more_page();
+        state.query_prepared = grid::prepare_page("query:tab-fixture", &page, None).ok();
+        let store = Arc::new(my_dbms_ffi::QueryContinuationStore::new());
+        query::query_view::query_completed(
+            state,
+            request.generation,
+            Ok(query::QueryRunResult {
+                page,
+                statements_completed: 1,
+                continuation_guard: Some(store.guard(guard_id)),
+                rerun_notice: None,
+            }),
+        );
+    }
+
+    fn install_plan(state: &mut State, database: &str, sql: &str) {
+        let context = query::QueryContext {
+            profile_id: "p1".into(),
+            database: database.into(),
+            access_mode: ProfileAccessMode::ReadOnly,
+        };
+        let request =
+            match state
+                .query_model
+                .controller
+                .prepare_explain(&context, sql.into(), false)
+            {
+                query::PrepareExplain::Dispatch(request) => request,
+                other => panic!("unexpected: {other:?}"),
+            };
+        let plan = my_dbms_ffi::ExplainPlan {
+            root: Some(my_dbms_ffi::ExplainPlanNode {
+                id: 1,
+                operation: sql.into(),
+                ..Default::default()
+            }),
+            node_count: 1,
+            truncated: false,
+            analyze: false,
+        };
+        query::query_view::explain_completed(state, request.generation, Ok(plan));
+    }
+
+    #[test]
+    fn mounted_load_more_recovers_after_a_tab_switch_drops_its_worker() {
+        let mut state = two_sql_tabs_with_profiles();
+        state.engine = Some(working_engine("load-more-switch"));
+        install_continuation_result(&mut state, "db_a", "SELECT first_tab", 11);
+        let first_tab = state.tabs.as_ref().unwrap().active().id.clone();
+        let sink = worker_sink();
+
+        let mut runtime = Runtime::new(state, view, (2200.0, 1000.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.state.query_model.has_more);
+        // In the tab-initialised mounted shell the results pane is laid out off
+        // the right edge, so a pointer press cannot reach the button. Invoke
+        // the exact mounted host action the button calls instead.
+        query::query_view::load_more(&mut runtime.state);
+        assert!(runtime.state.query_model.load_more_in_flight);
+        let dispatched_host_generation = runtime.state.query_generation;
+        let dispatched_controller_generation = runtime.state.query_model.controller.generation();
+        let dispatched_context = runtime.state.query_context_key.clone().unwrap();
+
+        click(&mut runtime, "context-tab-rune-tab-2");
+        // The worker's completion is fenced by tab and host generation exactly
+        // as the real trampoline fences it; it cannot settle the hidden tab.
+        assert!(!query_completion_is_current(
+            &runtime.state,
+            &dispatched_context,
+            &first_tab,
+            dispatched_host_generation,
+            dispatched_controller_generation,
+        ));
+
+        click(&mut runtime, "context-tab-rune-tab-1");
+        let model = &runtime.state.query_model;
+        assert!(!model.load_more_in_flight, "the stranded flag was reset");
+        assert!(model.has_more && model.controller.has_continuation());
+        assert!(matches!(
+            model.controller.state(),
+            query::QueryConsoleState::Succeeded { .. }
+        ));
+        assert_eq!(
+            model.controller.continuation_id(),
+            Some(11),
+            "the returning tab owns its own continuation"
+        );
+
+        let generation_before = runtime.state.query_generation;
+        query::query_view::load_more(&mut runtime.state);
+        assert!(runtime.state.query_model.load_more_in_flight);
+        assert!(runtime.state.query_generation > generation_before);
+        assert_eq!(
+            runtime.state.query_context_key,
+            Some(("p1".into(), "db_a".into()))
+        );
+        ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = None);
+        drop(sink);
+    }
+
+    #[test]
+    fn mounted_two_sql_tabs_keep_plan_visibility_and_continuation_ownership_separate() {
+        let mut state = two_sql_tabs_with_profiles();
+        state.engine = Some(working_engine("tab-ownership"));
+        install_plan(&mut state, "db_a", "SELECT plan_a");
+        state.query_model.editor = TextEdit::new("SELECT plan_a");
+        state.query_model.last_run_sql = "SELECT plan_a".into();
+        let sink = worker_sink();
+
+        let mut runtime = Runtime::new(state, view, (2200.0, 1000.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("explain-plan-tree")));
+        assert!(runtime.state.query_model.controller.explain_visible());
+
+        click(&mut runtime, "context-tab-rune-tab-2");
+        runtime.frame(0.0);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("explain-plan-empty")));
+        assert!(runtime
+            .state
+            .query_model
+            .controller
+            .explain_plan()
+            .is_none());
+
+        install_continuation_result(&mut runtime.state, "db_b", "SELECT rows_b", 22);
+        runtime.frame(0.0);
+        assert_eq!(
+            runtime
+                .state
+                .query_model
+                .controller
+                .continuation_context()
+                .unwrap()
+                .database,
+            "db_b"
+        );
+        query::query_view::load_more(&mut runtime.state);
+        assert_eq!(
+            runtime.state.query_context_key,
+            Some(("p1".into(), "db_b".into())),
+            "Load more must fetch the active tab's buffer"
+        );
+
+        click(&mut runtime, "context-tab-rune-tab-1");
+        runtime.frame(0.0);
+        let model = &runtime.state.query_model;
+        assert!(model.controller.explain_plan().is_some());
+        assert!(model.controller.explain_visible());
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("explain-plan-tree")));
+        assert_eq!(model.last_run_sql, "SELECT plan_a");
+        assert!(
+            model.controller.continuation_context().is_none(),
+            "the second tab's continuation must not follow us back"
+        );
+        assert!(!model.load_more_in_flight);
+        ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = None);
+        drop(sink);
     }
 }
 

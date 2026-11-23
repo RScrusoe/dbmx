@@ -489,6 +489,26 @@ pub fn complete_request(
     Ok(items)
 }
 
+/// Console state that belongs to one query tab. A hidden tab moves this out of
+/// the shared controller, so a run or Explain on another tab can never install
+/// its plan, continuation buffer or result identity into this one.
+#[derive(Debug)]
+pub(crate) struct QueryControllerSession {
+    state: QueryConsoleState,
+    active_access_mode: Option<ProfileAccessMode>,
+    active_engine: ProfileEngine,
+    last_context: Option<QueryContext>,
+    continuation_guard: Option<QueryContinuationGuard>,
+    last_loaded_rows: u64,
+    last_statements_completed: usize,
+    explain_plan: Option<ExplainPlan>,
+    explain_generation: u64,
+    explain_analyze: bool,
+    explain_error: Option<String>,
+    explain_visible: bool,
+    explain_expanded: HashSet<u64>,
+}
+
 pub struct QueryConsoleController {
     generation: u64,
     active_token: Option<QueryExecutionToken>,
@@ -564,6 +584,92 @@ impl QueryConsoleController {
     /// True while this run still owns a live Rust continuation buffer.
     pub fn has_continuation(&self) -> bool {
         self.continuation_guard.is_some()
+    }
+    /// Context of the run owning the live continuation. Hosts use it to prove a
+    /// restored tab still owns its own buffered rows before offering Load more.
+    pub fn continuation_context(&self) -> Option<&QueryContext> {
+        self.last_context.as_ref()
+    }
+    pub fn continuation_id(&self) -> Option<u64> {
+        self.continuation_guard
+            .as_ref()
+            .map(QueryContinuationGuard::id)
+    }
+
+    /// Move this tab's plan, continuation and result identity out of the shared
+    /// console. Work still in flight is abandoned: its tab/generation fence
+    /// drops the completion, so a Running state would never settle. The
+    /// generation is deliberately left to the host's context invalidation to
+    /// bump, which fences any late completion for the tab being left.
+    pub(crate) fn take_session(&mut self) -> QueryControllerSession {
+        if let Some(token) = &self.active_token {
+            token.cancel();
+        }
+        if let Some(token) = &self.explain_token {
+            token.cancel();
+        }
+        self.active_token = None;
+        let state = match &self.state {
+            QueryConsoleState::Running { generation, .. } => QueryConsoleState::Cancelled {
+                generation: *generation,
+            },
+            other => other.clone(),
+        };
+        let session = QueryControllerSession {
+            state,
+            active_access_mode: self.active_access_mode,
+            active_engine: self.active_engine,
+            last_context: self.last_context.take(),
+            continuation_guard: self.continuation_guard.take(),
+            last_loaded_rows: self.last_loaded_rows,
+            last_statements_completed: self.last_statements_completed,
+            explain_plan: self.explain_plan.take(),
+            explain_generation: self.explain_generation,
+            explain_analyze: self.explain_analyze,
+            explain_error: self.explain_error.take(),
+            explain_visible: self.explain_visible,
+            explain_expanded: std::mem::take(&mut self.explain_expanded),
+        };
+        self.clear_explain();
+        self.state = QueryConsoleState::Cancelled {
+            generation: self.generation,
+        };
+        session
+    }
+
+    /// Reinstall a tab's session after the host has invalidated the shared
+    /// context. The controller generation stays current so a completion from
+    /// before the switch cannot pass the generation fence.
+    pub(crate) fn restore_session(&mut self, session: QueryControllerSession) {
+        self.state = session.state;
+        self.active_access_mode = session.active_access_mode;
+        self.active_engine = session.active_engine;
+        self.last_context = session.last_context;
+        self.continuation_guard = session.continuation_guard;
+        self.last_loaded_rows = session.last_loaded_rows;
+        self.last_statements_completed = session.last_statements_completed;
+        self.explain_plan = session.explain_plan;
+        self.explain_generation = session.explain_generation;
+        self.explain_analyze = session.explain_analyze;
+        self.explain_error = session.explain_error;
+        self.explain_visible = session.explain_visible;
+        self.explain_expanded = session.explain_expanded;
+        self.explain_running = false;
+        self.active_token = None;
+    }
+
+    /// Settle a run the host could not dispatch so Running cannot stay latched.
+    /// The token stays armed, as in `settle_unstarted_explain`, so an explicitly
+    /// delivered completion can still supply engine-specific error copy.
+    pub fn settle_unstarted_query(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.state = match std::mem::replace(&mut self.state, QueryConsoleState::Idle) {
+            QueryConsoleState::Running { generation, .. } => QueryConsoleState::Failed {
+                generation,
+                message,
+            },
+            other => other,
+        };
     }
 
     // -- Explain plan state (process-lifetime, generation-fenced) ------------

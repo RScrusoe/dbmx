@@ -250,7 +250,11 @@ fn clamp_highlight_to_results<H: CommandPaletteHost>(host: &mut H) {
 
 fn handle_key<H: CommandPaletteHost>(host: &mut H, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     clamp_highlight_to_results(host);
-    match key_intent(&event.key, host.palette_view_state().query.text.is_empty()) {
+    match key_intent(
+        &event.key,
+        host.palette_view_state().query.text.is_empty(),
+        &event.mods,
+    ) {
         Some(PaletteKey::Down) => {
             move_highlight(host, 1, tx);
             true
@@ -293,8 +297,8 @@ enum PaletteKey {
     Back,
 }
 
-fn key_intent(key: &Key, query_empty: bool) -> Option<PaletteKey> {
-    match key {
+fn key_intent(key: &Key, query_empty: bool, mods: &rune::Mods) -> Option<PaletteKey> {
+    let intent = match key {
         Key::Down => Some(PaletteKey::Down),
         Key::Up => Some(PaletteKey::Up),
         Key::Enter => Some(PaletteKey::Select),
@@ -302,6 +306,13 @@ fn key_intent(key: &Key, query_empty: bool) -> Option<PaletteKey> {
         Key::Escape => Some(PaletteKey::Dismiss),
         Key::Backspace if query_empty => Some(PaletteKey::Back),
         _ => None,
+    };
+    // Shift-Tab must traverse focus back, Ctrl-Tab cycles tabs and Cmd-Backspace
+    // belongs to the editing layer, not to palette layer navigation.
+    let unmodified = !mods.shift && !mods.ctrl && !mods.cmd;
+    match intent {
+        Some(PaletteKey::Select | PaletteKey::KeepOpen | PaletteKey::Back) if !unmodified => None,
+        other => other,
     }
 }
 
@@ -558,14 +569,55 @@ mod tests {
 
     #[test]
     fn keyboard_intents_preserve_text_editing_and_map_palette_commands() {
-        assert_eq!(key_intent(&Key::Down, true), Some(PaletteKey::Down));
-        assert_eq!(key_intent(&Key::Up, true), Some(PaletteKey::Up));
-        assert_eq!(key_intent(&Key::Enter, true), Some(PaletteKey::Select));
-        assert_eq!(key_intent(&Key::Tab, true), Some(PaletteKey::KeepOpen));
-        assert_eq!(key_intent(&Key::Escape, false), Some(PaletteKey::Dismiss));
-        assert_eq!(key_intent(&Key::Backspace, true), Some(PaletteKey::Back));
-        assert_eq!(key_intent(&Key::Backspace, false), None);
-        assert_eq!(key_intent(&Key::Text("x".into()), false), None);
+        let plain = rune::Mods::default();
+        assert_eq!(key_intent(&Key::Down, true, &plain), Some(PaletteKey::Down));
+        assert_eq!(key_intent(&Key::Up, true, &plain), Some(PaletteKey::Up));
+        assert_eq!(
+            key_intent(&Key::Enter, true, &plain),
+            Some(PaletteKey::Select)
+        );
+        assert_eq!(
+            key_intent(&Key::Tab, true, &plain),
+            Some(PaletteKey::KeepOpen)
+        );
+        assert_eq!(
+            key_intent(&Key::Escape, false, &plain),
+            Some(PaletteKey::Dismiss)
+        );
+        assert_eq!(
+            key_intent(&Key::Backspace, true, &plain),
+            Some(PaletteKey::Back)
+        );
+        assert_eq!(key_intent(&Key::Backspace, false, &plain), None);
+        assert_eq!(key_intent(&Key::Text("x".into()), false, &plain), None);
+    }
+
+    #[test]
+    fn palette_layer_keys_ignore_modified_forms() {
+        let shift = rune::Mods {
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl = rune::Mods {
+            ctrl: true,
+            ..Default::default()
+        };
+        let cmd = rune::Mods {
+            cmd: true,
+            ..Default::default()
+        };
+        for mods in [shift, ctrl, cmd] {
+            assert_eq!(key_intent(&Key::Enter, true, &mods), None);
+            assert_eq!(key_intent(&Key::Tab, true, &mods), None);
+            assert_eq!(key_intent(&Key::Backspace, true, &mods), None);
+        }
+        // Arrow traversal and Escape keep their unmodified behavior.
+        assert_eq!(key_intent(&Key::Down, true, &shift), Some(PaletteKey::Down));
+        assert_eq!(key_intent(&Key::Up, true, &ctrl), Some(PaletteKey::Up));
+        assert_eq!(
+            key_intent(&Key::Escape, false, &cmd),
+            Some(PaletteKey::Dismiss)
+        );
     }
 
     #[test]

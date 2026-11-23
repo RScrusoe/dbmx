@@ -1656,7 +1656,7 @@ fn stop_server<H: QueryConsoleHost>(host: &mut H) {
 /// Request the next page from the run's live Rust continuation. This reuses the
 /// host's existing worker dispatch: `execute_request` recognizes the
 /// continuation request and never re-runs the user's SQL.
-fn load_more<H: QueryConsoleHost>(host: &mut H) {
+pub(crate) fn load_more<H: QueryConsoleHost>(host: &mut H) {
     let request = {
         let model = host.query_model_mut();
         if !model.has_more || model.load_more_in_flight || model.load_more_unavailable {

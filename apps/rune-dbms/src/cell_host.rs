@@ -78,9 +78,11 @@ impl CellEditorHost for State {
 /// a conflict never reaches the write statement.
 fn dispatch_guarded(s: &mut State, overwrite: bool) {
     let Some(engine) = s.engine.clone() else {
+        write_unavailable(s);
         return;
     };
     let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+        write_unavailable(s);
         return;
     };
     let session = s.cell_editor_session;
@@ -110,6 +112,18 @@ fn dispatch_guarded(s: &mut State, overwrite: bool) {
             }
         });
     });
+}
+
+/// Settle an editor whose guarded write could not be dispatched. Without this
+/// the modal keeps its spinner and disabled Save with no explanation.
+fn write_unavailable(state: &mut State) {
+    if let Some(model) = state.cell_editor.as_mut() {
+        model.saving = false;
+        model.error = Some(
+            "The cell could not be saved because the database worker is unavailable. Reopen the cell to retry."
+                .into(),
+        );
+    }
 }
 
 /// Accept the write result and promote its success copy into the one-shot
@@ -362,5 +376,54 @@ mod tests {
         assert!(model.truncated);
         assert!(model.error.is_some());
         assert!(!model.editable());
+    }
+
+    #[test]
+    fn guarded_write_without_engine_settles_the_editor_instead_of_spinning() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state, 0, 1);
+        let model = state.cell_editor.as_mut().unwrap();
+        model.saving = true;
+        model.error = None;
+        state.engine = None;
+
+        state.dispatch_conflict_overwrite();
+
+        let model = state.cell_editor.as_ref().unwrap();
+        assert!(!model.saving);
+        assert!(model.error.is_some());
+    }
+
+    #[test]
+    fn guarded_write_without_worker_handle_settles_the_editor_instead_of_spinning() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state, 0, 1);
+        let model = state.cell_editor.as_mut().unwrap();
+        model.saving = true;
+        model.error = None;
+        let artifact_dir = std::env::temp_dir().join(format!(
+            "mydbms-rune-guarded-no-handle-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&artifact_dir);
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+        state.engine = Some(
+            ExplorerEngine::open(
+                artifact_dir
+                    .join("state.sqlite")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .expect("isolated test engine"),
+        );
+
+        state.dispatch_conflict_overwrite();
+
+        let model = state.cell_editor.as_ref().unwrap();
+        assert!(!model.saving);
+        assert!(model.error.is_some());
+        let _ = std::fs::remove_dir_all(&artifact_dir);
     }
 }

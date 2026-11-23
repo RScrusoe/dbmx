@@ -210,6 +210,8 @@ fn resolve_truncated(
         return;
     };
     let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+        state.error =
+            Some("Could not load the complete cell value. Reopen the menu to retry.".into());
         return;
     };
     let operation_id = NEXT_READ_ID.fetch_add(1, Ordering::Relaxed);
@@ -979,6 +981,38 @@ mod tests {
             state.error.as_deref(),
             Some("Could not load the complete cell value.")
         );
+    }
+
+    #[test]
+    fn missing_worker_handle_reports_why_the_complete_value_was_not_loaded() {
+        let mut state = fixture();
+        let artifact_dir =
+            std::env::temp_dir().join(format!("mydbms-rune-menu-no-handle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&artifact_dir);
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+        state.engine = Some(
+            ExplorerEngine::open(
+                artifact_dir
+                    .join("state.sqlite")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .expect("isolated test engine"),
+        );
+
+        let target = menu_target(&state.grid, 2, 4);
+        assert_eq!(target.value, CellValue::Truncated);
+        let tab_id = active_tab_id(&state);
+        let generation = state.page_generation;
+        resolve_truncated(&mut state, target, Intent::CopyValue, tab_id, generation);
+        let _ = std::fs::remove_dir_all(&artifact_dir);
+
+        assert!(state.pending_cell_menu_read.is_none());
+        assert!(state
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Could not load the complete cell value"));
     }
 
     #[test]

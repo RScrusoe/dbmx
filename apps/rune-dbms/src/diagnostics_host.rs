@@ -548,11 +548,13 @@ pub fn on_key<H: Host>(host: &mut H, event: &KeyEvent) -> bool {
     if !state.visible || state.confirmation.is_some() {
         return false;
     }
-    if handle_shortcut(host, event) {
-        return true;
-    }
+    // The search field owns every chord while focused, including Cmd-Shift
+    // shortcuts; otherwise typing a letter could toggle a filter behind it.
     if host.diagnostics().search.focused {
         return false;
+    }
+    if handle_shortcut(host, event) {
+        return true;
     }
     handle_navigation(host, event)
 }
@@ -1389,6 +1391,24 @@ mod tests {
         h.state.search.focused = true;
         assert!(!on_key(&mut h, &key_event(Key::Down, false, false)));
         assert_eq!(h.state.model.selected, None);
+    }
+
+    #[test]
+    fn diagnostics_search_focus_blocks_every_global_shortcut() {
+        let mut h = key_host();
+        h.state.search.focused = true;
+        for key in ["p", "k", "f", "s", "a"] {
+            assert!(
+                !on_key(&mut h, &key_event(Key::Text(key.into()), true, true)),
+                "Cmd-Shift-{key} must not dispatch while the search field owns focus"
+            );
+        }
+        assert!(h.state.queued.is_empty());
+        assert_eq!(h.state.confirmation, None);
+        assert!(!h.state.model.filter.failures_only);
+        assert!(!h.state.model.filter.slow_only);
+        assert!(h.state.model.filter.operation.is_none());
+        assert!(!on_key(&mut h, &key_event(Key::Down, false, false)));
     }
 
     #[test]

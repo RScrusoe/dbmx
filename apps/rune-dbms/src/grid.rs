@@ -1184,28 +1184,38 @@ pub fn prepare_page_with_timestamps(
     // An empty result may omit columns and chunks entirely, or declare the
     // column count while still omitting metadata/chunks. Reuse the caller's
     // cached schema in either case so a zero-row page decodes into a valid empty
-    // grid instead of a decode failure. A non-empty page that omits metadata,
-    // or whose metadata disagrees with its declared shape, is still rejected.
+    // grid instead of a decode failure. On a first visit (or any SQL result)
+    // there is no cached schema either; synthesize a zero-column empty grid so
+    // the page still installs with its own schema generation/effective sort.
+    // A non-empty page that omits metadata, or whose metadata disagrees with
+    // its declared shape, is still rejected.
     let shape_omitted = empty_page;
-    let metadata = match &page.columns {
-        Some(columns) if !columns.is_empty() => {
-            if !shape_omitted && columns.len() != page.column_count as usize {
-                return Err(GridError::InvalidPageShape);
+    let metadata = if empty_page
+        && page.columns.as_ref().is_none_or(Vec::is_empty)
+        && cached_columns.is_none_or(|columns| columns.is_empty())
+    {
+        Vec::new()
+    } else {
+        match &page.columns {
+            Some(columns) if !columns.is_empty() => {
+                if !shape_omitted && columns.len() != page.column_count as usize {
+                    return Err(GridError::InvalidPageShape);
+                }
+                columns.clone()
             }
-            columns.clone()
-        }
-        Some(_) => {
-            if !shape_omitted {
-                return Err(GridError::InvalidPageShape);
+            Some(_) => {
+                if !shape_omitted {
+                    return Err(GridError::InvalidPageShape);
+                }
+                cached_metadata(cached_columns)?
             }
-            cached_metadata(cached_columns)?
-        }
-        None => {
-            let cached = cached_metadata(cached_columns)?;
-            if !shape_omitted && cached.len() != page.column_count as usize {
-                return Err(GridError::InvalidPageShape);
+            None => {
+                let cached = cached_metadata(cached_columns)?;
+                if !shape_omitted && cached.len() != page.column_count as usize {
+                    return Err(GridError::InvalidPageShape);
+                }
+                cached
             }
-            cached
         }
     };
 
@@ -2605,19 +2615,33 @@ mod tests {
     }
 
     #[test]
-    fn zero_row_page_without_any_column_metadata_reports_a_honest_error() {
+    fn zero_row_page_without_any_column_metadata_decodes_to_an_empty_grid() {
         let mut empty = page(&[]);
         empty.columns = None;
         empty.column_chunks.clear();
         empty.column_count = 0;
-        assert!(matches!(
-            prepare_page("profile/db/table", &empty, None),
-            Err(GridError::MissingColumnMetadata)
-        ));
 
-        empty.columns = Some(Vec::new());
+        for columns in [None, Some(Vec::new())] {
+            empty.columns = columns;
+            let prepared = prepare_page("profile/db/table", &empty, None)
+                .expect("an empty result with no cached schema must still install");
+            assert!(prepared.rows.is_empty());
+            assert!(prepared.columns.is_empty());
+            assert_eq!(prepared.schema_generation, empty.schema_generation);
+
+            let mut grid = GridState::default();
+            grid.install_page(prepared);
+            assert_eq!(grid.row_count(), 0);
+            assert!(grid.column_metadata().is_empty());
+        }
+    }
+
+    #[test]
+    fn non_empty_page_without_any_column_metadata_is_still_rejected() {
+        let mut rows = page(&[11]);
+        rows.columns = None;
         assert!(matches!(
-            prepare_page("profile/db/table", &empty, None),
+            prepare_page("profile/db/table", &rows, None),
             Err(GridError::MissingColumnMetadata)
         ));
     }
