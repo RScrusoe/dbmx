@@ -57,6 +57,13 @@ pub use clipboard_export::{
     ExportColumn, ExportError, ExportOptions, TypedExportFormat, TypedExportPage,
 };
 
+/// One-shot entrance for the green diff wash. Rune's `Sequence` starts at the first
+/// beat, holds the last, and lands immediately under Reduce Motion — no loop, no timer.
+static DIFF_WASH_FADE: &[rune::Beat] = &[
+    rune::Beat::new(0.0).opacity(0.0),
+    rune::Beat::new(0.16).opacity(1.0),
+];
+
 #[derive(Clone, Debug)]
 struct GridColumn {
     id: String,
@@ -1477,9 +1484,36 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
     let cell_font = kit.ty.mono.features("'tnum' 1");
     let cell_text = kit.c.text_base;
     let muted_text = kit.c.text_muted;
-    let find_wash = kit.c.text_accent.alpha(0.14);
+    let find_wash = kit.c.text_accent.alpha(0.30);
     let diff_text = kit.c.success.fg;
     let diff_wash = diff_text.alpha(0.14);
+    // A wash is a separate fill layer behind the cell content so the fade never
+    // touches text. The diff layer is a rounded badge with a one-shot fade-in.
+    let with_wash = move |base: El, changed: bool, added: bool, hit: bool| {
+        if changed || added {
+            el().w_full()
+                .h_full()
+                .child(
+                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .fill(diff_wash)
+                        .radius(3.0)
+                        .sequence(rune::Sequence::new(DIFF_WASH_FADE))
+                        .key("diff-wash"),
+                )
+                .child(base)
+        } else if hit {
+            el().w_full()
+                .h_full()
+                .child(
+                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .fill(find_wash)
+                        .key("find-wash"),
+                )
+                .child(base)
+        } else {
+            base
+        }
+    };
     let changed_font = rune::TextStyle {
         weight: 600.0,
         ..cell_font
@@ -1597,14 +1631,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                             grid.hovered_cell = None;
                         }
                     });
-                let content = if changed || added {
-                    el().w_full().h_full().fill(diff_wash).child(content)
-                } else if hit {
-                    el().w_full().h_full().fill(find_wash).child(content)
-                } else {
-                    content
-                };
-                Cell::el(content)
+                Cell::el(with_wash(content, changed, added, hit))
             } else if is_null {
                 let content = text(value)
                     .font(if changed { changed_font } else { cell_font })
@@ -1613,13 +1640,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                     .shrink()
                     .min_w(0.0);
                 let cell = el().w_full().h_full().center_y().child(content);
-                Cell::el(if changed || added {
-                    cell.fill(diff_wash)
-                } else if hit {
-                    cell.fill(find_wash)
-                } else {
-                    cell
-                })
+                Cell::el(with_wash(cell, changed, added, hit))
             } else {
                 let content = text(value)
                     .font(if changed { changed_font } else { cell_font })
@@ -1628,13 +1649,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                     .shrink()
                     .min_w(0.0);
                 let cell = el().w_full().h_full().center_y().child(content);
-                Cell::el(if changed || added {
-                    cell.fill(diff_wash)
-                } else if hit {
-                    cell.fill(find_wash)
-                } else {
-                    cell
-                })
+                Cell::el(with_wash(cell, changed, added, hit))
             }
         })
         .on_sort(move |state, id, direction, tx| {
@@ -5513,6 +5528,39 @@ mod tests {
             assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), height);
         }
         eprintln!("full-shell refresh render artifacts: {}", output.display());
+    }
+
+    #[test]
+    fn mounted_diff_wash_is_rounded_and_find_wash_uses_distinct_alpha() {
+        let mut state = refresh_visual_state();
+        // "11" hits row 0 / column 0, which carries neither a changed cell nor an
+        // added row, so a find wash and a diff wash mount side by side.
+        state.grid.set_find_query("11".into());
+        let mut runtime = rune::Runtime::new(
+            state,
+            activation_view,
+            (900.0, 620.0),
+            rune::Env::new(false, 1.0),
+        );
+        runtime.frame(0.0);
+        runtime.frame(1.0);
+        let kit = rune_theme_opencode::kit(false);
+        let elements = runtime.elements();
+        let diff_fill = kit.c.success.fg.alpha(0.14);
+        let find_fill = kit.c.text_accent.alpha(0.30);
+        let diff = elements
+            .iter()
+            .find(|e| e.fill == diff_fill)
+            .expect("diff wash is mounted");
+        assert!(
+            diff.radius > 0.0,
+            "diff wash has rounded corners, got radius {}",
+            diff.radius
+        );
+        assert!(
+            elements.iter().any(|e| e.fill == find_fill),
+            "find wash uses the 0.30 alpha distinct from the 0.14 diff wash"
+        );
     }
 
     #[test]

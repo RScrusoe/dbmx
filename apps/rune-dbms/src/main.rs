@@ -84,6 +84,7 @@ mod timestamp_controls_host;
 mod timestamp_formatter;
 mod timestamp_host;
 mod toast_host;
+mod usage_cleanup;
 #[cfg(test)]
 mod wide_frame_bench;
 // The adapter exposes typed raw cells/identities for the next clipboard and inspector slices.
@@ -485,6 +486,8 @@ struct State {
     /// Monotonic write counter per durable browse preference. Process-lifetime
     /// only; fences read-modify-write saves against a concurrent forget.
     browse_preference_revisions: HashMap<(String, String, String), u64>,
+    /// Once-per-launch idle usage-retention pass (no durable state).
+    usage_cleanup: usage_cleanup::UsageCleanupScheduler,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -4565,6 +4568,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         })
         .on_window_focus(|state: &mut State, focused, _| {
             browse_refresh_host::set_window_visible(state, focused);
+            if !focused {
+                usage_cleanup::request_if_idle(state);
+            }
         })
         .child(base);
     if s.route != Route::Diagnostics {
@@ -6812,6 +6818,21 @@ fn shell_poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             tx.wake_after(freshness_wake_after(age));
         }
+    }
+
+    let usage_cleanup_due = {
+        let now = browse_refresh_host::monotonic_now();
+        let idle = usage_cleanup::is_idle(state);
+        let scheduler = &mut state.usage_cleanup;
+        scheduler.arm(now);
+        let due = scheduler.poll(now, idle, false);
+        if let Some(delay) = scheduler.next_wake_after(now) {
+            tx.wake_after(delay);
+        }
+        due
+    };
+    if usage_cleanup_due {
+        usage_cleanup::dispatch_cleanup(state);
     }
 
     browse_refresh_host::schedule_wake(state, tx);
