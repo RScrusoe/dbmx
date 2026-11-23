@@ -1,7 +1,7 @@
 //! Rune rendering for the Swift Diagnostics workspace. The host passes a
 //! narrow set of typed callbacks; this module has no dependency on app State.
 use crate::ai_context::{build_prompt, PromptContext};
-use crate::diagnostics::{CaptureState, Event, Model, PlanLabPhase, PlanLabState};
+use crate::diagnostics::{CaptureState, Event, Metrics, Model, PlanLabPhase, PlanLabState};
 use crate::explain_learning::InsightTone;
 use rune::{col, icon, row, spacer, text, El, TextEdit, TextStyle, Tx};
 use rune_kit::{Button, ButtonVariant, TextInput};
@@ -173,11 +173,31 @@ pub fn view<H: 'static>(
         );
     }
     if let Some(error) = &model.error {
+        let retry = Button::new("Retry")
+            .variant(ButtonVariant::Neutral)
+            .help("Reissue the capture command and retry the snapshot read");
+        let retry = if let Some(f) = actions.start_after_warning {
+            retry.on_press(f).build(k)
+        } else {
+            retry.disabled(true).build(k)
+        };
         root = root.child(
-            text(error)
-                .color(k.c.danger.fg)
-                .wrap_anywhere()
-                .padding(10.0),
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .padding(10.0)
+                .fill(k.alpha(k.c.danger.fg, 0.12))
+                .border(1.0, k.alpha(k.c.danger.fg, 0.35))
+                .clip_rounded(6.0)
+                .child(
+                    text(error)
+                        .key("diagnostics-error")
+                        .color(k.c.danger.fg)
+                        .wrap_anywhere()
+                        .grow(1.0),
+                )
+                .child(retry.key("diagnostics-error-retry")),
         );
     }
     let selected = model
@@ -214,17 +234,23 @@ pub fn view<H: 'static>(
         ),
         ("Slow ≥ 500 ms", actions.toggle_slow, model.filter.slow_only),
     ] {
-        let b = Button::new(if active {
+        let label = if active {
             format!("✓ {label}")
         } else {
             label.into()
-        })
-        .variant(ButtonVariant::Ghost);
-        filter_bar = filter_bar.child(if let Some(f) = callback {
+        };
+        let b = Button::new(label.clone()).variant(ButtonVariant::Ghost);
+        let b = if active {
+            b.label_with(filter_pill_label(label, k.c.text_accent))
+        } else {
+            b
+        };
+        let built = if let Some(f) = callback {
             b.on_press(f).build(k)
         } else {
             b.disabled(true).build(k)
-        });
+        };
+        filter_bar = filter_bar.child(filter_pill(built, active, k));
     }
     let reset = Button::new("Reset filters").variant(ButtonVariant::Ghost);
     filter_bar = filter_bar.child(if let Some(f) = actions.reset_filters {
@@ -234,17 +260,24 @@ pub fn view<H: 'static>(
     });
     timeline = timeline.child(filter_bar);
     let mut operation_filters = row().w_full().flex_wrap().gap(4.0);
-    let all = Button::new(if model.filter.operation.is_none() {
+    let all_active = model.filter.operation.is_none();
+    let all_label = if all_active {
         "✓ All operations"
     } else {
         "All operations"
-    })
-    .variant(ButtonVariant::Ghost);
-    operation_filters = operation_filters.child(if let Some(f) = actions.set_operation {
+    };
+    let all = Button::new(all_label.to_owned()).variant(ButtonVariant::Ghost);
+    let all = if all_active {
+        all.label_with(filter_pill_label(all_label.to_owned(), k.c.text_accent))
+    } else {
+        all
+    };
+    let all_built = if let Some(f) = actions.set_operation {
         all.on_press(move |s: &mut H| f(s, String::new())).build(k)
     } else {
         all.disabled(true).build(k)
-    });
+    };
+    operation_filters = operation_filters.child(filter_pill(all_built, all_active, k));
     for name in operation_filter_names(model) {
         let chosen = model.filter.operation.as_deref() == Some(name.as_str());
         let label = if chosen {
@@ -252,24 +285,66 @@ pub fn view<H: 'static>(
         } else {
             name.clone()
         };
-        let b = Button::new(label).variant(ButtonVariant::Ghost);
-        operation_filters = operation_filters.child(if let Some(f) = actions.set_operation {
+        let b = Button::new(label.clone()).variant(ButtonVariant::Ghost);
+        let b = if chosen {
+            b.label_with(filter_pill_label(label, k.c.text_accent))
+        } else {
+            b
+        };
+        let built = if let Some(f) = actions.set_operation {
             b.on_press(move |s: &mut H| f(s, name.clone())).build(k)
         } else {
             b.disabled(true).build(k)
-        });
+        };
+        operation_filters = operation_filters.child(filter_pill(built, chosen, k));
     }
     timeline = timeline.child(operation_filters);
     let rows = model.filtered();
-    if rows.is_empty() {
+    let filter_active = !model.filter.text.trim().is_empty()
+        || model.filter.operation.is_some()
+        || model.filter.failures_only
+        || model.filter.slow_only;
+    if filter_active {
+        timeline = timeline.child(
+            text(format!(
+                "showing {} of {} · filters active",
+                rows.len(),
+                model.events.len()
+            ))
+            .key("diagnostics-filter-summary")
+            .font(k.ty.small)
+            .color(k.c.text_muted),
+        );
+    }
+    if model.loading {
+        timeline = timeline.child(
+            text("Loading operations…")
+                .key("diagnostics-timeline-loading")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    } else if rows.is_empty() {
         timeline = timeline.child(text(empty_timeline_message(model)).color(k.c.text_muted));
     }
+    let mut event_list = col()
+        .w_full()
+        .gap(4.0)
+        .role("listbox")
+        .label("Diagnostics event timeline");
     for event in rows.into_iter().rev().take(500) {
         let id = event.id;
         let duration_text = model.cached_duration(event);
         let context_text = model.cached_context(event);
         let sql_one_line = model.cached_sql_one_line(event);
-        let mut item = col().w_full().gap(3.0).padding(8.0);
+        let mut item = col()
+            .w_full()
+            .gap(3.0)
+            .padding(8.0)
+            .key(format!("diag-event-{id}"))
+            .role("option")
+            .label(format!("Event {id}: {} {}", event.operation, event.outcome))
+            .focusable(true)
+            .focus_ring(2.0, -2.0, k.c.border_focus);
         item = item.child(
             row()
                 .w_full()
@@ -301,22 +376,49 @@ pub fn view<H: 'static>(
                 .color(k.c.text_muted)
                 .wrap_anywhere(),
         );
-        let b = Button::new(if model.selected == Some(id) {
-            "✓ Selected event"
+        let selector = if model.selected == Some(id) {
+            row()
+                .self_start()
+                .gap(4.0)
+                .padding(4.0)
+                .radius(5.0)
+                .fill(k.alpha(k.c.bg_accent, 0.15))
+                .child(
+                    text("✓ Selected event")
+                        .font(k.ty.small)
+                        .color(k.c.text_accent),
+                )
         } else {
-            "Select event"
-        })
-        .variant(ButtonVariant::Ghost);
-        timeline = timeline.child(item.child(if let Some(f) = actions.select {
-            b.on_press(move |s: &mut H| f(s, id)).build(k)
-        } else {
-            b.disabled(true).build(k)
-        }));
+            let b = Button::new("Select event").variant(ButtonVariant::Ghost);
+            if let Some(f) = actions.select {
+                b.on_press(move |s: &mut H| f(s, id)).build(k).self_start()
+            } else {
+                b.disabled(true).build(k).self_start()
+            }
+        };
+        event_list = event_list.child(item.child(selector));
     }
+    timeline = timeline.child(event_list);
     split = split.child(timeline);
     split = split.child(text("│").color(k.c.border_muted));
-    let detail = if let Some(e) = selected {
+    let detail = if model.loading {
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .w_full()
+            .h_full()
+            .gap(6.0)
+            .padding(20.0)
+            .child(
+                text("Loading event detail…")
+                    .key("diagnostics-detail-loading")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            )
+    } else if let Some(e) = selected {
         detail_view(model, e, k, actions)
+            .role("region")
+            .label(format!("Detail for event {}: {}", e.id, e.operation))
     } else {
         col().grow(1.0).min_w(0.0).w_full().h_full().center().gap(8.0).padding(22.0)
         .child(text("Select an operation").font(TextStyle::new(18.0,600.0)).color(k.c.text_base))
@@ -345,6 +447,23 @@ fn any_event_has_parameters(model: &Model) -> bool {
     model.events.iter().any(|e| !e.parameters.is_empty())
 }
 
+/// Ghost buttons paint a transparent surface, so a tinted wrapper gives an
+/// active filter a filled pill without changing its hit target or label.
+fn filter_pill(e: El, active: bool, k: &rune_kit::Kit) -> El {
+    if active {
+        col()
+            .fill(k.alpha(k.c.bg_accent, 0.15))
+            .clip_rounded(6.0)
+            .child(e)
+    } else {
+        e
+    }
+}
+
+fn filter_pill_label(label: String, ink: rune::Color) -> impl FnOnce(TextStyle, rune::Color) -> El {
+    move |font, _| text(label).font(font).color(ink).key("label")
+}
+
 fn cache_explorer_text(e: &Event) -> String {
     format!(
         "Cache state: {} · Explorer pool reused: {}",
@@ -357,6 +476,7 @@ fn cache_explorer_text(e: &Event) -> String {
 
 fn metric_strip(m: &Model, k: &rune_kit::Kit) -> El {
     let x = &m.metrics;
+    let mix = operation_mix(m, x);
     let cards = [
         (
             "Retained events",
@@ -371,32 +491,34 @@ fn metric_strip(m: &Model, k: &rune_kit::Kit) -> El {
         (
             "Rows / columns",
             format!("{} / {}", x.rows, x.columns),
-            format!(
-                "{} total bytes",
-                x.bytes.map(bytes).unwrap_or_else(|| "—".into())
-            ),
+            format!("{} total", x.bytes.map(bytes).unwrap_or_else(|| "—".into())),
         ),
         (
             "Outcomes",
-            format!("{} successes", x.successes),
+            if x.successes == 1 {
+                "1 success".into()
+            } else {
+                format!("{} successes", x.successes)
+            },
             format!("{} failed · {} timed out", x.errors, x.timeouts),
         ),
         (
             "Operation mix",
-            if x.operation_counts.is_empty() {
-                "—".into()
+            if mix.len() == 1 {
+                "1 kind".into()
+            } else if mix.is_empty() {
+                "no mix data".into()
             } else {
-                format!("{} kinds", x.operation_counts.len())
+                format!("{} kinds", mix.len())
             },
             {
-                let visible = x
-                    .operation_counts
+                let visible = mix
                     .iter()
                     .take(3)
                     .map(|(name, count)| format!("{name} {count}"))
                     .collect::<Vec<_>>()
                     .join(" · ");
-                let remaining = x.operation_counts.len().saturating_sub(3);
+                let remaining = mix.len().saturating_sub(3);
                 if remaining > 0 {
                     format!("{visible} · +{remaining} more")
                 } else {
@@ -471,6 +593,23 @@ fn metric_strip(m: &Model, k: &rune_kit::Kit) -> El {
     strip
 }
 
+/// Imported snapshots carry operation counts, but a freshly built model can
+/// hold one retained event with empty metrics. Derive the mix from the bounded
+/// timeline in that case instead of rendering a meaningless dash.
+fn operation_mix(model: &Model, metrics: &Metrics) -> Vec<(String, u64)> {
+    if !metrics.operation_counts.is_empty() {
+        return metrics.operation_counts.clone();
+    }
+    let mut counts: Vec<(String, u64)> = Vec::new();
+    for event in &model.events {
+        match counts.iter_mut().find(|(name, _)| name == &event.operation) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((event.operation.clone(), 1)),
+        }
+    }
+    counts
+}
+
 fn plan_button<H: 'static>(
     button: Button,
     callback: Option<fn(&mut H)>,
@@ -526,33 +665,32 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
     section = section.child(title);
 
     if !has_context {
-        section = section.child(
-            text("Load a table page to enable Explain")
-                .key("plan-lab-no-context")
-                .font(k.ty.small)
-                .color(t.text_muted)
-                .wrap_anywhere(),
-        );
-        let mut buttons = row().w_full().flex_wrap().center_y().gap(8.0);
-        buttons = buttons.child(plan_button(
-            Button::new("Explain")
-                .variant(ButtonVariant::Neutral)
-                .help("Estimate the plan for this table's current view without running it"),
-            a.plan_lab_explain,
-            false,
-            k,
-            "plan-lab-explain",
-        ));
-        buttons = buttons.child(plan_button(
-            Button::new("Explain analyze (runs the SELECT)")
-                .variant(ButtonVariant::Neutral)
-                .help("Execute the SELECT and compare estimates with actual rows"),
-            a.plan_lab_analyze,
-            false,
-            k,
-            "plan-lab-analyze",
-        ));
-        return section.child(buttons);
+        return col()
+            .key("plan-lab-section")
+            .w_full()
+            .gap(6.0)
+            .py(7.0)
+            .px(12.0)
+            .radius(9.0)
+            .fill(t.layer_01)
+            .border(1.0, t.border_muted)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        text("Query plan lab")
+                            .font(TextStyle::new(14.0, 650.0))
+                            .color(t.text_base),
+                    )
+                    .child(
+                        text("Load a table page to enable Explain")
+                            .key("plan-lab-no-context")
+                            .font(k.ty.small)
+                            .color(t.text_muted),
+                    ),
+            );
     }
 
     section = section.child(
@@ -633,7 +771,18 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
     }
 
     if let Some(result) = &lab.result {
-        section = section.child(
+        // The result is the only part that can grow without bound: keep it in
+        // its own scroll viewport so the timeline and detail below stay on
+        // screen even with several insights and the raw plan expanded.
+        let mut body = col()
+            .key("plan-lab-result")
+            .w_full()
+            .gap(10.0)
+            .max_h(240.0)
+            .scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            });
+        body = body.child(
             row()
                 .w_full()
                 .min_w(0.0)
@@ -652,7 +801,7 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
                         .wrap_anywhere(),
                 ),
         );
-        section = section.child(
+        body = body.child(
             text(&result.summary.headline)
                 .key("plan-lab-summary")
                 .font(TextStyle::new(13.0, 600.0))
@@ -660,7 +809,7 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
                 .wrap_anywhere(),
         );
         if let Some(gap) = result.summary.estimate_vs_actual.as_deref() {
-            section = section.child(
+            body = body.child(
                 text(gap)
                     .key("plan-lab-estimate-gap")
                     .font(TextStyle::new(12.0, 600.0))
@@ -669,7 +818,7 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
             );
         }
         if result.plan_truncated {
-            section = section.child(
+            body = body.child(
                 text("The engine truncated the plan; details may be incomplete.")
                     .font(k.ty.small)
                     .color(t.warning.fg),
@@ -682,7 +831,7 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
                 InsightTone::Warn => ("warn", t.warning.fg),
                 InsightTone::Bad => ("bad", t.danger.fg),
             };
-            section = section.child(
+            body = body.child(
                 col()
                     .key(format!("plan-lab-insight-{index}"))
                     .w_full()
@@ -734,7 +883,7 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
                         .wrap_anywhere(),
                 );
             }
-            section = section.child(glossary);
+            body = body.child(glossary);
         }
         let mut footer = row().gap(8.0).flex_wrap().center_y();
         if result.raw.is_some() {
@@ -758,10 +907,10 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
         } else {
             copy.disabled(true).build(k).key("plan-lab-copy-prompt")
         });
-        section = section.child(footer);
+        body = body.child(footer);
         if let Some(raw) = &result.raw {
             if lab.raw_expanded {
-                section = section.child(
+                body = body.child(
                     col()
                         .key("plan-lab-raw")
                         .w_full()
@@ -782,6 +931,7 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
                 );
             }
         }
+        section = section.child(body);
     } else if lab.phase != PlanLabPhase::Running && !lab.cancel_pending {
         section = section.child(
             text("Run Explain or Explain analyze to see the plan for this table's current view.")
@@ -804,6 +954,30 @@ fn detail_view<H: 'static>(m: &Model, e: &Event, k: &rune_kit::Kit, a: Actions<H
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         });
+    d = d.child(
+        col()
+            .key("diagnostics-detail-header")
+            .w_full()
+            .gap(6.0)
+            .py(6.0)
+            .sticky_top(0.0)
+            .fill(k.c.layer_01)
+            .stuck_shadow(rune::Shadow {
+                y: 0.5,
+                color: k.c.border_muted,
+                ..Default::default()
+            })
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(text(&e.operation).font(k.ty.small).color(k.c.text_base))
+                    .child(spacer())
+                    .child(text("Scroll for more").font(k.ty.small).color(k.c.text_muted)),
+            )
+            .child(row().w_full().h(1.0).fill(k.c.border_muted)),
+    );
     d = d.child(
         row()
             .w_full()
@@ -918,7 +1092,7 @@ fn detail_view<H: 'static>(m: &Model, e: &Event, k: &rune_kit::Kit, a: Actions<H
             k,
         ));
     }
-    d
+    k.scroll_bar(d)
 }
 fn section(title: &str, value: &str, k: &rune_kit::Kit) -> El {
     col()
@@ -1223,7 +1397,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_lab_no_context_mounts_reason_with_disabled_actions() {
+    fn plan_lab_no_context_mounts_compact_reason_without_actions() {
         use rune::{Env, Runtime};
         let mut rt = Runtime::new(
             PlanLabState::default(),
@@ -1245,11 +1419,10 @@ mod tests {
             Some("Load a table page to enable Explain")
         );
         for key in ["plan-lab-explain", "plan-lab-analyze"] {
-            let button = elements
-                .iter()
-                .find(|e| e.key.as_deref() == Some(key))
-                .unwrap_or_else(|| panic!("missing {key}"));
-            assert!(!button.focusable, "{key} must be disabled without a context");
+            assert!(
+                !elements.iter().any(|e| e.key.as_deref() == Some(key)),
+                "{key} must not be mounted without a context"
+            );
         }
     }
 
@@ -1636,5 +1809,252 @@ mod tests {
         e.cache = None;
         let text = cache_explorer_text(&e);
         assert!(text.contains("Cache state: Not applicable"), "{text}");
+    }
+
+    fn render_full(model: &Model, cx: &mut rune::Cx<Model>) -> El {
+        let k = crate::settings_view::appearance::base_kit_for_cx(cx);
+        let editor = TextEdit::new("");
+        view::<Model>(
+            model,
+            &editor,
+            &k,
+            Actions::<Model>::default(),
+            text(""),
+            &PlanLabState::default(),
+        )
+    }
+
+    fn render_full_with_retry(model: &Model, cx: &mut rune::Cx<Model>) -> El {
+        let k = crate::settings_view::appearance::base_kit_for_cx(cx);
+        let editor = TextEdit::new("");
+        let actions = Actions::<Model> {
+            start_after_warning: Some(|_: &mut Model| {}),
+            ..Default::default()
+        };
+        view::<Model>(
+            model,
+            &editor,
+            &k,
+            actions,
+            text(""),
+            &PlanLabState::default(),
+        )
+    }
+
+    #[test]
+    fn full_view_compacts_the_no_context_plan_lab() {
+        use rune::{Env, Runtime};
+        let mut rt = Runtime::new(
+            Model::default(),
+            render_full,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let section = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("plan-lab-section"))
+            .expect("plan lab section");
+        assert!(
+            section.rect[3] <= 60.0,
+            "no-context card is not compact: {:?}",
+            section.rect
+        );
+        for key in ["plan-lab-explain", "plan-lab-analyze"] {
+            assert!(!elements.iter().any(|e| e.key.as_deref() == Some(key)));
+        }
+    }
+
+    #[test]
+    fn active_filter_pills_use_accent_fill_and_ink() {
+        use rune::{Env, Runtime};
+        let mut model = Model::default();
+        model.filter.failures_only = true;
+        let mut rt = Runtime::new(model, render_full, (900.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let kit = rune_theme_opencode::kit(true);
+        let active = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some("✓ Failures"))
+            .expect("active filter label");
+        assert_eq!(active.text_color, Some(kit.c.text_accent));
+        let accent = kit.c.bg_accent;
+        assert!(
+            elements.iter().any(|e| {
+                e.fill.r == accent.r
+                    && e.fill.g == accent.g
+                    && e.fill.b == accent.b
+                    && e.fill.a > 0.0
+                    && e.fill.a <= 0.15
+            }),
+            "active filter must have a filled accent pill"
+        );
+        let inactive = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some("Slow ≥ 500 ms"))
+            .expect("inactive filter label");
+        assert_ne!(inactive.text_color, Some(kit.c.text_accent));
+    }
+
+    #[test]
+    fn filter_summary_counts_filtered_and_retained_events() {
+        use rune::{Env, Runtime};
+        let mut model = Model::default();
+        let mut ok = test_event("run query", "SELECT 1");
+        ok.id = 1;
+        let mut bad = test_event("run query", "SELECT 2");
+        bad.id = 2;
+        bad.outcome = "Failure".into();
+        model.events.push(ok);
+        model.events.push(bad);
+        model.filter.failures_only = true;
+        let mut rt = Runtime::new(model, render_full, (900.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let summary = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("diagnostics-filter-summary"))
+            .expect("filter summary");
+        assert_eq!(
+            summary.text.as_deref(),
+            Some("showing 1 of 2 · filters active")
+        );
+
+        let mut plain = Runtime::new(
+            Model::default(),
+            render_full,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        plain.frame(0.0);
+        assert!(!plain
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("diagnostics-filter-summary")));
+    }
+
+    #[test]
+    fn loading_suppresses_both_empty_states() {
+        use rune::{Env, Runtime};
+        let mut model = Model::default();
+        model.state = CaptureState::Capturing;
+        model.loading = true;
+        let mut rt = Runtime::new(model, render_full, (900.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let elements = rt.elements();
+        assert!(!elements
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Select an operation")));
+        for key in [
+            "diagnostics-loading-status",
+            "diagnostics-timeline-loading",
+            "diagnostics-detail-loading",
+        ] {
+            assert!(
+                elements.iter().any(|e| e.key.as_deref() == Some(key)),
+                "missing {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_banner_keeps_text_and_mounts_retry() {
+        use rune::{Env, Runtime};
+        let mut model = Model::default();
+        model.error = Some("Could not read diagnostics snapshot.".into());
+        let mut rt = Runtime::new(
+            model,
+            render_full_with_retry,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let error = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("diagnostics-error"))
+            .expect("error text");
+        assert_eq!(
+            error.text.as_deref(),
+            Some("Could not read diagnostics snapshot.")
+        );
+        let retry = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("diagnostics-error-retry"))
+            .expect("retry action");
+        assert!(retry.focusable, "retry must be actionable");
+    }
+
+    #[test]
+    fn metric_copy_uses_singular_and_true_totals() {
+        use rune::{Cx, Env, Runtime};
+        fn render(model: &Model, cx: &mut Cx<Model>) -> El {
+            metric_strip(model, &crate::settings_view::appearance::base_kit_for_cx(cx))
+        }
+        let mut model = Model::default();
+        model.metrics.successes = 1;
+        model.metrics.bytes = Some(864);
+        model.events.push(test_event("run query", "SELECT 1"));
+        let mut rt = Runtime::new(model, render, (1280.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .collect();
+        assert!(texts.iter().any(|t| t == "1 success"));
+        assert!(!texts.iter().any(|t| t.contains("successes")));
+        assert!(texts.iter().any(|t| t == "864 bytes total"));
+        assert!(texts.iter().any(|t| t == "1 kind"));
+        assert!(!texts.iter().any(|t| t.contains("total bytes")));
+    }
+
+    #[test]
+    fn plan_lab_result_is_bounded_and_raw_keeps_its_scroll() {
+        use rune::{Env, Runtime};
+        let mut lab = lab_with_context(true);
+        lab.raw_expanded = true;
+        let mut rt = Runtime::new(lab, render_lab, (900.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let body = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("plan-lab-result"))
+            .expect("bounded result body");
+        assert!(body.rect[3] <= 240.0, "result body: {:?}", body.rect);
+        let raw = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("plan-lab-raw"))
+            .expect("raw plan disclosure");
+        assert!(raw.rect[3] <= 220.0, "raw plan: {:?}", raw.rect);
+    }
+
+    #[test]
+    fn detail_pane_has_sticky_header_and_visible_scroll_bar() {
+        use rune::{Cx, Env, Runtime};
+        fn render(model: &Model, cx: &mut Cx<Model>) -> El {
+            let k = crate::settings_view::appearance::base_kit_for_cx(cx);
+            let e = model.events.first().expect("selected event");
+            detail_view(model, e, &k, Actions::<Model>::default())
+        }
+        let mut model = Model::default();
+        model.events.push(test_event("run query", "SELECT 1"));
+        model.selected = Some(1);
+        let mut rt = Runtime::new(model, render, (900.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let keys: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.key)
+            .collect();
+        for key in [
+            "diagnostics-detail-header",
+            "diagnostics-event-ai-prompt",
+            "scroll-bar",
+        ] {
+            assert!(keys.iter().any(|k| k == key), "missing {key}");
+        }
     }
 }

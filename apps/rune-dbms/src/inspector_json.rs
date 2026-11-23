@@ -271,7 +271,9 @@ pub fn json_tree_row(model: &TreeModel<JsonTreeNode>, row: usize, kit: &Kit) -> 
                 .wrap()
                 .wrap_anywhere()
                 .font(kit.ty.small)
-                .color(kit.c.info.fg),
+                .color(kit.c.info.fg)
+                .selectable(true)
+                .selection_color(kit.selection()),
         )
         .child(
             text(node.leaf_value.clone())
@@ -280,7 +282,9 @@ pub fn json_tree_row(model: &TreeModel<JsonTreeNode>, row: usize, kit: &Kit) -> 
                 .font(kit.ty.small.mono())
                 .color(tint_color(node.tint, kit))
                 .wrap()
-                .wrap_anywhere(),
+                .wrap_anywhere()
+                .selectable(true)
+                .selection_color(kit.selection()),
         );
     el().w_full().min_w(0.0).child(line)
 }
@@ -310,6 +314,7 @@ pub fn virtualized_json_tree(s: &crate::State, column: usize, kit: &Kit) -> El {
                     .key("rows")
                     .w_full()
                     .growth(GrowthSpec::default())
+                    .selection_group(true)
                     .virtual_rows(
                         count,
                         ROW_HEIGHT,

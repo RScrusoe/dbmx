@@ -163,22 +163,58 @@ pub(super) fn refresh_plan_lab_context(state: &mut State) {
         && state.displayed_browse_request.is_some()
         && state.table.is_some()
         && state.grid.column_count() > 0;
-    let context = if available {
-        let captured = SelectedExportContext::capture(state);
-        Some(crate::diagnostics::PlanLabContext {
-            tab: captured.tab,
-            tab_session: captured.session,
-            profile: captured.profile.unwrap_or_default(),
-            database: captured.database.unwrap_or_default(),
-            table: captured.table.unwrap_or_default(),
-        })
-    } else {
-        None
-    };
-    if state.diagnostics.plan_lab.context != context {
-        state.diagnostics.plan_lab.invalidate();
-        state.diagnostics.plan_lab.context = context;
+    if !available {
+        if state.diagnostics.plan_lab.context.is_some() {
+            state.diagnostics.plan_lab.invalidate();
+            state.diagnostics.plan_lab.context = None;
+        }
+        return;
     }
+
+    // This runs on every frame. Compare borrowed context fields first and
+    // allocate the five owned strings only when the browse context changed.
+    let unchanged = {
+        let (tab, session) = state
+            .tabs
+            .as_ref()
+            .map(|tabs| (tabs.active().id.as_str(), tabs.active().session_id.as_str()))
+            .unwrap_or(("", "rune-main"));
+        let profile = state.profile.as_deref().unwrap_or("");
+        let database = state.database.as_deref().unwrap_or("");
+        let table = state.table.as_deref().unwrap_or("");
+        state
+            .diagnostics
+            .plan_lab
+            .context
+            .as_ref()
+            .is_some_and(|context| {
+                context.tab == tab
+                    && context.tab_session == session
+                    && context.profile == profile
+                    && context.database == database
+                    && context.table == table
+            })
+    };
+    if unchanged {
+        return;
+    }
+
+    let (tab, session) = state
+        .tabs
+        .as_ref()
+        .map(|tabs| (tabs.active().id.as_str(), tabs.active().session_id.as_str()))
+        .unwrap_or(("", "rune-main"));
+    let profile = state.profile.as_deref().unwrap_or("");
+    let database = state.database.as_deref().unwrap_or("");
+    let table = state.table.as_deref().unwrap_or("");
+    state.diagnostics.plan_lab.invalidate();
+    state.diagnostics.plan_lab.context = Some(crate::diagnostics::PlanLabContext {
+        tab: tab.to_owned(),
+        tab_session: session.to_owned(),
+        profile: profile.to_owned(),
+        database: database.to_owned(),
+        table: table.to_owned(),
+    });
 }
 
 pub(super) struct AbsentApi;
@@ -365,6 +401,70 @@ mod tests {
                 mods,
             }
         ));
+    }
+
+    #[test]
+    fn plan_lab_context_refresh_compares_before_capturing_and_clears_when_unavailable() {
+        let mut state = State::default();
+        state.route = Route::Diagnostics;
+        state.diagnostics.open();
+
+        refresh_plan_lab_context(&mut state);
+        assert!(state.diagnostics.plan_lab.context.is_none());
+        let generation = state.diagnostics.plan_lab.generation;
+        refresh_plan_lab_context(&mut state);
+        assert_eq!(state.diagnostics.plan_lab.generation, generation);
+
+        state.diagnostics.plan_lab.context = Some(crate::diagnostics::PlanLabContext {
+            table: "orders".into(),
+            ..Default::default()
+        });
+        refresh_plan_lab_context(&mut state);
+        assert!(state.diagnostics.plan_lab.context.is_none());
+        assert_ne!(state.diagnostics.plan_lab.generation, generation);
+
+        fixture_grid_scene(&mut state);
+        state.route = Route::Diagnostics;
+        state.diagnostics.open();
+        state.engine = Some(test_engine("context"));
+        state.displayed_browse_request = Some(DisplayedBrowseRequest {
+            context: SelectedExportContext::capture(&state),
+            input: my_dbms_ffi::TableBrowseInput {
+                offset: 0,
+                page_size: my_dbms_ffi::BrowsePageSize::TwentyFive,
+                sort: None,
+                filters: vec![],
+                default_sort: None,
+            },
+        });
+
+        refresh_plan_lab_context(&mut state);
+        let context = state
+            .diagnostics
+            .plan_lab
+            .context
+            .clone()
+            .expect("live browse view");
+        assert_eq!(context.table.as_str(), "fixture_events");
+        let generation = state.diagnostics.plan_lab.generation;
+        refresh_plan_lab_context(&mut state);
+        assert_eq!(
+            state.diagnostics.plan_lab.generation, generation,
+            "an unchanged browse context must not invalidate retained plan work"
+        );
+
+        state.table = Some("other_table".into());
+        refresh_plan_lab_context(&mut state);
+        assert_eq!(
+            state
+                .diagnostics
+                .plan_lab
+                .context
+                .as_ref()
+                .map(|c| c.table.as_str()),
+            Some("other_table")
+        );
+        assert_ne!(state.diagnostics.plan_lab.generation, generation);
     }
 
     fn complete_queued_recorder_action(state: &mut State, engine_available: bool) {

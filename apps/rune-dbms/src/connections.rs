@@ -14,6 +14,58 @@ use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, Kit};
 use crate::profile_actions_host;
 use crate::{show_settings, theme, ConnectionStatus, State};
 
+/// Presentation of the dedicated connection health. Both the Connections
+/// footer badge and the table sidebar context line render from this single
+/// source so their label, icon, and tone cannot drift apart. Health comes only
+/// from `ConnectionStatus`, never from cached pages or generic error/loading
+/// flags.
+pub(crate) struct ConnectionStatusBadge {
+    pub label: &'static str,
+    pub icon: &'static rune::Icon,
+    pub tint: Color,
+}
+
+pub(crate) fn connection_status_badge(
+    status: ConnectionStatus,
+    kit: &rune_kit::Kit,
+) -> ConnectionStatusBadge {
+    match status {
+        ConnectionStatus::Connected => ConnectionStatusBadge {
+            label: "Connected",
+            icon: &rune_theme_opencode::icons::CIRCLE_CHECK,
+            tint: kit.c.success.fg,
+        },
+        ConnectionStatus::Connecting => ConnectionStatusBadge {
+            label: "Connecting…",
+            icon: &rune_theme_opencode::icons::MONITOR,
+            tint: kit.c.text_muted,
+        },
+        ConnectionStatus::Failed => ConnectionStatusBadge {
+            label: "Failed",
+            icon: &rune_theme_opencode::icons::CIRCLE_X,
+            tint: kit.c.danger.fg,
+        },
+        ConnectionStatus::Disconnected => ConnectionStatusBadge {
+            label: "Disconnected",
+            icon: &rune_theme_opencode::icons::CIRCLE_X,
+            tint: kit.c.danger.fg,
+        },
+    }
+}
+
+/// Shared, stale-status-aware tooltip so an old health reading is explainable.
+pub(crate) fn connection_status_help(state: &State) -> String {
+    match state.connection_status_changed_at {
+        Some(changed_at) => format!(
+            "Connection status changed {}s ago",
+            crate::browse_refresh_host::monotonic_now()
+                .saturating_sub(changed_at)
+                .as_secs()
+        ),
+        None => "Connection status".to_owned(),
+    }
+}
+
 /// Debug-only data for desktop render checks. These records are invented and
 /// never reach persistent storage or a live connection.
 #[cfg(debug_assertions)]
@@ -442,37 +494,8 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
             // Dedicated connection health, never derived from the shared
             // `error`/`loading` flags: a copy or query failure must not turn a
             // healthy connection red, nor must an idle app look connected.
-            let (label, badge_icon, tint) = match state.connection_status {
-                ConnectionStatus::Connected => (
-                    "Connected",
-                    &rune_theme_opencode::icons::CIRCLE_CHECK,
-                    kit.c.success.fg,
-                ),
-                ConnectionStatus::Connecting => (
-                    "Connecting…",
-                    &rune_theme_opencode::icons::MONITOR,
-                    kit.c.text_muted,
-                ),
-                ConnectionStatus::Failed => (
-                    "Failed",
-                    &rune_theme_opencode::icons::CIRCLE_X,
-                    kit.c.danger.fg,
-                ),
-                ConnectionStatus::Disconnected => (
-                    "Disconnected",
-                    &rune_theme_opencode::icons::CIRCLE_X,
-                    kit.c.danger.fg,
-                ),
-            };
-            let help = match state.connection_status_changed_at {
-                Some(changed_at) => format!(
-                    "Connection status changed {}s ago",
-                    crate::browse_refresh_host::monotonic_now()
-                        .saturating_sub(changed_at)
-                        .as_secs()
-                ),
-                None => "Connection status".to_owned(),
-            };
+            let badge = connection_status_badge(state.connection_status, kit);
+            let help = connection_status_help(state);
             row()
                 .key("connection-status-footer")
                 .w_full()
@@ -499,10 +522,10 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
                         .px(7.0)
                         .py(3.0)
                         .radius(10.0)
-                        .fill(tint.alpha(0.14))
+                        .fill(badge.tint.alpha(0.14))
                         .help(help)
-                        .child(icon(badge_icon, 9.0).color(tint))
-                        .child(text(label).font(kit.ty.small).color(tint)),
+                        .child(icon(badge.icon, 9.0).color(badge.tint))
+                        .child(text(badge.label).font(kit.ty.small).color(badge.tint)),
                 )
         });
 
@@ -580,7 +603,7 @@ pub fn landing(state: &State, kit: &Kit, columns: usize) -> El {
     let colors = StartColors::new(kit);
     let destinations = available_destinations(&state.profiles, &state.quick_connects);
     let first_run = state.quick_connects_loaded && state.profiles.is_empty();
-    let mut body = col().w_full().gap(26.0).padding(44.0).max_w(960.0);
+    let mut body = col().w_full().gap(26.0).padding(44.0).max_w(1600.0);
 
     let hero = row()
         .key("quick-connect-hero")
@@ -723,7 +746,7 @@ pub fn landing(state: &State, kit: &Kit, columns: usize) -> El {
                 ),
         );
     } else {
-        let columns = columns.clamp(1, 3);
+        let columns = columns.clamp(1, 5);
         for (row_index, chunk) in destinations.chunks(columns).enumerate() {
             let mut cards = row().w_full().equal_columns(columns).gap(12.0);
             for (column_index, destination) in chunk.iter().enumerate() {
@@ -807,7 +830,7 @@ pub fn landing(state: &State, kit: &Kit, columns: usize) -> El {
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .max_w(960.0)
+        .max_w(1600.0)
         .fill(colors.content)
         .key("quick-connect-landing")
 }
@@ -819,7 +842,7 @@ pub fn columns_for_pane_width(pane_width: f32) -> usize {
     let horizontal_insets = 88.0;
     let gap = 12.0;
     let available = (pane_width - horizontal_insets).max(0.0);
-    (((available + gap) / (card_min_width + gap)).floor() as usize).clamp(1, 3)
+    (((available + gap) / (card_min_width + gap)).floor() as usize).clamp(1, 5)
 }
 
 fn destination_card(
@@ -1091,8 +1114,13 @@ mod tests {
     #[test]
     fn adaptive_landing_columns_fit_the_available_pane() {
         assert_eq!(columns_for_pane_width(500.0), 1);
+        // 900x620 and 1280x800 windows keep their existing column counts.
         assert_eq!(columns_for_pane_width(640.0), 2);
         assert_eq!(columns_for_pane_width(1020.0), 3);
+        assert_eq!(columns_for_pane_width(1300.0), 4);
+        // A ~1920px window reaches five compact cards; the cap holds on ultra-wide panes.
+        assert_eq!(columns_for_pane_width(1493.0), 5);
+        assert_eq!(columns_for_pane_width(2200.0), 5);
     }
 
     #[test]

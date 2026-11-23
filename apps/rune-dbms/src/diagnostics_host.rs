@@ -37,6 +37,11 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub const POLL_INTERVAL_MS: u64 = 250;
+pub const MAX_QUEUED_EFFECTS: usize = 32;
+const SEARCH_TEXT_LIMIT: usize = 512;
+/// The timeline renders at most this many filtered rows, so keyboard
+/// navigation is bounded to the same visible window.
+const CURSOR_ROW_LIMIT: usize = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Confirmation {
@@ -89,6 +94,9 @@ pub struct HostState {
     pub model: Model,
     pub search: TextEdit,
     pub confirmation: Option<Confirmation>,
+    /// Stable identity of the keyboard-cursor event. The view's timeline rows
+    /// carry matching keys so focus identity survives frame rebuilds.
+    pub event_cursor: Option<u64>,
     pub visible: bool,
     session: u64,
     generation: u64,
@@ -113,6 +121,7 @@ impl Default for HostState {
             model: Model::default(),
             search: TextEdit::new(""),
             confirmation: None,
+            event_cursor: None,
             visible: false,
             session: 1,
             generation: 1,
@@ -147,6 +156,7 @@ impl HostState {
             .retain(|item| matches!(item.effect, Effect::Action(_)));
         self.confirmation = None;
         self.reviewed_sql = None;
+        self.event_cursor = None;
         self.plan_lab.invalidate();
         self.model.set_visible(false);
     }
@@ -184,16 +194,40 @@ impl HostState {
             logs.close();
         }
     }
+    /// Queue one effect if it is not redundant and capacity allows. A dropped
+    /// effect never takes a token claim, so fencing and in-flight state stay
+    /// honest. Clipboard and poll work is reclaimed before a lifecycle action.
+    fn push_queued(&mut self, effect: Effect, token: WorkToken) -> bool {
+        let coalescable = matches!(
+            effect,
+            Effect::Action(HostAction::Pause | HostAction::Resume)
+                | Effect::CopySql { .. }
+                | Effect::CopyParameters { .. }
+        );
+        if coalescable && self.queued.iter().any(|item| item.effect == effect) {
+            return false;
+        }
+        if self.queued.len() >= MAX_QUEUED_EFFECTS {
+            let Some(victim) = self.queued.iter().position(|item| {
+                matches!(
+                    item.effect,
+                    Effect::Poll | Effect::CopySql { .. } | Effect::CopyParameters { .. }
+                )
+            }) else {
+                return false;
+            };
+            self.queued.remove(victim);
+        }
+        self.queued.push_back(Queued { effect, token });
+        true
+    }
     fn enqueue(&mut self, action: HostAction) {
         self.generation = self.generation.wrapping_add(1);
         self.model.loading = false;
         self.queued
             .retain(|item| !matches!(item.effect, Effect::Poll));
         let token = self.token();
-        self.queued.push_back(Queued {
-            effect: Effect::Action(action),
-            token,
-        });
+        self.push_queued(Effect::Action(action), token);
     }
     pub fn take_effect(&mut self) -> Option<(WorkToken, Effect)> {
         if self.in_flight.is_some() {
@@ -237,11 +271,7 @@ impl HostState {
         // generation is also checked by Model::apply. Host generation binds
         // this poll to the current lifecycle session.
         let _ = generation;
-        self.queued.push_back(Queued {
-            effect: Effect::Poll,
-            token,
-        });
-        true
+        self.push_queued(Effect::Poll, token)
     }
     fn begin_confirmation(&mut self, request: Confirmation) {
         if let Confirmation::CopySql { event_id } = request {
@@ -283,10 +313,7 @@ impl HostState {
                         // Clipboard delivery is a queued effect consumed through
                         // the Rune-thread Tx by the host adapter.
                         let token = self.token();
-                        self.queued.push_back(Queued {
-                            effect: Effect::CopySql { event_id, sql },
-                            token,
-                        });
+                        self.push_queued(Effect::CopySql { event_id, sql }, token);
                     }
                 }
             }
@@ -297,7 +324,20 @@ impl HostState {
         self.reviewed_sql = None;
     }
     fn synchronize_filter(&mut self) {
-        self.model.filter.text = self.search.text.clone();
+        // The search editor accepts arbitrary text; the filter mirror stays
+        // bounded so matching a pasted wall of text cannot stall a frame.
+        self.model.filter.text = self.search.text.chars().take(SEARCH_TEXT_LIMIT).collect();
+    }
+    /// Filtered events in the order the timeline renders them (newest first),
+    /// capped to the same visible window as the view.
+    fn visible_event_ids(&self) -> Vec<u64> {
+        self.model
+            .filtered()
+            .into_iter()
+            .rev()
+            .take(CURSOR_ROW_LIMIT)
+            .map(|event| event.id)
+            .collect()
     }
 }
 
@@ -335,6 +375,9 @@ pub trait Host: 'static {
 pub enum ShortcutIntent {
     TogglePause,
     RequestClearConfirmation,
+    ToggleFailures,
+    ToggleSlow,
+    ShowAllOperations,
 }
 
 pub fn view<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
@@ -497,16 +540,24 @@ fn confirmation_view<H: Host>(which: Confirmation, reviewed_sql: Option<&str>, k
     )
 }
 
-/// Route Cmd-Shift-P/K from the owning AppSpec key callback. It requests UI
-/// confirmations and never starts recorder work directly.
+/// Route diagnostics keys from the owning AppSpec key callback. Confirmation-
+/// sensitive shortcuts only request UI confirmations; navigation keys move a
+/// bounded cursor through the filtered timeline.
 pub fn on_key<H: Host>(host: &mut H, event: &KeyEvent) -> bool {
-    handle_shortcut(host, event)
+    let state = host.diagnostics();
+    if !state.visible || state.confirmation.is_some() {
+        return false;
+    }
+    if handle_shortcut(host, event) {
+        return true;
+    }
+    if host.diagnostics().search.focused {
+        return false;
+    }
+    handle_navigation(host, event)
 }
 
 fn handle_shortcut<H: Host>(host: &mut H, event: &KeyEvent) -> bool {
-    if !host.diagnostics().visible {
-        return false;
-    }
     if !event.mods.cmd || !event.mods.shift {
         return false;
     }
@@ -518,6 +569,9 @@ fn handle_shortcut<H: Host>(host: &mut H, event: &KeyEvent) -> bool {
     let intent = match key.as_str() {
         "p" => ShortcutIntent::TogglePause,
         "k" => ShortcutIntent::RequestClearConfirmation,
+        "f" => ShortcutIntent::ToggleFailures,
+        "s" => ShortcutIntent::ToggleSlow,
+        "a" => ShortcutIntent::ShowAllOperations,
         _ => return false,
     };
     match intent {
@@ -527,8 +581,79 @@ fn handle_shortcut<H: Host>(host: &mut H, event: &KeyEvent) -> bool {
             CaptureState::Off => start::<H>(host),
         },
         ShortcutIntent::RequestClearConfirmation => clear::<H>(host),
+        ShortcutIntent::ToggleFailures => toggle_failures::<H>(host),
+        ShortcutIntent::ToggleSlow => toggle_slow::<H>(host),
+        ShortcutIntent::ShowAllOperations => set_operation::<H>(host, String::new()),
     }
     host.diagnostics_intent(intent);
+    true
+}
+
+fn handle_navigation<H: Host>(host: &mut H, event: &KeyEvent) -> bool {
+    if event.is_command('c') && event.mods.cmd && !event.mods.shift {
+        if host.diagnostics().model.selected.is_none() {
+            return false;
+        }
+        copy_sql::<H>(host);
+        return true;
+    }
+    if event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.shift {
+        return false;
+    }
+    match &event.key {
+        Key::Up => move_cursor::<H>(host, false),
+        Key::Down => move_cursor::<H>(host, true),
+        Key::Enter => open_detail::<H>(host),
+        Key::Text(s) => match s.to_ascii_lowercase().as_str() {
+            "k" => move_cursor::<H>(host, false),
+            "j" => move_cursor::<H>(host, true),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Move the keyboard cursor one row through the visible filtered timeline.
+/// `forward` walks toward the bottom of the list (Down/J).
+fn move_cursor<H: Host>(host: &mut H, forward: bool) -> bool {
+    let ids = host.diagnostics().visible_event_ids();
+    if ids.is_empty() {
+        return false;
+    }
+    let state = host.diagnostics();
+    let current = state
+        .event_cursor
+        .and_then(|id| ids.iter().position(|candidate| *candidate == id))
+        .or_else(|| {
+            state
+                .model
+                .selected
+                .and_then(|id| ids.iter().position(|candidate| *candidate == id))
+        });
+    let index = match current {
+        Some(index) if forward => (index + 1).min(ids.len() - 1),
+        Some(index) => index.saturating_sub(1),
+        None if forward => 0,
+        None => ids.len() - 1,
+    };
+    let id = ids[index];
+    let state = host.diagnostics_mut();
+    state.event_cursor = Some(id);
+    state.model.select(Some(id));
+    true
+}
+
+/// Enter commits the cursor to the detail pane. Selection follows the cursor
+/// while navigating, so this is the accessible "open detail" action.
+fn open_detail<H: Host>(host: &mut H) -> bool {
+    let state = host.diagnostics();
+    let Some(id) = state.event_cursor.or(state.model.selected) else {
+        return false;
+    };
+    if !state.visible_event_ids().contains(&id) {
+        return false;
+    }
+    host.diagnostics_mut().model.select(Some(id));
     true
 }
 
@@ -571,13 +696,13 @@ fn copy_parameters<H: Host>(h: &mut H, event_id: u64) {
     // Swift copies the displayed parameter text, including the redacted summary.
     let parameters = state.model.parameter_text(event);
     let token = state.token();
-    state.queued.push_back(Queued {
-        effect: Effect::CopyParameters {
+    state.push_queued(
+        Effect::CopyParameters {
             event_id,
             parameters,
         },
         token,
-    });
+    );
 }
 fn stop<H: Host>(h: &mut H) {
     if !h.diagnostics().visible {
@@ -1068,6 +1193,252 @@ mod tests {
             h.confirm();
             assert_eq!(h.take_effect().unwrap().1, Effect::Action(expected));
         }
+    }
+
+    #[test]
+    fn effect_queue_is_bounded_and_coalesces_repeated_requests() {
+        let mut h = HostState::default();
+        h.open();
+        for _ in 0..80 {
+            h.enqueue(HostAction::Pause);
+        }
+        assert_eq!(h.queued.len(), 1, "identical pause requests coalesce");
+        for _ in 0..80 {
+            h.enqueue(HostAction::Resume);
+        }
+        assert_eq!(
+            h.queued.len(),
+            2,
+            "the queued pause and resume are both retained once"
+        );
+
+        for id in 0..80u64 {
+            let token = h.token();
+            h.push_queued(
+                Effect::CopyParameters {
+                    event_id: id,
+                    parameters: "displayed".into(),
+                },
+                token,
+            );
+        }
+        assert_eq!(h.queued.len(), MAX_QUEUED_EFFECTS);
+        assert!(
+            h.queued
+                .iter()
+                .any(|item| item.effect == Effect::Action(HostAction::Pause)),
+            "a lifecycle action is never the victim of the cap"
+        );
+
+        // An identical clipboard request while saturated adds no work and no
+        // token claim; unique in-flight serials remain fenced.
+        let before = h.queued.len();
+        let survivor = h.queued.back().unwrap().effect.clone();
+        let token = h.token();
+        assert!(!h.push_queued(survivor.clone(), token));
+        assert_eq!(h.queued.len(), before);
+        let mut serials: Vec<u64> = h.queued.iter().map(|item| item.token.serial).collect();
+        serials.sort_unstable();
+        serials.dedup();
+        assert_eq!(serials.len(), before);
+
+        assert_eq!(
+            h.take_effect().unwrap().1,
+            Effect::Action(HostAction::Pause)
+        );
+        assert!(h.queued.len() < MAX_QUEUED_EFFECTS);
+    }
+
+    #[test]
+    fn search_mirror_is_bounded_to_512_chars_without_changing_normal_input() {
+        let mut h = HostState::default();
+        h.open();
+        h.search = TextEdit::new("SELECT");
+        h.synchronize_filter();
+        assert_eq!(h.model.filter.text, "SELECT");
+
+        let long = "λ".repeat(SEARCH_TEXT_LIMIT + 40);
+        h.search = TextEdit::new(&long);
+        h.synchronize_filter();
+        assert_eq!(h.model.filter.text.chars().count(), SEARCH_TEXT_LIMIT);
+        assert!(h.model.filter.text.chars().all(|c| c == 'λ'));
+    }
+
+    fn key_event(key: Key, cmd: bool, shift: bool) -> KeyEvent {
+        let mut mods = KeyEvent {
+            key: key.clone(),
+            mods: Default::default(),
+        }
+        .mods;
+        mods.cmd = cmd;
+        mods.shift = shift;
+        KeyEvent { key, mods }
+    }
+
+    struct KeyHost {
+        state: HostState,
+        api: Arc<FakeApi>,
+    }
+    impl Host for KeyHost {
+        fn diagnostics(&self) -> &HostState {
+            &self.state
+        }
+        fn diagnostics_mut(&mut self) -> &mut HostState {
+            &mut self.state
+        }
+        fn diagnostics_api(&self) -> Arc<dyn diagnostics::Api> {
+            self.api.clone()
+        }
+    }
+    fn key_host() -> KeyHost {
+        let mut state = HostState::default();
+        state.open();
+        KeyHost {
+            state,
+            api: Arc::new(FakeApi::default()),
+        }
+    }
+
+    #[test]
+    fn keyboard_cursor_walks_the_filtered_timeline_in_visible_order() {
+        let mut h = key_host();
+        for id in 1..=4u64 {
+            let mut event = synthetic_event(id);
+            event.outcome = if id % 2 == 0 {
+                "Failure".into()
+            } else {
+                "Success".into()
+            };
+            h.state.model.events.push(event);
+        }
+        let down = || key_event(Key::Down, false, false);
+        let up = || key_event(Key::Up, false, false);
+
+        // The view renders newest first: 4, 3, 2, 1.
+        assert!(on_key(&mut h, &down()));
+        assert_eq!(h.state.model.selected, Some(4));
+        assert_eq!(h.state.event_cursor, Some(4));
+        assert!(on_key(&mut h, &down()));
+        assert_eq!(h.state.model.selected, Some(3));
+        assert!(on_key(&mut h, &up()));
+        assert_eq!(h.state.model.selected, Some(4));
+        assert!(on_key(
+            &mut h,
+            &key_event(Key::Text("j".into()), false, false)
+        ));
+        assert_eq!(h.state.model.selected, Some(3));
+        assert!(on_key(
+            &mut h,
+            &key_event(Key::Text("k".into()), false, false)
+        ));
+        assert_eq!(h.state.model.selected, Some(4));
+        assert!(on_key(&mut h, &key_event(Key::Enter, false, false)));
+        assert_eq!(h.state.model.selected, Some(4));
+        assert!(on_key(&mut h, &up()), "selection clamps at the newest row");
+        assert_eq!(h.state.model.selected, Some(4));
+
+        // Cmd-Shift-F narrows to failures 4 and 2; the cursor reconciles.
+        assert!(on_key(
+            &mut h,
+            &key_event(Key::Text("f".into()), true, true)
+        ));
+        assert!(h.state.model.filter.failures_only);
+        assert!(on_key(&mut h, &down()));
+        assert_eq!(h.state.model.selected, Some(2));
+        assert!(
+            on_key(&mut h, &down()),
+            "selection clamps at the oldest row"
+        );
+        assert_eq!(h.state.model.selected, Some(2));
+    }
+
+    #[test]
+    fn keyboard_copy_uses_the_existing_sql_confirmation_gate() {
+        let mut h = key_host();
+        h.state.model.events.push(synthetic_event(7));
+        h.state.model.select(Some(7));
+        let cmd_c = key_event(Key::Command('c'), true, false);
+        assert!(on_key(&mut h, &cmd_c));
+        assert_eq!(
+            h.state.confirmation,
+            Some(Confirmation::CopySql { event_id: 7 })
+        );
+        assert!(
+            h.state.queued.is_empty(),
+            "no clipboard work before approval"
+        );
+        h.state.model.select(None);
+        h.state.cancel();
+        assert!(!on_key(&mut h, &cmd_c));
+    }
+
+    #[test]
+    fn presented_confirmation_and_text_focus_own_the_keyboard() {
+        let mut h = key_host();
+        h.state.model.events.push(synthetic_event(1));
+        h.state.begin_confirmation(Confirmation::Start);
+        assert!(!on_key(
+            &mut h,
+            &key_event(Key::Text("k".into()), true, true)
+        ));
+        assert_eq!(h.state.confirmation, Some(Confirmation::Start));
+        assert!(!on_key(&mut h, &key_event(Key::Down, false, false)));
+        assert_eq!(h.state.model.selected, None);
+
+        h.state.cancel();
+        h.state.search.focused = true;
+        assert!(!on_key(&mut h, &key_event(Key::Down, false, false)));
+        assert_eq!(h.state.model.selected, None);
+    }
+
+    #[test]
+    fn filter_toggles_are_reachable_from_the_keyboard() {
+        let mut h = key_host();
+        assert!(on_key(
+            &mut h,
+            &key_event(Key::Text("s".into()), true, true)
+        ));
+        assert!(h.state.model.filter.slow_only);
+        assert!(on_key(
+            &mut h,
+            &key_event(Key::Text("s".into()), true, true)
+        ));
+        assert!(!h.state.model.filter.slow_only);
+        h.state.model.filter.operation = Some("query".into());
+        assert!(on_key(
+            &mut h,
+            &key_event(Key::Text("a".into()), true, true)
+        ));
+        assert_eq!(h.state.model.filter.operation, None);
+    }
+
+    #[test]
+    fn timeline_rows_have_stable_keys_and_accessible_roles() {
+        use rune::{Env, Runtime};
+        let mut host = render_host();
+        host.state.model.events.push(synthetic_event(11));
+        host.state.model.events.push(synthetic_event(12));
+        host.state.model.select(Some(12));
+        let mut rt = Runtime::new(host, runtime_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0);
+        let elements = rt.elements();
+        for id in [11u64, 12] {
+            let key = format!("diag-event-{id}");
+            assert!(
+                elements
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some(key.as_str())),
+                "missing stable timeline key {key}"
+            );
+        }
+        assert!(elements.iter().any(|e| {
+            e.role == "listbox" && e.label.as_deref() == Some("Diagnostics event timeline")
+        }));
+        assert!(elements.iter().any(|e| {
+            e.role == "option"
+                && e.key.as_deref() == Some("diag-event-12")
+                && e.label.as_deref() == Some("Event 12: query Success")
+        }));
     }
 
     #[derive(Default)]
@@ -1787,11 +2158,12 @@ mod tests {
             };
             k_shortcut.mods.cmd = true;
             k_shortcut.mods.shift = true;
-            shortcut_rt.key(k_shortcut);
+            shortcut_rt.key(k_shortcut.clone());
             shortcut_rt.frame(1.0 / 60.0);
             assert_eq!(
                 shortcut_rt.state.state.confirmation,
-                Some(Confirmation::Clear)
+                Some(Confirmation::Start),
+                "a presented confirmation wins over Cmd-Shift-K"
             );
             assert!(shortcut_rt.state.state.queued.is_empty());
             let cancel = shortcut_rt
@@ -1806,6 +2178,25 @@ mod tests {
             shortcut_rt.frame(1.0 / 60.0);
             assert_eq!(shortcut_rt.state.state.confirmation, None);
             assert!(shortcut_rt.state.state.queued.is_empty());
+
+            // Once nothing is presented, Cmd-Shift-K still requests Clear.
+            shortcut_rt.key(k_shortcut);
+            shortcut_rt.frame(1.0 / 60.0);
+            assert_eq!(
+                shortcut_rt.state.state.confirmation,
+                Some(Confirmation::Clear)
+            );
+            let cancel = shortcut_rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("diagnostics-confirm-cancel"))
+                .unwrap()
+                .rect;
+            let p = (cancel[0] + cancel[2] / 2.0, cancel[1] + cancel[3] / 2.0);
+            shortcut_rt.pointer_down(p.0, p.1);
+            shortcut_rt.pointer_up(p.0, p.1);
+            shortcut_rt.frame(1.0 / 60.0);
+            assert_eq!(shortcut_rt.state.state.confirmation, None);
             let artifact = std::env::temp_dir().join(format!(
                 "diagnostics-selected-{}x{}.tree.txt",
                 size.0 as u32, size.1 as u32

@@ -58,44 +58,115 @@ fn tree_test_view(s: &State, cx: &mut Cx<State>) -> El {
         .child(grid::inspector::json::virtualized_json_tree(s, 4, &kit))
 }
 
-fn select_test_view(s: &State, cx: &mut Cx<State>) -> El {
-    let kit = app_kit(s, cx.system_dark());
-    col()
-        .key("select-test-root")
-        .child(grid::inspector::select_text_button(2, 4, &kit))
+fn plain_value_fixture() -> State {
+    let mut state = resolved_fixture();
+    let cell = &mut state.inspector.as_mut().unwrap().cells[4];
+    cell.value = Some("plain   text".into());
+    cell.rendered_value = cell.value.clone();
+    cell.truncated = false;
+    cell.refresh_caches();
+    state
+}
+
+fn rect_of(rt: &rune::Runtime<State>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap()
+        .rect
 }
 
 #[test]
-fn select_text_button_copies_exact_canonical_bytes_for_json_and_plain_fields() {
-    let mut state = resolved_fixture();
-    let clipboard = rune::clipboard::memory();
-    let mut runtime = rune::Runtime::new(
-        state,
-        select_test_view,
-        (900.0, 620.0),
+fn mounted_inspector_has_no_select_text_button() {
+    let mut rt = rune::Runtime::new(
+        resolved_fixture(),
+        view,
+        (1280.0, 800.0),
         rune::Env::new(true, 1.0),
     );
-    runtime.use_clipboard(&clipboard);
-    click(&mut runtime, "row-inspector-select-text-2-4");
-    assert_eq!(
-        clipboard.text().as_deref().map(String::as_str),
-        Some("{\"b\":2,\"a\":1}")
+    rt.frame(0.0);
+    assert!(
+        rt.elements().iter().all(|e| !e
+            .key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("row-inspector-select-text-"))),
+        "the select-text button must be gone; value text is drag-selectable"
     );
+}
 
-    let mut plain = resolved_fixture();
-    plain.inspector.as_mut().unwrap().cells[4].value = Some("plain   text".into());
-    let plain_clipboard = rune::clipboard::memory();
-    let mut runtime = rune::Runtime::new(
-        plain,
-        select_test_view,
+#[test]
+fn mounted_inspector_field_label_is_readable_at_narrow_width() {
+    let mut rt = rune::Runtime::new(
+        resolved_fixture(),
+        view,
         (900.0, 620.0),
         rune::Env::new(true, 1.0),
     );
-    runtime.use_clipboard(&plain_clipboard);
-    click(&mut runtime, "row-inspector-select-text-2-4");
-    assert_eq!(
-        plain_clipboard.text().as_deref().map(String::as_str),
-        Some("plain   text")
+    rt.frame(0.0);
+    let label = rect_of(&rt, "row-inspector-column-name-4");
+    assert!(label[2] >= 120.0, "column name collapsed: {label:?}");
+    assert!(
+        label[3] <= 48.0,
+        "column name wrapped to too many lines: {label:?}"
+    );
+    for key in ["row-inspector-capture-2-4", "row-inspector-copy-2-4"] {
+        let rect = rect_of(&rt, key);
+        assert!(
+            rect[2] > 0.0 && rect[3] > 0.0,
+            "{key} unreachable: {rect:?}"
+        );
+    }
+}
+
+#[test]
+fn mounted_pointer_drag_selects_json_tree_value() {
+    let mut state = resolved_fixture();
+    state.inspector.as_mut().unwrap().cells[4].refresh_caches();
+    inspector_dispatch::sync_json_trees(&mut state);
+    let mut rt = rune::Runtime::new(
+        state,
+        tree_test_view,
+        (600.0, 240.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    for _ in 0..20 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    let rect = rect_of(&rt, "row-inspector-json-node-$/a");
+    let y = rect[1] + rect[3] * 0.5;
+    rt.pointer_down(rect[0] + 16.0, y);
+    rt.pointer_move(rect[0] + rect[2] - 2.0, y);
+    rt.pointer_up(rect[0] + rect[2] - 2.0, y);
+    rt.frame(0.0);
+    let selected = rt.selected_text().unwrap_or_default();
+    assert!(
+        selected.contains('a') || selected.contains('1'),
+        "drag did not select tree value text: {selected:?}"
+    );
+}
+
+#[test]
+fn mounted_pointer_drag_selects_raw_inspector_value() {
+    let mut rt = rune::Runtime::new(
+        plain_value_fixture(),
+        view,
+        (1280.0, 800.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let rect = rect_of(&rt, "row-inspector-value-text-4");
+    let y = rect[1] + rect[3] * 0.5;
+    rt.pointer_down(rect[0] + 2.0, y);
+    rt.pointer_move(rect[0] + rect[2] - 2.0, y);
+    rt.pointer_up(rect[0] + rect[2] - 2.0, y);
+    rt.frame(0.0);
+    let selected = rt.selected_text().unwrap_or_default();
+    assert!(
+        selected.contains("plain"),
+        "drag did not select value text: {selected:?}"
     );
 }
 

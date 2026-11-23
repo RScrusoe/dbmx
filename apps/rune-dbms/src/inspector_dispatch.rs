@@ -5,7 +5,6 @@ use grid::inspector::json::{build_json_tree_model, JsonTreeNode};
 use grid::inspector::value_host::{
     self, InspectorValueCancellation, InspectorValueCompletion, InspectorValueContext,
 };
-use rune::Tx;
 use rune_kit::TreeModel;
 use std::collections::HashMap;
 
@@ -111,37 +110,6 @@ fn apply_values(s: &mut State) -> bool {
         }
     }
     changed
-}
-
-/// Select/copy the canonical text of one inspector field. Uses the same
-/// identity fence and resolved-value fallback as the existing Copy action, and
-/// never logs a value.
-pub fn select_field_text(s: &mut State, row: usize, column: usize, tx: &mut Tx) {
-    let resolved = s
-        .inspector
-        .as_ref()
-        .filter(|inspected| {
-            inspected.row_index == row
-                && Some(inspected.row_identity.as_str()) == s.grid.row_identity_at(row)
-        })
-        .and_then(|inspected| inspected.cells.get(column))
-        .filter(|cell| !cell.truncated)
-        .and_then(|cell| crate::grid::inspector::canonical_field_text(cell.value.as_deref()));
-    let text = match resolved {
-        Some(text) => text,
-        None if s.grid.cell_is_truncated(row, column) => {
-            s.error = Some("Select text blocked: this field is only a truncated preview".into());
-            return;
-        }
-        None => s
-            .grid
-            .raw_cell_value(row, column)
-            .and_then(|raw| crate::grid::inspector::canonical_field_text(Some(raw)))
-            .unwrap_or_else(|| "NULL".to_owned()),
-    };
-    tx.copy(text);
-    s.error = None;
-    s.status = "Field text selected".into();
 }
 
 pub fn values_current(s: &State) -> bool {

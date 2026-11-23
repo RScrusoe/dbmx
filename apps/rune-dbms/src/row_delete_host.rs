@@ -586,7 +586,9 @@ mod tests {
                 shift,
                 ..Default::default()
             };
-            let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+            // The row-inspector overlays the right edge of the grid, so click
+            // inside the visible left portion rather than the geometric centre.
+            let point = (rect[0] + 48.0, rect[1] + rect[3] / 2.0);
             runtime.physical_input(rune::PhysicalInput::Modifiers(mods));
             runtime.pointer_move(point.0, point.1);
             runtime.frame(1.0 / 120.0);

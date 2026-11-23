@@ -11,7 +11,6 @@ use super::GridState;
 use crate::timestamp_formatter::TimestampKind;
 use my_dbms_ffi::ColumnKind;
 use rune::El;
-use rune_kit::{Button, ButtonVariant, Kit};
 
 #[path = "inspector_value_host.rs"]
 pub mod value_host;
@@ -33,20 +32,6 @@ pub fn canonical_field_text(value: Option<&str>) -> Option<String> {
         Ok(parsed) => Some(serde_json::to_string(&parsed).unwrap_or_else(|_| raw.to_owned())),
         Err(_) => Some(raw.to_owned()),
     }
-}
-
-/// Field-header action for selecting/copying the canonical text. Works for JSON
-/// tree fields and raw text alike; wiring belongs in the shell's field header.
-#[allow(dead_code)] // wiring API: main.rs row_inspector field header
-pub fn select_text_button(row_index: usize, column: usize, kit: &Kit) -> El {
-    Button::new("Select text")
-        .variant(ButtonVariant::Ghost)
-        .help("Select this field's canonical text (compact JSON when applicable)")
-        .on_press_tx(move |state: &mut crate::State, tx: &mut rune::Tx| {
-            crate::inspector_dispatch::select_field_text(state, row_index, column, tx)
-        })
-        .build(kit)
-        .key(format!("row-inspector-select-text-{row_index}-{column}"))
 }
 
 /// Stable shared-element id pairing the clicked grid row with the row inspector.

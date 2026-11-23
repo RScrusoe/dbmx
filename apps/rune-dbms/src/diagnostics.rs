@@ -2,8 +2,10 @@
 //!
 //! The Rust recorder clears itself when disabled. Keep the last bounded local
 //! snapshot across pause; turning capture off and Clear are privacy boundaries.
+use crate::ai_context::{build_prompt, PromptContext};
 use my_dbms_ffi::{DiagnosticsEventRecord, DiagnosticsSnapshotRecord, ExplorerEngine};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -168,6 +170,130 @@ pub(crate) fn context_text(e: &Event) -> String {
     }
 }
 
+#[allow(dead_code)] // consumed by the view wiring in a later round
+fn opt_duration_us(v: Option<u64>) -> String {
+    v.map(duration_text).unwrap_or_else(|| "—".into())
+}
+
+#[allow(dead_code)] // consumed by the view wiring in a later round
+fn bytes_text(v: u64) -> String {
+    if v < 1000 {
+        format!("{v} bytes")
+    } else if v < 1_000_000 {
+        format!("{:.1} kB", v as f64 / 1000.0)
+    } else {
+        format!("{:.1} MB", v as f64 / 1_000_000.0)
+    }
+}
+
+/// UTC display text. Deterministic: no local time zone is loaded.
+#[allow(dead_code)] // consumed by the view wiring in a later round
+pub fn format_event_time(timestamp_ms: u64) -> String {
+    i64::try_from(timestamp_ms)
+        .ok()
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+        .map(|time| time.to_string().replace('T', " ").replace('Z', " UTC"))
+        .unwrap_or_else(|| format!("{timestamp_ms} ms since epoch"))
+}
+
+#[allow(dead_code)] // consumed by the lazy AI prompt helper
+fn cache_explorer_text(e: &Event) -> String {
+    format!(
+        "Cache state: {} · Explorer pool reused: {}",
+        e.cache.as_deref().unwrap_or("Not applicable"),
+        e.explorer_reused
+            .map(|v| if v { "yes" } else { "no" })
+            .unwrap_or("unavailable")
+    )
+}
+
+#[allow(dead_code)] // consumed by the lazy AI prompt helper
+fn opt_count(v: Option<u64>) -> String {
+    v.map(|n| n.to_string()).unwrap_or_else(|| "—".into())
+}
+
+#[allow(dead_code)] // consumed by the lazy AI prompt helper
+fn generic_explanation(e: &Event) -> String {
+    if e.sql.starts_with("(engine signal") {
+        "This is an internal Rust engine signal recorded while serving a UI request. It describes cache, lifecycle, or coordination work and does not necessarily represent a SQL statement sent to MySQL."
+    } else {
+        "The UI requested database work, Rust executed this bounded SQL operation through the MySQL driver, and returned typed data or an error. SQL and ordered bound values below show exactly what the client supplied."
+    }
+    .to_string()
+}
+
+#[allow(dead_code)] // consumed by the lazy AI prompt helper
+fn explanation(e: &Event) -> String {
+    match e.operation.as_str() {
+        "table_page_cache" => "Rust served this table page from its retained browse-session cache. The UI asked for the page, but no SQL statement was sent to MySQL. A hit means faster navigation back to recently viewed data.",
+        "schema_cache" | "table_catalog_cache" | "database_catalog_cache" => "Rust resolved schema or catalog data from a bounded cache instead of fetching it again. The UI requested metadata; MySQL is involved only on a cache miss or explicit refresh.",
+        "explorer_pool_acquire" => "The Swift UI requested database work and Rust acquired or reused its per-profile explorer object. This describes engine-level reuse; it does not prove whether the MySQL driver reused a physical network connection.",
+        "fetch table page" => "Rust built and executed the paginated SELECT shown below, then decoded a bounded result page for the UI. UI → Rust → MySQL are all involved; filters, limit, and offset appear as ordered bound values.",
+        "prepare query" => "Rust asked MySQL to prepare and validate the statement before execution. This can expose invalid SQL early and lets the driver reuse its prepared-statement machinery.",
+        "run query" => "Rust sent this user-entered statement to MySQL and decoded its bounded result for the UI. The duration shown is end-to-end connector time, not server execution time alone.",
+        "list databases" | "resolve database" | "list tables" => "Rust queried MySQL's information_schema to resolve navigation data for the UI. The SQL template and its ordered bound values are shown below.",
+        "describe table" | "describe table indexes" | "describe table statistics" | "describe primary key" | "show create table" => "Rust queried MySQL metadata needed to describe this table, its keys, or storage details. The UI uses this information for columns, browsing, and safe row actions.",
+        "read table cell" => "Rust executed a primary-key-bounded SELECT to load one complete cell value for the detail panel. The ordered values identify the selected row without interpolating them into SQL.",
+        "update table cell" => "Rust executed a primary-key-bounded UPDATE after client policy checks. The first bound value is the new cell value; the remaining values identify the target row.",
+        "select database" => "Rust selected the active MySQL database on a connection before preparing or running the requested statement. This is connector setup work, not a result-producing query.",
+        "test connection" => "Rust sent a minimal SELECT 1 through the MySQL driver to verify that the profile can connect and execute a statement.",
+        _ => return generic_explanation(e),
+    }
+    .to_string()
+}
+
+/// Build the same redacted prompt the Detail pane shows, on demand. The view
+/// must call this inside its copy callback instead of on every frame.
+#[allow(dead_code)] // wired into the view's copy callback in a later round
+pub fn event_ai_prompt(e: &Event) -> String {
+    let mut details = vec![
+        ("operation", e.operation.clone()),
+        ("context", context_text(e)),
+        ("outcome", e.outcome.clone()),
+        ("duration", duration_text(e.duration_us)),
+        (
+            "rows / columns / bytes",
+            format!(
+                "{} / {} / {}",
+                opt_count(e.rows),
+                opt_count(e.columns),
+                e.bytes.map(bytes_text).unwrap_or_else(|| "—".into()),
+            ),
+        ),
+        ("meaning", explanation(e)),
+        ("cache and pool", cache_explorer_text(e)),
+        (
+            "parameters",
+            if e.parameters.is_empty() {
+                "(none)".to_owned()
+            } else {
+                format!("{} bound parameter(s), values masked", e.parameters.len())
+            },
+        ),
+    ];
+    if let Some(err) = &e.error {
+        details.push(("error category", err.clone()));
+    }
+    build_prompt(&PromptContext {
+        title: "Diagnostics event review",
+        sql: Some(&e.sql),
+        mode: None,
+        details,
+        raw: None,
+        ask: "Explain what happened here in beginner terms, whether this outcome looks expected, and 2-3 concrete checks I should run next. Do not invent schema details.",
+    })
+}
+
+/// Convenience for a copy callback that captures only the event id.
+#[allow(dead_code)] // wired into the view's copy callback in a later round
+pub fn event_ai_prompt_for_id(model: &Model, event_id: u64) -> Option<String> {
+    model
+        .events
+        .iter()
+        .find(|e| e.id == event_id)
+        .map(event_ai_prompt)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Metrics {
     pub event_count: u64,
@@ -191,6 +317,43 @@ pub struct Metrics {
     pub operation_counts: Vec<(String, u64)>,
 }
 
+type FilterMemoKey = (u64, u64, usize, Option<u64>, Option<u64>, Filter);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FilterMemo {
+    key: Option<FilterMemoKey>,
+    indices: Vec<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DerivedMemo {
+    valid: bool,
+    generation: u64,
+    revision: u64,
+    len: usize,
+    first: Option<u64>,
+    last: Option<u64>,
+    filter: Filter,
+    operations: Vec<String>,
+    any_parameters: bool,
+}
+
+/// One rendered metric card. Formatting is keyed by `Metrics`, so the strings
+/// are built once per snapshot instead of once per frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MetricCard {
+    pub value: String,
+    pub sub: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct MetricsMemo {
+    valid: bool,
+    generation: u64,
+    metrics: Metrics,
+    cards: Vec<MetricCard>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Model {
     pub state: CaptureState,
@@ -204,18 +367,212 @@ pub struct Model {
     pub loading: bool,
     pub error: Option<String>,
     cache: HashMap<u64, Cached>,
+    data_revision: u64,
+    filtered_memo: RefCell<FilterMemo>,
+    derived_memo: RefCell<DerivedMemo>,
+    metrics_memo: RefCell<MetricsMemo>,
+    event_time_cache: RefCell<HashMap<u64, (u64, String)>>,
 }
 impl Model {
     fn bump(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        *self.filtered_memo.borrow_mut() = FilterMemo::default();
+        *self.derived_memo.borrow_mut() = DerivedMemo::default();
+        *self.metrics_memo.borrow_mut() = MetricsMemo::default();
     }
+
+    fn filter_memo_key(&self) -> FilterMemoKey {
+        (
+            self.generation,
+            self.data_revision,
+            self.events.len(),
+            self.events.first().map(|e| e.id),
+            self.events.last().map(|e| e.id),
+            self.filter.clone(),
+        )
+    }
+
     pub fn filtered(&self) -> Vec<&Event> {
+        let key = self.filter_memo_key();
+        if let Some(memo) = self.filtered_memo.borrow().key.as_ref() {
+            if memo == &key {
+                return self
+                    .filtered_memo
+                    .borrow()
+                    .indices
+                    .iter()
+                    .filter_map(|&i| self.events.get(i))
+                    .collect();
+            }
+        }
         let q = self.filter.text.trim();
         let q_lower = q.to_lowercase();
-        self.events
+        let indices: Vec<usize> = self
+            .events
             .iter()
-            .filter(|e| e.matches_prepared(&self.filter, q, &q_lower, self.cache.get(&e.id)))
-            .collect()
+            .enumerate()
+            .filter(|(_, e)| e.matches_prepared(&self.filter, q, &q_lower, self.cache.get(&e.id)))
+            .map(|(i, _)| i)
+            .collect();
+        let result = indices.iter().filter_map(|&i| self.events.get(i)).collect();
+        let mut memo = self.filtered_memo.borrow_mut();
+        memo.key = Some(key);
+        memo.indices = indices;
+        result
+    }
+
+    #[allow(dead_code)] // consumed by the view wiring in a later round
+    fn derived_valid(&self) -> bool {
+        let memo = self.derived_memo.borrow();
+        memo.valid
+            && memo.generation == self.generation
+            && memo.revision == self.data_revision
+            && memo.len == self.events.len()
+            && memo.first == self.events.first().map(|e| e.id)
+            && memo.last == self.events.last().map(|e| e.id)
+            && memo.filter == self.filter
+    }
+
+    #[allow(dead_code)] // consumed by the view wiring in a later round
+    fn refresh_derived(&self) {
+        let mut names: Vec<String> = self.events.iter().map(|e| e.operation.clone()).collect();
+        names.sort();
+        names.dedup();
+        let mut operations: Vec<String> = names.into_iter().take(12).collect();
+        if let Some(selected) = self.filter.operation.as_ref() {
+            if !operations.iter().any(|n| n == selected) {
+                operations.push(selected.clone());
+            }
+        }
+        let any_parameters = self.events.iter().any(|e| !e.parameters.is_empty());
+        let mut memo = self.derived_memo.borrow_mut();
+        memo.valid = true;
+        memo.generation = self.generation;
+        memo.revision = self.data_revision;
+        memo.len = self.events.len();
+        memo.first = self.events.first().map(|e| e.id);
+        memo.last = self.events.last().map(|e| e.id);
+        memo.filter = self.filter.clone();
+        memo.operations = operations;
+        memo.any_parameters = any_parameters;
+    }
+
+    /// First 12 distinct operation names, plus the active filter even when it
+    /// sorts beyond that window so it can always be deselected.
+    #[allow(dead_code)] // called by the view's operation_filter_names in a later round
+    pub fn operations(&self) -> Vec<String> {
+        if !self.derived_valid() {
+            self.refresh_derived();
+        }
+        self.derived_memo.borrow().operations.clone()
+    }
+
+    #[allow(dead_code)] // called by the view's any_event_has_parameters in a later round
+    pub fn any_event_has_parameters(&self) -> bool {
+        if !self.derived_valid() {
+            self.refresh_derived();
+        }
+        self.derived_memo.borrow().any_parameters
+    }
+
+    /// Pre-formatted metric cards, recomputed only when the snapshot changes.
+    #[allow(dead_code)] // called by the view's metric_strip in a later round
+    pub fn metric_cards(&self) -> Vec<MetricCard> {
+        {
+            let memo = self.metrics_memo.borrow();
+            if memo.valid && memo.generation == self.generation && memo.metrics == self.metrics {
+                return memo.cards.clone();
+            }
+        }
+        let x = &self.metrics;
+        let cards = vec![
+            MetricCard {
+                value: format!("{}", x.event_count),
+                sub: format!("{} lifetime SQL statements", x.statements),
+            },
+            MetricCard {
+                value: format!(
+                    "{} / {}",
+                    opt_duration_us(x.p50_us),
+                    opt_duration_us(x.p95_us)
+                ),
+                sub: format!("max {}", opt_duration_us(x.max_us)),
+            },
+            MetricCard {
+                value: format!("{} / {}", x.rows, x.columns),
+                sub: format!(
+                    "{} total bytes",
+                    x.bytes.map(bytes_text).unwrap_or_else(|| "—".into())
+                ),
+            },
+            MetricCard {
+                value: format!("{} successes", x.successes),
+                sub: format!("{} failed · {} timed out", x.errors, x.timeouts),
+            },
+            MetricCard {
+                value: if x.operation_counts.is_empty() {
+                    "—".into()
+                } else {
+                    format!("{} kinds", x.operation_counts.len())
+                },
+                sub: {
+                    let visible = x
+                        .operation_counts
+                        .iter()
+                        .take(3)
+                        .map(|(name, count)| format!("{name} {count}"))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    let remaining = x.operation_counts.len().saturating_sub(3);
+                    if remaining > 0 {
+                        format!("{visible} · +{remaining} more")
+                    } else {
+                        visible
+                    }
+                },
+            },
+            MetricCard {
+                value: format!("{} hits · {} misses", x.cache_hits, x.cache_misses),
+                sub: format!("{} evictions", x.cache_evictions),
+            },
+            MetricCard {
+                value: if x.explorer_reused + x.explorer_new == 0 {
+                    "—".into()
+                } else {
+                    format!("{} reused", x.explorer_reused)
+                },
+                sub: if x.explorer_reused + x.explorer_new == 0 {
+                    "reuse telemetry unavailable".into()
+                } else {
+                    format!("{} acquisition signals", x.explorer_reused + x.explorer_new)
+                },
+            },
+            MetricCard {
+                value: format!("{} failures", x.errors),
+                sub: format!("{} dropped events", x.dropped),
+            },
+        ];
+        let mut memo = self.metrics_memo.borrow_mut();
+        memo.valid = true;
+        memo.generation = self.generation;
+        memo.metrics = self.metrics.clone();
+        memo.cards = cards.clone();
+        cards
+    }
+
+    /// UTC display text for one event, keyed by id and timestamp.
+    #[allow(dead_code)] // called by the view's timeline renderer in a later round
+    pub fn cached_event_time(&self, e: &Event) -> String {
+        if let Some((timestamp, text)) = self.event_time_cache.borrow().get(&e.id) {
+            if *timestamp == e.timestamp_ms {
+                return text.clone();
+            }
+        }
+        let text = format_event_time(e.timestamp_ms);
+        self.event_time_cache
+            .borrow_mut()
+            .insert(e.id, (e.timestamp_ms, text.clone()));
+        text
     }
 
     pub(crate) fn cached_sql_one_line<'a>(&'a self, e: &'a Event) -> Cow<'a, str> {
@@ -270,6 +627,7 @@ impl Model {
         self.state = CaptureState::Off;
         self.events.clear();
         self.cache.clear();
+        self.event_time_cache.borrow_mut().clear();
         self.selected = None;
         self.metrics = Metrics::default();
         self.reveal_parameters = false;
@@ -279,6 +637,7 @@ impl Model {
         self.bump();
         self.events.clear();
         self.cache.clear();
+        self.event_time_cache.borrow_mut().clear();
         self.selected = None;
         self.metrics = Metrics::default();
         self.reveal_parameters = false;
@@ -307,22 +666,37 @@ impl Model {
         }
         // Engine's disabled snapshot is empty after pause. Never replace the
         // retained local trace with that empty snapshot.
-        let mut incoming: Vec<Event> = s.events.into_iter().map(Event::from_record).collect();
-        for e in &incoming {
-            self.cache.insert(e.id, Cached::from_event(e));
+        //
+        // A poll returns the same bounded window until new events arrive. The
+        // merge keeps the existing event for a repeated sequence id, so those
+        // records can be skipped before any conversion, lowercase key, cache
+        // insert, sort, or dedup work happens.
+        let existing: HashSet<u64> = self.events.iter().map(|e| e.id).collect();
+        let mut incoming: Vec<Event> = Vec::new();
+        for record in s.events {
+            if existing.contains(&record.sequence) {
+                continue;
+            }
+            let event = Event::from_record(record);
+            self.cache.insert(event.id, Cached::from_event(&event));
+            incoming.push(event);
         }
-        if self.state == CaptureState::Capturing {
+        if !incoming.is_empty() {
             let mut merged = std::mem::take(&mut self.events);
             merged.append(&mut incoming);
             merged.sort_by_key(|event| event.id);
             merged.dedup_by_key(|event| event.id);
+            let evicted = merged.len() > EVENT_LIMIT;
             self.events = merged.into_iter().rev().take(EVENT_LIMIT).collect();
             self.events.reverse();
-        } else {
-            self.events = incoming.into_iter().rev().take(EVENT_LIMIT).collect();
-            self.events.reverse();
+            // Only cap eviction can strand a cache entry: no new id was
+            // inserted for a record already in the retained window.
+            if evicted {
+                self.prune_cache();
+            }
+            self.data_revision = self.data_revision.wrapping_add(1);
+            *self.filtered_memo.borrow_mut() = FilterMemo::default();
         }
-        self.prune_cache();
         let x = s.stats;
         self.metrics.event_count = self.events.len() as u64;
         self.metrics.statements = x.statement_count;
@@ -1348,6 +1722,190 @@ mod tests {
             clear_model.cache.is_empty(),
             "clear_local() must clear the cache"
         );
+    }
+
+    fn simple_event(id: u64, operation: &str) -> Event {
+        Event {
+            id,
+            timestamp_ms: 1_794_147_600_123,
+            operation: operation.into(),
+            database: None,
+            table: None,
+            sql: "SELECT 1".into(),
+            parameters: vec![],
+            outcome: "Success".into(),
+            duration_us: 1_000,
+            rows: None,
+            columns: None,
+            bytes: None,
+            error: None,
+            cache: None,
+            explorer_reused: None,
+        }
+    }
+
+    #[test]
+    fn unchanged_snapshot_reimports_nothing_and_keeps_the_same_model() {
+        use my_dbms_ffi::DiagnosticsEventOutcome as Outcome;
+
+        fn imported_snapshot(ids: std::ops::Range<u64>) -> DiagnosticsSnapshotRecord {
+            let mut snapshot = empty_snapshot();
+            snapshot.events = ids
+                .map(|id| DiagnosticsEventRecord {
+                    sequence: id,
+                    timestamp_ms: id * 1_000,
+                    operation: "execute_query".into(),
+                    database: Some(format!("tenant_{}", id % 3)),
+                    table: Some("orders".into()),
+                    sql: Some(format!("select {id} from orders")),
+                    parameter_count: 0,
+                    parameters: vec![],
+                    outcome: Outcome::Success,
+                    duration_us: id * 100,
+                    rows: None,
+                    columns: None,
+                    bytes: None,
+                    error_kind: None,
+                    cache_state: None,
+                    explorer_reused: None,
+                })
+                .collect();
+            snapshot
+        }
+
+        let mut m = Model::default();
+        m.start();
+        m.visible = true;
+        let generation = m.generation;
+        m.apply(generation, imported_snapshot(1..6));
+
+        let events_before = m.events.clone();
+        let metrics_before = m.metrics.clone();
+        let revision_before = m.data_revision;
+        assert_eq!(events_before.len(), 5);
+
+        // Sentinels detect cache rewrites and an unnecessary prune pass.
+        let first_id = events_before[0].id;
+        m.cache.get_mut(&first_id).unwrap().sql_one_line = "SENTINEL".into();
+        m.cache.insert(
+            u64::MAX,
+            Cached {
+                sql_one_line: "STALE".into(),
+                ..Default::default()
+            },
+        );
+
+        m.apply(generation, imported_snapshot(1..6));
+
+        assert_eq!(
+            m.events, events_before,
+            "an unchanged snapshot must leave the event list identical"
+        );
+        assert_eq!(m.metrics, metrics_before);
+        assert_eq!(m.data_revision, revision_before);
+        assert_eq!(
+            m.cache[&first_id].sql_one_line, "SENTINEL",
+            "a retained id must not be converted or reinserted into the cache"
+        );
+        assert!(
+            m.cache.contains_key(&u64::MAX),
+            "prune_cache must be skipped when no event was evicted"
+        );
+        assert_eq!(m.cache.len(), events_before.len() + 1);
+    }
+
+    #[test]
+    fn filtered_memo_reuses_indices_until_the_key_changes() {
+        let mut m = Model::default();
+        m.events = vec![
+            simple_event(1, "b"),
+            simple_event(2, "a"),
+            simple_event(3, "c"),
+        ];
+        m.filter.text = "A".into();
+        assert_eq!(
+            m.filtered().iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert_eq!(m.filtered_memo.borrow().indices, vec![1]);
+        m.filtered();
+        assert_eq!(m.filtered_memo.borrow().indices, vec![1]);
+
+        m.filter.text.clear();
+        assert_eq!(
+            m.filtered().iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(m.filtered_memo.borrow().indices.len(), 3);
+
+        m.bump();
+        assert!(m.filtered_memo.borrow().key.is_none());
+    }
+
+    #[test]
+    fn derived_accessors_cache_by_generation_snapshot_and_filter() {
+        let mut m = Model::default();
+        m.events = vec![
+            simple_event(1, "z"),
+            simple_event(2, "a"),
+            simple_event(3, "a"),
+        ];
+        assert_eq!(m.operations(), vec!["a", "z"]);
+        assert!(!m.any_event_has_parameters());
+        assert!(m.derived_memo.borrow().valid);
+
+        m.filter.operation = Some("missing".into());
+        assert_eq!(m.operations(), vec!["a", "z", "missing"]);
+        m.filter.operation = None;
+
+        m.bump();
+        assert!(!m.derived_memo.borrow().valid);
+        assert_eq!(m.operations(), vec!["a", "z"]);
+
+        m.events[0].parameters.push("secret".into());
+        m.bump();
+        assert!(m.any_event_has_parameters());
+    }
+
+    #[test]
+    fn metric_cards_and_event_time_follow_their_inputs() {
+        let mut m = Model::default();
+        let first = m.metric_cards();
+        assert_eq!(first.len(), 8);
+        assert_eq!(first[0].value, "0");
+        assert_eq!(first[0].sub, "0 lifetime SQL statements");
+        assert_eq!(m.metric_cards(), first);
+
+        m.metrics.event_count = 7;
+        let second = m.metric_cards();
+        assert_eq!(second[0].value, "7");
+        assert_ne!(second, first);
+
+        let event = simple_event(42, "run query");
+        let time = m.cached_event_time(&event);
+        assert_eq!(time, format_event_time(event.timestamp_ms));
+        assert_eq!(m.cached_event_time(&event), time);
+        assert_eq!(m.event_time_cache.borrow().len(), 1);
+        m.stop();
+        assert!(m.event_time_cache.borrow().is_empty());
+    }
+
+    #[test]
+    fn lazy_event_prompt_is_redacted_and_id_lookup_is_bounded() {
+        let mut event = simple_event(9, "run query");
+        event.parameters.push("supersecret123xyz".into());
+        event.error = Some("Timeout".into());
+        let prompt = event_ai_prompt(&event);
+        assert!(prompt.starts_with("# Diagnostics event review\n"));
+        assert!(prompt.contains("outcome: Success"));
+        assert!(prompt.contains("error category: Timeout"));
+        assert!(prompt.contains("values masked"));
+        assert!(!prompt.contains("supersecret123xyz"));
+
+        let mut m = Model::default();
+        m.events.push(event);
+        assert_eq!(event_ai_prompt_for_id(&m, 9), Some(prompt));
+        assert!(event_ai_prompt_for_id(&m, 10).is_none());
     }
 
     fn empty_snapshot() -> DiagnosticsSnapshotRecord {

@@ -3490,7 +3490,9 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if table_sidebar_navigation::on_key(s, event, tx) {
         return true;
     }
-    if diagnostics_host::on_key(s, event) {
+    // Diagnostics keys run before the global overlay guard, so keep every
+    // presented confirmation (including our own) and text field ahead of them.
+    if !modal_open && !text_input_owns_focus(s, tx) && diagnostics_host::on_key(s, event) {
         diagnostics_dispatch::drain(s, tx);
         return true;
     }
@@ -6128,11 +6130,14 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             }
             value_row = value_row.child(
                 text(value)
+                    .key(format!("row-inspector-value-text-{column}"))
                     .font(kit.ty.small.mono())
                     .color(value_color)
                     .w_full()
+                    .min_w(0.0)
                     .wrap()
-                    .wrap_anywhere(),
+                    .wrap_anywhere()
+                    .selectable(true),
             );
             col()
                 .key(format!("row-inspector-value-{column}"))
@@ -6169,23 +6174,24 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                 )
                 .key(format!("row-inspector-mode-{column}"))
         });
-        let mut header_row = row().w_full().center_y().gap(4.0).child(
+        let mut header_row = row().w_full().center_y().gap(4.0).flex_wrap().child(
             col()
                 .grow(1.0)
-                .min_w(0.0)
+                .min_w(140.0)
                 .child(
                     text(cell.column_name.clone())
+                        .key(format!("row-inspector-column-name-{column}"))
                         .w_full()
+                        .min_w(0.0)
                         .wrap()
-                        .wrap_anywhere()
                         .font(kit.ty.small)
                         .color(kit.c.text_base),
                 )
                 .child(
                     text(cell.data_type.clone())
                         .w_full()
-                        .wrap()
-                        .wrap_anywhere()
+                        .min_w(0.0)
+                        .truncate()
                         .font(kit.ty.small)
                         .color(kit.c.text_muted),
                 ),
@@ -6196,10 +6202,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
         if let Some(chip) = mode_chip {
             header_row = header_row.child(chip);
         }
-        header_row = header_row
-            .child(capture)
-            .child(copy)
-            .child(grid::inspector::select_text_button(row_index, column, kit));
+        header_row = header_row.child(capture).child(copy);
         if let Some(toggle) = toggle {
             header_row = header_row.child(toggle);
         }

@@ -845,14 +845,26 @@ fn table_sidebar(s: &State, k: &rune_kit::Kit) -> El {
                         )
                         .child(refresh),
                 )
-                .child(
-                    // A page or catalog can be served from cache, so neither
-                    // its presence nor absence establishes connection health.
-                    text("Connection status unknown")
-                        .key("table-context-status")
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                ),
+                .child({
+                    // Health comes from the dedicated `connection_status`, never
+                    // from whether a page or catalog is cached: a retained page
+                    // proves nothing about the current connection, and an
+                    // unrelated query/copy failure must not turn it red.
+                    let badge = connections::connection_status_badge(s.connection_status, k);
+                    row()
+                        .key("table-context-status-row")
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .help(connections::connection_status_help(s))
+                        .child(icon(badge.icon, 11.0).color(badge.tint))
+                        .child(
+                            text(badge.label)
+                                .key("table-context-status")
+                                .font(k.ty.small)
+                                .color(badge.tint),
+                        )
+                }),
         )
         .child(
             col()
@@ -1934,7 +1946,7 @@ mod table_sidebar_tests {
     }
 
     #[test]
-    fn selected_cached_context_does_not_claim_connection() {
+    fn selected_cached_context_shows_real_disconnected_status() {
         let mut runtime = Runtime::new(
             sidebar_state(),
             sidebar_view,
@@ -1945,7 +1957,7 @@ mod table_sidebar_tests {
         let elements = runtime.elements();
         assert!(elements
             .iter()
-            .any(|e| e.text.as_deref() == Some("Connection status unknown")));
+            .any(|e| e.text.as_deref() == Some("Disconnected")));
         let count = elements
             .iter()
             .find(|e| e.key.as_deref() == Some("table-context-count"))
@@ -1965,21 +1977,56 @@ mod table_sidebar_tests {
         state.has_page = false;
         state.status = "Choose a table".into();
         let mut runtime = mounted(state);
-        assert!(texts(&runtime).contains(&"Connection status unknown".to_owned()));
+        assert!(texts(&runtime).contains(&"Disconnected".to_owned()));
 
         // A failed refresh can leave the previously displayed page mounted.
+        // An unrelated error must not change the health label.
         runtime.state.has_page = true;
         runtime.state.status = "Browse failed".into();
         runtime.state.error = Some("Synthetic connection failure".into());
         runtime.frame(0.0);
-        assert!(texts(&runtime).contains(&"Connection status unknown".to_owned()));
+        assert!(texts(&runtime).contains(&"Disconnected".to_owned()));
 
         // Switching contexts must not turn a retained page into proof of the
         // new context's connection status either.
         runtime.state.profile = Some("another-profile".into());
         runtime.state.database = Some("another-tenant".into());
         runtime.frame(0.0);
-        assert!(texts(&runtime).contains(&"Connection status unknown".to_owned()));
+        assert!(texts(&runtime).contains(&"Disconnected".to_owned()));
+    }
+
+    #[test]
+    fn connected_status_shows_connected_label_with_a_loaded_page() {
+        let mut state = sidebar_state();
+        state.has_page = true;
+        state.connection_status = ConnectionStatus::Connected;
+        let runtime = mounted(state);
+        let label = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("table-context-status"))
+            .expect("table sidebar status label is mounted");
+        assert_eq!(label.text.as_deref(), Some("Connected"));
+        assert!(!texts(&runtime)
+            .iter()
+            .any(|text| text == "Connection status unknown"));
+    }
+
+    #[test]
+    fn failed_status_shows_red_failed_label() {
+        let mut state = sidebar_state();
+        state.connection_status = ConnectionStatus::Failed;
+        let runtime = mounted(state);
+        let label = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("table-context-status"))
+            .expect("table sidebar status label is mounted");
+        assert_eq!(label.text.as_deref(), Some("Failed"));
+        assert_eq!(
+            label.text_color,
+            Some(app_kit(&runtime.state, true).c.danger.fg)
+        );
     }
 
     #[test]
