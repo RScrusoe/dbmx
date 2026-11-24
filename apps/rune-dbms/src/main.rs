@@ -6438,7 +6438,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             .as_deref()
             .map(|raw| cell.rendered_value.as_deref().unwrap_or(raw))
         {
-            None => ("SQL NULL".to_owned(), kit.c.text_muted),
+            None => ("NULL".to_owned(), kit.c.text_muted),
             Some(value) if cell.truncated => (
                 format!(
                     "{} …  ·  Preview truncated",
@@ -6484,13 +6484,6 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
         use grid::inspector::InspectorValueStyle;
         let json_tree = cell.cached_json_tree.as_ref();
         let shows_raw = json_tree.is_some() && inspector_shows_raw(s, &cell.column_name);
-        let caption = cell.cached_caption.clone().map(|caption| {
-            if cell.truncated {
-                format!("{caption} · Preview truncated")
-            } else {
-                caption
-            }
-        });
         let tint_dot = match cell.value_style {
             InspectorValueStyle::BooleanTrue => Some(kit.c.success.fg),
             InspectorValueStyle::BooleanFalse => Some(kit.c.danger.fg),
@@ -6543,9 +6536,10 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                     .key(format!("row-inspector-value-text-{column}"))
                     .font(value_font)
                     .color(value_color)
-                    .w_full()
                     .min_w(0.0)
-                    .truncate()
+                    .wrap()
+                    .wrap_anywhere()
+                    .grow(1.0)
                     .selectable(true)
                     .selection_color(kit.selection()),
             );
@@ -6553,7 +6547,10 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                 .key(format!("row-inspector-value-{column}"))
                 .w_full()
                 .min_w(0.0)
-                .clip_soft(0.0)
+                .max_h(160.0)
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
                 .child(value_row)
         };
         let mut header_row = row().w_full().min_w(0.0).gap(2.0).center_y().child(
@@ -6601,15 +6598,6 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                     ),
             );
         }
-        if let Some(caption) = caption {
-            caption_area = caption_area.child(
-                text(caption)
-                    .key(format!("row-inspector-caption-{column}"))
-                    .truncate()
-                    .font(kit.ty.small)
-                    .color(kit.c.text_muted),
-            );
-        }
         if cell.truncated {
             caption_area = caption_area.child(
                 text("Showing bounded preview")
@@ -6617,8 +6605,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                     .color(kit.c.text_muted),
             );
         }
-        let has_caption =
-            cell.secondary_text.is_some() || cell.cached_caption.is_some() || cell.truncated;
+        let has_caption = cell.secondary_text.is_some() || cell.truncated;
         let mut field = col()
             .key(format!("row-inspector-field-{column}"))
             .w_full()
@@ -6729,7 +6716,7 @@ fn copy_inspector_field(s: &mut State, row: usize, column: usize, tx: &mut Tx) {
     s.status = if value.is_some() {
         "Field copied"
     } else {
-        "SQL NULL copied"
+        "NULL copied"
     }
     .into();
     toast_copy_done(
@@ -8672,6 +8659,59 @@ mod tests {
     }
 
     #[test]
+    fn mounted_inspector_wraps_long_raw_value_and_keeps_it_selectable() {
+        let raw = format!(
+            r#"{{"entity_id":"{}","request":"{}"}}"#,
+            "a".repeat(120),
+            "b".repeat(260)
+        );
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut inspected = grid::inspector::inspect_row(&state.grid, 0).unwrap();
+        let cell = &mut inspected.cells[4];
+        cell.value = Some(raw.clone());
+        cell.rendered_value = Some(raw.clone());
+        cell.truncated = false;
+        cell.refresh_caches();
+        cell.cached_json_tree = None;
+        state.inspector = Some(inspected);
+        state.inspector_filter = TextEdit::new("");
+
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let value = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("row-inspector-value-text-4"))
+            .expect("mounted raw inspector value");
+        assert_eq!(value.text.as_deref(), Some(raw.as_str()));
+        assert!(
+            value.rect[3] > 40.0,
+            "a long raw value must wrap onto multiple lines: {:?}",
+            value.rect
+        );
+        assert!(
+            value.visible[3] < value.rect[3] - 1.0,
+            "the wrapped value must be bounded by a scroll viewport: rect={:?} visible={:?}",
+            value.rect,
+            value.visible
+        );
+
+        let y = value.visible[1] + value.visible[3] / 2.0;
+        runtime.pointer_down(value.visible[0] + 2.0, y);
+        runtime.pointer_move(value.visible[0] + value.visible[2] - 2.0, y);
+        runtime.pointer_up(value.visible[0] + value.visible[2] - 2.0, y);
+        runtime.frame(1.0 / 60.0);
+        let selected = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("row-inspector-value-text-4"))
+            .and_then(|element| element.selected)
+            .expect("raw inspector value must stay selectable");
+        assert!(!selected.is_empty());
+    }
+
+    #[test]
     fn mounted_copy_field_canonicalizes_non_tree_json() {
         fn inspector_fixture() -> State {
             let mut state = State::default();
@@ -8926,13 +8966,22 @@ mod tests {
         state.inspector = grid::inspector::inspect_row(&state.grid, 2);
         let mut truncated_runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
         truncated_runtime.frame(0.0);
-        assert!(truncated_runtime.elements().iter().any(|element| {
-            element.key.as_deref() == Some("row-inspector-caption-4")
-                && element
-                    .text
+        let truncated_elements = truncated_runtime.elements();
+        assert!(truncated_elements
+            .iter()
+            .any(|element| element.key.as_deref() == Some("row-inspector-field-4")));
+        assert!(
+            truncated_elements.iter().all(|element| {
+                !element
+                    .key
                     .as_deref()
-                    .is_some_and(|text| text.ends_with("Preview truncated"))
-        }));
+                    .is_some_and(|key| key.starts_with("row-inspector-caption-"))
+            }),
+            "the character-count caption must not be displayed"
+        );
+        assert!(truncated_elements
+            .iter()
+            .any(|element| element.text.as_deref() == Some("Showing bounded preview")));
 
         let mut state = State::default();
         fixture_null_scratchpad_scene(&mut state);
@@ -8945,7 +8994,7 @@ mod tests {
         assert!(runtime
             .elements()
             .iter()
-            .any(|element| { element.text.as_deref() == Some("SQL NULL") }));
+            .any(|element| { element.text.as_deref() == Some("NULL") }));
         click_element(&mut runtime, "row-inspector-copy-2-2");
         assert_eq!(
             clipboard.text().as_deref().map(String::as_str),

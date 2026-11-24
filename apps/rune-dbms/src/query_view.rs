@@ -1970,7 +1970,7 @@ pub fn query_inspector_view<H: QueryInspectorHost>(host: &H, kit: &Kit) -> El {
         visible += 1;
         let value = field.rendered_value.clone().unwrap_or_else(|| {
             if field.value.is_none() {
-                "SQL NULL".to_owned()
+                "NULL".to_owned()
             } else {
                 field.copy_value()
             }
@@ -2934,6 +2934,40 @@ mod tests {
             caption: None,
         };
         assert_eq!(field.copy_value(), "NULL");
+    }
+
+    #[test]
+    fn query_inspector_mounts_null_as_plain_null_not_sql_null() {
+        let (columns, chunks) = two_row_page();
+        let grid = query_grid_at("query:p:d:1", 1, 0, columns, chunks);
+        let mut model = capture_query_inspector(&grid, 0).unwrap();
+        model.fields[1].value = None;
+        model.fields[1].rendered_value = None;
+        let host = InspectorHost {
+            model: Some(model),
+            filter: TextEdit::new(""),
+            grid,
+        };
+        let mut runtime = Runtime::new(
+            host,
+            |host, _cx| query_inspector_view(host, &Kit::neutral(true)),
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let texts = runtime
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect::<Vec<_>>();
+        assert!(
+            texts.iter().any(|text| text == "NULL"),
+            "a null cell must display NULL: {texts:?}"
+        );
+        assert!(
+            texts.iter().all(|text| text != "SQL NULL"),
+            "SQL NULL must never reach the user: {texts:?}"
+        );
     }
 
     #[test]
