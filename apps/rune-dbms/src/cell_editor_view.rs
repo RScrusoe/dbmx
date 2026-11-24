@@ -599,7 +599,7 @@ pub struct CellEditorModel {
 }
 
 impl CellEditorModel {
-    /// Parsed JSON for Tree mode, reused until `editor.text` changes. The
+    /// Parsed JSON for JSON mode, reused until `editor.text` changes. The
     /// interior mutability keeps the read-only `view` path allocation-free on
     /// frames where the value is unchanged.
     fn parsed_json(&self) -> Option<Rc<serde_json::Value>> {
@@ -1122,14 +1122,12 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
     } else {
         format!("{} matches", model.match_count)
     };
-    let json_tree_available = parsed_json.is_some();
-    let switch_mode = json_tree_available.then(|| {
-        Button::new(match model.mode {
-            CellEditorMode::Text => "Tree",
-            CellEditorMode::Tree => "Text",
-        })
+    let json_available = parsed_json.is_some();
+    let in_json_mode = model.mode == CellEditorMode::Tree;
+    let switch_mode = Button::new(if in_json_mode { "Text" } else { "JSON" })
         .variant(ButtonVariant::Neutral)
-        .disabled(model.loading)
+        .help("Switch between Text and JSON views")
+        .disabled(model.loading || (!in_json_mode && !json_available))
         .on_press(|host: &mut H| {
             let model = host.cell_editor_mut();
             match model.mode {
@@ -1149,8 +1147,27 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                 }
             }
         })
-        .build(kit)
-    });
+        .build(kit);
+    let expand_all = Button::new("Expand All")
+        .variant(ButtonVariant::Neutral)
+        .disabled(!in_json_mode || !json_available)
+        .on_press(|host: &mut H| {
+            host.cell_editor_mut().collapsed_json_paths.clear();
+        })
+        .build(kit);
+    let collapse_all = Button::new("Collapse All")
+        .variant(ButtonVariant::Neutral)
+        .disabled(!in_json_mode || !json_available)
+        .on_press(|host: &mut H| {
+            let model = host.cell_editor_mut();
+            let mut paths = BTreeSet::new();
+            let mut remaining = 5_000;
+            if let Some(value) = model.parsed_json() {
+                json_container_paths(&value, "$", &mut paths, &mut remaining);
+            }
+            model.collapsed_json_paths = paths;
+        })
+        .build(kit);
     let copy = Button::new("Copy All")
         .variant(ButtonVariant::Neutral)
         .on_press_tx(|host: &mut H, tx: &mut rune::Tx| {
@@ -1248,35 +1265,11 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
             .color(t.text_base),
         )
         .child(rune::spacer().grow(1.0));
-    if let Some(switch_mode) = switch_mode {
-        toolbar = toolbar.child(switch_mode);
-    }
-    if model.mode == CellEditorMode::Tree {
-        toolbar = toolbar
-            .child(
-                Button::new("Expand All")
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(|host: &mut H| {
-                        host.cell_editor_mut().collapsed_json_paths.clear();
-                    })
-                    .build(kit),
-            )
-            .child(
-                Button::new("Collapse All")
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(|host: &mut H| {
-                        let model = host.cell_editor_mut();
-                        let mut paths = BTreeSet::new();
-                        let mut remaining = 5_000;
-                        if let Some(value) = model.parsed_json() {
-                            json_container_paths(&value, "$", &mut paths, &mut remaining);
-                        }
-                        model.collapsed_json_paths = paths;
-                    })
-                    .build(kit),
-            );
-    }
-    toolbar = toolbar.child(copy);
+    toolbar = toolbar
+        .child(switch_mode)
+        .child(expand_all)
+        .child(collapse_all)
+        .child(copy);
     if model.loading {
         toolbar = toolbar.child(
             text("Loading complete value…")
@@ -1412,6 +1405,10 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                                 .spans(editor_spans(&model.editor.text, kit))
                                 .key("cell-editor-text")
                                 .w_full()
+                                // A single unbroken JSON line would otherwise be clipped at the
+                                // right edge with no way to reach its tail. Soft wrap only breaks
+                                // at whitespace, so long tokens need wrap_anywhere.
+                                .wrap_anywhere()
                                 .min_h(value_viewport_height)
                                 .color(t.text_base)
                                 .caret(t.text_base, kit.selection())
@@ -1965,7 +1962,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_number_has_no_tree_mode_or_tree_controls() {
+    fn plain_number_keeps_the_stable_toolbar_with_json_controls_disabled() {
         let model = CellEditorModel::new(
             Some(target(ProfileAccessMode::ReadWrite)),
             CellValue::Text("3384364471276985052".into()),
@@ -1981,15 +1978,20 @@ mod tests {
         );
         runtime.frame(0.0);
         let elements = runtime.elements();
-        let labels: Vec<&str> = elements
+        let button = |label: &str| {
+            elements
+                .iter()
+                .find(|element| element.role == "button" && element.label.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("stable control {label} is present"))
+        };
+        assert_eq!(button("JSON").label.as_deref(), Some("JSON"));
+        assert!(!button("JSON").focusable, "no JSON mode for a scalar");
+        assert!(!button("Expand All").focusable, "nothing to expand");
+        assert!(!button("Collapse All").focusable, "nothing to collapse");
+        assert!(button("Copy All").focusable);
+        assert!(!elements
             .iter()
-            .filter(|element| element.role == "button")
-            .filter_map(|element| element.label.as_deref())
-            .collect();
-        for label in ["Tree", "JSON", "Expand All", "Collapse All"] {
-            assert!(!labels.contains(&label), "unexpected control {label}");
-        }
-        assert!(labels.contains(&"Copy All"));
+            .any(|element| element.role == "button" && element.label.as_deref() == Some("Tree")));
         assert!(!elements
             .iter()
             .any(|element| element.key.as_deref() == Some("cell-editor-json-tree")));
@@ -1999,7 +2001,7 @@ mod tests {
     }
 
     #[test]
-    fn structured_json_has_exactly_two_modes_and_tree_controls_only_in_tree() {
+    fn structured_json_keeps_one_toolbar_across_modes() {
         let model = CellEditorModel::new(
             Some(target(ProfileAccessMode::ReadWrite)),
             CellValue::Text(r#"{"name":"value","items":[1,2]}"#.into()),
@@ -2017,46 +2019,227 @@ mod tests {
             runtime.frame(0.0);
             runtime
         };
-        let labels = |rt: &rune::Runtime<Host>| -> Vec<String> {
+        // The first four buttons are the top row; its slots never change with the mode.
+        let toolbar = |rt: &rune::Runtime<Host>| -> Vec<(String, bool)> {
             rt.elements()
                 .iter()
                 .filter(|element| element.role == "button")
-                .filter_map(|element| element.label.as_deref().map(str::to_owned))
+                .take(4)
+                .map(|element| {
+                    (
+                        element.label.clone().expect("toolbar button label"),
+                        element.focusable,
+                    )
+                })
                 .collect()
+        };
+        let labels = |controls: &[(String, bool)]| -> Vec<String> {
+            controls.iter().map(|(label, _)| label.clone()).collect()
         };
         let has_key = |rt: &rune::Runtime<Host>, key: &str| {
             rt.elements()
                 .iter()
                 .any(|element| element.key.as_deref() == Some(key))
         };
-        let mut tree_runtime = mount(model);
-        let tree_labels = labels(&tree_runtime);
-        assert!(tree_labels.contains(&"Text".to_owned()));
-        assert!(tree_labels.contains(&"Expand All".to_owned()));
-        assert!(tree_labels.contains(&"Collapse All".to_owned()));
-        assert!(!tree_labels.contains(&"Tree".to_owned()));
-        assert!(!tree_labels.contains(&"JSON".to_owned()));
-        assert!(has_key(&tree_runtime, "cell-editor-json-tree"));
+        let json_controls = ["Text", "Expand All", "Collapse All", "Copy All"];
+        let text_controls = ["JSON", "Expand All", "Collapse All", "Copy All"];
 
-        click_host_button(&mut tree_runtime, "Text");
-        assert_eq!(tree_runtime.state.model.mode, CellEditorMode::Text);
-        let mut text_runtime = mount(tree_runtime.state.model);
-        let text_labels = labels(&text_runtime);
-        assert!(text_labels.contains(&"Tree".to_owned()));
-        assert!(!text_labels.contains(&"Expand All".to_owned()));
-        assert!(!text_labels.contains(&"Collapse All".to_owned()));
-        assert!(!text_labels.contains(&"JSON".to_owned()));
+        let mut json_runtime = mount(model);
+        assert_eq!(labels(&toolbar(&json_runtime)), json_controls);
+        assert!(
+            toolbar(&json_runtime)
+                .iter()
+                .all(|(_, focusable)| *focusable),
+            "all JSON-mode toolbar controls stay enabled"
+        );
+        assert!(has_key(&json_runtime, "cell-editor-json-tree"));
+        click_host_button(&mut json_runtime, "Collapse All");
+        assert!(json_runtime.state.model.collapsed_json_paths.contains("$"));
+        click_host_button(&mut json_runtime, "Expand All");
+        assert!(json_runtime.state.model.collapsed_json_paths.is_empty());
+
+        click_host_button(&mut json_runtime, "Text");
+        assert_eq!(json_runtime.state.model.mode, CellEditorMode::Text);
+        let mut text_runtime = mount(json_runtime.state.model);
+        let text_toolbar = toolbar(&text_runtime);
+        assert_eq!(labels(&text_toolbar), text_controls);
+        assert!(text_toolbar[0].1, "mode switch stays enabled in Text mode");
+        assert!(
+            !text_toolbar[1].1,
+            "Expand All disabled but visible in Text mode"
+        );
+        assert!(
+            !text_toolbar[2].1,
+            "Collapse All disabled but visible in Text mode"
+        );
+        assert!(text_toolbar[3].1, "Copy All stays enabled in Text mode");
         assert!(!has_key(&text_runtime, "cell-editor-json-tree"));
         assert!(has_key(&text_runtime, "cell-editor-text"));
 
-        click_host_button(&mut text_runtime, "Tree");
+        click_host_button(&mut text_runtime, "JSON");
         assert_eq!(text_runtime.state.model.mode, CellEditorMode::Tree);
         let restored_runtime = mount(text_runtime.state.model);
-        let restored = labels(&restored_runtime);
-        assert!(restored.contains(&"Text".to_owned()));
-        assert!(restored.contains(&"Expand All".to_owned()));
-        assert!(restored.contains(&"Collapse All".to_owned()));
+        assert_eq!(labels(&toolbar(&restored_runtime)), json_controls);
         assert!(has_key(&restored_runtime, "cell-editor-json-tree"));
+        assert!(!restored_runtime
+            .elements()
+            .iter()
+            .any(|element| element.role == "button" && element.label.as_deref() == Some("Tree")));
+    }
+
+    #[test]
+    fn long_single_line_json_text_mode_wraps_and_keeps_every_control_working() {
+        use rune::{Key, KeyEvent};
+
+        let raw = format!(r#"{{"payload":"{}"}}"#, "synthetic".repeat(130));
+        let model = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Text(raw.clone()),
+            false,
+            false,
+        );
+        assert_eq!(model.mode, CellEditorMode::Tree);
+        let mut runtime = rune::Runtime::new(
+            Host { model },
+            tree_test_view,
+            (700.0, 500.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+
+        let element = |rt: &rune::Runtime<Host>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|item| item.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("element {key} is mounted"))
+        };
+        let button = |rt: &rune::Runtime<Host>, label: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|item| item.role == "button" && item.label.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("button {label} is mounted"))
+        };
+        let toolbar = |rt: &rune::Runtime<Host>| -> Vec<String> {
+            rt.elements()
+                .iter()
+                .filter(|item| item.role == "button")
+                .take(4)
+                .filter_map(|item| item.label.clone())
+                .collect()
+        };
+        let find_keys = [
+            "cell-editor-find",
+            "cell-editor-find-label",
+            "cell-editor-find-match-count",
+        ];
+        assert_eq!(
+            toolbar(&runtime),
+            ["Text", "Expand All", "Collapse All", "Copy All"]
+        );
+        for key in find_keys {
+            let _ = element(&runtime, key);
+        }
+
+        click_host_button(&mut runtime, "Text");
+        assert_eq!(runtime.state.model.mode, CellEditorMode::Text);
+        assert_eq!(
+            toolbar(&runtime),
+            ["JSON", "Expand All", "Collapse All", "Copy All"]
+        );
+        assert!(!button(&runtime, "Expand All").focusable);
+        assert!(!button(&runtime, "Collapse All").focusable);
+        assert!(button(&runtime, "JSON").focusable);
+        for key in find_keys {
+            let _ = element(&runtime, key);
+        }
+        assert!(!editor_spans(&runtime.state.model.editor.text, &Kit::neutral(true)).is_empty());
+
+        let viewport = element(&runtime, "cell-editor-value-scroll").rect;
+        let input = element(&runtime, "cell-editor-text");
+        assert!(
+            input.rect[2] <= viewport[2] + 1.0,
+            "wrapped value must fit the viewport width: {:?} in {:?}",
+            input.rect,
+            viewport
+        );
+        assert!(
+            input.rect[3] > 20.0 * 6.0,
+            "one long unbroken line must wrap into many lines: {:?}",
+            input.rect
+        );
+        runtime.wheel(viewport[0] + 20.0, viewport[1] + 20.0, -100000.0);
+        for frame in 1..12 {
+            runtime.frame(frame as f64 / 60.0);
+        }
+        let input = element(&runtime, "cell-editor-text");
+        assert!(
+            input.rect[1] + input.rect[3] <= viewport[1] + viewport[3] + 2.0,
+            "end of the long value must be scrolled into view: {:?} in {:?}",
+            input.rect,
+            viewport
+        );
+        let text_len = runtime.state.model.editor.text.len();
+        runtime.update(|host, _| {
+            host.model.editor.focused = true;
+            host.model.editor.set_caret(text_len);
+        });
+        runtime.frame(1.0 / 60.0);
+        let caret = element(&runtime, "cell-editor-text")
+            .caret
+            .expect("caret at the end of the wrapped value");
+        assert!(
+            caret[1] >= viewport[1] - 1.0 && caret[1] + caret[3] <= viewport[1] + viewport[3] + 1.0,
+            "caret at the value's end must be on screen: {caret:?} in {viewport:?}"
+        );
+        runtime.pointer_down(caret[0] + caret[2] / 2.0, caret[1] + caret[3] / 2.0);
+        runtime.pointer_up(caret[0] + caret[2] / 2.0, caret[1] + caret[3] / 2.0);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.model.editor.focus, text_len);
+
+        click_host_button(&mut runtime, "JSON");
+        assert_eq!(runtime.state.model.mode, CellEditorMode::Tree);
+        assert_eq!(
+            toolbar(&runtime),
+            ["Text", "Expand All", "Collapse All", "Copy All"]
+        );
+        for key in find_keys {
+            let _ = element(&runtime, key);
+        }
+        click_host_button(&mut runtime, "Text");
+        assert_eq!(runtime.state.model.mode, CellEditorMode::Text);
+
+        let find = element(&runtime, "cell-editor-find");
+        runtime.pointer_down(find.rect[0] + 5.0, find.rect[1] + 5.0);
+        runtime.pointer_up(find.rect[0] + 5.0, find.rect[1] + 5.0);
+        for character in "synthetic".chars() {
+            runtime.key(KeyEvent {
+                key: Key::Text(character.to_string()),
+                mods: Default::default(),
+            });
+        }
+        runtime.frame(1.0 / 60.0);
+        click_host_button(&mut runtime, "Next");
+        assert_eq!(runtime.state.model.mode, CellEditorMode::Text);
+        assert_eq!(runtime.state.model.editor.selected(), "synthetic");
+
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        click_host_button(&mut runtime, "Copy All");
+        runtime.frame(1.0);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some(runtime.state.model.editor.text.as_str())
+        );
+
+        assert!(button(&runtime, "Preview update").focusable);
+        assert!(!button(&runtime, "Save").focusable);
+        runtime.update(|host, _| {
+            host.model.editor.insert(" ");
+            host.model.draft_changed();
+        });
+        runtime.frame(1.0 / 60.0);
+        click_host_button(&mut runtime, "Preview update");
+        assert_eq!(runtime.state.model.message, "Preparing SQL preview…");
     }
 
     #[test]

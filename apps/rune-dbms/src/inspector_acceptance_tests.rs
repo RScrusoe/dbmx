@@ -68,6 +68,34 @@ fn plain_value_fixture() -> State {
     state
 }
 
+fn json_string_fixture() -> State {
+    let mut state = resolved_fixture();
+    let cell = &mut state.inspector.as_mut().unwrap().cells[4];
+    cell.value =
+        Some(r#"{"name":"US","count":7,"missing":null,"flag":true,"nested":{"k":"v"}}"#.into());
+    cell.rendered_value = None;
+    cell.truncated = false;
+    cell.refresh_caches();
+    inspector_dispatch::sync_json_trees(&mut state);
+    state
+}
+
+fn element(rt: &rune::Runtime<State>, key: &str) -> rune::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing mounted element {key}"))
+}
+
+fn toggle_label(rt: &rune::Runtime<State>) -> Option<String> {
+    let toggle = rt.elements().into_iter().find(|e| {
+        e.key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("row-inspector-tree-toggle-"))
+    })?;
+    toggle.label
+}
+
 fn rect_of(rt: &rune::Runtime<State>, key: &str) -> [f32; 4] {
     rt.elements()
         .iter()
@@ -292,4 +320,359 @@ fn mounted_inspector_divider_drag_changes_and_clamps_width() {
     rt.pointer_up(x - 1000.0, y);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.inspector_width, 520.0);
+}
+
+#[test]
+fn mounted_inspector_header_has_no_visible_data_type_chip() {
+    let mut state = json_string_fixture();
+    state.inspector_filter = TextEdit::new("");
+    let mut rt = rune::Runtime::new(state, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let elements = rt.elements();
+    for column in 0..5 {
+        assert!(
+            !elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some(format!("row-inspector-type-{column}").as_str())),
+            "data type chip must not mount for column {column}"
+        );
+    }
+    for data_type in ["BIGINT", "VARCHAR(128)", "VARCHAR(24)", "DATETIME", "JSON"] {
+        assert!(
+            elements.iter().all(|e| {
+                !e.path.contains("row-inspector-field-")
+                    || (e.text.as_deref() != Some(data_type)
+                        && e.label.as_deref() != Some(data_type))
+            }),
+            "visible data type text {data_type} still appears in the inspector header"
+        );
+    }
+}
+
+#[test]
+fn mounted_mode_control_requires_a_json_parsable_string() {
+    for (fixture, expected) in [
+        (json_string_fixture() as State, true),
+        (plain_value_fixture(), false),
+        {
+            let mut numeric = resolved_fixture();
+            let cell = &mut numeric.inspector.as_mut().unwrap().cells[4];
+            cell.data_type = "BIGINT".into();
+            cell.value = Some("42".into());
+            cell.rendered_value = cell.value.clone();
+            cell.refresh_caches();
+            (numeric, false)
+        },
+        {
+            let mut null = resolved_fixture();
+            let cell = &mut null.inspector.as_mut().unwrap().cells[4];
+            cell.value = None;
+            cell.rendered_value = None;
+            cell.refresh_caches();
+            (null, false)
+        },
+    ] {
+        let mut rt = rune::Runtime::new(fixture, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let has_toggle = rt.elements().iter().any(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("row-inspector-tree-toggle-"))
+        });
+        assert_eq!(has_toggle, expected, "wrong mode-control visibility");
+    }
+}
+
+#[test]
+fn mounted_mode_control_has_exactly_two_states_raw_and_json() {
+    let mut rt = rune::Runtime::new(
+        json_string_fixture(),
+        view,
+        (1280.0, 800.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let modes = |rt: &rune::Runtime<State>| {
+        rt.elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("row-inspector-tree-toggle-"))
+            })
+            .map(|e| e.label.clone().unwrap_or_default())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(modes(&rt), ["Raw"]);
+    assert_eq!(
+        element(&rt, "row-inspector-tree-toggle-2-4")
+            .help
+            .as_deref(),
+        Some("Switch between the raw value and the JSON view")
+    );
+    click(&mut rt, "row-inspector-tree-toggle-2-4");
+    assert_eq!(modes(&rt), ["JSON"]);
+    click(&mut rt, "row-inspector-tree-toggle-2-4");
+    assert_eq!(modes(&rt), ["Raw"]);
+    assert!(
+        rt.elements().iter().all(|e| {
+            !e.path.contains("row-inspector-field-")
+                || !matches!(e.label.as_deref(), Some("Tree") | Some("Text"))
+        }),
+        "no third mode label may appear in the inspector"
+    );
+}
+
+#[test]
+fn mounted_json_tree_rows_have_muted_keys_syntax_colours_and_grouped_selection() {
+    let mut rt = rune::Runtime::new(
+        json_string_fixture(),
+        tree_test_view,
+        (600.0, 240.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let kit = app_kit(&rt.state, true);
+    let elements = rt.elements();
+    let color = |key: &str| {
+        elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .text_color
+    };
+    let shown = |key: &str| {
+        elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .text
+            .clone()
+    };
+
+    assert_eq!(
+        shown("row-inspector-json-node-$/name-key").as_deref(),
+        Some("name")
+    );
+    assert_eq!(
+        shown("row-inspector-json-node-$/name-value").as_deref(),
+        Some("\"US\"")
+    );
+    assert_eq!(
+        shown("row-inspector-json-node-$/count-value").as_deref(),
+        Some("7")
+    );
+    assert_eq!(
+        shown("row-inspector-json-node-$/missing-value").as_deref(),
+        Some("null")
+    );
+    assert_eq!(
+        shown("row-inspector-json-node-$/nested-value").as_deref(),
+        Some("{1}")
+    );
+    assert_eq!(
+        shown("row-inspector-json-node-$-disclosure").as_deref(),
+        Some("⊟")
+    );
+
+    assert_eq!(
+        color("row-inspector-json-node-$/name-key"),
+        Some(kit.c.text_muted)
+    );
+    assert_eq!(
+        color("row-inspector-json-node-$/name-value"),
+        Some(kit.c.success.fg)
+    );
+    assert_eq!(
+        color("row-inspector-json-node-$/count-value"),
+        Some(kit.c.warning.fg)
+    );
+    assert_eq!(
+        color("row-inspector-json-node-$/missing-value"),
+        Some(kit.c.danger.fg)
+    );
+    assert_eq!(
+        color("row-inspector-json-node-$/nested-value"),
+        Some(kit.c.text_base)
+    );
+
+    click(&mut rt, "row-inspector-json-node-$/nested-disclosure");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.elements().iter().any(|e| {
+            e.key.as_deref() == Some("row-inspector-json-node-$/nested/k") && !e.exiting
+        }),
+        "collapsing a path must hide its children"
+    );
+    click(&mut rt, "row-inspector-json-node-$/nested-disclosure");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.elements().iter().any(|e| {
+            e.key.as_deref() == Some("row-inspector-json-node-$/nested/k") && !e.exiting
+        }),
+        "expanding a path must restore its children"
+    );
+
+    let a = element(&rt, "row-inspector-json-node-$/name-key").rect;
+    let v = element(&rt, "row-inspector-json-node-$/name-value").rect;
+    rt.pointer_move(a[0] + 1.0, a[1] + a[3] / 2.0);
+    rt.pointer_down(a[0] + 1.0, a[1] + a[3] / 2.0);
+    rt.pointer_move(v[0] + v[2] - 4.0, a[1] + a[3] / 2.0);
+    rt.pointer_up(v[0] + v[2] - 4.0, a[1] + a[3] / 2.0);
+    rt.frame(1.0 / 60.0);
+    let selected = rt.selected_text().unwrap_or_default();
+    assert!(
+        selected.contains("name") && selected.contains("US"),
+        "key and value must be one selectable group: {selected:?}"
+    );
+    let b = element(&rt, "row-inspector-json-node-$/count-value").rect;
+    let c = element(&rt, "row-inspector-json-node-$/flag-value").rect;
+    rt.pointer_move(b[0] + 1.0, b[1] + b[3] / 2.0);
+    rt.pointer_down(b[0] + 1.0, b[1] + b[3] / 2.0);
+    rt.pointer_move(c[0] + 1.0, c[1] + c[3] / 2.0);
+    rt.pointer_up(c[0] + 1.0, c[1] + c[3] / 2.0);
+    rt.frame(1.0 / 60.0);
+    let across_lines = rt.selected_text().unwrap_or_default();
+    assert!(
+        across_lines.contains('7') && across_lines.contains("flag"),
+        "the tree's outer selection group must span lines: {across_lines:?}"
+    );
+}
+
+#[test]
+fn mounted_inspector_two_mode_json_flow_keeps_selectable_copy_and_no_type_chip() {
+    let mut rt = rune::Runtime::new(
+        json_string_fixture(),
+        view,
+        (1280.0, 800.0),
+        rune::Env::new(true, 1.0),
+    );
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.frame(0.0);
+    let tree_mounted = |rt: &rune::Runtime<State>| {
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("row-inspector-json-tree-4") && !e.exiting)
+    };
+
+    assert_eq!(toggle_label(&rt).as_deref(), Some("Raw"));
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("row-inspector-tree-toggle-"))
+            })
+            .count(),
+        1
+    );
+    assert!(tree_mounted(&rt));
+
+    click(&mut rt, "row-inspector-tree-toggle-2-4");
+    assert_eq!(toggle_label(&rt).as_deref(), Some("JSON"));
+    assert!(rt
+        .elements()
+        .iter()
+        .any(|e| e.key.as_deref() == Some("row-inspector-value-4")));
+    assert!(!tree_mounted(&rt));
+
+    click(&mut rt, "row-inspector-tree-toggle-2-4");
+    assert_eq!(toggle_label(&rt).as_deref(), Some("Raw"));
+    let key_rect = element(&rt, "row-inspector-json-node-$/name-key").rect;
+    let value_rect = element(&rt, "row-inspector-json-node-$/name-value").rect;
+    rt.pointer_move(key_rect[0] + 1.0, key_rect[1] + key_rect[3] / 2.0);
+    rt.pointer_down(key_rect[0] + 1.0, key_rect[1] + key_rect[3] / 2.0);
+    rt.pointer_move(
+        value_rect[0] + value_rect[2] - 4.0,
+        key_rect[1] + key_rect[3] / 2.0,
+    );
+    rt.pointer_up(
+        value_rect[0] + value_rect[2] - 4.0,
+        key_rect[1] + key_rect[3] / 2.0,
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.selected_text()
+            .as_deref()
+            .is_some_and(|s| s.contains("name") && s.contains("US")),
+        "a drag must span the muted key and the coloured value"
+    );
+    let first = element(&rt, "row-inspector-json-node-$/count-value").rect;
+    let second = element(&rt, "row-inspector-json-node-$/flag-value").rect;
+    rt.pointer_move(first[0] + 1.0, first[1] + first[3] / 2.0);
+    rt.pointer_down(first[0] + 1.0, first[1] + first[3] / 2.0);
+    rt.pointer_move(second[0] + 1.0, second[1] + second[3] / 2.0);
+    rt.pointer_up(second[0] + 1.0, second[1] + second[3] / 2.0);
+    rt.frame(1.0 / 60.0);
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Command('c'),
+        mods: rune::Mods {
+            cmd: true,
+            ..rune::Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    let copied = clipboard
+        .text()
+        .map(|text| text.to_string())
+        .unwrap_or_default();
+    assert!(
+        copied.contains('7') && copied.contains("flag"),
+        "Cmd+C must copy the joined tree selection: {copied:?}"
+    );
+
+    click(&mut rt, "row-inspector-tree-toggle-2-4");
+    assert_eq!(toggle_label(&rt).as_deref(), Some("JSON"));
+    assert!(!tree_mounted(&rt));
+
+    rt.update(|s, _| {
+        s.inspector_filter = TextEdit::new("");
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.elements().iter().all(|e| !e
+        .key
+        .as_deref()
+        .is_some_and(|key| key.starts_with("row-inspector-type-"))));
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("row-inspector-tree-toggle-"))
+            })
+            .count(),
+        1,
+        "only the JSON-parsable string field gets a mode control"
+    );
+
+    rt.update(|s, _| {
+        let cell = &mut s.inspector.as_mut().unwrap().cells[4];
+        cell.value = Some("plain   text".into());
+        cell.rendered_value = cell.value.clone();
+        cell.refresh_caches();
+        inspector_dispatch::sync_json_trees(s);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("row-inspector-tree-toggle-"))
+            })
+            .count(),
+        0,
+        "a non-JSON field must have no mode control"
+    );
+    assert!(rt.elements().iter().all(|e| !e
+        .key
+        .as_deref()
+        .is_some_and(|key| key.starts_with("row-inspector-type-"))));
 }

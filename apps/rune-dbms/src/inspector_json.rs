@@ -250,21 +250,15 @@ fn tint_color(tint: JsonTint, kit: &Kit) -> rune::Color {
     }
 }
 
-/// One virtual row, rendered with the same elements and indentation as the old
-/// recursive renderer. `TreeModel` supplies depth and ids; no per-cell FFI or model
-/// rebuild happens here.
-pub fn json_tree_row(model: &TreeModel<JsonTreeNode>, row: usize, kit: &Kit) -> El {
+/// One virtual row. The label is muted and the value keeps its syntax colour, like
+/// Swift's attributed leaf line; both are selectable in one group so a drag spans
+/// key, value and neighbouring rows and Cmd+C copies the joined text. `TreeModel`
+/// supplies depth, expansion and ids; no per-cell FFI or model rebuild happens here.
+pub fn json_tree_row(model: &TreeModel<JsonTreeNode>, row: usize, kit: &Kit, column: usize) -> El {
     let Some((node, state)) = model.row(row) else {
         return el();
     };
     let indent = (state.depth as f32 * 14.0).min(84.0);
-    // Key and value are one selectable run, as in Swift's attributed leaf line:
-    // a drag takes the whole node instead of one fragment at a time.
-    let line_text = if node.label == "$" {
-        node.leaf_value.clone()
-    } else {
-        format!("{} {}", node.label, node.leaf_value)
-    };
     let mut line = ui_row()
         .key(node.id.clone())
         .w_full()
@@ -272,13 +266,36 @@ pub fn json_tree_row(model: &TreeModel<JsonTreeNode>, row: usize, kit: &Kit) -> 
         .gap(6.0)
         .pl(indent)
         .center_y();
-    if matches!(node.tint, JsonTint::BooleanOrNull) {
-        let color = tint_color(node.tint, kit);
-        line = line.child(el().w(6.0).h(6.0).radius(3.0).fill(color));
+    if let Some(open) = state.expanded {
+        let node_id = node.id.clone();
+        let glyph = if open { "⊟" } else { "⊞" };
+        line = line.child(
+            text(glyph)
+                .key(format!("{node_id}-disclosure"))
+                .font(kit.ty.small.mono())
+                .color(kit.c.text_muted)
+                .on_press_tx(move |s: &mut crate::State, _: &mut rune::Tx| {
+                    crate::inspector_dispatch::toggle_json_node(s, column, &node_id);
+                }),
+        );
+    }
+    if node.label != "$" {
+        line = line.child(
+            text(node.label.clone())
+                .key(format!("{}-key", node.id))
+                .w(140.0)
+                .min_w(0.0)
+                .truncate()
+                .font(kit.ty.small.mono())
+                .color(kit.c.text_muted)
+                .selectable(true)
+                .selection_color(kit.selection()),
+        );
     }
     line.child(
-        text(line_text)
-            .w_full()
+        text(node.leaf_value.clone())
+            .key(format!("{}-value", node.id))
+            .grow(1.0)
             .min_w(0.0)
             .truncate()
             .font(kit.ty.small.mono())
@@ -333,7 +350,7 @@ pub fn virtualized_json_tree(s: &crate::State, column: usize, kit: &Kit) -> El {
                             let Some(model) = s.inspector_values.json_trees.get(&column) else {
                                 return el();
                             };
-                            json_tree_row(model, row, &kit)
+                            json_tree_row(model, row, &kit, column)
                         },
                     ),
             ),

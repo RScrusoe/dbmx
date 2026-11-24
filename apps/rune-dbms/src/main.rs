@@ -6286,6 +6286,7 @@ fn inspector_toggle_tree(state: &mut State, column_name: String) {
     if !presentation.raw_columns.remove(&column_name) {
         presentation.raw_columns.insert(column_name);
     }
+    inspector_dispatch::sync_json_trees(state);
 }
 
 fn inspector_shows_raw(state: &State, column_name: &str) -> bool {
@@ -6496,12 +6497,12 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             _ => None,
         };
         let toggle = json_tree.map(|_| {
-            let label = if shows_raw { "Tree" } else { "Raw" };
+            let label = if shows_raw { "JSON" } else { "Raw" };
             Button::new(label)
                 .variant(ButtonVariant::Ghost)
                 .control_size(rune_kit::ControlSize::Small)
                 .label_with(move |_, ink| text(label).font(small).color(ink))
-                .help("Switch between the JSON tree and the raw value")
+                .help("Switch between the raw value and the JSON view")
                 .on_press({
                     let column_name = cell.column_name.clone();
                     move |state: &mut State| inspector_toggle_tree(state, column_name.clone())
@@ -6568,13 +6569,6 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
         if let Some(chip) = pk_chip {
             header_row = header_row.child(chip);
         }
-        header_row = header_row.child(
-            text(cell.data_type.clone())
-                .key(format!("row-inspector-type-{column}"))
-                .truncate()
-                .font(kit.ty.small)
-                .color(kit.c.text_muted),
-        );
         header_row = header_row.child(spacer());
         if let Some(toggle) = toggle {
             header_row = header_row.child(toggle);
@@ -8960,7 +8954,7 @@ mod tests {
     }
 
     #[test]
-    fn mounted_row_inspector_uses_stacked_cards_with_types_db_chips_and_selectable_header() {
+    fn mounted_row_inspector_uses_stacked_cards_db_chips_and_selectable_header() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
         state.inspector = grid::inspector::inspect_row(&state.grid, 0);
@@ -8990,12 +8984,20 @@ mod tests {
         }
         for data_type in ["BIGINT", "DATETIME", "JSON"] {
             assert!(
-                elements
-                    .iter()
-                    .any(|element| element.text.as_deref() == Some(data_type)),
-                "column type {data_type} must be on the field header"
+                elements.iter().all(|element| {
+                    !element.path.contains("row-inspector-field-")
+                        || element.text.as_deref() != Some(data_type)
+                }),
+                "column type {data_type} must not be shown on the field header"
             );
         }
+        assert!(
+            elements.iter().all(|element| !element
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("row-inspector-type-"))),
+            "no data type chip may mount in the inspector"
+        );
         assert!(
             elements
                 .iter()
@@ -9116,13 +9118,13 @@ mod tests {
             .any(|e| e.key.as_deref() == Some("row-inspector-json-tree-4")));
 
         click_labeled_in(&mut rt, "Raw", "row-inspector-field-4");
-        assert_eq!(toggle_label(&rt, 0).as_deref(), Some("Tree"));
+        assert_eq!(toggle_label(&rt, 0).as_deref(), Some("JSON"));
         assert!(rt
             .elements()
             .iter()
             .any(|e| e.key.as_deref() == Some("row-inspector-value-4")));
 
-        click_labeled_in(&mut rt, "Tree", "row-inspector-field-4");
+        click_labeled_in(&mut rt, "JSON", "row-inspector-field-4");
         assert_eq!(toggle_label(&rt, 0).as_deref(), Some("Raw"));
 
         click_labeled_in(&mut rt, "Raw", "row-inspector-field-4");

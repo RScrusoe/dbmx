@@ -69,6 +69,14 @@ pub fn sync_json_trees(s: &mut State) {
     s.inspector_values.json_tree_signatures = signatures;
 }
 
+/// Toggle one JSON path without touching the signature, so an explicit
+/// expand/collapse survives the view's poll hook until the cell itself changes.
+pub fn toggle_json_node(s: &mut State, column: usize, node_id: &str) {
+    if let Some(model) = s.inspector_values.json_trees.get_mut(&column) {
+        model.toggle(node_id);
+    }
+}
+
 fn context(s: &State) -> Option<InspectorValueContext> {
     if s.route != Route::Browse || !s.has_page || s.loading {
         return None;
