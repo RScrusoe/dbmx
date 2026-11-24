@@ -180,7 +180,15 @@ pub fn view<H: FilterEditorHost>(
         .scroll_edge_fade(12.0)
         .key("filter-header-scroll")
         .child(header);
-    let mut content = col().w_full().gap(7.0).padding(8.0).child(header);
+    // The host caps the editor at ~158pt in a compact window. Four 28pt rows
+    // plus the header only fit with a tighter pitch; the viewport still scrolls
+    // to rows beyond that.
+    let mut content = col()
+        .w_full()
+        .min_h(0.0)
+        .gap(4.0)
+        .padding(6.0)
+        .child(header);
     let columns_names = columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>();
     let column_width = column_select_width(&columns, kit.ty.ui_compact);
     for row_state in &m.rows {
@@ -1011,7 +1019,9 @@ mod runtime_tests {
         fn fixture() -> crate::State {
             let mut state = crate::State::default();
             crate::fixture_grid_scene(&mut state);
-            state.filter_editor.add_row(&state.grid.column_metadata());
+            for _ in 0..4 {
+                state.filter_editor.add_row(&state.grid.column_metadata());
+            }
             state
         }
         let dir = std::env::var_os("RUNE_FILTER_ARTIFACT_DIR")
@@ -1027,10 +1037,15 @@ mod runtime_tests {
             );
             runtime.frame(0.0);
             let elements = runtime.elements();
-            let viewport = elements
+            let header_viewport = elements
                 .iter()
                 .find(|e| e.key.as_deref() == Some("filter-header-scroll"))
                 .expect("header viewport")
+                .rect;
+            let filter_viewport = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("browse-filter-editor"))
+                .expect("filter editor viewport")
                 .rect;
             let apply = elements
                 .iter()
@@ -1038,8 +1053,25 @@ mod runtime_tests {
                 .expect("Apply button")
                 .rect;
             assert!(
-                apply[0] >= viewport[0] && apply[0] + apply[2] <= viewport[0] + viewport[2] + 1.0,
-                "Apply clipped: {apply:?} in {viewport:?}"
+                apply[0] >= header_viewport[0]
+                    && apply[0] + apply[2] <= header_viewport[0] + header_viewport[2] + 1.0,
+                "Apply clipped: {apply:?} in {header_viewport:?}"
+            );
+            let mut rows = elements
+                .iter()
+                .filter(|e| {
+                    e.key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("filter-row-scroll-"))
+                })
+                .map(|e| e.rect)
+                .collect::<Vec<_>>();
+            rows.sort_by(|a, b| a[1].total_cmp(&b[1]));
+            assert!(rows.len() >= 4, "fixture needs four filter rows");
+            assert!(
+                rows[3][1] + rows[3][3] <= filter_viewport[1] + filter_viewport[3] + 1.0,
+                "fourth filter row is cut at {width}x{height}: {:?} in {filter_viewport:?}",
+                rows[3]
             );
             let path = dir.join(format!("filter-full-window-{width}x{height}.png"));
             let spec = AppSpec::new(

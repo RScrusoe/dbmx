@@ -31,6 +31,9 @@ static COLUMNS_ICON: Icon = Icon {
     body: r#"<rect x="1.5" y="2.5" width="13" height="11" rx="1" stroke="currentColor"/><path d="M6 2.5v11M10.5 2.5v11" stroke="currentColor"/>"#,
 };
 
+/// The table identifier must keep a readable line even when the header actions
+/// wrap onto a second row in a compact window.
+const OVERVIEW_TITLE_MIN_WIDTH: f32 = 180.0;
 const PROPERTY_MIN_WIDTH: f32 = 220.0;
 const PROPERTY_LABEL_WIDTH: f32 = 110.0;
 const COLUMN_NUMBER_WIDTH: f32 = 30.0;
@@ -278,7 +281,7 @@ fn view_body(s: &State, k: &rune_kit::Kit) -> El {
     let mut body = col()
         .w_full()
         .max_w(1000.0)
-        .gap(20.0)
+        .gap(16.0)
         .padding(24.0)
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
@@ -287,10 +290,12 @@ fn view_body(s: &State, k: &rune_kit::Kit) -> El {
         row()
             .w_full()
             .center_y()
+            .flex_wrap()
+            .gap(10.0)
             .child(
                 row()
                     .grow(1.0)
-                    .min_w(0.0)
+                    .min_w(OVERVIEW_TITLE_MIN_WIDTH)
                     .gap(10.0)
                     .child(
                         text("▦")
@@ -307,70 +312,94 @@ fn view_body(s: &State, k: &rune_kit::Kit) -> El {
                                     .font(TextStyle::new(22.0, 650.0))
                                     .color(k.c.text_base)
                                     .w_full()
-                                    .wrap_anywhere(),
+                                    .wrap()
+                                    .key("overview-title"),
                             )
                             .child(
                                 text(s.database.as_deref().unwrap_or(""))
                                     .font(k.ty.small)
                                     .color(k.c.text_muted)
                                     .w_full()
-                                    .wrap_anywhere(),
+                                    .wrap(),
                             ),
                     ),
             )
-            .child(spacer())
             .child(
-                Button::new("Refresh metadata")
-                    .disabled(s.overview.loading || s.table.is_none())
-                    .on_press(request)
-                    .build(k)
-                    .key("refresh-table-overview"),
-            )
-            .child(
-                Button::new("Scan schema")
-                    .disabled(s.overview.scan.loading || s.database.is_none() || s.engine.is_none())
-                    .on_press(scan_request)
-                    .build(k)
-                    .key("scan-schema-metadata"),
-            )
-            .child(
-                Button::new("Compare databases…")
-                    .disabled(s.database.is_none() || s.databases.len() < 2)
-                    .on_press(compare_request)
-                    .build(k)
-                    .key("compare-databases-trigger"),
+                row()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        Button::new("Refresh metadata")
+                            .disabled(s.overview.loading || s.table.is_none())
+                            .on_press(request)
+                            .build(k)
+                            .key("refresh-table-overview"),
+                    )
+                    .child(
+                        Button::new("Scan schema")
+                            .disabled(
+                                s.overview.scan.loading
+                                    || s.database.is_none()
+                                    || s.engine.is_none(),
+                            )
+                            .on_press(scan_request)
+                            .build(k)
+                            .key("scan-schema-metadata"),
+                    )
+                    .child(
+                        Button::new("Compare databases…")
+                            .disabled(s.database.is_none() || s.databases.len() < 2)
+                            .on_press(compare_request)
+                            .build(k)
+                            .key("compare-databases-trigger"),
+                    ),
             ),
     );
+    let state_block = |message: El, action: El| col().gap(10.0).child(message).child(action);
     if !overview_is_current(s) {
         return body
-            .child(state_message(
-                IDLE_TITLE,
-                idle_description(s.table.as_deref().unwrap_or("this table")),
-                k,
+            .child(state_block(
+                state_message(
+                    IDLE_TITLE,
+                    idle_description(s.table.as_deref().unwrap_or("this table")),
+                    k,
+                ),
+                Button::new("Load Overview")
+                    .on_press(request)
+                    .build(k)
+                    .self_start(),
             ))
-            .child(Button::new("Load Overview").on_press(request).build(k))
             .child(schema_diagnostics_view::view(&s.overview.scan, k));
     }
     if s.overview.loading {
         return body
-            .child(state_message(LOADING_TITLE, LOADING_DESCRIPTION.into(), k))
-            .child(Button::new("Cancel").on_press(cancel).build(k))
+            .child(state_block(
+                state_message(LOADING_TITLE, LOADING_DESCRIPTION.into(), k),
+                Button::new("Cancel").on_press(cancel).build(k).self_start(),
+            ))
             .child(schema_diagnostics_view::view(&s.overview.scan, k));
     }
     if let Some(error) = &s.overview.error {
         return body
-            .child(state_message(ERROR_TITLE, error.clone(), k))
-            .child(Button::new("Retry").on_press(request).build(k))
+            .child(state_block(
+                state_message(ERROR_TITLE, error.clone(), k),
+                Button::new("Retry").on_press(request).build(k).self_start(),
+            ))
             .child(schema_diagnostics_view::view(&s.overview.scan, k));
     }
     let Some(data) = &s.overview.data else {
         return body
-            .child(state_message(
-                IDLE_TITLE,
-                idle_description(s.table.as_deref().unwrap_or("this table")),
-                k,
+            .child(state_block(
+                state_message(
+                    IDLE_TITLE,
+                    idle_description(s.table.as_deref().unwrap_or("this table")),
+                    k,
+                ),
+                Button::new("Load Overview")
+                    .on_press(request)
+                    .build(k)
+                    .self_start(),
             ))
-            .child(Button::new("Load Overview").on_press(request).build(k))
             .child(schema_diagnostics_view::view(&s.overview.scan, k));
     };
     let stats = &data.stats;
@@ -753,6 +782,31 @@ mod tests {
         assert_eq!(LOADING_TITLE, "Loading table overview…");
         assert_eq!(LOADING_DESCRIPTION, "This query is still running.");
         assert_eq!(ERROR_TITLE, "Couldn’t load table overview");
+    }
+
+    #[test]
+    fn compact_overview_keeps_the_table_title_on_one_readable_line() {
+        let mut s = installed_state();
+        s.table = Some("fixture_events".into());
+        s.overview.data = None;
+        s.overview.identity = None;
+        let mut runtime =
+            rune::Runtime::new(s, crate::view, (900.0, 620.0), rune::Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let title = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("overview-title"))
+            .expect("table title")
+            .rect;
+        assert!(
+            title[2] >= OVERVIEW_TITLE_MIN_WIDTH - 1.0,
+            "title needs room for the identifier: {title:?}"
+        );
+        assert!(
+            title[3] <= 40.0,
+            "title must not degrade to one character per line: {title:?}"
+        );
     }
 
     #[test]

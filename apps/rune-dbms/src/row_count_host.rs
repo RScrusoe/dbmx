@@ -458,7 +458,15 @@ impl HostState {
                     self.evict();
                     self.state = RowCountState::Available(value);
                 } else {
-                    self.state = RowCountState::Unavailable;
+                    // A failed re-estimate must not erase a count the user has
+                    // already seen. Reuse the cached value so the footer stays
+                    // truthful and the exact-count retry remains available.
+                    self.state = self
+                        .cache
+                        .get(key)
+                        .copied()
+                        .map(RowCountState::Available)
+                        .unwrap_or(RowCountState::Unavailable);
                 }
             }
             CountAction::Exact => {
@@ -927,6 +935,55 @@ mod tests {
             .as_deref(),
             Some("of 1,234,567")
         );
+    }
+
+    #[test]
+    fn estimate_failure_keeps_the_last_known_count_and_stays_retryable() {
+        let mut host = HostState::default();
+        let first = host
+            .set_context(Some(context("tab", "events")), vec![])
+            .expect("first estimate");
+        let key = first.key.clone();
+        let estimate = CountValue {
+            value: 1_200,
+            is_exact: false,
+        };
+        assert!(host.complete_worker(first.completion(Ok(estimate))));
+
+        let retry = host.begin(
+            context("tab", "events"),
+            key.clone(),
+            vec![],
+            CountAction::Estimate,
+        );
+        assert!(host.complete(retry.token, &key, CountAction::Estimate, Err(CountFailure)));
+        assert_eq!(host.state(), RowCountState::Available(estimate));
+        assert!(host.state().offers_exact_count());
+
+        let retry = host.begin(
+            context("tab", "events"),
+            key.clone(),
+            vec![],
+            CountAction::Estimate,
+        );
+        let fresh = CountValue {
+            value: 1_400,
+            is_exact: false,
+        };
+        assert!(host.complete(retry.token, &key, CountAction::Estimate, Ok(fresh)));
+        assert_eq!(host.state(), RowCountState::Available(fresh));
+    }
+
+    #[test]
+    fn first_estimate_failure_reports_unavailable_without_inventing_a_count() {
+        let mut host = HostState::default();
+        let first = host
+            .set_context(Some(context("tab", "events")), vec![])
+            .expect("first estimate");
+        let key = first.key.clone();
+        assert!(host.complete(first.token, &key, CountAction::Estimate, Err(CountFailure)));
+        assert_eq!(host.state(), RowCountState::Unavailable);
+        assert_eq!(host.state().footer_text(), None);
     }
 
     #[test]

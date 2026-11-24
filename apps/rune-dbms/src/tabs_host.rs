@@ -171,6 +171,21 @@ pub(super) fn active_session_id(state: &State) -> String {
         .unwrap_or_else(|| "rune-main".into())
 }
 
+fn ui_key_for_tab(tab_id: &str, identity: &TabIdentity) -> Option<String> {
+    let (Some(profile), Some(database), Some(table)) = (
+        identity.profile_id.as_deref(),
+        identity.database.as_deref(),
+        identity.table.as_deref(),
+    ) else {
+        return None;
+    };
+    Some(format!(
+        "{}:{}",
+        tab_id,
+        super::grid_table_key(profile, database, table)
+    ))
+}
+
 pub(super) fn contextual_ui_key(
     state: &State,
     profile: &str,
@@ -529,6 +544,11 @@ pub(super) fn close(state: &mut State, id: &str) {
         .as_ref()
         .and_then(|tabs| tabs.tabs().get(index))
         .map(|tab| tab.id.clone());
+    let closed_ui_key = state
+        .tabs
+        .as_ref()
+        .and_then(|tabs| tabs.tabs().get(index))
+        .and_then(|tab| ui_key_for_tab(&tab.id, &tab.identity));
     if was_active && !cancelled_history {
         super::stash_active_browse_state(state);
         snapshot_active(state);
@@ -549,6 +569,9 @@ pub(super) fn close(state: &mut State, id: &str) {
         state.query_tab_runtime.remove(&closed_tab_id);
         state.browse_presentation.reset_tab(&closed_tab_id);
         state.browse_refresh.dispose_tab(&closed_tab_id);
+    }
+    if let Some(closed_ui_key) = closed_ui_key {
+        state.ui_sessions.remove(&closed_ui_key);
     }
     if was_active {
         restore_active(state, true);
@@ -913,6 +936,42 @@ mod tests {
             state.ui_sessions.get(&key).selected_row.as_deref(),
             Some("row-1")
         );
+    }
+
+    #[test]
+    fn closing_a_tab_drops_its_ui_session_without_touching_live_tabs() {
+        let mut state = workspace(startup_session::SavedSessionTab {
+            profile_id: "second-profile".into(),
+            database_name: Some("second-db".into()),
+            table_name: Some("second-table".into()),
+        });
+        let closed_key = contextual_ui_key(&state, "first-profile", "first-db", "first-table");
+        state.ui_sessions.save(
+            closed_key.clone(),
+            browse::BrowseState {
+                offset: 42,
+                ..Default::default()
+            },
+        );
+        let live_key = contextual_ui_key(&state, "second-profile", "second-db", "second-table");
+        state.ui_sessions.save(
+            live_key.clone(),
+            browse::BrowseState {
+                offset: 9,
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.ui_sessions.len(), 2);
+
+        select(&mut state, "rune-tab-2");
+        close(&mut state, "rune-tab-1");
+
+        assert_eq!(
+            state.ui_sessions.len(),
+            1,
+            "the closed tab must not keep a bounded-cache slot"
+        );
+        assert_eq!(state.ui_sessions.get(&live_key).offset, 9);
     }
 
     #[test]

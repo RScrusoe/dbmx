@@ -3,6 +3,7 @@ use super::*;
 use complete_table_export_host::{Actions, ExportContext, Format, Host, Token};
 use rune::{col, row, text, Cx, El, Tx};
 use rune_kit::{Button, ButtonVariant, Kit};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -10,6 +11,8 @@ use std::time::Duration;
 pub(super) struct UiState {
     pub open: bool,
     preflight: bool,
+    preflight_error: Option<String>,
+    last_format: Format,
     generation: u64,
     tab_id: Option<String>,
     owner_table: Option<String>,
@@ -103,6 +106,7 @@ fn close(state: &mut State) {
     state.complete_table_export.close();
     state.complete_table_export_ui.open = false;
     state.complete_table_export_ui.preflight = false;
+    state.complete_table_export_ui.preflight_error = None;
     state.complete_table_export_ui.generation =
         state.complete_table_export_ui.generation.wrapping_add(1);
 }
@@ -122,6 +126,14 @@ fn begin_preflight(state: &mut State, _tx: &mut Tx, format: Format) {
     begin_preflight_for_context(state, _tx, context, format);
 }
 
+/// Preflight could not start. Keep the modal open with an in-modal error and
+/// retry action instead of silently closing the flow or stranding a spinner.
+fn fail_preflight(state: &mut State, message: &str) {
+    state.complete_table_export_ui.preflight = false;
+    state.complete_table_export_ui.preflight_error = Some(message.to_owned());
+    state.status = format!("Unavailable: {message}");
+}
+
 fn begin_preflight_for_context(
     state: &mut State,
     tx: &mut Tx,
@@ -133,6 +145,8 @@ fn begin_preflight_for_context(
     let ui = &mut state.complete_table_export_ui;
     ui.generation = ui.generation.wrapping_add(1);
     ui.preflight = true;
+    ui.preflight_error = None;
+    ui.last_format = format;
     let generation = ui.generation;
     let tab_id = ui.tab_id.clone().expect("open export has a tab id");
     #[cfg(test)]
@@ -141,24 +155,30 @@ fn begin_preflight_for_context(
         return;
     }
     let Some(engine) = state.engine.clone() else {
-        state.status = "Unavailable: the database engine is not ready to export.".into();
-        close(state);
+        fail_preflight(
+            state,
+            "The database engine is not ready to export. Try again.",
+        );
         return;
     };
     let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
-        ui.preflight = false;
-        state.status = "Unavailable: the app is not ready to export.".into();
+        fail_preflight(state, "The app is not ready to export. Try again.");
         return;
     };
     std::thread::spawn(move || {
-        let estimate = engine
-            .table_overview(
-                context.profile_id.clone(),
-                context.database.clone(),
-                context.table.clone(),
-            )
-            .ok()
-            .and_then(|overview| overview.stats.estimated_rows);
+        let estimate = match catch_unwind(AssertUnwindSafe(|| {
+            engine
+                .table_overview(
+                    context.profile_id.clone(),
+                    context.database.clone(),
+                    context.table.clone(),
+                )
+                .ok()
+                .and_then(|overview| overview.stats.estimated_rows)
+        })) {
+            Ok(estimate) => estimate,
+            Err(_) => None,
+        };
         handle.update(move |state, tx| {
             apply_preflight_result(state, generation, tab_id, context, format, estimate, tx);
         });
@@ -181,6 +201,7 @@ fn apply_preflight_result(
     state.complete_table_export.set_context(Some(context));
     state.complete_table_export.set_format(format);
     state.complete_table_export_ui.preflight = false;
+    state.complete_table_export_ui.preflight_error = None;
     complete_table_export_host::request_save(state, tx);
 }
 
@@ -267,6 +288,7 @@ fn dismiss(state: &mut State) {
 fn restart(state: &mut State) {
     state.complete_table_export.close();
     state.complete_table_export_ui.preflight = false;
+    state.complete_table_export_ui.preflight_error = None;
     state.complete_table_export_ui.generation =
         state.complete_table_export_ui.generation.wrapping_add(1);
 }
@@ -281,7 +303,39 @@ fn modal_key(state: &mut State, event: &rune::KeyEvent, _tx: &mut Tx) -> bool {
 }
 
 pub(super) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
-    let content = if state.complete_table_export_ui.preflight {
+    let content = if let Some(error) = state.complete_table_export_ui.preflight_error.as_deref() {
+        let format = state.complete_table_export_ui.last_format;
+        col()
+            .key("complete-export-preflight-error-panel")
+            .w(420.0)
+            .gap(12.0)
+            .padding(18.0)
+            .radius(10.0)
+            .border(1.0, kit.c.border_muted)
+            .fill(kit.c.layer_01)
+            .shadow(18.0, 36.0, kit.c.scrim.alpha(0.45))
+            .child(
+                text("Export could not start")
+                    .font(kit.ty.ui_medium)
+                    .color(kit.c.text_base),
+            )
+            .child(
+                text(error.to_owned())
+                    .key("complete-export-preflight-error")
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap_anywhere()
+                    .color(kit.c.danger.fg),
+            )
+            .child(
+                Button::new("Try again")
+                    .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                        begin_preflight(state, tx, format)
+                    })
+                    .build(kit)
+                    .key("complete-export-preflight-retry"),
+            )
+    } else if state.complete_table_export_ui.preflight {
         col()
             .key("complete-table-export-preflight")
             .w(420.0)
@@ -330,7 +384,9 @@ pub(super) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         .modal(true, |state: &mut State| close(state))
         .on_key(modal_key)
     };
-    let panel = if state.complete_table_export_ui.preflight {
+    let panel = if state.complete_table_export_ui.preflight
+        || state.complete_table_export_ui.preflight_error.is_some()
+    {
         content.child(
             Button::new("Close")
                 .variant(ButtonVariant::Ghost)
@@ -409,19 +465,24 @@ impl Host for State {
             return;
         };
         std::thread::spawn(move || {
-            let result = complete_table_export_host::run_export_worker_with_outcome(
-                engine,
-                request.context,
-                request.format,
-                &path,
-                &request.cancelled,
-                &mut |rows| {
-                    let tab_id = tab_id.clone();
-                    handle.update(move |state, _| {
-                        apply_progress(state, &tab_id, token, rows);
-                    });
-                },
-            );
+            let result = match catch_unwind(AssertUnwindSafe(|| {
+                complete_table_export_host::run_export_worker_with_outcome(
+                    engine,
+                    request.context,
+                    request.format,
+                    &path,
+                    &request.cancelled,
+                    &mut |rows| {
+                        let tab_id = tab_id.clone();
+                        handle.update(move |state, _| {
+                            apply_progress(state, &tab_id, token, rows);
+                        });
+                    },
+                )
+            })) {
+                Ok(result) => result,
+                Err(_) => Err(complete_table_export::CompleteTableExportError::ReadFailed),
+            };
             handle.update(move |state, _| {
                 apply_finish_with_note(
                     state,
@@ -548,6 +609,86 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.complete_table_export_ui.open);
         assert_eq!(rt.state.complete_table_export.phase(), &Phase::Idle);
+    }
+
+    #[test]
+    fn missing_preflight_handle_keeps_the_modal_open_with_an_in_modal_retry() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let dir =
+            std::env::temp_dir().join(format!("mydbms-export-preflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        state.engine = Some(
+            my_dbms_ffi::ExplorerEngine::open(
+                dir.join("state.sqlite").to_string_lossy().into_owned(),
+            )
+            .expect("isolated test engine"),
+        );
+        open(&mut state);
+        let previous = ACTIVE_HANDLE.with(|h| h.lock().expect("handle lock").clone());
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = None);
+        begin_preflight(&mut state, &mut Tx::default(), Format::JsonLines);
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = previous);
+
+        assert!(state.complete_table_export_ui.open);
+        assert!(!state.complete_table_export_ui.preflight);
+        assert_eq!(
+            state.complete_table_export_ui.preflight_error.as_deref(),
+            Some("The app is not ready to export. Try again.")
+        );
+        assert_eq!(
+            state.complete_table_export_ui.last_format,
+            Format::JsonLines
+        );
+
+        let mut rt = Runtime::new(
+            state,
+            export_runtime_view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(1.0 / 60.0);
+        let keys: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.key)
+            .collect();
+        assert!(keys
+            .iter()
+            .any(|key| key == "complete-export-preflight-error"));
+        assert!(keys
+            .iter()
+            .any(|key| key == "complete-export-preflight-retry"));
+    }
+
+    #[test]
+    fn synthetic_worker_failure_settles_the_export_flow_with_a_retry() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state);
+        let tab = active_tab_id(&state).expect("export owner tab");
+        let token = state
+            .complete_table_export
+            .request()
+            .expect("destination token");
+        state.complete_table_export.begin_worker(token).unwrap();
+        apply_finish(
+            &mut state,
+            &tab,
+            token,
+            Err(complete_table_export::CompleteTableExportError::ReadFailed),
+        );
+        assert_eq!(state.complete_table_export.phase(), &Phase::Failed);
+        apply_progress(&mut state, &tab, token, 50);
+        assert_eq!(
+            state.complete_table_export.phase(),
+            &Phase::Failed,
+            "a late progress callback must not revive a settled worker"
+        );
+        restart(&mut state);
+        assert!(state.complete_table_export_ui.open);
+        assert_eq!(state.complete_table_export.phase(), &Phase::Idle);
     }
 
     #[test]

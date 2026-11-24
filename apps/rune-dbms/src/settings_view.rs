@@ -642,8 +642,8 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         })
-        .gap(12.0)
-        .padding(20.0)
+        .gap(10.0)
+        .padding(16.0)
         .fill(t.bg_base)
         .child(
             text("Settings")
@@ -717,6 +717,19 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
         )
         .child(
             row()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text("Theme")
+                        .font(kit.ty.small)
+                        .color(t.text_muted)
+                        .w(52.0),
+                )
+                .child(theme_segment)
+                .child(theme_apply),
+        )
+        .child(
+            row()
                 .gap(8.0)
                 .center_y()
                 .child(accent_input)
@@ -731,18 +744,11 @@ pub fn view<H: SettingsHost>(host: &H, _: &mut Cx<H>, kit: &Kit, layer: &mut Vec
         .child(accent_swatches)
         .child(accent_status)
         .child(
-            row()
-                .gap(10.0)
-                .center_y()
-                .child(
-                    text("Datetime display")
-                        .role("heading")
-                        .level(2)
-                        .font(TextStyle::new(15.0, 620.0))
-                        .color(t.text_base),
-                )
-                .child(theme_segment)
-                .child(theme_apply),
+            text("Datetime display")
+                .role("heading")
+                .level(2)
+                .font(TextStyle::new(15.0, 620.0))
+                .color(t.text_base),
         )
         .child(row().gap(10.0).center_y().child(timestamp))
         .child(

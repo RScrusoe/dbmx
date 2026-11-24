@@ -105,6 +105,9 @@ pub struct HostState {
     in_flight_effect: Option<Effect>,
     queued: VecDeque<Queued>,
     reviewed_sql: Option<(u64, String)>,
+    /// Transient feedback for an approved action that could not be performed,
+    /// e.g. a reviewed SQL payload changed before approval.
+    pub notice: Option<String>,
     pub last_poll_ms: Option<u64>,
     /// Query plan lab: a separate, bounded EXPLAIN projection that never
     /// touches the SQL console's controller, token, or cancellation path.
@@ -130,6 +133,7 @@ impl Default for HostState {
             in_flight_effect: None,
             queued: VecDeque::new(),
             reviewed_sql: None,
+            notice: None,
             last_poll_ms: None,
             plan_lab: PlanLabState::default(),
             application_logs: None,
@@ -156,6 +160,7 @@ impl HostState {
             .retain(|item| matches!(item.effect, Effect::Action(_)));
         self.confirmation = None;
         self.reviewed_sql = None;
+        self.notice = None;
         self.event_cursor = None;
         self.plan_lab.invalidate();
         self.model.set_visible(false);
@@ -274,6 +279,7 @@ impl HostState {
         self.push_queued(Effect::Poll, token)
     }
     fn begin_confirmation(&mut self, request: Confirmation) {
+        self.notice = None;
         if let Confirmation::CopySql { event_id } = request {
             self.reviewed_sql = self
                 .model
@@ -314,7 +320,16 @@ impl HostState {
                         // the Rune-thread Tx by the host adapter.
                         let token = self.token();
                         self.push_queued(Effect::CopySql { event_id, sql }, token);
+                    } else {
+                        self.notice = Some(
+                            "The event changed before the copy was confirmed; nothing was copied. Review it and try again."
+                                .into(),
+                        );
                     }
+                } else {
+                    self.notice = Some(
+                        "The reviewed event is no longer in the trace; nothing was copied.".into(),
+                    );
                 }
             }
         }
@@ -322,6 +337,7 @@ impl HostState {
     fn cancel(&mut self) {
         self.confirmation = None;
         self.reviewed_sql = None;
+        self.notice = None;
     }
     fn synchronize_filter(&mut self) {
         // The search editor accepts arbitrary text; the filter mirror stays
@@ -338,6 +354,17 @@ impl HostState {
             .take(CURSOR_ROW_LIMIT)
             .map(|event| event.id)
             .collect()
+    }
+    /// A filter can hide the selected/cursored event. Drop both identities so a
+    /// later copy or detail action can never target a row the user cannot see.
+    fn revalidate_selection(&mut self) {
+        let visible = self.visible_event_ids();
+        if self.model.selected.is_some_and(|id| !visible.contains(&id)) {
+            self.model.select(None);
+        }
+        if self.event_cursor.is_some_and(|id| !visible.contains(&id)) {
+            self.event_cursor = None;
+        }
     }
 }
 
@@ -453,6 +480,32 @@ pub fn view<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                     .center()
                     .child(dialog),
             );
+    }
+    if let Some(notice) = state.notice.as_deref() {
+        root = root.child(
+            rune::el()
+                .key("diagnostics-notice-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .padding(20.0)
+                .justify_end()
+                .child(
+                    rune::el()
+                        .key("diagnostics-copy-notice-card")
+                        .center()
+                        .padding(10.0)
+                        .radius(6.0)
+                        .fill(kit.c.layer_01)
+                        .border(1.0, kit.c.border_muted)
+                        .child(
+                            text(notice)
+                                .key("diagnostics-copy-notice")
+                                .font(kit.ty.small)
+                                .color(kit.c.warning.fg),
+                        ),
+                ),
+        );
     }
     root
 }
@@ -749,35 +802,42 @@ fn search_changed<H: Host>(h: &mut H, _tx: &mut Tx) {
     if !h.diagnostics().visible {
         return;
     }
-    h.diagnostics_mut().synchronize_filter();
+    let state = h.diagnostics_mut();
+    state.synchronize_filter();
+    state.revalidate_selection();
 }
 fn toggle_failures<H: Host>(h: &mut H) {
     if !h.diagnostics().visible {
         return;
     }
-    let m = &mut h.diagnostics_mut().model;
-    m.filter.failures_only = !m.filter.failures_only;
+    let state = h.diagnostics_mut();
+    state.model.filter.failures_only = !state.model.filter.failures_only;
+    state.revalidate_selection();
 }
 fn toggle_slow<H: Host>(h: &mut H) {
     if !h.diagnostics().visible {
         return;
     }
-    let m = &mut h.diagnostics_mut().model;
-    m.filter.slow_only = !m.filter.slow_only;
+    let state = h.diagnostics_mut();
+    state.model.filter.slow_only = !state.model.filter.slow_only;
+    state.revalidate_selection();
 }
 fn reset_filters<H: Host>(h: &mut H) {
     if !h.diagnostics().visible {
         return;
     }
-    let d = h.diagnostics_mut();
-    d.model.filter = diagnostics::Filter::default();
-    d.search = TextEdit::new("");
+    let state = h.diagnostics_mut();
+    state.model.filter = diagnostics::Filter::default();
+    state.search = TextEdit::new("");
+    state.revalidate_selection();
 }
 fn set_operation<H: Host>(h: &mut H, value: String) {
     if !h.diagnostics().visible {
         return;
     }
-    h.diagnostics_mut().model.filter.operation = (!value.is_empty()).then_some(value);
+    let state = h.diagnostics_mut();
+    state.model.filter.operation = (!value.is_empty()).then_some(value);
+    state.revalidate_selection();
 }
 fn arm_plan_lab<H: Host>(h: &mut H, analyze: bool) -> Option<(u64, QueryExecutionToken)> {
     if !h.diagnostics().visible || h.diagnostics().plan_lab.cancel_pending {
@@ -1352,6 +1412,96 @@ mod tests {
             "selection clamps at the oldest row"
         );
         assert_eq!(h.state.model.selected, Some(2));
+    }
+
+    #[test]
+    fn filter_changes_clear_a_now_hidden_selection_and_cursor() {
+        let mut h = key_host();
+        for id in 1..=4u64 {
+            let mut event = synthetic_event(id);
+            event.outcome = if id == 2 {
+                "Failure".into()
+            } else {
+                "Success".into()
+            };
+            h.state.model.events.push(event);
+        }
+        h.state.model.select(Some(1));
+        h.state.event_cursor = Some(1);
+
+        assert!(on_key(
+            &mut h,
+            &key_event(Key::Text("f".into()), true, true)
+        ));
+        assert!(h.state.model.filter.failures_only);
+        assert_eq!(
+            h.state.model.selected, None,
+            "a hidden event must not remain the copy target"
+        );
+        assert_eq!(h.state.event_cursor, None);
+        assert!(!on_key(&mut h, &key_event(Key::Command('c'), true, false)));
+        assert_eq!(h.state.confirmation, None);
+
+        // A selection that still matches the new filter is left alone.
+        toggle_failures::<KeyHost>(&mut h);
+        h.state.model.select(Some(2));
+        set_operation::<KeyHost>(&mut h, "query".into());
+        assert_eq!(h.state.model.selected, Some(2));
+    }
+
+    #[test]
+    fn copy_confirmation_mismatch_reports_why_nothing_was_copied() {
+        let mut h = HostState::default();
+        h.open();
+        h.model.events.push(synthetic_event(7));
+        h.model.select(Some(7));
+        h.begin_confirmation(Confirmation::CopySql { event_id: 7 });
+
+        // A poll mutates the reviewed payload before approval.
+        h.model.events[0].sql = "SELECT 2".into();
+        h.confirm();
+        assert_eq!(h.confirmation, None);
+        assert!(h.queued.is_empty(), "no clipboard work for a stale review");
+        assert!(
+            h.notice.as_deref().is_some_and(|n| n.contains("changed")),
+            "the user must see that the copy did not happen: {:?}",
+            h.notice
+        );
+
+        // A matching review re-enables the copy and clears the old feedback.
+        h.model.events[0].sql = "SELECT 1".into();
+        h.begin_confirmation(Confirmation::CopySql { event_id: 7 });
+        assert_eq!(h.notice, None);
+        h.confirm();
+        assert_eq!(
+            h.take_effect().unwrap().1,
+            Effect::CopySql {
+                event_id: 7,
+                sql: "SELECT 1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn copy_notice_is_rendered_as_explicit_feedback() {
+        use rune::{Env, Runtime};
+        let mut state = HostState::default();
+        state.open();
+        state.notice = Some("Nothing was copied".into());
+        let mut rt = Runtime::new(
+            RuntimeHost {
+                state,
+                api: Arc::new(FakeApi::default()),
+            },
+            runtime_view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(1.0);
+        assert!(rt.elements().iter().any(|e| {
+            e.key.as_deref() == Some("diagnostics-copy-notice")
+                && e.text.as_deref() == Some("Nothing was copied")
+        }));
     }
 
     #[test]

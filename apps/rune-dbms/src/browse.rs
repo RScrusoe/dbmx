@@ -103,6 +103,15 @@ impl UiSessions {
         }
     }
 
+    /// Drop one tab's retained state so closing tabs cannot evict a live tab's
+    /// entry from the bounded LRU.
+    pub fn remove(&mut self, key: &str) {
+        if let Some(index) = self.order.iter().position(|item| item == key) {
+            self.order.remove(index);
+        }
+        self.items.remove(key);
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.items.len()

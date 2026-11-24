@@ -2394,6 +2394,20 @@ fn apply_filter_draft(s: &mut State) {
     use filter_editor_view::FilterEditorHost;
 
     let columns = s.filter_columns();
+    // An applied filter whose value was cleared means "remove this filter",
+    // not "apply a filter with no value". A brand-new empty row still reports
+    // the validation error, so Cmd+R cannot silently accept an unfinished row.
+    let every_enabled_value_cleared = !s.browse.filters.is_empty()
+        && s.filter_editor
+            .rows
+            .iter()
+            .filter(|row| row.enabled)
+            .all(|row| row.operator.requires_value() && row.displayed_value().trim().is_empty());
+    if every_enabled_value_cleared {
+        s.filter_editor.mark_applied(Vec::new());
+        s.filter_editor_effect(FilterEditorEffect::Apply(Vec::new()));
+        return;
+    }
     let prepared = s
         .filter_editor
         .prepare(&columns, |col, val| s.convert_filter_value(col, val));
@@ -2957,7 +2971,9 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                 next_primary_key,
             )) => {
                 navigation_host::page_installed(s, &tab_id, &profile, &database, &table);
-                reset_row_detail_state(s);
+                if !is_auto_refresh {
+                    reset_row_detail_state(s);
+                }
                 let same_table = s.grid_key.as_deref() == Some(key.as_str());
                 install_grid_page(&mut s.grid, &key, same_table, prepared, has_primary_key);
                 let to_sort_dir = |direction: &TableSortDirection| match direction {
@@ -3071,7 +3087,13 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                 if is_connection_failure(&e) {
                     s.set_connection_status(ConnectionStatus::Failed);
                 }
-                s.status = "Browse failed".into();
+                s.status = if is_auto_refresh {
+                    s.retained_page_status
+                        .clone()
+                        .unwrap_or_else(|| "Refresh failed; showing last loaded page".into())
+                } else {
+                    "Browse failed".into()
+                };
                 if s.has_page {
                     s.retained_data_error = Some(e.clone());
                 }
@@ -3606,6 +3628,9 @@ fn any_overlay_open(s: &State) -> bool {
 fn route_inspector_arrows(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     use escape_routing::arrow_key_owner;
 
+    if s.route != Route::Browse {
+        return false;
+    }
     if event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.logo {
         return false;
     }
@@ -3706,19 +3731,19 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         navigation_host::step_table_history(s, forward);
         return true;
     }
-    if event.is_command('t') && !modal_open {
+    if event.is_command('t') && !event.mods.shift && !modal_open {
         s.auto_refresh_pending = None;
         tabs_host::add(s);
         overview::invalidate_overview(s);
         return true;
     }
-    if event.is_command('d') && !modal_open {
+    if event.is_command('d') && !event.mods.shift && !modal_open {
         s.auto_refresh_pending = None;
         tabs_host::duplicate(s);
         overview::invalidate_overview(s);
         return true;
     }
-    if event.is_command('w') && !modal_open {
+    if event.is_command('w') && !event.mods.shift && !modal_open {
         s.auto_refresh_pending = None;
         let id = s
             .tabs
@@ -3731,6 +3756,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     }
     let typing_in_text_input = text_input_owns_focus(s, tx);
     if event.is_command('r')
+        && !event.mods.shift
         && s.route == Route::Browse
         && s.table.is_some()
         && !modal_open
@@ -3748,7 +3774,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         run_current_statement_globally(s);
         return true;
     }
-    if event.is_command('f') && !typing_in_text_input && !modal_open {
+    if event.is_command('f') && !event.mods.shift && !typing_in_text_input && !modal_open {
         match s.route {
             Route::Browse => {
                 s.grid_find_visible = true;
@@ -3785,14 +3811,14 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if exact_count_chord(event)
         && s.route == Route::Browse
         && !modal_open
-        && !typing_in_text_input
+        && (!typing_in_text_input || filter_editor_focused(s))
         && s.table.is_some()
     {
         status_bar::Host::request_exact_count(s, tx);
         return true;
     }
     for index in 1..=8usize {
-        if event.is_command(char::from(b'0' + index as u8)) && !modal_open {
+        if event.is_command(char::from(b'0' + index as u8)) && !event.mods.shift && !modal_open {
             if let Some(id) = s
                 .tabs
                 .as_ref()
@@ -3821,6 +3847,7 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if event.is_command('c')
+        && !event.mods.shift
         && ((s.route == Route::Browse && s.has_page)
             || (s.route == Route::Sql && s.query_grid.row_count() > 0))
         && s.profile_editor.is_none()
@@ -3845,7 +3872,7 @@ fn escape_state(state: &State, focused: Option<&str>) -> escape_routing::State {
         profile_editor_presented: state.profile_editor.is_some(),
         database_chooser_presented: state.database_select_open,
         command_palette_presented: state.palette_open,
-        cell_inspector_presented: false,
+        cell_inspector_presented: state.query_inspector.is_some(),
         sql_completion_presented: state.route == Route::Sql
             && query::query_completion::completion_visible(state),
         grid_find_presented: state.grid_find_visible
@@ -3904,9 +3931,12 @@ fn route_escape(state: &mut State, focused: Option<&str>) -> bool {
             command_palette_view::CommandPaletteHost::palette_dismiss(state);
             true
         }
-        // Cell value editing is mounted with Rune's native modal handler, so
-        // it never reaches this app-level path while that modal owns Escape.
-        Action::DismissCellInspector => false,
+        // The SQL results row inspector is an app-owned layer reached through
+        // this routing slot; cell value editing itself stays with Rune's modal.
+        Action::DismissCellInspector => {
+            query::query_view::close_query_inspector(state);
+            true
+        }
         Action::DismissSqlCompletion => {
             query::query_completion::dismiss_completion(state);
             true
@@ -3981,8 +4011,11 @@ fn stop_page_load(s: &mut State) {
         s.status = "Stopped waiting · request may finish in the engine".into();
         s.table_load_started_at = None;
         s.table_load_elapsed_secs = 0;
-        // The abandoned request will never post its completion, so release the
-        // auto-refresh ticket it owns or every later tick stays InFlight.
+        // The abandoned request will never post its completion, so release both
+        // the auto-refresh ticket it owns and the pending flag it carries;
+        // otherwise every later tick stays InFlight and a stale completion
+        // could still claim an auto-refresh failure.
+        s.auto_refresh_pending = None;
         s.browse_refresh.complete_current();
         s.row_count.cancel_exact();
         if let (Some(profile), Some(database), Some(table)) =
@@ -9940,6 +9973,161 @@ mod tests {
     }
 
     #[test]
+    fn auto_refresh_failure_keeps_the_retained_page_status() {
+        let app = App::new(AppSpec::new("test", (100.0, 100.0), State::default, view));
+        let handle = app.handle();
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.status = "Fixture · synthetic rows only".into();
+        state.retained_page_status = Some("Fixture · synthetic rows only".into());
+        state.page_generation = 11;
+        state.auto_refresh_pending = Some(11);
+        let tab_id = tabs_host::active_tab_id(&state);
+        let session_id = tabs_host::active_session_id(&state);
+        let key = grid_table_key("fixture-profile", "fixture_database", "fixture_events");
+        let presentation_key = tabs_host::contextual_ui_key(
+            &state,
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+        );
+        let displayed_request = TableBrowseInput {
+            offset: 0,
+            page_size: BrowsePageSize::TwentyFive,
+            filters: Vec::new(),
+            sort: None,
+            default_sort: None,
+        };
+        complete_table_page(
+            &mut state,
+            PageCompletion {
+                profile: "fixture-profile".into(),
+                database: "fixture_database".into(),
+                table: "fixture_events".into(),
+                tab_id: tab_id.clone(),
+                session_id: session_id.clone(),
+                generation: 11,
+                key: key.clone(),
+                presentation_key: presentation_key.clone(),
+                displayed_request: displayed_request.clone(),
+                result: Err("auto refresh failed".into()),
+                timestamp_handle: handle.clone(),
+                refresh_status: None,
+            },
+        );
+        assert_ne!(state.status, "Browse failed");
+        assert_eq!(state.status, "Fixture · synthetic rows only");
+        assert_eq!(
+            state.retained_data_error.as_deref(),
+            Some("auto refresh failed")
+        );
+        assert_eq!(state.toasts.records[0].title, "Refresh failed");
+
+        state.retained_page_status = None;
+        state.page_generation = 12;
+        state.auto_refresh_pending = Some(12);
+        complete_table_page(
+            &mut state,
+            PageCompletion {
+                profile: "fixture-profile".into(),
+                database: "fixture_database".into(),
+                table: "fixture_events".into(),
+                tab_id,
+                session_id,
+                generation: 12,
+                key,
+                presentation_key,
+                displayed_request,
+                result: Err("auto refresh failed again".into()),
+                timestamp_handle: handle,
+                refresh_status: None,
+            },
+        );
+        assert_ne!(state.status, "Browse failed");
+        assert_eq!(state.status, "Refresh failed; showing last loaded page");
+    }
+
+    #[test]
+    fn auto_refresh_page_completion_keeps_the_inspector_open() {
+        let app = App::new(AppSpec::new("test", (100.0, 100.0), State::default, view));
+        let handle = app.handle();
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.inspector = grid::inspector::inspect_row(&state.grid, 0);
+        state.inspector_filter = TextEdit::new("payload");
+        state.page_generation = 2;
+        state.auto_refresh_pending = Some(2);
+        let tab_id = tabs_host::active_tab_id(&state);
+        let session_id = tabs_host::active_session_id(&state);
+        let key = grid_table_key("fixture-profile", "fixture_database", "fixture_events");
+        let presentation_key = tabs_host::contextual_ui_key(
+            &state,
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+        );
+        let displayed_request = TableBrowseInput {
+            offset: 0,
+            page_size: BrowsePageSize::TwentyFive,
+            filters: Vec::new(),
+            sort: None,
+            default_sort: None,
+        };
+        let refreshed = grid::prepare_page(
+            "browse:auto-refresh",
+            &no_primary_key_page("refreshed"),
+            None,
+        )
+        .unwrap();
+        complete_table_page(
+            &mut state,
+            PageCompletion {
+                profile: "fixture-profile".into(),
+                database: "fixture_database".into(),
+                table: "fixture_events".into(),
+                tab_id: tab_id.clone(),
+                session_id: session_id.clone(),
+                generation: 2,
+                key: key.clone(),
+                presentation_key: presentation_key.clone(),
+                displayed_request: displayed_request.clone(),
+                result: Ok((refreshed, false, false, 1, 0, None, None)),
+                timestamp_handle: handle.clone(),
+                refresh_status: None,
+            },
+        );
+        assert!(
+            state.inspector.is_some(),
+            "an auto-refresh must not close the inspector mid arrow-walk"
+        );
+        assert_eq!(state.inspector_filter.text, "payload");
+
+        let explicit =
+            grid::prepare_page("browse:explicit", &no_primary_key_page("explicit"), None).unwrap();
+        state.page_generation = 3;
+        state.auto_refresh_pending = None;
+        complete_table_page(
+            &mut state,
+            PageCompletion {
+                profile: "fixture-profile".into(),
+                database: "fixture_database".into(),
+                table: "fixture_events".into(),
+                tab_id,
+                session_id,
+                generation: 3,
+                key,
+                presentation_key,
+                displayed_request,
+                result: Ok((explicit, false, false, 1, 0, None, None)),
+                timestamp_handle: handle,
+                refresh_status: None,
+            },
+        );
+        assert!(state.inspector.is_none());
+        assert!(state.inspector_filter.text.is_empty());
+    }
+
+    #[test]
     fn complete_table_page_clears_stale_inspector_and_column_filter() {
         let app = App::new(AppSpec::new("test", (100.0, 100.0), State::default, view));
         let handle = app.handle();
@@ -10380,6 +10568,20 @@ mod tests {
             &mut state,
             armed_at + Duration::from_secs(10)
         ));
+    }
+
+    #[test]
+    fn stop_releases_the_pending_auto_refresh_flag() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.loading = true;
+        state.auto_refresh_pending = Some(state.page_generation);
+        assert!(state.auto_refresh_pending.is_some());
+
+        stop_page_load(&mut state);
+
+        assert_eq!(state.auto_refresh_pending, None);
+        assert!(!state.loading);
     }
 
     #[test]
@@ -11241,6 +11443,47 @@ mod tests {
     }
 
     #[test]
+    fn mounted_command_r_clears_an_applied_filter_when_its_value_is_emptied() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("command-r-clear-filter"));
+        state.filter_editor.restore(
+            &state.grid.column_metadata(),
+            &[],
+            &[filter_editor::FilterRowDraft {
+                enabled: true,
+                column: "event".into(),
+                operator: filter_editor::FilterOperator::Equal,
+                value: "invoice.created".into(),
+                second_value: String::new(),
+            }],
+        );
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+
+        command(&mut runtime, 'r');
+        assert_eq!(runtime.state.browse.filters.len(), 1);
+
+        // The mounted value field was cleared: the draft is empty even though
+        // the row itself is still enabled.
+        runtime.state.filter_editor.rows[0]
+            .value_edit
+            .replace_text(String::new());
+        runtime.state.filter_editor.rows[0].value_draft = Some(String::new());
+        runtime.state.filter_editor.rows[0].enabled = true;
+        let before_clear = runtime.state.page_generation;
+
+        command(&mut runtime, 'r');
+
+        assert!(runtime.state.browse.filters.is_empty());
+        assert!(runtime.state.filter_editor.applied.is_empty());
+        assert!(runtime.state.filter_editor.validation.is_none());
+        assert!(runtime.state.page_generation > before_clear);
+        assert_eq!(runtime.state.browse.offset, 0);
+    }
+
+    #[test]
     fn mounted_command_r_from_grid_find_still_applies_the_filter_draft() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
@@ -11726,6 +11969,130 @@ mod tests {
         state.palette_open = false;
         state.grid_find_text.focused = true;
         assert!(!copy_shortcut(&mut state, &event, &mut tx));
+    }
+
+    #[test]
+    fn shortcut_shift_command_e_applies_while_typing_a_filter_value() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("command-shift-e-filter-focus"));
+        state.filter_editor.restore(
+            &state.grid.column_metadata(),
+            &[],
+            &[filter_editor::FilterRowDraft {
+                enabled: true,
+                column: "event".into(),
+                operator: filter_editor::FilterOperator::Equal,
+                value: "invoice.created".into(),
+                second_value: String::new(),
+            }],
+        );
+        state.filter_editor.rows[0].value_edit.focused = true;
+        let context = row_count_host::CountContext {
+            profile_id: "fixture-profile".into(),
+            database: "fixture_database".into(),
+            table: "fixture_events".into(),
+            session_id: tabs_host::active_session_id(&state),
+        };
+        let estimate = state
+            .row_count
+            .set_context(Some(context), vec![])
+            .expect("first context starts an estimate");
+        assert!(state.row_count.complete_worker(estimate.completion(Ok(
+            row_count_host::CountValue {
+                value: 1_234,
+                is_exact: false,
+            }
+        ))));
+        let stale = state
+            .row_count
+            .exact_request()
+            .expect("an estimate offers an exact count");
+        assert!(state
+            .row_count
+            .complete_worker(stale.completion(Err(row_count_host::CountFailure))));
+        let sink = App::new(AppSpec::new("test", (100.0, 100.0), State::default, view));
+        ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = Some(sink.handle()));
+
+        let event = rune::KeyEvent {
+            key: rune::Key::Command('e'),
+            mods: rune::Mods {
+                cmd: true,
+                shift: true,
+                ..Default::default()
+            },
+        };
+        let mut tx = Tx::default();
+        assert!(copy_shortcut(&mut state, &event, &mut tx));
+        assert!(
+            state.row_count.is_resolving_exact_count(),
+            "Cmd+Shift+E must dispatch while a filter value owns focus"
+        );
+        ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = None);
+        drop(sink);
+    }
+
+    #[test]
+    fn shortcut_shift_modifier_does_not_trigger_plain_command_chords() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("shift-chord-guard"));
+        let mut tx = Tx::default();
+        let shifted = |key: char| rune::KeyEvent {
+            key: rune::Key::Command(key),
+            mods: rune::Mods {
+                cmd: true,
+                shift: true,
+                ..Default::default()
+            },
+        };
+        let plain = |key: char| rune::KeyEvent {
+            key: rune::Key::Command(key),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        };
+
+        let before = state.page_generation;
+        assert!(!copy_shortcut(&mut state, &shifted('r'), &mut tx));
+        assert_eq!(state.page_generation, before);
+        assert!(state.filter_editor.validation.is_none());
+        assert!(copy_shortcut(&mut state, &plain('r'), &mut tx));
+        assert!(state.page_generation > before);
+
+        let count_before = state.tabs.as_ref().unwrap().tabs().len();
+        let active_before = tabs_host::active_tab_id(&state);
+        assert!(!copy_shortcut(&mut state, &shifted('t'), &mut tx));
+        assert!(!copy_shortcut(&mut state, &shifted('w'), &mut tx));
+        assert_eq!(state.tabs.as_ref().unwrap().tabs().len(), count_before);
+        assert!(!copy_shortcut(&mut state, &shifted('1'), &mut tx));
+        assert_eq!(tabs_host::active_tab_id(&state), active_before);
+
+        assert!(!copy_shortcut(&mut state, &shifted('f'), &mut tx));
+        assert!(!state.grid_find_visible);
+        assert!(copy_shortcut(&mut state, &plain('f'), &mut tx));
+        assert!(state.grid_find_visible);
+    }
+
+    #[test]
+    fn inspector_arrows_ignore_a_stale_browse_inspector_on_other_routes() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.inspector = grid::inspector::inspect_row(&state.grid, 0);
+        assert_eq!(state.inspector.as_ref().unwrap().row_index, 0);
+        state.route = Route::Sql;
+        let down = rune::KeyEvent {
+            key: rune::Key::Down,
+            mods: Default::default(),
+        };
+        let mut tx = Tx::default();
+        assert!(!route_inspector_arrows(&mut state, &down, &mut tx));
+        assert_eq!(state.inspector.as_ref().unwrap().row_index, 0);
+
+        state.route = Route::Browse;
+        assert!(route_inspector_arrows(&mut state, &down, &mut tx));
+        assert_eq!(state.inspector.as_ref().unwrap().row_index, 1);
     }
 
     #[test]
@@ -16058,6 +16425,23 @@ mod escape_routing_runtime_tests {
 
         assert!(!runtime.state.scratchpad_open);
         assert!(runtime.state.inspector.is_some());
+    }
+
+    #[test]
+    fn mounted_escape_closes_the_sql_results_inspector() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let mut runtime = mounted(state);
+        runtime.update(|state, _| {
+            query::query_view::inspect_query_row::<State>(state, 0, &mut Tx::default());
+        });
+        runtime.frame(0.1);
+        assert!(runtime.state.query_inspector.is_some());
+
+        press_escape(&mut runtime);
+
+        assert!(runtime.state.query_inspector.is_none());
+        assert!(runtime.state.query_inspector_filter.text.is_empty());
     }
 
     #[test]

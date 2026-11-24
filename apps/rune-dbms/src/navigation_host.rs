@@ -140,6 +140,36 @@ pub(super) fn page_installed(
     }
 }
 
+/// A scratchpad return waits for one exact page generation. When that page
+/// fails, the intent can never be satisfied, so settle it with a terminal
+/// status instead of leaving the footer on "Returning to captured row…".
+fn settle_failed_scratchpad_return(
+    state: &mut State,
+    tab_id: &str,
+    profile: &str,
+    database: &str,
+    table: &str,
+) {
+    let Some(pending) = state.pending_scratchpad_return.as_ref() else {
+        return;
+    };
+    let matches_failed_page = pending.tab == tab_id
+        && pending.session == tabs_host::active_session_id(state)
+        && pending.generation == state.page_generation
+        && pending.entry.provenance.profile_id == profile
+        && pending.entry.provenance.database_name == database
+        && pending.entry.table_name == table;
+    if !matches_failed_page {
+        return;
+    }
+    state.status = if pending.entry.provenance.primary_key_values.is_empty() {
+        "This capture has no primary key; row navigation is unavailable.".into()
+    } else {
+        "Unavailable: the captured table page could not be loaded.".into()
+    };
+    state.pending_scratchpad_return = None;
+}
+
 /// A failed current jump rolls back its stack movement and selected context.
 /// The failed page callback is already fenced by tab, session, and generation.
 pub(super) fn page_failed(
@@ -149,6 +179,7 @@ pub(super) fn page_failed(
     database: &str,
     table: &str,
 ) {
+    settle_failed_scratchpad_return(state, tab_id, profile, database, table);
     let matches_pending = state
         .pending_history_navigation
         .as_ref()
@@ -2331,6 +2362,57 @@ mod tests {
         assert_eq!(runtime.state.table.as_deref(), Some("fixture_events"));
         assert!(runtime.state.status.contains("`id` = '3'"));
         assert!(runtime.state.pending_scratchpad_return.is_none());
+    }
+
+    #[test]
+    fn failed_page_settles_only_the_matching_scratchpad_return_intent() {
+        let mut state = State::default();
+        super::super::fixture_null_scratchpad_scene(&mut state);
+        tabs_host::initialize(&mut state, None);
+        let entry = ScratchpadEntry::capture(
+            "fixture_events",
+            "note",
+            None,
+            "fixture-profile",
+            "fixture_database",
+            &[(0, "id".into())],
+            &[Some("3".into())],
+        );
+        state.has_page = false;
+        ScratchpadHost::scratchpad_navigate(&mut state, entry);
+        let pending = state
+            .pending_scratchpad_return
+            .clone()
+            .expect("navigate armed a return intent");
+        assert_eq!(state.status, "Returning to captured row…");
+
+        let generation = state.page_generation;
+        state.page_generation = generation.wrapping_add(1);
+        page_failed(
+            &mut state,
+            &pending.tab,
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+        );
+        assert!(
+            state.pending_scratchpad_return.is_some(),
+            "a later generation must not settle this intent"
+        );
+
+        state.page_generation = generation;
+        page_failed(
+            &mut state,
+            &pending.tab,
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+        );
+        assert!(state.pending_scratchpad_return.is_none());
+        assert_eq!(
+            state.status,
+            "Unavailable: the captured table page could not be loaded."
+        );
     }
 
     #[test]

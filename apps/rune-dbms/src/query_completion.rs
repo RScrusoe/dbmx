@@ -164,6 +164,9 @@ pub fn poll<H: CompletionHost>(host: &mut H, now: f64, tx: &mut Tx) -> bool {
         }
     }
     let snapshot = host.completion_snapshot();
+    if host.completion_state().manual_pending && snapshot.is_none() {
+        host.query_model_mut().message = "Connect to a database to use SQL completion".into();
+    }
     host.completion_state_mut().source_revision = revision;
     let mut dispatch = None;
     {
@@ -574,6 +577,34 @@ mod tests {
         host.model.editor = TextEdit::new("SELECT u");
         poll(&mut host, 0.1, &mut Tx::default());
         assert_eq!(host.snapshot_calls.get(), 2);
+    }
+
+    #[test]
+    fn manual_completion_without_a_database_reports_why_it_was_dismissed() {
+        let mut host = FakeHost::default();
+        assert!(handle_key(
+            &mut host,
+            &KeyEvent {
+                key: Key::Text(" ".into()),
+                mods: rune::Mods {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            },
+            &mut Tx::default(),
+        ));
+        assert!(host.model.completion.manual_pending);
+        host.snapshot = None;
+        host.model.message = "previous message".into();
+
+        poll(&mut host, 0.0, &mut Tx::default());
+
+        assert_eq!(
+            host.model.message,
+            "Connect to a database to use SQL completion"
+        );
+        assert!(!host.model.completion.manual_pending);
+        assert!(!host.model.completion.visible);
     }
 
     #[test]

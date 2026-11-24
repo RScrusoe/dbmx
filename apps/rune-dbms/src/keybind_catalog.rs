@@ -217,9 +217,18 @@ pub static CATALOG: &[Keybind] = &[
     },
     Keybind {
         action: "Select tab 1 through 8",
-        chords: &[Chord::cmd("1")],
+        chords: &[
+            Chord::cmd("1"),
+            Chord::cmd("2"),
+            Chord::cmd("3"),
+            Chord::cmd("4"),
+            Chord::cmd("5"),
+            Chord::cmd("6"),
+            Chord::cmd("7"),
+            Chord::cmd("8"),
+        ],
         route: Route::Global,
-        detail: "Jump directly to a tab by position.",
+        detail: "Jump directly to one of the first eight tabs by position.",
         source: "main.rs",
         probe: "char::from(b'0' + index as u8)",
     },
@@ -243,7 +252,7 @@ pub static CATALOG: &[Keybind] = &[
         action: "Toggle diagnostics",
         chords: &[Chord::cmd_shift("d")],
         route: Route::Global,
-        detail: "Open the session query and performance trace.",
+        detail: "Open or close the session query and performance trace.",
         source: "main.rs",
         probe: "open_diagnostics(s);",
     },
@@ -545,12 +554,12 @@ pub static CATALOG: &[Keybind] = &[
         probe: "matches!(event.key, rune::Key::Escape)",
     },
     Keybind {
-        action: "Close cell inspector",
+        action: "Close cell editor",
         chords: &[Chord::plain("escape")],
         route: Route::Modals,
-        detail: "Dismiss the full-value cell editor without saving.",
-        source: "escape_routing.rs",
-        probe: "Action::DismissCellInspector",
+        detail: "Dismiss the full-value cell editor without saving (native Rune modal).",
+        source: "main.rs",
+        probe: ".modal(true, dismiss_cell_editor_modal)",
     },
     Keybind {
         action: "Insert newline in cell editor",
@@ -660,7 +669,7 @@ mod tests {
             "Cycle focused toasts",
             "Save snippet name",
             "Close comparison",
-            "Close cell inspector",
+            "Close cell editor",
         ] {
             assert!(actions.contains(&expected), "catalog missing {expected}");
         }
@@ -710,6 +719,22 @@ mod tests {
                 "{chord:?} is claimed by another action"
             );
         }
+    }
+
+    #[test]
+    fn all_eight_tab_positions_are_documented() {
+        let tabs = all()
+            .iter()
+            .find(|entry| entry.action == "Select tab 1 through 8")
+            .expect("tab selection must be in CATALOG");
+        for key in ["1", "2", "3", "4", "5", "6", "7", "8"] {
+            assert!(
+                tabs.chords.contains(&Chord::cmd(key)),
+                "Cmd+{key} must be documented: {:?}",
+                tabs.chords
+            );
+        }
+        assert_eq!(tabs.chords.len(), 8);
     }
 
     #[test]

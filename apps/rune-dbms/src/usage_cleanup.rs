@@ -21,8 +21,9 @@ impl UsageCleanupScheduler {
         }
     }
 
-    /// Returns `true` exactly once: when armed and idle, and either the launch
-    /// delay elapsed or the app just backgrounded.
+    /// Reports a due pass without consuming the once-guard. The caller must
+    /// dispatch immediately; only a real dispatch marks the pass as consumed.
+    /// A missing engine therefore leaves the pass armed for a later idle tick.
     pub(super) fn poll(&mut self, now: Duration, idle: bool, background: bool) -> bool {
         if self.did_run || !idle {
             return false;
@@ -31,11 +32,11 @@ impl UsageCleanupScheduler {
             return false;
         };
         let launch_due = now.saturating_sub(armed_at) >= LAUNCH_DELAY;
-        if !launch_due && !background {
-            return false;
-        }
+        launch_due || background
+    }
+
+    fn mark_dispatched(&mut self) {
         self.did_run = true;
-        true
     }
 
     pub(super) fn next_wake_after(&self, now: Duration) -> Option<Duration> {
@@ -56,10 +57,11 @@ pub(super) fn is_idle(state: &State) -> bool {
 }
 
 /// Runs the engine's retention pass off the UI thread and emits the single
-/// `usage_cleanup` log line. The engine also records its own structured log.
-pub(super) fn dispatch_cleanup(state: &State) {
+/// `usage_cleanup` log line. Returns `false` without consuming the once-guard
+/// when no engine can run the pass yet. The engine also records its own log.
+pub(super) fn dispatch_cleanup(state: &mut State) -> bool {
     let Some(engine) = state.engine.clone() else {
-        return;
+        return false;
     };
     std::thread::spawn(move || {
         if let Ok(record) = engine.cleanup_usage_events() {
@@ -69,6 +71,8 @@ pub(super) fn dispatch_cleanup(state: &State) {
             );
         }
     });
+    state.usage_cleanup.mark_dispatched();
+    true
 }
 
 /// Early trigger on app background. The once-only guard still applies.
@@ -79,7 +83,7 @@ pub(super) fn request_if_idle(state: &mut State) {
     let now = crate::browse_refresh_host::monotonic_now();
     state.usage_cleanup.arm(now);
     if state.usage_cleanup.poll(now, true, true) {
-        dispatch_cleanup(state);
+        let _ = dispatch_cleanup(state);
     }
 }
 
@@ -87,15 +91,57 @@ pub(super) fn request_if_idle(state: &mut State) {
 mod tests {
     use super::*;
 
+    /// Mirrors the real caller: a due pass is consumed only by a real dispatch.
+    fn dispatched_pass(
+        scheduler: &mut UsageCleanupScheduler,
+        now: Duration,
+        idle: bool,
+        background: bool,
+    ) -> bool {
+        let due = scheduler.poll(now, idle, background);
+        if due {
+            scheduler.mark_dispatched();
+        }
+        due
+    }
+
+    fn test_engine() -> std::sync::Arc<my_dbms_ffi::ExplorerEngine> {
+        let dir = std::env::temp_dir().join(format!("mydbms-usage-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        my_dbms_ffi::ExplorerEngine::open(dir.join("state.sqlite").to_string_lossy().into_owned())
+            .expect("isolated test engine")
+    }
+
     #[test]
     fn startup_usage_cleanup_fires_once_at_launch_deadline_when_idle() {
         let mut scheduler = UsageCleanupScheduler::default();
         let start = Duration::from_secs(100);
         scheduler.arm(start);
-        assert!(!scheduler.poll(start + LAUNCH_DELAY - Duration::from_secs(1), true, false));
-        assert!(scheduler.poll(start + LAUNCH_DELAY, true, false));
-        assert!(!scheduler.poll(start + LAUNCH_DELAY + Duration::from_secs(1), true, false));
-        assert!(!scheduler.poll(start + LAUNCH_DELAY, true, true));
+        assert!(!dispatched_pass(
+            &mut scheduler,
+            start + LAUNCH_DELAY - Duration::from_secs(1),
+            true,
+            false
+        ));
+        assert!(dispatched_pass(
+            &mut scheduler,
+            start + LAUNCH_DELAY,
+            true,
+            false
+        ));
+        assert!(!dispatched_pass(
+            &mut scheduler,
+            start + LAUNCH_DELAY + Duration::from_secs(1),
+            true,
+            false
+        ));
+        assert!(!dispatched_pass(
+            &mut scheduler,
+            start + LAUNCH_DELAY,
+            true,
+            true
+        ));
         assert_eq!(scheduler.next_wake_after(start + LAUNCH_DELAY), None);
     }
 
@@ -105,21 +151,41 @@ mod tests {
         let start = Duration::from_secs(10);
         scheduler.arm(start);
         assert!(
-            !scheduler.poll(start + Duration::from_secs(3), false, true),
+            !dispatched_pass(&mut scheduler, start + Duration::from_secs(3), false, true),
             "a busy app ignores the background trigger"
         );
-        assert!(scheduler.poll(start + Duration::from_secs(3), true, true));
-        assert!(!scheduler.poll(start + Duration::from_secs(40), true, false));
+        assert!(dispatched_pass(
+            &mut scheduler,
+            start + Duration::from_secs(3),
+            true,
+            true
+        ));
+        assert!(!dispatched_pass(
+            &mut scheduler,
+            start + Duration::from_secs(40),
+            true,
+            false
+        ));
     }
 
     #[test]
     fn startup_usage_cleanup_requires_arming_and_reports_remaining_delay() {
         let mut scheduler = UsageCleanupScheduler::default();
         let start = Duration::from_secs(50);
-        assert!(!scheduler.poll(start + Duration::from_secs(60), true, true));
+        assert!(!dispatched_pass(
+            &mut scheduler,
+            start + Duration::from_secs(60),
+            true,
+            true
+        ));
         assert_eq!(scheduler.next_wake_after(start), None);
         scheduler.arm(start);
-        assert!(!scheduler.poll(start + Duration::from_secs(10), true, false));
+        assert!(!dispatched_pass(
+            &mut scheduler,
+            start + Duration::from_secs(10),
+            true,
+            false
+        ));
         assert_eq!(
             scheduler.next_wake_after(start + Duration::from_secs(10)),
             Some(Duration::from_secs(20))
@@ -128,5 +194,33 @@ mod tests {
             scheduler.next_wake_after(start + LAUNCH_DELAY),
             Some(Duration::from_millis(500))
         );
+    }
+
+    #[test]
+    fn missing_engine_does_not_consume_the_once_per_launch_pass() {
+        let mut state = State::default();
+        let now = crate::browse_refresh_host::monotonic_now();
+        state.usage_cleanup.arm(now);
+        let due = now + LAUNCH_DELAY;
+        assert!(state.usage_cleanup.poll(due, true, false));
+        assert!(
+            !dispatch_cleanup(&mut state),
+            "no engine means no retention pass was dispatched"
+        );
+        assert!(!state.usage_cleanup.did_run);
+        assert!(
+            state.usage_cleanup.poll(due, true, false),
+            "the pass stays armed for a later idle tick"
+        );
+        assert_eq!(
+            state.usage_cleanup.next_wake_after(due),
+            Some(Duration::from_millis(500))
+        );
+
+        state.engine = Some(test_engine());
+        assert!(dispatch_cleanup(&mut state));
+        assert!(state.usage_cleanup.did_run);
+        assert!(!state.usage_cleanup.poll(due, true, false));
+        assert_eq!(state.usage_cleanup.next_wake_after(due), None);
     }
 }

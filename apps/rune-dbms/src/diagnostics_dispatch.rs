@@ -1,6 +1,7 @@
 //! Rune owner adapter for the mounted diagnostics host.
 use super::*;
 use diagnostics_host::Host as _;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Duration;
 
 impl diagnostics_host::Host for State {
@@ -87,47 +88,53 @@ impl diagnostics_host::Host for State {
         std::thread::spawn(move || {
             // `None` means the token cancelled the request; the engine's own
             // ANALYZE policy gate is re-checked here before any worker exists.
-            let outcome: Option<diagnostics::PlanLabOutcome> = (|| {
-                let sql = match engine.render_browse_sql(
-                    database.clone(),
-                    table.clone(),
-                    columns,
-                    request.input,
-                ) {
-                    Ok(sql) => sql,
-                    Err(_) => {
-                        return Some(Err(
-                            "The SQL for the current view could not be generated.".to_owned()
-                        ));
-                    }
-                };
-                if analyze && !my_dbms_ffi::query_is_read_only(&sql) {
-                    return Some(Err(
-                        "Explain analyze only runs for read-only statements.".to_owned()
-                    ));
-                }
-                let api = query::FfiQueryApi::new(&engine);
-                let explain_request = query::ExplainExecutionRequest {
-                    generation,
-                    profile_id: profile_id.clone(),
-                    database: database.clone(),
-                    sql: sql.clone(),
-                    analyze,
-                    token,
-                };
-                match query::execute_explain_request(&api, &explain_request) {
-                    Ok(Some(plan)) => Some(Ok(diagnostics::build_plan_lab_result(
-                        &plan,
-                        sql,
-                        analyze,
+            // A panic must still post a completion, or the plan-lab token and
+            // its busy flag stay latched for the rest of the session.
+            let outcome: Option<diagnostics::PlanLabOutcome> =
+                match catch_unwind(AssertUnwindSafe(|| {
+                    let sql = match engine.render_browse_sql(
                         database.clone(),
                         table.clone(),
-                        format!("{engine_kind:?}"),
-                    ))),
-                    Ok(None) => None,
-                    Err(error) => Some(Err(query::safe_error_message(error, engine_kind))),
-                }
-            })();
+                        columns,
+                        request.input,
+                    ) {
+                        Ok(sql) => sql,
+                        Err(_) => {
+                            return Some(Err(
+                                "The SQL for the current view could not be generated.".to_owned(),
+                            ));
+                        }
+                    };
+                    if analyze && !my_dbms_ffi::query_is_read_only(&sql) {
+                        return Some(Err(
+                            "Explain analyze only runs for read-only statements.".to_owned()
+                        ));
+                    }
+                    let api = query::FfiQueryApi::new(&engine);
+                    let explain_request = query::ExplainExecutionRequest {
+                        generation,
+                        profile_id: profile_id.clone(),
+                        database: database.clone(),
+                        sql: sql.clone(),
+                        analyze,
+                        token,
+                    };
+                    match query::execute_explain_request(&api, &explain_request) {
+                        Ok(Some(plan)) => Some(Ok(diagnostics::build_plan_lab_result(
+                            &plan,
+                            sql,
+                            analyze,
+                            database.clone(),
+                            table.clone(),
+                            format!("{engine_kind:?}"),
+                        ))),
+                        Ok(None) => None,
+                        Err(error) => Some(Err(query::safe_error_message(error, engine_kind))),
+                    }
+                })) {
+                    Ok(outcome) => outcome,
+                    Err(_) => Some(Err("The explain plan could not be completed.".to_owned())),
+                };
             handle.update(move |state, _| {
                 let session = state.diagnostics.session();
                 match outcome {
@@ -257,6 +264,38 @@ impl diagnostics::Api for AbsentApi {
     fn clear(&self) {}
 }
 
+/// A synthetic completion that releases the token and busy flag after a worker
+/// panic. Copy effects carry no recorder token in this dispatcher and stay
+/// settled by their own clipboard path.
+fn synthetic_work_result(effect: diagnostics_host::Effect) -> Option<diagnostics_host::WorkResult> {
+    match effect {
+        diagnostics_host::Effect::Poll => Some(diagnostics_host::WorkResult::Poll(
+            diagnostics::Api::snapshot(&AbsentApi, 0),
+        )),
+        diagnostics_host::Effect::Action(action) => Some(diagnostics_host::WorkResult::Action(
+            action,
+            diagnostics::WorkerResult::Done,
+        )),
+        _ => None,
+    }
+}
+
+/// Runs one recorder effect on a worker. A panic must not drop the completion
+/// trampoline: the token, in-flight effect, and model state need a terminal
+/// result even when the FFI layer unwinds.
+fn run_diagnostics_effect(
+    api: &dyn diagnostics::Api,
+    effect: diagnostics_host::Effect,
+) -> Option<diagnostics_host::WorkResult> {
+    let fallback = effect.clone();
+    match catch_unwind(AssertUnwindSafe(|| {
+        diagnostics_host::run_effect(api, effect)
+    })) {
+        Ok(result) => result,
+        Err(_) => synthetic_work_result(fallback),
+    }
+}
+
 /// Drain exactly one queued operation. All FFI calls run off the Rune thread.
 pub(super) fn drain(state: &mut State, tx: &mut Tx) {
     if let Some((token, effect)) = state.diagnostics.take_effect() {
@@ -281,10 +320,11 @@ pub(super) fn drain(state: &mut State, tx: &mut Tx) {
                 let handle = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|x| x.clone()));
                 let Some(handle) = handle else {
                     state.diagnostics.restore_effect(token, work);
+                    drain_application_logs(state);
                     return;
                 };
                 std::thread::spawn(move || {
-                    let result = diagnostics_host::run_effect(api.as_ref(), work);
+                    let result = run_diagnostics_effect(api.as_ref(), work);
                     handle.update(move |state, tx| {
                         if let Some(result) = result {
                             settle_work_result(state, token, result);
@@ -335,7 +375,12 @@ fn drain_application_logs(state: &mut State) {
         return;
     };
     std::thread::spawn(move || {
-        let result = diagnostics_view::application_logs_host::run_effect(service.as_ref(), effect);
+        let result = match catch_unwind(AssertUnwindSafe(|| {
+            diagnostics_view::application_logs_host::run_effect(service.as_ref(), effect)
+        })) {
+            Ok(result) => result,
+            Err(_) => Err("The application log operation failed unexpectedly.".to_owned()),
+        };
         handle.update(move |state, _tx| {
             if let Some(logs) = state.diagnostics.application_logs.as_mut() {
                 diagnostics_view::application_logs_host::complete(logs, token, result);
@@ -476,6 +521,119 @@ mod tests {
         let result = diagnostics_host::run_effect(&AbsentApi, effect).expect("worker result");
         state.engine = engine_available.then(|| test_engine("completion"));
         settle_work_result(state, token, result);
+    }
+
+    struct PanicApi;
+    impl diagnostics::Api for PanicApi {
+        fn set_enabled(&self, _: bool) {
+            panic!("simulated FFI worker panic")
+        }
+        fn snapshot(&self, _: u32) -> my_dbms_ffi::DiagnosticsSnapshotRecord {
+            panic!("simulated FFI worker panic")
+        }
+        fn clear(&self) {
+            panic!("simulated FFI worker panic")
+        }
+    }
+
+    #[test]
+    fn panicking_recorder_worker_posts_a_settling_completion() {
+        let action = diagnostics_host::HostAction::Pause;
+        let result = run_diagnostics_effect(&PanicApi, diagnostics_host::Effect::Action(action))
+            .expect("a panic must still produce a completion");
+        assert!(matches!(
+            result,
+            diagnostics_host::WorkResult::Action(actual, diagnostics::WorkerResult::Done)
+                if actual == action
+        ));
+        let poll = run_diagnostics_effect(&PanicApi, diagnostics_host::Effect::Poll)
+            .expect("a poll panic must still produce a completion");
+        assert!(matches!(poll, diagnostics_host::WorkResult::Poll(_)));
+    }
+
+    #[test]
+    fn panicking_recorder_worker_releases_its_in_flight_token() {
+        let mut state = State::default();
+        state.diagnostics.open();
+        state.diagnostics.model.start();
+        shortcut_pause_toggle(&mut state);
+        let (token, effect) = state
+            .diagnostics
+            .take_effect()
+            .expect("shortcut queued a recorder effect");
+        let result = run_diagnostics_effect(&PanicApi, effect).expect("synthetic completion");
+        settle_work_result(&mut state, token, result);
+
+        // The no-engine settlement stops capture, so re-arm Capturing to queue
+        // a second recorder effect; a latched token would make take_effect None.
+        state.diagnostics.confirmation = None;
+        state.diagnostics.model.start();
+        shortcut_pause_toggle(&mut state);
+        assert!(
+            state.diagnostics.take_effect().is_some(),
+            "the panicking worker's token must not stay latched in flight"
+        );
+    }
+
+    struct NoopLogService;
+    impl diagnostics_view::application_logs_host::SnapshotService for NoopLogService {
+        fn create(
+            &self,
+        ) -> Result<
+            std::path::PathBuf,
+            crate::diagnostics_view::application_logs::ApplicationLogError,
+        > {
+            Ok(std::path::PathBuf::new())
+        }
+        fn open(
+            &self,
+            _: &std::path::Path,
+            _: Option<&std::path::Path>,
+        ) -> Result<(), crate::diagnostics_view::application_logs::ApplicationLogError> {
+            Ok(())
+        }
+        fn reveal_folder(
+            &self,
+        ) -> Result<(), crate::diagnostics_view::application_logs::ApplicationLogError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn missing_recorder_handle_keeps_both_independent_effects_queued() {
+        let previous = ACTIVE_HANDLE.with(|h| h.lock().expect("handle lock").clone());
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = None);
+        let mut state = State::default();
+        state.diagnostics.open();
+        state.diagnostics.model.start();
+        state.diagnostics.application_logs = Some(
+            diagnostics_view::application_logs_host::HostState::new(Arc::new(NoopLogService)),
+        );
+        state
+            .diagnostics
+            .application_logs
+            .as_mut()
+            .expect("application logs host")
+            .request_reveal();
+        shortcut_pause_toggle(&mut state);
+
+        drain(&mut state, &mut Tx::default());
+
+        assert!(
+            state.diagnostics.take_effect().is_some(),
+            "the recorder effect must be restored, not dropped"
+        );
+        assert_eq!(
+            state
+                .diagnostics
+                .application_logs
+                .as_ref()
+                .expect("application logs host")
+                .status,
+            diagnostics_view::application_logs_host::Status::Preparing,
+            "the log drain must still run on the handle-missing path"
+        );
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = previous);
     }
 
     #[test]

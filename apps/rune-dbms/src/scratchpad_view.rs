@@ -8,6 +8,11 @@ use super::scratchpad::{InvestigationScratchpad, ScratchpadEntry, ScratchpadEntr
 use rune::{col, row, text, Cx, El, ScrollSpec, TextStyle, Tx};
 use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, Kit};
 
+/// The mounting host pins the panel 16pt from the window bottom. Keep the
+/// lower band of that pinned rect transparent so the browse toolbar and its
+/// status stay visible and clickable while the scratchpad is open.
+const FOOTER_CLEARANCE: f32 = 48.0;
+
 /// Small piece of UI state retained by the mounting host alongside its app state.
 #[derive(Default)]
 pub struct ScratchpadPanelState {
@@ -175,10 +180,9 @@ pub fn view<H: ScratchpadHost>(host: &H, _: &mut Cx<H>, kit: &Kit, _: &mut Vec<E
             .child(clear)
     };
 
-    let body = col()
-        .key("scratchpad-panel")
+    let card = col()
+        .key("scratchpad-card")
         .w_full()
-        .max_w(340.0)
         .padding(12.0)
         .fill(colors.bg_base)
         .radius(12.0)
@@ -187,9 +191,15 @@ pub fn view<H: ScratchpadHost>(host: &H, _: &mut Cx<H>, kit: &Kit, _: &mut Vec<E
         .child(header)
         .child(separator(colors.border_muted))
         .child(content)
-        .child(separator(colors.border_muted));
+        .child(separator(colors.border_muted))
+        .child(footer);
 
-    body.child(footer)
+    col()
+        .key("scratchpad-panel")
+        .w_full()
+        .max_w(340.0)
+        .pb(FOOTER_CLEARANCE)
+        .child(card)
 }
 
 fn entry_row<H: ScratchpadHost>(entry: &ScratchpadEntry, selected: bool, kit: &Kit) -> El {
@@ -338,6 +348,62 @@ fn el_spacer() -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::{Cx, Env, Runtime};
+
+    #[derive(Default)]
+    struct Host {
+        pad: InvestigationScratchpad,
+        ui: ScratchpadPanelState,
+    }
+
+    impl ScratchpadHost for Host {
+        fn scratchpad(&self) -> &InvestigationScratchpad {
+            &self.pad
+        }
+        fn scratchpad_panel_state(&self) -> &ScratchpadPanelState {
+            &self.ui
+        }
+        fn scratchpad_panel_state_mut(&mut self) -> &mut ScratchpadPanelState {
+            &mut self.ui
+        }
+        fn scratchpad_remove_entry(&mut self, id: ScratchpadEntryId) {
+            self.pad.remove(id);
+        }
+        fn scratchpad_clear_all(&mut self) {
+            self.pad.clear();
+        }
+        fn scratchpad_navigate(&mut self, _entry: ScratchpadEntry) {}
+        fn scratchpad_close(&mut self) {}
+    }
+
+    fn mounted(host: &Host, cx: &mut Cx<Host>) -> El {
+        let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+        view(host, cx, &kit, &mut Vec::new())
+    }
+
+    #[test]
+    fn floating_panel_leaves_the_browse_toolbar_uncovered() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut host = Host::default();
+            host.pad.add(entry(Some("invoice.sent")));
+            let mut runtime = Runtime::new(host, mounted, size, Env::new(true, 1.0));
+            runtime.frame(0.0);
+            let rect = |key: &str| {
+                runtime
+                    .elements()
+                    .into_iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key}"))
+                    .rect
+            };
+            let panel = rect("scratchpad-panel");
+            let card = rect("scratchpad-card");
+            assert!(
+                panel[1] + panel[3] - (card[1] + card[3]) >= FOOTER_CLEARANCE - 1.0,
+                "visible card must stop above the toolbar at {size:?}: panel={panel:?} card={card:?}"
+            );
+        }
+    }
 
     fn entry(value: Option<&str>) -> ScratchpadEntry {
         ScratchpadEntry::capture("events", "note", value, "profile", "tenant", &[], &[])

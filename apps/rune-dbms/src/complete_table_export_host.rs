@@ -10,7 +10,7 @@ use crate::complete_table_export::{
     FfiPageSource, LARGE_TABLE_WARNING_THRESHOLD,
 };
 use my_dbms_ffi::ExplorerEngine;
-use rune::{col, row, text, Cx, El, TextStyle, Tx};
+use rune::{col, el, row, text, Cx, El, TextStyle, Tx};
 use rune_kit::{Button, ButtonVariant, Kit};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -395,6 +395,15 @@ pub struct Actions<H: 'static> {
 pub fn section<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit, actions: Actions<H>) -> El {
     let state = host.complete_table_export();
     let title = host_complete_title(state);
+    let close = Button::new("Close").variant(ButtonVariant::Ghost);
+    let close = if let Some(f) = actions.close {
+        close
+            .on_press(f)
+            .build(kit)
+            .key("complete-table-export-close")
+    } else {
+        close.disabled(true).build(kit)
+    };
     let mut body = col()
         .w_full()
         .gap(10.0)
@@ -411,6 +420,7 @@ pub fn section<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit, actions: Actions<H>
         Phase::Idle => {
             if state.context.as_ref().is_some_and(ExportContext::valid) {
                 body = body.child(text("Save every row from this table.").color(kit.c.text_muted));
+                let mut formats = Vec::new();
                 for format in [Format::Csv, Format::Json, Format::JsonLines, Format::Sql] {
                     let button = Button::new(format!("Export {}…", format.label())).variant(
                         if format == Format::Csv {
@@ -419,7 +429,7 @@ pub fn section<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit, actions: Actions<H>
                             ButtonVariant::Neutral
                         },
                     );
-                    body = body.child(if let Some(f) = actions.export {
+                    formats.push(if let Some(f) = actions.export {
                         button
                             .on_press_tx(move |h: &mut H, tx: &mut Tx| f(h, tx, format))
                             .build(kit)
@@ -428,6 +438,14 @@ pub fn section<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit, actions: Actions<H>
                         button.disabled(true).build(kit)
                     });
                 }
+                for pair in formats.chunks(2) {
+                    let mut line = row().gap(8.0);
+                    for button in pair {
+                        line = line.child(button.clone());
+                    }
+                    body = body.child(line);
+                }
+                body = body.child(row().w_full().justify_end().child(close));
             } else {
                 body = body.child(text("Select a table to export.").color(kit.c.text_muted));
             }
@@ -449,6 +467,7 @@ pub fn section<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit, actions: Actions<H>
             let cancel = Button::new("Cancel").variant(ButtonVariant::Neutral);
             body = body.child(
                 row()
+                    .w_full()
                     .gap(8.0)
                     .child(if let Some(f) = actions.confirm {
                         confirm
@@ -462,11 +481,15 @@ pub fn section<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit, actions: Actions<H>
                         cancel.on_press(f).build(kit).key("complete-export-dismiss")
                     } else {
                         cancel.disabled(true).build(kit)
-                    }),
+                    })
+                    .child(el().grow(1.0))
+                    .child(close),
             );
         }
         Phase::ChoosingDestination => {
-            body = body.child(text("Choose where to save the export.").color(kit.c.text_muted))
+            body = body
+                .child(text("Choose where to save the export.").color(kit.c.text_muted))
+                .child(row().w_full().justify_end().child(close))
         }
         Phase::Running { rows } => {
             body = body.child(
@@ -488,11 +511,18 @@ pub fn section<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit, actions: Actions<H>
                     ),
             );
             let cancel = Button::new("Cancel export").variant(ButtonVariant::Neutral);
-            body = body.child(if let Some(f) = actions.cancel {
-                cancel.on_press(f).build(kit).key("complete-export-cancel")
-            } else {
-                cancel.disabled(true).build(kit)
-            });
+            body = body.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(if let Some(f) = actions.cancel {
+                        cancel.on_press(f).build(kit).key("complete-export-cancel")
+                    } else {
+                        cancel.disabled(true).build(kit)
+                    })
+                    .child(el().grow(1.0))
+                    .child(close),
+            );
         }
         Phase::Complete { rows } => {
             let filename = destination_filename(state).unwrap_or("export file");
@@ -506,11 +536,18 @@ pub fn section<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit, actions: Actions<H>
             }
             body = body.child(text(message).color(kit.c.success.fg));
             let again = Button::new("Export another").variant(ButtonVariant::Neutral);
-            body = body.child(if let Some(f) = actions.restart {
-                again.on_press(f).build(kit).key("complete-export-again")
-            } else {
-                again.disabled(true).build(kit)
-            });
+            body = body.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(if let Some(f) = actions.restart {
+                        again.on_press(f).build(kit).key("complete-export-again")
+                    } else {
+                        again.disabled(true).build(kit)
+                    })
+                    .child(el().grow(1.0))
+                    .child(close),
+            );
         }
         Phase::Failed => {
             body = body.child(
@@ -527,22 +564,20 @@ pub fn section<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit, actions: Actions<H>
                     .color(kit.c.danger.fg),
             );
             let retry = Button::new("Try again").variant(ButtonVariant::Neutral);
-            body = body.child(if let Some(f) = actions.restart {
-                retry.on_press(f).build(kit).key("complete-export-retry")
-            } else {
-                retry.disabled(true).build(kit)
-            });
+            body = body.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(if let Some(f) = actions.restart {
+                        retry.on_press(f).build(kit).key("complete-export-retry")
+                    } else {
+                        retry.disabled(true).build(kit)
+                    })
+                    .child(el().grow(1.0))
+                    .child(close),
+            );
         }
     }
-    let close = Button::new("Close").variant(ButtonVariant::Ghost);
-    body = body.child(if let Some(f) = actions.close {
-        close
-            .on_press(f)
-            .build(kit)
-            .key("complete-table-export-close")
-    } else {
-        close.disabled(true).build(kit)
-    });
     body.key("complete-table-export-section").role("group")
 }
 
