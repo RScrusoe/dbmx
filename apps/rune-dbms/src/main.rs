@@ -6237,8 +6237,7 @@ fn inspector_json_node(
             text(label.to_owned())
                 .max_w(90.0)
                 .min_w(0.0)
-                .wrap()
-                .wrap_anywhere()
+                .truncate()
                 .font(kit.ty.small)
                 .color(kit.c.info.fg),
         )
@@ -6254,8 +6253,7 @@ fn inspector_json_node(
                     | grid::inspector::json::JsonValue::Null => kit.c.danger.fg,
                     _ => kit.c.text_base,
                 })
-                .wrap()
-                .wrap_anywhere(),
+                .truncate(),
         );
     let mut node = col().w_full().min_w(0.0).child(line);
     if depth >= 32 || *rendered_nodes >= 1_000 {
@@ -6365,37 +6363,46 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
         row()
             .key("row-inspector-header")
             .w_full()
-            .h(46.0)
-            .padding(8.0)
+            .px(12.0)
+            .py(10.0)
+            .gap(8.0)
             .center_y()
-            .gap(4.0)
             .child(
                 col()
                     .grow(1.0)
                     .min_w(0.0)
                     .gap(1.0)
                     .child(
-                        text("Row details")
+                        text(s.table.clone().unwrap_or_default())
+                            .key("row-inspector-header-table")
                             .w_full()
-                            .truncate()
+                            .min_w(0.0)
+                            .truncate_middle()
                             .font(kit.ty.ui_medium)
                             .color(kit.c.text_base),
                     )
                     .child(
-                        text(format!(
-                            "{} · Row {row_number}",
-                            s.table.as_deref().unwrap_or("")
-                        ))
-                        .w_full()
-                        .truncate()
-                        .font(kit.ty.small)
-                        .color(kit.c.text_muted),
+                        text(format!("Row {row_number}"))
+                            .key("row-inspector-header-row")
+                            .w_full()
+                            .min_w(0.0)
+                            .truncate()
+                            .font(kit.ty.small.mono())
+                            .color(kit.c.text_muted),
                     ),
             )
             .child(copy_row)
             .child(close),
     );
+    panel = panel.child(el().h(1.0).w_full().fill(kit.c.border_muted));
 
+    let needle = s.inspector_filter.text.trim().to_lowercase();
+    let total_fields = inspector.cells.len();
+    let visible_total = inspector
+        .cells
+        .iter()
+        .filter(|cell| needle.is_empty() || cell.column_name.to_lowercase().contains(&needle))
+        .count();
     let filter = TextInput::new(&s.inspector_filter)
         .placeholder("Filter columns")
         .label("Filter row fields")
@@ -6403,16 +6410,44 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
         .on_edit(|state: &mut State| &mut state.inspector_filter)
         .on_key(escape_text_input)
         .build(kit)
-        .key("row-inspector-filter");
-    panel = panel.child(row().w_full().padding(8.0).child(filter));
+        .key("row-inspector-filter")
+        .grow(1.0)
+        .min_w(0.0);
+    let mut filter_row = row()
+        .w_full()
+        .px(12.0)
+        .py(7.0)
+        .gap(6.0)
+        .center_y()
+        .child(icon(kit.glyph.search, 11.0).color(kit.c.text_muted))
+        .child(filter);
+    if !needle.is_empty() {
+        filter_row = filter_row
+            .child(
+                text(format!("{visible_total} of {total_fields}"))
+                    .font(kit.ty.small.mono())
+                    .color(kit.c.text_muted),
+            )
+            .child(
+                Button::new("Clear")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(rune_kit::ControlSize::Small)
+                    .help("Clear column filter")
+                    .on_press(|state: &mut State| {
+                        state.inspector_filter = TextEdit::new(String::new())
+                    })
+                    .build(kit),
+            );
+    }
+    panel = panel.child(filter_row);
+    panel = panel.child(el().h(1.0).w_full().fill(kit.c.border_muted));
 
-    let needle = s.inspector_filter.text.trim().to_lowercase();
     let mut fields = col()
         .key("row-inspector-fields")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(0.0)
+        .gap(8.0)
         .padding(6.0)
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
@@ -6439,16 +6474,23 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             ),
             Some(value) => (value.to_owned(), kit.c.text_base),
         };
-        let value_font = if is_null {
-            kit.ty.small.mono().italic()
+        let value_font = if matches!(
+            cell.value_style,
+            grid::inspector::InspectorValueStyle::BooleanTrue
+                | grid::inspector::InspectorValueStyle::BooleanFalse
+        ) {
+            kit.ty.ui_medium.mono()
+        } else if is_null {
+            kit.ty.ui.mono().italic()
         } else {
-            kit.ty.small.mono()
+            kit.ty.ui.mono()
         };
-        let muted_ink = kit.c.text_muted;
+        let small = kit.ty.small;
         let copy = Button::new("Copy")
             .variant(ButtonVariant::Ghost)
             .control_size(rune_kit::ControlSize::Small)
             .disabled(cell.truncated)
+            .label_with(move |_, ink| text("Copy").font(small).color(ink))
             .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                 copy_inspector_field(state, row_index, column, tx)
             })
@@ -6459,7 +6501,7 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             .control_size(rune_kit::ControlSize::Small)
             .help("Add this raw cell to the scratchpad")
             .disabled(cell.truncated)
-            .label_with(move |font, _| text("Add").font(font).color(muted_ink))
+            .label_with(move |_, ink| text("Add").font(small).color(ink))
             .on_press(move |state: &mut State| {
                 navigation_host::capture_inspector_cell(state, row_index, column)
             })
@@ -6480,36 +6522,12 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
             InspectorValueStyle::BooleanFalse => Some(kit.c.danger.fg),
             _ => None,
         };
-        let presentation = if let (Some(_tree), false) = (json_tree, shows_raw) {
-            grid::inspector::json::virtualized_json_tree(s, column, kit)
-        } else {
-            let dot = tint_dot.map(|color| el().w(7.0).h(7.0).radius(4.0).fill(color));
-            let mut value_row = row().w_full().gap(6.0).center_y();
-            if let Some(dot) = dot {
-                value_row = value_row.child(dot);
-            }
-            value_row = value_row.child(
-                text(value)
-                    .key(format!("row-inspector-value-text-{column}"))
-                    .font(value_font)
-                    .color(value_color)
-                    .w_full()
-                    .min_w(0.0)
-                    .wrap()
-                    .wrap_anywhere()
-                    .selectable(true)
-                    .selection_color(kit.selection()),
-            );
-            col()
-                .key(format!("row-inspector-value-{column}"))
-                .w_full()
-                .min_w(0.0)
-                .child(value_row)
-        };
         let toggle = json_tree.map(|_| {
-            Button::new(if shows_raw { "Tree" } else { "Raw" })
+            let label = if shows_raw { "Tree" } else { "Raw" };
+            Button::new(label)
                 .variant(ButtonVariant::Ghost)
                 .control_size(rune_kit::ControlSize::Small)
+                .label_with(move |_, ink| text(label).font(small).color(ink))
                 .help("Switch between the JSON tree and the raw value")
                 .on_press({
                     let column_name = cell.column_name.clone();
@@ -6536,83 +6554,132 @@ fn row_inspector(s: &State, inspector: &grid::inspector::InspectorRow, kit: &run
                 )
                 .key(format!("row-inspector-mode-{column}"))
         });
-        let mut name_block = row().w(124.0).min_w(124.0).gap(4.0).center_y().child(
-            text(cell.column_name.clone())
-                .key(format!("row-inspector-column-name-{column}"))
+        let presentation = if let (Some(_tree), false) = (json_tree, shows_raw) {
+            grid::inspector::json::virtualized_json_tree(s, column, kit)
+        } else {
+            let mut value_row = row().w_full().min_w(0.0).gap(6.0).center_y();
+            if let Some(color) = tint_dot {
+                value_row = value_row.child(el().w(7.0).h(7.0).radius(4.0).fill(color));
+            }
+            if let Some(mode) = mode_chip {
+                value_row = value_row.child(mode);
+            }
+            value_row = value_row.child(
+                text(value)
+                    .key(format!("row-inspector-value-text-{column}"))
+                    .font(value_font)
+                    .color(value_color)
+                    .w_full()
+                    .min_w(0.0)
+                    .truncate()
+                    .selectable(true)
+                    .selection_color(kit.selection()),
+            );
+            col()
+                .key(format!("row-inspector-value-{column}"))
                 .w_full()
                 .min_w(0.0)
-                .wrap()
+                .clip_soft(0.0)
+                .child(value_row)
+        };
+        let mut header_row = row().w_full().min_w(0.0).gap(2.0).center_y().child(
+            text(cell.column_name.clone())
+                .key(format!("row-inspector-column-name-{column}"))
+                .truncate_middle()
+                .min_w(120.0)
                 .font(kit.ty.small)
-                .color(kit.c.text_base)
+                .color(kit.c.text_muted)
                 .selectable(true)
                 .selection_color(kit.selection()),
         );
         if let Some(chip) = pk_chip {
-            name_block = name_block.child(chip);
+            header_row = header_row.child(chip);
         }
-        if let Some(chip) = mode_chip {
-            name_block = name_block.child(chip);
-        }
-        let mut actions = row().gap(2.0).center_y().child(capture).child(copy);
+        header_row = header_row.child(
+            text(cell.data_type.clone())
+                .key(format!("row-inspector-type-{column}"))
+                .truncate()
+                .font(kit.ty.small)
+                .color(kit.c.text_muted),
+        );
+        header_row = header_row.child(spacer());
         if let Some(toggle) = toggle {
-            actions = actions.child(toggle);
+            header_row = header_row.child(toggle);
         }
-        let line = row()
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .child(name_block)
-            .child(presentation.grow(1.0).min_w(0.0));
+        header_row = header_row.child(capture).child(copy);
+
+        let mut caption_area = col().w_full().min_w(0.0).gap(2.0);
+        if let Some(secondary) = cell.secondary_text.as_deref() {
+            caption_area = caption_area.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        el().px(4.0)
+                            .py(1.0)
+                            .radius(3.0)
+                            .fill(kit.c.layer_02)
+                            .child(text("DB").font(kit.ty.small).color(kit.c.text_muted)),
+                    )
+                    .child(
+                        text(secondary.to_owned())
+                            .key(format!("row-inspector-db-{column}"))
+                            .truncate_middle()
+                            .font(kit.ty.small.mono())
+                            .color(kit.c.text_muted)
+                            .selectable(true)
+                            .selection_color(kit.selection()),
+                    ),
+            );
+        }
+        if let Some(caption) = caption {
+            caption_area = caption_area.child(
+                text(caption)
+                    .key(format!("row-inspector-caption-{column}"))
+                    .truncate()
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted),
+            );
+        }
+        if cell.truncated {
+            caption_area = caption_area.child(
+                text("Showing bounded preview")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted),
+            );
+        }
+        let has_caption =
+            cell.secondary_text.is_some() || cell.cached_caption.is_some() || cell.truncated;
         let mut field = col()
             .key(format!("row-inspector-field-{column}"))
             .w_full()
-            .gap(2.0)
-            .py(5.0);
-        if json_tree.is_some() && !shows_raw {
-            // A tree owns a fixed-height viewport, so keep its actions on the
-            // first line where they stay reachable inside the scroll clip.
-            field = field.child(line.child(actions));
-        } else {
-            field = field
-                .child(line)
-                .child(row().w_full().justify_end().child(actions));
+            .min_w(0.0)
+            .gap(6.0)
+            .padding(6.0)
+            .fill(kit.c.layer_01)
+            .radius(8.0)
+            .border(1.0, kit.c.border_muted)
+            .selection_group(true)
+            .child(header_row)
+            .child(presentation);
+        if has_caption {
+            field = field.child(caption_area);
         }
-        if let Some(caption) = caption {
-            field = field.child(
-                text(caption)
-                    .key(format!("row-inspector-caption-{column}"))
-                    .font(kit.ty.small)
-                    .color(kit.c.text_muted)
-                    .w_full()
-                    .min_w(0.0)
-                    .pl(110.0)
-                    .wrap(),
-            );
-        }
-        if let Some(secondary) = cell.secondary_text.as_deref() {
-            field = field.child(
-                text(secondary.to_owned())
-                    .key(format!("row-inspector-db-{column}"))
-                    .font(kit.ty.small.mono())
-                    .color(kit.c.text_muted)
-                    .w_full()
-                    .min_w(0.0)
-                    .pl(110.0)
-                    .wrap()
-                    .wrap_anywhere(),
-            );
-        }
-        field = field.child(el().h(1.0).w_full().fill(kit.c.border_muted));
         fields = fields.child(field);
     }
     if visible_count == 0 {
         fields = fields.child(
-            text("No columns match")
-                .font(kit.ty.small)
-                .color(kit.c.text_muted),
+            col().w_full().grow(1.0).center().child(
+                text("No columns match")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted),
+            ),
         );
     }
     panel = panel.child(fields);
+    panel = panel.child(el().h(1.0).w_full().fill(kit.c.border_muted));
     panel.child(
         row()
             .key("row-inspector-footer")
@@ -8920,7 +8987,7 @@ mod tests {
     }
 
     #[test]
-    fn mounted_row_inspector_is_a_flat_selectable_list_without_data_types_or_db_chips() {
+    fn mounted_row_inspector_uses_stacked_cards_with_types_db_chips_and_selectable_header() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);
         state.inspector = grid::inspector::inspect_row(&state.grid, 0);
@@ -8941,20 +9008,27 @@ mod tests {
         assert!(fields.len() > 1, "fixture must present several fields");
         for field in fields {
             assert!(
-                field.fill.a < 0.01 && field.radius.abs() < 0.5,
-                "field must be a flat row, not a card: {:?} fill={:?} radius={}",
+                field.fill.a >= 0.01 && field.radius >= 4.0,
+                "field must be a raised card: {:?} fill={:?} radius={}",
                 field.key,
                 field.fill,
                 field.radius
             );
         }
-        assert!(!elements.iter().any(|element| matches!(
-            element.text.as_deref(),
-            Some("BIGINT" | "DATETIME" | "JSON")
-        )));
-        assert!(!elements
-            .iter()
-            .any(|element| element.text.as_deref() == Some("DB")));
+        for data_type in ["BIGINT", "DATETIME", "JSON"] {
+            assert!(
+                elements
+                    .iter()
+                    .any(|element| element.text.as_deref() == Some(data_type)),
+                "column type {data_type} must be on the field header"
+            );
+        }
+        assert!(
+            elements
+                .iter()
+                .any(|element| element.text.as_deref() == Some("DB")),
+            "the DB chip must be present on rewritten timestamps"
+        );
         let secondary = elements
             .iter()
             .find(|element| element.key.as_deref() == Some("row-inspector-db-3"))
@@ -8976,6 +9050,73 @@ mod tests {
                     && element.selected.is_some()
             }),
             "the column name must be selectable text"
+        );
+    }
+
+    #[test]
+    fn mounted_row_inspector_cards_put_actions_on_the_header_and_value_below() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut inspected = grid::inspector::inspect_row(&state.grid, 0).unwrap();
+        let cell = &mut inspected.cells[4];
+        cell.value = Some("plain   text".into());
+        cell.rendered_value = cell.value.clone();
+        cell.refresh_caches();
+        state.inspector = Some(inspected);
+        state.inspector_filter = TextEdit::new("payload");
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let rect = |key: &str| {
+            elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .rect
+        };
+        let name = rect("row-inspector-column-name-4");
+        let add = rect("row-inspector-capture-0-4");
+        let copy = rect("row-inspector-copy-0-4");
+        let value = rect("row-inspector-value-4");
+        let field = rect("row-inspector-field-4");
+
+        for action in [add, copy] {
+            assert!(
+                action[1] <= name[1] + name[3] && action[1] + action[3] >= name[1],
+                "header actions must share the column-name line: name={name:?} action={action:?}"
+            );
+            assert!(
+                action[1] < value[1],
+                "actions must not be orphaned below the value: value={value:?}"
+            );
+        }
+        assert!(
+            value[2] >= field[2] - 30.0,
+            "value must be full width below the name, not a 124px name column: \
+             field={field:?} value={value:?}"
+        );
+        assert!(name[3] <= 48.0, "column name wrapped: {name:?}");
+        assert!(value[3] <= 24.0, "value wrapped across lines: {value:?}");
+    }
+
+    #[test]
+    fn mounted_row_inspector_json_tree_hugs_content_instead_of_a_fixed_280px_box() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.inspector = grid::inspector::inspect_row(&state.grid, 0);
+        inspector_dispatch::sync_json_trees(&mut state);
+        state.inspector_filter = TextEdit::new("payload");
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let tree = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("row-inspector-json-tree-4"))
+            .expect("mounted JSON tree")
+            .rect;
+        assert!(
+            tree[3] < 280.0 && tree[3] >= 20.0,
+            "a short JSON tree must hug its content: {tree:?}"
         );
     }
 
@@ -12286,6 +12427,73 @@ mod tests {
         command(&mut runtime, 'r');
 
         assert_eq!(runtime.state.page_generation, before);
+    }
+
+    #[test]
+    fn mounted_command_r_applies_a_freshly_typed_filter_value_and_refetches() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("command-r-typed-value"));
+        state.filter_editor.restore(
+            &state.grid.column_metadata(),
+            &[],
+            &[filter_editor::FilterRowDraft {
+                enabled: true,
+                column: "event".into(),
+                operator: filter_editor::FilterOperator::Equal,
+                value: String::new(),
+                second_value: String::new(),
+            }],
+        );
+        let before = state.page_generation;
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+
+        click_element(&mut runtime, "filter-value");
+        assert!(
+            filter_editor_focused(&runtime.state),
+            "value field is focused"
+        );
+        let focus = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.focused)
+            .map(|element| (element.key, element.path));
+        assert!(
+            focus
+                .as_ref()
+                .is_some_and(|(key, path)| key.as_deref() == Some("filter-value")
+                    || path.contains("filter-value")),
+            "unexpected mounted focus: {focus:?}"
+        );
+
+        type_into(&mut runtime, "paid");
+        assert_eq!(
+            runtime.state.filter_editor.rows[0].displayed_value(),
+            "paid"
+        );
+
+        runtime.key(KeyEvent {
+            key: Key::Command('r'),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+
+        assert!(
+            runtime.state.page_generation > before,
+            "Cmd+R must request a refetch; status={:?}",
+            runtime.state.status
+        );
+        assert_eq!(runtime.state.browse.filters.len(), 1);
+        assert_eq!(
+            runtime.state.browse.filters[0].value.as_deref(),
+            Some("paid")
+        );
+        assert_eq!(runtime.state.status, filter_host::FILTER_APPLIED_STATUS);
     }
 
     #[test]

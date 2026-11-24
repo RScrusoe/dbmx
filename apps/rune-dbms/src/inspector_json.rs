@@ -258,35 +258,34 @@ pub fn json_tree_row(model: &TreeModel<JsonTreeNode>, row: usize, kit: &Kit) -> 
         return el();
     };
     let indent = (state.depth as f32 * 14.0).min(84.0);
-    let line = ui_row()
+    // Key and value are one selectable run, as in Swift's attributed leaf line:
+    // a drag takes the whole node instead of one fragment at a time.
+    let line_text = if node.label == "$" {
+        node.leaf_value.clone()
+    } else {
+        format!("{} {}", node.label, node.leaf_value)
+    };
+    let mut line = ui_row()
         .key(node.id.clone())
         .w_full()
         .min_w(0.0)
-        .gap(5.0)
+        .gap(6.0)
         .pl(indent)
-        .child(
-            text(node.label.clone())
-                .max_w(90.0)
-                .min_w(0.0)
-                .wrap()
-                .wrap_anywhere()
-                .font(kit.ty.small)
-                .color(kit.c.info.fg)
-                .selectable(true)
-                .selection_color(kit.selection()),
-        )
-        .child(
-            text(node.leaf_value.clone())
-                .grow(1.0)
-                .min_w(0.0)
-                .font(kit.ty.small.mono())
-                .color(tint_color(node.tint, kit))
-                .wrap()
-                .wrap_anywhere()
-                .selectable(true)
-                .selection_color(kit.selection()),
-        );
-    el().w_full().min_w(0.0).child(line)
+        .center_y();
+    if matches!(node.tint, JsonTint::BooleanOrNull) {
+        let color = tint_color(node.tint, kit);
+        line = line.child(el().w(6.0).h(6.0).radius(3.0).fill(color));
+    }
+    line.child(
+        text(line_text)
+            .w_full()
+            .min_w(0.0)
+            .truncate()
+            .font(kit.ty.small.mono())
+            .color(tint_color(node.tint, kit))
+            .selectable(true)
+            .selection_color(kit.selection()),
+    )
 }
 
 /// Virtualized tree for one JSON cell. The model is owned by `State` (see
@@ -299,8 +298,11 @@ pub fn virtualized_json_tree(s: &crate::State, column: usize, kit: &Kit) -> El {
     let count = model.visible_len();
     let tree_key = format!("row-inspector-json-tree-{column}");
     let kit = Rc::new(kit.clone());
+    // Content-sized like Swift's disclosure tree: a short JSON value gets a
+    // short tree, while a large one keeps a bounded, virtualized viewport.
+    let height = (count as f32 * ROW_HEIGHT).clamp(ROW_HEIGHT, 280.0);
 
-    col().key(tree_key).w_full().h(280.0).min_h(0.0).child(
+    col().key(tree_key).w_full().h(height).min_h(0.0).child(
         col()
             .key("viewport")
             .w_full()
