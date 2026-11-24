@@ -19,12 +19,14 @@ use super::{
 use my_dbms_ffi::{
     CellUpdateInput, GuardedCellWriteOutcome, PrimaryKeyValueInput, ProfileAccessMode,
 };
-use rune::{col, rich, row, text, Cx, El, ScrollSpec, Span, TextEdit, TextStyle};
+use rune::{
+    col, rich, row, text, Color, Cx, El, ScrollSpec, Span, TextEdit, TextHighlight, TextStyle,
+};
 #[allow(unused_imports)]
 use rune_kit::syntax::{self, Highlighter, SyntaxTheme};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 /// Optional renderer for an interpreted-local preview line. Absent for
@@ -289,9 +291,21 @@ fn json_tree_node<H: CellEditorHost>(
     depth: usize,
     model: &CellEditorModel,
     kit: &Kit,
+    find_index: &TreeFindIndex,
+    find_current: usize,
+    find_colors: (Color, Color),
     nodes: &mut usize,
 ) -> El {
     *nodes += 1;
+    let find_row = find_index.row(path);
+    let is_match = find_row.is_some_and(|(_, count)| count > 0);
+    let is_current = find_row
+        .is_some_and(|(start, count)| find_current >= start && find_current < start + count);
+    let match_fill = if is_current {
+        find_colors.1
+    } else {
+        find_colors.0
+    };
     let expandable = json_tree_count(value) > 0;
     let collapsed = model.collapsed_json_paths.contains(path);
     let display = match value {
@@ -330,7 +344,25 @@ fn json_tree_node<H: CellEditorHost>(
         .h(24.0)
         .center_y()
         .pl((depth as f32 * 16.0).min(256.0))
-        .gap(2.0);
+        .gap(2.0)
+        .fill(if is_match {
+            match_fill
+        } else {
+            Color::TRANSPARENT
+        });
+    if is_match {
+        row_el = row_el.child(
+            rune::el()
+                .key(format!("cell-editor-find-hit-{path}"))
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h(24.0)
+                .radius(4.0)
+                .fill(match_fill)
+                .inert()
+                .a11y_hidden(),
+        );
+    }
     if expandable {
         let toggle_path = path.to_owned();
         let disclosure = row()
@@ -381,6 +413,9 @@ fn json_tree_node<H: CellEditorHost>(
                         depth + 1,
                         model,
                         kit,
+                        find_index,
+                        find_current,
+                        find_colors,
                         nodes,
                     ));
                 }
@@ -398,6 +433,9 @@ fn json_tree_node<H: CellEditorHost>(
                         depth + 1,
                         model,
                         kit,
+                        find_index,
+                        find_current,
+                        find_colors,
                         nodes,
                     ));
                 }
@@ -450,20 +488,186 @@ fn find_matches(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
     matches
 }
 
-fn navigate_match(model: &mut CellEditorModel, forward: bool) {
+/// The softer wash marks every hit; the stronger one marks the current hit.
+fn find_match_colors(kit: &Kit) -> (Color, Color) {
+    (kit.c.warning.bg, kit.c.warning.fg.alpha(0.55))
+}
+
+fn editor_find_spans(matches: &[std::ops::Range<usize>], current: usize, kit: &Kit) -> Vec<Span> {
+    let (soft, strong) = find_match_colors(kit);
+    matches
+        .iter()
+        .enumerate()
+        .map(|(index, range)| {
+            let span = Span::new(range.start, range.end).bg(soft, 1.0);
+            if index == current {
+                span.bg(strong, 1.5).bold()
+            } else {
+                span
+            }
+        })
+        .collect()
+}
+
+/// Keyed paint-only highlights give every text-mode hit a visible background and give
+/// `Tx::scroll_into_view_in` a precise target for the current one.
+fn editor_find_highlights(
+    matches: &[std::ops::Range<usize>],
+    current: usize,
+    kit: &Kit,
+) -> Vec<TextHighlight> {
+    let (soft, strong) = find_match_colors(kit);
+    matches
+        .iter()
+        .enumerate()
+        .map(|(index, range)| {
+            let mut highlight =
+                TextHighlight::new(range.clone(), if index == current { strong } else { soft })
+                    .key(format!("cell-editor-find-match-{index}"));
+            if index == current {
+                highlight = highlight.ring(kit.c.border_focus, 1.0);
+            }
+            highlight
+        })
+        .collect()
+}
+
+/// Pretty JSON has one rendered tree row per non-closing source line. Mapping rows back
+/// to those lines lets the tree's hit ordinals line up exactly with the text-mode match
+/// ordinals used by navigation, so the same `find_current` drives both views.
+#[derive(Default)]
+struct TreeFindIndex {
+    rows: BTreeMap<String, (usize, usize)>,
+}
+
+impl TreeFindIndex {
+    fn build(source: &str, value: &serde_json::Value, query: &str) -> Self {
+        let mut index = Self::default();
+        if query.is_empty() {
+            return index;
+        }
+        let lines: Vec<&str> = source.lines().collect();
+        let mut cursor = 0;
+        let mut ordinal = 0;
+        collect_tree_find_lines(
+            &lines,
+            &mut cursor,
+            value,
+            "$",
+            query,
+            &mut ordinal,
+            &mut index.rows,
+        );
+        index
+    }
+
+    fn row(&self, path: &str) -> Option<(usize, usize)> {
+        self.rows.get(path).copied()
+    }
+
+    fn current_path(&self, current: usize) -> Option<&str> {
+        self.rows.iter().find_map(|(path, (start, count))| {
+            (current >= *start && current < start + count).then_some(path.as_str())
+        })
+    }
+}
+
+fn collect_tree_find_lines(
+    lines: &[&str],
+    cursor: &mut usize,
+    value: &serde_json::Value,
+    path: &str,
+    query: &str,
+    ordinal: &mut usize,
+    rows: &mut BTreeMap<String, (usize, usize)>,
+) {
+    while *cursor < lines.len() {
+        let trimmed = lines[*cursor].trim();
+        if !trimmed.starts_with('}') && !trimmed.starts_with(']') {
+            break;
+        }
+        *cursor += 1;
+    }
+    let Some(line) = lines.get(*cursor).copied() else {
+        return;
+    };
+    *cursor += 1;
+    let count = find_matches(line, query).len();
+    rows.insert(path.to_owned(), (*ordinal, count));
+    *ordinal += count;
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                collect_tree_find_lines(
+                    lines,
+                    cursor,
+                    child,
+                    &json_path_child(path, key),
+                    query,
+                    ordinal,
+                    rows,
+                );
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (index, child) in items.iter().enumerate() {
+                collect_tree_find_lines(
+                    lines,
+                    cursor,
+                    child,
+                    &json_path_child(path, &index.to_string()),
+                    query,
+                    ordinal,
+                    rows,
+                );
+            }
+        }
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {}
+    }
+}
+
+fn current_find_tree_path(model: &CellEditorModel) -> Option<String> {
+    let value = model.parsed_json()?;
+    let index = TreeFindIndex::build(&model.editor.text, value.as_ref(), &model.find.text);
+    index.current_path(model.find_current).map(str::to_owned)
+}
+
+fn reveal_current_find(model: &CellEditorModel, tx: &mut rune::Tx) -> bool {
+    if model.find.text.is_empty() || model.match_count == 0 {
+        return false;
+    }
+    match model.mode {
+        CellEditorMode::Tree => {
+            let Some(path) = current_find_tree_path(model) else {
+                return false;
+            };
+            tx.scroll_into_view_in(
+                "cell-editor-json-tree",
+                format!("cell-editor-find-hit-{path}"),
+            );
+        }
+        CellEditorMode::Text => {
+            tx.scroll_into_view_in(
+                "cell-editor-value-scroll",
+                format!("cell-editor-find-match-{}", model.find_current),
+            );
+        }
+    }
+    true
+}
+
+fn navigate_match(model: &mut CellEditorModel, forward: bool, tx: &mut rune::Tx) {
     let matches = find_matches(&model.editor.text, &model.find.text);
     model.match_count = matches.len();
-    if model.find.text.is_empty() {
-        return;
-    }
-    if model.mode == CellEditorMode::Tree {
-        model.mode = CellEditorMode::Text;
-    }
     if matches.is_empty() {
+        model.find_current = 0;
         return;
     }
     let current = model.editor.anchor.min(model.editor.focus);
-    let index = if forward {
+    let mut index = if forward {
         matches
             .iter()
             .position(|range| range.start > current)
@@ -474,8 +678,22 @@ fn navigate_match(model: &mut CellEditorModel, forward: bool) {
             .rposition(|range| range.start < current)
             .unwrap_or(matches.len() - 1)
     };
+    // A freshly typed query leaves the caret before the first hit, which would make
+    // the first Next a no-op. Step once more when the selection hasn't moved past
+    // the already-current hit so the viewport visibly advances on every press.
+    if index == model.find_current && matches.len() > 1 {
+        index = if forward {
+            (index + 1) % matches.len()
+        } else {
+            (index + matches.len() - 1) % matches.len()
+        };
+    }
     let range = &matches[index];
     model.editor.set_selection(range.start, range.end);
+    model.find_current = index;
+    if reveal_current_find(model, tx) {
+        model.find_reveal_seq += 1;
+    }
 }
 
 /// Captures a safe immutable cell target from one displayed page. Primary-key
@@ -591,6 +809,10 @@ pub struct CellEditorModel {
     /// Present only while the user is resolving a detected write conflict.
     pub conflict: Option<CellConflict>,
     pub match_count: usize,
+    /// Ordinal of the current Find hit in the case-insensitive match list.
+    pub find_current: usize,
+    /// Incremented only when navigation actually requests a viewport reveal.
+    pub find_reveal_seq: u64,
     pub timestamp_preview: Option<TimestampPreview>,
     pub collapsed_json_paths: BTreeSet<String>,
     parsed_json: RefCell<Option<(String, Option<Rc<serde_json::Value>>)>>,
@@ -727,6 +949,8 @@ impl CellEditorModel {
             loaded_value,
             conflict: None,
             match_count: 0,
+            find_current: 0,
+            find_reveal_seq: 0,
             timestamp_preview: None,
             collapsed_json_paths: BTreeSet::new(),
             parsed_json: RefCell::new(None),
@@ -758,6 +982,11 @@ impl CellEditorModel {
     /// Recompute the live find count from the current query and editor text.
     pub fn update_match_count(&mut self) {
         self.match_count = find_matches(&self.editor.text, &self.find.text).len();
+        if self.match_count == 0 {
+            self.find_current = 0;
+        } else if self.find_current >= self.match_count {
+            self.find_current = self.match_count - 1;
+        }
     }
 
     pub fn begin_full_value_read(&mut self) -> Result<CellReadRequest, CellEditorError> {
@@ -1124,6 +1353,17 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
     };
     let json_available = parsed_json.is_some();
     let in_json_mode = model.mode == CellEditorMode::Tree;
+    let find_matches_now = find_matches(&model.editor.text, &model.find.text);
+    let find_colors = find_match_colors(kit);
+    let tree_find_index = if in_json_mode {
+        parsed_json
+            .as_ref()
+            .map_or_else(TreeFindIndex::default, |value| {
+                TreeFindIndex::build(&model.editor.text, value.as_ref(), &model.find.text)
+            })
+    } else {
+        TreeFindIndex::default()
+    };
     let switch_mode = Button::new(if in_json_mode { "Text" } else { "JSON" })
         .variant(ButtonVariant::Neutral)
         .help("Switch between Text and JSON views")
@@ -1338,9 +1578,8 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                         .control_size(ControlSize::Large)
                         .variant(ButtonVariant::Neutral)
                         .disabled(find_disabled)
-                        .on_press(|host: &mut H| {
-                            let model = host.cell_editor_mut();
-                            navigate_match(model, false);
+                        .on_press_tx(|host: &mut H, tx: &mut rune::Tx| {
+                            navigate_match(host.cell_editor_mut(), false, tx);
                         })
                         .build(kit),
                 )
@@ -1349,9 +1588,8 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                         .control_size(ControlSize::Large)
                         .variant(ButtonVariant::Neutral)
                         .disabled(find_disabled)
-                        .on_press(|host: &mut H| {
-                            let model = host.cell_editor_mut();
-                            navigate_match(model, true);
+                        .on_press_tx(|host: &mut H, tx: &mut rune::Tx| {
+                            navigate_match(host.cell_editor_mut(), true, tx);
                         })
                         .build(kit),
                 ),
@@ -1386,6 +1624,9 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                                 0,
                                 model,
                                 kit,
+                                &tree_find_index,
+                                model.find_current,
+                                find_colors,
                                 &mut nodes,
                             ))
                     } else {
@@ -1402,7 +1643,20 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                                     &model.editor,
                                     TextStyle::new(13.0, 450.0).mono().lh(20.0),
                                 )
-                                .spans(editor_spans(&model.editor.text, kit))
+                                .spans({
+                                    let mut spans = editor_spans(&model.editor.text, kit);
+                                    spans.extend(editor_find_spans(
+                                        &find_matches_now,
+                                        model.find_current,
+                                        kit,
+                                    ));
+                                    spans
+                                })
+                                .text_highlights(editor_find_highlights(
+                                    &find_matches_now,
+                                    model.find_current,
+                                    kit,
+                                ))
                                 .key("cell-editor-text")
                                 .w_full()
                                 // A single unbroken JSON line would otherwise be clipped at the
@@ -2252,7 +2506,7 @@ mod tests {
     fn find_navigation_selects_case_insensitive_utf8_byte_ranges() {
         let mut model = CellEditorModel::new(None, CellValue::Text("éCHO!".into()), false, true);
         model.find.replace_text("cho");
-        navigate_match(&mut model, true);
+        navigate_match(&mut model, true, &mut rune::Tx::default());
         assert_eq!(model.editor.selected(), "CHO");
     }
 
@@ -2262,13 +2516,13 @@ mod tests {
             CellEditorModel::new(None, CellValue::Text("one one one".into()), false, true);
         model.find.replace_text("one");
         model.editor.set_selection(8, 11);
-        navigate_match(&mut model, false);
+        navigate_match(&mut model, false, &mut rune::Tx::default());
         assert_eq!(model.editor.anchor, 4);
-        navigate_match(&mut model, false);
+        navigate_match(&mut model, false, &mut rune::Tx::default());
         assert_eq!(model.editor.anchor, 0);
-        navigate_match(&mut model, false);
+        navigate_match(&mut model, false, &mut rune::Tx::default());
         assert_eq!(model.editor.anchor, 8);
-        navigate_match(&mut model, true);
+        navigate_match(&mut model, true, &mut rune::Tx::default());
         assert_eq!(model.editor.anchor, 0);
     }
 
@@ -2296,8 +2550,92 @@ mod tests {
         assert_eq!(model.match_count, 0);
 
         model.find.replace_text("one");
-        navigate_match(&mut model, true);
+        navigate_match(&mut model, true, &mut rune::Tx::default());
         assert_eq!(model.match_count, 3, "navigation keeps the count fresh");
+    }
+
+    const THREE_HITS_JSON: &str =
+        r#"{"a":"candidate one","b":"candidate two","c":"candidate three"}"#;
+
+    #[test]
+    fn find_navigation_in_tree_mode_keeps_mode_and_moves_current_with_reveal() {
+        let mut model =
+            CellEditorModel::new(None, CellValue::Text(THREE_HITS_JSON.into()), false, true);
+        assert_eq!(model.mode, CellEditorMode::Tree);
+        model.find.replace_text("candidate");
+        model.update_match_count();
+        assert_eq!(model.match_count, 3);
+
+        let mut tx = rune::Tx::default();
+        for (expected_current, expected_path) in [(1, "$/b"), (2, "$/c"), (0, "$/a")] {
+            let before = model.find_reveal_seq;
+            navigate_match(&mut model, true, &mut tx);
+            assert_eq!(model.mode, CellEditorMode::Tree, "Next never switches mode");
+            assert_eq!(model.find_current, expected_current);
+            assert_eq!(
+                current_find_tree_path(&model).as_deref(),
+                Some(expected_path)
+            );
+            assert_eq!(model.editor.selected(), "candidate");
+            assert_eq!(
+                model.find_reveal_seq,
+                before + 1,
+                "each Next requests a reveal"
+            );
+        }
+
+        navigate_match(&mut model, false, &mut tx);
+        assert_eq!(
+            model.mode,
+            CellEditorMode::Tree,
+            "Previous never switches mode"
+        );
+        assert_eq!(model.find_current, 2, "Previous wraps to the last hit");
+        assert_eq!(current_find_tree_path(&model).as_deref(), Some("$/c"));
+        assert_eq!(model.find_reveal_seq, 4);
+    }
+
+    #[test]
+    fn tree_find_index_aligns_pretty_json_rows_with_text_match_ordinals() {
+        let value: serde_json::Value = serde_json::from_str(THREE_HITS_JSON).unwrap();
+        let source = pretty_json(THREE_HITS_JSON).unwrap();
+        let matches = find_matches(&source, "candidate");
+        assert_eq!(matches.len(), 3);
+        let index = TreeFindIndex::build(&source, &value, "candidate");
+        assert_eq!(index.row("$"), Some((0, 0)));
+        assert_eq!(index.row("$/a"), Some((0, 1)));
+        assert_eq!(index.row("$/b"), Some((1, 1)));
+        assert_eq!(index.row("$/c"), Some((2, 1)));
+        assert_eq!(index.current_path(0), Some("$/a"));
+        assert_eq!(index.current_path(1), Some("$/b"));
+        assert_eq!(index.current_path(2), Some("$/c"));
+        assert_eq!(index.current_path(3), None);
+    }
+
+    #[test]
+    fn find_spans_mark_every_match_and_style_the_current_one_distinctly() {
+        let kit = Kit::neutral(true);
+        let text = "candidate one candidate two CANDIDATE three";
+        let matches = find_matches(text, "candidate");
+        assert_eq!(matches.len(), 3, "find stays case-insensitive");
+
+        let spans = editor_find_spans(&matches, 1, &kit);
+        assert_eq!(spans.len(), matches.len());
+        assert!(spans.iter().all(|span| span.bg.is_some()));
+        let (soft, strong) = find_match_colors(&kit);
+        assert_eq!(spans[0].bg, Some(soft));
+        assert_eq!(spans[2].bg, Some(soft));
+        assert_eq!(spans[1].bg, Some(strong));
+        assert!(spans[1].weight.is_some(), "the current hit is emphasised");
+
+        let highlights = editor_find_highlights(&matches, 1, &kit);
+        assert_eq!(highlights.len(), matches.len(), "one keyed mark per hit");
+        assert!(
+            editor_spans(r#"{"name":"candidate"}"#, &kit)
+                .iter()
+                .any(|span| span.color.is_some()),
+            "syntax spans stay intact underneath the Find paint"
+        );
     }
 
     fn find_lookup_runtime(query: &str, text: &str) -> rune::Runtime<Host> {
@@ -2579,13 +2917,238 @@ mod tests {
         runtime.frame(2.0 / 60.0);
         assert_eq!(runtime.state.model.find.text, "needle");
 
+        // A fresh query highlights hit 0, so the first Next must advance to hit 1
+        // rather than selecting the already-current hit again.
         click_host_button(&mut runtime, "Next");
         assert_eq!(runtime.state.model.editor.selected(), "needle");
-        assert_eq!(runtime.state.model.editor.anchor, 6);
-        click_host_button(&mut runtime, "Next");
         assert_eq!(runtime.state.model.editor.anchor, 18);
-        click_host_button(&mut runtime, "Previous");
+        assert_eq!(runtime.state.model.find_current, 1);
+        click_host_button(&mut runtime, "Next");
         assert_eq!(runtime.state.model.editor.anchor, 6);
+        click_host_button(&mut runtime, "Previous");
+        assert_eq!(runtime.state.model.editor.anchor, 18);
+    }
+
+    #[test]
+    fn mounted_find_highlights_tree_rows_and_follows_matches_without_mode_switches() {
+        use rune::{Key, KeyEvent};
+
+        let fields = (0..30)
+            .map(|index| {
+                let value = if index % 4 == 0 {
+                    format!("candidate {index}")
+                } else {
+                    format!("filler {index}")
+                };
+                format!("\"k{index:02}\":\"{value}\"")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let raw = format!("{{{fields}}}");
+        let model = CellEditorModel::new(None, CellValue::Text(raw), false, true);
+        assert_eq!(model.mode, CellEditorMode::Tree);
+        let original = model.editor.text.clone();
+        let mut runtime = rune::Runtime::new(
+            Host { model },
+            tree_test_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+
+        let find_rect = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("cell-editor-find"))
+            .expect("Find input")
+            .rect;
+        let point = (find_rect[0] + 5.0, find_rect[1] + 5.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        for character in "candidate".chars() {
+            runtime.key(KeyEvent {
+                key: Key::Text(character.to_string()),
+                mods: Default::default(),
+            });
+        }
+        runtime.frame(2.0 / 60.0);
+        assert_eq!(runtime.state.model.find.text, "candidate");
+        assert_eq!(runtime.state.model.match_count, 8);
+        assert_eq!(runtime.state.model.mode, CellEditorMode::Tree);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("cell-editor-find-match-count")
+                && e.text.as_deref() == Some("8 matches")));
+
+        let (soft, strong) = find_match_colors(&Kit::neutral(true));
+        let distance = |a: Color, b: Color| -> f64 {
+            (((a.r - b.r).powi(2) + (a.g - b.g).powi(2) + (a.b - b.b).powi(2) + (a.a - b.a).powi(2))
+                as f64)
+                .sqrt()
+        };
+        let is_strong = |fill: Color| distance(fill, strong) < distance(fill, soft);
+        let settle = |rt: &mut rune::Runtime<Host>| {
+            for frame in 1..40 {
+                rt.frame(frame as f64 / 60.0);
+            }
+        };
+        assert_eq!(runtime.state.model.find_current, 0);
+        assert_eq!(
+            current_find_tree_path(&runtime.state.model).as_deref(),
+            Some("$/k00")
+        );
+        let hits = |rt: &rune::Runtime<Host>| -> Vec<rune::ElementInfo> {
+            rt.elements()
+                .into_iter()
+                .filter(|e| {
+                    e.key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("cell-editor-find-hit-"))
+                })
+                .collect()
+        };
+        assert_eq!(
+            hits(&runtime).len(),
+            8,
+            "every matching tree row is highlighted"
+        );
+        let fill_of = |rt: &rune::Runtime<Host>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .expect(key)
+                .fill
+        };
+        assert!(is_strong(fill_of(&runtime, "cell-editor-find-hit-$/k00")));
+        for index in [4, 8, 12, 16, 20, 24, 28] {
+            assert!(
+                !is_strong(fill_of(
+                    &runtime,
+                    &format!("cell-editor-find-hit-$/k{index:02}")
+                )),
+                "non-current hit {index} has the softer wash"
+            );
+        }
+        assert!(
+            is_strong(fill_of(&runtime, "cell-editor-json-node-$/k00")),
+            "the row itself carries the current highlight"
+        );
+
+        let visible_before = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("cell-editor-find-hit-$/k28"))
+            .expect("far hit")
+            .visible[3];
+        assert!(
+            visible_before <= 0.0,
+            "far hit starts off-screen: {visible_before}"
+        );
+
+        let before = runtime.state.model.find_reveal_seq;
+        click_host_button(&mut runtime, "Next");
+        assert_eq!(
+            runtime.state.model.mode,
+            CellEditorMode::Tree,
+            "Next stays in JSON"
+        );
+        assert_eq!(runtime.state.model.find_current, 1);
+        assert_eq!(runtime.state.model.find_reveal_seq, before + 1);
+        assert_eq!(
+            current_find_tree_path(&runtime.state.model).as_deref(),
+            Some("$/k04")
+        );
+        settle(&mut runtime);
+        assert!(is_strong(fill_of(&runtime, "cell-editor-find-hit-$/k04")));
+        assert!(!is_strong(fill_of(&runtime, "cell-editor-find-hit-$/k00")));
+
+        click_host_button(&mut runtime, "Previous");
+        assert_eq!(runtime.state.model.mode, CellEditorMode::Tree);
+        assert_eq!(runtime.state.model.find_current, 0);
+        click_host_button(&mut runtime, "Previous");
+        assert_eq!(
+            runtime.state.model.mode,
+            CellEditorMode::Tree,
+            "Previous stays in JSON"
+        );
+        assert_eq!(runtime.state.model.find_current, 7, "Previous wraps");
+        assert_eq!(
+            current_find_tree_path(&runtime.state.model).as_deref(),
+            Some("$/k28")
+        );
+        settle(&mut runtime);
+        assert!(is_strong(fill_of(&runtime, "cell-editor-find-hit-$/k28")));
+        let visible_after = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("cell-editor-find-hit-$/k28"))
+            .expect("revealed hit")
+            .visible[3];
+        assert!(
+            visible_after > 20.0,
+            "the viewport followed the wrapped hit: {visible_after}"
+        );
+
+        click_host_button(&mut runtime, "Text");
+        assert_eq!(runtime.state.model.mode, CellEditorMode::Text);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("cell-editor-text")));
+        let marks = |rt: &rune::Runtime<Host>| -> Vec<rune::ElementInfo> {
+            rt.elements()
+                .into_iter()
+                .filter(|e| {
+                    e.role == "mark"
+                        && e.key
+                            .as_deref()
+                            .is_some_and(|key| key.starts_with("cell-editor-find-match-"))
+                })
+                .collect()
+        };
+        settle(&mut runtime);
+        assert_eq!(
+            marks(&runtime).len(),
+            8,
+            "every text-mode hit is highlighted"
+        );
+        assert!(marks(&runtime)
+            .iter()
+            .all(|mark| mark.label.as_deref() == Some("candidate")));
+        let marked = marks(&runtime);
+        let current_mark = marked
+            .iter()
+            .find(|mark| mark.key.as_deref() == Some("cell-editor-find-match-7"))
+            .expect("current text hit");
+        assert!(
+            is_strong(current_mark.fill),
+            "current text hit is emphasised"
+        );
+
+        let before = runtime.state.model.find_reveal_seq;
+        click_host_button(&mut runtime, "Next");
+        assert_eq!(
+            runtime.state.model.mode,
+            CellEditorMode::Text,
+            "Next stays in Text"
+        );
+        assert_eq!(runtime.state.model.find_current, 0);
+        assert_eq!(runtime.state.model.find_reveal_seq, before + 1);
+        assert_eq!(runtime.state.model.editor.selected(), "candidate");
+        click_host_button(&mut runtime, "Previous");
+        assert_eq!(
+            runtime.state.model.mode,
+            CellEditorMode::Text,
+            "Previous stays in Text"
+        );
+        assert_eq!(runtime.state.model.find_current, 7);
+        assert!(runtime.state.model.editor.text.contains("candidate"));
+        assert_ne!(
+            runtime.state.model.editor.text, original,
+            "Text mode compacts the JSON"
+        );
     }
 
     #[test]
@@ -2748,17 +3311,38 @@ mod tests {
         }
         runtime.frame(1.0 / 60.0);
         assert_eq!(runtime.state.model.mode, CellEditorMode::Tree);
+        let before = runtime.state.model.find_reveal_seq;
         click_host_button(&mut runtime, "Next");
-        assert_eq!(runtime.state.model.mode, CellEditorMode::Text);
+        assert_eq!(
+            runtime.state.model.mode,
+            CellEditorMode::Tree,
+            "Next never switches mode"
+        );
         assert!(runtime
             .elements()
             .iter()
-            .any(|e| e.key.as_deref() == Some("cell-editor-value-scroll")));
+            .any(|e| e.key.as_deref() == Some("cell-editor-json-tree")));
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("cell-editor-find-hit-$/name")));
+        assert!(
+            runtime.state.model.find_reveal_seq > before,
+            "Next requests a reveal"
+        );
         assert_eq!(runtime.state.model.editor.selected(), "needle");
         assert_eq!(runtime.state.model.editor.text, original);
-        runtime.state.model.mode = CellEditorMode::Tree;
+        let before = runtime.state.model.find_reveal_seq;
         click_host_button(&mut runtime, "Previous");
-        assert_eq!(runtime.state.model.mode, CellEditorMode::Text);
+        assert_eq!(
+            runtime.state.model.mode,
+            CellEditorMode::Tree,
+            "Previous never switches mode"
+        );
+        assert!(
+            runtime.state.model.find_reveal_seq > before,
+            "Previous requests a reveal"
+        );
         assert_eq!(runtime.state.model.editor.selected(), "needle");
         assert_eq!(runtime.state.model.editor.text, original);
     }

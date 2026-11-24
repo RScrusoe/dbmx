@@ -2,6 +2,7 @@ use super::*;
 use crate::cell_editor::PendingCellUpdate;
 use crate::cell_editor_view::CellEditorMode;
 use crate::complete_table_export_host::ExportContext;
+use rune::TextEdit;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -47,6 +48,76 @@ fn state_cell_editor_default_json_tree() -> State {
         false,
         false,
     ));
+    state
+}
+
+const FIND_QUERY: &str = "candidate";
+
+fn find_fixture_value() -> String {
+    r#"{
+  "candidate": {
+    "id": 42,
+    "name": "candidate-ali",
+    "email": "candidate@example.com"
+  },
+  "event": "candidate.created",
+  "notes": "candidate screening candidate pipeline",
+  "related": [
+    { "type": "candidate", "ref": 1 },
+    { "type": "candidate", "ref": 2 }
+  ]
+}"#
+    .into()
+}
+
+fn state_cell_editor_find(mode: CellEditorMode) -> State {
+    let mut state = state_cell_editor_plain();
+    let target = state
+        .cell_editor
+        .as_ref()
+        .and_then(|model| model.target.clone());
+    let mut model = cell_editor_view::CellEditorModel::new(
+        target,
+        cell_editor::CellValue::Text(find_fixture_value()),
+        false,
+        false,
+    );
+    model.mode = mode;
+    model.find = TextEdit::new(FIND_QUERY.to_owned());
+    model.find.set_selection(0, FIND_QUERY.len());
+    model.find.focused = true;
+    model.find_current = 0;
+    model.update_match_count();
+    assert!(
+        model.match_count >= 4,
+        "Find fixture needs >=4 matches, got {}",
+        model.match_count
+    );
+    state.cell_editor = Some(model);
+    state
+}
+
+fn state_cell_editor_find_json_tree() -> State {
+    state_cell_editor_find(CellEditorMode::Tree)
+}
+
+fn state_cell_editor_find_text() -> State {
+    state_cell_editor_find(CellEditorMode::Text)
+}
+
+const SELECTION_CONTRAST_QUERY: &str = "selected-text";
+
+fn state_text_input_selection_contrast() -> State {
+    let mut state = state_cell_editor_plain();
+    if let Some(model) = state.cell_editor.as_mut() {
+        let value_len = model.editor.text.len();
+        model.editor.set_selection(0, value_len);
+        model.find = TextEdit::new(SELECTION_CONTRAST_QUERY.to_owned());
+        model.find.set_selection(0, SELECTION_CONTRAST_QUERY.len());
+        model.find.focused = true;
+        model.update_match_count();
+        model.mode = CellEditorMode::Text;
+    }
     state
 }
 
@@ -172,6 +243,15 @@ fn visual_qa_modals_capture() {
             "cell-editor-default-json-tree",
             state_cell_editor_default_json_tree,
         ),
+        (
+            "cell-editor-find-json-tree",
+            state_cell_editor_find_json_tree,
+        ),
+        ("cell-editor-find-text", state_cell_editor_find_text),
+        (
+            "text-input-selection-contrast",
+            state_text_input_selection_contrast,
+        ),
         ("cell-editor-loading", state_cell_editor_loading),
         ("cell-editor-sql-null", state_cell_editor_sql_null),
         ("cell-editor-long-sql", state_cell_editor_long_sql),
@@ -230,6 +310,57 @@ fn visual_qa_modals_capture() {
                         "cell-editor-json-toggle-$",
                         "cell-editor-json-text-$",
                     ] {
+                        assert!(
+                            elements
+                                .iter()
+                                .any(|element| element.key.as_deref() == Some(key)),
+                            "missing {key}"
+                        );
+                    }
+                }
+                "cell-editor-find-json-tree" | "cell-editor-find-text" => {
+                    let model = runtime.state.cell_editor.as_ref().unwrap();
+                    assert_eq!(model.find.text, FIND_QUERY);
+                    assert!(model.match_count >= 4);
+                    assert_eq!(
+                        model.mode,
+                        if *slug == "cell-editor-find-json-tree" {
+                            CellEditorMode::Tree
+                        } else {
+                            CellEditorMode::Text
+                        }
+                    );
+                    let label = elements
+                        .iter()
+                        .find(|element| {
+                            element.key.as_deref() == Some("cell-editor-find-match-count")
+                        })
+                        .expect("find match count");
+                    assert!(label
+                        .text
+                        .as_deref()
+                        .is_some_and(|text| text.contains("matches")));
+                    if *slug == "cell-editor-find-json-tree" {
+                        assert!(elements.iter().any(|element| element
+                            .key
+                            .as_deref()
+                            .is_some_and(|key| key.starts_with("cell-editor-find-hit-"))));
+                    } else {
+                        let value = elements
+                            .iter()
+                            .find(|element| element.key.as_deref() == Some("cell-editor-text"))
+                            .expect("cell editor text");
+                        assert!(value
+                            .text
+                            .as_deref()
+                            .is_some_and(|text| text.contains(FIND_QUERY)));
+                    }
+                }
+                "text-input-selection-contrast" => {
+                    let model = runtime.state.cell_editor.as_ref().unwrap();
+                    assert_eq!(model.editor.selected(), model.editor.text.as_str());
+                    assert_eq!(model.find.selected(), SELECTION_CONTRAST_QUERY);
+                    for key in ["cell-editor-text", "cell-editor-find"] {
                         assert!(
                             elements
                                 .iter()
