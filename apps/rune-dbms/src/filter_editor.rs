@@ -245,11 +245,16 @@ pub struct FilterEditorModel {
     pub selected_row: Option<u64>,
 }
 
-/// Emitted only by Apply or Clear; the host must schedule any engine work.
+/// Emitted only by Apply, Clear, or a refresh with an invalid draft; the host
+/// must schedule any engine work.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FilterEditorEffect {
     Apply(Vec<TableFilterInput>),
     Clear,
+    /// Reload the current page without changing the applied filters or the
+    /// validation message. Mirrors Swift's refresh falling back to the last
+    /// applied filters while keeping an invalid draft on screen.
+    Refresh,
 }
 
 impl FilterEditorModel {

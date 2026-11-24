@@ -2386,38 +2386,11 @@ fn reset_row_detail_state(s: &mut State) {
     s.inspector_filter.replace_text(String::new());
 }
 
-/// The keyboard equivalent of the filter editor's Apply button. Keeping the
-/// validate / mark-applied / effect sequence here means Cmd+R and the button
-/// cannot drift into different filter or paging behaviour.
+/// Cmd+R is the Apply button: both call the same shared decision so an
+/// invalid draft keeps the applied filters and validation on screen while
+/// still requesting a fresh page.
 fn apply_filter_draft(s: &mut State) {
-    use filter_editor::FilterEditorEffect;
-    use filter_editor_view::FilterEditorHost;
-
-    let columns = s.filter_columns();
-    // An applied filter whose value was cleared means "remove this filter",
-    // not "apply a filter with no value". A brand-new empty row still reports
-    // the validation error, so Cmd+R cannot silently accept an unfinished row.
-    let every_enabled_value_cleared = !s.browse.filters.is_empty()
-        && s.filter_editor
-            .rows
-            .iter()
-            .filter(|row| row.enabled)
-            .all(|row| row.operator.requires_value() && row.displayed_value().trim().is_empty());
-    if every_enabled_value_cleared {
-        s.filter_editor.mark_applied(Vec::new());
-        s.filter_editor_effect(FilterEditorEffect::Apply(Vec::new()));
-        return;
-    }
-    let prepared = s
-        .filter_editor
-        .prepare(&columns, |col, val| s.convert_filter_value(col, val));
-    match prepared {
-        Ok(filters) => {
-            s.filter_editor.mark_applied(filters.clone());
-            s.filter_editor_effect(FilterEditorEffect::Apply(filters));
-        }
-        Err(error) => s.filter_editor.validation = Some(error),
-    }
+    filter_editor_view::apply_filter_draft(s);
 }
 
 fn choose_table(s: &mut State, name: String, refresh: bool) {
@@ -11893,29 +11866,87 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_command_r_reports_filter_validation_errors_without_refetching() {
-        let mut state = State::default();
-        fixture_grid_scene(&mut state);
-        state.engine = Some(isolated_test_engine("command-r-invalid-filter"));
-        state.filter_editor.restore(
-            &state.grid.column_metadata(),
-            &[],
-            &[filter_editor::FilterRowDraft {
-                enabled: true,
-                column: "event".into(),
-                operator: filter_editor::FilterOperator::Equal,
-                value: String::new(),
-                second_value: String::new(),
-            }],
+    fn shortcut_command_r_and_apply_button_refresh_while_keeping_an_invalid_draft() {
+        type Outcome = (bool, Vec<TableFilterInput>, bool, Vec<TableFilterInput>);
+        let run = |label: &str,
+                   applied: Vec<TableFilterInput>,
+                   draft: filter_editor::FilterRowDraft,
+                   by_button: bool|
+         -> Outcome {
+            let mut state = State::default();
+            fixture_grid_scene(&mut state);
+            state.engine = Some(isolated_test_engine(label));
+            let columns = state.grid.column_metadata();
+            state.browse.filters = applied.clone();
+            state.filter_editor.restore(&columns, &applied, &[draft]);
+            let before = state.page_generation;
+            let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+            runtime.on_key = Some(copy_shortcut);
+            runtime.frame(0.0);
+            if by_button {
+                click_element(&mut runtime, "filter-editor-apply");
+            } else {
+                command(&mut runtime, 'r');
+            }
+            (
+                runtime.state.page_generation > before,
+                runtime.state.browse.filters.clone(),
+                runtime.state.filter_editor.validation.is_some(),
+                runtime.state.filter_editor.applied.clone(),
+            )
+        };
+
+        let empty_value = || filter_editor::FilterRowDraft {
+            enabled: true,
+            column: "event".into(),
+            operator: filter_editor::FilterOperator::Equal,
+            value: String::new(),
+            second_value: String::new(),
+        };
+        let via_key = run("command-r-invalid-empty", Vec::new(), empty_value(), false);
+        let via_button = run("apply-invalid-empty", Vec::new(), empty_value(), true);
+        assert!(via_key.0, "Cmd+R on an empty filter row must still fetch");
+        assert_eq!(via_key, via_button, "Apply button and Cmd+R must agree");
+        assert!(via_key.1.is_empty(), "no filter is applied");
+        assert!(via_key.2, "the empty row keeps its validation message");
+        assert!(
+            via_key.3.is_empty(),
+            "the editor's applied snapshot is unchanged"
         );
-        let before = state.page_generation;
-        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
-        runtime.on_key = Some(copy_shortcut);
-        runtime.frame(0.0);
-        command(&mut runtime, 'r');
-        assert_eq!(runtime.state.page_generation, before);
-        assert!(runtime.state.filter_editor.validation.is_some());
-        assert!(runtime.state.browse.filters.is_empty());
+
+        let applied = vec![TableFilterInput {
+            column: "event".into(),
+            operator: TableFilterOperator::Equal,
+            value: Some("invoice.created".into()),
+            second_value: None,
+        }];
+        let missing_second = || filter_editor::FilterRowDraft {
+            enabled: true,
+            column: "created_at".into(),
+            operator: filter_editor::FilterOperator::Between,
+            value: "2026-01-01".into(),
+            second_value: String::new(),
+        };
+        let via_key = run(
+            "command-r-invalid-second",
+            applied.clone(),
+            missing_second(),
+            false,
+        );
+        let via_button = run(
+            "apply-invalid-second",
+            applied.clone(),
+            missing_second(),
+            true,
+        );
+        assert!(via_key.0, "Cmd+R on an invalid draft must still fetch");
+        assert_eq!(via_key, via_button, "Apply button and Cmd+R must agree");
+        assert_eq!(via_key.1, applied, "the last applied filters are retained");
+        assert!(via_key.2, "the validation message stays visible");
+        assert_eq!(
+            via_key.3, applied,
+            "the editor's applied snapshot is retained"
+        );
     }
 
     fn isolated_test_engine(label: &str) -> Arc<ExplorerEngine> {

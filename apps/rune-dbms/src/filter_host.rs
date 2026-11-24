@@ -62,6 +62,10 @@ impl FilterEditorHost for State {
         self.grid.column_metadata()
     }
 
+    fn has_applied_filters(&self) -> bool {
+        !self.browse.filters.is_empty()
+    }
+
     fn convert_filter_value(&self, column: &str, value: &str) -> String {
         convert_current_value(self, column, value, timestamp_host::cached_local_zone())
     }
@@ -108,6 +112,13 @@ impl FilterEditorHost for State {
             FilterEditorEffect::Clear => {
                 self.browse.filters.clear();
                 false
+            }
+            FilterEditorEffect::Refresh => {
+                self.browse.filter_draft = self.filter_editor.draft_rows();
+                if self.table.is_some() {
+                    crate::request_filter_page(self);
+                }
+                return;
             }
         };
         self.browse.filter_draft = self.filter_editor.draft_rows();
@@ -285,9 +296,24 @@ mod tests {
     }
 
     #[test]
-    fn invalid_filter_draft_does_not_apply_or_request_page() {
+    fn invalid_filter_draft_reports_validation_but_still_requests_a_page() {
         let mut state = crate::State::default();
         crate::fixture_grid_scene(&mut state);
+        let artifact_dir = std::env::temp_dir().join(format!(
+            "mydbms-rune-filter-host-invalid-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&artifact_dir);
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+        state.engine = Some(
+            my_dbms_ffi::ExplorerEngine::open(
+                artifact_dir
+                    .join("state.sqlite")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .expect("isolated test engine"),
+        );
         state.filter_editor.rows = vec![crate::filter_editor::FilterRow::new(
             "id".into(),
             crate::filter_editor::FilterOperator::Equal,
@@ -304,7 +330,7 @@ mod tests {
         runtime.frame(0.0);
 
         let before_filters = runtime.state.browse.filters.clone();
-        let before_status = runtime.state.status.clone();
+        let before_generation = runtime.state.page_generation;
 
         let click_apply = |rt: &mut rune::Runtime<crate::State>| {
             let rect = rt
@@ -328,13 +354,12 @@ mod tests {
             runtime.state.browse.filters, before_filters,
             "an invalid draft is not applied"
         );
-        assert_eq!(
-            runtime.state.status, before_status,
-            "an invalid draft dispatches zero page requests"
+        assert!(
+            runtime.state.page_generation > before_generation,
+            "an invalid draft still requests a refresh"
         );
 
-        // Positive control: a valid draft applies and does request a page,
-        // proving the unchanged status above reflects a suppressed request.
+        // Positive control: a valid draft promotes and fetches too.
         runtime.state.error = Some("stale filter error".into());
         runtime.state.filter_editor.rows[0].value = "5".into();
         click_apply(&mut runtime);
@@ -345,7 +370,7 @@ mod tests {
         );
         assert_eq!(
             runtime.state.status, FILTER_APPLIED_STATUS,
-            "filter apply reports the shared confirmation even without an engine"
+            "filter apply reports the shared confirmation"
         );
         assert!(
             runtime.state.error.is_none(),

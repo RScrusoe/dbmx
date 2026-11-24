@@ -20,9 +20,23 @@ fn column_select_width(columns: &[TableColumnRecord], label: TextStyle) -> f32 {
         .fold(COLUMN_SELECT_MIN_WIDTH, f32::max)
 }
 
-/// Apply and Enter share one path: validate, snapshot what was applied, dispatch.
-fn apply_filters<H: FilterEditorHost>(h: &mut H) {
+/// Apply, Enter, Remove, and Cmd+R share one path. A valid draft is promoted
+/// and an emptied applied value clears the filter; an invalid draft keeps the
+/// last applied filters and its validation message on screen. Every branch
+/// dispatches an effect, so a half-typed draft can never suppress a refresh.
+pub fn apply_filter_draft<H: FilterEditorHost>(h: &mut H) {
     let cols = h.filter_columns().to_vec();
+    let every_enabled_value_cleared = h.has_applied_filters()
+        && h.filter_editor()
+            .rows
+            .iter()
+            .filter(|row| row.enabled)
+            .all(|row| row.operator.requires_value() && row.displayed_value().trim().is_empty());
+    if every_enabled_value_cleared {
+        h.filter_editor_mut().mark_applied(Vec::new());
+        h.filter_editor_effect(FilterEditorEffect::Apply(Vec::new()));
+        return;
+    }
     let prepared = {
         let m = h.filter_editor();
         m.prepare(&cols, |col, val| h.convert_filter_value(col, val))
@@ -32,7 +46,10 @@ fn apply_filters<H: FilterEditorHost>(h: &mut H) {
             h.filter_editor_mut().mark_applied(filters.clone());
             h.filter_editor_effect(FilterEditorEffect::Apply(filters));
         }
-        Err(error) => h.filter_editor_mut().validation = Some(error),
+        Err(error) => {
+            h.filter_editor_mut().validation = Some(error);
+            h.filter_editor_effect(FilterEditorEffect::Refresh);
+        }
     }
 }
 
@@ -78,7 +95,13 @@ pub trait FilterEditorHost: 'static {
     fn filter_editor(&self) -> &FilterEditorModel;
     fn filter_editor_mut(&mut self) -> &mut FilterEditorModel;
     fn filter_columns(&self) -> Vec<TableColumnRecord>;
-    /// Called only at Apply/Clear. Implementations enqueue work off-thread.
+    /// Whether a filter is currently applied. Only an applied filter whose
+    /// value was emptied means "clear"; a brand-new empty row reports the
+    /// validation error instead.
+    fn has_applied_filters(&self) -> bool {
+        !self.filter_editor().applied.is_empty()
+    }
+    /// Called only at Apply/Clear/Refresh. Implementations enqueue work off-thread.
     fn filter_editor_effect(&mut self, effect: FilterEditorEffect);
     /// Mirrors the text field for older shell shortcuts while edits remain local.
     fn filter_value_changed(&mut self, _value: &str) {}
@@ -169,7 +192,7 @@ pub fn view<H: FilterEditorHost>(
     header = header.child(
         Button::new("Apply filters")
             .variant(ButtonVariant::Submit)
-            .on_press(|h: &mut H| apply_filters(h))
+            .on_press(|h: &mut H| apply_filter_draft(h))
             .build(kit)
             .key("filter-editor-apply"),
     );
@@ -336,7 +359,7 @@ pub fn view<H: FilterEditorHost>(
                     h.filter_editor_mut().edit_value(id, false, value.clone());
                     h.filter_value_changed(&value);
                 })
-                .on_submit(move |h: &mut H, _| apply_filters(h))
+                .on_submit(move |h: &mut H, _| apply_filter_draft(h))
                 .build(kit)
                 .key(format!("filter-value-{id}"));
             line = if first_row {
@@ -365,7 +388,7 @@ pub fn view<H: FilterEditorHost>(
                         h.filter_editor_mut().edit_value(id, true, value.clone());
                         h.filter_value_changed(&value);
                     })
-                    .on_submit(move |h: &mut H, _| apply_filters(h))
+                    .on_submit(move |h: &mut H, _| apply_filter_draft(h))
                     .build(kit)
                     .key(format!("filter-second-value-{id}"));
                 line = line.child(second);
@@ -378,7 +401,7 @@ pub fn view<H: FilterEditorHost>(
                 .on_press(move |h: &mut H| {
                     let cols = h.filter_columns().to_vec();
                     h.filter_editor_mut().remove_row(id, &cols);
-                    apply_filters(h);
+                    apply_filter_draft(h);
                 })
                 .build(kit)
                 .key(format!("filter-remove-{id}")),
@@ -498,6 +521,54 @@ mod runtime_tests {
         h.model.selected_row = h.model.rows.first().map(|r| r.id);
         h
     }
+
+    #[test]
+    fn shared_filter_apply_path_promotes_valid_refreshes_invalid_and_clears_emptied_values() {
+        let mut host = synthetic_host();
+        host.model.applied = vec![my_dbms_ffi::TableFilterInput {
+            column: "email".into(),
+            operator: TableFilterOperator::Equal,
+            value: Some("kept@example.com".into()),
+            second_value: None,
+        }];
+
+        apply_filter_draft(&mut host);
+        assert_eq!(host.model.applied.len(), 1);
+        assert_eq!(host.model.applied[0].column, "amount");
+        assert!(host.model.validation.is_none());
+        assert!(
+            matches!(&host.effects[..], [FilterEditorEffect::Apply(v)] if v == &host.model.applied),
+            "a valid draft is promoted and fetched: {:?}",
+            host.effects
+        );
+        let promoted = host.model.applied.clone();
+
+        host.effects.clear();
+        host.model.rows[0].second_value = String::new();
+        apply_filter_draft(&mut host);
+        assert_eq!(
+            host.model.applied, promoted,
+            "an invalid draft never changes the applied filters"
+        );
+        assert!(host.model.validation.is_some());
+        assert!(
+            matches!(&host.effects[..], [FilterEditorEffect::Refresh]),
+            "an invalid draft still requests a refresh: {:?}",
+            host.effects
+        );
+
+        host.effects.clear();
+        host.model.rows[0].value = String::new();
+        apply_filter_draft(&mut host);
+        assert!(host.model.applied.is_empty());
+        assert!(host.model.validation.is_none());
+        assert!(
+            matches!(&host.effects[..], [FilterEditorEffect::Apply(v)] if v.is_empty()),
+            "emptying an applied value clears the filter and fetches: {:?}",
+            host.effects
+        );
+    }
+
     fn headless_view(h: &Host, cx: &mut Cx<Host>) -> El {
         runtime_view(h, cx)
     }
