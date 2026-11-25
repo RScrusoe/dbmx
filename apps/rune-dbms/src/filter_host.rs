@@ -296,6 +296,37 @@ mod tests {
     }
 
     #[test]
+    fn host_conversion_leaves_text_and_json_filter_values_untouched() {
+        let mut state = crate::State::default();
+        crate::fixture_grid_scene(&mut state);
+        let columns = state.grid.column_metadata();
+        let typed = "  key: \"value\"  ";
+        for (column, operator) in [
+            ("payload", crate::filter_editor::FilterOperator::Contains),
+            ("event", crate::filter_editor::FilterOperator::StartsWith),
+        ] {
+            let mut model = crate::filter_editor::FilterEditorModel::default();
+            model.rows.push(crate::filter_editor::FilterRow::new(
+                column.into(),
+                operator,
+                true,
+                typed.into(),
+                String::new(),
+            ));
+            let filters = model
+                .prepare(&columns, |column, value| {
+                    state.convert_filter_value(column, value)
+                })
+                .unwrap();
+            assert_eq!(
+                filters[0].value.as_deref(),
+                Some(typed),
+                "{operator:?} on {column} binds the exact typed bytes"
+            );
+        }
+    }
+
+    #[test]
     fn invalid_filter_draft_reports_validation_but_still_requests_a_page() {
         let mut state = crate::State::default();
         crate::fixture_grid_scene(&mut state);

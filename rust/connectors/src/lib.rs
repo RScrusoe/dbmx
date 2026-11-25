@@ -154,6 +154,8 @@ pub const DEFAULT_QUERY_TIMEOUT_SECS: u32 = 15;
 /// Floor for an explicit user-requested database sort: unindexed investigation
 /// sorts can take far longer than an ordinary bounded page query.
 const EXPLICIT_SORT_QUERY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Substring scans cannot use a normal index, so their page budget is widened.
+const CONTAINS_QUERY_TIMEOUT_MULTIPLIER: u32 = 3;
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_POOL_CONNECTIONS: u32 = 4;
 /// One repeatable read view for the whole multi-page export. `READ ONLY` is
@@ -912,6 +914,7 @@ impl MySqlExplorer {
         table: &str,
         count_sql: &str,
         filter_values: &[&str],
+        count_timeout: CountTimeout,
     ) -> Result<u64, ConnectorError> {
         let sql = format!("EXPLAIN {count_sql}");
         let mut span =
@@ -925,11 +928,9 @@ impl MySqlExplorer {
         for value in filter_values {
             query = query.bind(*value);
         }
-        let rows = tokio::time::timeout(COUNT_QUERY_TIMEOUT, query.fetch_all(&mut **connection))
+        let rows = count_timeout
+            .wait("estimate rows", query.fetch_all(&mut **connection))
             .await
-            .map_err(|_| ConnectorError::OperationTimedOut {
-                operation: "estimate rows",
-            })
             .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "estimate rows")));
         let rows = complete_diagnostic(&self.diagnostics, span, rows, |rows| DiagnosticDetails {
             rows: Some(rows.len() as u64),
@@ -939,15 +940,16 @@ impl MySqlExplorer {
         Ok(rows.first().map_or(0, explained_row_estimate))
     }
 
-    /// Acquires one connection for a count enrichment under the short count
-    /// timeout. Counts degrade to nothing rather than holding a connection
-    /// as long as an ordinary query may.
-    async fn acquire_count_connection(&self) -> Result<PoolConnection<MySql>, ConnectorError> {
-        tokio::time::timeout(COUNT_QUERY_TIMEOUT, self.pool.acquire())
-            .await
-            .map_err(|_| ConnectorError::OperationTimedOut {
-                operation: "acquire connection",
-            })?
+    /// Acquires one connection for a count enrichment under the count budget
+    /// derived from the request filters. Counts degrade to nothing rather
+    /// than holding a connection as long as an ordinary query may.
+    async fn acquire_count_connection(
+        &self,
+        count_timeout: CountTimeout,
+    ) -> Result<PoolConnection<MySql>, ConnectorError> {
+        count_timeout
+            .wait("acquire connection", self.pool.acquire())
+            .await?
             .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))
     }
 
@@ -959,6 +961,7 @@ impl MySqlExplorer {
         table: &str,
         count_sql: &str,
         filter_values: &[&str],
+        count_timeout: CountTimeout,
     ) -> Result<TableRowCount, ConnectorError> {
         let mut span = self.diagnostics.begin_statement(
             "count rows",
@@ -975,11 +978,9 @@ impl MySqlExplorer {
         for value in filter_values {
             query = query.bind(*value);
         }
-        let counted = tokio::time::timeout(COUNT_QUERY_TIMEOUT, query.fetch_one(&mut **connection))
+        let counted = count_timeout
+            .wait("count rows", query.fetch_one(&mut **connection))
             .await
-            .map_err(|_| ConnectorError::OperationTimedOut {
-                operation: "count rows",
-            })
             .and_then(|result| result.map_err(|error| map_sqlx_error(&error, "count rows")));
         let counted =
             complete_diagnostic(&self.diagnostics, span, counted, |_| DiagnosticDetails {
@@ -1487,12 +1488,15 @@ impl MySqlExplorer {
         validate_identifier(table, "table")?;
         validate_page_request(request)?;
         let acquire_started = Instant::now();
-        let mut connection = tokio::time::timeout(self.query_timeout, self.pool.acquire())
-            .await
-            .map_err(|_| ConnectorError::OperationTimedOut {
-                operation: "acquire connection",
-            })?
-            .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
+        let mut connection = tokio::time::timeout(
+            effective_query_timeout(&request.filters, self.query_timeout),
+            self.pool.acquire(),
+        )
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "acquire connection",
+        })?
+        .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
         let connection_acquire_ms = elapsed_ms(acquire_started);
 
         fetch_keyset_page_rows(
@@ -1780,12 +1784,15 @@ impl DatabaseExplorer for MySqlExplorer {
         validate_identifier(table, "table")?;
         validate_page_request(request)?;
         let acquire_started = Instant::now();
-        let mut connection = tokio::time::timeout(self.query_timeout, self.pool.acquire())
-            .await
-            .map_err(|_| ConnectorError::OperationTimedOut {
-                operation: "acquire connection",
-            })?
-            .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
+        let mut connection = tokio::time::timeout(
+            effective_query_timeout(&request.filters, self.query_timeout),
+            self.pool.acquire(),
+        )
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "acquire connection",
+        })?
+        .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
         let connection_acquire_ms = elapsed_ms(acquire_started);
 
         let metadata_started = Instant::now();
@@ -1854,12 +1861,15 @@ impl DatabaseExplorer for MySqlExplorer {
         validate_identifier(table, "table")?;
         validate_page_request(request)?;
         let acquire_started = Instant::now();
-        let mut connection = tokio::time::timeout(self.query_timeout, self.pool.acquire())
-            .await
-            .map_err(|_| ConnectorError::OperationTimedOut {
-                operation: "acquire connection",
-            })?
-            .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
+        let mut connection = tokio::time::timeout(
+            effective_query_timeout(&request.filters, self.query_timeout),
+            self.pool.acquire(),
+        )
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "acquire connection",
+        })?
+        .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
         let connection_acquire_ms = elapsed_ms(acquire_started);
 
         fetch_page_rows(
@@ -1892,12 +1902,15 @@ impl DatabaseExplorer for MySqlExplorer {
         validate_identifier(table, "table")?;
         validate_page_request(request)?;
         let acquire_started = Instant::now();
-        let mut connection = tokio::time::timeout(self.query_timeout, self.pool.acquire())
-            .await
-            .map_err(|_| ConnectorError::OperationTimedOut {
-                operation: "acquire connection",
-            })?
-            .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
+        let mut connection = tokio::time::timeout(
+            effective_query_timeout(&request.filters, self.query_timeout),
+            self.pool.acquire(),
+        )
+        .await
+        .map_err(|_| ConnectorError::OperationTimedOut {
+            operation: "acquire connection",
+        })?
+        .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
         let connection_acquire_ms = elapsed_ms(acquire_started);
 
         fetch_page_rows(
@@ -1967,10 +1980,18 @@ impl DatabaseExplorer for MySqlExplorer {
         validate_identifier(table, "table")?;
         let (count_sql, filter_values) =
             build_count_query(database, table, columns, &request.filters)?;
+        let count_timeout = CountTimeout::for_filters(&request.filters);
 
-        let mut connection = self.acquire_count_connection().await?;
+        let mut connection = self.acquire_count_connection(count_timeout).await?;
         let estimate = self
-            .estimated_row_count(&mut connection, database, table, &count_sql, &filter_values)
+            .estimated_row_count(
+                &mut connection,
+                database,
+                table,
+                &count_sql,
+                &filter_values,
+                count_timeout,
+            )
             .await?;
         Ok(TableRowCount {
             value: estimate,
@@ -1989,10 +2010,18 @@ impl DatabaseExplorer for MySqlExplorer {
         validate_identifier(table, "table")?;
         let (count_sql, filter_values) =
             build_count_query(database, table, columns, &request.filters)?;
+        let count_timeout = CountTimeout::for_filters(&request.filters);
 
-        let mut connection = self.acquire_count_connection().await?;
+        let mut connection = self.acquire_count_connection(count_timeout).await?;
         let estimate = self
-            .estimated_row_count(&mut connection, database, table, &count_sql, &filter_values)
+            .estimated_row_count(
+                &mut connection,
+                database,
+                table,
+                &count_sql,
+                &filter_values,
+                count_timeout,
+            )
             .await?;
         if estimate > EXACT_COUNT_ROW_LIMIT {
             return Ok(TableRowCount {
@@ -2001,8 +2030,15 @@ impl DatabaseExplorer for MySqlExplorer {
             });
         }
 
-        self.run_exact_count(&mut connection, database, table, &count_sql, &filter_values)
-            .await
+        self.run_exact_count(
+            &mut connection,
+            database,
+            table,
+            &count_sql,
+            &filter_values,
+            count_timeout,
+        )
+        .await
     }
 
     async fn update_cell(
@@ -4350,14 +4386,59 @@ fn resolve_effective_sort(
     heuristic_default_sort(columns)
 }
 
+/// A substring/prefix scan has no usable index, so give the browse page three
+/// times the configured query budget. Other filters keep the base budget.
+fn effective_query_timeout(filters: &[TableFilter], query_timeout: Duration) -> Duration {
+    let searching = filters.iter().any(|filter| {
+        matches!(
+            filter.operator,
+            FilterOperator::Contains
+                | FilterOperator::DoesNotContain
+                | FilterOperator::StartsWith
+                | FilterOperator::DoesNotStartWith
+                | FilterOperator::EndsWith
+                | FilterOperator::DoesNotEndWith
+        )
+    });
+    if searching {
+        query_timeout.saturating_mul(CONTAINS_QUERY_TIMEOUT_MULTIPLIER)
+    } else {
+        query_timeout
+    }
+}
+
+/// The one budget shared by every wait on the count path. Derived from the
+/// request filters once so the estimate, connection acquire, and exact count
+/// cannot disagree: substring scans widen all three together, other filters
+/// keep the short count base budget.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CountTimeout(Duration);
+
+impl CountTimeout {
+    fn for_filters(filters: &[TableFilter]) -> Self {
+        Self(effective_query_timeout(filters, COUNT_QUERY_TIMEOUT))
+    }
+
+    async fn wait<T>(
+        self,
+        operation: &'static str,
+        future: impl std::future::Future<Output = T>,
+    ) -> Result<T, ConnectorError> {
+        tokio::time::timeout(self.0, future)
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut { operation })
+    }
+}
+
 fn table_page_query_timeout(request: &TableBrowseRequest, query_timeout: Duration) -> Duration {
+    let budget = effective_query_timeout(&request.filters, query_timeout);
     // `sort` is the caller's explicit (or restored, previously explicit)
     // database sort. Connector-chosen default sorts stay on the ordinary
     // budget; a configured budget above the floor is preserved for sorts too.
     if request.sort.is_some() {
-        query_timeout.max(EXPLICIT_SORT_QUERY_TIMEOUT)
+        budget.max(EXPLICIT_SORT_QUERY_TIMEOUT)
     } else {
-        query_timeout
+        budget
     }
 }
 
@@ -5335,7 +5416,9 @@ fn filter_operator_supports_column(operator: FilterOperator, data_type: &str) ->
         | FilterOperator::MatchesRegex
         | FilterOperator::DoesNotMatchRegex
         | FilterOperator::IsEmpty
-        | FilterOperator::IsNotEmpty => kind == ColumnKind::Text,
+        | FilterOperator::IsNotEmpty => {
+            matches!(kind, ColumnKind::Text | ColumnKind::Json)
+        }
         FilterOperator::IsTrue | FilterOperator::IsFalse => kind == ColumnKind::Boolean,
         FilterOperator::JsonContains
         | FilterOperator::JsonDoesNotContain
@@ -6383,8 +6466,9 @@ mod tests {
         validate_bound, validate_cell_read_request, validate_cell_update_request,
         validate_export_request, validate_page_request, validate_query_request,
         validate_query_statement, validate_row_delete_request, validate_visible_columns,
-        ColumnDescription, ConnectorError, DatabaseExplorer, MySqlExplorer, PoolStateAtFailure,
-        ALLOWED_EXPORT_ROWS, ALLOWED_PAGE_ROWS, COUNT_QUERY_TIMEOUT, EXACT_COUNT_ROW_LIMIT,
+        ColumnDescription, ConnectorError, CountTimeout, DatabaseExplorer, MySqlExplorer,
+        PoolStateAtFailure, ALLOWED_EXPORT_ROWS, ALLOWED_PAGE_ROWS,
+        CONTAINS_QUERY_TIMEOUT_MULTIPLIER, COUNT_QUERY_TIMEOUT, EXACT_COUNT_ROW_LIMIT,
         LIVENESS_PING_IDLE_THRESHOLD, MAX_EXPORT_ROWS, MAX_PAGE_ROWS, MAX_QUERY_ROWS,
         MAX_ROW_DELETE_COUNT,
     };
@@ -9502,6 +9586,179 @@ mod tests {
 
         let raised = Duration::from_secs(90);
         assert_eq!(super::table_page_query_timeout(&sorted, raised), raised);
+    }
+
+    #[test]
+    fn effective_query_timeout_widens_only_substring_search_filters() {
+        assert_eq!(super::CONTAINS_QUERY_TIMEOUT_MULTIPLIER, 3);
+        let base = Duration::from_secs(7);
+        let widened = Duration::from_secs(21);
+
+        assert_eq!(super::effective_query_timeout(&[], base), base);
+        assert_eq!(
+            super::effective_query_timeout(
+                &[TableFilter {
+                    column: "payload".into(),
+                    operator: FilterOperator::Equal,
+                    value: Some("x".into()),
+                    second_value: None,
+                }],
+                base
+            ),
+            base,
+            "an ordinary filter keeps the configured budget"
+        );
+        for operator in [
+            FilterOperator::Contains,
+            FilterOperator::DoesNotContain,
+            FilterOperator::StartsWith,
+            FilterOperator::DoesNotStartWith,
+            FilterOperator::EndsWith,
+            FilterOperator::DoesNotEndWith,
+        ] {
+            let filters = [TableFilter {
+                column: "payload".into(),
+                operator,
+                value: Some("x".into()),
+                second_value: None,
+            }];
+            assert_eq!(
+                super::effective_query_timeout(&filters, base),
+                widened,
+                "{operator:?} gets three times the budget"
+            );
+
+            let mut request = request(25);
+            request.filters = filters.to_vec();
+            assert_eq!(super::table_page_query_timeout(&request, base), widened);
+        }
+    }
+
+    #[test]
+    fn count_timeout_keeps_the_five_second_base_for_ordinary_filters() {
+        assert_eq!(COUNT_QUERY_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(
+            CountTimeout::for_filters(&[]),
+            CountTimeout(COUNT_QUERY_TIMEOUT)
+        );
+        for operator in [
+            FilterOperator::Equal,
+            FilterOperator::NotEqual,
+            FilterOperator::In,
+            FilterOperator::NotIn,
+            FilterOperator::GreaterThan,
+            FilterOperator::GreaterOrEqual,
+            FilterOperator::LessThan,
+            FilterOperator::LessOrEqual,
+            FilterOperator::Between,
+            FilterOperator::NotBetween,
+            FilterOperator::IsEmpty,
+            FilterOperator::IsNotEmpty,
+            FilterOperator::IsTrue,
+            FilterOperator::IsFalse,
+            FilterOperator::MatchesRegex,
+            FilterOperator::DoesNotMatchRegex,
+            FilterOperator::JsonContains,
+            FilterOperator::JsonDoesNotContain,
+            FilterOperator::HasJsonPath,
+            FilterOperator::DoesNotHaveJsonPath,
+            FilterOperator::IsNull,
+            FilterOperator::IsNotNull,
+        ] {
+            let filters = [TableFilter {
+                column: "payload".into(),
+                operator,
+                value: Some("x".into()),
+                second_value: None,
+            }];
+            assert_eq!(
+                CountTimeout::for_filters(&filters),
+                CountTimeout(Duration::from_secs(5)),
+                "{operator:?} must keep the base count budget"
+            );
+        }
+    }
+
+    #[test]
+    fn count_timeout_triples_for_every_substring_filter_operator() {
+        let widened = CountTimeout(Duration::from_secs(15));
+        assert_eq!(
+            widened,
+            CountTimeout(COUNT_QUERY_TIMEOUT * CONTAINS_QUERY_TIMEOUT_MULTIPLIER)
+        );
+        for operator in [
+            FilterOperator::Contains,
+            FilterOperator::DoesNotContain,
+            FilterOperator::StartsWith,
+            FilterOperator::DoesNotStartWith,
+            FilterOperator::EndsWith,
+            FilterOperator::DoesNotEndWith,
+        ] {
+            let filters = [TableFilter {
+                column: "payload".into(),
+                operator,
+                value: Some("x".into()),
+                second_value: None,
+            }];
+            assert_eq!(
+                CountTimeout::for_filters(&filters),
+                widened,
+                "{operator:?} must widen the count budget to 15s"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn all_three_count_waits_enforce_the_derived_budget() {
+        // Every wait on the count path goes through `CountTimeout::wait`, so
+        // the same filter-derived budget bounds the estimate EXPLAIN, the
+        // connection acquire, and the exact COUNT fetch.
+        let short = CountTimeout(Duration::from_millis(1));
+        for operation in ["estimate rows", "acquire connection", "count rows"] {
+            assert_eq!(
+                short.wait(operation, std::future::pending::<()>()).await,
+                Err(ConnectorError::OperationTimedOut { operation }),
+                "the {operation} wait must enforce its count budget"
+            );
+        }
+        assert_eq!(
+            short.wait("count rows", std::future::ready(7)).await,
+            Ok(7),
+            "a completed wait must pass its value through"
+        );
+    }
+
+    #[test]
+    fn json_column_substring_predicates_bind_the_typed_value_exactly() {
+        let columns = vec![typed_column("payload", "json")];
+        let typed = "  key: \"value\"  ";
+        for (operator, expected_clause, expected_values) in [
+            (
+                FilterOperator::Contains,
+                " WHERE LOCATE(?, `payload`) > 0",
+                vec![typed],
+            ),
+            (
+                FilterOperator::StartsWith,
+                " WHERE LEFT(`payload`, CHAR_LENGTH(?)) = ?",
+                vec![typed, typed],
+            ),
+            (
+                FilterOperator::EndsWith,
+                " WHERE RIGHT(`payload`, CHAR_LENGTH(?)) = ?",
+                vec![typed, typed],
+            ),
+        ] {
+            let filters = [TableFilter {
+                column: "payload".into(),
+                operator,
+                value: Some(typed.into()),
+                second_value: None,
+            }];
+            let (clause, values) = super::build_filter_clause(&columns, &filters).unwrap();
+            assert_eq!(clause, expected_clause);
+            assert_eq!(values, expected_values, "{operator:?} binds typed bytes");
+        }
     }
 
     #[test]

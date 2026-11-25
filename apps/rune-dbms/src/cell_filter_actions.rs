@@ -223,7 +223,7 @@ mod tests {
         ];
         assert_eq!(
             available_operators(Some(&col("n", "varchar(255)", true))),
-            text
+            text.clone()
         );
         for ty in ["decimal(10,2)", "datetime(6)", "bigint unsigned", "year"] {
             assert_eq!(
@@ -239,15 +239,15 @@ mod tests {
         assert_eq!(
             available_operators(Some(&col("j", "json", true))),
             vec![
-                JsonContains,
-                JsonDoesNotContain,
-                HasJsonPath,
-                DoesNotHaveJsonPath,
-                Equal,
-                NotEqual,
-                IsNull,
-                IsNotNull
+                text.clone(),
+                vec![
+                    JsonContains,
+                    JsonDoesNotContain,
+                    HasJsonPath,
+                    DoesNotHaveJsonPath
+                ]
             ]
+            .concat()
         );
         assert_eq!(
             available_operators(Some(&col("b", "longblob", true))),

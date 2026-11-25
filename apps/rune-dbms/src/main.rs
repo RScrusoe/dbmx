@@ -12579,6 +12579,86 @@ mod tests {
     }
 
     #[test]
+    fn mounted_json_contains_filter_keeps_typed_value_and_requests_a_page() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(isolated_test_engine("json-contains-exact-value"));
+        state.filter_editor.restore(
+            &state.grid.column_metadata(),
+            &[],
+            &[filter_editor::FilterRowDraft {
+                enabled: true,
+                column: "payload".into(),
+                operator: filter_editor::FilterOperator::Equal,
+                value: String::new(),
+                second_value: String::new(),
+            }],
+        );
+        let before = state.page_generation;
+        // The real app always has an active handle; install one so Apply
+        // actually dispatches a page request to the worker.
+        let sink = App::new(AppSpec::new("test", (100.0, 100.0), State::default, view));
+        ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = Some(sink.handle()));
+        let mut runtime = Runtime::new(state, view, (1000.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let id = runtime.state.filter_editor.rows[0].id;
+
+        click_element(&mut runtime, &format!("filter-operator-{id}-trigger"));
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.text.as_deref() == Some("Contains"))
+            .expect("plain Contains option is offered on a JSON column")
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            runtime.state.filter_editor.rows[0].operator,
+            filter_editor::FilterOperator::Contains
+        );
+
+        click_element(&mut runtime, "filter-value");
+        let typed = "  key: \"value\"  ";
+        type_into(&mut runtime, typed);
+        assert_eq!(runtime.state.filter_editor.rows[0].displayed_value(), typed);
+
+        click_element(&mut runtime, "filter-editor-apply");
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.browse.filters.len(), 1);
+        assert_eq!(
+            runtime.state.browse.filters[0].operator,
+            my_dbms_ffi::TableFilterOperator::Contains
+        );
+        assert_eq!(
+            runtime.state.browse.filters[0].value.as_deref(),
+            Some(typed),
+            "applied filter value is byte-identical to what was typed"
+        );
+        assert!(
+            runtime.state.page_generation > before,
+            "Apply dispatched a page request"
+        );
+        let key = tabs_host::contextual_ui_key(
+            &runtime.state,
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+        );
+        let dispatched = runtime.state.ui_sessions.get(&key);
+        assert_eq!(dispatched.filters.len(), 1);
+        assert_eq!(
+            dispatched.filters[0].value.as_deref(),
+            Some(typed),
+            "the page request carries the exact typed value"
+        );
+
+        ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = None);
+        drop(sink);
+    }
+
+    #[test]
     fn shortcut_command_digits_select_nth_tab_and_ignore_nine() {
         let mut state = State::default();
         fixture_grid_scene(&mut state);

@@ -483,18 +483,34 @@ impl FilterEditorModel {
             if r.column.is_empty() {
                 return Err(FilterValidationError::MissingColumn);
             }
-            let ops = available_operators(columns.iter().find(|c| c.name == r.column));
+            let column = columns.iter().find(|c| c.name == r.column);
+            let ops = available_operators(column);
             if !ops.contains(&r.operator) {
                 return Err(FilterValidationError::UnsupportedOperator);
             }
-            let raw = r.displayed_value().trim();
-            let second = r.displayed_second_value().trim();
-            if r.operator.requires_value() && raw.is_empty() {
+            let exact = preserves_typed_value(r.operator, column);
+            let raw = r.displayed_value();
+            let second = r.displayed_second_value();
+            let missing = |value: &str| {
+                if exact {
+                    value.is_empty()
+                } else {
+                    value.trim().is_empty()
+                }
+            };
+            if r.operator.requires_value() && missing(raw) {
                 return Err(FilterValidationError::MissingValue);
             }
-            if r.operator.requires_second_value() && second.is_empty() {
+            if r.operator.requires_second_value() && missing(second) {
                 return Err(FilterValidationError::MissingSecondValue);
             }
+            let convert_value = |value: &str| {
+                if exact {
+                    value.to_owned()
+                } else {
+                    convert(&r.column, value.trim())
+                }
+            };
             let value = if matches!(
                 r.operator,
                 FilterOperator::InList | FilterOperator::NotInList
@@ -504,12 +520,12 @@ impl FilterEditorModel {
                     .collect::<Vec<_>>()
                     .join(", ")
             } else if r.operator.requires_value() {
-                convert(&r.column, raw)
+                convert_value(raw)
             } else {
                 String::new()
             };
             let second_value = if r.operator.requires_second_value() {
-                convert(&r.column, second)
+                convert_value(second)
             } else {
                 String::new()
             };
@@ -558,6 +574,56 @@ fn row_key(r: &FilterRow) -> (bool, String, FilterOperator, String, String) {
     )
 }
 
+/// Text-style predicates bind exactly what was typed: no trimming, no
+/// timestamp canonicalization, and no case changes. Case and collation remain
+/// the server's concern. Numeric and date predicates keep their conversion.
+fn preserves_typed_value(operator: FilterOperator, column: Option<&TableColumnRecord>) -> bool {
+    use FilterOperator::*;
+    if matches!(
+        operator,
+        Contains
+            | DoesNotContain
+            | StartsWith
+            | DoesNotStartWith
+            | EndsWith
+            | DoesNotEndWith
+            | MatchesRegex
+            | DoesNotMatchRegex
+    ) {
+        return true;
+    }
+    if !matches!(operator, Equal | NotEqual) {
+        return false;
+    }
+    let Some(c) = column else {
+        return false;
+    };
+    let t = c.data_type.to_lowercase();
+    !(t == "bool"
+        || t == "boolean"
+        || t.starts_with("tinyint(1)")
+        || [
+            "int",
+            "decimal",
+            "numeric",
+            "float",
+            "double",
+            "real",
+            "date",
+            "time",
+            "year",
+            "bit",
+            "binary",
+            "blob",
+            "geometry",
+            "point",
+            "linestring",
+            "polygon",
+        ]
+        .iter()
+        .any(|x| t.contains(x)))
+}
+
 pub fn available_operators(column: Option<&TableColumnRecord>) -> Vec<FilterOperator> {
     use FilterOperator::*;
     let Some(c) = column else {
@@ -571,15 +637,6 @@ pub fn available_operators(column: Option<&TableColumnRecord>) -> Vec<FilterOper
     };
     let mut v = if t == "bool" || t == "boolean" || t.starts_with("tinyint(1)") {
         vec![IsTrue, IsFalse, Equal, NotEqual]
-    } else if t == "json" {
-        vec![
-            JsonContains,
-            JsonDoesNotContain,
-            HasJsonPath,
-            DoesNotHaveJsonPath,
-            Equal,
-            NotEqual,
-        ]
     } else if [
         "int", "decimal", "numeric", "float", "double", "real", "date", "time", "year", "bit",
     ]
@@ -629,6 +686,16 @@ pub fn available_operators(column: Option<&TableColumnRecord>) -> Vec<FilterOper
         ]
     };
     v.extend(nulls);
+    if t == "json" {
+        // Plain substring operators come first for JSON columns too. The
+        // JSON-specific operators remain available, but as last options.
+        v.extend([
+            JsonContains,
+            JsonDoesNotContain,
+            HasJsonPath,
+            DoesNotHaveJsonPath,
+        ]);
+    }
     v
 }
 fn default_operator(ops: &[FilterOperator]) -> FilterOperator {
@@ -708,6 +775,151 @@ mod tests {
             FilterOperator::IsTrue
         );
     }
+
+    #[test]
+    fn json_columns_offer_text_operators_first_and_json_operators_last() {
+        let expected_text_and_general = vec![
+            FilterOperator::Contains,
+            FilterOperator::DoesNotContain,
+            FilterOperator::StartsWith,
+            FilterOperator::DoesNotStartWith,
+            FilterOperator::EndsWith,
+            FilterOperator::DoesNotEndWith,
+            FilterOperator::Equal,
+            FilterOperator::NotEqual,
+            FilterOperator::InList,
+            FilterOperator::NotInList,
+            FilterOperator::MatchesRegex,
+            FilterOperator::DoesNotMatchRegex,
+            FilterOperator::IsEmpty,
+            FilterOperator::IsNotEmpty,
+            FilterOperator::IsNull,
+            FilterOperator::IsNotNull,
+        ];
+        let json_operators = [
+            FilterOperator::JsonContains,
+            FilterOperator::JsonDoesNotContain,
+            FilterOperator::HasJsonPath,
+            FilterOperator::DoesNotHaveJsonPath,
+        ];
+
+        for data_type in ["json", "JSON"] {
+            let ops = available_operators(Some(&col("payload", data_type, true, "")));
+            assert_eq!(
+                &ops[..expected_text_and_general.len()],
+                &expected_text_and_general[..],
+                "substring operators precede every JSON-specific operator for {data_type}"
+            );
+            assert_eq!(
+                &ops[expected_text_and_general.len()..],
+                &json_operators,
+                "JSON-specific operators are the last options for {data_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn string_like_columns_offer_substring_operators_in_a_fixed_order() {
+        let expected = vec![
+            FilterOperator::Contains,
+            FilterOperator::DoesNotContain,
+            FilterOperator::StartsWith,
+            FilterOperator::DoesNotStartWith,
+            FilterOperator::EndsWith,
+            FilterOperator::DoesNotEndWith,
+            FilterOperator::Equal,
+            FilterOperator::NotEqual,
+            FilterOperator::InList,
+            FilterOperator::NotInList,
+            FilterOperator::MatchesRegex,
+            FilterOperator::DoesNotMatchRegex,
+            FilterOperator::IsEmpty,
+            FilterOperator::IsNotEmpty,
+        ];
+        for data_type in ["text", "longtext", "mediumtext", "varchar(255)", "char(8)"] {
+            let ops = available_operators(Some(&col("note", data_type, false, "")));
+            assert_eq!(
+                ops, expected,
+                "exact ordering for string-like type {data_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_preserves_the_exact_typed_text_for_substring_operators() {
+        let cols = vec![
+            col("payload", "json", true, ""),
+            col("note", "longtext", true, ""),
+        ];
+        let typed = "  key: \"value\"  ";
+        for operator in [
+            FilterOperator::Contains,
+            FilterOperator::StartsWith,
+            FilterOperator::DoesNotContain,
+            FilterOperator::DoesNotEndWith,
+        ] {
+            let mut m = FilterEditorModel::default();
+            m.rows.push(FilterRow::new(
+                "payload".into(),
+                operator,
+                true,
+                typed.into(),
+                String::new(),
+            ));
+            let filters = m
+                .prepare(&cols, |_, value| format!("reformatted:{value}"))
+                .unwrap();
+            assert_eq!(
+                filters[0].value.as_deref(),
+                Some(typed),
+                "{operator:?} binds the typed bytes exactly, including spaces, quotes and colon"
+            );
+        }
+
+        let mut text_equal = FilterEditorModel::default();
+        text_equal.rows.push(FilterRow::new(
+            "note".into(),
+            FilterOperator::Equal,
+            true,
+            typed.into(),
+            String::new(),
+        ));
+        let filters = text_equal
+            .prepare(&cols, |_, value| format!("reformatted:{value}"))
+            .unwrap();
+        assert_eq!(filters[0].value.as_deref(), Some(typed));
+    }
+
+    #[test]
+    fn prepare_accepts_spaces_only_for_contains_but_still_rejects_numeric_blank_values() {
+        let cols = vec![col("payload", "json", true, ""), col("n", "int", false, "")];
+        let mut contains = FilterEditorModel::default();
+        contains.rows.push(FilterRow::new(
+            "payload".into(),
+            FilterOperator::Contains,
+            true,
+            "   ".into(),
+            String::new(),
+        ));
+        let filters = contains
+            .prepare(&cols, |_, value| value.to_owned())
+            .unwrap();
+        assert_eq!(filters[0].value.as_deref(), Some("   "));
+
+        let mut numeric = FilterEditorModel::default();
+        numeric.rows.push(FilterRow::new(
+            "n".into(),
+            FilterOperator::Equal,
+            true,
+            "   ".into(),
+            String::new(),
+        ));
+        assert_eq!(
+            numeric.prepare(&cols, |_, value| value.to_owned()),
+            Err(FilterValidationError::MissingValue)
+        );
+    }
+
     #[test]
     fn defaults_add_remove_and_stable_install_match_swift_rules() {
         let cols = vec![
@@ -815,7 +1027,11 @@ mod tests {
         assert_eq!(out.len(), 3, "enabled rows preserve AND order");
         assert_eq!(out[0].value, None);
         assert_eq!(out[0].second_value, None);
-        assert_eq!(out[1].value.as_deref(), Some("buyer"));
+        assert_eq!(
+            out[1].value.as_deref(),
+            Some("  buyer  "),
+            "substring filters keep the value exactly as typed"
+        );
         assert_eq!(out[1].second_value, None);
         assert_eq!(out[2].value.as_deref(), Some("1"));
         assert_eq!(out[2].second_value.as_deref(), Some("9"));
