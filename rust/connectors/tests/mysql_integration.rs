@@ -428,6 +428,22 @@ async fn resolve_database_hit_miss_and_case_sensitivity() {
 #[tokio::test]
 #[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
 async fn list_tables_returns_sorted_base_tables_only() {
+    const SEEDED_BASE_TABLES: [&str; 13] = [
+        "background_workflow",
+        "composite_pk",
+        "created_ts",
+        "dup_keys",
+        "event_time_ts",
+        "export_heavy",
+        "giant_cells",
+        "no_pk",
+        "stats_kitchen",
+        "types_kitchen",
+        "unindexed_created_ts",
+        "weird names",
+        "wide_rows",
+    ];
+
     let explorer = live_explorer().await;
     let tables = explorer
         .list_tables(FIXTURE_DB)
@@ -435,24 +451,24 @@ async fn list_tables_returns_sorted_base_tables_only() {
         .expect("table catalog");
     assert!(!tables.has_more);
     let names: Vec<&str> = tables.items.iter().map(|name| name.0.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "background_workflow",
-            "composite_pk",
-            "created_ts",
-            "dup_keys",
-            "event_time_ts",
-            "export_heavy",
-            "giant_cells",
-            "no_pk",
-            "stats_kitchen",
-            "types_kitchen",
-            "unindexed_created_ts",
-            "weird names",
-            "wide_rows",
-        ],
+
+    // Other live tests create snapshot-export fixtures and can leak one when
+    // they fail, so assert the exact seeded subset rather than the whole catalog.
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted, "the base-table catalog must be sorted");
+    assert!(
+        !names.contains(&"active_types"),
         "BASE TABLE catalog only: the active_types view must be excluded"
+    );
+    let seeded: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| SEEDED_BASE_TABLES.contains(name))
+        .collect();
+    assert_eq!(
+        seeded, SEEDED_BASE_TABLES,
+        "every seeded BASE TABLE must be present and sorted"
     );
 
     let extra = explorer.list_tables(EXTRA_DB).await.expect("extra catalog");

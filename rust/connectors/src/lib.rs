@@ -1203,6 +1203,82 @@ impl MySqlExplorer {
             metadata_ms,
         ))
     }
+
+    /// Executes a read-only plan statement as one raw `COM_QUERY` and returns
+    /// its result set as an ordinary bounded page. `COM_STMT_PREPARE` reports
+    /// zero columns for `EXPLAIN`/`DESCRIBE`, so the prepared executor cannot
+    /// see the plan; the raw stream is the only way to keep it.
+    async fn execute_plan_statement(
+        &self,
+        connection: &mut PoolConnection<MySql>,
+        database: &str,
+        request: &QueryRequest,
+        connection_acquire_ms: u64,
+        metadata_ms: u64,
+    ) -> Result<TablePage, ConnectorError> {
+        let query_started = Instant::now();
+        let mut columns: Vec<ColumnDescription> = Vec::new();
+        let mut kinds: Vec<ColumnKind> = Vec::new();
+        let mut rows: Vec<Vec<TableCellValue>> =
+            Vec::with_capacity(usize::try_from(request.row_limit).unwrap_or(usize::MAX));
+        let mut has_more = false;
+        let fetch_limit = request.row_limit.saturating_add(1);
+        let preview_limit = query_result_preview_limit(&request.sql);
+        let collect = async {
+            let mut stream = sqlx::raw_sql(&request.sql).fetch(&mut **connection);
+            while let Some(row) = stream.next().await {
+                let row = row.map_err(|error| map_sqlx_error(&error, "run query"))?;
+                if columns.is_empty() {
+                    columns = row
+                        .columns()
+                        .iter()
+                        .map(result_column_description)
+                        .collect();
+                    validate_visible_columns(&columns)?;
+                    kinds = column_kinds(&columns);
+                }
+                rows.push(decode_query_row_with_limit(&row, &kinds, preview_limit)?);
+                if rows.len() >= fetch_limit as usize {
+                    has_more = true;
+                    break;
+                }
+            }
+            Ok::<(), ConnectorError>(())
+        };
+        let run_span =
+            self.diagnostics
+                .begin_statement("run query", Some(database), None, &request.sql, 0);
+        let run_result = tokio::time::timeout(self.query_timeout, collect)
+            .await
+            .map_err(|_| ConnectorError::OperationTimedOut {
+                operation: "run query",
+            })
+            .and_then(|result| result);
+        complete_diagnostic(&self.diagnostics, run_span, run_result, |()| {
+            DiagnosticDetails {
+                rows: Some(rows.len() as u64),
+                columns: Some(columns.len() as u64),
+                ..DiagnosticDetails::default()
+            }
+        })?;
+        rows.truncate(request.row_limit as usize);
+        let query_decode_ms = elapsed_ms(query_started);
+        Ok(TablePage {
+            columns,
+            rows,
+            offset: 0,
+            page_size: request.row_limit,
+            has_more,
+            metrics: TableLoadMetrics {
+                connection_acquire_ms,
+                metadata_ms,
+                query_decode_ms,
+                metadata_query_count: 0,
+                data_query_count: 1,
+            },
+            effective_sort: None,
+        })
+    }
 }
 
 /// Streaming helpers for `MySQL` query execution. `execute_query_buffered`
@@ -1334,6 +1410,20 @@ impl MySqlExplorer {
         complete_diagnostic(&self.diagnostics, use_span, use_result, |_| {
             DiagnosticDetails::default()
         })?;
+
+        // Plan statements cannot be described through the prepared protocol,
+        // so route them past the prepare/write-status split entirely.
+        if query_is_plan_statement(&request.sql) {
+            return self
+                .execute_plan_statement(
+                    &mut connection,
+                    database,
+                    request,
+                    connection_acquire_ms,
+                    elapsed_ms(metadata_started),
+                )
+                .await;
+        }
 
         // One cached prepare supplies result columns even when the statement
         // matches zero rows. Going through `prepare` (not `describe`) keeps
@@ -2974,16 +3064,21 @@ impl MySqlExplorer {
                 operation: "acquire connection",
             })?
             .map_err(|error| map_acquire_error(&self.pool, &error, "acquire connection"))?;
-        if sqlx::query(EXPORT_SNAPSHOT_START)
+        // `START TRANSACTION ... WITH CONSISTENT SNAPSHOT` and `@@warning_count`
+        // are rejected by MySQL's prepared-statement protocol (ER_UNSUPPORTED_PS),
+        // so both must run as raw text-protocol statements.
+        if sqlx::raw_sql(EXPORT_SNAPSHOT_START)
             .execute(&mut *connection)
             .await
             .is_err()
         {
             return Ok(None);
         }
-        let warnings: i64 = sqlx::query_scalar(EXPORT_SNAPSHOT_WARNINGS)
+        // `@@warning_count` is BIGINT UNSIGNED in MySQL.
+        let warnings: u64 = sqlx::raw_sql(EXPORT_SNAPSHOT_WARNINGS)
             .fetch_one(&mut *connection)
             .await
+            .and_then(|row| row.try_get(0))
             .unwrap_or(1);
         if warnings > 0 {
             let _ = sqlx::query(EXPORT_SNAPSHOT_ROLLBACK)
@@ -3491,6 +3586,26 @@ pub fn query_is_read_only(sql: &str) -> bool {
         return false;
     };
     read_only_statement_shape_ok(&scanned)
+}
+
+/// Whether a validated statement is a read-only `EXPLAIN`/`DESCRIBE` plan.
+///
+/// `MySQL` reports zero result columns for these at `COM_STMT_PREPARE` time,
+/// so the prepared describe path cannot see the plan. They must be executed
+/// as raw `COM_QUERY` and decoded from the returned rows instead of falling
+/// through to the write-status path. A plan whose target writes (for example
+/// `EXPLAIN ANALYZE UPDATE`) is excluded by the same read-shape policy that
+/// guards read-only profiles.
+#[must_use]
+fn query_is_plan_statement(sql: &str) -> bool {
+    let Some(scanned) = scan_read_statement(sql) else {
+        return false;
+    };
+    let is_plan_keyword = matches!(
+        first_word_of(scanned.statement.trim()).as_deref(),
+        Some("explain" | "describe" | "desc")
+    );
+    is_plan_keyword && read_only_statement_shape_ok(&scanned)
 }
 
 /// Reports whether one validated statement may have changed schema or data,
@@ -12409,7 +12524,7 @@ mod tests {
             let request = TableExportRequest {
                 after_primary_key: None,
                 offset,
-                page_size: 7,
+                page_size: ALLOWED_EXPORT_ROWS[0],
             };
             let page = explorer
                 .fetch_export_page_in_snapshot(
@@ -12481,12 +12596,17 @@ mod tests {
         })
         .await
         .expect("snapshot cleanup must not block pool reuse");
-        let in_transaction: i64 = sqlx::query_scalar("SELECT @@in_transaction")
-            .fetch_one(&mut *released)
-            .await
-            .expect("read transaction state");
+        // MySQL has no `@@in_transaction`; ask the performance schema whether
+        // that exact physical connection still has an open transaction.
+        let active_transactions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM performance_schema.events_transactions_current \
+             WHERE THREAD_ID = PS_CURRENT_THREAD_ID() AND STATE = 'ACTIVE'",
+        )
+        .fetch_one(&mut *released)
+        .await
+        .expect("read transaction state");
         assert_eq!(
-            in_transaction, 0,
+            active_transactions, 0,
             "snapshot transaction must be rolled back"
         );
     }
