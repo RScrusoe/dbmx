@@ -844,4 +844,279 @@ mod tests {
         );
         assert_eq!(state.status, "Recent destination unavailable");
     }
+
+    fn profile_record(id: &str) -> my_dbms_ffi::ConnectionProfileRecord {
+        my_dbms_ffi::ConnectionProfileRecord {
+            id: id.into(),
+            name: "Synthetic".into(),
+            host: "db.invalid".into(),
+            port: 3306,
+            username: "test".into(),
+            access_mode: my_dbms_ffi::ProfileAccessMode::ReadOnly,
+            tls_mode: my_dbms_ffi::ProfileTlsMode::Required,
+            default_database: None,
+            folder: None,
+            engine: my_dbms_ffi::ProfileEngine::MySql,
+            d1_account_id: None,
+        }
+    }
+
+    fn tabs_state(profile: &str, database: Option<&str>, table: Option<&str>) -> State {
+        let mut state = State {
+            startup_generation: 3,
+            ..State::default()
+        };
+        tabs_host::initialize(
+            &mut state,
+            Some(startup_session::SavedSession {
+                tabs: vec![startup_session::SavedSessionTab {
+                    profile_id: profile.into(),
+                    database_name: database.map(str::to_owned),
+                    table_name: table.map(str::to_owned),
+                }],
+                active_tab_index: 0,
+            }),
+        );
+        state
+    }
+
+    fn test_engine(suffix: &str) -> Arc<ExplorerEngine> {
+        let path = std::env::temp_dir().join(format!(
+            "mydbms-startup-{suffix}-{:?}.sqlite",
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        ExplorerEngine::open(path.to_string_lossy().into_owned()).expect("engine opens")
+    }
+
+    #[test]
+    fn completed_saved_destination_installs_an_exact_table_destination() {
+        let mut state = restored_state();
+        state.loading = true;
+        state.databases = vec!["stale".into()];
+        let origin = saved_origin(&state);
+        complete_saved_destination(
+            &mut state,
+            origin,
+            Ok((vec!["tenant".into()], vec!["events".into()])),
+        );
+        assert!(!state.loading);
+        assert_eq!(state.profile.as_deref(), Some("synthetic"));
+        assert_eq!(state.database.as_deref(), Some("tenant"));
+        assert_eq!(state.table.as_deref(), Some("events"));
+        assert_eq!(state.databases, ["tenant"]);
+        assert_eq!(state.tables, ["events"]);
+        assert_eq!(
+            state.palette_database_catalogs.get("synthetic"),
+            Some(&vec!["tenant".to_owned()])
+        );
+        assert_eq!(
+            state
+                .palette_table_catalogs
+                .get(&("synthetic".into(), "tenant".into())),
+            Some(&vec!["events".to_owned()])
+        );
+        assert!(!state.has_page);
+        assert_eq!(state.route, Route::Browse);
+        assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn completed_saved_destination_stops_at_database_or_profile_depth() {
+        let mut database_only = tabs_state("synthetic", Some("tenant"), None);
+        database_only.loading = true;
+        let origin = saved_origin(&database_only);
+        complete_saved_destination(
+            &mut database_only,
+            origin,
+            Ok((vec!["tenant".into()], vec!["events".into()])),
+        );
+        assert_eq!(database_only.status, "Choose a table");
+        assert_eq!(database_only.table, None);
+        assert_eq!(database_only.route, Route::Browse);
+        assert!(!database_only.database_select_open);
+        assert_eq!(
+            database_only
+                .palette_table_catalogs
+                .get(&("synthetic".into(), "tenant".into())),
+            Some(&vec!["events".to_owned()])
+        );
+
+        let mut profile_only = tabs_state("synthetic", None, None);
+        profile_only.loading = true;
+        let origin = saved_origin(&profile_only);
+        complete_saved_destination(
+            &mut profile_only,
+            origin,
+            Ok((vec!["tenant".into()], Vec::new())),
+        );
+        assert_eq!(profile_only.status, "Choose a database");
+        assert_eq!(profile_only.database, None);
+        assert!(profile_only.database_select_open);
+        assert!(!profile_only
+            .palette_table_catalogs
+            .contains_key(&("synthetic".into(), String::new())));
+    }
+
+    #[test]
+    fn selected_catalog_completion_reports_depth_and_failure() {
+        let mut database_only = tabs_state("synthetic", Some("tenant"), None);
+        let origin = saved_origin(&database_only);
+        complete_selected_saved_catalogs(
+            &mut database_only,
+            origin,
+            Ok((vec!["tenant".into()], vec!["events".into()])),
+        );
+        assert_eq!(database_only.status, "Choose a table");
+        assert!(database_only.error.is_none());
+
+        let mut profile_only = tabs_state("synthetic", None, None);
+        let origin = saved_origin(&profile_only);
+        complete_selected_saved_catalogs(
+            &mut profile_only,
+            origin,
+            Ok((vec!["tenant".into()], Vec::new())),
+        );
+        assert_eq!(profile_only.status, "Choose a database");
+
+        let mut failed = restored_state();
+        let origin = saved_origin(&failed);
+        complete_selected_saved_catalogs(
+            &mut failed,
+            origin,
+            Err("table catalog unavailable".into()),
+        );
+        assert_eq!(failed.status, "Saved destination unavailable");
+        assert_eq!(failed.error.as_deref(), Some("table catalog unavailable"));
+        assert!(failed.databases.is_empty());
+    }
+
+    #[test]
+    fn restore_entry_points_stop_before_worker_dispatch_without_context() {
+        let mut empty = State::default();
+        restore_saved_active(&mut empty, 1);
+        restore_selected_saved_catalogs(&mut empty);
+        assert!(!empty.loading);
+
+        let mut without_profile_record = restored_state();
+        restore_saved_active(&mut without_profile_record, 3);
+        restore_selected_saved_catalogs(&mut without_profile_record);
+        assert!(!without_profile_record.loading);
+
+        let mut without_engine = restored_state();
+        without_engine.profiles = vec![profile_record("synthetic")];
+        restore_saved_active(&mut without_engine, 3);
+        restore_selected_saved_catalogs(&mut without_engine);
+        assert!(!without_engine.loading);
+
+        let mut unknown_profile = restored_state();
+        unknown_profile.profiles = vec![profile_record("different")];
+        unknown_profile.engine = Some(test_engine("unknown-profile"));
+        restore_saved_active(&mut unknown_profile, 3);
+        restore_selected_saved_catalogs(&mut unknown_profile);
+        assert!(!unknown_profile.loading);
+
+        let mut without_tab_identity = restored_state();
+        without_tab_identity.profiles = vec![profile_record("synthetic")];
+        without_tab_identity.engine = Some(test_engine("no-identity"));
+        without_tab_identity
+            .tabs
+            .as_mut()
+            .unwrap()
+            .active_mut()
+            .identity
+            .profile_id = None;
+        restore_saved_active(&mut without_tab_identity, 3);
+        restore_selected_saved_catalogs(&mut without_tab_identity);
+        assert!(!without_tab_identity.loading);
+    }
+
+    #[test]
+    fn restore_with_no_active_handle_leaves_state_untouched() {
+        let mut state = restored_state();
+        state.profiles = vec![profile_record("synthetic")];
+        state.engine = Some(test_engine("no-handle"));
+        ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = None);
+        restore_saved_active(&mut state, 3);
+        restore_selected_saved_catalogs(&mut state);
+        assert!(!state.loading);
+        assert!(state.databases.is_empty());
+    }
+
+    #[test]
+    fn opening_a_recent_destination_reports_missing_context_and_no_handle() {
+        let mut state = State::default();
+        open_destination(&mut state, target());
+        assert_eq!(
+            state.quick_connect_error.as_deref(),
+            Some("That connection is no longer available.")
+        );
+
+        state.quick_connect_error = None;
+        state.profiles = vec![profile_record("synthetic")];
+        open_destination(&mut state, target());
+        assert_eq!(
+            state.quick_connect_error.as_deref(),
+            Some("The connection store is unavailable.")
+        );
+
+        state.quick_connect_error = None;
+        state.quick_connect_pending = Some(target());
+        let generation = state.quick_connect_generation;
+        open_destination(&mut state, target());
+        assert_eq!(state.quick_connect_generation, generation);
+        assert!(state.quick_connect_error.is_none());
+
+        state.quick_connect_pending = None;
+        state.engine = Some(test_engine("no-handle-open"));
+        ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = None);
+        open_destination(&mut state, target());
+        assert!(state.quick_connect_pending.is_none());
+        assert!(!state.loading);
+    }
+
+    #[test]
+    fn resolving_missing_profiles_reports_an_error_without_tables() {
+        let engine = test_engine("missing-profile");
+        let target = target();
+        let err = resolve_destination(engine.clone(), &target).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(!err.contains("SELECT"));
+        let origin = SavedOrigin {
+            tab_id: "tab".into(),
+            session_id: "session".into(),
+            profile: "synthetic".into(),
+            database: Some("tenant".into()),
+            table: Some("events".into()),
+            startup_generation: 3,
+            action_generation: 1,
+        };
+        assert!(resolve_saved_destination(engine, &origin).is_err());
+    }
+
+    #[test]
+    fn recording_requires_a_full_destination_context_and_import_guards_idle_state() {
+        let mut state = State::default();
+        record_destination(&mut state);
+        assert!(state.pending_recent_visit.is_none());
+        state.engine = Some(test_engine("record"));
+        record_destination(&mut state);
+        assert!(state.pending_recent_visit.is_none());
+        state.profile = Some("synthetic".into());
+        state.database = Some("tenant".into());
+        state.table = Some("events".into());
+        ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = None);
+        record_destination(&mut state);
+        assert_eq!(
+            state.pending_recent_visit,
+            Some(("synthetic".into(), "tenant".into(), "events".into()))
+        );
+
+        request_import(&mut state, &mut Tx::default());
+        assert!(!state.import_busy);
+        state.import_busy = true;
+        request_import(&mut state, &mut Tx::default());
+        assert!(state.import_busy);
+        assert!(state.import_notice.is_none());
+    }
 }

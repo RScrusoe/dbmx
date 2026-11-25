@@ -609,4 +609,271 @@ mod tests {
         assert!(!grouping_enabled(&state));
         assert!(state.status.contains("Flat"));
     }
+
+    fn host_target(state: &State) -> Target {
+        target(state, "events").expect("the fixture has a full destination")
+    }
+
+    fn with_clipboard(
+        state: State,
+        clipboard: &rune::clipboard::MemoryClipboard,
+    ) -> rune::Runtime<State> {
+        fn view(_: &State, _: &mut rune::Cx<State>) -> El {
+            rune::el()
+        }
+        let mut runtime =
+            rune::Runtime::new(state, view, (400.0, 300.0), rune::Env::new(true, 1.0));
+        runtime.use_clipboard(clipboard);
+        runtime
+    }
+
+    #[test]
+    fn every_export_pick_maps_to_one_exact_format_and_unknown_picks_are_inert() {
+        assert_eq!(
+            export_format("export-csv"),
+            Some(complete_table_export_host::Format::Csv)
+        );
+        assert_eq!(
+            export_format("export-json"),
+            Some(complete_table_export_host::Format::Json)
+        );
+        assert_eq!(
+            export_format("export-jsonl"),
+            Some(complete_table_export_host::Format::JsonLines)
+        );
+        assert_eq!(
+            export_format("export-sql"),
+            Some(complete_table_export_host::Format::Sql)
+        );
+        assert_eq!(export_format("copy-table-name"), None);
+        assert_eq!(export_format(""), None);
+    }
+
+    #[test]
+    fn copy_table_name_dispatches_the_exact_table_to_the_clipboard() {
+        let clipboard = rune::clipboard::memory();
+        let mut runtime = with_clipboard(state_for(ProfileEngine::MySql), &clipboard);
+        let picked = host_target(&runtime.state);
+        runtime.update(|state, tx| dispatch(state, picked, Some("copy-table-name"), tx));
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("events")
+        );
+    }
+
+    #[test]
+    fn open_without_saved_filters_uses_the_current_context_and_rejects_stale_targets() {
+        let mut state = state_for(ProfileEngine::MySql);
+        state.tables = vec!["events".into(), "other".into()];
+        state.table = Some("other".into());
+        let ui_key = tabs_host::contextual_ui_key(&state, "p", "db", "events");
+        state.ui_sessions.save(
+            ui_key,
+            browse::BrowseState {
+                filters: vec![my_dbms_ffi::TableFilterInput {
+                    column: "id".into(),
+                    operator: my_dbms_ffi::TableFilterOperator::Equal,
+                    value: Some("4".into()),
+                    second_value: None,
+                }],
+                ..browse::BrowseState::default()
+            },
+        );
+        let picked = host_target(&state);
+        dispatch(
+            &mut state,
+            picked,
+            Some("open-without-saved-filters"),
+            &mut Tx::default(),
+        );
+        assert_eq!(state.table.as_deref(), Some("events"));
+        assert!(
+            state.sidebar_bypass_target.is_none(),
+            "the one-shot bypass is consumed while choosing the table"
+        );
+        assert!(
+            state.browse.filters.is_empty(),
+            "the saved filter was bypassed"
+        );
+
+        let mut stale = state_for(ProfileEngine::MySql);
+        stale.table = Some("other".into());
+        let foreign = Target {
+            profile_id: "foreign".into(),
+            ..host_target(&stale)
+        };
+        dispatch(
+            &mut stale,
+            foreign,
+            Some("open-without-saved-filters"),
+            &mut Tx::default(),
+        );
+        assert!(stale.sidebar_bypass_target.is_none());
+        assert_eq!(stale.table.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn engine_backed_actions_report_unavailable_state_when_the_engine_or_handle_is_missing() {
+        let mut state = state_for(ProfileEngine::MySql);
+        state.engine = None;
+        ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = None);
+        let picked = host_target(&state);
+        for action in [
+            "copy-create-table-sql",
+            "forget-saved-filters",
+            "toggle-pin-table",
+        ] {
+            let generation = state.table_sidebar.generation;
+            dispatch(&mut state, picked.clone(), Some(action), &mut Tx::default());
+            assert_eq!(state.table_sidebar.generation, generation.wrapping_add(1));
+            assert_eq!(
+                state.status,
+                "Unavailable: the database engine is not ready."
+            );
+        }
+        let unknown_target = host_target(&state);
+        dispatch(
+            &mut state,
+            unknown_target,
+            Some("unknown-action"),
+            &mut Tx::default(),
+        );
+        assert_eq!(
+            state.status,
+            "Unavailable: the database engine is not ready."
+        );
+    }
+
+    #[test]
+    fn create_sql_completion_copies_success_reports_failure_and_ignores_stale_generations() {
+        let clipboard = rune::clipboard::memory();
+        let state = state_for(ProfileEngine::MySql);
+        let picked = host_target(&state);
+        let generation = state.table_sidebar.generation;
+        let mut runtime = with_clipboard(state, &clipboard);
+        assert!(runtime.update_if(|state, tx| apply_create_sql_result(
+            state,
+            &picked,
+            generation,
+            Ok::<_, ()>("CREATE TABLE events".into()),
+            tx
+        )));
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("CREATE TABLE events")
+        );
+        assert_eq!(runtime.state.status, "CREATE TABLE SQL copied");
+        assert!(runtime.state.error.is_none());
+
+        assert!(runtime.update_if(|state, tx| apply_create_sql_result(
+            state,
+            &picked,
+            generation,
+            Err::<String, _>("boom"),
+            tx
+        )));
+        assert_eq!(runtime.state.status, "Could not copy CREATE TABLE SQL");
+        assert_eq!(
+            runtime.state.error.as_deref(),
+            Some("The table definition could not be read. Check the connection and try again.")
+        );
+
+        let status = runtime.state.status.clone();
+        assert!(!runtime.update_if(|state, tx| apply_create_sql_result(
+            state,
+            &picked,
+            generation.wrapping_add(1),
+            Ok::<_, ()>("stale".into()),
+            tx
+        )));
+        assert_eq!(runtime.state.status, status);
+    }
+
+    #[test]
+    fn forget_saved_filters_completion_handles_success_failure_and_stale_generation() {
+        let mut state = state_for(ProfileEngine::MySql);
+        let picked = host_target(&state);
+        let generation = state.table_sidebar.generation;
+        assert!(apply_forget_result(
+            &mut state,
+            &picked,
+            generation,
+            Ok::<_, ()>(())
+        ));
+        assert_eq!(state.status, "Saved filters forgotten");
+        assert!(state.error.is_none());
+        assert!(apply_forget_result(
+            &mut state,
+            &picked,
+            generation,
+            Err::<(), _>("boom")
+        ));
+        assert_eq!(state.status, "Could not forget saved filters");
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Saved filters could not be updated.")
+        );
+        let status = state.status.clone();
+        assert!(!apply_forget_result(
+            &mut state,
+            &picked,
+            generation.wrapping_add(1),
+            Ok::<_, ()>(())
+        ));
+        assert_eq!(state.status, status);
+
+        let mut stale = state_for(ProfileEngine::MySql);
+        stale.profile = Some("other".into());
+        assert!(!apply_forget_result(
+            &mut stale,
+            &picked,
+            generation,
+            Ok::<_, ()>(())
+        ));
+        assert!(stale.status.is_empty());
+    }
+
+    #[test]
+    fn target_and_target_current_reject_absent_or_changed_context() {
+        let mut empty = State::default();
+        assert!(target(&empty, "events").is_none());
+        empty.profile = Some("p".into());
+        assert!(target(&empty, "events").is_none());
+        empty.database = Some("db".into());
+        assert!(target(&empty, "events").is_none());
+
+        let state = state_for(ProfileEngine::MySql);
+        let picked = host_target(&state);
+        assert!(target_current(&state, &picked, 0));
+        assert!(!target_current(&state, &picked, 1));
+        let mut changed = state;
+        changed.database = Some("other_db".into());
+        assert!(!target_current(&changed, &picked, 0));
+        changed.profile = Some("other".into());
+        assert!(!target_current(&changed, &picked, 0));
+    }
+
+    #[test]
+    fn export_picks_open_the_bounded_preflight_with_exact_selected_format() {
+        for (action, expected) in [
+            ("export-csv", complete_table_export_host::Format::Csv),
+            ("export-json", complete_table_export_host::Format::Json),
+            (
+                "export-jsonl",
+                complete_table_export_host::Format::JsonLines,
+            ),
+            ("export-sql", complete_table_export_host::Format::Sql),
+        ] {
+            let mut state = state_for(ProfileEngine::MySql);
+            state.engine = None;
+            let picked = host_target(&state);
+            dispatch(&mut state, picked, Some(action), &mut Tx::default());
+            assert!(state.complete_table_export_ui.open);
+            assert_eq!(state.complete_table_export.format(), expected);
+            assert_eq!(
+                state.status,
+                "Unavailable: The database engine is not ready to export. Try again."
+            );
+        }
+    }
 }

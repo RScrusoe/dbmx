@@ -18,6 +18,14 @@ mod diagnostics;
 mod diagnostics_dispatch;
 mod diagnostics_host;
 #[cfg(test)]
+mod e2e_flows_a;
+#[cfg(test)]
+mod e2e_flows_b;
+#[cfg(test)]
+mod e2e_flows_c;
+#[cfg(test)]
+mod e2e_harness;
+#[cfg(test)]
 mod visual_qa_browse;
 #[cfg(test)]
 mod visual_qa_connections;

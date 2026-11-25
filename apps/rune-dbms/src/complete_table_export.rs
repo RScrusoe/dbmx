@@ -2054,4 +2054,378 @@ mod tests {
             name.starts_with(&prefix) && name.ends_with(".partial")
         }));
     }
+
+    #[test]
+    fn format_conversion_and_every_diagnostic_message_match_the_native_contract() {
+        assert_eq!(
+            TypedExportFormat::from(CompleteTableFormat::Csv),
+            TypedExportFormat::Csv
+        );
+        assert_eq!(
+            TypedExportFormat::from(CompleteTableFormat::Json),
+            TypedExportFormat::Json
+        );
+        assert_eq!(
+            TypedExportFormat::from(CompleteTableFormat::JsonLines),
+            TypedExportFormat::JsonLines
+        );
+        assert_eq!(
+            TypedExportFormat::from(CompleteTableFormat::Sql),
+            TypedExportFormat::InsertSql
+        );
+
+        for (error, message) in [
+            (CompleteTableExportError::Cancelled, "Export cancelled."),
+            (
+                CompleteTableExportError::InvalidPage,
+                "The database returned an invalid table page for export.",
+            ),
+            (
+                CompleteTableExportError::InconsistentColumns,
+                "The table columns changed while the export was running.",
+            ),
+            (
+                CompleteTableExportError::EmptyPageWithMoreRows,
+                "The database returned an empty page while reporting more rows.",
+            ),
+            (
+                CompleteTableExportError::TruncatedValue,
+                "The database returned a truncated value for export.",
+            ),
+            (
+                CompleteTableExportError::Serialization,
+                "The table page could not be formatted for export.",
+            ),
+            (
+                CompleteTableExportError::ReadFailed,
+                "The table could not be read for export.",
+            ),
+            (
+                CompleteTableExportError::WriteFailed,
+                "The export file could not be written.",
+            ),
+        ] {
+            assert_eq!(error.to_string(), message);
+        }
+        assert_eq!(PageLoadFailure::from(()), PageLoadFailure);
+        assert_eq!(
+            PageLoadFailure.to_string(),
+            "The table could not be read for export."
+        );
+    }
+
+    #[test]
+    fn unsigned_null_and_missing_bitmap_chunks_decode_exactly() {
+        let unsigned = patterned_chunk(
+            ColumnKind::UnsignedInteger,
+            &[false],
+            vec![-1],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let slots = row_to_slots(&unsigned, 1).unwrap();
+        assert_eq!(
+            decode_chunk_cell(&unsigned, 0, &slots).unwrap(),
+            Some("18446744073709551615".into())
+        );
+
+        let nulls = patterned_chunk(
+            ColumnKind::Null,
+            &[false],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let slots = row_to_slots(&nulls, 1).unwrap();
+        assert_eq!(decode_chunk_cell(&nulls, 0, &slots).unwrap(), None);
+        assert!(!chunk_truncated(&nulls, 0, &slots).unwrap());
+
+        let missing_bitmap = patterned_chunk(
+            ColumnKind::Text,
+            &[],
+            vec![],
+            vec![],
+            vec!["value".into()],
+            vec![],
+            vec![],
+        );
+        assert_eq!(row_to_slots(&missing_bitmap, 1), Err(()));
+        assert_eq!(bitmap_bit(&missing_bitmap.null_bitmap, 0), Err(()));
+    }
+
+    fn serialized(
+        write: impl FnOnce(&mut Vec<u8>) -> Result<(), CompleteTableExportError>,
+    ) -> String {
+        let mut out = Vec::new();
+        write(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn sql_literals_cover_null_boolean_numeric_binary_and_escaped_text() {
+        assert_eq!(
+            serialized(|out| write_sql_literal(out, None, ColumnKind::Text, "VARCHAR")),
+            "NULL"
+        );
+        assert_eq!(
+            serialized(|out| write_sql_literal(out, Some("TRUE"), ColumnKind::Boolean, "BOOLEAN")),
+            "1"
+        );
+        assert_eq!(
+            serialized(|out| write_sql_literal(out, Some("false"), ColumnKind::Boolean, "BOOLEAN")),
+            "0"
+        );
+        assert_eq!(
+            serialized(|out| write_sql_literal(out, Some("maybe"), ColumnKind::Boolean, "BOOLEAN")),
+            "'maybe'"
+        );
+        assert_eq!(
+            serialized(|out| write_sql_literal(
+                out,
+                Some("not-a-number"),
+                ColumnKind::SignedInteger,
+                "BIGINT"
+            )),
+            "'not-a-number'"
+        );
+        assert_eq!(
+            serialized(|out| write_sql_literal(out, Some("0x00Ff"), ColumnKind::Bytes, "BLOB")),
+            "X'00ff'"
+        );
+        assert_eq!(
+            serialized(|out| write_sql_literal(out, Some("A5"), ColumnKind::Bytes, "BLOB")),
+            "X'a5'"
+        );
+        assert_eq!(
+            serialized(|out| write_sql_literal(out, Some("0x0"), ColumnKind::Bytes, "BLOB")),
+            "X'307830'"
+        );
+        assert_eq!(
+            serialized(|out| write_sql_literal(out, Some("a'b\\c"), ColumnKind::Date, "DATE")),
+            "'a''b\\\\c'"
+        );
+        assert_eq!(
+            serialized(|out| write_sql_literal(
+                out,
+                Some("-4.5"),
+                ColumnKind::Text,
+                "DECIMAL(8,2)"
+            )),
+            "-4.5"
+        );
+        assert_eq!(
+            serialized(|out| write_sql_literal(out, Some("-4.5"), ColumnKind::Text, "VARCHAR(8)")),
+            "'-4.5'"
+        );
+        assert_eq!(quote_id("a`b"), "`a``b`");
+    }
+
+    #[test]
+    fn typed_json_covers_every_kind_and_escape_shape() {
+        assert_eq!(
+            serialized(|out| write_typed_json(out, "anything", "ANY", ColumnKind::Null)),
+            "null"
+        );
+        assert_eq!(
+            serialized(|out| write_typed_json(out, "maybe", "BOOLEAN", ColumnKind::Boolean)),
+            "\"maybe\""
+        );
+        assert_eq!(
+            serialized(|out| write_typed_json(out, "oops", "BIGINT", ColumnKind::SignedInteger)),
+            "\"oops\""
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            write_typed_json(
+                &mut out,
+                "not-a-number",
+                "DOUBLE",
+                ColumnKind::FloatingPoint
+            ),
+            Err(CompleteTableExportError::Serialization)
+        );
+        assert_eq!(
+            serialized(|out| write_typed_json(
+                out,
+                "0001.2300",
+                "DECIMAL(8,2)",
+                ColumnKind::Decimal
+            )),
+            "1.23"
+        );
+        assert_eq!(
+            serialized(|out| write_typed_json(out, "1e", "DECIMAL(8,2)", ColumnKind::Decimal)),
+            "\"1e\""
+        );
+        assert_eq!(
+            serialized(|out| write_typed_json(out, "{\"a\":1}", "JSON", ColumnKind::Json)),
+            "{\"a\":1}"
+        );
+        assert_eq!(
+            serialized(|out| write_typed_json(out, "not json", "JSON", ColumnKind::Json)),
+            "\"not json\""
+        );
+        assert_eq!(
+            serialized(|out| write_typed_json(out, "TRUE", "BOOLEAN", ColumnKind::Text)),
+            "true"
+        );
+        assert_eq!(
+            serialized(|out| write_typed_json(out, "FALSE", "BOOLEAN", ColumnKind::Text)),
+            "false"
+        );
+        assert_eq!(
+            serialized(|out| write_typed_json(out, "1", "tinyint(1)", ColumnKind::Text)),
+            "true"
+        );
+        assert_eq!(
+            serialized(|out| write_typed_json(out, "7", "BIGINT", ColumnKind::Text)),
+            "7"
+        );
+        assert_eq!(
+            serialized(|out| write_typed_json(out, "7", "VARCHAR(8)", ColumnKind::Text)),
+            "\"7\""
+        );
+        assert_eq!(
+            serialized(|out| write_typed_json(out, "2026-01-01", "DATE", ColumnKind::Date)),
+            "\"2026-01-01\""
+        );
+        assert_eq!(
+            serialized(|out| write_json_string(out, "a\"\\\n\r\t\u{08}\u{0c}\u{01}München")),
+            "\"a\\\"\\\\\\n\\r\\t\\b\\f\\u0001München\""
+        );
+    }
+
+    #[test]
+    fn float_exponent_and_decimal_normalization_keep_native_byte_shapes() {
+        assert_eq!(swift_float_exponent("1.5".into()), "1.5");
+        assert_eq!(swift_float_exponent("1e".into()), "1e+0");
+        assert_eq!(swift_float_exponent("1E-7".into()), "1E-07");
+        assert_eq!(
+            normalize_decimal("  -001.2300e+2  "),
+            Some("-1.23e+2".into())
+        );
+        assert_eq!(normalize_decimal("-0.00"), Some("0".into()));
+        assert_eq!(normalize_decimal("000"), Some("0".into()));
+        assert_eq!(normalize_decimal("0.500"), Some("0.5".into()));
+        for invalid in ["1e", "1ex", ".5", "1.a", "", "+1"] {
+            assert_eq!(normalize_decimal(invalid), None, "value {invalid}");
+        }
+    }
+
+    #[test]
+    fn cancellation_after_success_and_failed_rename_clean_up_the_partial() {
+        let late_cancel_path = destination("late-cancel");
+        let cancelled = AtomicBool::new(false);
+        let mut loader =
+            |_: &ExportPageRequest| Ok(page(vec![vec![Some("1".into()), None]], false, false));
+        let mut progress = |_| cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(
+            export(
+                "events",
+                CompleteTableFormat::Csv,
+                &late_cancel_path,
+                &cancelled,
+                &mut loader,
+                &mut progress,
+            ),
+            Err(CompleteTableExportError::Cancelled)
+        );
+        assert!(!late_cancel_path.exists());
+        assert_no_partial_files(
+            &std::env::temp_dir(),
+            &late_cancel_path.file_name().unwrap().to_string_lossy(),
+        );
+
+        let blocked_destination = destination("rename-blocked");
+        fs::create_dir(&blocked_destination).unwrap();
+        let mut loader =
+            |_: &ExportPageRequest| Ok(page(vec![vec![Some("1".into()), None]], false, false));
+        assert_eq!(
+            export(
+                "events",
+                CompleteTableFormat::Csv,
+                &blocked_destination,
+                &AtomicBool::new(false),
+                &mut loader,
+                &mut |_| {},
+            ),
+            Err(CompleteTableExportError::WriteFailed)
+        );
+        assert_no_partial_files(
+            &std::env::temp_dir(),
+            &blocked_destination.file_name().unwrap().to_string_lossy(),
+        );
+        fs::remove_dir(&blocked_destination).unwrap();
+    }
+
+    #[test]
+    fn ffi_page_source_reports_missing_catalogs_without_a_live_connection() {
+        let state_dir = destination("ffi-source");
+        fs::create_dir_all(&state_dir).unwrap();
+        let engine = ExplorerEngine::open(
+            state_dir
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("isolated test engine");
+        let request = ExportPageRequest {
+            after_primary_key: None,
+            offset: 0,
+            page_size: PAGE_SIZE,
+        };
+        {
+            let mut source = FfiPageSource::new(
+                &engine,
+                "missing-profile".into(),
+                "missing_database".into(),
+                "missing_table".into(),
+            );
+            assert!(source.load_page(&request).is_err());
+        }
+        {
+            let mut source = FfiPageSource::with_snapshot(
+                &engine,
+                "missing-profile".into(),
+                "missing_database".into(),
+                "missing_table".into(),
+            );
+            assert!(source.snapshot_unavailable());
+            assert!(source.load_page(&request).is_err());
+        }
+        fs::remove_dir_all(&state_dir).unwrap();
+    }
+
+    #[test]
+    fn live_fixture_adapters_build_isolated_paths_without_a_connection() {
+        let state_dir = destination("live-adapter");
+        fs::create_dir_all(&state_dir).unwrap();
+        let engine = ExplorerEngine::open(
+            state_dir
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("isolated test engine");
+        let live = LiveMysql {
+            _state_dir: state_dir.clone(),
+            engine,
+            profile_id: "fixture-profile".into(),
+            host: "unused.invalid".into(),
+            username: "unused".into(),
+            password: "unused".into(),
+            database: "fixture_database".into(),
+        };
+        let _source = live.source("fixture_events");
+        assert_eq!(
+            live.destination("output.csv"),
+            state_dir.join("output.csv.out")
+        );
+        drop(live);
+        assert!(!state_dir.exists());
+    }
 }

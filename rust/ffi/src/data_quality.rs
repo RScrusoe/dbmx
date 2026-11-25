@@ -278,6 +278,7 @@ impl ExplorerEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ConnectionProfileInput, ProfileAccessMode, ProfileTlsMode};
 
     fn column(name: &str, key: &str) -> TableColumnRecord {
         TableColumnRecord {
@@ -417,5 +418,303 @@ mod tests {
         assert!(sql.contains("LIMIT 100000"));
         assert!(sample_is_exact(MAX_PROFILE_SAMPLE_ROWS - 1));
         assert!(!sample_is_exact(MAX_PROFILE_SAMPLE_ROWS));
+    }
+
+    #[test]
+    fn every_metric_kind_has_a_stable_id_and_label() {
+        let expected = [
+            (DataQualityMetricKind::NullPercent, "nullPercent", "NULL %"),
+            (
+                DataQualityMetricKind::DistinctCount,
+                "distinctCount",
+                "Distinct values",
+            ),
+            (DataQualityMetricKind::Minimum, "minimum", "Minimum"),
+            (DataQualityMetricKind::Maximum, "maximum", "Maximum"),
+            (
+                DataQualityMetricKind::Duplicates,
+                "duplicates",
+                "Duplicate rows",
+            ),
+            (
+                DataQualityMetricKind::DuplicateKey,
+                "duplicateKey",
+                "Duplicate key candidates",
+            ),
+        ];
+        let kinds: Vec<_> = expected.iter().map(|(kind, _, _)| *kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                DataQualityMetricKind::NullPercent,
+                DataQualityMetricKind::DistinctCount,
+                DataQualityMetricKind::Minimum,
+                DataQualityMetricKind::Maximum,
+                DataQualityMetricKind::Duplicates,
+                DataQualityMetricKind::DuplicateKey,
+            ]
+        );
+        for (kind, id, label) in expected {
+            assert_eq!(kind.id(), id);
+            assert_eq!(kind.label(), label);
+        }
+    }
+
+    #[test]
+    fn metric_values_decode_every_cell_shape_and_saturate_counts() {
+        use my_dbms_connectors::{
+            data_quality::metric_value as connector_metric_value, TableCellValue,
+        };
+
+        let text = |value: &str| TableCellValue::Text {
+            value: value.to_owned(),
+            truncated: false,
+        };
+
+        assert_eq!(
+            connector_metric_value(DataQualityMetricKind::NullPercent, &[text("10"), text("3")]),
+            ("30.00%".to_owned(), false)
+        );
+        assert_eq!(
+            connector_metric_value(
+                DataQualityMetricKind::NullPercent,
+                &[TableCellValue::Null, TableCellValue::Null]
+            ),
+            ("0.00%".to_owned(), false)
+        );
+        assert_eq!(
+            connector_metric_value(
+                DataQualityMetricKind::NullPercent,
+                &[text("4294967296"), text("4294967295")]
+            ),
+            ("100.00%".to_owned(), false),
+            "counts above u32::MAX saturate instead of wrapping"
+        );
+        assert_eq!(
+            connector_metric_value(
+                DataQualityMetricKind::Duplicates,
+                &[TableCellValue::SignedInteger(-1)]
+            ),
+            ("0".to_owned(), false)
+        );
+        assert_eq!(
+            connector_metric_value(
+                DataQualityMetricKind::DistinctCount,
+                &[
+                    TableCellValue::Null,
+                    TableCellValue::Bytes {
+                        value: vec![1, 2],
+                        truncated: false
+                    }
+                ]
+            ),
+            ("0".to_owned(), false)
+        );
+        assert_eq!(
+            connector_metric_value(
+                DataQualityMetricKind::DuplicateKey,
+                &[TableCellValue::Decimal(" 12 ".to_owned())]
+            ),
+            ("12".to_owned(), false)
+        );
+
+        for kind in [
+            DataQualityMetricKind::Minimum,
+            DataQualityMetricKind::Maximum,
+        ] {
+            assert_eq!(connector_metric_value(kind, &[]), (String::new(), false));
+            assert_eq!(
+                connector_metric_value(kind, &[TableCellValue::Null]),
+                (String::new(), false)
+            );
+            assert_eq!(
+                connector_metric_value(kind, &[TableCellValue::Boolean(true)]).0,
+                "true"
+            );
+            assert_eq!(
+                connector_metric_value(kind, &[TableCellValue::FloatingPoint(1.5)]).0,
+                "1.5"
+            );
+            assert_eq!(
+                connector_metric_value(kind, &[TableCellValue::Time("12:30:00".into())]).0,
+                "12:30:00"
+            );
+            assert_eq!(
+                connector_metric_value(
+                    kind,
+                    &[TableCellValue::Json {
+                        value: "{\"a\":1}".into(),
+                        truncated: false
+                    }]
+                )
+                .0,
+                "{\"a\":1}"
+            );
+        }
+
+        let long = TableCellValue::Date("d".repeat(MAX_PROFILE_TEXT_CHARS + 20));
+        assert_eq!(
+            connector_metric_value(DataQualityMetricKind::Maximum, &[long]),
+            ("d".repeat(MAX_PROFILE_TEXT_CHARS), true)
+        );
+    }
+
+    #[test]
+    fn filters_of_every_operator_map_to_domain_operators() {
+        use crate::TableFilterOperator;
+
+        let pairs = [
+            (
+                TableFilterOperator::Equal,
+                my_dbms_domain::FilterOperator::Equal,
+            ),
+            (
+                TableFilterOperator::Between,
+                my_dbms_domain::FilterOperator::Between,
+            ),
+            (
+                TableFilterOperator::JsonContains,
+                my_dbms_domain::FilterOperator::JsonContains,
+            ),
+            (
+                TableFilterOperator::IsNull,
+                my_dbms_domain::FilterOperator::IsNull,
+            ),
+            (
+                TableFilterOperator::IsNotNull,
+                my_dbms_domain::FilterOperator::IsNotNull,
+            ),
+        ];
+        let inputs: Vec<_> = pairs
+            .iter()
+            .map(|(operator, _)| TableFilterInput {
+                column: "email".into(),
+                operator: *operator,
+                value: None,
+                second_value: None,
+            })
+            .collect();
+        let converted = connector_filters(&inputs);
+        assert_eq!(converted.len(), pairs.len());
+        for (converted, (_, expected)) in converted.iter().zip(pairs.iter()) {
+            assert_eq!(converted.column, "email");
+            assert_eq!(converted.operator, *expected);
+        }
+    }
+
+    fn engine_with_d1_profile() -> (tempfile::TempDir, Arc<ExplorerEngine>, String) {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let d1 = engine
+            .save_profile(ConnectionProfileInput {
+                id: "dq-d1".to_owned(),
+                name: "D1 data quality".to_owned(),
+                host: String::new(),
+                port: 0,
+                username: String::new(),
+                password: String::new(),
+                replace_saved_password: true,
+                access_mode: ProfileAccessMode::ReadWrite,
+                tls_mode: ProfileTlsMode::Disabled,
+                default_database: Some("shop1-prod".to_owned()),
+                folder: None,
+                engine: ProfileEngine::D1,
+                d1_account_id: Some("acct-123".to_owned()),
+            })
+            .expect("D1 profile should save");
+        (directory, engine, d1.id)
+    }
+
+    fn engine_with_mysql_profile() -> (tempfile::TempDir, Arc<ExplorerEngine>, String) {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let mysql = engine
+            .save_profile(ConnectionProfileInput {
+                id: "dq-mysql".to_owned(),
+                name: "MySQL data quality".to_owned(),
+                host: "db.example.test".to_owned(),
+                port: 3306,
+                username: "reader".to_owned(),
+                password: "not-a-real-secret".to_owned(),
+                replace_saved_password: true,
+                access_mode: ProfileAccessMode::ReadOnly,
+                tls_mode: ProfileTlsMode::Disabled,
+                default_database: None,
+                folder: None,
+                engine: ProfileEngine::MySql,
+                d1_account_id: None,
+            })
+            .expect("MySQL profile should save");
+        (directory, engine, mysql.id)
+    }
+
+    #[test]
+    fn d1_profiles_are_rejected_before_any_profile_query() {
+        let (_directory, engine, id) = engine_with_d1_profile();
+        let cancellation = DataQualityCancellation::default();
+        assert!(!cancellation.is_cancelled());
+
+        assert!(matches!(
+            engine.profile_column_data_quality(
+                &id,
+                "tenant_a",
+                "events",
+                "email",
+                &[],
+                &[],
+                1,
+                &cancellation,
+            ),
+            Err(ExplorerError::Explorer)
+        ));
+        assert!(matches!(
+            engine.profile_orphan_foreign_keys(
+                &id,
+                "tenant_a",
+                "events",
+                "email",
+                &[],
+                &[],
+                &[],
+                1,
+                &cancellation,
+            ),
+            Err(ExplorerError::Explorer)
+        ));
+    }
+
+    #[test]
+    fn cancel_dispatch_maps_unknown_d1_and_finished_runs() {
+        let (_d1_dir, d1_engine, d1_id) = engine_with_d1_profile();
+        assert!(matches!(
+            d1_engine.cancel_data_quality_query(&d1_id, 1),
+            Err(ExplorerError::InvalidQuery)
+        ));
+        assert!(matches!(
+            d1_engine.cancel_data_quality_query("missing-profile", 1),
+            Err(ExplorerError::ProfileNotFound)
+        ));
+
+        let (_mysql_dir, mysql_engine, mysql_id) = engine_with_mysql_profile();
+        assert_eq!(
+            mysql_engine
+                .cancel_data_quality_query(&mysql_id, 1)
+                .expect("no in-flight run has nothing to kill"),
+            MysqlCancelOutcome::AlreadyFinished
+        );
     }
 }

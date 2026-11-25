@@ -1,0 +1,351 @@
+//! Chained UI E2E flows driven through mounted Rune elements.
+//! State assertions and element assertions are deliberately paired at every
+//! step: a handler that changed state but stopped mounting its surface fails.
+
+use super::e2e_harness::{complete_preview, page, Harness};
+use crate::*;
+use my_dbms_ffi::GuardedCellWriteOutcome;
+use rune::{Key, Mods};
+
+const ALL_EVENTS: &[&str] = &[
+    "invoice.created",
+    "payment.authorized",
+    "customer.updated",
+    "invoice.sent",
+    "payment.captured",
+    "subscription.renewed",
+    "invoice.paid",
+    "payment.refunded",
+    "customer.created",
+    "invoice.overdue",
+    "payment.failed",
+    "subscription.cancelled",
+];
+
+#[test]
+fn e2e_connect_profile_to_browse_via_clicks() {
+    let mut h = Harness::empty();
+    assert!(h.rt.state.profile.is_none(), "startup has no connection");
+    assert!(h.rt.state.database.is_none());
+    assert!(!h.has("browse-grid"), "startup has no table page");
+    h.assert_mounted("connection-profile-fixture-profile-01", "button");
+
+    h.click_key("connection-profile-fixture-profile-01");
+    assert_eq!(h.rt.state.profile.as_deref(), Some("fixture-profile-01"));
+    let catalog_generation = h.rt.state.database_catalog_generation;
+
+    complete_database_catalog_load(
+        &mut h.rt.state,
+        "fixture-profile-01",
+        catalog_generation,
+        Ok(vec!["tenant_01".into(), "tenant_02".into()]),
+        Vec::new(),
+    );
+    h.invalidate();
+    h.frame(0.0);
+    h.settle(4);
+    assert_eq!(h.rt.state.connection_status, ConnectionStatus::Connected);
+    assert_eq!(h.rt.state.databases, ["tenant_01", "tenant_02"]);
+    let dialog = h.assert_mounted("database-chooser-dialog", "dialog");
+    assert_eq!(dialog.label.as_deref(), Some("Choose Database"));
+    let list = h.assert_mounted("database-chooser-list", "listbox");
+    assert_eq!(list.label.as_deref(), Some("Databases"));
+    h.assert_mounted("database-row-0", "option");
+
+    h.click_key("database-row-0");
+    assert_eq!(h.rt.state.database.as_deref(), Some("tenant_01"));
+    assert!(h.rt.state.table.is_none());
+    assert!(!h.rt.state.has_page);
+    h.install_table_catalog(&["orders", "events"]);
+    h.frame(0.0);
+    assert!(h.has("table-sidebar-list"), "table catalog is mounted");
+    assert!(h.has("orders"), "table row is mounted");
+
+    let page_generation = h.rt.state.page_generation;
+    h.click_key("table-search");
+    h.type_text("orders");
+    h.key(Key::Down);
+    assert_eq!(
+        h.rt.state.table_sidebar_highlight.as_deref(),
+        Some("orders")
+    );
+    h.key(Key::Enter);
+    assert_eq!(h.rt.state.table.as_deref(), Some("orders"));
+    assert!(
+        h.rt.state.page_generation > page_generation,
+        "table selection requested a page"
+    );
+    assert!(
+        !h.rt.state.has_page,
+        "page is not installed before the reply"
+    );
+
+    h.complete_page(page(
+        &["invoice.created", "payment.authorized"],
+        0,
+        25,
+        false,
+    ));
+    assert!(h.rt.state.has_page, "table page installed");
+    assert_eq!(h.rt.state.connection_status, ConnectionStatus::Connected);
+    assert_eq!(h.rt.state.grid.visible_row_count(), 2);
+    assert!(h.has("browse-grid"), "browse grid mounted after connect");
+    let event_key = h.rt.state.grid.column_identity_at(1).unwrap().to_owned();
+    h.assert_first_cell(&event_key, "invoice.created");
+}
+
+#[test]
+fn e2e_choose_database_and_table_by_pointer() {
+    let mut state = State::default();
+    fixture_grid_scene(&mut state);
+    state.database = None;
+    state.table = None;
+    state.has_page = false;
+    state.databases = vec!["tenant_01".into(), "tenant_02".into(), "tenant_03".into()];
+    state.tables = vec!["orders".into(), "events".into()];
+    let mut h = Harness::new(state);
+    assert!(!h.has("database-chooser-dialog"));
+    h.assert_mounted("database-select-trigger", "button");
+
+    h.click_key("database-select-trigger");
+    assert!(h.rt.state.database_select_open);
+    let dialog = h.assert_mounted("database-chooser-dialog", "dialog");
+    assert_eq!(dialog.label.as_deref(), Some("Choose Database"));
+    h.assert_mounted("database-chooser-list", "listbox");
+    let option = h.assert_mounted("database-row-1", "option");
+    assert_eq!(option.label.as_deref(), Some("tenant_02"));
+
+    h.click_key("database-row-1");
+    assert_eq!(h.rt.state.database.as_deref(), Some("tenant_02"));
+    assert!(h.rt.state.table.is_none());
+    assert!(
+        h.rt.state.tables.is_empty(),
+        "old table catalog was dropped"
+    );
+    assert!(!h.rt.state.database_select_open, "chooser closed on pick");
+    h.install_table_catalog(&["orders", "events", "audit_log"]);
+    h.frame(0.0);
+    h.settle(4);
+    assert!(!h.has("database-chooser-dialog"), "chooser unmounted");
+    assert_eq!(h.rt.state.tables, ["orders", "events", "audit_log"]);
+    assert!(h.has("table-sidebar-list"));
+    assert!(h.has("events"));
+
+    let generation = h.rt.state.page_generation;
+    h.click_key("events");
+    assert_eq!(h.rt.state.table.as_deref(), Some("events"));
+    assert!(h.rt.state.page_generation > generation);
+
+    h.complete_page(page(&["invoice.created", "invoice.sent"], 0, 25, false));
+    assert!(h.rt.state.has_page);
+    assert_eq!(h.rt.state.grid.visible_row_count(), 2);
+    assert!(h.has("browse-grid"));
+    assert!(h.has("browse-filter-editor"));
+    assert_eq!(
+        h.find("table-context-database").text.as_deref(),
+        Some("tenant_02")
+    );
+}
+
+#[test]
+fn e2e_add_filter_apply_and_clear() {
+    let mut h = Harness::fixture();
+    assert_eq!(h.rt.state.grid.visible_row_count(), 12);
+    assert!(h.rt.state.browse.filters.is_empty());
+    h.assert_mounted("filter-editor-add", "button");
+
+    h.click_key("filter-editor-add");
+    assert_eq!(h.rt.state.filter_editor.rows.len(), 2);
+    let row = h.rt.state.filter_editor.rows.last().unwrap();
+    assert_eq!(row.column, "event");
+    assert!(row.enabled);
+    let value_key = format!("filter-value-{}", row.id);
+    h.assert_mounted(&value_key, "textbox");
+    h.assert_mounted("filter-editor-apply", "button");
+
+    h.click_key(&value_key);
+    h.type_text("invoice.created");
+    assert_eq!(
+        h.rt.state
+            .filter_editor
+            .rows
+            .last()
+            .unwrap()
+            .value_edit
+            .text,
+        "invoice.created"
+    );
+    assert!(
+        h.rt.state.browse.filters.is_empty(),
+        "draft is not applied yet"
+    );
+
+    let generation = h.rt.state.page_generation;
+    h.click_key("filter-editor-apply");
+    assert_eq!(h.rt.state.browse.filters.len(), 1);
+    assert_eq!(h.rt.state.browse.filters[0].column, "event");
+    assert_eq!(
+        h.rt.state.browse.filters[0].value.as_deref(),
+        Some("invoice.created")
+    );
+    assert_eq!(h.rt.state.filter_editor.applied, h.rt.state.browse.filters);
+    assert_eq!(h.rt.state.status, filter_host::FILTER_APPLIED_STATUS);
+    assert!(h.rt.state.page_generation > generation);
+    assert!(h.has("filter-loading-progress") || h.has("filter-loading-progress-static"));
+
+    h.complete_page(page(&["invoice.created"], 0, 25, false));
+    assert_eq!(h.rt.state.grid.visible_row_count(), 1);
+    assert!(!h.rt.state.browse.filter_loading);
+    assert!(h.has("browse-grid"));
+    let event_key = h.rt.state.grid.column_identity_at(1).unwrap().to_owned();
+    h.assert_first_cell(&event_key, "invoice.created");
+
+    h.click_key("filter-editor-clear");
+    assert!(h.rt.state.browse.filters.is_empty());
+    assert!(h.rt.state.filter_editor.applied.is_empty());
+    assert_eq!(
+        h.rt.state.filter_editor.rows.len(),
+        1,
+        "default row restored"
+    );
+    h.complete_page(page(ALL_EVENTS, 0, 25, false));
+    assert_eq!(h.rt.state.grid.visible_row_count(), 12, "all rows are back");
+    assert!(h.has("browse-filter-editor"));
+    assert!(h.has("browse-grid"));
+}
+
+#[test]
+fn e2e_header_sort_then_page_next_and_back() {
+    let mut h = Harness::fixture();
+    h.rt.state.grid_has_more = true;
+    h.frame(0.0);
+    let header_key = h.rt.state.grid.column_identity_at(0).unwrap().to_owned();
+    assert_eq!(
+        h.assert_mounted(&header_key, "columnheader").role,
+        "columnheader"
+    );
+    h.assert_mounted("browse-page-next", "button");
+
+    h.click_key(&header_key);
+    h.assert_mounted("grid-column-header-menu", "menu");
+    let item = h
+        .elements()
+        .into_iter()
+        .find(|element| {
+            element.label.as_deref() == Some("Sort Database Ascending")
+                && element.role.starts_with("menuitem")
+        })
+        .expect("sort menu item mounted");
+    let point = Harness::center(&item);
+    let generation = h.rt.state.page_generation;
+    h.click_point(point.0, point.1);
+    assert_eq!(
+        h.rt.state.browse.sort,
+        Some(TableSortInput {
+            column: "id".into(),
+            direction: TableSortDirection::Ascending,
+        })
+    );
+    assert!(h.rt.state.page_generation > generation);
+    assert!(!h.has("grid-column-header-menu"), "menu closed on pick");
+    h.complete_page(page(ALL_EVENTS, 0, 25, true));
+    assert!(h.has("browse-grid"));
+
+    let generation = h.rt.state.page_generation;
+    h.click_key("browse-page-next");
+    assert_eq!(h.rt.state.browse.offset, 25);
+    assert_eq!(h.rt.state.browse.fetch_mode, browse::PageFetchMode::Offset);
+    assert!(h.rt.state.page_generation > generation);
+    h.complete_page(page(&["invoice.paid", "payment.refunded"], 25, 25, true));
+    assert_eq!(h.rt.state.browse.offset, 25);
+    assert!(h.rt.state.grid_has_more);
+    assert!(h.has("browse-page-previous"));
+    let event_key = h.rt.state.grid.column_identity_at(1).unwrap().to_owned();
+    h.assert_first_cell(&event_key, "invoice.paid");
+
+    let generation = h.rt.state.page_generation;
+    h.click_key("browse-page-previous");
+    assert_eq!(h.rt.state.browse.offset, 0);
+    assert!(h.rt.state.page_generation > generation);
+    h.complete_page(page(ALL_EVENTS, 0, 25, true));
+    assert_eq!(h.rt.state.browse.offset, 0);
+    assert!(h.rt.state.has_page);
+    assert!(h.rt.state.browse.sort.is_some(), "sort survived paging");
+    assert_eq!(h.rt.state.grid.visible_row_count(), 12);
+    h.assert_mounted("browse-page-next", "button");
+    h.assert_mounted("browse-page-previous", "button");
+}
+
+#[test]
+fn e2e_cell_double_click_edit_confirm_writeback() {
+    let mut h = Harness::fixture();
+    h.rt.state.profiles[0].access_mode = ProfileAccessMode::ReadWrite;
+    h.frame(0.0);
+    let column_key = h.rt.state.grid.column_identity_at(1).unwrap().to_owned();
+    let cell = h.cell_rect(&column_key);
+    h.double_click_point(cell[0] + 20.0, cell[1] + cell[3] / 2.0);
+    h.settle(4);
+
+    {
+        let editor = h.rt.state.cell_editor.as_ref().expect("editor opened");
+        assert!(!editor.read_only);
+        assert_eq!(editor.target.as_ref().unwrap().target_column, "event");
+    }
+    h.assert_mounted("cell-editor-modal-content", "group");
+    h.assert_mounted("cell-editor-text", "textbox");
+    h.assert_mounted("cell-editor-status", "text");
+
+    h.click_key("cell-editor-text");
+    h.chord(
+        Key::Command('a'),
+        Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    );
+    h.type_text("invoice.updated");
+    assert_eq!(
+        h.rt.state.cell_editor.as_ref().unwrap().editor.text,
+        "invoice.updated"
+    );
+
+    h.click_label("Preview update", "button");
+    complete_preview(&mut h);
+    assert!(h
+        .rt
+        .state
+        .cell_editor
+        .as_ref()
+        .unwrap()
+        .confirmation
+        .is_some());
+    h.assert_mounted("cell-editor-confirmation", "group");
+    h.find_labeled("Save", "button");
+
+    h.click_label("Save", "button");
+    assert!(
+        h.rt.state.cell_editor.as_ref().unwrap().error.is_some(),
+        "Save dispatched the write through the unavailable-worker guard"
+    );
+    cell_editor_view::guarded_update_completed(
+        &mut h.rt.state,
+        Ok(GuardedCellWriteOutcome::Written),
+    );
+    let editor = h.rt.state.cell_editor.as_mut().unwrap();
+    assert!(editor.closed);
+    assert_eq!(editor.message, "Updated event.");
+    h.rt.state.cell_editor = None;
+    h.rt.state.cell_editor_session = h.rt.state.cell_editor_session.wrapping_add(1);
+    h.rt.state.pending_refresh_status = Some("Updated event.".into());
+    h.invalidate();
+    h.frame(0.0);
+
+    let mut events: Vec<&str> = ALL_EVENTS.to_vec();
+    events[0] = "invoice.updated";
+    h.complete_page(page(&events, 0, 25, false));
+    assert_eq!(h.rt.state.grid.visible_row_count(), 12);
+    assert_eq!(h.rt.state.status, "Updated event.");
+    assert!(!h.has("cell-editor-text"), "editor closed after writeback");
+    assert!(h.has("browse-grid"));
+    h.assert_first_cell(&column_key, "invoice.updated");
+}

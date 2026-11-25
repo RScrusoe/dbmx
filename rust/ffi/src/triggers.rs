@@ -115,12 +115,62 @@ pub(crate) fn trigger_records_from_rows(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use crate::ProfileEngine;
-    use my_dbms_connectors::triggers::TriggerMetadataRow;
+    use crate::{ConnectionProfileInput, ProfileAccessMode, ProfileEngine, ProfileTlsMode};
+    use my_dbms_connectors::triggers::{
+        analyze_trigger_rows, TriggerMetadataRow, MAX_TRIGGER_SOURCE_CHARS,
+    };
 
     fn triggers_supported(engine: ProfileEngine) -> bool {
         engine != ProfileEngine::D1
+    }
+
+    fn trigger_row(
+        name: &str,
+        event: &str,
+        timing: &str,
+        orientation: &str,
+        source: &str,
+    ) -> TriggerMetadataRow {
+        TriggerMetadataRow {
+            name: Some(name.to_owned()),
+            event: Some(event.to_owned()),
+            timing: Some(timing.to_owned()),
+            orientation: Some(orientation.to_owned()),
+            source: Some(source.to_owned()),
+        }
+    }
+
+    fn engine_with_d1_profile() -> (tempfile::TempDir, Arc<ExplorerEngine>, String) {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let profile = engine
+            .save_profile(ConnectionProfileInput {
+                id: "d1-triggers".to_owned(),
+                name: "D1 triggers".to_owned(),
+                host: String::new(),
+                port: 0,
+                username: String::new(),
+                password: String::new(),
+                replace_saved_password: true,
+                access_mode: ProfileAccessMode::ReadWrite,
+                tls_mode: ProfileTlsMode::Disabled,
+                default_database: Some("shop1-prod".to_owned()),
+                folder: None,
+                engine: ProfileEngine::D1,
+                d1_account_id: Some("acct-123".to_owned()),
+            })
+            .expect("D1 profile should save");
+        (directory, engine, profile.id)
     }
 
     #[test]
@@ -152,5 +202,149 @@ mod tests {
         );
         assert_eq!(records[0].name, "trg_0000");
         assert!(records[0].source.contains("SET NEW.x = 1"));
+    }
+
+    #[test]
+    fn zero_one_and_many_rows_cross_the_boundary_in_catalog_order() {
+        assert!(trigger_records_from_rows(&[]).is_empty());
+
+        let one = trigger_records_from_rows(&[trigger_row(
+            "before_insert",
+            "INSERT",
+            "BEFORE",
+            "ROW",
+            "SET NEW.created_at = NOW()",
+        )]);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].name, "before_insert");
+        assert_eq!(one[0].event, "INSERT");
+        assert_eq!(one[0].timing, "BEFORE");
+        assert_eq!(one[0].orientation, "ROW");
+        assert_eq!(one[0].source, "SET NEW.created_at = NOW()");
+        assert!(!one[0].source_truncated);
+
+        let many = trigger_records_from_rows(&[
+            trigger_row(
+                "z_last",
+                "DELETE",
+                "AFTER",
+                "STATEMENT",
+                "DELETE FROM audit",
+            ),
+            trigger_row("a_first", "UPDATE", "BEFORE", "ROW", "SET NEW.x = 1"),
+        ]);
+        assert_eq!(many.len(), 2);
+        assert_eq!(many[0].name, "z_last");
+        assert_eq!(many[1].name, "a_first");
+    }
+
+    #[test]
+    fn malformed_rows_are_counted_but_skipped_and_missing_fields_default() {
+        let rows = vec![
+            trigger_row("  ", "INSERT", "BEFORE", "ROW", "SELECT 1"),
+            TriggerMetadataRow {
+                name: None,
+                source: Some("SELECT 2".to_owned()),
+                ..TriggerMetadataRow::default()
+            },
+            TriggerMetadataRow {
+                name: Some("no_source".to_owned()),
+                source: None,
+                ..TriggerMetadataRow::default()
+            },
+            trigger_row("blank_source", "INSERT", "BEFORE", "ROW", "   "),
+            TriggerMetadataRow {
+                name: Some("partial".to_owned()),
+                source: Some("SELECT 3".to_owned()),
+                event: None,
+                timing: None,
+                orientation: None,
+            },
+        ];
+        let list = analyze_trigger_rows(&rows, &AtomicBool::new(false));
+        assert_eq!(list.rows_examined, 5);
+        assert!(!list.truncated);
+        assert!(!list.cancelled);
+        assert_eq!(list.triggers.len(), 1);
+        assert_eq!(list.triggers[0].name, "partial");
+        assert_eq!(list.triggers[0].event, "");
+        assert_eq!(list.triggers[0].timing, "");
+        assert_eq!(list.triggers[0].orientation, "");
+        assert_eq!(list.triggers[0].source, "SELECT 3");
+        assert!(trigger_records_from_rows(&rows)
+            .iter()
+            .all(|record| record.name == "partial"));
+    }
+
+    #[test]
+    fn oversized_source_truncation_flag_crosses_the_boundary() {
+        let source = "x".repeat(MAX_TRIGGER_SOURCE_CHARS + 50);
+        let records =
+            trigger_records_from_rows(&[trigger_row("huge", "INSERT", "BEFORE", "ROW", &source)]);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].source_truncated);
+        assert_eq!(records[0].source.chars().count(), MAX_TRIGGER_SOURCE_CHARS);
+        assert!(records[0].source.contains("[truncated]"));
+    }
+
+    #[test]
+    fn trigger_records_preserve_every_connector_field() {
+        let records = trigger_records(ConnectorTriggerList {
+            triggers: vec![my_dbms_connectors::triggers::TriggerRecord {
+                name: "trg".to_owned(),
+                event: "DELETE".to_owned(),
+                timing: "AFTER".to_owned(),
+                orientation: "STATEMENT".to_owned(),
+                source: "DELETE FROM audit".to_owned(),
+                source_truncated: true,
+            }],
+            rows_examined: 9,
+            truncated: true,
+            cancelled: true,
+        });
+        assert_eq!(
+            records,
+            vec![TriggerRecord {
+                name: "trg".to_owned(),
+                event: "DELETE".to_owned(),
+                timing: "AFTER".to_owned(),
+                orientation: "STATEMENT".to_owned(),
+                source: "DELETE FROM audit".to_owned(),
+                source_truncated: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn d1_profile_returns_an_empty_list_without_a_mysql_read() {
+        let (_directory, engine, id) = engine_with_d1_profile();
+        assert!(engine
+            .triggers_for_table(&id, "tenant_a", "events")
+            .expect("D1 is supported as an empty trigger list")
+            .is_empty());
+
+        let cancelled = AtomicBool::new(true);
+        assert!(engine
+            .triggers_for_table_with_cancel(&id, "tenant_a", "events", &cancelled)
+            .expect("D1 cancellation still returns an empty list")
+            .is_empty());
+    }
+
+    #[test]
+    fn unknown_profile_is_rejected_before_any_trigger_read() {
+        let (_directory, engine, _) = engine_with_d1_profile();
+        assert!(matches!(
+            engine.triggers_for_table("missing-profile", "tenant_a", "events"),
+            Err(ExplorerError::ProfileNotFound)
+        ));
+        assert!(matches!(
+            engine.triggers_for_table_with_cancel(
+                "missing-profile",
+                "tenant_a",
+                "events",
+                &AtomicBool::new(false),
+            ),
+            Err(ExplorerError::ProfileNotFound)
+        ));
     }
 }

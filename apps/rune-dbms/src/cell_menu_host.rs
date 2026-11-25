@@ -1108,4 +1108,357 @@ mod tests {
             Some("This cell has no safe ordered primary key for a complete read.")
         );
     }
+
+    #[test]
+    fn dispatch_rejects_a_changed_value_and_routes_row_deletion_first() {
+        let mut state = fixture();
+        let mut stale = menu_target(&state.grid, 0, 1);
+        stale.value = CellValue::Complete("replacement".into());
+        dispatch(&mut state, stale, Intent::Open, &mut Tx::default());
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Cell action expired. Open the menu again.")
+        );
+
+        let target = menu_target(&state.grid, 0, 1);
+        state.error = None;
+        dispatch(&mut state, target, Intent::DeleteRow(0), &mut Tx::default());
+        assert!(state.cell_editor.is_none());
+        assert!(state.row_delete_preview.is_none());
+        assert!(state.error.is_some());
+    }
+
+    #[test]
+    fn browse_intents_cover_copy_filter_clause_scratchpad_and_iso_paths() {
+        let mut state = fixture();
+        let target = menu_target(&state.grid, 0, 1);
+        let complete = canonical(&target.value);
+        assert_eq!(
+            canonical(&CellValue::Truncated),
+            cell_filter_actions::CanonicalCellValue::Truncated
+        );
+
+        perform(
+            &mut state,
+            &target,
+            Intent::CopyValue,
+            complete.clone(),
+            &mut Tx::default(),
+        );
+        assert!(state.error.is_none());
+
+        perform(
+            &mut state,
+            &target,
+            Intent::CopyFilterClause,
+            complete.clone(),
+            &mut Tx::default(),
+        );
+        assert_eq!(state.status, "Filter clause copied");
+        assert!(state.error.is_none());
+
+        perform(
+            &mut state,
+            &target,
+            Intent::AddToScratchpad,
+            complete.clone(),
+            &mut Tx::default(),
+        );
+        assert_eq!(state.status, "Cell added to scratchpad");
+        assert_eq!(state.scratchpad.entries().len(), 1);
+
+        perform(
+            &mut state,
+            &target,
+            Intent::Filter(FilterOperator::Equal),
+            complete,
+            &mut Tx::default(),
+        );
+        assert_eq!(state.browse.filters.len(), 1);
+        assert_eq!(state.browse.filters[0].column, "event");
+        assert_eq!(state.status, crate::filter_host::FILTER_APPLIED_STATUS);
+
+        let null_value = cell_filter_actions::CanonicalCellValue::Null;
+        state.error = None;
+        perform(
+            &mut state,
+            &target,
+            Intent::CopyValue,
+            null_value.clone(),
+            &mut Tx::default(),
+        );
+        assert!(state.error.is_none());
+        perform(
+            &mut state,
+            &target,
+            Intent::CopyFilterClause,
+            cell_filter_actions::CanonicalCellValue::Truncated,
+            &mut Tx::default(),
+        );
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Load the complete cell value before copying a filter clause.")
+        );
+
+        state.error = None;
+        perform(
+            &mut state,
+            &target,
+            Intent::Filter(FilterOperator::Equal),
+            cell_filter_actions::CanonicalCellValue::Truncated,
+            &mut Tx::default(),
+        );
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Load the complete cell value before filtering.")
+        );
+
+        let date_target = menu_target(&state.grid, 0, 3);
+        let iso_value = canonical(&date_target.value);
+        perform(
+            &mut state,
+            &date_target,
+            Intent::CopyLocalIso,
+            iso_value,
+            &mut Tx::default(),
+        );
+        assert_eq!(state.status, "Local ISO value copied");
+        assert!(state.error.is_none());
+
+        state.error = None;
+        perform(
+            &mut state,
+            &target,
+            Intent::CopyLocalIso,
+            canonical(&target.value),
+            &mut Tx::default(),
+        );
+        assert_eq!(
+            state.error.as_deref(),
+            Some("This value cannot be converted to local ISO.")
+        );
+    }
+
+    #[test]
+    fn sql_result_intents_report_unusable_actions_and_truncated_previews() {
+        let mut state = fixture();
+        state.route = Route::Sql;
+        let target = menu_target(&state.grid, 2, 4);
+
+        perform(
+            &mut state,
+            &target,
+            Intent::Open,
+            canonical(&target.value),
+            &mut Tx::default(),
+        );
+        assert_eq!(
+            state.error.as_deref(),
+            Some("SQL result cells cannot be opened as editable table cells.")
+        );
+        perform(
+            &mut state,
+            &target,
+            Intent::OpenRelatedRow,
+            canonical(&target.value),
+            &mut Tx::default(),
+        );
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Foreign-key jumps cannot be applied to SQL result cells.")
+        );
+
+        state.error = None;
+        perform(
+            &mut state,
+            &target,
+            Intent::AddToScratchpad,
+            cell_filter_actions::CanonicalCellValue::Truncated,
+            &mut Tx::default(),
+        );
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Load the complete cell value before capturing it.")
+        );
+
+        state.error = None;
+        perform(
+            &mut state,
+            &target,
+            Intent::AddToScratchpad,
+            cell_filter_actions::CanonicalCellValue::Complete("full".into()),
+            &mut Tx::default(),
+        );
+        assert_eq!(
+            state.error.as_deref(),
+            Some("This SQL result cell is only a truncated preview.")
+        );
+        assert!(state.scratchpad.is_empty());
+    }
+
+    #[test]
+    fn related_row_jumps_report_missing_target_null_and_truncated_values() {
+        let mut state = fixture();
+        TEST_RELATED_TABLE.with(|cell| *cell.borrow_mut() = None);
+        let target = menu_target(&state.grid, 0, 0);
+        perform(
+            &mut state,
+            &target,
+            Intent::OpenRelatedRow,
+            canonical(&target.value),
+            &mut Tx::default(),
+        );
+        assert_eq!(
+            state.error.as_deref(),
+            Some("This column has no cached foreign-key target.")
+        );
+
+        let related = RelatedTable {
+            table: "another_table".into(),
+            column: "id".into(),
+        };
+        TEST_RELATED_TABLE.with(|cell| *cell.borrow_mut() = Some(related.clone()));
+        perform(
+            &mut state,
+            &target,
+            Intent::OpenRelatedRow,
+            cell_filter_actions::CanonicalCellValue::Null,
+            &mut Tx::default(),
+        );
+        assert_eq!(
+            state.error.as_deref(),
+            Some("A NULL value has no referenced row to open.")
+        );
+        perform(
+            &mut state,
+            &target,
+            Intent::OpenRelatedRow,
+            cell_filter_actions::CanonicalCellValue::Truncated,
+            &mut Tx::default(),
+        );
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Load the complete cell value before jumping.")
+        );
+
+        perform(
+            &mut state,
+            &target,
+            Intent::OpenRelatedRow,
+            canonical(&target.value),
+            &mut Tx::default(),
+        );
+        assert_eq!(state.table.as_deref(), Some("another_table"));
+        assert_eq!(state.status, "Opened referenced rows in another_table");
+        TEST_RELATED_TABLE.with(|cell| *cell.borrow_mut() = None);
+    }
+
+    #[test]
+    fn truncated_resolution_settles_every_precondition() {
+        let mut state = fixture();
+        state.profile = None;
+        let truncated = menu_target(&state.grid, 2, 4);
+        let tab_id = active_tab_id(&state);
+        let generation = state.page_generation;
+        resolve_truncated(
+            &mut state,
+            truncated.clone(),
+            Intent::CopyValue,
+            tab_id.clone(),
+            generation,
+        );
+        assert!(state.pending_cell_menu_read.is_none());
+        assert!(state.error.is_none());
+
+        let mut state = fixture();
+        let mut out_of_range = truncated.clone();
+        out_of_range.source_row = 99;
+        resolve_truncated(
+            &mut state,
+            out_of_range,
+            Intent::CopyValue,
+            tab_id.clone(),
+            generation,
+        );
+        assert_eq!(
+            state.error.as_deref(),
+            Some("This cell has no safe ordered primary key for a complete read.")
+        );
+
+        let mut state = fixture();
+        state.engine = None;
+        resolve_truncated(
+            &mut state,
+            truncated.clone(),
+            Intent::CopyValue,
+            tab_id.clone(),
+            generation,
+        );
+        assert_eq!(state.error.as_deref(), Some("Engine unavailable"));
+
+        let previous = ACTIVE_HANDLE.with(|h| h.lock().expect("handle lock").clone());
+        let sink = App::new(AppSpec::new(
+            "cell menu sink",
+            (100.0, 100.0),
+            State::default,
+            crate::view,
+        ));
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = Some(sink.handle()));
+        let dir = std::env::temp_dir().join(format!(
+            "rune-cell-menu-read-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = fixture();
+        state.engine = Some(
+            ExplorerEngine::open(dir.join("state.sqlite").to_string_lossy().into_owned())
+                .expect("isolated test engine"),
+        );
+        resolve_truncated(&mut state, truncated, Intent::CopyValue, tab_id, generation);
+        assert!(state.pending_cell_menu_read.is_some());
+        assert_eq!(state.status, "Loading complete cell value");
+
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = previous);
+        drop(sink);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_routed_and_controllerless_reads_are_discarded() {
+        let mut state = fixture();
+        let request = start_fake_read(&mut state, 91, Intent::CopyValue);
+        state.pending_cell_menu_read.as_mut().unwrap().route = Route::Sql;
+        let result = fake_result(Ok(Some("full".into())), request);
+        let mut applied = false;
+        complete_read_with(&mut state, 91, result, |_, _, _, _| applied = true);
+        assert!(!applied);
+        assert!(state.pending_cell_menu_read.is_none());
+
+        let mut state = fixture();
+        let request = start_fake_read(&mut state, 92, Intent::CopyValue);
+        state
+            .pending_cell_menu_read
+            .as_mut()
+            .unwrap()
+            .model
+            .controller = None;
+        let result = fake_result(Ok(Some("full".into())), request);
+        complete_read_with(&mut state, 92, result, |_, _, _, _| applied = true);
+        assert!(!applied);
+        assert!(state.pending_cell_menu_read.is_none());
+    }
+
+    #[test]
+    fn complete_read_applies_the_resolved_value_to_the_requested_action() {
+        let mut state = fixture();
+        let request = start_fake_read(&mut state, 93, Intent::CopyValue);
+        let result = fake_result(Ok(Some("complete value".into())), request);
+        complete_read(&mut state, 93, result, &mut Tx::default());
+        assert!(state.pending_cell_menu_read.is_none());
+        assert!(state.error.is_none());
+    }
 }

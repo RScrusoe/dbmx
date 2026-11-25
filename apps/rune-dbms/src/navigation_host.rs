@@ -2609,4 +2609,418 @@ mod tests {
         );
         assert_eq!(state.status, "Returning to captured row…");
     }
+
+    fn grid_scene() -> State {
+        let mut state = State::default();
+        super::super::fixture_grid_scene(&mut state);
+        state
+    }
+
+    #[test]
+    fn palette_navigation_actions_switch_and_exit_layers() {
+        let mut state = State::default();
+        show_palette(&mut state);
+        assert!(state.palette_open);
+        assert!(state.palette_ui.query.focused);
+
+        CommandPaletteHost::palette_select(&mut state, Item::action(Action::BrowseTable), true);
+        assert!(matches!(state.palette_layer, Layer::Connections));
+        CommandPaletteHost::palette_select(&mut state, Item::action(Action::RecentTables), true);
+        assert_eq!(state.palette_layer, Layer::RecentTables);
+        assert!(CommandPaletteHost::palette_back(&mut state));
+        assert_eq!(state.palette_layer, Layer::Default);
+        assert!(!CommandPaletteHost::palette_back(&mut state));
+
+        let mut state = grid_scene();
+        show_palette(&mut state);
+        state.palette_database_catalogs.remove("fixture-profile");
+        CommandPaletteHost::palette_select(&mut state, Item::action(Action::ChangeDatabase), true);
+        assert!(
+            state.palette_error.is_some(),
+            "changing database loads the catalog for the active connection"
+        );
+        state.palette_error = None;
+        CommandPaletteHost::palette_select(&mut state, Item::action(Action::ChangeTable), true);
+        assert!(matches!(state.palette_layer, Layer::Tables { .. }));
+
+        state.palette_layer = Layer::BrowseTables {
+            database: Database {
+                profile_id: "fixture-profile".into(),
+                name: "fixture_database".into(),
+            },
+        };
+        assert!(CommandPaletteHost::palette_back(&mut state));
+        assert!(matches!(state.palette_layer, Layer::BrowseDatabases { .. }));
+    }
+
+    #[test]
+    fn palette_actions_report_missing_context_without_a_worker() {
+        let mut state = State::default();
+        state.palette_open = true;
+        for (action, expected) in [
+            (
+                Action::ChangeDatabase,
+                "Unavailable: select a connection before changing databases.",
+            ),
+            (
+                Action::ChangeTable,
+                "Unavailable: select a database before changing tables.",
+            ),
+            (Action::RefreshPage, "Unavailable: no table is open."),
+            (Action::ReloadTables, "Unavailable: no database is open."),
+            (
+                Action::RefreshDatabaseCatalog,
+                "Unavailable: no connection is selected.",
+            ),
+            (Action::ClearFilters, "Unavailable: no table is open."),
+        ] {
+            state.status.clear();
+            CommandPaletteHost::palette_select(&mut state, Item::action(action), true);
+            assert_eq!(state.status, expected, "action {action:?}");
+        }
+        CommandPaletteHost::palette_refresh(&mut state);
+        assert_eq!(state.palette_layer, Layer::Default);
+    }
+
+    #[test]
+    fn palette_destinations_navigate_databases_tables_and_tabs() {
+        let mut state = grid_scene();
+        show_palette(&mut state);
+        let profile = state.profiles[0].clone();
+        let connection = Item {
+            id: "connection:fixture-profile".into(),
+            title: profile.name.clone(),
+            subtitle: None,
+            destination: Destination::Connection(Profile {
+                id: profile.id.clone(),
+                name: profile.name.clone(),
+                host: profile.host.clone(),
+                port: profile.port,
+                access_mode: "Read only".into(),
+            }),
+            recency_rank: None,
+            frequency: None,
+            search_text: None,
+        };
+        CommandPaletteHost::palette_select(&mut state, connection, true);
+        assert!(matches!(
+            state.palette_layer,
+            Layer::BrowseDatabases { ref profile_id } if profile_id == "fixture-profile"
+        ));
+
+        let database = Database {
+            profile_id: "fixture-profile".into(),
+            name: "fixture_database".into(),
+        };
+        CommandPaletteHost::palette_select(
+            &mut state,
+            Item::database(database.clone(), "database:"),
+            true,
+        );
+        assert!(matches!(
+            &state.palette_layer,
+            Layer::BrowseTables { database: current } if current == &database
+        ));
+        assert!(CommandPaletteHost::palette_back(&mut state));
+
+        state.palette_layer = Layer::Databases;
+        CommandPaletteHost::palette_select(
+            &mut state,
+            Item::database(
+                Database {
+                    profile_id: "another-profile".into(),
+                    name: "tenant".into(),
+                },
+                "database:",
+            ),
+            true,
+        );
+        assert_eq!(
+            state.status,
+            "Unavailable: this database belongs to a different active connection."
+        );
+        CommandPaletteHost::palette_select(
+            &mut state,
+            Item::database(database.clone(), "database:"),
+            true,
+        );
+        assert_eq!(state.database.as_deref(), Some("fixture_database"));
+
+        state.palette_layer = Layer::Tables {
+            database: database.clone(),
+        };
+        CommandPaletteHost::palette_select(
+            &mut state,
+            Item::table(
+                Table {
+                    database: database.clone(),
+                    name: "fixture_events".into(),
+                },
+                "table:",
+                None,
+            ),
+            true,
+        );
+        assert_eq!(state.table.as_deref(), Some("fixture_events"));
+
+        CommandPaletteHost::palette_select(
+            &mut state,
+            Item::table(
+                Table {
+                    database: Database {
+                        profile_id: "missing-profile".into(),
+                        name: "tenant".into(),
+                    },
+                    name: "events".into(),
+                },
+                "table:",
+                None,
+            ),
+            true,
+        );
+        assert_eq!(
+            state.status,
+            "Unavailable: this connection profile no longer exists."
+        );
+
+        let tab_id = tabs_host::active_tab_id(&state);
+        CommandPaletteHost::palette_select(
+            &mut state,
+            Item {
+                id: format!("tab:{tab_id}"),
+                title: "Fixture".into(),
+                subtitle: None,
+                destination: Destination::Tab {
+                    context_id: tab_id.clone(),
+                    title: "Fixture".into(),
+                },
+                recency_rank: None,
+                frequency: None,
+                search_text: None,
+            },
+            false,
+        );
+        assert_eq!(tabs_host::active_tab_id(&state), tab_id);
+        assert!(!state.palette_open);
+    }
+
+    #[test]
+    fn catalog_loaders_report_unavailable_workers_and_reuse_cached_catalogs() {
+        let mut state = grid_scene();
+        state.palette_open = true;
+        let profile_id = "fixture-profile".to_owned();
+        let database = Database {
+            profile_id: profile_id.clone(),
+            name: "fixture_database".into(),
+        };
+
+        state.palette_loading = true;
+        load_database_catalog(&mut state, profile_id.clone(), false);
+        assert!(state.palette_error.is_none());
+        state.palette_loading = false;
+        load_database_catalog(&mut state, profile_id.clone(), false);
+        assert_eq!(
+            state.palette_error.as_deref(),
+            Some("Database catalog unavailable: engine is not ready.")
+        );
+        load_table_catalog(&mut state, database.clone(), false);
+        assert_eq!(
+            state.palette_error.as_deref(),
+            Some("Table catalog unavailable: engine is not ready.")
+        );
+        load_object_catalog(&mut state, false);
+        assert_eq!(
+            state.palette_error.as_deref(),
+            Some("Object catalog unavailable: engine is not ready.")
+        );
+
+        let mut state = State::default();
+        state.palette_open = true;
+        load_object_catalog(&mut state, false);
+        assert_eq!(
+            state.palette_error.as_deref(),
+            Some("Object catalog needs a connection and database.")
+        );
+
+        let mut state = grid_scene();
+        state.palette_open = true;
+        state
+            .palette_database_catalogs
+            .insert(profile_id.clone(), vec!["fixture_database".into()]);
+        state.palette_table_catalogs.insert(
+            (profile_id.clone(), "fixture_database".into()),
+            vec!["fixture_events".into()],
+        );
+        load_database_catalog(&mut state, profile_id.clone(), false);
+        load_table_catalog(&mut state, database.clone(), false);
+        assert!(state.palette_error.is_none());
+
+        schema_diagnostics::object_catalog::store(
+            &profile_id,
+            "fixture_database",
+            ObjectCatalog::default(),
+        );
+        load_object_catalog(&mut state, false);
+        assert!(state.palette_error.is_none());
+        schema_diagnostics::object_catalog::invalidate();
+    }
+
+    #[test]
+    fn object_source_viewer_settles_missing_engine_and_stale_results() {
+        let mut state = grid_scene();
+        open_object_source(
+            &mut state,
+            "TRIGGER".into(),
+            "tenant".into(),
+            "trg".into(),
+            "`tenant`.`trg`".into(),
+        );
+        assert_eq!(state.route, Route::Overview);
+        assert_eq!(state.overview.object_source.kind, "TRIGGER");
+        assert!(state.overview.object_source.error.is_none());
+
+        state.profile = None;
+        open_object_source(
+            &mut state,
+            "VIEW".into(),
+            "tenant".into(),
+            "v".into(),
+            "`tenant`.`v`".into(),
+        );
+        assert_eq!(
+            state.status,
+            "Unavailable: select a connection and database first."
+        );
+
+        let mut state = grid_scene();
+        state.engine = None;
+        open_object_source(
+            &mut state,
+            "VIEW".into(),
+            "tenant".into(),
+            "v".into(),
+            "`tenant`.`v`".into(),
+        );
+        assert_eq!(
+            state.overview.object_source.error.as_deref(),
+            Some("Definition unavailable — the engine is not ready.")
+        );
+
+        let mut state = grid_scene();
+        state.engine = Some(
+            ExplorerEngine::open(
+                std::env::temp_dir()
+                    .join(format!("rune-object-source-{}.sqlite", std::process::id()))
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .expect("isolated test engine"),
+        );
+        let previous = ACTIVE_HANDLE.with(|h| h.lock().expect("handle lock").clone());
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = None);
+        open_object_source(
+            &mut state,
+            "VIEW".into(),
+            "tenant".into(),
+            "v".into(),
+            "`tenant`.`v`".into(),
+        );
+        assert_eq!(
+            state.overview.object_source.error.as_deref(),
+            Some("Definition unavailable — app handle is missing.")
+        );
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = previous);
+
+        let identity = ("fixture-profile".to_owned(), "fixture_database".to_owned());
+        let generation = state.overview.object_source.generation;
+        complete_object_source(
+            &mut state,
+            identity.clone(),
+            generation,
+            Ok("SELECT 1".into()),
+        );
+        assert_eq!(
+            state.overview.object_source.source.as_deref(),
+            Some("SELECT 1")
+        );
+        complete_object_source(
+            &mut state,
+            identity.clone(),
+            generation,
+            Err(my_dbms_ffi::ExplorerError::InvalidQuery),
+        );
+        assert!(state
+            .overview
+            .object_source
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with("Definition could not be read:"));
+        let stale = state.overview.object_source.source.clone();
+        complete_object_source(
+            &mut state,
+            ("other".into(), "other".into()),
+            generation,
+            Ok("x".into()),
+        );
+        assert_eq!(state.overview.object_source.source, stale);
+    }
+
+    #[test]
+    fn capture_and_pending_return_guards_report_missing_or_truncated_sources() {
+        let mut state = State::default();
+        capture_cell(&mut state, 0, 0);
+        assert_eq!(
+            state.status,
+            "Unavailable: raw cell source is no longer present."
+        );
+
+        let mut state = grid_scene();
+        capture_cell(&mut state, 99, 0);
+        assert_eq!(
+            state.status,
+            "Unavailable: raw cell source is no longer present."
+        );
+        capture_cell(&mut state, 2, 4);
+        assert_eq!(
+            state.status,
+            "Unavailable: this cell is only a truncated preview."
+        );
+        capture_cell(&mut state, 0, 0);
+        assert_eq!(state.status, "Cell added to scratchpad");
+        assert_eq!(state.scratchpad.entries().len(), 1);
+
+        step_table_history(&mut state, true);
+        crate::diagnostics_dispatch::refresh_plan_lab_context(&mut state);
+        assert!(state.diagnostics.plan_lab.context.is_none());
+
+        let mut state = State::default();
+        super::super::fixture_null_scratchpad_scene(&mut state);
+        tabs_host::initialize(&mut state, None);
+        let entry = ScratchpadEntry::capture(
+            "fixture_events",
+            "note",
+            None,
+            "fixture-profile",
+            "fixture_database",
+            &[(0, "id".into())],
+            &[Some("3".into())],
+        );
+        state.has_page = false;
+        ScratchpadHost::scratchpad_navigate(&mut state, entry);
+        let tab = tabs_host::active_tab_id(&state);
+        let session = tabs_host::active_session_id(&state);
+        let generation = state.page_generation;
+        apply_pending_scratchpad_return(
+            &mut state,
+            &tab,
+            &session,
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+            generation,
+        );
+        assert!(state.pending_scratchpad_return.is_some());
+        assert_eq!(state.status, "Returning to captured row…");
+    }
 }

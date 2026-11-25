@@ -144,7 +144,16 @@ fn mysql_error_number(error: &sqlx::Error) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_cancel_permission_error, valid_connection_id};
+    use std::error::Error as StdError;
+
+    use my_dbms_domain::{AccessMode, ConnectionConfig, TlsMode};
+    use sqlx::error::{DatabaseError, ErrorKind};
+    use tokio::{io::AsyncReadExt, net::TcpListener};
+
+    use super::{
+        cancel_mysql_query, is_cancel_permission_error, mysql_error_number, valid_connection_id,
+    };
+    use crate::ConnectorError;
 
     #[test]
     fn connection_id_bounds_match_mysql_unsigned_32_bit_ids() {
@@ -163,6 +172,113 @@ mod tests {
         }
         assert!(!is_cancel_permission_error(Some(1094)));
         assert!(!is_cancel_permission_error(None));
+    }
+
+    fn config(port: u16, connect_timeout_secs: Option<u32>) -> ConnectionConfig {
+        ConnectionConfig {
+            host: "127.0.0.1".to_owned(),
+            port,
+            username: "cancel-test".to_owned(),
+            password: "not-a-real-secret".to_owned(),
+            access_mode: AccessMode::ReadWrite,
+            tls_mode: TlsMode::Disabled,
+            connect_timeout_secs,
+            query_timeout_secs: Some(1),
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_or_out_of_range_connection_id_is_rejected_before_any_connect() {
+        for invalid in [0_u64, u64::from(u32::MAX) + 1, u64::MAX] {
+            assert_eq!(
+                cancel_mysql_query(&config(1, Some(1)), invalid).await,
+                Err(ConnectorError::BoundExceeded {
+                    kind: "connection id",
+                    maximum: u32::MAX,
+                }),
+                "id {invalid} must be rejected before a connection is opened"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_kill_connection_maps_to_a_connection_failure() {
+        // Port 1 is closed on the test host; no MySQL server is involved.
+        assert_eq!(
+            cancel_mysql_query(&config(1, Some(2)), 42).await,
+            Err(ConnectorError::ConnectionFailed {
+                operation: "kill query connect",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_kill_connection_times_out_instead_of_issuing_a_kill() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("local listener should bind");
+        let port = listener
+            .local_addr()
+            .expect("bound listener has an address")
+            .port();
+        let stalled = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut probe = [0_u8; 1];
+                let _ = socket.read(&mut probe).await;
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+        });
+
+        assert_eq!(
+            cancel_mysql_query(&config(port, Some(1)), 42).await,
+            Err(ConnectorError::OperationTimedOut {
+                operation: "kill query connect",
+            })
+        );
+        stalled.abort();
+    }
+
+    #[derive(Debug)]
+    struct ForeignDatabaseError;
+
+    impl std::fmt::Display for ForeignDatabaseError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("foreign database error")
+        }
+    }
+
+    impl StdError for ForeignDatabaseError {}
+
+    impl DatabaseError for ForeignDatabaseError {
+        fn message(&self) -> &'static str {
+            "foreign database error"
+        }
+
+        fn as_error(&self) -> &(dyn StdError + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn StdError + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn StdError + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> ErrorKind {
+            ErrorKind::Other
+        }
+    }
+
+    #[test]
+    fn non_mysql_errors_have_no_mysql_error_number() {
+        assert_eq!(mysql_error_number(&sqlx::Error::RowNotFound), None);
+        assert_eq!(
+            mysql_error_number(&sqlx::Error::Database(Box::new(ForeignDatabaseError))),
+            None,
+            "a non-MySQL database error must not be read as a MySQL error code"
+        );
     }
 }
 

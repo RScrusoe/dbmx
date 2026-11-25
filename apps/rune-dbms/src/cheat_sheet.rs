@@ -222,4 +222,128 @@ mod tests {
         assert!(!handle_key(&mut open, &shifted, true));
         assert!(open);
     }
+
+    #[test]
+    fn open_chord_accepts_unshifted_question_mark_and_rejects_other_keys_and_modifiers() {
+        assert!(is_open_chord(&event(Key::Text("?".into()), false)));
+        assert!(is_open_chord(&event(Key::Text("/".into()), true)));
+        assert!(!is_open_chord(&event(Key::Text("/".into()), false)));
+        assert!(!is_open_chord(&event(Key::Text("x".into()), true)));
+        assert!(!is_open_chord(&event(Key::Escape, false)));
+
+        let mut cmd = event(Key::Text("?".into()), true);
+        cmd.mods.cmd = true;
+        let mut ctrl = event(Key::Text("?".into()), true);
+        ctrl.mods.ctrl = true;
+        let mut alt = event(Key::Text("?".into()), true);
+        alt.mods.alt = true;
+        for modified in [cmd, ctrl, alt] {
+            assert!(
+                !is_open_chord(&modified),
+                "modified chord must not open the sheet"
+            );
+        }
+    }
+
+    #[test]
+    fn dismiss_chord_is_an_unmodified_escape_only() {
+        assert!(is_dismiss_chord(&event(Key::Escape, false)));
+        assert!(!is_dismiss_chord(&event(Key::Escape, true)));
+        assert!(!is_dismiss_chord(&event(Key::Text("Escape".into()), false)));
+        let mut cmd = event(Key::Escape, false);
+        cmd.mods.cmd = true;
+        let mut ctrl = event(Key::Escape, false);
+        ctrl.mods.ctrl = true;
+        let mut alt = event(Key::Escape, false);
+        alt.mods.alt = true;
+        for modified in [cmd, ctrl, alt] {
+            assert!(
+                !is_dismiss_chord(&modified),
+                "modified escape must not dismiss"
+            );
+        }
+    }
+
+    #[test]
+    fn open_sheet_ignores_non_chord_keys_until_escape() {
+        let mut open = true;
+        assert!(!handle_key(
+            &mut open,
+            &event(Key::Text("?".into()), true),
+            true
+        ));
+        assert!(open);
+        assert!(!handle_key(&mut open, &event(Key::Tab, false), true));
+        assert!(open);
+        assert!(handle_key(&mut open, &event(Key::Escape, false), false));
+        assert!(!open);
+    }
+
+    #[test]
+    fn closed_view_mounts_nothing() {
+        assert!(view::<bool>(false, &Kit::neutral(true), |_| {}).is_none());
+    }
+
+    #[test]
+    fn mounted_sheet_shows_every_catalog_group_and_binding_with_stable_keys() {
+        use rune::{Env, Runtime};
+
+        fn render(open: &bool, _: &mut rune::Cx<bool>) -> El {
+            view(*open, &Kit::neutral(true), |open: &mut bool| *open = false)
+                .unwrap_or_else(rune::el)
+        }
+
+        let mut runtime = Runtime::new(true, render, (900.0, 700.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let keys: Vec<&str> = elements
+            .iter()
+            .filter_map(|element| element.key.as_deref())
+            .collect();
+        for key in [
+            "cheat-sheet-overlay",
+            "cheat-sheet-card",
+            "cheat-sheet-groups",
+        ] {
+            assert!(keys.contains(&key), "missing mounted key {key}");
+        }
+        for (route, entries) in keybind_catalog::grouped() {
+            assert!(keys.contains(&format!("cheat-sheet-group-{}", route.key()).as_str()));
+            assert!(elements
+                .iter()
+                .any(|element| element.text.as_deref() == Some(route.label())));
+            for entry in entries {
+                let key = format!("cheat-sheet-bind-{}", entry.action);
+                assert!(keys.contains(&key.as_str()), "missing binding key {key}");
+                assert!(elements.iter().any(|element| {
+                    element.key.as_deref() == Some(key.as_str())
+                        && element.help.as_deref() == Some(entry.detail)
+                }));
+            }
+        }
+        assert!(elements
+            .iter()
+            .any(|element| element.text.as_deref() == Some("Keyboard shortcuts")));
+        assert!(elements
+            .iter()
+            .any(|element| element.text.as_deref() == Some("Esc to close")));
+        assert!(elements.iter().any(|element| {
+            element.text.as_deref()
+                == Some("Shortcuts are generated from the app keybinding catalog.")
+        }));
+        let show = keybind_catalog::all()
+            .iter()
+            .find(|bind| bind.action == "Show keyboard shortcuts")
+            .expect("catalog entry");
+        assert!(elements
+            .iter()
+            .any(|element| element.text.as_deref() == Some(&show.chord_label())));
+
+        runtime.key(event(Key::Escape, false));
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            !runtime.state,
+            "the mounted modal dismiss callback clears the open flag"
+        );
+    }
 }

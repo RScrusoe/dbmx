@@ -629,4 +629,285 @@ mod tests {
         assert!(prompt.contains("[redacted]"));
         assert!(!prompt.contains("jane.doe@example.com"));
     }
+
+    fn base_state() -> State {
+        let mut state = State::default();
+        state.profile = Some("p".into());
+        state.database = Some("tenant_a".into());
+        state.table = Some("events".into());
+        state.overview.data_quality.open = true;
+        state.overview.data_quality.columns =
+            vec!["email".into(), "phone".into(), "display_name".into()];
+        state.overview.data_quality.selected_column = Some("email".into());
+        state
+    }
+
+    fn view_fn(state: &State, _: &mut Cx<State>) -> El {
+        view(state, &Kit::neutral(true))
+    }
+
+    fn mount(state: State) -> Runtime<State> {
+        Runtime::new(state, view_fn, (900.0, 760.0), Env::new(true, 1.0))
+    }
+
+    fn click_key(rt: &mut Runtime<State>, key: &str) {
+        rt.frame(0.0);
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing mounted key {key}"))
+            .rect;
+        let (x, y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn has_text(rt: &Runtime<State>, expected: &str) -> bool {
+        rt.elements()
+            .iter()
+            .any(|element| element.text.as_deref() == Some(expected))
+    }
+
+    fn has_key(rt: &Runtime<State>, key: &str) -> bool {
+        rt.elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some(key))
+    }
+
+    #[test]
+    fn mounted_picker_filters_the_column_catalog_and_commits_a_selection() {
+        let mut state = base_state();
+        state.overview.data_quality.selected_column = None;
+        state.overview.data_quality.column_filter = TextEdit::new("ph");
+        let mut rt = mount(state);
+        rt.frame(0.0);
+        assert!(has_key(&rt, "data-quality-column-filter"));
+        assert!(has_key(&rt, "data-quality-column-phone"));
+        assert!(!has_key(&rt, "data-quality-column-email"));
+        assert!(
+            !rt.elements()
+                .iter()
+                .find(|element| element.key.as_deref() == Some("data-quality-run"))
+                .unwrap()
+                .focusable
+        );
+        click_key(&mut rt, "data-quality-column-phone");
+        assert_eq!(
+            rt.state.overview.data_quality.selected_column.as_deref(),
+            Some("phone")
+        );
+        click_key(&mut rt, "data-quality-run");
+        assert!(rt.state.overview.data_quality.result.is_none());
+    }
+
+    #[test]
+    fn mounted_results_render_every_notice_and_copy_only_metrics() {
+        let clipboard = rune::clipboard::memory();
+        for (exact, cancelled, expected) in [
+            (
+                true,
+                false,
+                "Exact — fewer than the sample cap matched, so all matching rows were read.",
+            ),
+            (
+                false,
+                false,
+                "Sampled — at most 100,000 rows matching the current filters were read.",
+            ),
+            (true, true, "Cancelled — no complete profile was produced."),
+        ] {
+            let mut state = base_state();
+            state.overview.data_quality.result = Some(profile(exact, cancelled));
+            let mut rt = mount(state);
+            rt.use_clipboard(&clipboard);
+            rt.frame(0.0);
+            assert!(has_text(&rt, expected), "missing notice {expected}");
+            assert!(has_text(&rt, "events · email — 12 rows read"));
+            assert!(has_text(&rt, "NULL %: 0.00%"));
+            assert!(has_text(
+                &rt,
+                "Duplicate key candidates — not applicable (table has a primary key)"
+            ));
+            assert!(has_key(&rt, "data-quality-copy-sample"));
+            assert!(has_key(&rt, "data-quality-copy-nullPercent-0"));
+            assert!(!has_key(&rt, "data-quality-copy-duplicateKey-1"));
+            assert!(has_key(&rt, "data-quality-clear"));
+            assert!(has_key(&rt, "data-quality-ai-prompt"));
+            click_key(&mut rt, "data-quality-copy-sample");
+            assert_eq!(
+                clipboard.text().as_deref().map(String::as_str),
+                Some("SELECT `email` AS dq_value FROM `tenant_a`.`events` LIMIT 100000")
+            );
+            click_key(&mut rt, "data-quality-copy-nullPercent-0");
+            assert_eq!(
+                clipboard.text().as_deref().map(String::as_str),
+                Some("SELECT 1")
+            );
+        }
+    }
+
+    #[test]
+    fn mounted_loading_error_and_escape_paths_expose_actions_and_state() {
+        let mut state = base_state();
+        state.overview.data_quality.loading = true;
+        let mut rt = mount(state);
+        rt.frame(0.0);
+        assert!(has_text(&rt, "Profiling this column…"));
+        assert!(has_key(&rt, "data-quality-cancel"));
+        assert!(
+            !rt.elements()
+                .iter()
+                .find(|element| element.key.as_deref() == Some("data-quality-run"))
+                .unwrap()
+                .focusable
+        );
+        click_key(&mut rt, "data-quality-cancel");
+
+        let mut state = rt.state;
+        state.overview.data_quality.loading = false;
+        state.overview.data_quality.error = Some("Profile could not be read.".into());
+        let mut rt = mount(state);
+        rt.frame(0.0);
+        assert!(has_text(&rt, "Profile could not be read."));
+        assert!(has_key(&rt, "data-quality-clear"));
+        assert!(!modal_key(
+            &mut rt.state,
+            &rune::KeyEvent {
+                key: rune::Key::Text("a".into()),
+                mods: rune::Mods::default()
+            },
+            &mut Tx::default()
+        ));
+        assert!(rt.state.overview.data_quality.open);
+        click_key(&mut rt, "data-quality-clear");
+        assert!(rt.state.overview.data_quality.error.is_none());
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.frame(1.0);
+        rt.frame(2.0);
+        assert!(!rt.elements().iter().any(|element| {
+            element.key.as_deref() == Some("data-quality-clear") && !element.exiting
+        }));
+        assert!(modal_key(
+            &mut rt.state,
+            &rune::KeyEvent {
+                key: rune::Key::Escape,
+                mods: rune::Mods::default()
+            },
+            &mut Tx::default()
+        ));
+        assert!(!rt.state.overview.data_quality.open);
+    }
+
+    #[test]
+    fn mounted_orphan_section_renders_error_loading_empty_and_exact_counts() {
+        let clipboard = rune::clipboard::memory();
+        let relation = my_dbms_ffi::data_quality::ForeignKeyDescription {
+            column: "customer_id".into(),
+            referenced_table: "customers".into(),
+            referenced_column: "id".into(),
+        };
+        let mut state = base_state();
+        state.overview.data_quality.orphan_relations = vec![relation];
+        state.overview.data_quality.orphan_error = Some("Orphan count timed out.".into());
+        state.overview.data_quality.orphan_loading = true;
+        let mut rt = mount(state);
+        rt.use_clipboard(&clipboard);
+        rt.frame(0.0);
+        assert!(has_text(&rt, "Orphan foreign keys"));
+        assert!(has_text(&rt, "Orphan count timed out."));
+        assert!(has_text(
+            &rt,
+            "Counting orphans over the same bounded sample…"
+        ));
+        assert!(has_key(&rt, "data-quality-orphans-cancel"));
+        assert!(
+            !rt.elements()
+                .iter()
+                .find(|element| element.key.as_deref() == Some("data-quality-orphans-run"))
+                .unwrap()
+                .focusable
+        );
+        click_key(&mut rt, "data-quality-orphans-cancel");
+
+        let mut state = rt.state;
+        state.overview.data_quality.orphan_loading = false;
+        state.overview.data_quality.orphan_error = None;
+        state.overview.data_quality.orphan_result = Some(Vec::new());
+        let mut rt = mount(state);
+        rt.frame(0.0);
+        assert!(has_text(
+            &rt,
+            "No eligible single-column FK relations were found."
+        ));
+        assert!(
+            rt.elements()
+                .iter()
+                .find(|element| element.key.as_deref() == Some("data-quality-orphans-run"))
+                .unwrap()
+                .focusable
+        );
+
+        let mut state = rt.state;
+        state.overview.data_quality.orphan_result = Some(vec![
+            OrphanForeignKeyCount {
+                column: "customer_id".into(),
+                referenced_table: "customers".into(),
+                referenced_column: "id".into(),
+                orphans: 3,
+                exact: true,
+                sampled_rows: 40,
+                sql: "SELECT 3".into(),
+            },
+            OrphanForeignKeyCount {
+                column: "job_id".into(),
+                referenced_table: "jobs".into(),
+                referenced_column: "id".into(),
+                orphans: 0,
+                exact: false,
+                sampled_rows: 100_000,
+                sql: "SELECT 4".into(),
+            },
+        ]);
+        let mut rt = mount(state);
+        rt.use_clipboard(&clipboard);
+        rt.frame(0.0);
+        assert!(has_text(
+            &rt,
+            "customer_id → customers.id — 3 orphans · 40 rows read · exact"
+        ));
+        assert!(has_text(
+            &rt,
+            "job_id → jobs.id — 0 orphans · 100000 rows read · sampled"
+        ));
+        assert!(has_key(&rt, "data-quality-orphan-copy-customer_id-0"));
+        assert!(has_key(&rt, "data-quality-orphan-copy-job_id-1"));
+        click_key(&mut rt, "data-quality-orphan-copy-job_id-1");
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("SELECT 4")
+        );
+        assert!(!has_text(
+            &rt,
+            "No eligible single-column FK relations were found."
+        ));
+    }
+
+    #[test]
+    fn mounted_picker_bounds_a_large_column_catalog() {
+        let mut state = base_state();
+        state.overview.data_quality.columns =
+            (0..101).map(|index| format!("column_{index:03}")).collect();
+        let mut rt = mount(state);
+        rt.frame(0.0);
+        assert!(has_text(
+            &rt,
+            "Showing 100 of 101 columns — filter to narrow the list."
+        ));
+        assert!(has_key(&rt, "data-quality-column-column_000"));
+        assert!(!has_key(&rt, "data-quality-column-column_100"));
+    }
 }

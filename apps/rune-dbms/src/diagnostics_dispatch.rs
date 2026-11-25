@@ -896,4 +896,262 @@ mod tests {
 
         ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = previous);
     }
+
+    fn arm_plan_lab(
+        state: &mut State,
+        context: crate::diagnostics::PlanLabContext,
+    ) -> (u64, query::QueryExecutionToken) {
+        let session = state.diagnostics.session();
+        state.diagnostics.plan_lab.begin(context, session, false)
+    }
+
+    fn browse_context(state: &State) -> crate::diagnostics::PlanLabContext {
+        crate::diagnostics::PlanLabContext {
+            tab: tabs_host::active_tab_id(state),
+            tab_session: tabs_host::active_session_id(state),
+            profile: state.profile.clone().unwrap_or_default(),
+            database: state.database.clone().unwrap_or_default(),
+            table: state.table.clone().unwrap_or_default(),
+        }
+    }
+
+    fn install_browse_request(state: &mut State) {
+        state.displayed_browse_request = Some(DisplayedBrowseRequest {
+            context: SelectedExportContext::capture(state),
+            input: my_dbms_ffi::TableBrowseInput {
+                offset: 0,
+                page_size: my_dbms_ffi::BrowsePageSize::TwentyFive,
+                sort: None,
+                filters: Vec::new(),
+                default_sort: None,
+            },
+        });
+    }
+
+    #[test]
+    fn plan_lab_explain_refuses_each_unavailable_context() {
+        let mut state = State::default();
+        state.diagnostics_plan_lab_explain(false, 1, query::QueryExecutionToken::new());
+        assert!(state.diagnostics.plan_lab.error.is_none());
+
+        let context = crate::diagnostics::PlanLabContext {
+            profile: "fixture-profile".into(),
+            database: "fixture_database".into(),
+            table: "fixture_events".into(),
+            ..Default::default()
+        };
+        let (generation, token) = arm_plan_lab(&mut state, context.clone());
+        state.engine = None;
+        state.diagnostics_plan_lab_explain(false, generation, token);
+        assert_eq!(
+            state.diagnostics.plan_lab.error.as_deref(),
+            Some("The explain plan could not be started.")
+        );
+
+        let mut state = State::default();
+        let (generation, token) = arm_plan_lab(&mut state, context.clone());
+        state.engine = Some(test_engine("missing-profile"));
+        state.diagnostics_plan_lab_explain(false, generation, token);
+        assert_eq!(
+            state.diagnostics.plan_lab.error.as_deref(),
+            Some("The explain plan could not be started.")
+        );
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(test_engine("no-browse-request"));
+        let context = browse_context(&state);
+        let (generation, token) = arm_plan_lab(&mut state, context);
+        state.diagnostics_plan_lab_explain(false, generation, token);
+        assert_eq!(
+            state.diagnostics.plan_lab.error.as_deref(),
+            Some("The current view is no longer available for an explain.")
+        );
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(test_engine("changed-view"));
+        install_browse_request(&mut state);
+        let mut changed = browse_context(&state);
+        changed.table = "another_table".into();
+        let (generation, token) = arm_plan_lab(&mut state, changed);
+        state.diagnostics_plan_lab_explain(false, generation, token);
+        assert_eq!(
+            state.diagnostics.plan_lab.error.as_deref(),
+            Some("The current view changed. Run the explain again.")
+        );
+
+        let context = browse_context(&state);
+        let (generation, token) = arm_plan_lab(&mut state, context);
+        state.grid = grid::GridState::default();
+        state.diagnostics_plan_lab_explain(false, generation, token);
+        assert_eq!(
+            state.diagnostics.plan_lab.error.as_deref(),
+            Some("The current view is no longer available for an explain.")
+        );
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(test_engine("no-handle"));
+        install_browse_request(&mut state);
+        let context = browse_context(&state);
+        let (generation, token) = arm_plan_lab(&mut state, context);
+        let previous = ACTIVE_HANDLE.with(|h| h.lock().expect("handle lock").clone());
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = None);
+        state.diagnostics_plan_lab_explain(false, generation, token);
+        assert_eq!(
+            state.diagnostics.plan_lab.error.as_deref(),
+            Some("The explain plan could not be started.")
+        );
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = previous);
+    }
+
+    #[test]
+    fn plan_lab_explain_starts_a_bounded_worker_for_a_live_browse_view() {
+        let previous = ACTIVE_HANDLE.with(|h| h.lock().expect("handle lock").clone());
+        let sink = App::new(AppSpec::new(
+            "plan lab sink",
+            (100.0, 100.0),
+            State::default,
+            crate::view,
+        ));
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = Some(sink.handle()));
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(test_engine("live-plan-lab"));
+        install_browse_request(&mut state);
+        let context = browse_context(&state);
+        let (generation, token) = arm_plan_lab(&mut state, context);
+        state.diagnostics_plan_lab_explain(true, generation, token);
+        assert_eq!(
+            state.diagnostics.plan_lab.phase,
+            diagnostics::PlanLabPhase::Running
+        );
+        assert!(state.diagnostics.plan_lab.error.is_none());
+
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = previous);
+        drop(sink);
+    }
+
+    #[test]
+    fn absent_api_and_panic_fallbacks_return_terminal_results() {
+        diagnostics::Api::set_enabled(&AbsentApi, true);
+        let snapshot = diagnostics::Api::snapshot(&AbsentApi, 0);
+        assert!(snapshot.events.is_empty());
+        assert!(!snapshot.stats.enabled);
+        diagnostics::Api::clear(&AbsentApi);
+
+        for effect in [
+            diagnostics_host::Effect::CopySql {
+                event_id: 1,
+                sql: "SELECT 1".into(),
+            },
+            diagnostics_host::Effect::CopyParameters {
+                event_id: 1,
+                parameters: "[]".into(),
+            },
+        ] {
+            assert!(run_diagnostics_effect(&PanicApi, effect).is_none());
+        }
+        assert!(matches!(
+            run_diagnostics_effect(
+                &PanicApi,
+                diagnostics_host::Effect::Action(diagnostics_host::HostAction::Clear)
+            ),
+            Some(diagnostics_host::WorkResult::Action(
+                diagnostics_host::HostAction::Clear,
+                diagnostics::WorkerResult::Done
+            ))
+        ));
+    }
+
+    #[test]
+    fn panicking_application_log_worker_leaves_the_drain_in_its_preparing_state() {
+        struct PanicLogService;
+        impl diagnostics_view::application_logs_host::SnapshotService for PanicLogService {
+            fn create(
+                &self,
+            ) -> Result<
+                std::path::PathBuf,
+                crate::diagnostics_view::application_logs::ApplicationLogError,
+            > {
+                panic!("simulated application log worker panic")
+            }
+            fn open(
+                &self,
+                _: &std::path::Path,
+                _: Option<&std::path::Path>,
+            ) -> Result<(), crate::diagnostics_view::application_logs::ApplicationLogError>
+            {
+                Ok(())
+            }
+            fn reveal_folder(
+                &self,
+            ) -> Result<(), crate::diagnostics_view::application_logs::ApplicationLogError>
+            {
+                Ok(())
+            }
+        }
+
+        let previous = ACTIVE_HANDLE.with(|h| h.lock().expect("handle lock").clone());
+        let sink = App::new(AppSpec::new(
+            "panic log sink",
+            (100.0, 100.0),
+            State::default,
+            crate::view,
+        ));
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = Some(sink.handle()));
+
+        let mut state = State::default();
+        state.diagnostics.application_logs = Some(
+            diagnostics_view::application_logs_host::HostState::new(Arc::new(PanicLogService)),
+        );
+        state
+            .diagnostics
+            .application_logs
+            .as_mut()
+            .unwrap()
+            .request_default_open();
+        drain_application_logs(&mut state);
+        assert_eq!(
+            state.diagnostics.application_logs.as_ref().unwrap().status,
+            diagnostics_view::application_logs_host::Status::Preparing
+        );
+
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = previous);
+        drop(sink);
+    }
+
+    #[test]
+    fn pending_application_logs_keep_the_poll_wake_armed() {
+        let previous = ACTIVE_HANDLE.with(|h| h.lock().expect("handle lock").clone());
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = None);
+        let mut state = State::default();
+        state.route = Route::Diagnostics;
+        state.diagnostics.open();
+        state.diagnostics.application_logs = Some(
+            diagnostics_view::application_logs_host::HostState::new(Arc::new(NoopLogService)),
+        );
+        state
+            .diagnostics
+            .application_logs
+            .as_mut()
+            .unwrap()
+            .request_reveal();
+
+        fn poll_view(_: &State, _: &mut rune::Cx<State>) -> El {
+            rune::text("log poll fixture")
+        }
+        let mut runtime = Runtime::new(state, poll_view, (400.0, 300.0), Env::new(true, 1.0));
+        runtime.poll = Some(diagnostics_dispatch::poll);
+        runtime.frame(0.0);
+        assert!(runtime.wake_deadline().is_some());
+        assert_eq!(
+            runtime.state.diagnostics.model.state,
+            diagnostics::CaptureState::Off
+        );
+
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = previous);
+    }
 }

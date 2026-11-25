@@ -426,4 +426,231 @@ mod tests {
         assert!(model.error.is_some());
         let _ = std::fs::remove_dir_all(&artifact_dir);
     }
+
+    fn isolated_engine(label: &str) -> (std::path::PathBuf, Arc<ExplorerEngine>) {
+        let dir = std::env::temp_dir().join(format!(
+            "mydbms-rune-cell-host-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = ExplorerEngine::open(dir.join("state.sqlite").to_string_lossy().into_owned())
+            .expect("isolated test engine");
+        (dir, engine)
+    }
+
+    #[test]
+    fn read_and_preview_dispatch_settle_when_the_worker_is_unavailable() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state, 2, 4);
+        let model = state.cell_editor.as_ref().unwrap();
+        assert!(model.loading || model.error.is_some());
+
+        let mut preview_state = State::default();
+        fixture_grid_scene(&mut preview_state);
+        preview_state.profiles[0].access_mode = ProfileAccessMode::ReadWrite;
+        open(&mut preview_state, 0, 1);
+        let model = preview_state.cell_editor.as_mut().unwrap();
+        model.editor.replace_text("changed");
+        let request = model.begin_preview().unwrap();
+        preview_state.engine = None;
+        preview_state.dispatch_cell_preview(request);
+        assert_eq!(preview_state.cell_editor.as_ref().unwrap().error, None);
+
+        let (_dir, engine) = isolated_engine("preview-no-handle");
+        let mut preview_state = State::default();
+        fixture_grid_scene(&mut preview_state);
+        preview_state.profiles[0].access_mode = ProfileAccessMode::ReadWrite;
+        open(&mut preview_state, 0, 1);
+        let model = preview_state.cell_editor.as_mut().unwrap();
+        model.editor.replace_text("changed");
+        let request = model.begin_preview().unwrap();
+        preview_state.engine = Some(engine);
+        let previous = ACTIVE_HANDLE.with(|h| h.lock().unwrap().clone());
+        ACTIVE_HANDLE.with(|h| *h.lock().unwrap() = None);
+        preview_state.dispatch_cell_preview(request);
+        assert!(preview_state.cell_editor.is_some());
+        ACTIVE_HANDLE.with(|h| *h.lock().unwrap() = previous);
+    }
+
+    #[test]
+    fn read_and_preview_dispatch_with_a_live_handle_spawn_workers() {
+        let previous = ACTIVE_HANDLE.with(|h| h.lock().unwrap().clone());
+        let sink = App::new(AppSpec::new(
+            "cell host worker sink",
+            (100.0, 100.0),
+            State::default,
+            crate::view,
+        ));
+        ACTIVE_HANDLE.with(|h| *h.lock().unwrap() = Some(sink.handle()));
+        let (dir, engine) = isolated_engine("live-handle");
+        let (preview_dir, preview_engine) = isolated_engine("live-handle-preview");
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(engine);
+        open(&mut state, 2, 4);
+        assert!(state.cell_editor.is_some());
+
+        let mut preview_state = State::default();
+        fixture_grid_scene(&mut preview_state);
+        preview_state.profiles[0].access_mode = ProfileAccessMode::ReadWrite;
+        open(&mut preview_state, 0, 1);
+        let model = preview_state.cell_editor.as_mut().unwrap();
+        model.editor.replace_text("changed preview");
+        let request = model.begin_preview().unwrap();
+        preview_state.engine = Some(preview_engine);
+        preview_state.dispatch_cell_preview(request);
+        assert!(preview_state.cell_editor.is_some());
+
+        ACTIVE_HANDLE.with(|h| *h.lock().unwrap() = previous);
+        drop(sink);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&preview_dir);
+    }
+
+    #[test]
+    fn missing_guard_target_settles_the_editor_without_spawning_a_write() {
+        let previous = ACTIVE_HANDLE.with(|h| h.lock().unwrap().clone());
+        let sink = App::new(AppSpec::new(
+            "cell host guard sink",
+            (100.0, 100.0),
+            State::default,
+            crate::view,
+        ));
+        ACTIVE_HANDLE.with(|h| *h.lock().unwrap() = Some(sink.handle()));
+        let (dir, engine) = isolated_engine("no-guard-target");
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(engine);
+        let mut model = CellEditorModel::new(
+            None,
+            cell_editor::CellValue::Text("preview".into()),
+            false,
+            false,
+        );
+        model.saving = true;
+        state.cell_editor = Some(model);
+        state.dispatch_conflict_overwrite();
+
+        let model = state.cell_editor.as_ref().unwrap();
+        assert!(!model.saving);
+        assert_eq!(
+            model.error.as_deref(),
+            Some("This cell cannot be safely targeted by primary key.")
+        );
+
+        ACTIVE_HANDLE.with(|h| *h.lock().unwrap() = previous);
+        drop(sink);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guarded_write_dispatches_with_a_valid_target_and_handle() {
+        let previous = ACTIVE_HANDLE.with(|h| h.lock().unwrap().clone());
+        let sink = App::new(AppSpec::new(
+            "cell host update sink",
+            (100.0, 100.0),
+            State::default,
+            crate::view,
+        ));
+        ACTIVE_HANDLE.with(|h| *h.lock().unwrap() = Some(sink.handle()));
+        let (dir, engine) = isolated_engine("valid-guard-target");
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.profiles[0].access_mode = ProfileAccessMode::ReadWrite;
+        state.engine = Some(engine);
+        open(&mut state, 0, 1);
+        struct PreviewApi;
+        impl CellEditorApi for PreviewApi {
+            fn read_cell(&self, _: &CellTarget) -> Result<Option<String>, CellEditorError> {
+                unreachable!("guarded write dispatch previews only")
+            }
+            fn preview_cell_update(
+                &self,
+                _: &CellTarget,
+                _: my_dbms_ffi::CellUpdateInput,
+            ) -> Result<String, CellEditorError> {
+                Ok("UPDATE `fixture_events`".into())
+            }
+            fn update_cell(
+                &self,
+                _: &CellTarget,
+                _: my_dbms_ffi::CellUpdateInput,
+            ) -> Result<(), CellEditorError> {
+                unreachable!("the guarded write runs on the engine worker")
+            }
+        }
+        let model = state.cell_editor.as_mut().unwrap();
+        model.editor.replace_text("changed by unit test");
+        let preview = model.begin_preview().unwrap();
+        let preview_result = CellEditorController::run_preview(&PreviewApi, preview);
+        cell_editor_view::preview_completed(&mut state, preview_result);
+        let request = state.cell_editor.as_mut().unwrap().begin_confirm().unwrap();
+        state.dispatch_cell_update(request);
+        assert!(state.cell_editor.as_ref().unwrap().saving);
+
+        ACTIVE_HANDLE.with(|h| *h.lock().unwrap() = previous);
+        drop(sink);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_reload_and_close_cover_all_navigation_guards() {
+        let mut state = State::default();
+        open(&mut state, 0, 1);
+        assert!(state.cell_editor.is_none());
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state, 0, 1);
+        assert!(state.cell_editor.is_some());
+        state.reload_cell_editor_table();
+        assert!(state.cell_editor.is_none());
+        assert_eq!(state.table.as_deref(), Some("fixture_events"));
+        let session_before_close = state.cell_editor_session;
+        state.close_cell_editor();
+        assert!(state.cell_editor.is_none());
+        assert_eq!(
+            state.cell_editor_session,
+            session_before_close.wrapping_add(1)
+        );
+
+        let mut no_table = State::default();
+        no_table.reload_cell_editor_table();
+        no_table.close_cell_editor();
+        assert!(no_table.cell_editor.is_none());
+    }
+
+    #[test]
+    fn successful_guarded_update_with_an_open_table_preserves_the_footer_status() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state, 0, 1);
+        finish_guarded_update(&mut state, Ok(GuardedCellWriteOutcome::Written));
+        assert!(state.cell_editor.is_none());
+        assert!(
+            state.pending_refresh_status.is_none(),
+            "the refresh following the write consumes the one-shot status"
+        );
+    }
+
+    #[test]
+    fn timestamp_preview_renders_a_local_value_only_when_it_changes() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        timestamp_host::preload_local_zone();
+        let preview = timestamp_preview_for_column(&state.grid, 3).expect("datetime preview");
+        let raw = "2026-01-18 09:00:00";
+        if let Some(rendered) = preview(raw) {
+            assert_ne!(rendered, raw);
+        }
+        assert!(timestamp_preview_for_column(&state.grid, 99).is_none());
+    }
 }

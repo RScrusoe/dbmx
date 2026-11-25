@@ -504,4 +504,65 @@ mod tests {
             "the plain string must stay byte-identical to the CSV copy"
         );
     }
+
+    #[test]
+    fn built_item_carries_html_tabular_and_plain_representations() {
+        #[cfg(target_os = "macos")]
+        {
+            let forms = forms();
+            let item = build_item(&forms).expect("a bounded form set builds one item");
+            assert_eq!(
+                unsafe {
+                    item.stringForType(&objc2_app_kit::NSPasteboardTypeHTML)
+                        .map(|value| value.to_string())
+                }
+                .as_deref(),
+                Some(forms.html.as_str())
+            );
+            assert_eq!(
+                unsafe {
+                    item.stringForType(&objc2_app_kit::NSPasteboardTypeTabularText)
+                        .map(|value| value.to_string())
+                }
+                .as_deref(),
+                Some(forms.tabular_text.as_str())
+            );
+            assert_eq!(
+                unsafe {
+                    item.stringForType(&objc2_app_kit::NSPasteboardTypeString)
+                        .map(|value| value.to_string())
+                }
+                .as_deref(),
+                Some(forms.string.as_str())
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(build_item(&forms()).is_err());
+        }
+    }
+
+    #[test]
+    fn a_worker_outliving_its_caller_never_reaches_the_commit() {
+        let committed = Arc::new(AtomicBool::new(false));
+        let flag = committed.clone();
+        let result = write_bounded(
+            move || {
+                std::thread::sleep(Duration::from_millis(60));
+                Ok(1u64)
+            },
+            move |_| {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            Duration::from_millis(10),
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("pasteboard worker"), "error {error}");
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            !committed.load(Ordering::SeqCst),
+            "an abandoned worker must never call commit"
+        );
+    }
 }
