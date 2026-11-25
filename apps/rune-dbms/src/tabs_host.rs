@@ -204,6 +204,16 @@ pub(super) fn navigation_changed(state: &mut State) {
     super::next_generation(&mut state.quick_connect_generation);
     state.quick_connect_pending = None;
     navigation_host::cancel_pending_history(state, true);
+    sync_active_identity(state);
+    persist_navigation(state);
+}
+
+/// Reconciles the active tab's identity with the navigation context that owns
+/// the visible page. Navigation entries which set the context directly (saved
+/// destination restore, recent-destination open) do not go through
+/// `navigation_changed`, so the identity would otherwise stay stale for the
+/// lifetime of the page and invalidate every cell action on it.
+pub(super) fn sync_active_identity(state: &mut State) {
     if let Some(tabs) = state.tabs.as_mut() {
         tabs.active_mut().identity = TabIdentity {
             profile_id: state.profile.clone(),
@@ -212,7 +222,6 @@ pub(super) fn navigation_changed(state: &mut State) {
         };
     }
     refresh_presentations(state);
-    persist_navigation(state);
 }
 
 pub(super) fn persist_navigation(state: &State) {
@@ -716,6 +725,33 @@ mod tests {
             engine: my_dbms_ffi::ProfileEngine::MySql,
             d1_account_id: None,
         }
+    }
+
+    #[test]
+    fn sync_active_identity_reconciles_only_the_active_tab() {
+        let mut state = workspace(startup_session::SavedSessionTab {
+            profile_id: "second".into(),
+            database_name: Some("other-db".into()),
+            table_name: Some("other-table".into()),
+        });
+        let inactive_before = state.tabs.as_ref().unwrap().tabs()[0].identity.clone();
+        state.tabs.as_mut().unwrap().select(1).unwrap();
+        state.profile = Some("first-profile".into());
+        state.database = Some("reconciled-db".into());
+        state.table = Some("reconciled-table".into());
+
+        sync_active_identity(&mut state);
+
+        let tabs = state.tabs.as_ref().unwrap();
+        assert_eq!(
+            tabs.active().identity,
+            TabIdentity {
+                profile_id: Some("first-profile".into()),
+                database: Some("reconciled-db".into()),
+                table: Some("reconciled-table".into()),
+            }
+        );
+        assert_eq!(tabs.tabs()[0].identity, inactive_before);
     }
 
     #[test]

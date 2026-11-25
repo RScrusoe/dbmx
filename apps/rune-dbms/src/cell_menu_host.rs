@@ -737,6 +737,32 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_still_rejects_a_target_after_the_table_or_page_changed() {
+        let mut state = fixture();
+        let target = menu_target(&state.grid, 0, 1);
+        // A real table change: the old grid snapshot is still installed, but
+        // the navigation context now belongs to another table.
+        crate::choose_table(&mut state, "another_table".into(), false);
+        dispatch(&mut state, target.clone(), Intent::Open, &mut Tx::default());
+        assert!(state.cell_editor.is_none());
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Cell action expired because its table or page changed.")
+        );
+
+        // A replaced page for the same table is equally stale.
+        let mut state = fixture();
+        state.error = None;
+        state.grid_key = None;
+        dispatch(&mut state, target, Intent::Open, &mut Tx::default());
+        assert!(state.cell_editor.is_none());
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Cell action expired because its table or page changed.")
+        );
+    }
+
+    #[test]
     fn related_row_jump_builds_one_equality_filter_on_the_referenced_column() {
         let related = RelatedTable {
             table: "customers".into(),

@@ -3181,6 +3181,11 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                 prepared_diff,
                 next_primary_key,
             )) => {
+                // The page belongs to the current navigation context and the
+                // active tab. Any earlier navigation that set the context
+                // without a full navigation_changed must be reconciled before
+                // the grid becomes live, or cell actions on this page expire.
+                tabs_host::sync_active_identity(s);
                 navigation_host::page_installed(s, &tab_id, &profile, &database, &table);
                 if !is_auto_refresh {
                     reset_row_detail_state(s);
@@ -7329,6 +7334,119 @@ mod tests {
         assert!(runtime.state.filter_editor.draft_rows().iter().any(
             |row| row.column == "note" && row.operator == filter_editor::FilterOperator::IsNull
         ));
+    }
+
+    /// A recent-destination completion installs the navigation context and
+    /// page, but (like the startup path) leaves the active tab identity at its
+    /// previous value. The live grid and the cell target still belong to the
+    /// newly installed page, so a double-click must open the editor.
+    #[test]
+    fn mounted_double_click_after_recent_destination_navigation_opens_the_cell_editor() {
+        let mut state = State::default();
+        tabs_host::initialize(&mut state, None);
+        fixture_grid_scene(&mut state);
+        state.tabs.as_mut().unwrap().active_mut().identity = tabs::TabIdentity::default();
+        state.has_page = false;
+        state.grid = grid::GridState::default();
+        state.grid_key = None;
+        assert_eq!(
+            state.tabs.as_ref().unwrap().active().identity,
+            tabs::TabIdentity::default(),
+            "the recent-destination context is set without a navigation_changed"
+        );
+
+        let app = App::new(AppSpec::new("test", (100.0, 100.0), State::default, view));
+        let handle = app.handle();
+        let key = grid_table_key("fixture-profile", "fixture_database", "fixture_events");
+        let prepared = grid::prepare_page(key.clone(), &primary_key_page(&[1001, 1002]), None)
+            .expect("fixture page is valid");
+        let tab_id = tabs_host::active_tab_id(&state);
+        let session_id = tabs_host::active_session_id(&state);
+        let generation = state.page_generation;
+        let presentation_key = tabs_host::contextual_ui_key(
+            &state,
+            "fixture-profile",
+            "fixture_database",
+            "fixture_events",
+        );
+        complete_table_page(
+            &mut state,
+            PageCompletion {
+                profile: "fixture-profile".into(),
+                database: "fixture_database".into(),
+                table: "fixture_events".into(),
+                tab_id,
+                session_id,
+                generation,
+                key: key.clone(),
+                presentation_key,
+                displayed_request: TableBrowseInput {
+                    offset: 0,
+                    page_size: BrowsePageSize::TwentyFive,
+                    filters: Vec::new(),
+                    sort: None,
+                    default_sort: None,
+                },
+                result: Ok((prepared, true, false, 2, 0, None, None)),
+                timestamp_handle: handle,
+                refresh_status: None,
+            },
+        );
+        assert_eq!(state.grid_key.as_deref(), Some(key.as_str()));
+        assert_eq!(state.grid.table_key(), key);
+        assert!(state.has_page);
+        assert_eq!(
+            grid_table_key(
+                state.profile.as_deref().unwrap(),
+                state.database.as_deref().unwrap(),
+                state.table.as_deref().unwrap(),
+            ),
+            key
+        );
+        assert_eq!(
+            state.tabs.as_ref().unwrap().active().identity,
+            tabs::TabIdentity {
+                profile_id: state.profile.clone(),
+                database: state.database.clone(),
+                table: state.table.clone(),
+            },
+            "a live page must reconcile the active tab identity"
+        );
+        let id_column = state.grid.column_identity_at(0).unwrap().to_owned();
+        let mut runtime = Runtime::new(
+            state,
+            mounted_cell_action_view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let cell = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| element.role == "gridcell" && element.path.contains(&id_column))
+            .min_by(|left, right| left.rect[1].total_cmp(&right.rect[1]))
+            .expect("first row's id cell is mounted");
+        let point = (cell.rect[0] + 20.0, cell.rect[1] + cell.rect[3] / 2.0);
+        runtime.pointer_move(point.0, point.1);
+        runtime.frame(1.0 / 120.0);
+        for _ in 0..12 {
+            runtime.frame(1.0 / 120.0);
+        }
+        runtime.pointer_down(point.0, point.1);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.frame(1.0 / 120.0);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 120.0);
+
+        assert!(
+            runtime.state.cell_editor.is_some(),
+            "double-click must open the cell editor, error = {:?}",
+            runtime.state.error
+        );
+        assert!(runtime.state.error.is_none());
     }
 
     #[test]
