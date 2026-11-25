@@ -25,9 +25,20 @@ const D1_CONNECTION_FAILED_MESSAGE: &str =
 /// Keep this separate from the connection-level copy used by Swift.
 const D1_QUERY_TIMED_OUT_MESSAGE: &str =
     "The Cloudflare D1 query timed out. Narrow the query and try again.";
-/// A tab switch cancels the hidden tab's run. The snapshot must carry a terminal
-/// message so returning to the tab never shows a frozen "Running query…".
-pub const TAB_SWITCH_CANCELLED_MESSAGE: &str = "Query stopped — you switched tabs.";
+/// A tab switch stops waiting for the hidden tab's run. The snapshot must carry
+/// a terminal message so returning to the tab never shows a frozen "Running query…".
+/// Local cancellation cannot revoke a statement already sent to the server, so
+/// the copy must not claim the work stopped.
+pub const TAB_SWITCH_CANCELLED_MESSAGE: &str =
+    "Stopped waiting after switching tabs — a statement already sent may still be running on the server.";
+/// Honest copy attached to a run whose worker saw a cancel after it had already
+/// completed one or more statements. The retained rows are partial results.
+pub const PARTIAL_RESULT_NOTICE: &str =
+    "Partial results only — a statement already sent may still finish in the background.";
+/// A successful run that cannot be displayed is not a failed SQL execution.
+/// Keep the copy about the result shape, never about the query being invalid.
+pub const QUERY_PAGE_SHAPE_MESSAGE: &str =
+    "The query ran, but its result could not be displayed. Rerun it, or narrow the selected columns.";
 /// Redacted worker-panic copy. No panic payload, SQL, or connection detail is
 /// exposed to the UI or logs.
 const WORKER_PANIC_MESSAGE: &str = "The operation stopped unexpectedly. Try again.";
@@ -98,6 +109,7 @@ pub struct QueryExecutionToken {
     cancelled: Arc<AtomicBool>,
     continuation_failure: Arc<AtomicU8>,
     worker_panic: Arc<AtomicBool>,
+    page_shape_failure: Arc<AtomicBool>,
 }
 
 impl QueryExecutionToken {
@@ -106,6 +118,7 @@ impl QueryExecutionToken {
             cancelled: Arc::new(AtomicBool::new(false)),
             continuation_failure: Arc::new(AtomicU8::new(0)),
             worker_panic: Arc::new(AtomicBool::new(false)),
+            page_shape_failure: Arc::new(AtomicBool::new(false)),
         }
     }
     pub fn cancel(&self) {
@@ -140,6 +153,16 @@ impl QueryExecutionToken {
     pub fn worker_panicked(&self) -> bool {
         self.worker_panic.load(Ordering::Acquire)
     }
+    /// Mark that the SQL succeeded but its page could not be shaped for the
+    /// grid. A host that maps that failure onto `ExplorerError::QueryDecode`
+    /// should call this so the controller can report a display problem instead
+    /// of blaming the SQL.
+    pub fn set_page_shape_failure(&self) {
+        self.page_shape_failure.store(true, Ordering::Release);
+    }
+    pub fn page_shape_failed(&self) -> bool {
+        self.page_shape_failure.load(Ordering::Acquire)
+    }
 }
 
 /// One "Load more" request. It carries the generation of the run that produced
@@ -161,6 +184,15 @@ pub struct QueryExecutionRequest {
     pub token: QueryExecutionToken,
     /// `Some` for a continuation page request; `None` for a fresh statement run.
     pub continuation: Option<QueryContinuationFetch>,
+}
+
+impl QueryExecutionRequest {
+    /// The exact bytes handed to the SQL API, in dispatch order. Statement
+    /// splitting trims each segment, so the editor source is not what ran.
+    /// Hosts must record this value (never the raw source) as the run's SQL.
+    pub fn sent_sql(&self) -> String {
+        self.statements.join("\n")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -572,6 +604,7 @@ pub(crate) struct QueryControllerSession {
     state: QueryConsoleState,
     active_access_mode: Option<ProfileAccessMode>,
     active_engine: ProfileEngine,
+    last_dispatched_sql: Option<String>,
     last_context: Option<QueryContext>,
     continuation_guard: Option<QueryContinuationGuard>,
     last_loaded_rows: u64,
@@ -600,6 +633,10 @@ pub struct QueryConsoleController {
     state: QueryConsoleState,
     active_access_mode: Option<ProfileAccessMode>,
     active_engine: ProfileEngine,
+    /// Exact SQL bytes of the last dispatched run. The UI model may clear its
+    /// copy on failure, but this controller record is the dispatch truth used
+    /// to prove what was actually sent.
+    last_dispatched_sql: Option<String>,
     /// Context of the last run, reused verbatim by "Load more" so it never
     /// re-derives or re-validates a different statement.
     last_context: Option<QueryContext>,
@@ -607,6 +644,9 @@ pub struct QueryConsoleController {
     last_loaded_rows: u64,
     last_statements_completed: usize,
     load_more_in_flight: bool,
+    /// One-shot: a cancelled run's completed page was retained, so a duplicate
+    /// worker completion cannot install it twice.
+    partial_result_retained: bool,
     /// One-shot: a page request was cancelled by a supersede or tab switch. The
     /// host mirrors this onto its own Load more flag.
     load_more_settled: bool,
@@ -644,11 +684,13 @@ impl QueryConsoleController {
             state: QueryConsoleState::Idle,
             active_access_mode: None,
             active_engine: ProfileEngine::MySql,
+            last_dispatched_sql: None,
             last_context: None,
             continuation_guard: None,
             last_loaded_rows: 0,
             last_statements_completed: 0,
             load_more_in_flight: false,
+            partial_result_retained: false,
             load_more_settled: false,
             explain_invalidation: None,
             explain_sql: String::new(),
@@ -681,6 +723,11 @@ impl QueryConsoleController {
     /// only while that engine is actually running a query.
     pub fn active_engine(&self) -> ProfileEngine {
         self.active_engine
+    }
+    /// Exact SQL of the last dispatched run, byte-identical to what the worker
+    /// receives. Never derived from the editor buffer after dispatch.
+    pub fn last_dispatched_sql(&self) -> Option<&str> {
+        self.last_dispatched_sql.as_deref()
     }
     /// True while this run still owns a live Rust continuation buffer.
     pub fn has_continuation(&self) -> bool {
@@ -748,6 +795,7 @@ impl QueryConsoleController {
             self.load_more_settled = true;
             self.load_more_in_flight = false;
         }
+        self.partial_result_retained = false;
         let was_running = matches!(self.state, QueryConsoleState::Running { .. });
         let state = match &self.state {
             QueryConsoleState::Running { generation, .. } => QueryConsoleState::Cancelled {
@@ -759,6 +807,7 @@ impl QueryConsoleController {
             state,
             active_access_mode: self.active_access_mode,
             active_engine: self.active_engine,
+            last_dispatched_sql: self.last_dispatched_sql.take(),
             last_context: self.last_context.take(),
             continuation_guard: self.continuation_guard.take(),
             last_loaded_rows: self.last_loaded_rows,
@@ -787,6 +836,7 @@ impl QueryConsoleController {
         self.state = session.state;
         self.active_access_mode = session.active_access_mode;
         self.active_engine = session.active_engine;
+        self.last_dispatched_sql = session.last_dispatched_sql;
         self.last_context = session.last_context;
         self.continuation_guard = session.continuation_guard;
         self.last_loaded_rows = session.last_loaded_rows;
@@ -802,6 +852,7 @@ impl QueryConsoleController {
         self.explain_running = false;
         self.active_token = None;
         self.load_more_in_flight = false;
+        self.partial_result_retained = false;
     }
 
     /// Settle a run the host could not dispatch so Running cannot stay latched.
@@ -1030,6 +1081,7 @@ impl QueryConsoleController {
         self.active_token = Some(request.token.clone());
         self.active_access_mode = Some(context.access_mode);
         self.last_context = Some(context.clone());
+        self.last_dispatched_sql = Some(request.sent_sql());
 
         // Preserve the console's explicit Run action for both access modes.
         // The engine remains responsible for SQL and connection policy.
@@ -1114,6 +1166,7 @@ impl QueryConsoleController {
         self.active_token = Some(request.token.clone());
         self.active_access_mode = Some(context.access_mode);
         self.last_context = Some(context.clone());
+        self.last_dispatched_sql = Some(request.sent_sql());
         self.state = QueryConsoleState::Running {
             generation,
             statement_count: request.statements.len(),
@@ -1133,6 +1186,7 @@ impl QueryConsoleController {
         self.settle_load_more();
         self.generation = self.generation.wrapping_add(1);
         self.continuation_guard = None;
+        self.partial_result_retained = false;
         self.clear_explain();
         self.state = QueryConsoleState::Cancelled {
             generation: cancelled_generation,
@@ -1157,6 +1211,10 @@ impl QueryConsoleController {
             .active_token
             .as_ref()
             .is_some_and(QueryExecutionToken::worker_panicked);
+        let page_shape_failed = self
+            .active_token
+            .as_ref()
+            .is_some_and(QueryExecutionToken::page_shape_failed);
         self.active_token = None;
         self.settle_load_more();
         self.state = match result {
@@ -1175,11 +1233,40 @@ impl QueryConsoleController {
                 generation,
                 message: if worker_panicked {
                     WORKER_PANIC_MESSAGE.to_owned()
+                } else if page_shape_failed {
+                    QUERY_PAGE_SHAPE_MESSAGE.to_owned()
                 } else {
                     query_error_message(error, self.active_access_mode, self.active_engine)
                 },
             },
         };
+        true
+    }
+
+    /// Accept the partial page a worker managed to finish before it observed a
+    /// Stop or tab switch. Only the run's own cancelled generation qualifies; a
+    /// superseded run remains fenced. The rows are retained, but the continuation
+    /// is not: a statement already sent may still be running, so paging that
+    /// buffer would no longer describe one completed query.
+    pub fn accept_partial_result(&mut self, generation: u64, result: &QueryRunResult) -> bool {
+        // `cancel()` bumps the controller generation to fence late completions,
+        // so the cancelled generation lives in the terminal state, not in
+        // `self.generation`. A newer run changes that state and is fenced here.
+        if self.partial_result_retained
+            || !matches!(
+                self.state,
+                QueryConsoleState::Cancelled {
+                    generation: cancelled,
+                } if cancelled == generation
+            )
+        {
+            return false;
+        }
+        self.partial_result_retained = true;
+        self.last_loaded_rows = u64::from(result.page.row_count);
+        self.last_statements_completed = result.statements_completed;
+        self.continuation_guard = None;
+        self.active_token = None;
         true
     }
 
@@ -1232,6 +1319,7 @@ impl QueryConsoleController {
         self.settle_load_more();
         self.generation = self.generation.wrapping_add(1);
         self.continuation_guard = None;
+        self.partial_result_retained = false;
         // A rerun invalidates any earlier plan; a new Explain rebuilds it.
         self.clear_explain();
     }
@@ -1278,9 +1366,9 @@ pub fn execute_request(
     let mut rerun_notice = None;
     for sql in &request.statements {
         if request.token.is_cancelled() {
-            return Ok(None);
+            return partial_run_result(page, count, continuation_guard, rerun_notice);
         }
-        let outcome = api.execute_query_continuation_detailed_with_run_token(
+        let outcome = match api.execute_query_continuation_detailed_with_run_token(
             request.profile_id.clone(),
             request.database.clone(),
             QueryInput {
@@ -1288,7 +1376,13 @@ pub fn execute_request(
                 row_limit: request.row_limit,
             },
             request.generation,
-        )?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(_error) if request.token.is_cancelled() => {
+                return partial_run_result(page, count, continuation_guard, rerun_notice)
+            }
+            Err(error) => return Err(error),
+        };
         let (started_page, guard) = match outcome {
             QueryContinuationStartOutcome::Started { page, guard } => (page, Some(guard)),
             QueryContinuationStartOutcome::EvictedLiveTab {
@@ -1308,12 +1402,40 @@ pub fn execute_request(
         page = Some(started_page);
     }
     if request.token.is_cancelled() {
-        return Ok(None);
+        return partial_run_result(page, count, continuation_guard, rerun_notice);
     }
     let page = page.ok_or(ExplorerError::InvalidQuery)?;
     Ok(Some(QueryRunResult {
         page,
         statements_completed: count,
+        continuation_guard,
+        rerun_notice,
+    }))
+}
+
+/// A cancel stops waiting between statements; it cannot revoke a statement the
+/// server already accepted. Return the last completed page when one exists so a
+/// host can keep the partial progress, with copy that says so. With no completed
+/// statement there is nothing honest to display.
+fn partial_run_result(
+    page: Option<TablePageRecord>,
+    statements_completed: usize,
+    continuation_guard: Option<QueryContinuationGuard>,
+    mut rerun_notice: Option<String>,
+) -> Result<Option<QueryRunResult>, ExplorerError> {
+    let Some(page) = page.filter(|_| statements_completed > 0) else {
+        return Ok(None);
+    };
+    match &mut rerun_notice {
+        Some(notice) => {
+            notice.push_str(" · ");
+            notice.push_str(PARTIAL_RESULT_NOTICE);
+        }
+        None => rerun_notice = Some(PARTIAL_RESULT_NOTICE.to_owned()),
+    }
+    Ok(Some(QueryRunResult {
+        page,
+        statements_completed,
         continuation_guard,
         rerun_notice,
     }))
@@ -1429,6 +1551,10 @@ fn query_error_message(
             Some(ProfileAccessMode::ReadOnly) => "This connection is read-only. Only one read statement (SELECT, WITH, SHOW, DESCRIBE, or EXPLAIN — including EXPLAIN ANALYZE) can run here.".into(),
             _ => "Only one statement can run at a time, and USE is not allowed here — the database comes from the active tab.".into(),
         },
+        // A page-shape mismatch is a display failure, not a failed query. The
+        // host maps its grid-shaping error onto this variant; blaming the SQL
+        // would tell the user a successful query "could not be decoded".
+        ExplorerError::QueryDecode => QUERY_PAGE_SHAPE_MESSAGE.into(),
         other => safe_error_message(other, engine),
     }
 }
@@ -1632,6 +1758,195 @@ mod tests {
         assert_eq!(result.statements_completed, 2);
         assert_eq!(*fake.calls.lock().unwrap(), ["SELECT 1", "SELECT 2"]);
         assert!(controller.accept_result(request.generation, Ok(result)));
+    }
+
+    #[test]
+    fn sent_sql_is_byte_identical_to_the_statements_the_worker_receives() {
+        let mut controller = QueryConsoleController::new();
+        let source = "  SELECT  1 ; \n\n  SELECT   2  ;  -- trailing comment  ";
+        let request = match controller.prepare_with_outcome(
+            &context(ProfileAccessMode::ReadOnly),
+            source,
+            0,
+            StatementSelection::All,
+            10,
+        ) {
+            RunOutcome::Dispatched(request) => request,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let sent = request.sent_sql();
+        assert_eq!(sent, request.statements.join("\n"));
+        assert_eq!(controller.last_dispatched_sql(), Some(sent.as_str()));
+        assert_eq!(sent, "SELECT  1\nSELECT   2");
+        assert_ne!(sent, source, "the editor source includes text never sent");
+        assert!(sent.contains("SELECT  1"), "inner spacing must survive");
+        assert!(!sent.contains("trailing comment"));
+
+        let mut controller = QueryConsoleController::new();
+        let current = match controller.prepare_with_outcome(
+            &context(ProfileAccessMode::ReadOnly),
+            source,
+            0,
+            StatementSelection::Current,
+            10,
+        ) {
+            RunOutcome::Dispatched(request) => request,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(current.sent_sql(), current.statements[0]);
+        assert_ne!(current.sent_sql(), source);
+    }
+
+    #[test]
+    fn cancel_preserves_completed_statement_page_and_reports_partial_progress() {
+        struct CancelAfterFirst {
+            calls: Mutex<usize>,
+            token: QueryExecutionToken,
+        }
+        impl QueryApi for CancelAfterFirst {
+            fn execute_query(
+                &self,
+                _: String,
+                _: String,
+                _: QueryInput,
+            ) -> Result<TablePageRecord, ExplorerError> {
+                unreachable!("only the continuation boundary is used")
+            }
+            fn execute_query_continuation_detailed_with_run_token(
+                &self,
+                _: String,
+                _: String,
+                _: QueryInput,
+                _: u64,
+            ) -> Result<QueryContinuationStartOutcome, ExplorerError> {
+                let call = {
+                    let mut calls = self.calls.lock().unwrap();
+                    *calls += 1;
+                    *calls
+                };
+                assert_eq!(call, 1, "no statement may start after the cancel");
+                self.token.cancel();
+                Ok(QueryContinuationStartOutcome::SinglePage {
+                    page: bounded_page(7, false),
+                })
+            }
+            fn complete_sql(
+                &self,
+                _: String,
+                _: String,
+                _: String,
+                _: u64,
+                _: Option<String>,
+            ) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
+                Ok(vec![])
+            }
+        }
+
+        let mut controller = QueryConsoleController::new();
+        let request = match controller.prepare_with_outcome(
+            &context(ProfileAccessMode::ReadOnly),
+            "SELECT 1; SELECT 2",
+            0,
+            StatementSelection::All,
+            10,
+        ) {
+            RunOutcome::Dispatched(request) => request,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let api = CancelAfterFirst {
+            calls: Mutex::new(0),
+            token: request.token.clone(),
+        };
+        let result = execute_request(&api, &request).unwrap().unwrap();
+        assert_eq!(result.statements_completed, 1);
+        assert_eq!(result.page.row_count, 7);
+        let notice = result.rerun_notice.as_deref().unwrap();
+        assert_eq!(notice, PARTIAL_RESULT_NOTICE);
+        assert!(
+            notice.contains("may still finish"),
+            "the cancel must not claim the server work stopped"
+        );
+        controller.cancel();
+        assert!(controller.accept_partial_result(request.generation, &result));
+        assert!(matches!(
+            controller.state(),
+            QueryConsoleState::Cancelled { .. }
+        ));
+        assert!(
+            !controller.accept_partial_result(request.generation, &result),
+            "the partial result is admitted once"
+        );
+    }
+
+    #[test]
+    fn cancel_before_any_statement_completes_has_no_partial_page_to_preserve() {
+        struct AlreadyCancelled;
+        impl QueryApi for AlreadyCancelled {
+            fn execute_query(
+                &self,
+                _: String,
+                _: String,
+                _: QueryInput,
+            ) -> Result<TablePageRecord, ExplorerError> {
+                unreachable!()
+            }
+            fn complete_sql(
+                &self,
+                _: String,
+                _: String,
+                _: String,
+                _: u64,
+                _: Option<String>,
+            ) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
+                Ok(vec![])
+            }
+        }
+        let mut controller = QueryConsoleController::new();
+        let request = match controller.prepare_with_outcome(
+            &context(ProfileAccessMode::ReadOnly),
+            "SELECT 1; SELECT 2",
+            0,
+            StatementSelection::All,
+            10,
+        ) {
+            RunOutcome::Dispatched(request) => request,
+            other => panic!("unexpected: {other:?}"),
+        };
+        request.token.cancel();
+        assert!(execute_request(&AlreadyCancelled, &request)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn page_shape_mismatch_is_not_reported_as_a_query_decode_failure() {
+        let mut controller = QueryConsoleController::new();
+        let request = dispatch_current(&mut controller, "SELECT 1");
+        request.token.set_page_shape_failure();
+        assert!(
+            controller.accept_result(request.generation, Err(ExplorerError::QueryDecode)),
+            "the query itself succeeded; only its page shape was unusable"
+        );
+        match controller.state() {
+            QueryConsoleState::Failed { message, .. } => {
+                assert_eq!(message, QUERY_PAGE_SHAPE_MESSAGE);
+                assert!(!message.contains("could not be decoded"), "{message}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(
+            query_error_message(
+                ExplorerError::QueryDecode,
+                Some(ProfileAccessMode::ReadOnly),
+                ProfileEngine::MySql
+            ),
+            QUERY_PAGE_SHAPE_MESSAGE
+        );
+        assert_eq!(
+            safe_error_message(ExplorerError::QueryDecode, ProfileEngine::MySql),
+            "Query result could not be decoded.",
+            "the generic redacted mapping stays unchanged for other hosts"
+        );
     }
 
     #[test]

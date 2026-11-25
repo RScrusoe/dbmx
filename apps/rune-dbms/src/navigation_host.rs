@@ -1456,14 +1456,64 @@ impl ScratchpadHost for State {
     fn scratchpad_navigate(&mut self, entry: ScratchpadEntry) {
         self.pending_scratchpad_return = None;
         if entry.sql_result_source {
-            self.status = match entry.primary_key_clause() {
-                Some(clause) => format!(
-                    "This capture came from SQL results, not a table. Copy its primary-key clause to find the row: {clause}"
-                ),
-                None => "This SQL result capture has no primary-key columns; there is no table to open."
-                    .to_owned(),
-            };
-            return;
+            let columns = self
+                .query_grid
+                .column_metadata()
+                .iter()
+                .map(|column| column.name.clone())
+                .collect::<Vec<_>>();
+            let rows = (0..self.query_grid.row_count())
+                .map(|row| {
+                    (0..self.query_grid.column_count())
+                        .map(|column| {
+                            self.query_grid
+                                .raw_cell_value(row, column)
+                                .map(str::to_owned)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            let identity = entry.sql_result_identity();
+            let row = scratchpad::locate_sql_result_row(
+                &entry,
+                self.profile.as_deref(),
+                self.database.as_deref(),
+                &columns,
+                &rows,
+            );
+            match (identity, row) {
+                (Some(_), Some(row)) => {
+                    if let Some(id) = self.query_grid.row_identity_at(row).map(str::to_owned) {
+                        self.query_grid.table_state_mut().select(id);
+                        query::query_view::inspect_query_row::<State>(
+                            self,
+                            row,
+                            &mut Tx::default(),
+                        );
+                        self.route = Route::Sql;
+                        self.status =
+                            "Returned to captured SQL result row in retained results".into();
+                        return;
+                    }
+                }
+                (None, _) => {
+                    self.status = "This SQL result capture has no primary key; the exact row cannot be found again.".into();
+                    return;
+                }
+                (Some(identity), None) => {
+                    self.status = if self.profile.as_deref() != Some(identity.profile_id.as_str())
+                        || self.database.as_deref() != Some(identity.database_name.as_str())
+                    {
+                        format!(
+                            "Switch to {}/{} to return to this SQL result row.",
+                            identity.profile_id, identity.database_name
+                        )
+                    } else {
+                        "The captured SQL result row is no longer in the retained results. Rerun the query to bring it back.".into()
+                    };
+                    return;
+                }
+            }
         }
         let target_tab = self.tabs.as_ref().and_then(|tabs| {
             tabs.tabs()
@@ -1880,8 +1930,10 @@ mod tests {
             "exact snippet SQL is loaded into the console"
         );
         assert_eq!(
-            state.query_model.last_run_sql, "SELECT * FROM orders WHERE total > 1000",
-            "only the validated single statement is dispatched"
+            state.query_model.controller.last_dispatched_sql(),
+            Some("SELECT * FROM orders WHERE total > 1000"),
+            "only the validated single statement is dispatched; the controller \
+             keeps the dispatch truth even when an undispatched run clears UI copy"
         );
     }
 
@@ -2310,7 +2362,8 @@ mod tests {
     }
 
     #[test]
-    fn mounted_sql_result_scratchpad_click_keeps_the_active_tab_context() {
+    fn mounted_sql_result_scratchpad_click_returns_to_the_retained_result_row() {
+        use my_dbms_ffi::{ColumnChunk, ColumnKind, TableColumnRecord, TablePageRecord};
         use rune::{Env, Runtime};
         use rune_kit::Kit;
 
@@ -2322,6 +2375,60 @@ mod tests {
         state.table = Some("fixture_events".into());
         tabs_host::navigation_changed(&mut state);
         let identity_before = tabs_host::active_tab_id(&state);
+
+        let page = TablePageRecord {
+            columns: Some(vec![
+                TableColumnRecord {
+                    name: "id".into(),
+                    data_type: "BIGINT".into(),
+                    nullable: false,
+                    column_key: "PRI".into(),
+                    is_auto_increment: false,
+                },
+                TableColumnRecord {
+                    name: "note".into(),
+                    data_type: "TEXT".into(),
+                    nullable: true,
+                    column_key: String::new(),
+                    is_auto_increment: false,
+                },
+            ]),
+            column_chunks: vec![
+                ColumnChunk {
+                    kind: ColumnKind::SignedInteger,
+                    null_bitmap: Vec::new(),
+                    int64_values: vec![1, 3],
+                    float64_values: Vec::new(),
+                    string_values: Vec::new(),
+                    binary_values: Vec::new(),
+                    truncated_bitmap: Vec::new(),
+                },
+                ColumnChunk {
+                    kind: ColumnKind::Text,
+                    null_bitmap: Vec::new(),
+                    int64_values: Vec::new(),
+                    float64_values: Vec::new(),
+                    string_values: vec!["invoice.sent".into(), "captured".into()],
+                    binary_values: Vec::new(),
+                    truncated_bitmap: Vec::new(),
+                },
+            ],
+            offset: 0,
+            page_size: 100,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 2,
+            column_count: 2,
+            schema_generation: 1,
+            effective_sort: None,
+        };
+        let prepared = grid::prepare_page("test-sql-result", &page, None).unwrap();
+        state.query_grid.install_page(prepared);
+        let target_identity = state.query_grid.row_identity_at(1).unwrap().to_owned();
+
         let entry = ScratchpadEntry::capture_sql_result(
             "SQL result",
             "note",
@@ -2356,12 +2463,68 @@ mod tests {
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 120.0);
 
-        assert_eq!(tabs_host::active_tab_id(&runtime.state), identity_before);
-        assert_eq!(runtime.state.profile.as_deref(), Some("fixture-profile"));
-        assert_eq!(runtime.state.database.as_deref(), Some("fixture_database"));
-        assert_eq!(runtime.state.table.as_deref(), Some("fixture_events"));
-        assert!(runtime.state.status.contains("`id` = '3'"));
-        assert!(runtime.state.pending_scratchpad_return.is_none());
+        let state = &runtime.state;
+        assert_eq!(tabs_host::active_tab_id(state), identity_before);
+        assert_eq!(state.profile.as_deref(), Some("fixture-profile"));
+        assert_eq!(state.database.as_deref(), Some("fixture_database"));
+        assert_eq!(state.table.as_deref(), Some("fixture_events"));
+        assert_eq!(state.route, Route::Sql);
+        assert_eq!(
+            state.status,
+            "Returned to captured SQL result row in retained results"
+        );
+        assert!(
+            state.query_grid.table_state().is_selected(&target_identity),
+            "the captured row must be selected in the retained result grid"
+        );
+        assert_eq!(
+            state
+                .query_inspector
+                .as_ref()
+                .map(|inspector| inspector.row_index),
+            Some(1),
+            "the captured row is inspected in the retained result"
+        );
+        assert!(state.pending_scratchpad_return.is_none());
+    }
+
+    #[test]
+    fn sql_result_capture_reports_missing_row_without_running_sql() {
+        let mut state = State::default();
+        super::super::fixture_null_scratchpad_scene(&mut state);
+        state.profile = Some("fixture-profile".into());
+        state.database = Some("fixture_database".into());
+        let entry = ScratchpadEntry::capture_sql_result(
+            "SQL result",
+            "note",
+            Some("captured"),
+            "fixture-profile",
+            "fixture_database",
+            &[(0, "id".into())],
+            &[Some("3".into()), Some("captured".into())],
+        );
+        ScratchpadHost::scratchpad_navigate(&mut state, entry);
+        assert_eq!(
+            state.status,
+            "The captured SQL result row is no longer in the retained results. Rerun the query to bring it back."
+        );
+        assert!(state.query_inspector.is_none());
+        assert!(state.pending_scratchpad_return.is_none());
+
+        let no_key = ScratchpadEntry::capture_sql_result(
+            "SQL result",
+            "note",
+            Some("captured"),
+            "fixture-profile",
+            "fixture_database",
+            &[],
+            &[],
+        );
+        ScratchpadHost::scratchpad_navigate(&mut state, no_key);
+        assert_eq!(
+            state.status,
+            "This SQL result capture has no primary key; the exact row cannot be found again."
+        );
     }
 
     #[test]

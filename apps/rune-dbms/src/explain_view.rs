@@ -235,6 +235,11 @@ fn render_plan<H: QueryConsoleHost>(
     col()
         .key("explain-plan")
         .w_full()
+        // The host gives the plan a bounded share of the results area. Without
+        // an explicit flex floor the tree's intrinsic height overflows that
+        // share and paints outside the pane.
+        .grow(1.0)
+        .min_h(0.0)
         .radius(9.0)
         .fill(t.layer_01)
         .border(1.0, t.border_muted)
@@ -480,6 +485,77 @@ mod tests {
             .iter()
             .any(|e| e.text.as_deref()
                 == Some("Try: Add an index on the column you filter or join by.")));
+    }
+
+    #[test]
+    fn plan_view_fits_a_bounded_sibling_pane_and_keeps_its_expand_callback() {
+        use rune::{col, Cx, Env, Runtime};
+        fn render(host: &PlanHost, cx: &mut Cx<PlanHost>) -> El {
+            let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+            col()
+                .key("bounded-pane")
+                .w(600.0)
+                .h(160.0)
+                .min_h(0.0)
+                .child(plan_view::<PlanHost>(host, &kit))
+        }
+        let mut host = PlanHost::default();
+        let plan = ExplainPlan {
+            root: Some(node(1, vec![node(2, vec![])])),
+            node_count: 2,
+            truncated: false,
+            analyze: false,
+        };
+        let context = crate::query::QueryContext {
+            profile_id: "p".into(),
+            database: "d".into(),
+            access_mode: my_dbms_ffi::ProfileAccessMode::ReadOnly,
+        };
+        let generation =
+            match host
+                .model
+                .controller
+                .prepare_explain(&context, "SELECT 1".into(), false)
+            {
+                crate::query::PrepareExplain::Dispatch(request) => request.generation,
+                other => panic!("unexpected: {other:?}"),
+            };
+        assert!(host
+            .model
+            .controller
+            .accept_explain_result(generation, Ok(plan)));
+
+        let mut rt = Runtime::new(host, render, (900.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let pane = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("bounded-pane"))
+            .unwrap()
+            .rect;
+        let plan = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("explain-plan"))
+            .unwrap()
+            .rect;
+        assert!(
+            plan[1] + plan[3] <= pane[1] + pane[3] + 1.0,
+            "the plan cannot overflow the pane it shares with the grid: {plan:?} vs {pane:?}"
+        );
+
+        let toggle = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("explain-toggle-1"))
+            .expect("the root node keeps its expander")
+            .rect;
+        let point = (toggle[0] + toggle[2] / 2.0, toggle[1] + toggle[3] / 2.0);
+        rt.pointer_down(point.0, point.1);
+        rt.pointer_up(point.0, point.1);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !rt.state.model.controller.explain_expanded(1),
+            "the plan toggle callback still mutates the controller"
+        );
     }
 
     #[test]

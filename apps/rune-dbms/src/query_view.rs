@@ -178,6 +178,9 @@ pub struct QueryConsoleModel {
     /// Set when a continuation page fails for any non-Page reason. Load more
     /// stays disabled until a fresh run replaces the result.
     pub load_more_unavailable: bool,
+    /// True only while the host installs a continuation page. A continuation
+    /// replaces rows, not the user's find session, so the host keeps find open.
+    pub installing_continuation_page: bool,
     /// Profiles whose server-stop was refused. Scoped per profile so a refusal
     /// on one connection never hides the action on another.
     pub server_cancel_unavailable: HashSet<String>,
@@ -217,6 +220,7 @@ impl Default for QueryConsoleModel {
             has_more: false,
             load_more_in_flight: false,
             load_more_unavailable: false,
+            installing_continuation_page: false,
             server_cancel_unavailable: HashSet::new(),
             server_cancel_fence_generation: None,
             server_cancel_grace_until: None,
@@ -267,6 +271,10 @@ pub trait QueryConsoleHost: 'static {
     fn dispatch_query(&mut self, request: QueryExecutionRequest);
     fn stop_query_worker(&mut self, generation: u64);
     fn install_query_page(&mut self, page: my_dbms_ffi::TablePageRecord);
+
+    /// Drop the installed result rows and their identity after a terminal
+    /// failure. The default keeps hosts without a grid unchanged.
+    fn clear_query_result(&mut self) {}
 
     /// Dispatch an EXPLAIN request off the UI thread, then call
     /// [`explain_completed`] on the Rune app thread. The default is a no-op so
@@ -322,6 +330,44 @@ pub fn query_completed<H: QueryConsoleHost>(
     generation: u64,
     result: Result<QueryRunResult, my_dbms_ffi::ExplorerError>,
 ) {
+    let is_partial = result
+        .as_ref()
+        .ok()
+        .and_then(|value| value.rerun_notice.as_deref())
+        .is_some_and(|notice| notice.contains(crate::query::PARTIAL_RESULT_NOTICE));
+    if is_partial {
+        let Ok(value) = result else {
+            return;
+        };
+        if !host
+            .query_model_mut()
+            .controller
+            .accept_partial_result(generation, &value)
+        {
+            return;
+        }
+        let model = host.query_model_mut();
+        model.load_more_in_flight = false;
+        model.active_token = None;
+        model.result_rows = value.page.row_count as usize;
+        model.has_more = false;
+        model.result_is_status_page = crate::query::is_statement_status_page(&value.page);
+        model.load_more_unavailable = true;
+        model.error = None;
+        model.installing_continuation_page = false;
+        // Cancel already told the user the run was stopped. Keep that notice
+        // and add the worker's warning that the retained rows are partial.
+        if let Some(notice) = &value.rerun_notice {
+            let base = model.message.clone();
+            model.message = if base.is_empty() {
+                notice.clone()
+            } else {
+                format!("{base} · {notice}")
+            };
+        }
+        host.install_query_page(value.page);
+        return;
+    }
     let was_load_more = host.query_model().load_more_in_flight;
     let continuation_failure = if was_load_more {
         host.query_model()
@@ -390,10 +436,10 @@ pub fn query_completed<H: QueryConsoleHost>(
             host.query_model_mut().run_started_at = None;
         }
     }
-    let model = host.query_model_mut();
-    model.active_token = None;
-    match completed {
-        Some(result) => {
+    {
+        let model = host.query_model_mut();
+        model.active_token = None;
+        if let Some(result) = &completed {
             if !was_load_more {
                 model.result_is_status_page = crate::query::is_statement_status_page(&result.page);
             }
@@ -409,18 +455,31 @@ pub fn query_completed<H: QueryConsoleHost>(
             );
             model.error = None;
             model.load_more_unavailable = false;
-            if let Some(notice) = result.rerun_notice {
+            if let Some(notice) = &result.rerun_notice {
                 model.message = format!("{} · {notice}", model.message);
             }
-            host.install_query_page(result.page);
-        }
-        None => {
+            model.installing_continuation_page = was_load_more;
+        } else {
             if let QueryConsoleState::Failed { message, .. } = model.controller.state() {
                 model.message = "Query could not run.".into();
                 model.error = Some(message.clone());
             }
+            // A terminal failure has no result: stale rows and result identity
+            // must not survive underneath the error banner.
+            model.result_rows = 0;
+            model.has_more = false;
+            model.result_is_status_page = false;
+            model.last_run_sql.clear();
+            model.last_run_from_selection = false;
+            model.load_more_unavailable = false;
         }
     }
+    if let Some(result) = completed {
+        host.install_query_page(result.page);
+    } else {
+        host.clear_query_result();
+    }
+    host.query_model_mut().installing_continuation_page = false;
 }
 
 /// Called by the host's Explain worker on the Rune app thread. Stale/cancelled
@@ -548,9 +607,9 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
     console_view_inner(host, cx, kit, true)
 }
 
-/// Editor half of the console. The host mounts [`status_view`] and
-/// [`result_sql_view`] in the results half, so the SQL preview can never paint
-/// over the results header and the idle prompt cannot touch the splitter.
+/// Editor half of the console. The host mounts [`status_view`],
+/// [`result_sql_view`], and the Explain plan in the results half, so neither the
+/// SQL preview nor the plan can paint over the results grid.
 pub fn editor_view<H: QueryConsoleHost + CompletionHost>(
     host: &H,
     cx: &mut Cx<H>,
@@ -891,8 +950,11 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
         .child(toolbar);
     if include_status {
         console = console.child(status).child(result_sql);
+        // A standalone console owns one bounded pane, so the plan can live at
+        // its bottom. A split host mounts the plan as a sibling of its own
+        // results grid instead (never over it) from `editor_view`.
+        console = console.child(super::explain_view::plan_view::<H>(host, kit));
     }
-    console = console.child(super::explain_view::plan_view::<H>(host, kit));
     rune_kit::root(console, layer)
 }
 
@@ -1117,7 +1179,7 @@ pub(crate) fn run_snippet_sql<H: QueryConsoleHost>(host: &mut H, sql: String) {
             model.error = None;
         }
         RunOutcome::Dispatched(request) | RunOutcome::FellBackToCurrent { request, .. } => {
-            dispatch_prepared(host, request, statement, false, None, &context);
+            dispatch_prepared(host, request, false, None, &context);
         }
     }
 }
@@ -1552,14 +1614,13 @@ fn completion_popup<H: QueryConsoleHost + CompletionHost>(host: &H, kit: &Kit, d
 fn dispatch_prepared<H: QueryConsoleHost>(
     host: &mut H,
     request: QueryExecutionRequest,
-    display_sql: String,
     from_selection: bool,
     notice: Option<&str>,
     context: &QueryContext,
 ) {
     let model = host.query_model_mut();
     model.active_token = Some(request.token.clone());
-    model.last_run_sql = display_sql;
+    model.last_run_sql = request.sent_sql();
     model.last_run_from_selection = from_selection;
     model.run_started_at = Some(crate::browse_refresh_host::monotonic_now());
     model.last_run_context = Some((context.profile_id.clone(), context.database.clone()));
@@ -1606,12 +1667,7 @@ fn run<H: QueryConsoleHost>(host: &mut H, selection: StatementSelection) {
             model.error = None;
         }
         RunOutcome::Dispatched(request) | RunOutcome::FellBackToCurrent { request, .. } => {
-            let display_sql = if selection == StatementSelection::Current {
-                request.statements.join("\n")
-            } else {
-                source
-            };
-            dispatch_prepared(host, request, display_sql, false, None, &context);
+            dispatch_prepared(host, request, false, None, &context);
         }
     }
 }
@@ -1659,13 +1715,12 @@ pub fn run_selection<H: QueryConsoleHost>(host: &mut H) {
             model.error = None;
         }
         RunOutcome::Dispatched(request) => {
-            dispatch_prepared(host, request, sql, true, None, &context);
+            dispatch_prepared(host, request, true, None, &context);
         }
         RunOutcome::FellBackToCurrent { request, .. } => {
             dispatch_prepared(
                 host,
                 request,
-                sql,
                 true,
                 Some("selection spanned statements; ran the one at the caret"),
                 &context,
@@ -2112,21 +2167,13 @@ pub fn query_inspector_view<H: QueryInspectorHost>(host: &H, kit: &Kit) -> El {
                     .center_y()
                     .gap(4.0)
                     .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .child(
-                                text(field.column_name.clone())
-                                    .font(TextStyle::new(12.0, 600.0).mono())
-                                    .color(t.text_base)
-                                    .wrap()
-                                    .wrap_anywhere(),
-                            )
-                            .child(
-                                text(field.data_type.clone())
-                                    .font(TextStyle::new(11.0, 430.0))
-                                    .color(t.text_muted),
-                            ),
+                        col().grow(1.0).min_w(0.0).child(
+                            text(field.column_name.clone())
+                                .font(TextStyle::new(12.0, 600.0).mono())
+                                .color(t.text_base)
+                                .wrap()
+                                .wrap_anywhere(),
+                        ),
                     )
                     .child(
                         Button::new("Copy")
@@ -2586,6 +2633,8 @@ mod tests {
         context: Option<QueryContext>,
         dispatched: Vec<QueryExecutionRequest>,
         installed: Vec<TablePageRecord>,
+        installed_as_continuation: Vec<bool>,
+        cleared: usize,
         history: QueryHistory,
         history_open: bool,
         saved: Vec<SnippetDraft>,
@@ -2607,7 +2656,12 @@ mod tests {
         }
         fn stop_query_worker(&mut self, _generation: u64) {}
         fn install_query_page(&mut self, page: TablePageRecord) {
+            self.installed_as_continuation
+                .push(self.model.installing_continuation_page);
             self.installed.push(page);
+        }
+        fn clear_query_result(&mut self) {
+            self.cleared += 1;
         }
         fn record_query_history(&mut self, entry: HistoryEntry) {
             self.history.record(entry);
@@ -2740,9 +2794,51 @@ mod tests {
         host.model.editor = TextEdit::new(source);
         run(&mut host, StatementSelection::All);
         assert_eq!(host.dispatched.len(), 2);
-        assert_eq!(host.model.last_run_sql, source);
+        assert_eq!(
+            host.model.last_run_sql, "SELECT 1\nSELECT 2",
+            "Copy SQL must be the exact bytes sent, not the raw editor source"
+        );
+        assert_eq!(host.model.last_run_sql, host.dispatched[1].sent_sql());
         host.model.editor = TextEdit::new("");
         assert_eq!(previous_run_hint(&host.model), Some("previous run"));
+    }
+
+    #[test]
+    fn copy_sql_is_byte_identical_to_dispatched_multi_space_multi_statement_sql() {
+        let mut host = QueryRunHost {
+            context: Some(selection_context()),
+            ..QueryRunHost::default()
+        };
+        let source = "  SELECT  1 ; \n\n  SELECT   2  ;  -- trailing comment  ";
+        host.model.editor = TextEdit::new(source);
+
+        run(&mut host, StatementSelection::All);
+        assert_eq!(host.dispatched.len(), 1);
+        assert_eq!(host.dispatched[0].statements, ["SELECT  1", "SELECT   2"]);
+        assert_eq!(host.model.last_run_sql, "SELECT  1\nSELECT   2");
+        assert_eq!(host.model.last_run_sql, host.dispatched[0].sent_sql());
+        assert_ne!(host.model.last_run_sql, source);
+
+        let first_generation = host.dispatched[0].generation;
+        query_completed(
+            &mut host,
+            first_generation,
+            Ok(QueryRunResult {
+                page: result_page(1, false),
+                statements_completed: 2,
+                continuation_guard: None,
+                rerun_notice: None,
+            }),
+        );
+
+        let selection_source = "  SELECT   7 ; SELECT   8; ";
+        host.model.editor = TextEdit::new(selection_source);
+        host.model.editor.set_selection(2, 12);
+        run_selection(&mut host);
+        assert_eq!(host.dispatched.len(), 2);
+        assert_eq!(host.dispatched[1].statements, ["SELECT   7"]);
+        assert_eq!(host.model.last_run_sql, host.dispatched[1].sent_sql());
+        assert_eq!(host.model.last_run_sql, "SELECT   7");
     }
 
     #[test]
@@ -3149,6 +3245,40 @@ mod tests {
     }
 
     #[test]
+    fn query_inspector_does_not_display_the_column_data_type_chip() {
+        let (columns, chunks) = two_row_page();
+        let grid = query_grid_at("query:p:d:1", 1, 0, columns, chunks);
+        let model = capture_query_inspector(&grid, 0).expect("row 0 is in the bounded page");
+        assert_eq!(
+            model.fields[0].data_type, "bigint",
+            "type stays in the model"
+        );
+
+        let host = InspectorHost {
+            model: Some(model),
+            filter: TextEdit::new(""),
+            grid,
+        };
+        let mut runtime = Runtime::new(
+            host,
+            |host, _cx| query_inspector_view(host, &Kit::neutral(true)),
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let texts = runtime
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect::<Vec<_>>();
+        assert!(
+            texts.iter().all(|text| text != "bigint" && text != "text"),
+            "the right panel must not show data types: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "id"));
+    }
+
+    #[test]
     fn query_inspector_field_copy_canonicalizes_json_and_preserves_other_bytes() {
         fn field(value: Option<&str>) -> QueryInspectorField {
             QueryInspectorField {
@@ -3318,6 +3448,145 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn cancelled_run_installs_partial_page_and_preserves_the_stop_notice() {
+        let mut host = QueryRunHost {
+            context: Some(selection_context()),
+            ..QueryRunHost::default()
+        };
+        host.model.editor = TextEdit::new("SELECT 1; SELECT 2;");
+        run(&mut host, StatementSelection::All);
+        let generation = host.dispatched[0].generation;
+        stop(&mut host);
+        let cancel_notice = host.model.message.clone();
+
+        query_completed(
+            &mut host,
+            generation,
+            Ok(QueryRunResult {
+                page: result_page(3, true),
+                statements_completed: 1,
+                continuation_guard: None,
+                rerun_notice: Some(crate::query::PARTIAL_RESULT_NOTICE.to_owned()),
+            }),
+        );
+
+        assert_eq!(host.installed.len(), 1);
+        assert_eq!(host.installed[0].row_count, 3);
+        assert_eq!(host.model.result_rows, 3);
+        assert!(
+            !host.model.has_more,
+            "the dropped continuation cannot be paged"
+        );
+        assert!(host.model.message.starts_with(&cancel_notice));
+        assert!(host
+            .model
+            .message
+            .contains(crate::query::PARTIAL_RESULT_NOTICE));
+        assert!(host.model.error.is_none());
+        assert!(matches!(
+            host.model.controller.state(),
+            QueryConsoleState::Cancelled { .. }
+        ));
+
+        query_completed(
+            &mut host,
+            generation,
+            Ok(QueryRunResult {
+                page: result_page(3, true),
+                statements_completed: 1,
+                continuation_guard: None,
+                rerun_notice: Some(crate::query::PARTIAL_RESULT_NOTICE.to_owned()),
+            }),
+        );
+        assert_eq!(host.installed.len(), 1, "a partial page is accepted once");
+    }
+
+    #[test]
+    fn a_terminal_query_failure_drops_the_previous_rows_and_result_identity() {
+        let mut host = history_host();
+        host.model.editor = TextEdit::new("SELECT 1");
+        run(&mut host, StatementSelection::Current);
+        let generation = host.dispatched[0].generation;
+        query_completed(
+            &mut host,
+            generation,
+            Ok(QueryRunResult {
+                page: result_page(4, false),
+                statements_completed: 1,
+                continuation_guard: None,
+                rerun_notice: None,
+            }),
+        );
+        assert_eq!(host.model.result_rows, 4);
+        assert_eq!(host.model.last_run_sql, "SELECT 1");
+        assert_eq!(host.installed.len(), 1);
+
+        host.model.editor = TextEdit::new("SELECT bad");
+        run(&mut host, StatementSelection::Current);
+        let failed_generation = host.dispatched[1].generation;
+        query_completed(
+            &mut host,
+            failed_generation,
+            Err(my_dbms_ffi::ExplorerError::InvalidQuery),
+        );
+
+        assert_eq!(host.model.result_rows, 0);
+        assert!(!host.model.has_more);
+        assert!(!host.model.result_is_status_page);
+        assert!(host.model.last_run_sql.is_empty());
+        assert!(!host.model.last_run_from_selection);
+        assert!(host.model.error.is_some());
+        assert_eq!(host.cleared, 1, "the host grid was cleared once");
+        assert_eq!(host.installed.len(), 1, "no stale page was installed again");
+    }
+
+    #[test]
+    fn only_a_continuation_install_is_flagged_for_the_host() {
+        let mut host = QueryRunHost {
+            context: Some(QueryContext {
+                profile_id: "p1".into(),
+                database: "db_a".into(),
+                access_mode: ProfileAccessMode::ReadOnly,
+            }),
+            ..QueryRunHost::default()
+        };
+        host.model.editor = TextEdit::new("SELECT 1");
+        run(&mut host, StatementSelection::Current);
+        let generation = host.dispatched[0].generation;
+        let store = std::sync::Arc::new(my_dbms_ffi::QueryContinuationStore::new());
+        query_completed(
+            &mut host,
+            generation,
+            Ok(QueryRunResult {
+                page: result_page(25, true),
+                statements_completed: 1,
+                continuation_guard: Some(store.guard(5)),
+                rerun_notice: None,
+            }),
+        );
+        load_more(&mut host);
+        query_completed(
+            &mut host,
+            generation,
+            Ok(QueryRunResult {
+                page: result_page(50, false),
+                statements_completed: 1,
+                continuation_guard: None,
+                rerun_notice: None,
+            }),
+        );
+        assert_eq!(
+            host.installed_as_continuation,
+            vec![false, true],
+            "a fresh run closes find, a continuation page keeps it"
+        );
+        assert!(
+            !host.model.installing_continuation_page,
+            "the one-shot flag cannot leak into a later install"
+        );
+    }
+
     fn history_host() -> QueryRunHost {
         QueryRunHost {
             context: Some(QueryContext {
@@ -3435,7 +3704,8 @@ mod tests {
             ["SELECT 1", "SELECT 2"],
             "rerun must pass through the same statement splitter/validator as Run"
         );
-        assert_eq!(host.model.last_run_sql, sql);
+        assert_eq!(host.model.last_run_sql, "SELECT 1\nSELECT 2");
+        assert_eq!(host.model.last_run_sql, host.dispatched[0].sent_sql());
     }
 
     #[test]

@@ -780,34 +780,25 @@ impl query::query_view::QueryConsoleHost for State {
             let result = query::execute_request_guarded(&api, &request);
             let (result, prepared) = match result {
                 Ok(Some(result)) => {
-                    let decoded = query::catch_worker_panic(|| {
-                        grid::prepare_page_with_timestamps(
-                            format!("query:{}:{}:{}", context_key.0, context_key.1, generation),
-                            &result.page,
-                            None,
-                            timestamp_mode,
-                            timestamp_now,
-                        )
-                    });
-                    match decoded {
-                        Ok(Ok(prepared)) => (Ok(Some(result)), Some(prepared)),
-                        Ok(Err(_)) => (Err(my_dbms_ffi::ExplorerError::QueryDecode), None),
-                        Err(_) => {
-                            request.token.set_worker_panic();
-                            (Err(my_dbms_ffi::ExplorerError::Explorer), None)
-                        }
-                    }
+                    let (result, prepared) = prepare_dispatched_query_result(
+                        &request,
+                        result,
+                        timestamp_mode,
+                        timestamp_now,
+                    );
+                    (result.map(Some), prepared)
                 }
                 other => (other, None),
             };
             handle.update(move |state, _| {
                 let applied = query::catch_worker_panic(|| {
-                    if !query_completion_is_current(
+                    if !query_completion_is_current_or_partial(
                         state,
                         &context_key,
                         &tab_id,
                         host_generation,
                         generation,
+                        &result,
                     ) {
                         return;
                     }
@@ -839,7 +830,7 @@ impl query::query_view::QueryConsoleHost for State {
             .take_explain_invalidation()
             .is_some_and(|invalidation| invalidation.had_result)
         {
-            clear_query_result_for_explain(self);
+            clear_query_grid_state(self);
         }
         let generation = request.generation;
         let Some(engine) = self.engine.clone() else {
@@ -927,9 +918,18 @@ impl query::query_view::QueryConsoleHost for State {
             self.query_grid.install_page(prepared);
             self.query_model.result_rows = self.query_grid.row_count();
         }
-        close_query_find(self, None);
+        // A continuation refreshes rows in the same result; the user's find
+        // session belongs to that result and must survive the new page.
+        if !self.query_model.installing_continuation_page {
+            close_query_find(self, None);
+        }
         self.query_inspector = None;
         self.query_inspector_filter = TextEdit::default();
+    }
+
+    fn clear_query_result(&mut self) {
+        clear_query_grid_state(self);
+        close_query_find(self, None);
     }
 
     fn dismiss_completion(&mut self) {
@@ -1561,6 +1561,11 @@ fn settle_unstarted_query(s: &mut State, cause: &str) {
     s.query_model.active_token = None;
     s.query_model.load_more_in_flight = false;
     s.query_model.load_more_unavailable = true;
+    s.query_model.result_rows = 0;
+    s.query_model.has_more = false;
+    s.query_model.result_is_status_page = false;
+    s.query_model.last_run_sql.clear();
+    clear_query_grid_state(s);
 }
 
 /// A panic on either side of the worker boundary must leave a terminal state,
@@ -1571,11 +1576,16 @@ fn settle_query_worker_panic(s: &mut State) {
     s.query_model.error = Some(query::worker_panic_message().into());
     s.query_model.active_token = None;
     s.query_model.load_more_in_flight = false;
+    s.query_model.result_rows = 0;
+    s.query_model.has_more = false;
+    s.query_model.result_is_status_page = false;
+    s.query_model.last_run_sql.clear();
+    clear_query_grid_state(s);
 }
 
-/// An Explain that replaces a live result drops its rows and continuation.
-/// Installs a bounded zero-column page so no stale grid survives under the plan.
-fn clear_query_result_for_explain(s: &mut State) {
+/// Drop the installed query result. Installs a bounded zero-column page so no
+/// stale grid survives under an error banner or an EXPLAIN plan.
+fn clear_query_grid_state(s: &mut State) {
     let empty = TablePageRecord {
         columns: None,
         column_chunks: Vec::new(),
@@ -1610,7 +1620,9 @@ fn query_completed_guarded(
     generation: u64,
     result: Result<query::QueryRunResult, my_dbms_ffi::ExplorerError>,
 ) {
-    if !s.query_model.controller.is_current_run(generation) {
+    if !is_partial_query_result(result.as_ref().ok())
+        && !s.query_model.controller.is_current_run(generation)
+    {
         return;
     }
     if s.query_model.load_more_in_flight && result.is_err() {
@@ -1669,6 +1681,51 @@ fn invalidate_query_context(s: &mut State) {
     s.query_local_sort_generation = s.query_generation;
 }
 
+/// Shape a worker page on its own thread. A page the grid cannot display is
+/// not bad SQL, so flag the token before mapping the failure onto the FFI
+/// error; the controller uses that flag to report a display problem instead.
+fn prepare_dispatched_query_result(
+    request: &query::QueryExecutionRequest,
+    result: query::QueryRunResult,
+    timestamp_mode: settings::TimestampDisplayMode,
+    timestamp_now: i64,
+) -> (
+    Result<query::QueryRunResult, my_dbms_ffi::ExplorerError>,
+    Option<grid::PreparedGridPage>,
+) {
+    let decoded = query::catch_worker_panic(|| {
+        grid::prepare_page_with_timestamps(
+            format!(
+                "query:{}:{}:{}",
+                request.profile_id, request.database, request.generation
+            ),
+            &result.page,
+            None,
+            timestamp_mode,
+            timestamp_now,
+        )
+    });
+    match decoded {
+        Ok(Ok(prepared)) => (Ok(result), Some(prepared)),
+        Ok(Err(_)) => {
+            request.token.set_page_shape_failure();
+            (Err(my_dbms_ffi::ExplorerError::QueryDecode), None)
+        }
+        Err(_) => {
+            request.token.set_worker_panic();
+            (Err(my_dbms_ffi::ExplorerError::Explorer), None)
+        }
+    }
+}
+
+/// True when a worker page carries the notice that a stop arrived after some
+/// statements had already completed. Those rows are partial, not a full run.
+fn is_partial_query_result(result: Option<&query::QueryRunResult>) -> bool {
+    result
+        .and_then(|value| value.rerun_notice.as_deref())
+        .is_some_and(|notice| notice.contains(query::PARTIAL_RESULT_NOTICE))
+}
+
 fn query_completion_is_current(
     state: &State,
     context_key: &(String, String),
@@ -1684,6 +1741,38 @@ fn query_completion_is_current(
         .is_some_and(|tabs| tabs.active().id == tab_id)
         && state.query_generation == host_generation
         && state.query_model.controller.generation() == controller_generation
+}
+
+/// A cancelled run's generation is fenced out by `query_completion_is_current`.
+/// Its partial page is the one exception: keep the same context/tab/host
+/// fences, and require the controller to still be in the cancelled state for
+/// that exact generation, so a newer run can never inherit the stale rows.
+fn query_completion_is_current_or_partial(
+    state: &State,
+    context_key: &(String, String),
+    tab_id: &str,
+    host_generation: u64,
+    generation: u64,
+    result: &Result<Option<query::QueryRunResult>, my_dbms_ffi::ExplorerError>,
+) -> bool {
+    if query_completion_is_current(state, context_key, tab_id, host_generation, generation) {
+        return true;
+    }
+    is_partial_query_result(result.as_ref().ok().and_then(|value| value.as_ref()))
+        && query::query_view::QueryConsoleHost::query_context(state).is_some_and(|context| {
+            context.profile_id == context_key.0 && context.database == context_key.1
+        })
+        && state
+            .tabs
+            .as_ref()
+            .is_some_and(|tabs| tabs.active().id == tab_id)
+        && state.query_generation == host_generation
+        && matches!(
+            state.query_model.controller.state(),
+            query::QueryConsoleState::Cancelled {
+                generation: cancelled
+            } if *cancelled == generation
+        )
 }
 
 fn dismiss_sql_completion_on_leave(s: &mut State) {
@@ -5140,6 +5229,34 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .child(query::query_view::query_inspector_view(s, &k).shrink())
         } else {
             results
+        };
+        // The plan is a bounded sibling of the results, never a child of the
+        // editor column: an overflowing plan must not paint over the grid.
+        let plan_present = s.query_model.controller.explain_error().is_some()
+            || (s.query_model.controller.explain_plan().is_some()
+                && s.query_model.controller.explain_visible());
+        let results = if plan_present {
+            col()
+                .key("sql-results-with-plan")
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .gap(6.0)
+                .child(results)
+                .child(
+                    col()
+                        .key("query-plan-pane")
+                        .w_full()
+                        .grow(1.2)
+                        .min_h(0.0)
+                        .max_h(240.0)
+                        .child(query::explain_view::plan_view::<State>(s, &k)),
+                )
+        } else {
+            // Keep the plan's empty sentinel mounted so callers/tests can still
+            // observe "no plan" without it occupying any layout space.
+            results.child(query::explain_view::plan_view::<State>(s, &k))
         };
         content = col()
             .key("sql-workspace")
@@ -17459,6 +17576,52 @@ mod query_results_footer_tests {
     }
 
     #[test]
+    fn mounted_failed_run_removes_the_previous_rows_and_result_identity() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        assert_eq!(state.query_grid.row_count(), 1);
+
+        let context = query::QueryContext {
+            profile_id: "fixture-profile".into(),
+            database: "fixture_database".into(),
+            access_mode: my_dbms_ffi::ProfileAccessMode::ReadOnly,
+        };
+        let generation = match state.query_model.controller.prepare(
+            &context,
+            "SELECT bad",
+            0,
+            query::StatementSelection::Current,
+            25,
+        ) {
+            query::PrepareQuery::Dispatch(request) => request.generation,
+            other => panic!("expected an armed run: {other:?}"),
+        };
+        query::query_view::query_completed(
+            &mut state,
+            generation,
+            Err(my_dbms_ffi::ExplorerError::InvalidQuery),
+        );
+
+        assert_eq!(state.query_grid.column_count(), 0);
+        assert_eq!(state.query_grid.row_count(), 0);
+        assert_eq!(state.query_model.result_rows, 0);
+        assert!(!state.query_model.has_more);
+        assert!(state.query_model.last_run_sql.is_empty());
+        assert!(state.query_model.error.is_some());
+
+        let mut rt = rune::Runtime::new(state, view, (900.0, 620.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(!rt
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("query-grid")));
+        assert!(rt
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("query-status-copy")));
+    }
+
+    #[test]
     fn mounted_sql_idle_shows_one_phase_appropriate_empty_state() {
         for size in [(900.0, 620.0), (1280.0, 800.0)] {
             let mut state = State::default();
@@ -18806,6 +18969,197 @@ mod query_tab_isolation_tests {
         );
         ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = None);
         drop(sink);
+    }
+
+    fn partial_result_page(row_count: u32) -> TablePageRecord {
+        TablePageRecord {
+            columns: Some(vec![TableColumnRecord {
+                name: "n".into(),
+                data_type: "INT".into(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            }]),
+            column_chunks: vec![ColumnChunk {
+                kind: ColumnKind::SignedInteger,
+                null_bitmap: Vec::new(),
+                int64_values: (1..=i64::from(row_count)).collect(),
+                float64_values: Vec::new(),
+                string_values: Vec::new(),
+                binary_values: Vec::new(),
+                truncated_bitmap: Vec::new(),
+            }],
+            offset: 0,
+            page_size: 25,
+            has_more: true,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: true,
+            row_count,
+            column_count: 1,
+            schema_generation: 1,
+            effective_sort: None,
+        }
+    }
+
+    #[test]
+    fn mounted_partial_result_after_cancel_installs_rows_and_keeps_honest_notice() {
+        let mut state = two_sql_tabs_with_profiles();
+        let sql = "SELECT 1; SELECT 2;";
+        let context = query::QueryContext {
+            profile_id: "p1".into(),
+            database: "db_a".into(),
+            access_mode: ProfileAccessMode::ReadOnly,
+        };
+        let request = match state.query_model.controller.prepare(
+            &context,
+            sql,
+            0,
+            query::StatementSelection::All,
+            25,
+        ) {
+            query::PrepareQuery::Dispatch(request) => request,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(request.statements.len(), 2);
+        state.query_model.active_token = Some(request.token.clone());
+        state.query_model.last_run_sql = request.sent_sql();
+        state.query_context_key = Some(("p1".into(), "db_a".into()));
+        let host_generation = next_generation(&mut state.query_generation);
+        let generation = request.generation;
+        let tab_id = state.tabs.as_ref().unwrap().active().id.clone();
+        let context_key = state.query_context_key.clone().unwrap();
+        assert!(query_completion_is_current(
+            &state,
+            &context_key,
+            &tab_id,
+            host_generation,
+            generation
+        ));
+
+        let mut runtime = Runtime::new(state, view, (1400.0, 900.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        // The worker saw the stop after statement 1 had already returned a page.
+        runtime.state.query_model.controller.cancel();
+        runtime.state.query_model.active_token = None;
+        let cancel_notice = query::TAB_SWITCH_CANCELLED_MESSAGE.to_owned();
+        runtime.state.query_model.message = cancel_notice.clone();
+        let partial = query::QueryRunResult {
+            page: partial_result_page(3),
+            statements_completed: 1,
+            continuation_guard: None,
+            rerun_notice: Some(query::PARTIAL_RESULT_NOTICE.to_owned()),
+        };
+
+        assert!(!query_completion_is_current(
+            &runtime.state,
+            &context_key,
+            &tab_id,
+            host_generation,
+            generation
+        ));
+        assert!(query_completion_is_current_or_partial(
+            &runtime.state,
+            &context_key,
+            &tab_id,
+            host_generation,
+            generation,
+            &Ok(Some(partial.clone())),
+        ));
+        runtime.state.query_prepared =
+            grid::prepare_page("query:partial", &partial.page, None).ok();
+        query_completed_guarded(&mut runtime.state, generation, Ok(partial));
+        runtime.frame(1.0 / 60.0);
+
+        assert_eq!(runtime.state.query_grid.row_count(), 3);
+        assert_eq!(runtime.state.query_model.result_rows, 3);
+        assert!(!runtime.state.query_model.has_more);
+        assert!(runtime
+            .state
+            .query_model
+            .message
+            .starts_with(&cancel_notice));
+        assert!(runtime
+            .state
+            .query_model
+            .message
+            .contains(query::PARTIAL_RESULT_NOTICE));
+        assert!(runtime.state.query_model.error.is_none());
+
+        // A superseded, non-partial completion for the same cancelled run is
+        // still fenced and cannot replace the retained rows.
+        let stale = query::QueryRunResult {
+            page: partial_result_page(9),
+            statements_completed: 2,
+            continuation_guard: None,
+            rerun_notice: None,
+        };
+        query_completed_guarded(&mut runtime.state, generation, Ok(stale));
+        assert_eq!(runtime.state.query_grid.row_count(), 3);
+    }
+
+    #[test]
+    fn mounted_grid_shape_failure_flags_the_token_before_mapping_to_decode() {
+        use settings::TimestampDisplayMode;
+
+        let mut state = two_sql_tabs_with_profiles();
+        let context = query::QueryContext {
+            profile_id: "p1".into(),
+            database: "db_a".into(),
+            access_mode: ProfileAccessMode::ReadOnly,
+        };
+        let request = match state.query_model.controller.prepare(
+            &context,
+            "SELECT 1",
+            0,
+            query::StatementSelection::All,
+            25,
+        ) {
+            query::PrepareQuery::Dispatch(request) => request,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let mut malformed = partial_result_page(2);
+        malformed.page_size = 1;
+        let (result, prepared) = prepare_dispatched_query_result(
+            &request,
+            query::QueryRunResult {
+                page: malformed,
+                statements_completed: 1,
+                continuation_guard: None,
+                rerun_notice: None,
+            },
+            TimestampDisplayMode::Raw,
+            0,
+        );
+        assert!(matches!(
+            result,
+            Err(my_dbms_ffi::ExplorerError::QueryDecode)
+        ));
+        assert!(prepared.is_none());
+        assert!(
+            request.token.page_shape_failed(),
+            "a displayed-page failure must be marked before the FFI mapping"
+        );
+
+        state.query_model.active_token = Some(request.token.clone());
+        state.query_context_key = Some(("p1".into(), "db_a".into()));
+        next_generation(&mut state.query_generation);
+        let mut runtime = Runtime::new(state, view, (1400.0, 900.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        query_completed_guarded(&mut runtime.state, request.generation, result);
+        assert!(matches!(
+            runtime.state.query_model.controller.state(),
+            query::QueryConsoleState::Failed { message, .. }
+                if message == query::QUERY_PAGE_SHAPE_MESSAGE
+        ));
+        assert!(!runtime
+            .state
+            .query_model
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("could not be decoded"));
     }
 
     #[test]

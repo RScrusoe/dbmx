@@ -51,8 +51,6 @@ pub struct ScratchpadEntry {
     /// Ad-hoc SQL result capture: there is no table to navigate back to, so
     /// the panel must never switch tables for this entry.
     pub sql_result_source: bool,
-    /// Pre-rendered equality clause so `copy_value` can return a borrowed str.
-    pk_clause: Option<String>,
 }
 
 impl ScratchpadEntry {
@@ -96,13 +94,13 @@ impl ScratchpadEntry {
                 primary_key_values,
             },
             sql_result_source: false,
-            pk_clause: None,
         }
     }
 
     /// Captures a SQL result cell. The synthetic table label is display-only:
-    /// `sql_result_source` marks the entry non-navigable, and Copy yields the
-    /// primary-key equality clause needed to find the row in a real table.
+    /// `sql_result_source` keeps navigation in the retained SQL result grid,
+    /// never in a browse table. The ordered key values and the captured cell
+    /// are the stable identity used to find that same row again.
     #[allow(clippy::too_many_arguments)]
     pub fn capture_sql_result(
         table_name: impl Into<String>,
@@ -123,11 +121,26 @@ impl ScratchpadEntry {
             row_values,
         );
         entry.sql_result_source = true;
-        entry.pk_clause = entry.primary_key_clause();
         entry
     }
 
-    /// Copyable primary-key equality clause for a SQL result capture.
+    /// Logical identity of a captured SQL result row. It holds no page index,
+    /// generation or result ordering, so it stays valid across result installs
+    /// as long as the same row is still retained.
+    pub fn sql_result_identity(&self) -> Option<SqlResultRowIdentity> {
+        if !self.sql_result_source || self.provenance.primary_key_values.is_empty() {
+            return None;
+        }
+        Some(SqlResultRowIdentity {
+            profile_id: self.provenance.profile_id.clone(),
+            database_name: self.provenance.database_name.clone(),
+            primary_key_values: self.provenance.primary_key_values.clone(),
+        })
+    }
+
+    /// Copyable primary-key equality clause for a SQL result capture. Kept as
+    /// the locator form hosts can offer alongside genuine row navigation.
+    #[allow(dead_code)]
     pub fn primary_key_clause(&self) -> Option<String> {
         if self.provenance.primary_key_values.is_empty() {
             return None;
@@ -148,19 +161,25 @@ impl ScratchpadEntry {
         )
     }
 
-    /// Raw copy representation; SQL NULL copies exactly `NULL`.
+    /// Raw copy representation; SQL NULL copies exactly `NULL`. A SQL result
+    /// capture copies the captured field, like every other entry. Its primary
+    /// key is navigation identity, not a substitute for the copied value.
     pub fn copy_value(&self) -> &str {
-        if self.sql_result_source {
-            // The panel only holds a `&str`; render the clause eagerly in the
-            // entry itself so its existing Copy button stays honest.
-            return self.pk_clause.as_deref().unwrap_or(&self.value);
-        }
         if self.is_null_value {
             "NULL"
         } else {
             &self.value
         }
     }
+}
+
+/// Stable logical identity of a captured SQL result row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SqlResultRowIdentity {
+    pub profile_id: String,
+    pub database_name: String,
+    /// Ordered, complete primary-key identity captured with the cell.
+    pub primary_key_values: Vec<ScratchpadPrimaryKeyValue>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -249,6 +268,52 @@ pub fn locate_row(
     ScratchpadRowLocation::PrimaryKeyFilters(keys.clone())
 }
 
+/// Find a captured SQL result row in the currently retained result page. No SQL
+/// is re-run and no row ordinal is trusted: the ordered key values plus the
+/// captured cell value must still identify the same row in the same context.
+pub fn locate_sql_result_row(
+    entry: &ScratchpadEntry,
+    current_profile: Option<&str>,
+    current_database: Option<&str>,
+    columns: &[String],
+    rows: &[Vec<Option<String>>],
+) -> Option<usize> {
+    let identity = entry.sql_result_identity()?;
+    if current_profile != Some(identity.profile_id.as_str())
+        || current_database != Some(identity.database_name.as_str())
+    {
+        return None;
+    }
+    let key_indexes: Option<Vec<usize>> = identity
+        .primary_key_values
+        .iter()
+        .map(|key| columns.iter().position(|column| column == &key.column))
+        .collect();
+    let key_indexes = key_indexes?;
+    let captured_column = columns
+        .iter()
+        .position(|column| column == &entry.column_name)?;
+    let captured_value = if entry.is_null_value {
+        "NULL"
+    } else {
+        entry.value.as_str()
+    };
+    rows.iter().position(|row| {
+        key_indexes
+            .iter()
+            .zip(&identity.primary_key_values)
+            .all(|(index, key)| {
+                row.get(*index)
+                    .map(|value| value.as_deref().unwrap_or("NULL"))
+                    == Some(key.value.as_str())
+            })
+            && row
+                .get(captured_column)
+                .map(|value| value.as_deref().unwrap_or("NULL"))
+                == Some(captured_value)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn sql_result_capture_is_marked_and_copies_the_primary_key_clause() {
+    fn sql_result_capture_copies_the_captured_field_and_keeps_a_row_identity() {
         let sql = ScratchpadEntry::capture_sql_result(
             "SQL result",
             "status",
@@ -278,11 +343,29 @@ mod tests {
         );
         assert!(sql.sql_result_source);
         assert!(!entry("paid").sql_result_source);
-        assert_eq!(
-            sql.copy_value(),
-            "`tenant_id` = 't-1' AND `event_id` = '42'"
-        );
+        assert_eq!(sql.copy_value(), "paid", "Copy yields the captured field");
         assert_eq!(entry("paid").copy_value(), "paid");
+        assert_eq!(
+            sql.primary_key_clause().as_deref(),
+            Some("`tenant_id` = 't-1' AND `event_id` = '42'")
+        );
+        assert_eq!(
+            sql.sql_result_identity(),
+            Some(SqlResultRowIdentity {
+                profile_id: "profile-1".into(),
+                database_name: "tenant-a".into(),
+                primary_key_values: vec![
+                    ScratchpadPrimaryKeyValue {
+                        column: "tenant_id".into(),
+                        value: "t-1".into(),
+                    },
+                    ScratchpadPrimaryKeyValue {
+                        column: "event_id".into(),
+                        value: "42".into(),
+                    },
+                ],
+            })
+        );
         let no_key = ScratchpadEntry::capture_sql_result(
             "SQL result",
             "status",
@@ -294,6 +377,8 @@ mod tests {
         );
         assert_eq!(no_key.copy_value(), "paid");
         assert!(no_key.primary_key_clause().is_none());
+        assert!(no_key.sql_result_identity().is_none());
+        assert!(entry("paid").sql_result_identity().is_none());
     }
 
     #[test]
@@ -307,7 +392,61 @@ mod tests {
             &[(0, "we`ird".into())],
             &[Some("O'Brien\\x".into())],
         );
-        assert_eq!(sql.copy_value(), "`we``ird` = 'O''Brien\\\\x'");
+        assert_eq!(sql.copy_value(), "x");
+        assert_eq!(
+            sql.primary_key_clause().as_deref(),
+            Some("`we``ird` = 'O''Brien\\\\x'")
+        );
+    }
+
+    #[test]
+    fn sql_result_locator_reuses_the_captured_row_identity_without_sql() {
+        let sql = ScratchpadEntry::capture_sql_result(
+            "SQL result",
+            "status",
+            Some("paid"),
+            "profile-1",
+            "tenant-a",
+            &[(0, "tenant_id".into()), (1, "event_id".into())],
+            &[Some("t-1".into()), Some("42".into()), Some("paid".into())],
+        );
+        let columns = vec!["tenant_id".into(), "event_id".into(), "status".into()];
+        let rows = vec![
+            vec![Some("t-1".into()), Some("41".into()), Some("paid".into())],
+            vec![Some("t-1".into()), Some("42".into()), Some("paid".into())],
+            vec![Some("t-2".into()), Some("42".into()), Some("paid".into())],
+        ];
+        assert_eq!(
+            locate_sql_result_row(&sql, Some("profile-1"), Some("tenant-a"), &columns, &rows),
+            Some(1)
+        );
+        assert_eq!(
+            locate_sql_result_row(&sql, Some("profile-1"), Some("other-db"), &columns, &rows),
+            None,
+            "the same key in another database is not the captured row"
+        );
+        let changed = rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let mut row = row.clone();
+                if index == 1 {
+                    row[2] = Some("refunded".into());
+                }
+                row
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            locate_sql_result_row(
+                &sql,
+                Some("profile-1"),
+                Some("tenant-a"),
+                &columns,
+                &changed
+            ),
+            None,
+            "the captured cell must still match the located row"
+        );
     }
 
     #[test]

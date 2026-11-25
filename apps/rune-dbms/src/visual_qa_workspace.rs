@@ -570,6 +570,42 @@ fn query_completion_headless_capture_focuses_the_editor() {
 }
 
 #[test]
+fn explain_plan_is_a_bounded_sibling_that_never_overlaps_the_grid() {
+    for size in [(900.0, 620.0), (1280.0, 800.0)] {
+        let mut runtime = rune::Runtime::new(
+            state_query_explain(),
+            crate::view,
+            size,
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let find = |key: &str| {
+            elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key} at {size:?}"))
+                .rect
+        };
+        let grid = find("query-grid");
+        let pane = find("query-plan-pane");
+        let plan = find("explain-plan");
+        assert!(
+            plan[1] >= grid[1] + grid[3] - 1.0,
+            "the plan must sit below the grid, not over it: grid {grid:?}, plan {plan:?}"
+        );
+        assert!(
+            plan[1] + plan[3] <= pane[1] + pane[3] + 1.0,
+            "the plan must stay inside its bounded pane: {plan:?} vs {pane:?}"
+        );
+        assert!(
+            plan[1] + plan[3] <= size.1 + 1.0,
+            "the plan must stay inside the window: {plan:?}"
+        );
+    }
+}
+
+#[test]
 fn visual_qa_workspace_capture() {
     use rune::tooling::{headless, Args};
 
