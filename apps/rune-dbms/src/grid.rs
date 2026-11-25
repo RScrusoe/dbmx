@@ -2480,6 +2480,118 @@ mod tests {
         }
     }
 
+    fn grid_with_text_values(values: &[Option<&str>]) -> GridState {
+        let mut page = text_page(values, &vec![0; values.len()], 0);
+        page.page_size = values.len().max(1) as u32;
+        let mut grid = GridState::default();
+        grid.install_page(prepare_page("profile/db/notes", &page, None).unwrap());
+        grid
+    }
+
+    #[test]
+    fn autofit_sample_rows_covers_small_pages_and_head_tail_samples_large_pages() {
+        assert!(autofit_sample_rows(0).is_empty());
+        assert_eq!(autofit_sample_rows(1), vec![0]);
+        assert_eq!(autofit_sample_rows(25), (0..25).collect::<Vec<_>>());
+        assert_eq!(autofit_sample_rows(50), (0..50).collect::<Vec<_>>());
+        assert_eq!(
+            autofit_sample_rows(51),
+            (0..25).chain(26..51).collect::<Vec<_>>()
+        );
+        let sampled = autofit_sample_rows(10_000);
+        assert_eq!(sampled.len(), AUTOFIT_SAMPLE_ROWS);
+        assert_eq!(&sampled[..25], (0..25).collect::<Vec<_>>().as_slice());
+        assert_eq!(
+            &sampled[25..],
+            (9_975..10_000).collect::<Vec<_>>().as_slice()
+        );
+    }
+
+    #[test]
+    fn autofit_percentile_sorts_in_place_and_handles_empty_and_bounds() {
+        let mut widths = [30.0, 10.0, 50.0, 20.0, 40.0];
+        assert_eq!(autofit_percentile(&mut widths, 90.0), 50.0);
+        assert_eq!(widths, [10.0, 20.0, 30.0, 40.0, 50.0]);
+        assert_eq!(autofit_percentile(&mut widths, 0.0), 10.0);
+        assert_eq!(autofit_percentile(&mut widths, 40.0), 30.0);
+        assert_eq!(autofit_percentile(&mut widths, 100.0), 50.0);
+        assert_eq!(autofit_percentile(&mut [], 90.0), 0.0);
+        assert_eq!(autofit_percentile(&mut [7.5], 90.0), 7.5);
+    }
+
+    #[test]
+    fn autofit_column_width_samples_bounded_rows_and_caps_at_1200() {
+        let font = rune::TextStyle::new(13.0, 400.0);
+        let empty = GridState::default();
+        assert_eq!(autofit_column_width(&empty, 0, font), AUTOFIT_MIN_WIDTH);
+
+        let one = grid_with_text_values(&[Some("a")]);
+        let twenty_five = grid_with_text_values(&vec![Some("a"); 25]);
+        let ten_thousand = grid_with_text_values(&vec![Some("a"); 10_000]);
+        let short_width = autofit_column_width(&one, 0, font);
+        assert_eq!(autofit_column_width(&twenty_five, 0, font), short_width);
+        assert_eq!(autofit_column_width(&ten_thousand, 0, font), short_width);
+        assert!(short_width >= AUTOFIT_MIN_WIDTH);
+        assert!(short_width <= AUTOFIT_HEADER_MAX_WIDTH);
+
+        let long = "W".repeat(400);
+        let long_grid = grid_with_text_values(&vec![Some(long.as_str()); 2]);
+        let long_width = autofit_column_width(&long_grid, 0, font);
+        assert!(long_width > short_width);
+        let capped_font = rune::TextStyle::new(80.0, 400.0);
+        assert_eq!(
+            autofit_column_width(&long_grid, 0, capped_font),
+            AUTOFIT_MAX_WIDTH
+        );
+    }
+
+    #[test]
+    fn autofit_column_width_90th_percentile_excludes_the_top_ten_percent() {
+        let font = rune::TextStyle::new(13.0, 400.0);
+        let short_width =
+            autofit_column_width(&grid_with_text_values(&vec![Some("a"); 20]), 0, font);
+        let long = "W".repeat(400);
+        let long_width = autofit_column_width(
+            &grid_with_text_values(&vec![Some(long.as_str()); 20]),
+            0,
+            font,
+        );
+        assert!(long_width > short_width);
+
+        let mut one_long = vec![Some("a"); 20];
+        one_long[19] = Some(long.as_str());
+        assert_eq!(
+            autofit_column_width(&grid_with_text_values(&one_long), 0, font),
+            short_width
+        );
+
+        let mut two_long = vec![Some("a"); 20];
+        two_long[18] = Some(long.as_str());
+        two_long[19] = Some(long.as_str());
+        assert_eq!(
+            autofit_column_width(&grid_with_text_values(&two_long), 0, font),
+            long_width
+        );
+
+        let mut three_long = vec![Some("a"); 20];
+        for slot in three_long.iter_mut().skip(17) {
+            *slot = Some(long.as_str());
+        }
+        assert_eq!(
+            autofit_column_width(&grid_with_text_values(&three_long), 0, font),
+            long_width
+        );
+
+        let mut tail_long = vec![Some("a"); 10_000];
+        for slot in tail_long.iter_mut().skip(9_995) {
+            *slot = Some(long.as_str());
+        }
+        assert_eq!(
+            autofit_column_width(&grid_with_text_values(&tail_long), 0, font),
+            long_width
+        );
+    }
+
     #[test]
     fn local_sort_source_decodes_bytes_and_rejects_malformed_hex() {
         let source = LocalSortSource {

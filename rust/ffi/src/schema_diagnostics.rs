@@ -195,4 +195,101 @@ mod tests {
             .as_deref()
             .is_some_and(|sql| sql.starts_with("ALTER TABLE")));
     }
+
+    fn d1_engine() -> (tempfile::TempDir, std::sync::Arc<ExplorerEngine>, String) {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let profile = engine
+            .save_profile(crate::ConnectionProfileInput {
+                id: "scan-d1".to_owned(),
+                name: "scan".to_owned(),
+                host: String::new(),
+                port: 0,
+                username: String::new(),
+                password: String::new(),
+                replace_saved_password: true,
+                access_mode: crate::ProfileAccessMode::ReadOnly,
+                tls_mode: crate::ProfileTlsMode::Disabled,
+                default_database: Some("shop1".to_owned()),
+                folder: None,
+                engine: crate::ProfileEngine::D1,
+                d1_account_id: None,
+            })
+            .expect("D1 profile saves");
+        (directory, engine, profile.id)
+    }
+
+    #[test]
+    fn d1_schema_scans_report_a_stable_unsupported_error() {
+        let (_directory, engine, profile_id) = d1_engine();
+        let cancelled = AtomicBool::new(true);
+
+        assert!(matches!(
+            engine.scan_schema(&profile_id, "shop1"),
+            Err(ExplorerError::Explorer)
+        ));
+        assert!(matches!(
+            engine.scan_schema_with_cancel(&profile_id, "shop1", &cancelled),
+            Err(ExplorerError::Explorer)
+        ));
+        assert!(matches!(
+            engine.scan_schema("missing", "shop1"),
+            Err(ExplorerError::ProfileNotFound)
+        ));
+    }
+
+    #[test]
+    fn cancelled_scan_partial_record_keeps_findings_and_severity() {
+        use my_dbms_connectors::schema_diagnostics::SchemaFinding;
+
+        let scan = my_dbms_connectors::schema_diagnostics::SchemaScan {
+            findings: vec![
+                SchemaFinding {
+                    check_id: "missing_primary_key",
+                    severity: ConnectorSeverity::Warning,
+                    object_name: "shops".to_owned(),
+                    explanation: "No primary key".to_owned(),
+                    suggested_sql: Some("ALTER TABLE `shops` ADD PRIMARY KEY (`id`)".to_owned()),
+                },
+                SchemaFinding {
+                    check_id: "collation_mismatch",
+                    severity: ConnectorSeverity::Notice,
+                    object_name: "shops.name".to_owned(),
+                    explanation: "Different collation".to_owned(),
+                    suggested_sql: None,
+                },
+            ],
+            tables_examined: 3,
+            rows_examined: 9,
+            truncated: false,
+            cancelled: true,
+        };
+
+        let record = scan_record(scan);
+
+        assert!(record.truncated, "cancellation surfaces as a partial scan");
+        assert_eq!(record.tables_examined, 3);
+        assert_eq!(record.rows_examined, 9);
+        assert_eq!(record.findings.len(), 2);
+        assert_eq!(
+            record.findings[0],
+            SchemaFindingRecord {
+                check_id: "missing_primary_key".to_owned(),
+                severity: SchemaFindingSeverity::Warning,
+                object_name: "shops".to_owned(),
+                explanation: "No primary key".to_owned(),
+                suggested_sql: Some("ALTER TABLE `shops` ADD PRIMARY KEY (`id`)".to_owned()),
+            }
+        );
+        assert_eq!(record.findings[1].severity, SchemaFindingSeverity::Notice);
+        assert_eq!(record.findings[1].check_id, "collation_mismatch");
+        assert_eq!(record.findings[1].suggested_sql, None);
+    }
 }

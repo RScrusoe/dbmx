@@ -114,6 +114,55 @@ fn loading_page() -> State {
     s
 }
 
+pub(crate) fn inspector_state_for_snapshot() -> State {
+    inspector()
+}
+
+#[test]
+fn visual_qa_snapshot_browse_table() {
+    crate::visual_qa_workspace::assert_element_tree_snapshot(
+        "browse-table-snapshot",
+        &crate::visual_qa_workspace::mount_snapshot_runtime(table()),
+    );
+}
+
+#[test]
+fn visual_qa_snapshot_browse_inspector() {
+    crate::visual_qa_workspace::assert_element_tree_snapshot(
+        "browse-inspector-snapshot",
+        &crate::visual_qa_workspace::mount_snapshot_runtime(inspector()),
+    );
+}
+
+#[test]
+fn visual_qa_tree_row_inspector_stays_inside_the_window() {
+    let runtime =
+        crate::visual_qa_workspace::mount_snapshot_runtime(inspector_state_for_snapshot());
+    let (width, height) = crate::visual_qa_workspace::SNAPSHOT_SIZE;
+    let inspector = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("row-inspector"))
+        .expect("row inspector");
+    let rect = inspector.rect;
+    assert!(
+        rect[0] >= 0.0,
+        "inspector starts left of the window: {rect:?}"
+    );
+    assert!(
+        rect[1] >= 0.0,
+        "inspector starts above the window: {rect:?}"
+    );
+    assert!(
+        rect[0] + rect[2] <= width + 1.0,
+        "inspector overflows the right edge: {rect:?}"
+    );
+    assert!(
+        rect[1] + rect[3] <= height + 1.0,
+        "inspector overflows the bottom edge: {rect:?}"
+    );
+}
+
 #[test]
 fn fourth_filter_and_remove_are_reachable_by_wheel_in_full_window() {
     for size in [(900.0, 620.0), (1280.0, 800.0)] {

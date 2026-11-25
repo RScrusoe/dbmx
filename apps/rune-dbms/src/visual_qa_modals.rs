@@ -105,6 +105,22 @@ fn state_cell_editor_find_last_match() -> State {
     state
 }
 
+#[test]
+fn visual_qa_snapshot_cell_editor_default() {
+    crate::visual_qa_workspace::assert_element_tree_snapshot(
+        "cell-editor-default-snapshot",
+        &crate::visual_qa_workspace::mount_snapshot_runtime(state_cell_editor_default_json()),
+    );
+}
+
+#[test]
+fn visual_qa_snapshot_cell_editor_find_active() {
+    crate::visual_qa_workspace::assert_element_tree_snapshot(
+        "cell-editor-find-active-snapshot",
+        &crate::visual_qa_workspace::mount_snapshot_runtime(state_cell_editor_find()),
+    );
+}
+
 const SELECTION_CONTRAST_QUERY: &str = "selected-text";
 
 fn state_text_input_selection_contrast() -> State {

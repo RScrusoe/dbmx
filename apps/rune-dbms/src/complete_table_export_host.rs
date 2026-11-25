@@ -1258,4 +1258,97 @@ mod tests {
         );
         std::fs::remove_file(destination).unwrap();
     }
+
+    #[test]
+    fn redacted_error_maps_every_variant_to_a_fixed_safe_message() {
+        let cases = [
+            (CompleteTableExportError::Cancelled, "Export cancelled."),
+            (
+                CompleteTableExportError::ReadFailed,
+                "The table could not be read. Check the connection and try again.",
+            ),
+            (
+                CompleteTableExportError::WriteFailed,
+                "The export file could not be written. Choose another location and try again.",
+            ),
+            (
+                CompleteTableExportError::TruncatedValue,
+                "The database returned an incomplete value; no file was saved.",
+            ),
+            (
+                CompleteTableExportError::InconsistentColumns,
+                "The table changed during export; no file was saved.",
+            ),
+            (
+                CompleteTableExportError::InvalidPage,
+                "The table could not be exported. Try again.",
+            ),
+            (
+                CompleteTableExportError::EmptyPageWithMoreRows,
+                "The table could not be exported. Try again.",
+            ),
+            (
+                CompleteTableExportError::Serialization,
+                "The table could not be exported. Try again.",
+            ),
+        ];
+        for (error, expected) in cases {
+            let message = redacted_error(&error);
+            assert_eq!(message, expected, "variant {error:?}");
+            assert!(!message.contains('/'), "path leaked: {message}");
+            assert!(!message.contains('\\'), "path leaked: {message}");
+            assert!(
+                !message.contains("os error"),
+                "OS message leaked: {message}"
+            );
+            assert!(
+                !message.contains("No such file"),
+                "OS message leaked: {message}"
+            );
+            assert!(!message.contains("orders"), "context leaked: {message}");
+            assert!(!message.contains("tenant"), "context leaked: {message}");
+            assert!(!message.contains(".csv"), "destination leaked: {message}");
+        }
+    }
+
+    #[test]
+    fn destination_filename_uses_the_selected_basename_and_format_suffix() {
+        for (format, extension) in [
+            (Format::Csv, "csv"),
+            (Format::Json, "json"),
+            (Format::JsonLines, "jsonl"),
+            (Format::Sql, "sql"),
+        ] {
+            let mut state = HostState::default();
+            state.set_context(Some(context(None)));
+            state.set_format(format);
+            let token = state.request().unwrap();
+            let path = PathBuf::from(format!("/private/tmp/orders.{extension}"));
+            assert!(state.destination_selected(token, path).is_some());
+            assert_eq!(
+                destination_filename(&state),
+                Some(format!("orders.{extension}").as_str())
+            );
+        }
+
+        let mut root = HostState::default();
+        root.set_context(Some(context(None)));
+        let token = root.request().unwrap();
+        assert!(root
+            .destination_selected(token, PathBuf::from("/"))
+            .is_some());
+        assert_eq!(destination_filename(&root), None);
+
+        use std::os::unix::ffi::OsStringExt;
+        let mut non_utf8 = HostState::default();
+        non_utf8.set_context(Some(context(None)));
+        let token = non_utf8.request().unwrap();
+        let path = PathBuf::from(std::ffi::OsString::from_vec(vec![
+            b'/', b't', b'm', b'p', b'/', 0xff,
+        ]));
+        assert!(non_utf8.destination_selected(token, path).is_some());
+        assert_eq!(destination_filename(&non_utf8), None);
+
+        assert_eq!(destination_filename(&HostState::default()), None);
+    }
 }

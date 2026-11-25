@@ -200,4 +200,177 @@ mod tests {
             &changed_schema,
         ));
     }
+
+    #[test]
+    fn column_modes_merge_overrides_with_globals_across_stale_identities_and_resets() {
+        let mixed = vec![
+            TableColumnRecord {
+                name: "created_at".into(),
+                data_type: "datetime".into(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+            TableColumnRecord {
+                name: "updated_at".into(),
+                data_type: "TIMESTAMP(6)".into(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+            TableColumnRecord {
+                name: "event_date".into(),
+                data_type: "date".into(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+            TableColumnRecord {
+                name: "elapsed".into(),
+                data_type: "time".into(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+            TableColumnRecord {
+                name: "label".into(),
+                data_type: "varchar".into(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ];
+        let current = identity("events");
+        let mut overrides = Overrides::new();
+
+        assert_eq!(
+            column_modes(
+                &mixed,
+                Some(&current),
+                &overrides,
+                TimestampDisplayMode::Utc
+            ),
+            vec![
+                TimestampDisplayMode::Utc,
+                TimestampDisplayMode::Utc,
+                TimestampDisplayMode::Utc,
+                TimestampDisplayMode::Raw,
+                TimestampDisplayMode::Raw,
+            ]
+        );
+
+        set(
+            &mut overrides,
+            &current,
+            "updated_at",
+            Some(TimestampDisplayMode::Local),
+        );
+        let merged = vec![
+            TimestampDisplayMode::Utc,
+            TimestampDisplayMode::Local,
+            TimestampDisplayMode::Utc,
+            TimestampDisplayMode::Raw,
+            TimestampDisplayMode::Raw,
+        ];
+        assert_eq!(
+            column_modes(
+                &mixed,
+                Some(&current),
+                &overrides,
+                TimestampDisplayMode::Utc
+            ),
+            merged
+        );
+
+        let stale_table = identity("users");
+        let stale_profile = TableIdentity {
+            profile_id: "profile-b".into(),
+            ..identity("events")
+        };
+        let stale_database = TableIdentity {
+            database: "tenant-b".into(),
+            ..identity("events")
+        };
+        for stale in [&stale_table, &stale_profile, &stale_database] {
+            assert_eq!(
+                column_modes(&mixed, Some(stale), &overrides, TimestampDisplayMode::Utc)[1],
+                TimestampDisplayMode::Utc
+            );
+        }
+        assert_eq!(
+            column_modes(&mixed, None, &overrides, TimestampDisplayMode::Utc)[1],
+            TimestampDisplayMode::Utc
+        );
+
+        let captured = mixed.clone();
+        let mut changed_schema = mixed.clone();
+        changed_schema[0].data_type = "varchar".into();
+        let stale_projections = [
+            !browse_projection_is_current(Some("tab-a"), Some("tab-b"), 7, 7, &mixed, &captured),
+            !browse_projection_is_current(Some("tab-a"), Some("tab-a"), 7, 8, &mixed, &captured),
+            !browse_projection_is_current(
+                Some("tab-a"),
+                Some("tab-a"),
+                7,
+                7,
+                &mixed,
+                &changed_schema,
+            ),
+        ];
+        assert_eq!(stale_projections, [true, true, true]);
+        assert_eq!(
+            column_modes(
+                &mixed,
+                Some(&current),
+                &overrides,
+                TimestampDisplayMode::Utc
+            ),
+            merged
+        );
+
+        set(&mut overrides, &current, "updated_at", None);
+        assert_eq!(
+            column_modes(
+                &mixed,
+                Some(&current),
+                &overrides,
+                TimestampDisplayMode::Relative
+            ),
+            vec![
+                TimestampDisplayMode::Relative,
+                TimestampDisplayMode::Relative,
+                TimestampDisplayMode::Relative,
+                TimestampDisplayMode::Raw,
+                TimestampDisplayMode::Raw,
+            ]
+        );
+
+        set(
+            &mut overrides,
+            &current,
+            "updated_at",
+            Some(TimestampDisplayMode::Raw),
+        );
+        set(
+            &mut overrides,
+            &current,
+            "label",
+            Some(TimestampDisplayMode::Utc),
+        );
+        assert_eq!(
+            column_modes(
+                &mixed,
+                Some(&current),
+                &overrides,
+                TimestampDisplayMode::Relative
+            ),
+            vec![
+                TimestampDisplayMode::Relative,
+                TimestampDisplayMode::Raw,
+                TimestampDisplayMode::Relative,
+                TimestampDisplayMode::Raw,
+                TimestampDisplayMode::Raw,
+            ]
+        );
+    }
 }

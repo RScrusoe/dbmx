@@ -26,6 +26,14 @@ fn state_connections_landing() -> State {
     connections::fixture_state()
 }
 
+#[test]
+fn visual_qa_snapshot_connections_landing() {
+    crate::visual_qa_workspace::assert_element_tree_snapshot(
+        "connections-landing-snapshot",
+        &crate::visual_qa_workspace::mount_snapshot_runtime(state_connections_landing()),
+    );
+}
+
 fn state_landing_zero_profiles() -> State {
     let mut state = State::default();
     state.quick_connects_loaded = true;

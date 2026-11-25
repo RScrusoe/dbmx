@@ -1,6 +1,137 @@
 use super::*;
 use std::path::Path;
 
+/// Window used for structural snapshots. One fixed size keeps goldens small and
+/// makes a key or layout regression visible without pixel-level noise.
+pub(crate) const SNAPSHOT_SIZE: (f32, f32) = (1280.0, 800.0);
+
+pub(crate) fn mount_snapshot_runtime(state: State) -> rune::Runtime<State> {
+    let mut runtime =
+        rune::Runtime::new(state, crate::view, SNAPSHOT_SIZE, rune::Env::new(true, 1.0));
+    runtime.frame(0.0);
+    runtime
+}
+
+fn escape_snapshot_field(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+/// Filter rows use a process-wide generated id. Their key shape is stable, so
+/// snapshot the shape and not the number.
+fn normalize_volatile_key(key: &str) -> String {
+    const PREFIXES: [&str; 7] = [
+        "filter-row-scroll-",
+        "filter-row-",
+        "filter-enabled-",
+        "filter-column-",
+        "filter-operator-",
+        "filter-value-",
+        "filter-remove-",
+    ];
+    for prefix in PREFIXES {
+        let Some(rest) = key.strip_prefix(prefix) else {
+            continue;
+        };
+        let digits_end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if digits_end > 0 && (digits_end == rest.len() || rest.as_bytes()[digits_end] == b'-') {
+            return format!("{prefix}#{}", &rest[digits_end..]);
+        }
+    }
+    key.to_owned()
+}
+
+fn serialize_element_tree(runtime: &rune::Runtime<State>) -> String {
+    let mut lines = runtime
+        .elements()
+        .into_iter()
+        .map(|element| {
+            let key = escape_snapshot_field(&normalize_volatile_key(
+                element.key.as_deref().unwrap_or(""),
+            ));
+            let label = escape_snapshot_field(element.label.as_deref().unwrap_or(""));
+            let visible = element.visible[2] > 0.0 && element.visible[3] > 0.0;
+            let line = format!(
+                "{key}|{}|{label}|{visible}|{}",
+                element.role, element.focused
+            );
+            (key, element.path, line)
+        })
+        .collect::<Vec<_>>();
+    lines.sort();
+    let mut text = lines
+        .into_iter()
+        .map(|(_, _, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    text.push('\n');
+    text
+}
+
+fn tree_diff(expected: &str, actual: &str) -> String {
+    let expected_lines: Vec<&str> = expected.lines().collect();
+    let actual_lines: Vec<&str> = actual.lines().collect();
+    let (mut i, mut j) = (0, 0);
+    let mut diff = Vec::new();
+    while i < expected_lines.len() || j < actual_lines.len() {
+        if expected_lines.get(i) == actual_lines.get(j)
+            && i < expected_lines.len()
+            && j < actual_lines.len()
+        {
+            i += 1;
+            j += 1;
+        } else if let Some(offset) = actual_lines[j..]
+            .iter()
+            .position(|line| Some(*line) == expected_lines.get(i).copied())
+        {
+            for line in &actual_lines[j..j + offset] {
+                diff.push(format!("+{line}"));
+            }
+            j += offset;
+        } else if i < expected_lines.len() {
+            diff.push(format!("-{}", expected_lines[i]));
+            i += 1;
+        } else {
+            diff.push(format!("+{}", actual_lines[j]));
+            j += 1;
+        }
+    }
+    let total = diff.len();
+    diff.truncate(80);
+    if total > diff.len() {
+        diff.push(format!("... {} more changed lines", total - diff.len()));
+    }
+    diff.join("\n")
+}
+
+/// Compares the mounted element tree against a committed golden. Rects, opacity
+/// and animation-only fields are deliberately excluded: a key, role, label or
+/// visibility change is the regression this catches.
+pub(crate) fn assert_element_tree_snapshot(name: &str, runtime: &rune::Runtime<State>) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("visual-qa/flow-review")
+        .join(format!("{name}.tree.snapshot.txt"));
+    let actual = serialize_element_tree(runtime);
+    if std::env::var_os("MYDBMS_REBASELINE_TREE").is_some() {
+        std::fs::write(&path, &actual)
+            .unwrap_or_else(|err| panic!("could not re-baseline {}: {err}", path.display()));
+        return;
+    }
+    let expected = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+        panic!("missing golden {} ({err}); re-baseline with MYDBMS_REBASELINE_TREE=1 cargo test --manifest-path apps/rune-dbms/Cargo.toml visual_qa_snapshot", path.display())
+    });
+    assert!(
+        expected == actual,
+        "element tree drift in {name} (expected `-`, actual `+`):\n{}\n\nReview the diff, then re-baseline with MYDBMS_REBASELINE_TREE=1 cargo test --manifest-path apps/rune-dbms/Cargo.toml visual_qa_snapshot",
+        tree_diff(&expected, &actual)
+    );
+}
+
 fn state_query_idle() -> State {
     let mut state = State::default();
     crate::fixture_grid_scene(&mut state);
@@ -408,6 +539,96 @@ fn state_database_chooser_search_results() -> State {
     state.database_search = TextEdit::new("tenant_0");
     state.database_chooser_highlight = Some("tenant_03".into());
     state
+}
+
+#[test]
+fn visual_qa_snapshot_query_idle() {
+    assert_element_tree_snapshot(
+        "query-idle-snapshot",
+        &mount_snapshot_runtime(state_query_idle()),
+    );
+}
+
+#[test]
+fn visual_qa_snapshot_query_results() {
+    assert_element_tree_snapshot(
+        "query-results-snapshot",
+        &mount_snapshot_runtime(state_query_results()),
+    );
+}
+
+#[test]
+fn visual_qa_snapshot_command_palette() {
+    assert_element_tree_snapshot(
+        "command-palette-snapshot",
+        &mount_snapshot_runtime(state_command_palette()),
+    );
+}
+
+#[test]
+fn visual_qa_tree_query_toolbar_has_exactly_its_keyed_controls() {
+    let runtime = mount_snapshot_runtime(state_query_idle());
+    let elements = runtime.elements();
+    let toolbar_path = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("query-toolbar"))
+        .expect("query toolbar")
+        .path
+        .clone();
+    let prefix = format!("{toolbar_path}/");
+    let mut controls = elements
+        .iter()
+        .filter(|element| {
+            let Some(key) = element.key.as_deref() else {
+                return false;
+            };
+            key != "query-toolbar"
+                && element.path.starts_with(&prefix)
+                // Unkeyed flex rows sit between the toolbar and its controls;
+                // any keyed element in between would make this a nested control.
+                && !elements.iter().any(|other| {
+                    other.key.is_some()
+                        && other.path.starts_with(&prefix)
+                        && element.path.starts_with(&format!("{}/", other.path))
+                })
+        })
+        .map(|element| element.key.as_deref().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    controls.sort();
+    assert_eq!(
+        controls,
+        vec![
+            "query-explain",
+            "query-explain-analyze",
+            "query-format",
+            "query-plan-toggle",
+            "query-run-all",
+            "query-run-current",
+            "query-run-selection",
+            "query-stop",
+        ]
+    );
+}
+
+#[test]
+fn visual_qa_tree_command_palette_result_keys_are_unique() {
+    let runtime = mount_snapshot_runtime(state_command_palette());
+    let mut keys = runtime
+        .elements()
+        .iter()
+        .filter_map(|element| {
+            element
+                .key
+                .as_deref()
+                .filter(|key| key.starts_with("command-palette-result:"))
+        })
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert!(!keys.is_empty(), "command palette must mount result rows");
+    let count = keys.len();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), count, "duplicate command palette result key");
 }
 
 #[test]

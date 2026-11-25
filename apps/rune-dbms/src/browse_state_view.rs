@@ -344,4 +344,99 @@ mod tests {
             "created_at  between  2026-01-01 … 2026-12-31"
         );
     }
+
+    use rune::{Cx, Env, Runtime};
+
+    #[derive(Default)]
+    struct Host {
+        state: State,
+    }
+
+    fn runtime_view(host: &Host, cx: &mut Cx<Host>) -> El {
+        let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+        view(&host.state, &kit)
+    }
+
+    fn scene(elapsed_secs: u64, error: Option<&str>) -> Host {
+        let mut state = State::default();
+        state.loading = error.is_none();
+        state.error = error.map(str::to_owned);
+        state.table = Some("events".into());
+        state.table_load_elapsed_secs = elapsed_secs;
+        state.browse.filters = vec![TableFilterInput {
+            column: "tenant_id".into(),
+            operator: TableFilterOperator::Equal,
+            value: Some("42".into()),
+            second_value: None,
+        }];
+        state.browse.sort = Some(my_dbms_ffi::TableSortInput {
+            column: "created_at".into(),
+            direction: my_dbms_ffi::TableSortDirection::Descending,
+        });
+        Host { state }
+    }
+
+    #[test]
+    fn applied_filters_strip_appears_only_for_a_slow_loading_state() {
+        for (elapsed_secs, expected_label) in [
+            (SLOW_LOAD_ESCAPE_SECS - 1, None),
+            (SLOW_LOAD_ESCAPE_SECS, Some("Filters applied to this load")),
+        ] {
+            let mut runtime = Runtime::new(
+                scene(elapsed_secs, None),
+                runtime_view,
+                (900.0, 620.0),
+                Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+            let label = elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some("browse-page-filters-label"));
+            match expected_label {
+                None => assert!(
+                    label.is_none(),
+                    "a normal loading state must not show the applied-filters strip"
+                ),
+                Some(expected) => {
+                    assert_eq!(
+                        label.and_then(|element| element.text.as_deref()),
+                        Some(expected)
+                    );
+                    assert!(elements.iter().any(|element| {
+                        element.key.as_deref() == Some("browse-page-filter-tenant_id")
+                    }));
+                    assert!(elements
+                        .iter()
+                        .any(|element| element.key.as_deref() == Some("browse-page-sort")));
+                    assert!(elements
+                        .iter()
+                        .any(|element| element.key.as_deref() == Some("load-without-filters")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_state_uses_the_plain_filters_label_and_not_the_slow_escape() {
+        let mut runtime = Runtime::new(
+            scene(0, Some("connection refused")),
+            runtime_view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let label = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("browse-page-filters-label"))
+            .expect("failed loads still disclose their filters");
+        assert_eq!(label.text.as_deref(), Some("Filters applied"));
+        assert!(!elements
+            .iter()
+            .any(|element| element.key.as_deref() == Some("load-without-filters")));
+        assert!(elements
+            .iter()
+            .any(|element| element.key.as_deref() == Some("browse-page-retry-without-filters")));
+    }
 }

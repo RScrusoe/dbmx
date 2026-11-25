@@ -123,4 +123,103 @@ mod tests {
         assert!(catalog.truncated);
         assert!(!catalog.unsupported);
     }
+
+    fn d1_engine() -> (
+        tempfile::TempDir,
+        std::sync::Arc<crate::ExplorerEngine>,
+        String,
+    ) {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = crate::ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let profile = engine
+            .save_profile(crate::ConnectionProfileInput {
+                id: "object-d1".to_owned(),
+                name: "objects".to_owned(),
+                host: String::new(),
+                port: 0,
+                username: String::new(),
+                password: String::new(),
+                replace_saved_password: true,
+                access_mode: crate::ProfileAccessMode::ReadOnly,
+                tls_mode: crate::ProfileTlsMode::Disabled,
+                default_database: Some("shop1".to_owned()),
+                folder: None,
+                engine: crate::ProfileEngine::D1,
+                d1_account_id: None,
+            })
+            .expect("D1 profile saves");
+        (directory, engine, profile.id)
+    }
+
+    #[test]
+    fn d1_object_catalog_is_empty_and_flagged_unsupported() {
+        let (_directory, engine, profile_id) = d1_engine();
+
+        let catalog = engine
+            .object_catalog(&profile_id, "shop1")
+            .expect("D1 is reported as unsupported, not failed");
+
+        assert!(catalog.objects.is_empty());
+        assert!(catalog.unsupported);
+        assert_eq!(catalog.rows_examined, 0);
+        assert!(!catalog.truncated);
+        assert!(!catalog.cancelled);
+        assert!(matches!(
+            engine.object_catalog("missing", "shop1"),
+            Err(ExplorerError::ProfileNotFound)
+        ));
+    }
+
+    #[test]
+    fn in_memory_object_catalog_preserves_order_and_bounded_metadata() {
+        use my_dbms_connectors::object_search::MAX_OBJECT_NAME_CHARS;
+
+        let long_name = "x".repeat(MAX_OBJECT_NAME_CHARS + 20);
+        let rows = vec![
+            ObjectMetadataRow {
+                kind: Some("VIEW".into()),
+                schema: Some("tenant".into()),
+                name: Some("v_active".into()),
+                owner_table: None,
+            },
+            ObjectMetadataRow {
+                kind: Some("TRIGGER".into()),
+                schema: Some("tenant".into()),
+                name: Some(long_name),
+                owner_table: Some("events".into()),
+            },
+            ObjectMetadataRow::default(),
+        ];
+
+        let catalog = object_catalog_from_rows(&rows);
+
+        assert_eq!(catalog.objects.len(), 2);
+        assert_eq!(catalog.rows_examined, 3);
+        assert!(!catalog.truncated);
+        assert!(!catalog.cancelled);
+        assert!(!catalog.unsupported);
+        assert_eq!(
+            catalog.objects[0],
+            ObjectRecord {
+                kind: "VIEW".to_owned(),
+                schema: "tenant".to_owned(),
+                name: "v_active".to_owned(),
+                owner_table: None,
+                qualified_name: "`tenant`.`v_active`".to_owned(),
+            }
+        );
+        let trigger = &catalog.objects[1];
+        assert_eq!(trigger.kind, "TRIGGER");
+        assert_eq!(trigger.owner_table.as_deref(), Some("events"));
+        assert_eq!(trigger.name.chars().count(), MAX_OBJECT_NAME_CHARS);
+        assert!(trigger.name.ends_with("… [truncated]"));
+        assert!(trigger.qualified_name.contains("… [truncated]"));
+    }
 }

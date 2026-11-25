@@ -18,3 +18,29 @@ pub(crate) async fn fetch_foreign_keys(
         ProfileExplorer::D1(_) => Ok(Vec::new()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use my_dbms_connectors::d1::D1Explorer;
+
+    #[test]
+    fn d1_foreign_key_catalog_is_empty_without_running_wrangler() {
+        let explorer = ProfileExplorer::D1(D1Explorer::new(
+            "/nonexistent/wrangler-for-tests",
+            "shop1",
+            None,
+        ));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("test runtime");
+
+        let keys = runtime
+            .block_on(fetch_foreign_keys(&explorer, "shop1", "shops"))
+            .expect("absent FK metadata is not an error");
+
+        assert!(keys.is_empty());
+    }
+}

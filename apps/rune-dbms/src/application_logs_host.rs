@@ -719,6 +719,68 @@ mod tests {
     }
 
     #[test]
+    fn every_create_error_variant_is_redacted_without_a_path_or_raw_os_message() {
+        use application_logs::ApplicationLogError as Error;
+        for (error, expected) in [
+            (Error::CommandFailed(17), "macOS could not read the application log (status 17)."),
+            (Error::Io, SNAPSHOT_FAILED),
+            (Error::UnableToOpen, SNAPSHOT_FAILED),
+            (Error::UnsupportedPlatform, SNAPSHOT_FAILED),
+        ] {
+            let redacted = redact_create_error(error.clone());
+            assert_eq!(redacted, expected, "unexpected redaction for {error:?}");
+            assert!(!redacted.contains('/'), "path leaked for {error:?}: {redacted}");
+            for raw in [
+                "Permission denied",
+                "No such file",
+                "Operation not permitted",
+                "errno",
+                "os error",
+            ] {
+                assert!(
+                    !redacted.contains(raw),
+                    "raw OS text leaked for {error:?}: {redacted}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn create_failure_through_the_worker_boundary_never_returns_the_chosen_app_path() {
+        use application_logs::ApplicationLogError as Error;
+        for error in [
+            Error::CommandFailed(-9),
+            Error::Io,
+            Error::UnableToOpen,
+            Error::UnsupportedPlatform,
+        ] {
+            let fake = Arc::new(FakeService::default());
+            fake.create_result.lock().unwrap().replace(Err(error.clone()));
+            let message = run_effect(
+                fake.as_ref(),
+                Effect::CreateAndOpen {
+                    application: Some(PathBuf::from("/Applications/Editor.app")),
+                },
+            )
+            .expect_err("a failed create must surface a redacted message");
+            assert!(!message.contains('/'), "path leaked for {error:?}: {message}");
+            assert!(!message.contains("Editor.app"), "{message}");
+            assert!(!message.contains("Permission denied"), "{message}");
+        }
+        let fake = Arc::new(FakeService::default());
+        fake.create_result
+            .lock()
+            .unwrap()
+            .replace(Err(Error::CommandFailed(17)));
+        let message = run_effect(fake.as_ref(), Effect::CreateAndOpen { application: None })
+            .expect_err("a failed create must surface a redacted message");
+        assert_eq!(
+            message,
+            "macOS could not read the application log (status 17)."
+        );
+    }
+
+    #[test]
     fn headless_rune_png_and_tree_render_at_both_diagnostics_sizes() {
         let temp = std::env::temp_dir().join(format!("mydbms-log-ui-{}", std::process::id()));
         std::fs::create_dir_all(&temp).unwrap();

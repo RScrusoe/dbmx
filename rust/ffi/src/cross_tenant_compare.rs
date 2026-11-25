@@ -152,6 +152,7 @@ impl ExplorerEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use my_dbms_connectors::cross_tenant_compare::collect_bounded_pages;
 
     #[test]
     fn cancellation_is_shared_and_sticky() {
@@ -170,5 +171,126 @@ mod tests {
         assert!(!sql.contains("INSERT"));
         assert!(!sql.contains("UPDATE"));
         assert!(COMPARE_STRUCTURE_SQL.starts_with("SELECT "));
+    }
+
+    fn d1_engine() -> (tempfile::TempDir, Arc<ExplorerEngine>, String) {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let profile = engine
+            .save_profile(crate::ConnectionProfileInput {
+                id: "compare-d1".to_owned(),
+                name: "compare".to_owned(),
+                host: String::new(),
+                port: 0,
+                username: String::new(),
+                password: String::new(),
+                replace_saved_password: true,
+                access_mode: crate::ProfileAccessMode::ReadOnly,
+                tls_mode: crate::ProfileTlsMode::Disabled,
+                default_database: Some("shop1".to_owned()),
+                folder: None,
+                engine: crate::ProfileEngine::D1,
+                d1_account_id: None,
+            })
+            .expect("D1 profile saves");
+        (directory, engine, profile.id)
+    }
+
+    #[test]
+    fn cancelled_page_collection_short_circuits_before_any_fetch() {
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::clone(&fetches);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("test runtime");
+
+        let collection = runtime.block_on(collect_bounded_pages::<u32, _, _>(
+            MAX_COMPARE_PAGES,
+            MAX_COMPARE_ROWS_PER_SIDE,
+            &cancelled,
+            |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                async { Ok((vec![1_u32], true)) }
+            },
+        ));
+
+        let collection = collection.expect("cancellation is a bounded result, not an error");
+        assert!(collection.cancelled);
+        assert!(collection.items.is_empty());
+        assert_eq!(fetches.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn d1_comparison_dispatch_maps_unsupported_and_unknown_profile_stably() {
+        let (_directory, engine, profile_id) = d1_engine();
+        let cancellation = CompareCancellation::new();
+        cancellation.cancel();
+        assert!(cancellation.is_cancelled());
+
+        assert!(matches!(
+            engine.compare_structure(&profile_id, "shop1", "other"),
+            Err(ExplorerError::Explorer)
+        ));
+        assert!(matches!(
+            engine.compare_table_rows(&profile_id, "shop1", "other", "events", 25, &cancellation),
+            Err(ExplorerError::Explorer)
+        ));
+        assert!(matches!(
+            engine.compare_databases(
+                &profile_id,
+                "shop1",
+                "other",
+                Some("events".to_owned()),
+                25,
+                &cancellation,
+            ),
+            Err(ExplorerError::Explorer)
+        ));
+        assert!(matches!(
+            engine.compare_databases(&profile_id, "shop1", "other", None, 25, &cancellation),
+            Err(ExplorerError::Explorer)
+        ));
+        assert!(matches!(
+            engine.compare_structure("missing", "shop1", "other"),
+            Err(ExplorerError::ProfileNotFound)
+        ));
+    }
+
+    #[test]
+    fn comparison_connector_errors_map_to_stable_explorer_errors() {
+        assert!(matches!(
+            map_connector_error(&my_dbms_connectors::ConnectorError::UnsupportedOperation {
+                operation: "cross-database row comparison",
+            }),
+            ExplorerError::Explorer
+        ));
+        assert!(matches!(
+            map_connector_error(&my_dbms_connectors::ConnectorError::OperationTimedOut {
+                operation: "compare structure metadata",
+            }),
+            ExplorerError::OperationTimedOut
+        ));
+        assert!(matches!(
+            map_connector_error(&my_dbms_connectors::ConnectorError::ConnectionFailed {
+                operation: "d1 spawn",
+            }),
+            ExplorerError::Connection
+        ));
+        assert!(matches!(
+            map_connector_error(&my_dbms_connectors::ConnectorError::DatabaseOperation {
+                operation: "compare structure metadata",
+            }),
+            ExplorerError::Explorer
+        ));
     }
 }

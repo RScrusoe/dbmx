@@ -231,3 +231,33 @@ pub(super) fn view(state: &super::State, kit: &Kit, reduced_motion: bool) -> Opt
     }
     Some(region.build(kit))
 }
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn releasing_focus_without_an_origin_blurs_the_mounted_window() {
+        let mut state = crate::State::default();
+        let now = crate::browse_refresh_host::monotonic_now();
+        state.toasts.push("note", None, now);
+        assert!(state.toasts.focus_newest(None));
+
+        let mut runtime = Runtime::new(state, crate::view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(
+            runtime.has_focus(),
+            "the mounted focus anchor owns keyboard focus before release"
+        );
+
+        runtime.update(|state, tx| assert!(state.toasts.release(tx)));
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            !runtime.has_focus(),
+            "with no origin, release hands keyboard focus back to the window"
+        );
+        assert!(!runtime.state.toasts.focus.active);
+        assert!(runtime.state.toasts.focus.sequence.is_none());
+        assert!(runtime.state.toasts.focus.origin.is_none());
+    }
+}

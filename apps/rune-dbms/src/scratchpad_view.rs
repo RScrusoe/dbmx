@@ -354,6 +354,10 @@ mod tests {
     struct Host {
         pad: InvestigationScratchpad,
         ui: ScratchpadPanelState,
+        removed: Vec<ScratchpadEntryId>,
+        cleared: usize,
+        navigated: Vec<ScratchpadEntry>,
+        closed: usize,
     }
 
     impl ScratchpadHost for Host {
@@ -367,13 +371,19 @@ mod tests {
             &mut self.ui
         }
         fn scratchpad_remove_entry(&mut self, id: ScratchpadEntryId) {
+            self.removed.push(id);
             self.pad.remove(id);
         }
         fn scratchpad_clear_all(&mut self) {
+            self.cleared += 1;
             self.pad.clear();
         }
-        fn scratchpad_navigate(&mut self, _entry: ScratchpadEntry) {}
-        fn scratchpad_close(&mut self) {}
+        fn scratchpad_navigate(&mut self, entry: ScratchpadEntry) {
+            self.navigated.push(entry);
+        }
+        fn scratchpad_close(&mut self) {
+            self.closed += 1;
+        }
     }
 
     fn mounted(host: &Host, cx: &mut Cx<Host>) -> El {
@@ -431,5 +441,123 @@ mod tests {
         assert!(parts.next().is_none(), "{formatted}");
         assert!((1..=12).contains(&hour), "{formatted}");
         assert!(minute < 60, "{formatted}");
+    }
+
+    fn click(runtime: &mut Runtime<Host>, key: &str) {
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing UI element: {key}"))
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn mounted_remove_button_removes_the_entry_and_clears_its_selection() {
+        let mut host = Host::default();
+        let target = entry(Some("visible value"));
+        let id = target.id;
+        host.ui.selected_entry_id = Some(id);
+        host.pad.add(target);
+        host.pad.add(entry(Some("other")));
+
+        let mut runtime = Runtime::new(host, mounted, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let key = format!("scratchpad-remove-{}", id_key(id));
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some(key.as_str())));
+
+        click(&mut runtime, &key);
+        assert_eq!(runtime.state.removed, vec![id]);
+        assert_eq!(runtime.state.pad.len(), 1);
+        assert!(!runtime.state.pad.entries().iter().any(|e| e.id == id));
+        assert_eq!(runtime.state.ui.selected_entry_id, None);
+        assert_eq!(runtime.state.cleared, 0);
+    }
+
+    #[test]
+    fn mounted_clear_all_requires_confirmation_before_calling_the_host() {
+        let mut host = Host::default();
+        host.pad.add(entry(Some("a")));
+        host.pad.add(entry(None));
+        host.ui.selected_entry_id = Some(host.pad.entries()[0].id);
+
+        let mut runtime = Runtime::new(host, mounted, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+
+        click(&mut runtime, "scratchpad-clear");
+        assert!(runtime.state.ui.clear_confirmation_open);
+        assert_eq!(runtime.state.cleared, 0);
+        assert_eq!(runtime.state.pad.len(), 2);
+
+        click(&mut runtime, "scratchpad-cancel-clear");
+        assert!(!runtime.state.ui.clear_confirmation_open);
+        assert_eq!(runtime.state.pad.len(), 2);
+
+        click(&mut runtime, "scratchpad-clear");
+        click(&mut runtime, "scratchpad-clear");
+        assert_eq!(runtime.state.cleared, 1);
+        assert!(runtime.state.pad.is_empty());
+        assert_eq!(runtime.state.ui.selected_entry_id, None);
+    }
+
+    #[test]
+    fn mounted_entry_row_selects_and_navigates_to_the_captured_entry() {
+        let mut host = Host::default();
+        let captured = entry(Some("cell"));
+        let id = captured.id;
+        host.pad.add(captured.clone());
+
+        let mut runtime = Runtime::new(host, mounted, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        click(&mut runtime, &format!("scratchpad-entry-{}", id_key(id)));
+        assert_eq!(runtime.state.ui.selected_entry_id, Some(id));
+        assert_eq!(runtime.state.navigated, vec![captured]);
+    }
+
+    #[test]
+    fn mounted_entry_rows_render_id_keys_null_display_and_local_capture_time() {
+        let mut host = Host::default();
+        let mut null_entry = entry(None);
+        let null_id = null_entry.id;
+        null_entry.captured_at_millis = 1_700_000_000_000;
+        let literal = entry(Some("NULL"));
+        let literal_id = literal.id;
+        host.pad.add(null_entry);
+        host.pad.add(literal);
+
+        let mut runtime = Runtime::new(host, mounted, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let texts: Vec<&str> = elements.iter().filter_map(|e| e.text.as_deref()).collect();
+        assert!(texts.contains(&"—"), "SQL NULL is shown as an em dash");
+        assert!(texts.contains(&"NULL"), "literal NULL text is never hidden");
+        for id in [null_id, literal_id] {
+            for prefix in [
+                "scratchpad-entry-",
+                "scratchpad-copy-",
+                "scratchpad-remove-",
+            ] {
+                let key = format!("{prefix}{}", id_key(id));
+                assert!(
+                    elements
+                        .iter()
+                        .any(|e| e.key.as_deref() == Some(key.as_str())),
+                    "missing mounted control: {key}"
+                );
+            }
+        }
+        let timestamp = format_capture_time(1_700_000_000_000);
+        assert!(
+            texts.contains(&timestamp.as_str()),
+            "the row shows its capture time in the local shortened format: {timestamp}"
+        );
+        assert!(!timestamp.contains("UTC") && !timestamp.contains('/'));
     }
 }

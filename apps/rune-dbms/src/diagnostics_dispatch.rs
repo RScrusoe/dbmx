@@ -417,7 +417,7 @@ pub(super) fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Key, KeyEvent};
+    use rune::{Env, Key, KeyEvent, Runtime};
 
     fn test_engine(label: &str) -> Arc<ExplorerEngine> {
         let dir = std::env::temp_dir().join(format!(
@@ -689,5 +689,211 @@ mod tests {
             diagnostics::CaptureState::Capturing
         );
         assert!(state.diagnostics.model.error.is_none());
+    }
+
+    #[test]
+    fn drain_dispatches_one_effect_per_tick_and_holds_a_single_flight_token() {
+        let previous = ACTIVE_HANDLE.with(|h| h.lock().expect("handle lock").clone());
+        let sink = App::new(AppSpec::new(
+            "dispatch sink",
+            (100.0, 100.0),
+            State::default,
+            crate::view,
+        ));
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = Some(sink.handle()));
+
+        let mut state = State::default();
+        state.route = Route::Diagnostics;
+        state.diagnostics.open();
+        state.diagnostics.model.start();
+        shortcut_pause_toggle(&mut state);
+        state.diagnostics.model.state = diagnostics::CaptureState::Paused;
+        shortcut_pause_toggle(&mut state);
+        let (first_token, first_effect) = state
+            .diagnostics
+            .take_effect()
+            .expect("the pause toggle queued an effect");
+        assert_eq!(
+            first_effect,
+            diagnostics_host::Effect::Action(diagnostics_host::HostAction::Pause)
+        );
+        assert!(state
+            .diagnostics
+            .restore_effect(first_token, first_effect.clone()));
+
+        let mut tx = Tx::default();
+        drain(&mut state, &mut tx);
+        assert!(
+            state.diagnostics.take_effect().is_none(),
+            "the first effect stays in flight"
+        );
+        assert!(
+            state
+                .diagnostics
+                .restore_effect(first_token, first_effect.clone()),
+            "the drain claimed exactly the first effect"
+        );
+
+        drain(&mut state, &mut tx);
+        assert!(
+            state.diagnostics.take_effect().is_none(),
+            "a second drain cannot dispatch while the token is in flight"
+        );
+        assert!(
+            state
+                .diagnostics
+                .restore_effect(first_token, first_effect.clone()),
+            "the later effect is still waiting behind the in-flight one"
+        );
+        let (token, effect) = state
+            .diagnostics
+            .take_effect()
+            .expect("the in-flight effect is the head of the queue");
+        assert_eq!(effect, first_effect);
+        assert!(
+            state.diagnostics.take_effect().is_none(),
+            "the next effect remains queued until this one settles"
+        );
+        assert!(state.diagnostics.restore_effect(token, effect));
+
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = previous);
+        drop(sink);
+    }
+
+    #[test]
+    fn application_log_drain_claims_one_effect_at_a_time() {
+        let previous = ACTIVE_HANDLE.with(|h| h.lock().expect("handle lock").clone());
+        let sink = App::new(AppSpec::new(
+            "application log sink",
+            (100.0, 100.0),
+            State::default,
+            crate::view,
+        ));
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = Some(sink.handle()));
+
+        let mut state = State::default();
+        state.diagnostics.application_logs = Some(
+            diagnostics_view::application_logs_host::HostState::new(Arc::new(NoopLogService)),
+        );
+        let logs = state
+            .diagnostics
+            .application_logs
+            .as_mut()
+            .expect("fake application log host");
+        logs.request_default_open();
+        assert_eq!(
+            logs.status,
+            diagnostics_view::application_logs_host::Status::Preparing
+        );
+
+        drain_application_logs(&mut state);
+        let logs = state
+            .diagnostics
+            .application_logs
+            .as_mut()
+            .expect("fake application log host");
+        assert!(
+            logs.take_effect().is_none(),
+            "the drain claimed the only queued effect"
+        );
+        drain_application_logs(&mut state);
+        assert!(
+            state
+                .diagnostics
+                .application_logs
+                .as_mut()
+                .expect("fake application log host")
+                .take_effect()
+                .is_none(),
+            "a second tick must not claim another effect on the same token"
+        );
+
+        // A new Diagnostics visit clears the flight marker; the next effect can
+        // then be dispatched on its own tick.
+        let logs = state
+            .diagnostics
+            .application_logs
+            .as_mut()
+            .expect("fake application log host");
+        logs.open();
+        logs.request_reveal();
+        drain_application_logs(&mut state);
+        let logs = state
+            .diagnostics
+            .application_logs
+            .as_mut()
+            .expect("fake application log host");
+        assert_eq!(
+            logs.status,
+            diagnostics_view::application_logs_host::Status::Preparing,
+            "the reveal effect is in flight after its own drain"
+        );
+        assert!(
+            logs.take_effect().is_none(),
+            "the fresh reveal effect was claimed by this tick"
+        );
+
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = previous);
+        drop(sink);
+    }
+
+    #[test]
+    fn poll_starts_one_snapshot_per_interval_and_stops_waking_away_from_diagnostics() {
+        let previous = ACTIVE_HANDLE.with(|h| h.lock().expect("handle lock").clone());
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = None);
+
+        fn poll_view(_: &State, _: &mut rune::Cx<State>) -> El {
+            rune::text("poll fixture")
+        }
+        let mut state = State::default();
+        state.route = Route::Diagnostics;
+        state.diagnostics.open();
+        state.diagnostics.model.start();
+
+        let mut runtime = Runtime::new(state, poll_view, (400.0, 300.0), Env::new(true, 1.0));
+        runtime.poll = Some(diagnostics_dispatch::poll);
+        runtime.frame(0.0);
+        assert_eq!(runtime.state.diagnostics.last_poll_ms, Some(0));
+        let wake = runtime
+            .wake_deadline()
+            .expect("an active capture arms the next poll");
+        assert!(
+            (0.2..=0.251).contains(&wake),
+            "unexpected diagnostics poll wake: {wake}"
+        );
+        let (token, effect) = runtime
+            .state
+            .diagnostics
+            .take_effect()
+            .expect("with no owner handle the poll stays queued");
+        assert_eq!(effect, diagnostics_host::Effect::Poll);
+
+        runtime.frame(0.01);
+        assert_eq!(
+            runtime.state.diagnostics.last_poll_ms,
+            Some(0),
+            "no second snapshot starts inside the interval or while one is in flight"
+        );
+        let result = diagnostics_host::run_effect(&AbsentApi, effect).expect("worker result");
+        assert!(diagnostics_host::complete(
+            &mut runtime.state.diagnostics,
+            token,
+            result
+        ));
+        runtime.frame(0.30);
+        assert!(
+            runtime.state.diagnostics.last_poll_ms.unwrap() >= diagnostics_host::POLL_INTERVAL_MS,
+            "the next tick starts a fresh snapshot after the interval"
+        );
+
+        runtime.state.route = Route::Browse;
+        runtime.frame(0.35);
+        assert!(!runtime.state.diagnostics.visible);
+        assert!(
+            runtime.wake_deadline().is_none(),
+            "leaving Diagnostics stops the poll wake"
+        );
+
+        ACTIVE_HANDLE.with(|h| *h.lock().expect("handle lock") = previous);
     }
 }

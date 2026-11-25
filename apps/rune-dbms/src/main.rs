@@ -7293,6 +7293,30 @@ mod tests {
     }
 
     #[test]
+    fn freshness_labels_and_wake_delays_follow_visible_transitions() {
+        let cases = [
+            (0.0, "Updated just now", 10.0),
+            (9.75, "Updated just now", 0.5),
+            (10.0, "Updated 1m ago", 50.0),
+            (59.0, "Updated 1m ago", 1.0),
+            (59.75, "Updated 1m ago", 0.5),
+            (60.0, "Updated 1m ago", 60.0),
+            (119.0, "Updated 1m ago", 1.0),
+            (300.0, "Updated 5m ago", 60.0),
+            (3600.0, "Updated 60m ago", 60.0),
+        ];
+        for (secs, label, wake_secs) in cases {
+            let age = Duration::from_secs_f64(secs);
+            assert_eq!(freshness_label_for(age), label, "label at {secs}s");
+            assert_eq!(
+                freshness_wake_after(age),
+                Duration::from_secs_f64(wake_secs),
+                "wake delay at {secs}s"
+            );
+        }
+    }
+
+    #[test]
     fn mounted_host_cell_action_copies_the_clicked_nonfirst_cell_clause() {
         let mut state = State::default();
         fixture_null_scratchpad_scene(&mut state);

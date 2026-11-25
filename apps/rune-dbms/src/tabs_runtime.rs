@@ -190,4 +190,46 @@ mod tests {
         assert!(other_tab.completion.visible);
         assert_eq!(other_tab.completion.selected_index, 3);
     }
+
+    #[test]
+    fn query_context_round_trip_preserves_find_sort_and_their_generations() {
+        use my_dbms_ffi::TableSortDirection;
+
+        let sort = TableSortInput {
+            column: "email".into(),
+            direction: TableSortDirection::Descending,
+        };
+        let mut state = crate::State::default();
+        state.query_find_text.replace_text("needle");
+        state.query_find_text.focused = true;
+        state.query_find_visible = true;
+        state.query_find_generation = 17;
+        state.query_local_sort = Some(sort.clone());
+        state.query_local_sort_generation = 23;
+
+        let mut runtime =
+            QueryTabRuntime::take(GridState::default(), &mut QueryConsoleModel::default());
+        runtime.capture_query_context(&state);
+        assert_eq!(runtime.query_find_text.text, "needle");
+        assert!(runtime.query_find_text.focused);
+        assert!(runtime.query_find_visible);
+        assert_eq!(runtime.query_find_generation, 17);
+        assert_eq!(runtime.query_local_sort, Some(sort.clone()));
+        assert_eq!(runtime.query_local_sort_generation, 23);
+
+        // The tabs host clears shared context before restoring the returning tab.
+        state.query_find_text = TextEdit::new("");
+        state.query_find_visible = false;
+        state.query_find_generation = 0;
+        state.query_local_sort = None;
+        state.query_local_sort_generation = 0;
+
+        runtime.apply_query_context(&mut state);
+        assert_eq!(state.query_find_text.text, "needle");
+        assert!(state.query_find_text.focused);
+        assert!(state.query_find_visible);
+        assert_eq!(state.query_find_generation, 17);
+        assert_eq!(state.query_local_sort, Some(sort));
+        assert_eq!(state.query_local_sort_generation, 23);
+    }
 }

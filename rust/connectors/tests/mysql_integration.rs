@@ -3010,3 +3010,409 @@ async fn profile_column_data_quality_runs_on_keyed_and_keyless_tables() {
         "every metric applies to a keyless table"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Live Contains-filter and query-path coverage on the seeded JSON fixture.
+// `background_workflow` rows 3..8 are added only in the seed file; every test
+// here is read-only except the deliberately failing statements.
+// ---------------------------------------------------------------------------
+
+fn background_request(filters: Vec<TableFilter>) -> TableBrowseRequest {
+    let mut request = browse(100);
+    request.sort = Some(table_sort("id", SortDirection::Ascending));
+    request.filters = filters;
+    request
+}
+
+async fn background_page(explorer: &MySqlExplorer, filters: Vec<TableFilter>) -> TablePage {
+    explorer
+        .fetch_page(
+            FIXTURE_DB,
+            "background_workflow",
+            &background_request(filters),
+        )
+        .await
+        .expect("Contains filter on background_workflow must run")
+}
+
+/// End-to-end guard for the ed6de504 fix: `Contains` binds its value literally
+/// through `LOCATE(?, column)`, so a structured substring over a JSON column
+/// matches only the rows whose *source* is the searched value. The seeded
+/// tag-only row 6 proves there are no document-wide false positives.
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn contains_filter_matches_substring_in_json_column() {
+    let explorer = live_explorer().await;
+    let pattern = "\"source\": \"newsletter\"";
+    let page = background_page(
+        &explorer,
+        vec![filter(
+            "utm_config",
+            FilterOperator::Contains,
+            Some(pattern),
+        )],
+    )
+    .await;
+
+    assert_eq!(
+        page_ids(&page),
+        [3, 4],
+        "row 6 has 'newsletter' only in its tag and must not match"
+    );
+    assert!(!page.has_more);
+    let doc_index = page
+        .columns
+        .iter()
+        .position(|column| column.name == "utm_config")
+        .expect("utm_config column");
+    for (index, row) in page.rows.iter().enumerate() {
+        let (doc, truncated) = expect_json(&row[doc_index]);
+        assert!(doc.contains(pattern), "row {index} JSON: {doc}");
+        assert!(
+            !truncated,
+            "a JSON fixture value is never preview-truncated"
+        );
+    }
+
+    // Literal binding on the JSON column too: a quote-bearing payload neither
+    // matches nor changes the table.
+    let hostile = background_page(
+        &explorer,
+        vec![filter(
+            "utm_config",
+            FilterOperator::Contains,
+            Some("\" OR 1=1 --"),
+        )],
+    )
+    .await;
+    assert!(hostile.rows.is_empty());
+    let intact = background_page(&explorer, Vec::new()).await;
+    assert_eq!(intact.rows.len(), 8, "hostile probe left all 8 rows intact");
+}
+
+/// `DoesNotContain` is the exact complement over non-NULL rows. Row 2's JSON is
+/// SQL NULL, which satisfies neither predicate, so the two sets cover seven
+/// of the eight seeded rows.
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn not_contains_on_json_column_returns_complement() {
+    let explorer = live_explorer().await;
+    let pattern = "\"source\": \"newsletter\"";
+    let included = page_ids(
+        &background_page(
+            &explorer,
+            vec![filter(
+                "utm_config",
+                FilterOperator::Contains,
+                Some(pattern),
+            )],
+        )
+        .await,
+    );
+    let excluded = page_ids(
+        &background_page(
+            &explorer,
+            vec![filter(
+                "utm_config",
+                FilterOperator::DoesNotContain,
+                Some(pattern),
+            )],
+        )
+        .await,
+    );
+    assert_eq!(included, [3, 4]);
+    assert_eq!(excluded, [1, 5, 6, 7, 8]);
+
+    let mut union = included;
+    union.extend(excluded);
+    union.sort_unstable();
+    assert_eq!(
+        union,
+        (1..=8).filter(|id| *id != 2).collect::<Vec<_>>(),
+        "every non-NULL JSON row belongs to exactly one side; the NULL row to neither"
+    );
+}
+
+/// `%` and `_` are ordinary characters for `Contains` (it uses `LOCATE`, not
+/// `LIKE`). Row 8 (`50XXaoff`) would match `LIKE '%50%_off%'` but must not match
+/// the literal value `50%_off`.
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn contains_filter_with_wildcard_chars_binds_literally() {
+    let explorer = live_explorer().await;
+    let page = background_page(
+        &explorer,
+        vec![filter(
+            "utm_config",
+            FilterOperator::Contains,
+            Some("50%_off"),
+        )],
+    )
+    .await;
+    assert_eq!(
+        page_ids(&page),
+        [7],
+        "the wildcard decoy row 8 must not match a literal substring"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn contains_filter_on_utf8_and_emoji_text() {
+    let explorer = live_explorer().await;
+
+    let by_json = background_page(
+        &explorer,
+        vec![filter(
+            "utm_config",
+            FilterOperator::Contains,
+            Some("日本語テキスト 🚀"),
+        )],
+    )
+    .await;
+    assert_eq!(page_ids(&by_json), [5]);
+    let doc = cell_in(&by_json, 0, "utm_config");
+    let (doc, truncated) = expect_json(doc);
+    assert!(
+        doc.contains("日本語テキスト 🚀 ✓"),
+        "the whole multibyte value survives: {doc}"
+    );
+    assert!(!truncated);
+
+    let by_name = background_page(
+        &explorer,
+        vec![filter(
+            "name",
+            FilterOperator::Contains,
+            Some("🚀-campaign"),
+        )],
+    )
+    .await;
+    assert_eq!(page_ids(&by_name), [5]);
+    let (name, truncated) = expect_text(cell_in(&by_name, 0, "name"));
+    assert_eq!(name, "日本語-🚀-campaign");
+    assert!(!truncated);
+}
+
+/// A one-second client query budget must cancel a ten-second `SLEEP` with the
+/// stable timeout category, without leaving the pool unusable.
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn query_timeout_cancels_sleep_and_reports_error() {
+    let mut config = live_config();
+    config.query_timeout_secs = Some(1);
+    let explorer = MySqlExplorer::connect(&config)
+        .await
+        .expect("short-timeout explorer connects");
+
+    let error = explorer
+        .execute_query(
+            FIXTURE_DB,
+            &QueryRequest {
+                sql: "SELECT SLEEP(10)".to_owned(),
+                row_limit: 1,
+            },
+        )
+        .await
+        .expect_err("the one-second budget must fire before the ten-second sleep");
+    assert_eq!(
+        error,
+        ConnectorError::OperationTimedOut {
+            operation: "run query"
+        }
+    );
+
+    let follow_up = explorer
+        .execute_query(
+            FIXTURE_DB,
+            &QueryRequest {
+                sql: "SELECT id FROM wide_rows WHERE id = 1".to_owned(),
+                row_limit: 1,
+            },
+        )
+        .await
+        .expect("the pool must still hand out a usable connection after a timeout");
+    assert_eq!(follow_up.rows.len(), 1);
+    assert_eq!(expect_unsigned(&follow_up.rows[0][0]), 1);
+}
+
+/// One statement per request: a trailing second statement is refused by the
+/// validator, while a semicolon inside a quoted literal is ordinary data.
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn multi_statement_execute_is_rejected_live() {
+    let explorer = live_explorer().await;
+    for sql in [
+        "SELECT 1; SELECT 2",
+        "SELECT id FROM wide_rows; DROP TABLE wide_rows",
+    ] {
+        let error = explorer
+            .execute_query(
+                FIXTURE_DB,
+                &QueryRequest {
+                    sql: sql.to_owned(),
+                    row_limit: 10,
+                },
+            )
+            .await
+            .expect_err("multi-statement text must never reach the server");
+        assert_eq!(error, ConnectorError::InvalidQuery, "sql: {sql}");
+    }
+
+    let semicolon_in_string = explorer
+        .execute_query(
+            FIXTURE_DB,
+            &QueryRequest {
+                sql: "SELECT id FROM wide_rows WHERE name = 'row-;001' OR name = 'row-001'"
+                    .to_owned(),
+                row_limit: 10,
+            },
+        )
+        .await
+        .expect("a semicolon inside a string literal is allowed");
+    assert_eq!(page_ids(&semicolon_in_string), [1]);
+
+    let intact = explorer
+        .fetch_page(FIXTURE_DB, "wide_rows", &browse(100))
+        .await
+        .expect("the rejected DROP must not have run");
+    assert_eq!(intact.rows.len(), 60);
+}
+
+/// A server-rejected statement surfaces as a stable connector category and
+/// does not poison the borrowed connection: the next query on the same
+/// explorer succeeds.
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn malformed_sql_returns_categorized_error_without_poisoning_pool() {
+    let explorer = live_explorer().await;
+    for sql in [
+        "SELECT FROM wide_rows",
+        "SELECT definitely_missing_column FROM wide_rows",
+    ] {
+        let error = explorer
+            .execute_query(
+                FIXTURE_DB,
+                &QueryRequest {
+                    sql: sql.to_owned(),
+                    row_limit: 10,
+                },
+            )
+            .await
+            .expect_err("the server must reject this statement");
+        assert_eq!(
+            error,
+            ConnectorError::DatabaseOperation {
+                operation: "run query"
+            },
+            "sql: {sql}"
+        );
+    }
+
+    let good = explorer
+        .execute_query(
+            FIXTURE_DB,
+            &QueryRequest {
+                sql: "SELECT id FROM wide_rows WHERE id = 2".to_owned(),
+                row_limit: 10,
+            },
+        )
+        .await
+        .expect("a rejected statement must not poison the pool");
+    assert_eq!(page_ids(&good), [2]);
+}
+
+/// Export has no filter argument by design: it always walks the whole table.
+/// What this pins is the cross-path contract: the exact `Contains` subset is
+/// still identifiable in the whole-value export, each row appears exactly
+/// once, and no exported value is a browse-style preview.
+#[tokio::test]
+#[ignore = "requires MYDBMS_TEST_MYSQL_URL"]
+async fn export_with_contains_filter_preserves_contract() {
+    let explorer = live_explorer().await;
+    let pattern = "\"source\": \"newsletter\"";
+    let filtered = background_page(
+        &explorer,
+        vec![filter(
+            "utm_config",
+            FilterOperator::Contains,
+            Some(pattern),
+        )],
+    )
+    .await;
+    assert_eq!(page_ids(&filtered), [3, 4]);
+
+    let columns = explorer
+        .describe_table(FIXTURE_DB, "background_workflow")
+        .await
+        .expect("describe background_workflow");
+    let count = explorer
+        .count_rows(
+            FIXTURE_DB,
+            "background_workflow",
+            &columns,
+            &background_request(vec![filter(
+                "utm_config",
+                FilterOperator::Contains,
+                Some(pattern),
+            )]),
+        )
+        .await
+        .expect("exact filter count");
+    assert_eq!(count.value, 2);
+
+    let doc_index = columns
+        .iter()
+        .position(|column| column.name == "utm_config")
+        .expect("utm_config column");
+    let export_page = explorer
+        .fetch_export_page_with_columns(
+            FIXTURE_DB,
+            "background_workflow",
+            &columns,
+            &["id".to_owned()],
+            &TableExportRequest {
+                after_primary_key: None,
+                offset: 0,
+                page_size: 25,
+            },
+        )
+        .await
+        .expect("export page with whole values");
+    assert!(!export_page.has_more);
+    assert!(export_page.next_primary_key.is_none());
+
+    let mut exported_ids = Vec::new();
+    let mut exported_matching = Vec::new();
+    for row in &export_page.rows {
+        let id = expect_unsigned(&row[0]);
+        exported_ids.push(id);
+        // Row 2 has a SQL NULL JSON document: it is exported as Null, not as a
+        // value, and satisfies neither Contains nor DoesNotContain.
+        if row[doc_index] == TableCellValue::Null {
+            continue;
+        }
+        let (doc, truncated) = expect_json(&row[doc_index]);
+        assert!(!truncated, "an export value is never a bounded preview");
+        if doc.contains(pattern) {
+            exported_matching.push(id);
+        }
+        if id == 5 {
+            assert!(
+                doc.contains("日本語テキスト 🚀 ✓"),
+                "multibyte JSON must survive export whole: {doc}"
+            );
+        }
+    }
+    exported_ids.sort_unstable();
+    assert_eq!(
+        exported_ids,
+        (1..=8).collect::<Vec<_>>(),
+        "every row is exported exactly once"
+    );
+    assert_eq!(
+        exported_matching,
+        page_ids(&filtered),
+        "the export's full-value rows agree exactly with the Contains subset"
+    );
+}

@@ -517,4 +517,142 @@ mod tests {
         );
         assert_eq!(result.unwrap_err().to_string(), "read failure");
     }
+
+    struct FailingWriteStore {
+        data: RefCell<HashMap<String, String>>,
+        attempts: RefCell<Vec<(String, String)>>,
+        fail: RefCell<bool>,
+    }
+
+    impl FailingWriteStore {
+        fn new() -> Self {
+            Self {
+                data: RefCell::new(HashMap::new()),
+                attempts: RefCell::new(Vec::new()),
+                fail: RefCell::new(true),
+            }
+        }
+
+        fn write_typed(&self, label: &str, seconds: u32) -> Result<(), std::io::Error> {
+            self.write_app_setting(label, &seconds.to_string())
+        }
+    }
+
+    impl SettingsStore for FailingWriteStore {
+        type Error = std::io::Error;
+
+        fn read_app_setting(&self, key: &str) -> Result<Option<String>, Self::Error> {
+            Ok(self.data.borrow().get(key).cloned())
+        }
+        fn write_app_setting(&self, key: &str, value: &str) -> Result<(), Self::Error> {
+            self.attempts
+                .borrow_mut()
+                .push((key.to_owned(), value.to_owned()));
+            if *self.fail.borrow() {
+                return Err(std::io::Error::other("write failure"));
+            }
+            self.data
+                .borrow_mut()
+                .insert(key.to_owned(), value.to_owned());
+            Ok(())
+        }
+        fn read_connect_timeout_secs(&self) -> Result<Option<u32>, Self::Error> {
+            Ok(decode_timeout(
+                self.data.borrow().get("typed-connect").map(String::as_str),
+            ))
+        }
+        fn read_query_timeout_secs(&self) -> Result<Option<u32>, Self::Error> {
+            Ok(decode_timeout(
+                self.data.borrow().get("typed-query").map(String::as_str),
+            ))
+        }
+        fn write_connect_timeout_secs(&self, seconds: u32) -> Result<(), Self::Error> {
+            self.write_typed("typed-connect", seconds)
+        }
+        fn write_query_timeout_secs(&self, seconds: u32) -> Result<(), Self::Error> {
+            self.write_typed("typed-query", seconds)
+        }
+    }
+
+    #[test]
+    fn mode_saves_propagate_write_errors_without_partial_writes() {
+        let store = FailingWriteStore::new();
+        assert_eq!(
+            save_startup_mode(&store, StartupMode::Fresh)
+                .unwrap_err()
+                .to_string(),
+            "write failure"
+        );
+        assert_eq!(
+            save_timestamp_mode(&store, TimestampDisplayMode::Utc)
+                .unwrap_err()
+                .to_string(),
+            "write failure"
+        );
+        assert_eq!(
+            save_theme_mode(&store, ThemeMode::Dark)
+                .unwrap_err()
+                .to_string(),
+            "write failure"
+        );
+        assert_eq!(
+            store.attempts.borrow().as_slice(),
+            &[
+                (keys::STARTUP_MODE.to_owned(), "fresh".to_owned()),
+                (keys::DEFAULT_TIMESTAMP_MODE.to_owned(), "utc".to_owned()),
+                (keys::THEME_MODE.to_owned(), "dark".to_owned()),
+            ]
+        );
+        assert!(store.data.borrow().is_empty());
+
+        *store.fail.borrow_mut() = false;
+        save_startup_mode(&store, StartupMode::Resume).unwrap();
+        assert_eq!(
+            store
+                .data
+                .borrow()
+                .get(keys::STARTUP_MODE)
+                .map(String::as_str),
+            Some("resume")
+        );
+        assert_eq!(
+            load_settings(&store).unwrap().startup_mode,
+            StartupMode::Resume
+        );
+    }
+
+    #[test]
+    fn timeout_saves_wrap_write_errors_in_store_variant_and_validate_before_writing() {
+        let store = FailingWriteStore::new();
+        let connect_error = save_connect_timeout(&store, 30).unwrap_err();
+        match connect_error {
+            SaveTimeoutError::Store(error) => assert_eq!(error.to_string(), "write failure"),
+            other => panic!("expected store error, got {other:?}"),
+        }
+        let query_error = save_query_timeout(&store, 60).unwrap_err();
+        match query_error {
+            SaveTimeoutError::Store(error) => assert_eq!(error.to_string(), "write failure"),
+            other => panic!("expected store error, got {other:?}"),
+        }
+        assert_eq!(
+            store.attempts.borrow().as_slice(),
+            &[
+                ("typed-connect".to_owned(), "30".to_owned()),
+                ("typed-query".to_owned(), "60".to_owned()),
+            ]
+        );
+
+        for invalid in [0, 601, u32::MAX] {
+            assert!(matches!(
+                save_connect_timeout(&store, invalid),
+                Err(SaveTimeoutError::Validation(SettingsError::TimeoutOutOfRange(value))) if value == invalid
+            ));
+            assert!(matches!(
+                save_query_timeout(&store, invalid),
+                Err(SaveTimeoutError::Validation(SettingsError::TimeoutOutOfRange(value))) if value == invalid
+            ));
+        }
+        assert_eq!(store.attempts.borrow().len(), 2);
+        assert!(store.data.borrow().is_empty());
+    }
 }

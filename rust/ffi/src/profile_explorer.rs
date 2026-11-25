@@ -478,3 +478,182 @@ impl DatabaseExplorer for ProfileExplorer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use my_dbms_connectors::TableCellValue;
+    use my_dbms_domain::PrimaryKeyValue;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex},
+    };
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("test runtime")
+    }
+
+    fn d1_explorer(wrangler: impl Into<PathBuf>) -> ProfileExplorer {
+        ProfileExplorer::D1(D1Explorer::new(wrangler, "shop1", None))
+    }
+
+    fn write_fake_wrangler(path: &Path, stdout_json: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::write(path, format!("#!/bin/sh\nprintf '%s' '{stdout_json}'\n"))
+            .expect("write fake wrangler");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+            .expect("make fake wrangler executable");
+    }
+
+    fn column(name: &str, data_type: &str) -> ColumnDescription {
+        ColumnDescription {
+            name: name.to_owned(),
+            data_type: data_type.to_owned(),
+            nullable: true,
+            column_key: String::new(),
+            is_auto_increment: false,
+        }
+    }
+
+    #[test]
+    fn d1_metadata_operations_report_exact_unsupported_operation_names() {
+        let explorer = d1_explorer("/nonexistent/wrangler-for-tests");
+        let runtime = runtime();
+
+        let scan = runtime.block_on(explorer.scan_schema("shop1"));
+        assert_eq!(
+            scan.expect_err("D1 has no schema catalog"),
+            ConnectorError::UnsupportedOperation {
+                operation: "schema diagnostics scan"
+            }
+        );
+
+        let structure = runtime.block_on(explorer.compare_structure("shop1", "shop1_other"));
+        assert_eq!(
+            structure.expect_err("D1 has no cross-database metadata catalog"),
+            ConnectorError::UnsupportedOperation {
+                operation: "cross-database structure comparison"
+            }
+        );
+
+        let rows = runtime.block_on(explorer.compare_table_rows(
+            "shop1",
+            "shop1_other",
+            "events",
+            25,
+            &AtomicBool::new(false),
+        ));
+        assert_eq!(
+            rows.expect_err("D1 has no cross-database row comparison"),
+            ConnectorError::UnsupportedOperation {
+                operation: "cross-database row comparison"
+            }
+        );
+    }
+
+    #[test]
+    fn d1_keyset_browse_returns_an_offset_page_without_a_cursor() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let wrangler = directory.path().join("wrangler");
+        write_fake_wrangler(
+            &wrangler,
+            r#"[{"results":[{"id":7,"name":"alpha"}],"success":true,"meta":{}}]"#,
+        );
+        let explorer = d1_explorer(&wrangler);
+        let columns = [column("id", "INTEGER"), column("name", "TEXT")];
+        let request = TableBrowseRequest {
+            offset: 7,
+            page_size: 25,
+            sort: None,
+            filters: Vec::new(),
+            default_sort: None,
+        };
+        let cursor = [PrimaryKeyValue {
+            column: "id".to_owned(),
+            value: "5".to_owned(),
+        }];
+
+        let page = runtime()
+            .block_on(explorer.fetch_keyset_page_with_columns(
+                "shop1",
+                "shops",
+                &columns,
+                &request,
+                Some(&cursor),
+            ))
+            .expect("fake wrangler returns one OFFSET page");
+
+        assert_eq!(page.next_primary_key, None);
+        assert_eq!(page.page.offset, 7);
+        assert_eq!(page.page.page_size, 25);
+        assert!(!page.page.has_more);
+        assert_eq!(page.page.columns.len(), 2);
+        assert_eq!(page.page.rows.len(), 1);
+        assert_eq!(page.page.rows[0][0], TableCellValue::SignedInteger(7));
+        assert_eq!(
+            page.page.rows[0][1],
+            TableCellValue::Text {
+                value: "alpha".to_owned(),
+                truncated: false,
+            }
+        );
+    }
+
+    #[test]
+    fn d1_ad_hoc_query_never_captures_a_mysql_connection_id() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let wrangler = directory.path().join("wrangler");
+        write_fake_wrangler(
+            &wrangler,
+            r#"[{"results":[{"id":1,"name":"first"}],"success":true,"meta":{}}]"#,
+        );
+        let explorer = d1_explorer(&wrangler);
+        let request = QueryRequest {
+            sql: "SELECT id, name FROM shops".to_owned(),
+            row_limit: 25,
+        };
+        let runtime = runtime();
+
+        let empty_slot = Arc::new(Mutex::new(None));
+        let page = runtime
+            .block_on(explorer.execute_query_with_connection_id(
+                "shop1",
+                &request,
+                25,
+                Some(&empty_slot),
+            ))
+            .expect("fake wrangler returns one query page");
+        assert_eq!(
+            page.columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["id", "name"]
+        );
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(*empty_slot.lock().expect("capture slot lock"), None);
+        assert_eq!(explorer.last_mysql_query_connection_id(), None);
+
+        let preserved_slot = Arc::new(Mutex::new(Some(42_u64)));
+        runtime
+            .block_on(explorer.execute_query_with_connection_id(
+                "shop1",
+                &request,
+                25,
+                Some(&preserved_slot),
+            ))
+            .expect("second ad-hoc query succeeds");
+        assert_eq!(
+            *preserved_slot.lock().expect("capture slot lock"),
+            Some(42),
+            "D1 must never write a server connection id into the caller's slot"
+        );
+        assert_eq!(explorer.last_mysql_query_connection_id(), None);
+    }
+}
