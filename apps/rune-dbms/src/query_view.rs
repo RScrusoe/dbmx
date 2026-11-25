@@ -848,8 +848,7 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
     let gutter = sql_gutter::view(cx, t.text_faint);
     let current_line = sql_gutter::current_line_band(cx, kit.selection().alpha(0.09));
 
-    let mut toolbar = row()
-        .w_full()
+    let mut primary_actions = row()
         .center_y()
         .gap(8.0)
         .child(run_current)
@@ -857,19 +856,42 @@ pub fn view<H: QueryConsoleHost + CompletionHost>(host: &H, cx: &mut Cx<H>, kit:
         .child(run_selection_button)
         .child(stop);
     if let Some(server_stop) = server_stop {
-        toolbar = toolbar.child(server_stop);
+        primary_actions = primary_actions.child(server_stop);
     }
-    toolbar = toolbar
+    let secondary_actions = row()
+        .center_y()
+        .gap(8.0)
         .child(format)
         .child(explain)
         .child(analyze)
         .child(plan_toggle)
-        .child(rune::spacer().grow(1.0))
         .child(
             text(format!("{} rows max", model.row_limit))
                 .font(TextStyle::new(11.0, 450.0))
                 .color(t.text_faint),
         );
+    // At compact widths the single row clips Explain/Analyze/plan/row-limit.
+    // Keep every control mounted by stacking primary and secondary actions.
+    let console_width = cx
+        .layout_size("query-console")
+        .map_or(f32::MAX, |size| size[0]);
+    let toolbar = if console_width < 880.0 {
+        col()
+            .key("query-toolbar")
+            .w_full()
+            .gap(6.0)
+            .child(primary_actions.w_full())
+            .child(secondary_actions.w_full())
+    } else {
+        row()
+            .key("query-toolbar")
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(primary_actions)
+            .child(rune::spacer().grow(1.0))
+            .child(secondary_actions)
+    };
 
     rune_kit::root(
         col()

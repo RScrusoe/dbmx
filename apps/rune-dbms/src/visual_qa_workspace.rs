@@ -70,6 +70,204 @@ fn state_query_running() -> State {
     state
 }
 
+fn state_query_multi_statement() -> State {
+    let mut state = state_query_idle();
+    state.query_model.editor = TextEdit::new(
+        "SELECT id, email FROM customers WHERE id = 42;\n\
+         SELECT COUNT(*) AS orders, SUM(total) AS revenue FROM orders WHERE created_at > '2026-01-01';\n\
+         SELECT status, COUNT(*) FROM invoices GROUP BY status ORDER BY status;",
+    );
+    state.query_model.message =
+        "3 statements ready · Run Statement uses the one under the caret".into();
+    state
+}
+
+fn large_query_page() -> TablePageRecord {
+    let columns = vec![
+        TableColumnRecord {
+            name: "id".into(),
+            data_type: "BIGINT".into(),
+            nullable: false,
+            column_key: "PRI".into(),
+            is_auto_increment: true,
+        },
+        TableColumnRecord {
+            name: "email".into(),
+            data_type: "VARCHAR(64)".into(),
+            nullable: false,
+            column_key: String::new(),
+            is_auto_increment: false,
+        },
+        TableColumnRecord {
+            name: "status".into(),
+            data_type: "VARCHAR(24)".into(),
+            nullable: false,
+            column_key: String::new(),
+            is_auto_increment: false,
+        },
+        TableColumnRecord {
+            name: "note".into(),
+            data_type: "TEXT".into(),
+            nullable: true,
+            column_key: String::new(),
+            is_auto_increment: false,
+        },
+    ];
+    let statuses = ["ok", "pending", "failed", "retry"];
+    let emails = (1..=40)
+        .map(|i| format!("user{i:02}@tenant{:02}.example.test", (i % 8) + 1))
+        .collect::<Vec<_>>();
+    let status_values = (0..40).map(|i| statuses[i % 4].to_owned()).collect();
+    let notes = (1..=40)
+        .map(|i| {
+            format!(
+                "tenant_{:02} investigation note with a deliberately long suffix to force column clipping in the results grid",
+                (i % 8) + 1
+            )
+        })
+        .collect();
+    TablePageRecord {
+        columns: Some(columns),
+        column_chunks: vec![
+            ColumnChunk {
+                kind: ColumnKind::SignedInteger,
+                null_bitmap: Vec::new(),
+                int64_values: (1..=40).collect(),
+                float64_values: Vec::new(),
+                string_values: Vec::new(),
+                binary_values: Vec::new(),
+                truncated_bitmap: Vec::new(),
+            },
+            ColumnChunk {
+                kind: ColumnKind::Text,
+                null_bitmap: Vec::new(),
+                int64_values: Vec::new(),
+                float64_values: Vec::new(),
+                string_values: emails,
+                binary_values: Vec::new(),
+                truncated_bitmap: Vec::new(),
+            },
+            ColumnChunk {
+                kind: ColumnKind::Text,
+                null_bitmap: Vec::new(),
+                int64_values: Vec::new(),
+                float64_values: Vec::new(),
+                string_values: status_values,
+                binary_values: Vec::new(),
+                truncated_bitmap: Vec::new(),
+            },
+            ColumnChunk {
+                kind: ColumnKind::Text,
+                null_bitmap: vec![0b0000_0100, 0, 0, 0, 0],
+                int64_values: Vec::new(),
+                float64_values: Vec::new(),
+                string_values: notes,
+                binary_values: Vec::new(),
+                truncated_bitmap: vec![0b0000_0001, 0, 0, 0, 0],
+            },
+        ],
+        offset: 0,
+        page_size: 100,
+        has_more: true,
+        connection_acquire_ms: 0,
+        metadata_ms: 0,
+        query_decode_ms: 0,
+        pool_reused: false,
+        row_count: 40,
+        column_count: 4,
+        schema_generation: 1,
+        effective_sort: None,
+    }
+}
+
+fn state_query_large_find() -> State {
+    let mut state = state_query_results();
+    let page = large_query_page();
+    let prepared = grid::prepare_page("synthetic-query-large", &page, None)
+        .expect("large visual query fixture is valid");
+    state.query_grid.install_page(prepared);
+    state.query_model.result_rows = page.row_count as usize;
+    state.query_model.has_more = true;
+    state.query_model.last_run_sql =
+        "SELECT id, email, status, note FROM customers WHERE note LIKE '%tenant%' LIMIT 40;".into();
+    state.query_model.message = "40 rows · first page of 200".into();
+    state.query_find_visible = true;
+    state.query_find_text.replace_text("tenant");
+    state.query_grid.set_find_query("tenant".into());
+    state
+}
+
+fn state_query_explain() -> State {
+    let mut state = state_query_results();
+    let context = query::QueryContext {
+        profile_id: "fixture-profile".into(),
+        database: "fixture_database".into(),
+        access_mode: my_dbms_ffi::ProfileAccessMode::ReadOnly,
+    };
+    let request = match state.query_model.controller.prepare_explain(
+        &context,
+        "SELECT c.id, c.email FROM customers c WHERE c.tenant_id = 7;".into(),
+        false,
+    ) {
+        query::PrepareExplain::Dispatch(request) => request,
+        other => panic!("expected an armed explain request, got {other:?}"),
+    };
+    let node = |id, operation: &str, detail: &str, children| my_dbms_ffi::ExplainPlanNode {
+        id,
+        operation: operation.into(),
+        detail: Some(detail.into()),
+        estimated_cost: Some(12.5),
+        estimated_rows: Some(42.0),
+        actual_rows: None,
+        actual_time_ms: None,
+        children,
+    };
+    let plan = my_dbms_ffi::ExplainPlan {
+        root: Some(node(
+            1,
+            "QUERY_BLOCK",
+            "customers · ref · idx_tenant_email",
+            vec![
+                node(
+                    2,
+                    "TABLE",
+                    "customers · ALL · NULL",
+                    vec![node(3, "FILTER", "tenant_id = 7", vec![])],
+                ),
+                node(4, "SORT", "Using filesort", vec![]),
+            ],
+        )),
+        node_count: 4,
+        truncated: false,
+        analyze: false,
+    };
+    assert!(state
+        .query_model
+        .controller
+        .accept_explain_result(request.generation, Ok(plan)));
+    state.query_model.message = "Query plan ready.".into();
+    state
+}
+
+fn state_query_inspector() -> State {
+    let mut state = state_query_results();
+    let page = large_query_page();
+    let prepared = grid::prepare_page("synthetic-query-inspector", &page, None)
+        .expect("inspector visual query fixture is valid");
+    state.query_grid.install_page(prepared);
+    state.query_model.result_rows = page.row_count as usize;
+    state.query_inspector = query::query_view::capture_query_inspector(&state.query_grid, 0);
+    assert!(state.query_inspector.is_some(), "query inspector captured");
+    state
+}
+
+fn state_query_scratchpad() -> State {
+    let mut state = state_query_results();
+    crate::fixture_scratchpad_scene(&mut state);
+    state.route = Route::Sql;
+    state
+}
+
 fn state_settings_populated() -> State {
     let mut state = State::default();
     state.route = Route::Settings;
@@ -364,10 +562,15 @@ fn visual_qa_workspace_capture() {
 
     let scenarios: &[(&str, fn() -> State)] = &[
         ("query-idle", state_query_idle),
+        ("query-multi-statement", state_query_multi_statement),
         ("query-results", state_query_results),
+        ("query-large-find", state_query_large_find),
         ("query-completion", state_query_completion),
         ("query-error", state_query_error),
         ("query-running", state_query_running),
+        ("query-explain", state_query_explain),
+        ("query-inspector", state_query_inspector),
+        ("query-scratchpad", state_query_scratchpad),
         ("settings-populated", state_settings_populated),
         ("settings-loading", state_settings_loading),
         ("settings-save-failure", state_settings_save_failure),
@@ -396,8 +599,16 @@ fn visual_qa_workspace_capture() {
             let elements = runtime.elements();
 
             match *slug {
-                "query-idle" | "query-results" | "query-completion" | "query-error"
-                | "query-running" => {
+                "query-idle"
+                | "query-multi-statement"
+                | "query-results"
+                | "query-large-find"
+                | "query-completion"
+                | "query-error"
+                | "query-running"
+                | "query-explain"
+                | "query-inspector"
+                | "query-scratchpad" => {
                     let node = elements
                         .iter()
                         .find(|e| e.key.as_deref() == Some("query-console"))
@@ -405,6 +616,19 @@ fn visual_qa_workspace_capture() {
                     assert!(node.rect[2] > 0.0 && node.rect[3] > 0.0);
                     assert!(node.rect[0] + node.rect[2] <= width as f32 + 1.0);
                     assert!(node.rect[1] + node.rect[3] <= height as f32 + 1.0);
+                    let key = match *slug {
+                        "query-large-find" => Some("query-grid-find"),
+                        "query-explain" => Some("explain-plan"),
+                        "query-inspector" => Some("query-inspector"),
+                        "query-scratchpad" => Some("scratchpad-panel"),
+                        _ => None,
+                    };
+                    if let Some(key) = key {
+                        assert!(
+                            elements.iter().any(|e| e.key.as_deref() == Some(key)),
+                            "{key} must be mounted for {slug} at {width}x{height}"
+                        );
+                    }
                 }
                 "settings-populated" | "settings-loading" | "settings-save-failure" => {
                     let node = elements

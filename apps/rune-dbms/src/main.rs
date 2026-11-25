@@ -3747,7 +3747,11 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         run_current_statement_globally(s);
         return true;
     }
-    if event.is_command('f') && !event.mods.shift && !typing_in_text_input && !modal_open {
+    if event.is_command('f')
+        && !event.mods.shift
+        && !modal_open
+        && (!typing_in_text_input || (s.route == Route::Sql && sql_console_field_focused(s, tx)))
+    {
         match s.route {
             Route::Browse => {
                 s.grid_find_visible = true;
@@ -4825,8 +4829,8 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         let results = if s.query_grid.column_count() == 0 {
             col()
                 .key("sql-results")
-                .w_full()
                 .grow(1.0)
+                .min_w(0.0)
                 .min_h(100.0)
                 .gap(8.0)
                 .center()
@@ -4846,8 +4850,8 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             let selected_count = s.query_grid.selected_row_indices().len();
             let mut results = col()
                 .key("sql-results")
-                .w_full()
                 .grow(1.0)
+                .min_w(0.0)
                 .min_h(100.0)
                 .gap(6.0)
                 .child(
@@ -4880,6 +4884,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     )
                     .key("query-grid")
                     .grow(1.0)
+                    .min_w(0.0)
                     .min_h(0.0),
                 );
             let mut footer = row()
@@ -17055,6 +17060,96 @@ mod sql_completion_runtime_tests {
     }
 
     #[test]
+    fn mounted_typed_prefix_opens_completion_and_enter_accepts_without_newline() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        tabs_host::initialize(&mut state, None);
+        state.query_model.editor = TextEdit::new("SELECT u");
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        focus_editor(&mut runtime);
+
+        let mut tx = Tx::default();
+        query::query_completion::poll(&mut runtime.state, 0.0, &mut tx);
+        runtime.key(KeyEvent::from(Key::Text("s".into())));
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.query_model.editor.text, "SELECT us");
+        assert!(!runtime.state.query_model.completion.visible);
+        query::query_completion::poll(
+            &mut runtime.state,
+            query::query_completion::DEBOUNCE_SECONDS / 2.0,
+            &mut tx,
+        );
+        query::query_completion::poll(
+            &mut runtime.state,
+            query::query_completion::DEBOUNCE_SECONDS + 0.01,
+            &mut tx,
+        );
+
+        let snapshot = query::query_completion::CompletionHost::completion_snapshot(&runtime.state)
+            .expect("completion snapshot");
+        assert_eq!(snapshot.sql, "SELECT us");
+        let request = query::QueryCompletionRequest {
+            generation: runtime.state.query_model.completion.current_generation(),
+            profile_id: snapshot.context.profile_id,
+            database: snapshot.context.database,
+            tab_id: snapshot.tab_id,
+            sql: snapshot.sql,
+            caret_utf8: snapshot.caret_utf8,
+            anchor_utf8: snapshot.anchor_utf8,
+            active_table: snapshot.active_table,
+            manual: false,
+        };
+        query::query_completion::completion_completed(
+            &mut runtime.state,
+            request,
+            Ok(vec![my_dbms_ffi::SqlCompletionRecord {
+                kind: my_dbms_ffi::SqlCompletionKind::Table,
+                label: "users".into(),
+                detail: "table".into(),
+            }]),
+        );
+        focus_editor(&mut runtime);
+        runtime.frame(1.0 / 60.0);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.query_model.completion.visible);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(query::query_completion::COMPLETION_LIST_KEY)));
+
+        runtime.key(KeyEvent::from(Key::Enter));
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.query_model.editor.text, "SELECT users");
+        assert!(!runtime.state.query_model.editor.text.contains('\n'));
+        assert!(!runtime.state.query_model.completion.visible);
+    }
+
+    #[test]
+    fn mounted_command_f_opens_results_find_from_the_sql_editor() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+        focus_editor(&mut runtime);
+        assert!(runtime.state.query_model.editor.focused);
+
+        runtime.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+
+        assert!(runtime.state.query_find_visible);
+        assert!(runtime.state.query_find_text.focused);
+        assert_eq!(
+            runtime.state.query_model.editor.text,
+            "SELECT id, email FROM customers WHERE id = 42;"
+        );
+    }
+
+    #[test]
     fn completion_popup_png_and_accessibility_tree_fit_reference_sizes() {
         use rune::tooling::{headless, Args};
         for (width, height) in [(900u32, 620u32), (1280, 800)] {
@@ -17898,15 +17993,17 @@ mod query_find_tests {
     }
 
     #[test]
-    fn cmd_f_does_not_steal_focus_from_the_sql_editor() {
+    fn cmd_f_opens_results_find_even_from_the_sql_editor() {
         let mut state = query_find_scene();
         state.query_model.editor.focused = true;
+        let original_sql = state.query_model.editor.text.clone();
         let mut runtime = mounted(state);
 
         command(&mut runtime, 'f');
 
-        assert!(!runtime.state.query_find_visible);
-        assert!(runtime.state.query_model.editor.focused);
+        assert!(runtime.state.query_find_visible);
+        assert!(runtime.state.query_find_text.focused);
+        assert_eq!(runtime.state.query_model.editor.text, original_sql);
     }
 
     #[test]

@@ -99,6 +99,10 @@ impl CompletionState {
         self.observed = Some(snapshot.clone());
     }
 
+    pub fn current_generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn select_row(&mut self, index: usize) {
         if index < self.items.len() {
             self.selected_index = index;
@@ -374,11 +378,16 @@ pub fn handle_key<H: CompletionHost>(host: &mut H, event: &KeyEvent, tx: &mut Tx
                 false
             }
             Key::Escape => state.dismiss(),
-            Key::Tab => {
+            // Shift+Tab belongs to focus traversal, not completion acceptance.
+            Key::Tab
+                if !event.mods.shift && !event.mods.cmd && !event.mods.ctrl && !event.mods.alt =>
+            {
                 accept = state.items.get(state.selected_index).is_some();
                 accept
             }
-            Key::Enter if state.explicit_selection => {
+            // An open popup owns Enter: the highlighted row (the first one by
+            // default) is accepted, matching Swift's Tab/Enter behavior.
+            Key::Enter if !event.mods.cmd && !event.mods.ctrl && !event.mods.alt => {
                 accept = state.items.get(state.selected_index).is_some();
                 accept
             }
@@ -688,16 +697,35 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_matrix_requires_explicit_arrow_selection_for_enter() {
+    fn keyboard_matrix_accepts_first_item_on_enter_and_leaves_shift_tab_to_focus() {
         let mut host = FakeHost::default();
         host.model.editor = TextEdit::new("SELECT us");
         host.model.completion.items = vec![suggestion("users"), suggestion("usage")];
         host.model.completion.visible = true;
         assert!(!handle_key(
             &mut host,
+            &KeyEvent {
+                key: Key::Tab,
+                mods: rune::Mods {
+                    shift: true,
+                    ..Default::default()
+                },
+            },
+            &mut Tx::default(),
+        ));
+        assert_eq!(host.model.editor.text, "SELECT us");
+        assert!(host.model.completion.visible);
+        assert!(handle_key(
+            &mut host,
             &KeyEvent::from(Key::Enter),
             &mut Tx::default(),
         ));
+        assert_eq!(host.model.editor.text, "SELECT users");
+        assert!(!host.model.completion.visible);
+
+        host.model.editor = TextEdit::new("SELECT us");
+        host.model.completion.items = vec![suggestion("users"), suggestion("usage")];
+        host.model.completion.visible = true;
         assert!(handle_key(
             &mut host,
             &KeyEvent::from(Key::Down),
