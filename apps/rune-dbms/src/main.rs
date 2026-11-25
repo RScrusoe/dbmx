@@ -300,6 +300,10 @@ enum ClipboardMode {
     System,
 }
 
+/// Completion needs both a live engine and an app handle. A dropped request
+/// must say so; the next Ctrl+Space arms a fresh retry.
+const COMPLETION_UNAVAILABLE: &str = "Completion unavailable — database not ready";
+
 #[derive(Default)]
 struct State {
     route: Route,
@@ -375,6 +379,9 @@ struct State {
     query_inspector_filter: TextEdit,
     query_tab_runtime: std::collections::HashMap<String, tabs_runtime::QueryTabRuntime>,
     query_model: query::query_view::QueryConsoleModel,
+    /// Last poll's editor focus, used to drop a completion popup when focus
+    /// leaves the SQL editor without consuming Escape.
+    sql_completion_editor_focused: bool,
     /// Process-lifetime bounded ring of completed runs, keyed by profile+db.
     query_history: query_history::QueryHistory,
     query_history_open: bool,
@@ -770,39 +777,51 @@ impl query::query_view::QueryConsoleHost for State {
         let timestamp_now = timestamp_host::now_unix_seconds();
         std::thread::spawn(move || {
             let api = query::FfiQueryApi::new(&engine);
-            let result = query::execute_request(&api, &request);
+            let result = query::execute_request_guarded(&api, &request);
             let (result, prepared) = match result {
-                Ok(Some(result)) => match grid::prepare_page_with_timestamps(
-                    format!("query:{}:{}:{}", context_key.0, context_key.1, generation),
-                    &result.page,
-                    None,
-                    timestamp_mode,
-                    timestamp_now,
-                ) {
-                    Ok(prepared) => (Ok(Some(result)), Some(prepared)),
-                    Err(_) => (Err(my_dbms_ffi::ExplorerError::QueryDecode), None),
-                },
+                Ok(Some(result)) => {
+                    let decoded = query::catch_worker_panic(|| {
+                        grid::prepare_page_with_timestamps(
+                            format!("query:{}:{}:{}", context_key.0, context_key.1, generation),
+                            &result.page,
+                            None,
+                            timestamp_mode,
+                            timestamp_now,
+                        )
+                    });
+                    match decoded {
+                        Ok(Ok(prepared)) => (Ok(Some(result)), Some(prepared)),
+                        Ok(Err(_)) => (Err(my_dbms_ffi::ExplorerError::QueryDecode), None),
+                        Err(_) => {
+                            request.token.set_worker_panic();
+                            (Err(my_dbms_ffi::ExplorerError::Explorer), None)
+                        }
+                    }
+                }
                 other => (other, None),
             };
             handle.update(move |state, _| {
-                if !query_completion_is_current(
-                    state,
-                    &context_key,
-                    &tab_id,
-                    host_generation,
-                    generation,
-                ) {
-                    return;
-                }
-                match result {
-                    Ok(Some(result)) => {
-                        state.query_prepared = prepared;
-                        query::query_view::query_completed(state, generation, Ok(result));
+                let applied = query::catch_worker_panic(|| {
+                    if !query_completion_is_current(
+                        state,
+                        &context_key,
+                        &tab_id,
+                        host_generation,
+                        generation,
+                    ) {
+                        return;
                     }
-                    Ok(None) => {}
-                    Err(error) => {
-                        query::query_view::query_completed(state, generation, Err(error));
+                    match result {
+                        Ok(Some(result)) => {
+                            state.query_prepared = prepared;
+                            query_completed_guarded(state, generation, Ok(result));
+                        }
+                        Ok(None) => {}
+                        Err(error) => query_completed_guarded(state, generation, Err(error)),
                     }
+                });
+                if applied.is_err() {
+                    settle_query_worker_panic(state);
                 }
             });
         });
@@ -810,6 +829,17 @@ impl query::query_view::QueryConsoleHost for State {
     fn dispatch_explain(&mut self, request: query::ExplainExecutionRequest) {
         if let Some(profile) = self.profiles.iter().find(|p| p.id == request.profile_id) {
             self.query_model.controller.set_engine(profile.engine);
+        }
+        if self.query_model.controller.take_load_more_settled() {
+            self.query_model.load_more_in_flight = false;
+        }
+        if self
+            .query_model
+            .controller
+            .take_explain_invalidation()
+            .is_some_and(|invalidation| invalidation.had_result)
+        {
+            clear_query_result_for_explain(self);
         }
         let generation = request.generation;
         let Some(engine) = self.engine.clone() else {
@@ -826,14 +856,19 @@ impl query::query_view::QueryConsoleHost for State {
         };
         std::thread::spawn(move || {
             let api = query::FfiQueryApi::new(&engine);
-            let result = query::execute_explain_request(&api, &request);
+            let result = query::execute_explain_request_guarded(&api, &request);
             let plan = match result {
                 Ok(Some(plan)) => Ok(plan),
                 Ok(None) => return,
                 Err(error) => Err(error),
             };
             handle.update(move |state, _| {
-                query::query_view::explain_completed(state, generation, plan);
+                let applied = query::catch_worker_panic(|| {
+                    query::query_view::explain_completed(state, generation, plan);
+                });
+                if applied.is_err() {
+                    settle_query_worker_panic(state);
+                }
             });
         });
     }
@@ -896,6 +931,14 @@ impl query::query_view::QueryConsoleHost for State {
         self.query_inspector = None;
         self.query_inspector_filter = TextEdit::default();
     }
+
+    fn dismiss_completion(&mut self) {
+        query::query_completion::dismiss_completion(self);
+    }
+
+    fn route_editor_escape(&mut self, tx: &mut Tx) -> bool {
+        route_escape_with_focus(self, tx)
+    }
 }
 
 impl query::query_view::QueryInspectorHost for State {
@@ -948,16 +991,23 @@ impl query::query_completion::CompletionHost for State {
     }
     fn dispatch_completion(&mut self, request: query::QueryCompletionRequest) {
         let Some(engine) = self.engine.clone() else {
+            self.query_model.message = COMPLETION_UNAVAILABLE.into();
             return;
         };
         let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+            self.query_model.message = COMPLETION_UNAVAILABLE.into();
             return;
         };
         std::thread::spawn(move || {
             let api = query::FfiQueryApi::new(&engine);
-            let result = query::complete_request(&api, &request);
+            let result = query::query_completion::run_worker_guarded(&api, &request);
             handle.update(move |state, _| {
-                query::query_completion::completion_completed(state, request, result);
+                let applied = query::catch_worker_panic(|| {
+                    query::query_completion::completion_completed(state, request, result);
+                });
+                if applied.is_err() {
+                    state.query_model.message = query::worker_panic_message().into();
+                }
             });
         });
     }
@@ -1513,6 +1563,81 @@ fn settle_unstarted_query(s: &mut State, cause: &str) {
     s.query_model.load_more_unavailable = true;
 }
 
+/// A panic on either side of the worker boundary must leave a terminal state,
+/// never a console stuck on Running. The controller owns the redacted copy.
+fn settle_query_worker_panic(s: &mut State) {
+    s.query_model.controller.settle_worker_panic();
+    s.query_model.message = query::worker_panic_message().into();
+    s.query_model.error = Some(query::worker_panic_message().into());
+    s.query_model.active_token = None;
+    s.query_model.load_more_in_flight = false;
+}
+
+/// An Explain that replaces a live result drops its rows and continuation.
+/// Installs a bounded zero-column page so no stale grid survives under the plan.
+fn clear_query_result_for_explain(s: &mut State) {
+    let empty = TablePageRecord {
+        columns: None,
+        column_chunks: Vec::new(),
+        offset: 0,
+        page_size: 0,
+        has_more: false,
+        connection_acquire_ms: 0,
+        metadata_ms: 0,
+        query_decode_ms: 0,
+        pool_reused: false,
+        row_count: 0,
+        column_count: 0,
+        schema_generation: s.query_grid.schema_generation().unwrap_or(1),
+        effective_sort: None,
+    };
+    if let Ok(prepared) = grid::prepare_page("query:explain-cleared", &empty, None) {
+        s.query_grid.install_page(prepared);
+    }
+    s.query_prepared = None;
+    s.query_model.result_rows = 0;
+    s.query_model.has_more = false;
+    s.query_model.last_run_sql.clear();
+    s.query_model.load_more_in_flight = false;
+    s.query_model.load_more_unavailable = false;
+}
+
+/// Guard the shared completion trampoline with the controller's result gates.
+/// A late page or a failed continuation for a superseded run must not clear a
+/// newer run's token or overwrite its status.
+fn query_completed_guarded(
+    s: &mut State,
+    generation: u64,
+    result: Result<query::QueryRunResult, my_dbms_ffi::ExplorerError>,
+) {
+    if !s.query_model.controller.is_current_run(generation) {
+        return;
+    }
+    if s.query_model.load_more_in_flight && result.is_err() {
+        let failure = s
+            .query_model
+            .active_token
+            .as_ref()
+            .and_then(|token| token.continuation_failure())
+            .map(|failure| failure.message().to_owned());
+        if !s
+            .query_model
+            .controller
+            .accept_failed_continuation(generation)
+        {
+            return;
+        }
+        let message = failure.unwrap_or_else(|| "Could not load more rows.".into());
+        s.query_model.load_more_in_flight = false;
+        s.query_model.load_more_unavailable = true;
+        s.query_model.error = Some(message.clone());
+        s.query_model.message = message;
+        s.query_model.active_token = None;
+        return;
+    }
+    query::query_view::query_completed(s, generation, result);
+}
+
 fn invalidate_query_context(s: &mut State) {
     if let Some(model) = s.cell_editor.as_mut() {
         model.cancel();
@@ -1531,6 +1656,7 @@ fn invalidate_query_context(s: &mut State) {
     s.query_history_open = false;
     s.query_model.message = "Write a query and press Command-Return".into();
     s.query_model.error = None;
+    dismiss_sql_completion_on_leave(s);
     s.query_context_key = None;
     next_generation(&mut s.query_generation);
     // Find and page-local sort describe the result that is being left behind.
@@ -1560,11 +1686,34 @@ fn query_completion_is_current(
         && state.query_model.controller.generation() == controller_generation
 }
 
+fn dismiss_sql_completion_on_leave(s: &mut State) {
+    query::query_completion::dismiss_completion(s);
+    s.sql_completion_editor_focused = false;
+}
+
 fn change_route(s: &mut State, route: Route) {
     if s.route != route {
         s.auto_refresh_pending = None;
+        if s.route == Route::Sql {
+            dismiss_sql_completion_on_leave(s);
+        }
     }
     s.route = route;
+}
+
+/// A popup belongs to the editor that requested it. If Rune moves focus to a
+/// different control while it is visible, drop it instead of leaving a stale
+/// suggestion list floating over another surface.
+fn dismiss_completion_on_focus_loss(s: &mut State, focused: Option<&str>) {
+    let in_editor = focused == Some("sql-editor");
+    if s.sql_completion_editor_focused
+        && !in_editor
+        && focused.is_some_and(|key| !key.starts_with("query-completion-"))
+        && query::query_completion::completion_visible(s)
+    {
+        dismiss_sql_completion_on_leave(s);
+    }
+    s.sql_completion_editor_focused = in_editor;
 }
 
 fn show_browse(s: &mut State) {
@@ -4724,23 +4873,25 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
     } else if s.route == Route::Overview {
         content = overview::view(s, &k).grow(1.0).min_h(0.0);
     } else if s.route == Route::Sql {
-        let query_editor = query::query_view::view(s, cx, &k)
-            .h(s.query_editor_height.max(250.0))
-            .min_h(250.0)
+        let query_editor = query::query_view::editor_view(s, cx, &k)
+            .h(s.query_editor_height.max(320.0))
+            .min_h(320.0)
             .min_w(0.0);
-        let split_handle = rune::el()
+        let split_handle = rune::row()
             .key("sql-results-splitter")
-            .h(7.0)
+            .h(9.0)
             .w_full()
+            .center()
             .cursor(Cursor::ResizeRow)
-            .fill(k.c.border_muted)
+            .fill(k.c.layer_01)
             .help("Drag to resize the SQL editor and results")
+            .child(rune::el().w(36.0).h(3.0).radius(2.0).fill(k.c.border_muted))
             .on_drag(|s: &mut State, drag: &mut Drag, tx: &mut Tx| {
                 tx.instant();
                 match drag.phase {
                     Phase::Down => drag.data = s.query_editor_height,
                     Phase::Move => {
-                        s.query_editor_height = (drag.data + drag.dy).clamp(250.0, 620.0)
+                        s.query_editor_height = (drag.data + drag.dy).clamp(320.0, 620.0)
                     }
                     _ => {}
                 }
@@ -4762,7 +4913,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .key("query-grid-find");
         let query_find_previous = Button::new("Previous match")
             .variant(ButtonVariant::Neutral)
-            .label_with(|font, ink| text("‹").font(font).color(ink))
+            .label_with(|font, ink| text("‹ Prev").font(font).color(ink))
             .help("Previous match")
             .disabled(s.query_grid.find_count() == 0)
             .on_press_tx(|s: &mut State, tx: &mut Tx| {
@@ -4773,7 +4924,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .key("query-find-previous");
         let query_find_next = Button::new("Next match")
             .variant(ButtonVariant::Neutral)
-            .label_with(|font, ink| text("›").font(font).color(ink))
+            .label_with(|font, ink| text("Next ›").font(font).color(ink))
             .help("Next match")
             .disabled(s.query_grid.find_count() == 0)
             .on_press_tx(|s: &mut State, tx: &mut Tx| {
@@ -4784,7 +4935,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .key("query-find-next");
         let query_find_clear = Button::new("Clear find")
             .variant(ButtonVariant::Neutral)
-            .label_with(|font, ink| text("×").font(font).color(ink))
+            .label_with(|font, ink| text("× Clear").font(font).color(ink))
             .help("Clear find")
             .disabled(s.query_find_text.text.is_empty())
             .on_press(|s: &mut State| {
@@ -4807,12 +4958,18 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             })
             .build(&k)
             .key("query-find-toggle");
+        let find_status = if s.query_grid.find_count() == 0 {
+            s.query_grid.find_count_text()
+        } else {
+            format!("{} matches", s.query_grid.find_count_text())
+        };
         let query_find_controls = row()
             .gap(6.0)
             .center_y()
             .child(query_find_input)
             .child(
-                text(s.query_grid.find_count_text())
+                text(find_status)
+                    .key("query-find-status")
                     .font(k.ty.small)
                     .color(k.c.text_muted),
             )
@@ -4826,34 +4983,32 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             };
             format!("Sorted by {} ({})", sort.column, direction)
         });
+        // One phase-aware status row owns the whole empty state. It sits in
+        // the results pane, never against the splitter, and Running/Error can
+        // no longer be labelled "No result columns".
+        let status_view = query::query_view::status_view(s, cx, &k);
         let results = if s.query_grid.column_count() == 0 {
             col()
                 .key("sql-results")
                 .grow(1.0)
                 .min_w(0.0)
-                .min_h(100.0)
-                .gap(8.0)
+                .min_h(0.0)
+                .gap(10.0)
+                .padding(24.0)
                 .center()
-                .child(
-                    text("No result columns")
-                        .key("sql-results-empty-title")
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base),
-                )
-                .child(
-                    text("The statement ran but described no columns.")
-                        .key("sql-results-empty-detail")
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                )
+                .child(status_view)
         } else {
             let selected_count = s.query_grid.selected_row_indices().len();
             let mut results = col()
                 .key("sql-results")
                 .grow(1.0)
                 .min_w(0.0)
-                .min_h(100.0)
+                .min_h(0.0)
                 .gap(6.0)
+                .px(8.0)
+                .pb(6.0)
+                .child(status_view)
+                .child(query::query_view::result_sql_view(s, &k).mb(2.0))
                 .child(
                     text(format!(
                         "Results · {} {}{}",
@@ -4866,7 +5021,8 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                         sort_suffix
                     ))
                     .font(k.ty.small)
-                    .color(k.c.text_muted),
+                    .color(k.c.text_muted)
+                    .pt(2.0),
                 )
                 .child(
                     grid::build_with_header_menu_layer(
@@ -4937,9 +5093,14 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             }
             results = results.child(
                 row()
+                    .key("query-results-actions")
                     .w_full()
                     .gap(6.0)
                     .center_y()
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(8.0)
+                    .fill(k.c.layer_01)
                     .child(
                         Button::new("Export selected…")
                             .variant(ButtonVariant::Neutral)
@@ -4973,9 +5134,10 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .grow(1.0)
                 .min_w(0.0)
                 .min_h(0.0)
-                .gap(0.0)
-                .child(results)
-                .child(query::query_view::query_inspector_view(s, &k))
+                .gap(8.0)
+                .px(8.0)
+                .child(results.shrink())
+                .child(query::query_view::query_inspector_view(s, &k).shrink())
         } else {
             results
         };
@@ -6880,6 +7042,7 @@ fn shell_poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let diagnostics = diagnostics_dispatch::poll(state, now, tx);
     let export = complete_table_export_dispatch::poll(state, tx);
     let auto_refresh = browse_refresh_host::poll(state, now);
+    dismiss_completion_on_focus_loss(state, tx.focused());
     let query_completion = query::query_completion::poll(state, now, tx);
     let settings_action = if state.settings_loaded {
         state.settings.poll_autosave(now)
@@ -17296,28 +17459,68 @@ mod query_results_footer_tests {
     }
 
     #[test]
-    fn mounted_sql_results_empty_columns_show_the_explicit_empty_state() {
+    fn mounted_sql_idle_shows_one_phase_appropriate_empty_state() {
         for size in [(900.0, 620.0), (1280.0, 800.0)] {
             let mut state = State::default();
             state.route = Route::Sql;
             let mut rt = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.0));
             rt.frame(0.0);
             let elements = rt.elements();
+            assert_eq!(
+                elements
+                    .iter()
+                    .filter(|element| element.key.as_deref() == Some("query-idle-prompt"))
+                    .count(),
+                1,
+                "exactly one idle empty state at {size:?}"
+            );
             assert!(elements.iter().any(|element| {
-                element.key.as_deref() == Some("sql-results-empty-title")
-                    && element.text.as_deref() == Some("No result columns")
+                element.text.as_deref() == Some("Write a query and press Command-Return")
             }));
-            assert!(elements.iter().any(|element| {
-                element.key.as_deref() == Some("sql-results-empty-detail")
-                    && element.text.as_deref()
-                        == Some("The statement ran but described no columns.")
-            }));
+            assert!(!elements
+                .iter()
+                .any(|element| element.text.as_deref() == Some("No result columns")));
             assert!(!elements
                 .iter()
                 .any(|element| element.key.as_deref() == Some("query-grid")));
             assert!(!elements
                 .iter()
                 .any(|element| element.key.as_deref() == Some("query-results-footer")));
+        }
+    }
+
+    #[test]
+    fn mounted_sql_running_and_error_use_phase_copy_not_no_columns() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let running_scene = visual_qa_workspace::state_query_running_for_test();
+            let mut rt = rune::Runtime::new(running_scene, view, size, rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            let visible = rt
+                .elements()
+                .iter()
+                .filter_map(|element| element.text.as_deref())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                visible.contains("Running query…"),
+                "running copy at {size:?}"
+            );
+            assert!(!visible.contains("No result columns"));
+
+            let error_scene = visual_qa_workspace::state_query_error_for_test();
+            let mut rt = rune::Runtime::new(error_scene, view, size, rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            let visible = rt
+                .elements()
+                .iter()
+                .filter_map(|element| element.text.as_deref())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                visible.contains("Query failed: syntax error near SELEC"),
+                "error copy at {size:?}"
+            );
+            assert!(!visible.contains("No result columns"));
         }
     }
 
@@ -17425,10 +17628,10 @@ mod query_results_footer_tests {
             empty.route = Route::Sql;
             let mut empty_rt = rune::Runtime::new(empty, view, size, rune::Env::new(true, 1.0));
             empty_rt.frame(0.0);
-            assert!(empty_rt.elements().iter().any(|e| {
-                e.key.as_deref() == Some("sql-results-empty-title")
-                    && e.text.as_deref() == Some("No result columns")
-            }));
+            assert!(empty_rt
+                .elements()
+                .iter()
+                .any(|e| { e.key.as_deref() == Some("query-idle-prompt") }));
             let mut state = State::default();
             fixture_sql_scene(&mut state);
             let mut rt = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.0));
@@ -17447,7 +17650,10 @@ mod query_results_footer_tests {
                 .find(|e| e.key.as_deref() == Some("query-export-open"))
                 .unwrap()
                 .rect;
-            assert!((button[0] - pane[0]).abs() < 1.0);
+            assert!(
+                (button[0] - pane[0] - 16.0).abs() < 1.0,
+                "action bar is inset from the results pane: {button:?} / {pane:?}"
+            );
             assert!(
                 button[2] < pane[2] / 2.0,
                 "button should be compact: {button:?} / {pane:?}"
@@ -18060,6 +18266,39 @@ mod query_find_tests {
             .elements()
             .iter()
             .any(|element| element.key.as_deref() == Some("query-grid-find") && element.focused));
+    }
+
+    #[test]
+    fn escape_from_the_editor_closes_completion_before_the_find_bar() {
+        let mut state = query_find_scene();
+        open_query_find(&mut state);
+        state.query_model.completion.visible = true;
+        state.query_model.completion.items = vec![my_dbms_ffi::SqlCompletionRecord {
+            kind: my_dbms_ffi::SqlCompletionKind::Keyword,
+            label: "SELECT".into(),
+            detail: "keyword".into(),
+        }];
+        let mut runtime = mounted(state);
+        let editor = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("sql-editor"))
+            .expect("SQL editor")
+            .rect;
+        let point = (editor[0] + editor[2] - 4.0, editor[1] + editor[3] / 2.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+
+        press_escape(&mut runtime);
+        assert!(
+            !runtime.state.query_model.completion.visible,
+            "topmost completion layer closes first"
+        );
+        assert!(runtime.state.query_find_visible, "find stays open");
+
+        press_escape(&mut runtime);
+        assert!(!runtime.state.query_find_visible, "next Escape closes find");
     }
 
     #[test]
@@ -18740,5 +18979,273 @@ mod palette_catalog_cache_tests {
         assert_eq!(cache.remove("profile"), Some(vec!["db".into()]));
         assert!(cache.recency.is_empty());
         assert!(!cache.contains_key("profile"));
+    }
+
+    mod sql_console_hygiene_tests {
+        use super::*;
+        use rune::Env;
+
+        fn completion_request() -> query::QueryCompletionRequest {
+            query::QueryCompletionRequest {
+                generation: 1,
+                profile_id: "fixture-profile".into(),
+                database: "fixture_database".into(),
+                tab_id: "tab-1".into(),
+                sql: "SELECT".into(),
+                caret_utf8: 6,
+                anchor_utf8: 6,
+                active_table: None,
+                manual: true,
+            }
+        }
+
+        #[test]
+        fn dropped_completion_reports_unavailable_on_every_retry() {
+            let mut state = State::default();
+            state.route = Route::Sql;
+            query::query_completion::CompletionHost::dispatch_completion(
+                &mut state,
+                completion_request(),
+            );
+            assert_eq!(state.query_model.message, COMPLETION_UNAVAILABLE);
+            query::query_completion::CompletionHost::dispatch_completion(
+                &mut state,
+                completion_request(),
+            );
+            assert_eq!(
+                state.query_model.message, COMPLETION_UNAVAILABLE,
+                "retry is not fenced by the previous refusal"
+            );
+        }
+
+        #[test]
+        fn ctrl_space_without_an_engine_reports_unavailable_and_can_be_retried() {
+            let mut state = State::default();
+            fixture_sql_scene(&mut state);
+            state.route = Route::Sql;
+            state.query_model.editor.focused = true;
+            let mut rt = rune::Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            assert!(
+                rt.elements()
+                    .into_iter()
+                    .find(|element| element.key.as_deref() == Some("sql-editor"))
+                    .expect("SQL editor")
+                    .focused,
+                "editor must own the chord"
+            );
+            let chord = || rune::KeyEvent {
+                key: rune::Key::Text(" ".into()),
+                mods: rune::Mods {
+                    ctrl: true,
+                    ..rune::Mods::default()
+                },
+            };
+            let mut tx = rune::Tx::default();
+            for attempt in 0..2 {
+                rt.key(chord());
+                rt.frame(1.0 / 60.0);
+                // Direct Runtime::new has no app poll hook; drive the same
+                // shell poll the real app uses. First pass arms the debounce,
+                // second delivers the request to the engine-less host.
+                shell_poll(&mut rt.state, 0.2 + attempt as f64, &mut tx);
+                shell_poll(&mut rt.state, 0.5 + attempt as f64, &mut tx);
+                assert_eq!(
+                    rt.state.query_model.message, COMPLETION_UNAVAILABLE,
+                    "Ctrl+Space attempt {attempt} must surface the honest status"
+                );
+            }
+        }
+
+        #[test]
+        fn worker_panic_settles_running_with_the_redacted_message() {
+            let mut state = State::default();
+            fixture_sql_scene(&mut state);
+            let context = query::QueryContext {
+                profile_id: "fixture-profile".into(),
+                database: "fixture_database".into(),
+                access_mode: my_dbms_ffi::ProfileAccessMode::ReadOnly,
+            };
+            let generation = match state.query_model.controller.prepare(
+                &context,
+                "SELECT 1",
+                0,
+                query::StatementSelection::Current,
+                25,
+            ) {
+                query::PrepareQuery::Dispatch(request) => request.generation,
+                other => panic!("expected an armed run: {other:?}"),
+            };
+            state.query_model.message = "Running query…".into();
+
+            settle_query_worker_panic(&mut state);
+
+            assert_eq!(state.query_model.message, query::worker_panic_message());
+            assert!(state.query_model.error.is_some());
+            assert!(state.query_model.active_token.is_none());
+            assert!(!matches!(
+                state.query_model.controller.state(),
+                query::QueryConsoleState::Running { .. }
+            ));
+            let _ = generation;
+        }
+
+        #[test]
+        fn stale_completion_cannot_clear_a_newer_run_token() {
+            let mut state = State::default();
+            fixture_sql_scene(&mut state);
+            let context = query::QueryContext {
+                profile_id: "fixture-profile".into(),
+                database: "fixture_database".into(),
+                access_mode: my_dbms_ffi::ProfileAccessMode::ReadOnly,
+            };
+            let request = match state.query_model.controller.prepare(
+                &context,
+                "SELECT 1",
+                0,
+                query::StatementSelection::Current,
+                25,
+            ) {
+                query::PrepareQuery::Dispatch(request) => request,
+                other => panic!("expected an armed run: {other:?}"),
+            };
+            state.query_model.message = "Running query…".into();
+            let token = request.token.clone();
+            state.query_model.active_token = Some(token.clone());
+
+            query_completed_guarded(
+                &mut state,
+                request.generation + 1,
+                Err(my_dbms_ffi::ExplorerError::InvalidQuery),
+            );
+
+            assert_eq!(state.query_model.message, "Running query…");
+            assert!(state.query_model.active_token.is_some());
+            assert!(!token.is_cancelled());
+        }
+
+        #[test]
+        fn completion_is_dropped_on_focus_loss_and_route_change() {
+            let mut state = State::default();
+            state.route = Route::Sql;
+            state.query_model.completion.visible = true;
+            state.sql_completion_editor_focused = true;
+            dismiss_completion_on_focus_loss(&mut state, Some("query-grid-find"));
+            assert!(!state.query_model.completion.visible);
+            assert!(!state.sql_completion_editor_focused);
+
+            state.query_model.completion.visible = true;
+            state.sql_completion_editor_focused = true;
+            dismiss_completion_on_focus_loss(&mut state, Some("sql-editor"));
+            assert!(
+                state.query_model.completion.visible,
+                "editor keeps its popup"
+            );
+            change_route(&mut state, Route::Browse);
+            assert!(!state.query_model.completion.visible);
+        }
+
+        #[test]
+        fn sql_preview_and_results_header_are_separate_rows() {
+            for size in [(900.0, 620.0), (1280.0, 800.0)] {
+                let mut rt = rune::Runtime::new(
+                    visual_qa_workspace::state_query_large_find_for_test(),
+                    view,
+                    size,
+                    Env::new(true, 1.0),
+                );
+                rt.frame(0.0);
+                let elements = rt.elements();
+                let preview = elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some("query-result-sql"))
+                    .expect("SQL preview")
+                    .rect;
+                let header = elements
+                    .iter()
+                    .find(|element| {
+                        element
+                            .text
+                            .as_deref()
+                            .is_some_and(|text| text.starts_with("Results · "))
+                    })
+                    .expect("results header")
+                    .rect;
+                assert!(
+                    preview[1] + preview[3] + 2.0 <= header[1],
+                    "preview {preview:?} must not overlap header {header:?} at {size:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn idle_prompt_keeps_breathing_room_above_the_splitter() {
+            for size in [(900.0, 620.0), (1280.0, 800.0)] {
+                let mut rt = rune::Runtime::new(
+                    visual_qa_workspace::state_query_idle_for_test(),
+                    view,
+                    size,
+                    Env::new(true, 1.0),
+                );
+                rt.frame(0.0);
+                let elements = rt.elements();
+                let prompt = elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some("query-idle-prompt"))
+                    .expect("single idle empty state")
+                    .rect;
+                let splitter = elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some("sql-results-splitter"))
+                    .expect("visible splitter")
+                    .rect;
+                // The results pane owns the empty state: it sits below the
+                // splitter with a visible gap, not against the editor edge.
+                assert!(
+                    prompt[1] >= splitter[1] + splitter[3] + 8.0,
+                    "idle prompt {prompt:?} must sit below splitter {splitter:?} with breathing room at {size:?}"
+                );
+                assert_eq!(
+                    elements
+                        .iter()
+                        .filter(|element| element.key.as_deref() == Some("query-idle-prompt"))
+                        .count(),
+                    1
+                );
+            }
+        }
+
+        #[test]
+        fn find_bar_labels_and_match_count_are_visible() {
+            let mut rt = rune::Runtime::new(
+                visual_qa_workspace::state_query_large_find_for_test(),
+                view,
+                (1280.0, 800.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            let texts = rt
+                .elements()
+                .into_iter()
+                .filter_map(|element| element.text)
+                .collect::<Vec<_>>();
+            for label in ["‹ Prev", "Next ›", "× Clear"] {
+                assert!(
+                    texts.iter().any(|text| text == label),
+                    "find control label {label:?} is missing"
+                );
+            }
+            let status = rt
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("query-find-status"))
+                .expect("match position text")
+                .text
+                .unwrap_or_default();
+            assert!(
+                status.starts_with("1 of ") && status.ends_with(" matches"),
+                "unexpected match position: {status:?}"
+            );
+        }
     }
 }

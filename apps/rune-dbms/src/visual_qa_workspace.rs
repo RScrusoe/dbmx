@@ -261,6 +261,22 @@ fn state_query_inspector() -> State {
     state
 }
 
+pub(crate) fn state_query_idle_for_test() -> State {
+    state_query_idle()
+}
+
+pub(crate) fn state_query_large_find_for_test() -> State {
+    state_query_large_find()
+}
+
+pub(crate) fn state_query_running_for_test() -> State {
+    state_query_running()
+}
+
+pub(crate) fn state_query_error_for_test() -> State {
+    state_query_error()
+}
+
 fn state_query_scratchpad() -> State {
     let mut state = state_query_results();
     crate::fixture_scratchpad_scene(&mut state);

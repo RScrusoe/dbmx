@@ -123,20 +123,40 @@ fn render_explain_error<H: QueryConsoleHost>(message: &str, kit: &Kit) -> El {
         .child(
             Button::new("Retry Explain")
                 .variant(ButtonVariant::Neutral)
-                .help("Run the Explain again for the current statement")
+                .help(
+                    "Run Explain again for the statement that failed, not the current editor text",
+                )
                 .on_press(retry_explain::<H>)
                 .build(kit)
                 .key("explain-retry"),
         )
+        .child(
+            Button::new("Dismiss")
+                .variant(ButtonVariant::Ghost)
+                .help("Hide this Explain error banner")
+                .on_press(dismiss_explain_error::<H>)
+                .build(kit)
+                .key("explain-dismiss-error"),
+        )
 }
 
-/// Re-dispatches the same single-statement Explain the query view would run.
+/// The banner is transient UI state, not a permanent fixture of the plan view.
+pub(crate) fn dismiss_explain_error<H: QueryConsoleHost>(host: &mut H) {
+    host.query_model_mut().controller.dismiss_explain_error();
+}
+
+/// Re-dispatches the statement that actually failed. Falling back to the current
+/// editor statement would let Retry explain different SQL than the banner describes.
 fn retry_explain<H: QueryConsoleHost>(host: &mut H) {
     let (sql, analyze) = {
         let model = host.query_model();
         let caret = caret_utf16(&model.editor);
-        let Some(sql) = explain_target(&model.editor.text, caret, StatementSelection::Current)
-        else {
+        let sql = model
+            .controller
+            .explain_failed_sql()
+            .map(ToOwned::to_owned)
+            .or_else(|| explain_target(&model.editor.text, caret, StatementSelection::Current));
+        let Some(sql) = sql else {
             return;
         };
         (sql, model.controller.explain_analyze())
@@ -510,5 +530,123 @@ mod tests {
             let (title, detail) = failure_copy(kind);
             assert!(!title.is_empty() && !detail.is_empty());
         }
+    }
+
+    #[test]
+    fn the_explain_error_banner_is_dismissible() {
+        use rune::{Cx, Env, Runtime};
+        fn render(host: &PlanHost, cx: &mut Cx<PlanHost>) -> El {
+            let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+            plan_view::<PlanHost>(host, &kit)
+        }
+        let mut host = PlanHost::default();
+        let context = crate::query::QueryContext {
+            profile_id: "p".into(),
+            database: "d".into(),
+            access_mode: my_dbms_ffi::ProfileAccessMode::ReadOnly,
+        };
+        let generation =
+            match host
+                .model
+                .controller
+                .prepare_explain(&context, "SELECT 1".into(), false)
+            {
+                crate::query::PrepareExplain::Dispatch(request) => request.generation,
+                other => panic!("unexpected: {other:?}"),
+            };
+        assert!(host
+            .model
+            .controller
+            .accept_explain_result(generation, Err(my_dbms_ffi::ExplorerError::InvalidQuery)));
+
+        let mut rt = Runtime::new(host, render, (900.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("explain-plan-error")));
+        assert!(rt
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("explain-dismiss-error")));
+
+        dismiss_explain_error::<PlanHost>(&mut rt.state);
+        assert!(rt.state.model.controller.explain_error().is_none());
+        rt.invalidate();
+        rt.frame(1.0);
+        rt.frame(2.0);
+        rt.frame(3.0);
+        assert!(!rt
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("explain-plan-error")));
+    }
+
+    struct RetryHost {
+        model: crate::query::query_view::QueryConsoleModel,
+        dispatched: Vec<crate::query::ExplainExecutionRequest>,
+        context: crate::query::QueryContext,
+    }
+
+    impl QueryConsoleHost for RetryHost {
+        fn query_model(&self) -> &crate::query::query_view::QueryConsoleModel {
+            &self.model
+        }
+        fn query_model_mut(&mut self) -> &mut crate::query::query_view::QueryConsoleModel {
+            &mut self.model
+        }
+        fn query_context(&self) -> Option<crate::query::QueryContext> {
+            Some(self.context.clone())
+        }
+        fn dispatch_query(&mut self, _: crate::query::QueryExecutionRequest) {}
+        fn stop_query_worker(&mut self, _: u64) {}
+        fn install_query_page(&mut self, _: my_dbms_ffi::TablePageRecord) {}
+        fn dispatch_explain(&mut self, request: crate::query::ExplainExecutionRequest) {
+            self.dispatched.push(request);
+        }
+    }
+
+    #[test]
+    fn retry_explains_the_failed_statement_not_the_current_editor_text() {
+        let context = crate::query::QueryContext {
+            profile_id: "p".into(),
+            database: "d".into(),
+            access_mode: my_dbms_ffi::ProfileAccessMode::ReadOnly,
+        };
+        let mut host = RetryHost {
+            model: crate::query::query_view::QueryConsoleModel::default(),
+            dispatched: Vec::new(),
+            context: context.clone(),
+        };
+        let generation =
+            match host
+                .model
+                .controller
+                .prepare_explain(&context, "SELECT failed".into(), false)
+            {
+                crate::query::PrepareExplain::Dispatch(request) => request.generation,
+                other => panic!("unexpected: {other:?}"),
+            };
+        assert!(host
+            .model
+            .controller
+            .accept_explain_result(generation, Err(my_dbms_ffi::ExplorerError::InvalidQuery)));
+        host.model.editor = rune::TextEdit::new("SELECT current");
+
+        retry_explain::<RetryHost>(&mut host);
+        assert_eq!(host.dispatched.len(), 1);
+        assert_eq!(host.dispatched[0].sql, "SELECT failed");
+        assert!(!host.dispatched[0].analyze);
+
+        host.model
+            .controller
+            .accept_explain_result(host.dispatched[0].generation, Ok(ExplainPlan::default()));
+        retry_explain::<RetryHost>(&mut host);
+        assert_eq!(
+            host.dispatched.len(),
+            2,
+            "a new Explain still works after success"
+        );
+        assert_eq!(host.dispatched[1].sql, "SELECT current");
     }
 }

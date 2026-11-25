@@ -25,6 +25,12 @@ const D1_CONNECTION_FAILED_MESSAGE: &str =
 /// Keep this separate from the connection-level copy used by Swift.
 const D1_QUERY_TIMED_OUT_MESSAGE: &str =
     "The Cloudflare D1 query timed out. Narrow the query and try again.";
+/// A tab switch cancels the hidden tab's run. The snapshot must carry a terminal
+/// message so returning to the tab never shows a frozen "Running query…".
+pub const TAB_SWITCH_CANCELLED_MESSAGE: &str = "Query stopped — you switched tabs.";
+/// Redacted worker-panic copy. No panic payload, SQL, or connection detail is
+/// exposed to the UI or logs.
+const WORKER_PANIC_MESSAGE: &str = "The operation stopped unexpectedly. Try again.";
 
 #[path = "query_completion.rs"]
 pub mod query_completion;
@@ -91,6 +97,7 @@ impl ContinuationFailure {
 pub struct QueryExecutionToken {
     cancelled: Arc<AtomicBool>,
     continuation_failure: Arc<AtomicU8>,
+    worker_panic: Arc<AtomicBool>,
 }
 
 impl QueryExecutionToken {
@@ -98,6 +105,7 @@ impl QueryExecutionToken {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
             continuation_failure: Arc::new(AtomicU8::new(0)),
+            worker_panic: Arc::new(AtomicBool::new(false)),
         }
     }
     pub fn cancel(&self) {
@@ -123,6 +131,14 @@ impl QueryExecutionToken {
             3 => Some(ContinuationFailure::RerunRequired),
             _ => None,
         }
+    }
+    /// Set by the guarded worker when a panic was caught before it could reach
+    /// the app thread. The controller uses it to settle with honest copy.
+    pub fn set_worker_panic(&self) {
+        self.worker_panic.store(true, Ordering::Release);
+    }
+    pub fn worker_panicked(&self) -> bool {
+        self.worker_panic.load(Ordering::Acquire)
     }
 }
 
@@ -231,6 +247,65 @@ pub enum QueryConsoleState {
 pub enum PrepareQuery {
     NoStatements,
     Dispatch(QueryExecutionRequest),
+}
+
+/// A detectable run action. The UI needs the guard and fallback branches to be
+/// visible: neither may silently start or silently replace a query.
+#[derive(Clone, Debug)]
+pub enum RunOutcome {
+    NoStatements,
+    AlreadyRunning {
+        generation: u64,
+    },
+    FellBackToCurrent {
+        generation: u64,
+        request: QueryExecutionRequest,
+    },
+    Dispatched(QueryExecutionRequest),
+}
+
+impl RunOutcome {
+    /// Honest, user-visible notice for the non-dispatch branches.
+    pub fn notice(&self) -> Option<&'static str> {
+        match self {
+            Self::NoStatements => Some("Place the caret in a SQL statement to run it."),
+            Self::AlreadyRunning { .. } => {
+                Some("A query is already running. Wait for it to finish, or Stop it first.")
+            }
+            Self::FellBackToCurrent { .. } => Some(
+                "The selection spans more than one statement, so the statement at the caret was run instead.",
+            ),
+            Self::Dispatched(_) => None,
+        }
+    }
+
+    /// The request to hand to the host's worker, when one was armed.
+    pub fn request(self) -> Option<QueryExecutionRequest> {
+        match self {
+            Self::FellBackToCurrent { request, .. } | Self::Dispatched(request) => Some(request),
+            _ => None,
+        }
+    }
+
+    pub fn generation(&self) -> Option<u64> {
+        match self {
+            Self::AlreadyRunning { generation } | Self::FellBackToCurrent { generation, .. } => {
+                Some(*generation)
+            }
+            Self::Dispatched(request) => Some(request.generation),
+            Self::NoStatements => None,
+        }
+    }
+}
+
+/// Why a run was invalidated by an Explain action, so the host can clear only
+/// the result identity that the plan replaced.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExplainInvalidation {
+    /// Exact SQL the Explain targets. Never logged or rendered.
+    pub sql: String,
+    /// True when a query result (rows or a buffered continuation) was present.
+    pub had_result: bool,
 }
 
 /// Injectable boundary for deterministic tests; production can use `FfiQueryApi`.
@@ -507,6 +582,16 @@ pub(crate) struct QueryControllerSession {
     explain_error: Option<String>,
     explain_visible: bool,
     explain_expanded: HashSet<u64>,
+    explain_sql: String,
+    explain_failed_sql: Option<String>,
+    /// Terminal copy for a run that was cancelled by leaving its tab.
+    terminal_message: Option<String>,
+}
+
+impl QueryControllerSession {
+    pub(crate) fn terminal_message(&self) -> Option<&str> {
+        self.terminal_message.as_deref()
+    }
 }
 
 pub struct QueryConsoleController {
@@ -521,6 +606,17 @@ pub struct QueryConsoleController {
     continuation_guard: Option<QueryContinuationGuard>,
     last_loaded_rows: u64,
     last_statements_completed: usize,
+    load_more_in_flight: bool,
+    /// One-shot: a page request was cancelled by a supersede or tab switch. The
+    /// host mirrors this onto its own Load more flag.
+    load_more_settled: bool,
+    /// One-shot: Explain replaced a query result, so stale rows/has_more/SQL
+    /// must not survive into the plan view.
+    explain_invalidation: Option<ExplainInvalidation>,
+    /// Exact SQL of the in-flight or last completed Explain. A retry reuses the
+    /// statement that actually failed instead of whatever the editor now holds.
+    explain_sql: String,
+    explain_failed_sql: Option<String>,
     /// Process-lifetime EXPLAIN plan for the most recent Explain action. A rerun,
     /// cancel, or a new Explain clears it; it is never persisted.
     explain_plan: Option<ExplainPlan>,
@@ -552,6 +648,11 @@ impl QueryConsoleController {
             continuation_guard: None,
             last_loaded_rows: 0,
             last_statements_completed: 0,
+            load_more_in_flight: false,
+            load_more_settled: false,
+            explain_invalidation: None,
+            explain_sql: String::new(),
+            explain_failed_sql: None,
             explain_plan: None,
             explain_generation: 0,
             explain_token: None,
@@ -595,6 +696,40 @@ impl QueryConsoleController {
             .as_ref()
             .map(QueryContinuationGuard::id)
     }
+    /// True while a Load more page request is armed. The host mirrors this onto
+    /// its own flag so a supersede cannot strand a disabled button.
+    pub fn load_more_in_flight(&self) -> bool {
+        self.load_more_in_flight
+    }
+    /// Consume the one-shot notice that an in-flight page request was settled
+    /// by a supersede, cancel, or tab switch.
+    pub fn take_load_more_settled(&mut self) -> bool {
+        std::mem::take(&mut self.load_more_settled)
+    }
+    /// Consume the result identity an Explain replaced. The host clears rows,
+    /// `has_more` and `last_run_sql` so a plan never sits over stale results.
+    pub fn take_explain_invalidation(&mut self) -> Option<ExplainInvalidation> {
+        self.explain_invalidation.take()
+    }
+    /// True only for the current, uncancelled run. Hosts must fence model
+    /// mutations on this before applying a failed continuation page.
+    pub fn is_current_run(&self, generation: u64) -> bool {
+        generation == self.generation
+            && self
+                .active_token
+                .as_ref()
+                .is_some_and(|token| !token.is_cancelled())
+    }
+    /// Fence and settle a failed Load more page. Returns false for a stale
+    /// completion, so the caller must not mutate the newer run's model.
+    pub fn accept_failed_continuation(&mut self, generation: u64) -> bool {
+        if !self.is_current_run(generation) {
+            return false;
+        }
+        self.load_more_in_flight = false;
+        self.active_token = None;
+        true
+    }
 
     /// Move this tab's plan, continuation and result identity out of the shared
     /// console. Work still in flight is abandoned: its tab/generation fence
@@ -609,6 +744,11 @@ impl QueryConsoleController {
             token.cancel();
         }
         self.active_token = None;
+        if self.load_more_in_flight {
+            self.load_more_settled = true;
+            self.load_more_in_flight = false;
+        }
+        let was_running = matches!(self.state, QueryConsoleState::Running { .. });
         let state = match &self.state {
             QueryConsoleState::Running { generation, .. } => QueryConsoleState::Cancelled {
                 generation: *generation,
@@ -629,6 +769,9 @@ impl QueryConsoleController {
             explain_error: self.explain_error.take(),
             explain_visible: self.explain_visible,
             explain_expanded: std::mem::take(&mut self.explain_expanded),
+            explain_sql: std::mem::take(&mut self.explain_sql),
+            explain_failed_sql: self.explain_failed_sql.take(),
+            terminal_message: was_running.then(|| TAB_SWITCH_CANCELLED_MESSAGE.to_owned()),
         };
         self.clear_explain();
         self.state = QueryConsoleState::Cancelled {
@@ -654,8 +797,11 @@ impl QueryConsoleController {
         self.explain_error = session.explain_error;
         self.explain_visible = session.explain_visible;
         self.explain_expanded = session.explain_expanded;
+        self.explain_sql = session.explain_sql;
+        self.explain_failed_sql = session.explain_failed_sql;
         self.explain_running = false;
         self.active_token = None;
+        self.load_more_in_flight = false;
     }
 
     /// Settle a run the host could not dispatch so Running cannot stay latched.
@@ -663,6 +809,7 @@ impl QueryConsoleController {
     /// delivered completion can still supply engine-specific error copy.
     pub fn settle_unstarted_query(&mut self, message: impl Into<String>) {
         let message = message.into();
+        self.settle_load_more();
         self.state = match std::mem::replace(&mut self.state, QueryConsoleState::Idle) {
             QueryConsoleState::Running { generation, .. } => QueryConsoleState::Failed {
                 generation,
@@ -670,6 +817,29 @@ impl QueryConsoleController {
             },
             other => other,
         };
+    }
+
+    /// Last-resort controller-side settle for a worker panic or a lost host
+    /// completion. Leaves Running only with a terminal failure state.
+    pub fn settle_worker_panic(&mut self) {
+        self.settle_load_more();
+        self.state = match std::mem::replace(&mut self.state, QueryConsoleState::Idle) {
+            QueryConsoleState::Running { generation, .. }
+            | QueryConsoleState::Succeeded { generation, .. } => QueryConsoleState::Failed {
+                generation,
+                message: WORKER_PANIC_MESSAGE.to_owned(),
+            },
+            other => other,
+        };
+        self.explain_running = false;
+        self.explain_error = Some(WORKER_PANIC_MESSAGE.to_owned());
+    }
+
+    fn settle_load_more(&mut self) {
+        if self.load_more_in_flight {
+            self.load_more_settled = true;
+        }
+        self.load_more_in_flight = false;
     }
 
     // -- Explain plan state (process-lifetime, generation-fenced) ------------
@@ -698,9 +868,26 @@ impl QueryConsoleController {
     pub fn settle_unstarted_explain(&mut self, message: impl Into<String>) {
         self.explain_running = false;
         self.explain_error = Some(message.into());
+        if !self.explain_sql.is_empty() {
+            self.explain_failed_sql = Some(self.explain_sql.clone());
+        }
     }
     pub fn explain_error(&self) -> Option<&str> {
         self.explain_error.as_deref()
+    }
+    /// Dismiss the error banner without retrying. The next Explain prepares its
+    /// own SQL, so no retry target may survive the dismissal.
+    pub fn dismiss_explain_error(&mut self) {
+        self.explain_error = None;
+        self.explain_failed_sql = None;
+    }
+    /// SQL of the failed Explain, used by Retry so it explains the statement
+    /// that actually failed rather than whatever the editor holds now.
+    pub fn explain_failed_sql(&self) -> Option<&str> {
+        self.explain_failed_sql.as_deref()
+    }
+    pub fn explain_sql(&self) -> &str {
+        &self.explain_sql
     }
     pub fn explain_expanded(&self, id: u64) -> bool {
         self.explain_expanded.contains(&id)
@@ -726,6 +913,11 @@ impl QueryConsoleController {
         self.explain_analyze = analyze;
         self.explain_visible = true;
         self.explain_running = true;
+        self.explain_sql = sql.clone();
+        self.explain_invalidation = Some(ExplainInvalidation {
+            sql: sql.clone(),
+            had_result: self.last_loaded_rows > 0 || self.continuation_guard.is_some(),
+        });
         let token = QueryExecutionToken::new();
         self.explain_token = Some(token.clone());
         self.active_access_mode = Some(context.access_mode);
@@ -755,11 +947,16 @@ impl QueryConsoleController {
         {
             return false;
         }
+        let worker_panicked = self
+            .explain_token
+            .as_ref()
+            .is_some_and(QueryExecutionToken::worker_panicked);
         self.explain_token = None;
         self.explain_running = false;
         match result {
             Ok(plan) => {
                 self.explain_error = None;
+                self.explain_failed_sql = None;
                 self.explain_plan = Some(plan.clone());
                 self.explain_expanded.clear();
                 if let Some(root) = &plan.root {
@@ -768,11 +965,12 @@ impl QueryConsoleController {
             }
             Err(error) => {
                 self.explain_plan = None;
-                self.explain_error = Some(query_error_message(
-                    error,
-                    self.active_access_mode,
-                    self.active_engine,
-                ));
+                self.explain_failed_sql = Some(self.explain_sql.clone());
+                self.explain_error = Some(if worker_panicked {
+                    WORKER_PANIC_MESSAGE.to_owned()
+                } else {
+                    explain_error_message(error, self.active_access_mode, self.active_engine)
+                });
             }
         }
         true
@@ -788,14 +986,22 @@ impl QueryConsoleController {
         self.explain_expanded.clear();
     }
 
-    pub fn prepare(
+    /// Explicit action outcome. Use this instead of `prepare` when the host
+    /// needs to surface the running guard or a selection fallback honestly.
+    pub fn prepare_with_outcome(
         &mut self,
         context: &QueryContext,
         source: &str,
         caret_utf16: usize,
         selection: StatementSelection,
         row_limit: u32,
-    ) -> PrepareQuery {
+    ) -> RunOutcome {
+        if matches!(self.state, QueryConsoleState::Running { .. }) {
+            // B1: a second Cmd+Return must not supersede the first run.
+            return RunOutcome::AlreadyRunning {
+                generation: self.generation,
+            };
+        }
         let segments = query_statement::statements(source);
         let selected: Vec<SqlStatement> = match selection {
             StatementSelection::All => segments,
@@ -807,7 +1013,7 @@ impl QueryConsoleController {
         };
         let statements: Vec<String> = selected.into_iter().map(|segment| segment.text).collect();
         if statements.is_empty() {
-            return PrepareQuery::NoStatements;
+            return RunOutcome::NoStatements;
         }
 
         self.supersede();
@@ -831,6 +1037,87 @@ impl QueryConsoleController {
             generation,
             statement_count: statements.len(),
         };
+        RunOutcome::Dispatched(request)
+    }
+
+    /// Run an editor selection, or report that it spanned statements and the
+    /// statement at the caret was run instead. The fallback is detectable so
+    /// the host cannot silently mislabel what was sent.
+    pub fn prepare_selection_with_outcome(
+        &mut self,
+        context: &QueryContext,
+        source: &str,
+        caret_utf16: usize,
+        selected_sql: &str,
+        row_limit: u32,
+    ) -> RunOutcome {
+        if query_statement::single_statement(selected_sql).is_some() {
+            return self.prepare_with_outcome(
+                context,
+                selected_sql,
+                0,
+                StatementSelection::All,
+                row_limit,
+            );
+        }
+        match self.prepare_with_outcome(
+            context,
+            source,
+            caret_utf16,
+            StatementSelection::Current,
+            row_limit,
+        ) {
+            RunOutcome::Dispatched(request) => RunOutcome::FellBackToCurrent {
+                generation: request.generation,
+                request,
+            },
+            other => other,
+        }
+    }
+
+    /// Legacy compatibility entry point. Hosts that want the running guard and
+    /// honest fallback notices must call `prepare_with_outcome` (or
+    /// `prepare_selection_with_outcome`); this path preserves the historical
+    /// supersede behavior so existing hosts and their tests stay unchanged.
+    pub fn prepare(
+        &mut self,
+        context: &QueryContext,
+        source: &str,
+        caret_utf16: usize,
+        selection: StatementSelection,
+        row_limit: u32,
+    ) -> PrepareQuery {
+        let segments = query_statement::statements(source);
+        let selected: Vec<SqlStatement> = match selection {
+            StatementSelection::All => segments,
+            StatementSelection::Current => {
+                query_statement::statement_at_utf16(source, &segments, caret_utf16)
+                    .into_iter()
+                    .collect()
+            }
+        };
+        let statements: Vec<String> = selected.into_iter().map(|segment| segment.text).collect();
+        if statements.is_empty() {
+            return PrepareQuery::NoStatements;
+        }
+        self.supersede();
+        let generation = self.generation;
+        let request = QueryExecutionRequest {
+            generation,
+            profile_id: context.profile_id.clone(),
+            database: context.database.clone(),
+            statements,
+            row_limit: row_limit.clamp(1, MAX_QUERY_ROWS),
+            token: QueryExecutionToken::new(),
+            continuation: None,
+        };
+        self.active_token = Some(request.token.clone());
+        self.active_access_mode = Some(context.access_mode);
+        self.last_context = Some(context.clone());
+        self.state = QueryConsoleState::Running {
+            generation,
+            statement_count: request.statements.len(),
+        };
         PrepareQuery::Dispatch(request)
     }
 
@@ -843,6 +1130,7 @@ impl QueryConsoleController {
             token.cancel();
         }
         self.active_token = None;
+        self.settle_load_more();
         self.generation = self.generation.wrapping_add(1);
         self.continuation_guard = None;
         self.clear_explain();
@@ -865,7 +1153,12 @@ impl QueryConsoleController {
         {
             return false;
         }
+        let worker_panicked = self
+            .active_token
+            .as_ref()
+            .is_some_and(QueryExecutionToken::worker_panicked);
         self.active_token = None;
+        self.settle_load_more();
         self.state = match result {
             Ok(value) => {
                 if let Some(guard) = value.continuation_guard {
@@ -880,7 +1173,11 @@ impl QueryConsoleController {
             }
             Err(error) => QueryConsoleState::Failed {
                 generation,
-                message: query_error_message(error, self.active_access_mode, self.active_engine),
+                message: if worker_panicked {
+                    WORKER_PANIC_MESSAGE.to_owned()
+                } else {
+                    query_error_message(error, self.active_access_mode, self.active_engine)
+                },
             },
         };
         true
@@ -892,6 +1189,7 @@ impl QueryConsoleController {
     /// duplicate page result is fenced off.
     pub fn abandon_failed_continuation(&mut self) {
         self.active_token = None;
+        self.settle_load_more();
     }
 
     /// Build the next continuation page request for the current run. Returns
@@ -918,6 +1216,8 @@ impl QueryConsoleController {
         // Arm the one-shot result gate so this page can be accepted, and so a
         // rerun's `supersede` fences it off by cancelling the same token.
         self.active_token = Some(request.token.clone());
+        self.load_more_in_flight = true;
+        self.load_more_settled = false;
         Some(request)
     }
 
@@ -929,6 +1229,7 @@ impl QueryConsoleController {
             token.cancel();
         }
         self.active_token = None;
+        self.settle_load_more();
         self.generation = self.generation.wrapping_add(1);
         self.continuation_guard = None;
         // A rerun invalidates any earlier plan; a new Explain rebuilds it.
@@ -1020,6 +1321,51 @@ pub fn execute_request(
 
 /// Executes one Explain request on a worker. The result is a bounded typed plan
 /// (or `None` when cancelled); no grid page is produced or installed here.
+/// Catch a panic anywhere in the worker's typed dispatch. The panic payload is
+/// never inspected or logged; the caller receives a redacted failure it can
+/// deliver through the normal app-thread settle path.
+pub fn catch_worker_panic<T>(work: impl FnOnce() -> T) -> Result<T, WorkerPanic> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(|_| WorkerPanic)
+}
+
+/// The one redacted message hosts may show for a caught worker panic.
+pub fn worker_panic_message() -> &'static str {
+    WORKER_PANIC_MESSAGE
+}
+
+/// Marker for a caught worker panic. Deliberately carries no payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkerPanic;
+
+/// Panic-safe wrapper for the query worker. Marks the token so the controller
+/// can settle with panic-specific copy instead of a misleading SQL error.
+pub fn execute_request_guarded(
+    api: &dyn QueryApi,
+    request: &QueryExecutionRequest,
+) -> Result<Option<QueryRunResult>, ExplorerError> {
+    match catch_worker_panic(|| execute_request(api, request)) {
+        Ok(result) => result,
+        Err(_) => {
+            request.token.set_worker_panic();
+            Err(ExplorerError::Explorer)
+        }
+    }
+}
+
+/// Panic-safe wrapper for the Explain worker.
+pub fn execute_explain_request_guarded(
+    api: &dyn QueryApi,
+    request: &ExplainExecutionRequest,
+) -> Result<Option<ExplainPlan>, ExplorerError> {
+    match catch_worker_panic(|| execute_explain_request(api, request)) {
+        Ok(result) => result,
+        Err(_) => {
+            request.token.set_worker_panic();
+            Err(ExplorerError::Explorer)
+        }
+    }
+}
+
 pub fn execute_explain_request(
     api: &dyn QueryApi,
     request: &ExplainExecutionRequest,
@@ -1083,6 +1429,29 @@ fn query_error_message(
             Some(ProfileAccessMode::ReadOnly) => "This connection is read-only. Only one read statement (SELECT, WITH, SHOW, DESCRIBE, or EXPLAIN — including EXPLAIN ANALYZE) can run here.".into(),
             _ => "Only one statement can run at a time, and USE is not allowed here — the database comes from the active tab.".into(),
         },
+        other => safe_error_message(other, engine),
+    }
+}
+
+/// Explain is a read action with tighter policy than a plain query: ANALYZE
+/// must not be presented as an ordinary "write is not allowed" run failure.
+/// Phrases are kept so the banner classifier still finds the policy category.
+fn explain_error_message(
+    error: ExplorerError,
+    access_mode: Option<ProfileAccessMode>,
+    engine: ProfileEngine,
+) -> String {
+    match error {
+        ExplorerError::InvalidQuery => match access_mode {
+            Some(ProfileAccessMode::ReadOnly) => "Explain was refused: this connection is read-only. Only one read statement may be explained, and ANALYZE is limited to reads.".into(),
+            _ => "Explain was refused: only one statement may be explained at a time, and USE is not allowed here — the database comes from the active tab.".into(),
+        },
+        ExplorerError::QueryDecode => {
+            "The query plan could not be decoded. Retry the Explain.".into()
+        }
+        ExplorerError::OperationTimedOut => {
+            "Explain timed out. Narrow the statement and try again.".into()
+        }
         other => safe_error_message(other, engine),
     }
 }
@@ -1819,5 +2188,263 @@ mod tests {
         assert!(controller.explain_error().is_some());
         assert!(!controller
             .accept_explain_result(request.generation.wrapping_sub(1), Ok(sample_plan(true))));
+    }
+
+    fn dispatch_current(
+        controller: &mut QueryConsoleController,
+        sql: &str,
+    ) -> QueryExecutionRequest {
+        match controller.prepare_with_outcome(
+            &context(ProfileAccessMode::ReadOnly),
+            sql,
+            0,
+            StatementSelection::Current,
+            25,
+        ) {
+            RunOutcome::Dispatched(request) => request,
+            other => panic!("expected a dispatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_second_run_while_running_is_refused_without_superseding_the_first() {
+        let mut controller = QueryConsoleController::new();
+        let first = dispatch_current(&mut controller, "SELECT 1");
+        let generation = controller.generation();
+        let second = controller.prepare_with_outcome(
+            &context(ProfileAccessMode::ReadOnly),
+            "SELECT 2",
+            0,
+            StatementSelection::Current,
+            25,
+        );
+        assert!(matches!(second, RunOutcome::AlreadyRunning { .. }));
+        assert!(second.notice().unwrap().contains("already running"));
+        assert_eq!(
+            controller.generation(),
+            generation,
+            "no generation was burned"
+        );
+        assert!(!first.token.is_cancelled(), "the first run is still armed");
+        assert!(matches!(
+            controller.state(),
+            QueryConsoleState::Running { .. }
+        ));
+    }
+
+    #[test]
+    fn a_multi_statement_selection_reports_the_fallback_and_runs_the_current_statement() {
+        let mut controller = QueryConsoleController::new();
+        let source = "SELECT 1; SELECT 2";
+        let outcome = controller.prepare_selection_with_outcome(
+            &context(ProfileAccessMode::ReadOnly),
+            source,
+            0,
+            source,
+            25,
+        );
+        let notice = outcome.notice().expect("a fallback is visible").to_owned();
+        assert!(notice.contains("more than one statement"), "{notice}");
+        let request = outcome.request().expect("the fallback still runs SQL");
+        assert_eq!(request.statements, vec!["SELECT 1".to_owned()]);
+        assert!(matches!(
+            controller.state(),
+            QueryConsoleState::Running {
+                statement_count: 1,
+                ..
+            }
+        ));
+
+        let mut single = QueryConsoleController::new();
+        let direct = single.prepare_selection_with_outcome(
+            &context(ProfileAccessMode::ReadOnly),
+            source,
+            0,
+            "SELECT 2",
+            25,
+        );
+        assert!(direct.notice().is_none());
+        assert_eq!(
+            direct.request().unwrap().statements,
+            vec!["SELECT 2".to_owned()]
+        );
+    }
+
+    #[test]
+    fn explain_settles_an_inflight_load_more_and_invalidates_the_stale_result() {
+        let mut controller = QueryConsoleController::new();
+        let api = ContinuingApi::new();
+        first_continuation_run(&mut controller, &api);
+        let stale = controller.prepare_load_more().unwrap();
+        assert!(controller.load_more_in_flight());
+
+        let request = match controller.prepare_explain(
+            &context(ProfileAccessMode::ReadOnly),
+            "SELECT 1".into(),
+            false,
+        ) {
+            PrepareExplain::Dispatch(request) => request,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert!(controller.take_load_more_settled());
+        assert!(!controller.load_more_in_flight());
+        assert!(
+            !controller.take_load_more_settled(),
+            "the notice is one-shot"
+        );
+        assert!(stale.token.is_cancelled());
+        assert!(!controller.accept_result(
+            stale.generation,
+            Ok(QueryRunResult {
+                page: bounded_page(50, false),
+                statements_completed: 1,
+                continuation_guard: None,
+                rerun_notice: None,
+            })
+        ));
+        assert_eq!(
+            controller.take_explain_invalidation(),
+            Some(ExplainInvalidation {
+                sql: "SELECT 1".into(),
+                had_result: true,
+            })
+        );
+        assert!(controller.take_explain_invalidation().is_none());
+        assert_eq!(request.sql, "SELECT 1");
+    }
+
+    #[test]
+    fn tab_switch_session_carries_a_terminal_message_and_cancels_the_run() {
+        let mut controller = QueryConsoleController::new();
+        let first = dispatch_current(&mut controller, "SELECT 1");
+        let session = controller.take_session();
+        assert_eq!(
+            session.terminal_message(),
+            Some(TAB_SWITCH_CANCELLED_MESSAGE)
+        );
+        assert!(first.token.is_cancelled());
+        assert!(matches!(session.state, QueryConsoleState::Cancelled { .. }));
+        controller.restore_session(session);
+        assert!(matches!(
+            controller.state(),
+            QueryConsoleState::Cancelled { .. }
+        ));
+        assert!(!controller.load_more_in_flight());
+    }
+
+    #[test]
+    fn a_stale_failed_continuation_cannot_settle_a_newer_run() {
+        let mut controller = QueryConsoleController::new();
+        let api = ContinuingApi::new();
+        let first = first_continuation_run(&mut controller, &api);
+        let page = controller.prepare_load_more().unwrap();
+        let second = dispatch_current(&mut controller, "SELECT 2");
+        assert!(!controller.is_current_run(first.generation));
+        assert!(!controller.accept_failed_continuation(page.generation));
+        assert!(controller.is_current_run(second.generation));
+        assert!(controller.accept_failed_continuation(second.generation));
+        assert!(!controller.is_current_run(second.generation));
+    }
+
+    struct PanicApi;
+    impl QueryApi for PanicApi {
+        fn execute_query(
+            &self,
+            _: String,
+            _: String,
+            _: QueryInput,
+        ) -> Result<TablePageRecord, ExplorerError> {
+            panic!("simulated worker panic")
+        }
+        fn execute_query_continuation_detailed_with_run_token(
+            &self,
+            _: String,
+            _: String,
+            _: QueryInput,
+            _: u64,
+        ) -> Result<QueryContinuationStartOutcome, ExplorerError> {
+            panic!("simulated worker panic")
+        }
+        fn execute_explain(
+            &self,
+            _: String,
+            _: String,
+            _: String,
+            _: bool,
+        ) -> Result<ExplainPlan, ExplorerError> {
+            panic!("simulated worker panic")
+        }
+        fn complete_sql(
+            &self,
+            _: String,
+            _: String,
+            _: String,
+            _: u64,
+            _: Option<String>,
+        ) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
+            panic!("simulated worker panic")
+        }
+    }
+
+    #[test]
+    fn a_caught_query_worker_panic_settles_with_redacted_copy() {
+        let mut controller = QueryConsoleController::new();
+        let request = dispatch_current(&mut controller, "SELECT 1");
+        let error = execute_request_guarded(&PanicApi, &request).unwrap_err();
+        assert!(matches!(error, ExplorerError::Explorer));
+        assert!(request.token.worker_panicked());
+        assert!(controller.accept_result(request.generation, Err(error)));
+        match controller.state() {
+            QueryConsoleState::Failed { message, .. } => {
+                assert_eq!(message, WORKER_PANIC_MESSAGE);
+                assert!(!message.contains("simulated"), "{message}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_caught_explain_worker_panic_settles_with_redacted_copy() {
+        let mut controller = QueryConsoleController::new();
+        let request = match controller.prepare_explain(
+            &context(ProfileAccessMode::ReadOnly),
+            "SELECT 1".into(),
+            false,
+        ) {
+            PrepareExplain::Dispatch(request) => request,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let error = execute_explain_request_guarded(&PanicApi, &request).unwrap_err();
+        assert!(request.token.worker_panicked());
+        assert!(controller.accept_explain_result(request.generation, Err(error)));
+        assert_eq!(controller.explain_error(), Some(WORKER_PANIC_MESSAGE));
+        assert!(!controller.explain_running());
+    }
+
+    #[test]
+    fn explain_policy_errors_use_explain_specific_copy() {
+        let mut controller = QueryConsoleController::new();
+        let request = match controller.prepare_explain(
+            &context(ProfileAccessMode::ReadOnly),
+            "DELETE FROM t".into(),
+            false,
+        ) {
+            PrepareExplain::Dispatch(request) => request,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert!(
+            controller.accept_explain_result(request.generation, Err(ExplorerError::InvalidQuery))
+        );
+        let message = controller.explain_error().unwrap();
+        assert!(message.starts_with("Explain was refused:"), "{message}");
+        assert!(!message.contains("including EXPLAIN ANALYZE"), "{message}");
+        assert_eq!(
+            controller.explain_failed_sql(),
+            Some("DELETE FROM t"),
+            "retry must target the failed SQL"
+        );
+        controller.dismiss_explain_error();
+        assert!(controller.explain_error().is_none());
+        assert!(controller.explain_failed_sql().is_none());
     }
 }

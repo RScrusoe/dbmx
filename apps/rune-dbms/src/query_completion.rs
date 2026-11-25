@@ -430,6 +430,19 @@ pub fn run_worker(
     complete_request(api, request)
 }
 
+/// Panic-safe completion worker. A caught panic is delivered as a redacted
+/// engine error, which `completion_completed` treats as a dismissed popup; no
+/// panic payload or SQL reaches the UI or logs.
+pub fn run_worker_guarded(
+    api: &dyn QueryApi,
+    request: &QueryCompletionRequest,
+) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
+    match crate::query::catch_worker_panic(|| complete_request(api, request)) {
+        Ok(result) => result,
+        Err(_) => Err(ExplorerError::Explorer),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -930,5 +943,43 @@ mod tests {
         host.snapshot.as_mut().unwrap().sql = "SELECT x".into();
         completion_completed(&mut host, stale, Ok(vec![suggestion("xray")]));
         assert!(!host.model.completion.visible);
+    }
+
+    #[test]
+    fn a_caught_completion_worker_panic_returns_a_redacted_failure() {
+        struct PanicApi;
+        impl QueryApi for PanicApi {
+            fn execute_query(
+                &self,
+                _: String,
+                _: String,
+                _: QueryInput,
+            ) -> Result<TablePageRecord, ExplorerError> {
+                unreachable!()
+            }
+            fn complete_sql(
+                &self,
+                _: String,
+                _: String,
+                _: String,
+                _: u64,
+                _: Option<String>,
+            ) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
+                panic!("simulated completion panic")
+            }
+        }
+        let request = QueryCompletionRequest {
+            generation: 1,
+            profile_id: "p".into(),
+            database: "d".into(),
+            tab_id: "t".into(),
+            sql: "SELECT ".into(),
+            caret_utf8: 7,
+            anchor_utf8: 7,
+            active_table: None,
+            manual: true,
+        };
+        let error = run_worker_guarded(&PanicApi, &request).unwrap_err();
+        assert!(matches!(error, ExplorerError::Explorer));
     }
 }
