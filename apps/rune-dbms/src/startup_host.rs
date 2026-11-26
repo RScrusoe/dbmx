@@ -1119,4 +1119,262 @@ mod tests {
         assert!(state.import_busy);
         assert!(state.import_notice.is_none());
     }
+
+    fn install_test_handle() -> (App<State>, Option<rune::AppHandle<State>>) {
+        let sink = App::new(AppSpec::new(
+            "startup host worker sink",
+            (100.0, 100.0),
+            State::default,
+            crate::view,
+        ));
+        let previous = ACTIVE_HANDLE.with(|handle| {
+            let previous = handle.lock().expect("handle lock").clone();
+            *handle.lock().expect("handle lock") = Some(sink.handle());
+            previous
+        });
+        (sink, previous)
+    }
+
+    fn restore_test_handle(previous: Option<rune::AppHandle<State>>, sink: App<State>) {
+        ACTIVE_HANDLE.with(|handle| *handle.lock().expect("handle lock") = previous);
+        drop(sink);
+    }
+
+    #[test]
+    fn saved_resolution_accepts_an_exact_database_match_and_one_table_refresh() {
+        let result = resolve_saved_with(
+            Some("tenant"),
+            Some("events"),
+            || Ok(vec![]),
+            || Ok(Some("tenant".into())),
+            |database, refresh| {
+                assert_eq!(database, "tenant");
+                Ok(if refresh {
+                    vec!["events".into()]
+                } else {
+                    vec![]
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(result, (vec!["tenant".into()], vec!["events".into()]));
+    }
+
+    #[test]
+    fn saved_resolution_rejects_a_renamed_or_missing_database() {
+        let renamed = resolve_saved_with(
+            Some("tenant"),
+            Some("events"),
+            || Ok(vec![]),
+            || Ok(Some("renamed".into())),
+            |_, _| panic!("a renamed database has no table catalog"),
+        )
+        .unwrap_err();
+        let missing = resolve_saved_with(
+            Some("tenant"),
+            Some("events"),
+            || Ok(vec![]),
+            || Ok(None),
+            |_, _| panic!("a missing database has no table catalog"),
+        )
+        .unwrap_err();
+        assert_eq!(renamed, "The saved database is no longer available.");
+        assert_eq!(missing, "The saved database is no longer available.");
+    }
+
+    #[test]
+    fn saved_resolution_reports_a_table_missing_after_refresh() {
+        let error = resolve_saved_with(
+            Some("tenant"),
+            Some("events"),
+            || Ok(vec!["tenant".into()]),
+            || panic!("already cataloged"),
+            |_, _| Ok(vec![]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "The saved table is no longer available. Choose another destination."
+        );
+    }
+
+    #[test]
+    fn resolution_rejects_a_renamed_or_missing_database_exactly() {
+        let renamed = resolve_with(
+            &target(),
+            || Ok(vec![]),
+            || Ok(Some("renamed".into())),
+            |_| panic!("renamed database has no table catalog"),
+        )
+        .unwrap_err();
+        assert_eq!(renamed, "The database tenant could not be found.");
+
+        let result = resolve_with(
+            &target(),
+            || Ok(vec![]),
+            || Ok(Some("tenant".into())),
+            |refresh| Ok(if refresh { vec![] } else { vec![] }),
+        )
+        .unwrap_err();
+        assert_eq!(result, "The table events could not be found in tenant.");
+    }
+
+    #[test]
+    fn catalog_completeness_handles_profile_only_and_unlisted_database() {
+        let state = State::default();
+        let identity = tabs::TabIdentity {
+            profile_id: None,
+            database: Some("tenant".into()),
+            table: Some("events".into()),
+        };
+        assert!(selected_catalogs_are_complete(&state, &identity));
+
+        let identity = tabs::TabIdentity {
+            profile_id: Some("synthetic".into()),
+            database: Some("tenant".into()),
+            table: None,
+        };
+        assert!(!selected_catalogs_are_complete(&state, &identity));
+    }
+
+    #[test]
+    fn restore_entry_points_dispatch_workers_when_a_handle_is_available() {
+        let (sink, previous) = install_test_handle();
+        let mut state = restored_state();
+        state.profiles = vec![profile_record("synthetic")];
+        state.engine = Some(test_engine("restore-worker"));
+        state.palette_database_catalogs.entries.clear();
+        let startup_generation = state.startup_generation;
+        restore_saved_active(&mut state, startup_generation);
+        assert!(state.loading);
+        assert_eq!(state.status, "Restoring saved destination…");
+
+        let mut other = restored_state();
+        other.profiles = vec![profile_record("synthetic")];
+        other.engine = Some(test_engine("restore-catalogs-worker"));
+        other.palette_database_catalogs.entries.clear();
+        restore_selected_saved_catalogs(&mut other);
+        restore_test_handle(previous, sink);
+    }
+
+    #[test]
+    fn opening_a_recent_destination_dispatches_a_worker_and_bumps_context_generations() {
+        let (sink, previous) = install_test_handle();
+        let mut state = State::default();
+        state.profiles = vec![profile_record("synthetic")];
+        state.engine = Some(test_engine("open-worker"));
+        let generation = state.quick_connect_generation;
+        let page_generation = state.page_generation;
+        open_destination(&mut state, target());
+        assert!(state.quick_connect_generation > generation);
+        assert!(state.page_generation > page_generation);
+        assert_eq!(state.quick_connect_pending, Some(target()));
+        assert!(state.loading);
+        assert_eq!(state.status, "Opening recent destination…");
+        restore_test_handle(previous, sink);
+    }
+
+    #[test]
+    fn recording_a_destination_dispatches_a_worker_with_a_handle() {
+        let (sink, previous) = install_test_handle();
+        let mut state = State::default();
+        state.engine = Some(test_engine("record-worker"));
+        state.profile = Some("synthetic".into());
+        state.database = Some("tenant".into());
+        state.table = Some("events".into());
+        record_destination(&mut state);
+        assert_eq!(
+            state.pending_recent_visit,
+            Some(("synthetic".into(), "tenant".into(), "events".into()))
+        );
+        restore_test_handle(previous, sink);
+    }
+
+    fn import_plist_bytes() -> Vec<u8> {
+        let value = plist::Value::Dictionary(
+            [(
+                "hostname".to_owned(),
+                plist::Value::String("db.example.invalid".to_owned()),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let mut bytes = Vec::new();
+        value.to_writer_xml(&mut bytes).expect("plist writes");
+        bytes
+    }
+
+    fn import_runtime() -> (
+        rune::Runtime<State>,
+        App<State>,
+        Option<rune::AppHandle<State>>,
+    ) {
+        fn view(_: &State, _: &mut rune::Cx<State>) -> El {
+            rune::el()
+        }
+        let (sink, previous) = install_test_handle();
+        let mut state = State::default();
+        state.engine = Some(test_engine("import-worker"));
+        let runtime = rune::Runtime::new(state, view, (400.0, 300.0), rune::Env::new(true, 1.0));
+        (runtime, sink, previous)
+    }
+
+    #[test]
+    fn file_import_dispatches_cancelled_unreadable_and_valid_worker_paths() {
+        let (mut cancelled, sink, previous) = import_runtime();
+        cancelled.update(|state, tx| request_import(state, tx));
+        cancelled.frame(1.0 / 60.0);
+        assert!(cancelled.file_dialog().is_some());
+        cancelled.resolve_file_dialog(None).unwrap();
+        assert!(cancelled.state.import_notice.is_none());
+        restore_test_handle(previous, sink);
+
+        let (mut unreadable, sink, previous) = import_runtime();
+        unreadable.update(|state, tx| request_import(state, tx));
+        unreadable.frame(1.0 / 60.0);
+        let missing = std::env::temp_dir().join(format!(
+            "mydbms-startup-missing-{}.plist",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        unreadable.resolve_file_dialog(Some(missing)).unwrap();
+        unreadable.frame(1.0 / 60.0);
+        assert!(unreadable.state.import_busy);
+        assert_eq!(
+            unreadable.state.import_notice.as_deref(),
+            Some("Importing connections…")
+        );
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        restore_test_handle(previous, sink);
+
+        let path = std::env::temp_dir().join(format!(
+            "mydbms-startup-import-{}.plist",
+            std::process::id()
+        ));
+        std::fs::write(&path, import_plist_bytes()).unwrap();
+        let (mut valid, sink, previous) = import_runtime();
+        valid.update(|state, tx| request_import(state, tx));
+        valid.frame(1.0 / 60.0);
+        valid.resolve_file_dialog(Some(path.clone())).unwrap();
+        valid.frame(1.0 / 60.0);
+        assert!(valid.state.import_busy);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = std::fs::remove_file(&path);
+        restore_test_handle(previous, sink);
+    }
+
+    #[test]
+    fn already_catalogued_table_returns_without_a_refresh() {
+        let result = resolve_with(
+            &target(),
+            || Ok(vec!["tenant".into()]),
+            || panic!("the database is already catalogued"),
+            |refresh| {
+                assert!(!refresh);
+                Ok(vec!["events".into()])
+            },
+        )
+        .unwrap();
+        assert_eq!(result, (vec!["tenant".into()], vec!["events".into()]));
+    }
 }

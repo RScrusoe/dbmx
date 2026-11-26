@@ -2055,6 +2055,155 @@ mod tests {
         }));
     }
 
+    fn isolated_fixture_engine(label: &str) -> (std::path::PathBuf, Arc<ExplorerEngine>) {
+        let dir = std::env::temp_dir().join(format!(
+            "mydbms-rune-export-adapter-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("isolated engine directory");
+        let engine = ExplorerEngine::open(dir.join("state.sqlite").to_string_lossy().into_owned())
+            .expect("isolated engine opens");
+        (dir, engine)
+    }
+
+    #[test]
+    fn ffi_adapter_reports_a_missing_profile_and_a_missing_snapshot() {
+        let (dir, engine) = isolated_fixture_engine("adapter");
+        let mut source = FfiPageSource::new(
+            &engine,
+            "not-saved".into(),
+            "tenant".into(),
+            "events".into(),
+        );
+        let error = source
+            .load_page(&ExportPageRequest {
+                after_primary_key: None,
+                offset: 0,
+                page_size: PAGE_SIZE,
+            })
+            .unwrap_err();
+        assert_eq!(error, PageLoadFailure);
+
+        let source = FfiPageSource::with_snapshot(
+            &engine,
+            "not-saved".into(),
+            "tenant".into(),
+            "events".into(),
+        );
+        assert!(source.snapshot_unavailable());
+        drop(source);
+        drop(engine);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn column(name: &str, data_type: &str, kind: ColumnKind) -> CompleteTableColumn {
+        CompleteTableColumn {
+            name: name.into(),
+            data_type: data_type.into(),
+            nullable: true,
+            kind,
+            is_primary_key: false,
+        }
+    }
+
+    fn typed_json(
+        value: &str,
+        data_type: &str,
+        kind: ColumnKind,
+    ) -> Result<String, CompleteTableExportError> {
+        let mut bytes = Vec::new();
+        write_typed_json(&mut bytes, value, data_type, kind)?;
+        Ok(String::from_utf8(bytes).expect("serialized JSON is UTF-8"))
+    }
+
+    #[test]
+    fn typed_json_covers_decimal_json_and_text_numeric_variants() {
+        assert_eq!(
+            typed_json("12.3400", "DECIMAL", ColumnKind::Decimal).unwrap(),
+            "12.34"
+        );
+        assert_eq!(
+            typed_json("not-a-number", "DECIMAL", ColumnKind::Decimal).unwrap(),
+            "\"not-a-number\""
+        );
+        assert_eq!(
+            typed_json("not-a-number", "DOUBLE", ColumnKind::FloatingPoint).unwrap_err(),
+            CompleteTableExportError::Serialization
+        );
+        assert_eq!(
+            typed_json("{\"a\":[1,2]}", "JSON", ColumnKind::Json).unwrap(),
+            "{\"a\":[1,2]}"
+        );
+        assert_eq!(
+            typed_json("broken json", "JSON", ColumnKind::Json).unwrap(),
+            "\"broken json\""
+        );
+        assert_eq!(
+            typed_json("true", "TINYINT(1)", ColumnKind::Text).unwrap(),
+            "true"
+        );
+        assert_eq!(
+            typed_json("0", "BOOLEAN", ColumnKind::Text).unwrap(),
+            "false"
+        );
+        assert_eq!(typed_json("42", "BIGINT", ColumnKind::Text).unwrap(), "42");
+        assert_eq!(
+            typed_json("plain", "VARCHAR(20)", ColumnKind::Text).unwrap(),
+            "\"plain\""
+        );
+    }
+
+    #[test]
+    fn sql_row_writer_honours_cancellation_before_writing_any_row() {
+        let columns = [column("id", "BIGINT", ColumnKind::SignedInteger)];
+        let rows = [vec![Some("1".into())]];
+        let cancelled = AtomicBool::new(true);
+        let mut bytes = Vec::new();
+        assert_eq!(
+            write_sql_rows(&mut bytes, &columns, &rows, &cancelled),
+            Err(CompleteTableExportError::Cancelled)
+        );
+        assert!(bytes.is_empty());
+
+        let two_rows = [vec![Some("1".into())], vec![Some("2".into())]];
+        let mut bytes = Vec::new();
+        write_sql_rows(&mut bytes, &columns, &two_rows, &AtomicBool::new(false)).unwrap();
+        let sql = String::from_utf8(bytes).unwrap();
+        assert!(sql.contains("(1),\n(2);"));
+    }
+
+    #[derive(Default)]
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "controlled write failure",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn json_writer_maps_a_failed_sink_to_write_failed() {
+        let mut writer = FailingWriter;
+        assert_eq!(
+            write_typed_json(&mut writer, "{\"a\":1}", "JSON", ColumnKind::Json),
+            Err(CompleteTableExportError::WriteFailed)
+        );
+        assert_eq!(
+            typed_json("maybe", "TINYINT(1)", ColumnKind::Text).unwrap(),
+            "\"maybe\""
+        );
+    }
+
     #[test]
     fn format_conversion_and_every_diagnostic_message_match_the_native_contract() {
         assert_eq!(

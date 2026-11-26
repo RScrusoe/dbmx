@@ -775,4 +775,325 @@ mod tests {
         assert!(!state.complete_table_export_ui.open);
         assert_eq!(state.page_generation, page_generation);
     }
+
+    fn install_test_handle() -> (rune::App<State>, Option<rune::AppHandle<State>>) {
+        let sink = rune::App::new(rune::AppSpec::new(
+            "export dispatch worker sink",
+            (100.0, 100.0),
+            State::default,
+            crate::view,
+        ));
+        let previous = ACTIVE_HANDLE.with(|handle| {
+            let previous = handle.lock().expect("handle lock").clone();
+            *handle.lock().expect("handle lock") = Some(sink.handle());
+            previous
+        });
+        (sink, previous)
+    }
+
+    fn restore_test_handle(previous: Option<rune::AppHandle<State>>, sink: rune::App<State>) {
+        ACTIVE_HANDLE.with(|handle| *handle.lock().expect("handle lock") = previous);
+        drop(sink);
+    }
+
+    #[test]
+    fn open_refuses_a_missing_table_or_a_missing_tab() {
+        let mut state = State::default();
+        open(&mut state);
+        assert_eq!(
+            state.status,
+            "Unavailable: select a table before exporting it."
+        );
+
+        let mut state = State::default();
+        state.profile = Some("fixture-profile".into());
+        state.database = Some("fixture_database".into());
+        state.table = Some("fixture_events".into());
+        open(&mut state);
+        assert_eq!(
+            state.status,
+            "Unavailable: select a table tab before exporting it."
+        );
+        assert!(!state.complete_table_export_ui.open);
+    }
+
+    #[test]
+    fn clicked_target_rejects_a_missing_or_foreign_database() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let foreign = ExportContext {
+            profile_id: "other-profile".into(),
+            database: state.database.clone().unwrap(),
+            table: "events".into(),
+            estimated_rows: None,
+        };
+        open_for_target(&mut state, foreign, Format::Csv, &mut Tx::default());
+        assert_eq!(
+            state.status,
+            "Unavailable: the export target is outside the active database."
+        );
+
+        let context = ExportContext {
+            profile_id: state.profile.clone().unwrap(),
+            database: state.database.clone().unwrap(),
+            table: "events".into(),
+            estimated_rows: None,
+        };
+        state.database = None;
+        open_for_target(&mut state, context, Format::Csv, &mut Tx::default());
+        assert_eq!(
+            state.status,
+            "Unavailable: select a database before exporting a table."
+        );
+        assert!(!state.complete_table_export_ui.open);
+    }
+
+    #[test]
+    fn preflight_closes_a_flow_whose_context_moved_before_the_retry() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state);
+        state.table = Some("another_table".into());
+        begin_preflight(&mut state, &mut Tx::default(), Format::Json);
+        assert!(!state.complete_table_export_ui.open);
+    }
+
+    #[test]
+    fn preflight_worker_and_stale_or_moved_callbacks_are_fenced() {
+        let (sink, previous) = install_test_handle();
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(
+            ExplorerEngine::open(
+                std::env::temp_dir()
+                    .join(format!(
+                        "mydbms-export-dispatch-preflight-{}.sqlite",
+                        std::process::id()
+                    ))
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .expect("isolated engine"),
+        );
+        open(&mut state);
+        let tab = active_tab_id(&state).unwrap();
+        let generation = state.complete_table_export_ui.generation;
+        begin_preflight(&mut state, &mut Tx::default(), Format::Csv);
+        assert!(state.complete_table_export_ui.preflight);
+        assert!(!accept_preflight_callback(&mut state, generation, &tab));
+        assert!(!accept_preflight_callback(
+            &mut state,
+            generation,
+            "another-tab"
+        ));
+
+        state.table = Some("another_table".into());
+        assert!(!accept_preflight_callback(
+            &mut state,
+            generation.wrapping_add(1),
+            &tab
+        ));
+        assert!(!state.complete_table_export_ui.open);
+        restore_test_handle(previous, sink);
+    }
+
+    #[test]
+    fn modal_actions_and_polling_close_or_keep_only_the_owned_flow() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        assert!(!ensure_context(&mut state));
+        open(&mut state);
+        let generation = state.complete_table_export_ui.generation;
+        let tab = active_tab_id(&state).unwrap();
+        assert!(ensure_context(&mut state));
+        let mut tx = Tx::default();
+        assert!(poll(&mut state, &mut tx));
+        restart(&mut state);
+        assert!(!accept_preflight_callback(&mut state, generation, &tab));
+        dismiss(&mut state);
+        assert!(!state.complete_table_export_ui.open);
+        modal_key(
+            &mut state,
+            &rune::KeyEvent {
+                key: rune::Key::Escape,
+                mods: rune::Mods::default(),
+            },
+            &mut Tx::default(),
+        );
+        assert!(!modal_key(
+            &mut state,
+            &rune::KeyEvent {
+                key: rune::Key::Enter,
+                mods: rune::Mods::default(),
+            },
+            &mut Tx::default()
+        ));
+    }
+
+    #[test]
+    fn save_dialog_guards_the_token_context_and_cancelled_answer() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state);
+        let token = state.complete_table_export.request().unwrap();
+        state.complete_table_export_ui.tab_id = None;
+        state.choose_export_file(token, &mut Tx::default());
+        assert!(
+            !state.complete_table_export_ui.open,
+            "a missing tab id closes"
+        );
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state);
+        let token = state.complete_table_export.request().unwrap();
+        state.choose_export_file(
+            Token {
+                session: token.session,
+                generation: token.generation.wrapping_add(1),
+            },
+            &mut Tx::default(),
+        );
+        assert!(state.complete_table_export_ui.open);
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state);
+        let token = state.complete_table_export.request().unwrap();
+        state.complete_table_export.cancel();
+        state.choose_export_file(token, &mut Tx::default());
+        assert!(
+            state.complete_table_export_ui.open,
+            "no dialog options leaves the retryable modal open"
+        );
+    }
+
+    #[test]
+    fn export_worker_guards_missing_context_token_engine_and_handle() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state);
+        let token = state.complete_table_export.request().unwrap();
+        let path = std::path::PathBuf::from("/tmp/unused.csv");
+        state.table = Some("moved".into());
+        state.start_export_worker(token, path.clone());
+        assert!(!state.complete_table_export_ui.open);
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state);
+        state.start_export_worker(
+            Token {
+                session: 999,
+                generation: 999,
+            },
+            path.clone(),
+        );
+        assert_eq!(state.complete_table_export.phase(), &Phase::Idle);
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state);
+        let token = state.complete_table_export.request().unwrap();
+        state.engine = None;
+        state.start_export_worker(token, path.clone());
+        assert_eq!(state.complete_table_export.phase(), &Phase::Failed);
+
+        let (sink, previous) = install_test_handle();
+        ACTIVE_HANDLE.with(|handle| *handle.lock().expect("handle lock") = None);
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(
+            ExplorerEngine::open(
+                std::env::temp_dir()
+                    .join(format!(
+                        "mydbms-export-dispatch-worker-{}.sqlite",
+                        std::process::id()
+                    ))
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .expect("isolated engine"),
+        );
+        open(&mut state);
+        let token = state.complete_table_export.request().unwrap();
+        state.start_export_worker(token, path);
+        assert_eq!(state.complete_table_export.phase(), &Phase::Idle);
+        restore_test_handle(previous, sink);
+    }
+
+    #[test]
+    fn a_tabless_flow_with_no_owner_still_reaches_the_worker_guard() {
+        let (sink, previous) = install_test_handle();
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state);
+        state.tabs = None;
+        state.complete_table_export_ui.tab_id = None;
+        let token = state.complete_table_export.request().unwrap();
+        state.choose_export_file(token, &mut Tx::default());
+        assert!(!state.complete_table_export_ui.open);
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(
+            ExplorerEngine::open(
+                std::env::temp_dir()
+                    .join(format!(
+                        "mydbms-export-tabless-{}.sqlite",
+                        std::process::id()
+                    ))
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .expect("isolated engine"),
+        );
+        open(&mut state);
+        state.tabs = None;
+        state.complete_table_export_ui.tab_id = None;
+        let token = state.complete_table_export.request().unwrap();
+        state.start_export_worker(
+            token,
+            std::path::PathBuf::from("/tmp/mydbms-tabless-unused.csv"),
+        );
+        assert_eq!(state.complete_table_export.phase(), &Phase::Idle);
+        restore_test_handle(previous, sink);
+    }
+
+    #[test]
+    fn confirm_without_a_pending_large_table_is_inert() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state);
+        confirm(&mut state, &mut Tx::default());
+        assert!(state.complete_table_export_ui.open);
+        assert_eq!(state.complete_table_export.phase(), &Phase::Idle);
+    }
+
+    #[test]
+    fn worker_spawn_settles_a_failed_export_without_a_connection() {
+        let (sink, previous) = install_test_handle();
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(
+            ExplorerEngine::open(
+                std::env::temp_dir()
+                    .join(format!(
+                        "mydbms-export-worker-{}.sqlite",
+                        std::process::id()
+                    ))
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .expect("isolated engine"),
+        );
+        open(&mut state);
+        let token = state.complete_table_export.request().unwrap();
+        let path =
+            std::env::temp_dir().join(format!("mydbms-export-worker-{}.csv", std::process::id()));
+        state.start_export_worker(token, path.clone());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let _ = std::fs::remove_file(&path);
+        restore_test_handle(previous, sink);
+    }
 }

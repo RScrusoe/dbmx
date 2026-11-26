@@ -608,4 +608,343 @@ mod tests {
         assert!(s.overview.data_quality.orphan_relations.is_empty());
         assert!(s.overview.data_quality.orphan_identity.is_none());
     }
+
+    fn fixture_identity(s: &State, column: &str) -> DataQualityIdentity {
+        let tab = s.tabs.as_ref().unwrap().active();
+        DataQualityIdentity {
+            tab_id: tab.id.clone(),
+            profile: s.profile.clone().unwrap(),
+            database: s.database.clone().unwrap(),
+            table: s.table.clone().unwrap(),
+            column: column.to_owned(),
+        }
+    }
+
+    fn relation() -> ForeignKeyDescription {
+        ForeignKeyDescription {
+            column: "customer_id".into(),
+            referenced_table: "customers".into(),
+            referenced_column: "id".into(),
+        }
+    }
+
+    fn isolated_engine(label: &str) -> (std::path::PathBuf, Arc<ExplorerEngine>) {
+        let dir = std::env::temp_dir().join(format!(
+            "mydbms-rune-dq-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("isolated engine directory");
+        let engine = ExplorerEngine::open(dir.join("state.sqlite").to_string_lossy().into_owned())
+            .expect("isolated engine opens");
+        (dir, engine)
+    }
+
+    #[test]
+    fn open_from_a_current_table_resets_every_in_flight_artifact() {
+        let mut s = State::default();
+        crate::fixture_grid_scene(&mut s);
+        let identity = fixture_identity(&s, "event");
+        let orphan_identity = identity.clone();
+        let state = &mut s.overview.data_quality;
+        state.identity = Some(identity);
+        state.result = Some(profile());
+        state.error = Some("old error".into());
+        state.loading = true;
+        state.cancellation = Some(DataQualityCancellation::new());
+        state.orphan_result = Some(vec![orphan_count()]);
+        state.orphan_error = Some("old orphan error".into());
+        state.orphan_loading = true;
+        state.orphan_identity = Some(orphan_identity);
+        state.orphan_cancellation = Some(DataQualityCancellation::new());
+
+        open(&mut s, DataQualityIntent::from_user_action());
+
+        let state = &s.overview.data_quality;
+        assert!(state.open);
+        assert_eq!(
+            state.columns,
+            ["id", "event", "state", "created_at", "payload"]
+        );
+        assert!(state.selected_column.is_none());
+        assert!(state.column_filter.text.is_empty());
+        assert!(state.result.is_none());
+        assert!(state.error.is_none());
+        assert!(!state.loading);
+        assert!(state.identity.is_none());
+        assert!(state.cancellation.is_none());
+        assert!(state.orphan_result.is_none());
+        assert!(state.orphan_error.is_none());
+        assert!(!state.orphan_loading);
+        assert!(state.orphan_identity.is_none());
+        assert!(state.orphan_cancellation.is_none());
+    }
+
+    #[test]
+    fn open_without_a_selected_table_is_refused() {
+        let mut s = state();
+        s.table = None;
+        open(&mut s, DataQualityIntent::from_user_action());
+        assert!(!s.overview.data_quality.open);
+        assert!(s.status.contains("select a table"));
+    }
+
+    #[test]
+    fn open_reads_only_cached_foreign_keys_from_the_engine() {
+        let (dir, engine) = isolated_engine("open-relations");
+        let mut s = state();
+        s.engine = Some(engine);
+        s.overview.data_quality.orphan_relations.push(relation());
+        open(&mut s, DataQualityIntent::from_user_action());
+        assert!(s.overview.data_quality.orphan_relations.is_empty());
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_cancels_an_active_profile_and_drops_orphan_work() {
+        let mut s = state();
+        let state = &mut s.overview.data_quality;
+        state.open = true;
+        state.loading = true;
+        state.result = Some(profile());
+        let token = DataQualityCancellation::new();
+        state.cancellation = Some(token.clone());
+        let orphan_token = DataQualityCancellation::new();
+        state.orphan_cancellation = Some(orphan_token.clone());
+        state.orphan_result = Some(vec![orphan_count()]);
+
+        close(&mut s);
+
+        assert!(token.is_cancelled());
+        assert!(orphan_token.is_cancelled());
+        assert!(!s.overview.data_quality.open);
+        assert!(s.overview.data_quality.orphan_result.is_none());
+    }
+
+    #[test]
+    fn cancel_reaches_the_engine_when_an_identity_is_owned() {
+        let (dir, engine) = isolated_engine("cancel");
+        let mut s = state();
+        s.engine = Some(engine);
+        s.overview.data_quality.identity = Some(fixture_identity_for(&s, "email"));
+        s.overview.data_quality.loading = true;
+        let generation = s.overview.data_quality.generation;
+        cancel(&mut s);
+        assert!(s.overview.data_quality.generation > generation);
+        assert!(!s.overview.data_quality.loading);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fixture_identity_for(s: &State, column: &str) -> DataQualityIdentity {
+        DataQualityIdentity {
+            tab_id: "tab-a".into(),
+            profile: s.profile.clone().unwrap(),
+            database: s.database.clone().unwrap(),
+            table: s.table.clone().unwrap(),
+            column: column.to_owned(),
+        }
+    }
+
+    #[test]
+    fn request_is_inert_until_the_user_has_a_ready_column_and_context() {
+        let mut s = state();
+        request(&mut s, DataQualityIntent::from_user_action());
+        assert!(!s.overview.data_quality.loading);
+
+        s.overview.data_quality.open = true;
+        s.overview.data_quality.loading = true;
+        request(&mut s, DataQualityIntent::from_user_action());
+        assert!(s.overview.data_quality.loading);
+
+        s.overview.data_quality.loading = false;
+        request(&mut s, DataQualityIntent::from_user_action());
+        assert!(!s.overview.data_quality.loading);
+
+        s.overview.data_quality.selected_column = Some("email".into());
+        request(&mut s, DataQualityIntent::from_user_action());
+        assert!(
+            !s.overview.data_quality.loading,
+            "a missing tab identity cannot own a worker"
+        );
+    }
+
+    #[test]
+    fn completing_a_profile_installs_success_or_a_redacted_error() {
+        let mut s = state();
+        let identity = fixture_identity_for(&s, "email");
+        let generation = s.overview.data_quality.generation;
+        s.overview.data_quality.loading = true;
+        s.overview.data_quality.identity = Some(identity.clone());
+        complete(&mut s, identity.clone(), generation, Ok(profile()));
+        assert!(s.overview.data_quality.result.is_some());
+        assert!(!s.overview.data_quality.loading);
+        assert!(s.overview.data_quality.cancellation.is_none());
+
+        s.overview.data_quality.result = None;
+        s.overview.data_quality.identity = Some(identity.clone());
+        complete(
+            &mut s,
+            identity,
+            generation,
+            Err(my_dbms_ffi::ExplorerError::Connection),
+        );
+        assert!(s.overview.data_quality.result.is_none());
+        let error = s.overview.data_quality.error.as_deref().unwrap();
+        assert_eq!(
+            error,
+            "The profile could not be completed. Check the connection and try again."
+        );
+        assert!(!error.contains("secret host"));
+    }
+
+    #[test]
+    fn orphan_requests_require_an_open_modal_column_and_context() {
+        let mut s = state();
+        s.overview.data_quality.open = true;
+        s.overview.data_quality.orphan_relations.push(relation());
+        request_orphans(&mut s, DataQualityIntent::from_user_action());
+        assert!(!s.overview.data_quality.orphan_loading);
+
+        let mut s = State::default();
+        crate::fixture_grid_scene(&mut s);
+        s.overview.data_quality.open = true;
+        s.overview.data_quality.orphan_relations.push(relation());
+        s.overview.data_quality.selected_column = Some("customer_id".into());
+        request_orphans(&mut s, DataQualityIntent::from_user_action());
+        assert!(
+            !s.overview.data_quality.orphan_loading,
+            "no engine and no handle means no worker"
+        );
+    }
+
+    #[test]
+    fn completing_an_orphan_check_installs_counts_or_a_redacted_error() {
+        let mut s = state();
+        let identity = fixture_identity_for(&s, "customer_id");
+        let generation = s.overview.data_quality.orphan_generation;
+        s.overview.data_quality.orphan_loading = true;
+        s.overview.data_quality.orphan_identity = Some(identity.clone());
+        complete_orphans(
+            &mut s,
+            identity.clone(),
+            generation,
+            Ok(vec![orphan_count()]),
+        );
+        assert_eq!(
+            s.overview
+                .data_quality
+                .orphan_result
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(!s.overview.data_quality.orphan_loading);
+
+        s.overview.data_quality.orphan_result = None;
+        s.overview.data_quality.orphan_identity = Some(identity.clone());
+        complete_orphans(
+            &mut s,
+            identity,
+            generation,
+            Err(my_dbms_ffi::ExplorerError::Connection),
+        );
+        assert!(s.overview.data_quality.orphan_result.is_none());
+        assert_eq!(
+            s.overview.data_quality.orphan_error.as_deref(),
+            Some("The orphan check could not be completed.")
+        );
+    }
+
+    #[test]
+    fn cancelling_orphans_reaches_the_engine_when_an_identity_is_owned() {
+        let (dir, engine) = isolated_engine("cancel-orphans");
+        let mut s = state();
+        s.engine = Some(engine);
+        let orphan_identity = fixture_identity_for(&s, "customer_id");
+        let state = &mut s.overview.data_quality;
+        state.orphan_identity = Some(orphan_identity);
+        state.orphan_loading = true;
+        let token = DataQualityCancellation::new();
+        state.orphan_cancellation = Some(token.clone());
+        cancel_orphans(&mut s);
+        assert!(token.is_cancelled());
+        assert!(!s.overview.data_quality.orphan_loading);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalidate_cancels_an_active_profile_token() {
+        let mut s = state();
+        let token = DataQualityCancellation::new();
+        s.overview.data_quality.cancellation = Some(token.clone());
+        invalidate(&mut s);
+        assert!(token.is_cancelled());
+        assert!(s.overview.data_quality.cancellation.is_none());
+    }
+
+    #[test]
+    fn select_column_is_ignored_while_a_profile_is_running() {
+        let mut s = state();
+        s.overview.data_quality.columns.push("email".into());
+        s.overview.data_quality.loading = true;
+        select_column(&mut s, "email".into());
+        assert!(s.overview.data_quality.selected_column.is_none());
+    }
+
+    #[test]
+    fn unavailable_metric_sql_is_never_offered_for_copying() {
+        let mut profile = profile();
+        profile.metrics[0].available = false;
+        assert_eq!(metric_sql_text(&profile, 0), None);
+        assert_eq!(sample_sql_text(&profile), profile.sample_sql.as_str());
+    }
+
+    #[test]
+    fn clear_cancels_an_active_token() {
+        let mut s = state();
+        let token = DataQualityCancellation::new();
+        s.overview.data_quality.cancellation = Some(token.clone());
+        clear(&mut s);
+        assert!(token.is_cancelled());
+        assert!(s.overview.data_quality.cancellation.is_none());
+    }
+
+    #[test]
+    fn profile_and_orphan_requests_spawn_workers_with_a_live_handle() {
+        let sink = App::new(AppSpec::new(
+            "data quality worker sink",
+            (100.0, 100.0),
+            State::default,
+            crate::view,
+        ));
+        let previous = ACTIVE_HANDLE.with(|handle| {
+            let previous = handle.lock().expect("handle lock").clone();
+            *handle.lock().expect("handle lock") = Some(sink.handle());
+            previous
+        });
+        let (dir, engine) = isolated_engine("workers");
+        let mut s = State::default();
+        crate::fixture_grid_scene(&mut s);
+        s.engine = Some(engine);
+        let state = &mut s.overview.data_quality;
+        state.open = true;
+        state.selected_column = Some("event".into());
+        state.orphan_relations.push(relation());
+        request(&mut s, DataQualityIntent::from_user_action());
+        assert!(s.overview.data_quality.loading);
+        request_orphans(&mut s, DataQualityIntent::from_user_action());
+        assert!(s.overview.data_quality.orphan_loading);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        ACTIVE_HANDLE.with(|handle| *handle.lock().expect("handle lock") = previous);
+        drop(sink);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

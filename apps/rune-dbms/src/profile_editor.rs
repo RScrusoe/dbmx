@@ -1368,4 +1368,328 @@ mod tests {
             assert!(editor.form.name.is_empty(), "no partial draft is created");
         }
     }
+
+    #[test]
+    fn saved_profile_variants_map_every_ffi_mode_and_engine() {
+        let profile = ConnectionProfileRecord {
+            id: "saved".into(),
+            name: "Saved".into(),
+            host: "db.example.test".into(),
+            port: 3307,
+            username: "reader".into(),
+            access_mode: FfiAccessMode::ReadWrite,
+            tls_mode: FfiTlsMode::Preferred,
+            default_database: Some("prod".into()),
+            folder: None,
+            engine: FfiEngine::D1,
+            d1_account_id: Some("account".into()),
+        };
+        let mut editor = ProfileEditorState::from_saved_profile(&profile);
+        assert_eq!(editor.form.access_mode, ProfileAccessMode::ReadWrite);
+        assert_eq!(editor.form.tls_mode, ProfileTlsMode::Preferred);
+        assert_eq!(editor.form.engine, ProfileEngine::D1);
+        let input = editor.input(|| unreachable!("saved records keep their id"));
+        let input = input.unwrap();
+        assert_eq!(input.access_mode, FfiAccessMode::ReadWrite);
+        assert_eq!(input.tls_mode, FfiTlsMode::Preferred);
+        assert_eq!(input.engine, FfiEngine::D1);
+        assert_eq!(input.d1_account_id.as_deref(), Some("account"));
+
+        let profile = ConnectionProfileRecord {
+            id: "saved".into(),
+            name: "Saved".into(),
+            host: "db.example.test".into(),
+            port: 3307,
+            username: "reader".into(),
+            access_mode: FfiAccessMode::ReadOnly,
+            tls_mode: FfiTlsMode::Disabled,
+            default_database: None,
+            folder: None,
+            engine: FfiEngine::MySql,
+            d1_account_id: None,
+        };
+        let mut editor = ProfileEditorState::from_saved_profile(&profile);
+        assert_eq!(editor.form.tls_mode, ProfileTlsMode::Disabled);
+        let input = editor.input(|| "unused".into()).unwrap();
+        assert_eq!(input.tls_mode, FfiTlsMode::Disabled);
+        assert_eq!(input.d1_account_id, None);
+    }
+
+    #[test]
+    fn typing_a_password_opts_into_replacement_and_clearing_revokes_the_saved_credential() {
+        let profile = ConnectionProfileRecord {
+            id: "saved".into(),
+            name: "Saved".into(),
+            host: "db.example.test".into(),
+            port: 3306,
+            username: "reader".into(),
+            access_mode: FfiAccessMode::ReadOnly,
+            tls_mode: FfiTlsMode::Required,
+            default_database: None,
+            folder: None,
+            engine: FfiEngine::MySql,
+            d1_account_id: None,
+        };
+        let mut editor = ProfileEditorState::from_saved_profile(&profile);
+        editor.password.replace_text("replacement");
+        editor.sync_form();
+        assert!(editor.form.replace_saved_password);
+        assert_eq!(
+            editor.input(|| "unused".into()).unwrap().password,
+            "replacement"
+        );
+
+        editor.clear_saved_password();
+        assert!(editor.password.text.is_empty());
+        assert!(editor.form.password.is_empty());
+        assert!(editor.form.replace_saved_password);
+        assert_eq!(editor.status, ProfileEditorStatus::Idle);
+    }
+
+    #[test]
+    fn status_copy_and_optional_values_cover_every_draft_state() {
+        assert_eq!(status_message(&ProfileEditorStatus::Idle), None);
+        for (action, expected) in [
+            (ProfileEditorAction::Cancel, "Closing editor…"),
+            (ProfileEditorAction::Test, "Testing connection…"),
+            (ProfileEditorAction::Save, "Saving profile…"),
+        ] {
+            assert_eq!(
+                status_message(&ProfileEditorStatus::Working {
+                    action,
+                    generation: 1,
+                })
+                .as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            status_message(&ProfileEditorStatus::Succeeded("ok".into())).as_deref(),
+            Some("ok")
+        );
+        assert_eq!(
+            status_message(&ProfileEditorStatus::Failed("bad".into())).as_deref(),
+            Some("bad")
+        );
+        assert_eq!(optional_value("  "), None);
+        assert_eq!(optional_value(" value "), Some(" value ".into()));
+
+        let mut editor = ProfileEditorState::default();
+        let generation = editor.generation;
+        assert!(!editor.finish(generation, Ok("stale".into())));
+        assert_eq!(editor.generation, generation);
+    }
+
+    #[derive(Default)]
+    struct TestHost {
+        editor: ProfileEditorState,
+        effects: Vec<(ProfileEditorAction, Option<ConnectionProfileInput>, u64)>,
+    }
+
+    impl ProfileEditorHost for TestHost {
+        fn profile_editor(&self) -> &ProfileEditorState {
+            &self.editor
+        }
+        fn profile_editor_mut(&mut self) -> &mut ProfileEditorState {
+            &mut self.editor
+        }
+        fn new_profile_id(&mut self) -> String {
+            "generated-id".into()
+        }
+        fn dispatch_profile_editor_action(
+            &mut self,
+            action: ProfileEditorAction,
+            input: Option<ConnectionProfileInput>,
+            generation: u64,
+            _: &mut Tx,
+        ) {
+            self.effects.push((action, input, generation));
+        }
+    }
+
+    fn render(host: &TestHost, cx: &mut rune::Cx<TestHost>) -> El {
+        let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+        let mut overlays = Vec::new();
+        let mut root = col()
+            .w_full()
+            .h_full()
+            .child(view(host, &kit, &mut overlays));
+        for overlay in overlays {
+            root = root.child(overlay);
+        }
+        root
+    }
+
+    fn mounted_at(editor: ProfileEditorState, size: (f32, f32)) -> rune::Runtime<TestHost> {
+        let mut runtime = rune::Runtime::new(
+            TestHost {
+                editor,
+                ..TestHost::default()
+            },
+            render,
+            size,
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        runtime
+    }
+
+    fn mounted(editor: ProfileEditorState) -> rune::Runtime<TestHost> {
+        mounted_at(editor, (900.0, 720.0))
+    }
+
+    fn click_role_label(rt: &mut rune::Runtime<TestHost>, role: &str, label: &str) {
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.role == role && element.label.as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("missing mounted {role} labeled {label}"))
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        rt.pointer_down(point.0, point.1);
+        rt.pointer_up(point.0, point.1);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn mounted_url_import_handles_toggle_enter_escape_and_commit() {
+        let mut runtime = mounted(ProfileEditorState::default());
+        click_role_label(&mut runtime, "button", "Import from DB URL");
+        assert!(runtime.state.editor.url_import_open);
+
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.role == "textbox"
+                    && element.label.as_deref() == Some("MySQL connection URL")
+            })
+            .expect("the URL textbox is mounted")
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        for ch in "mysql://alice:secret@db.example:3307/app".chars() {
+            runtime.key(rune::KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: rune::Mods::default(),
+            });
+            runtime.frame(1.0 / 240.0);
+        }
+        runtime.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.editor.form.name, "app");
+        assert!(!runtime.state.editor.url_import_open);
+
+        runtime.update(|state, _| state.editor.url_import_open = true);
+        runtime.frame(1.0 / 60.0);
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.role == "textbox"
+                    && element.label.as_deref() == Some("MySQL connection URL")
+            })
+            .expect("the URL textbox remounts")
+            .rect;
+        let point = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        runtime.key(rune::KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(!runtime.state.editor.url_import_open);
+    }
+
+    #[test]
+    fn mounted_selectors_and_radios_commit_exact_editor_values() {
+        let mut runtime = mounted_at(ProfileEditorState::default(), (900.0, 1400.0));
+        click_role_label(&mut runtime, "combobox", "Tab color tag");
+        click_role_label(&mut runtime, "option", "Green");
+        assert_eq!(runtime.state.editor.color_tag.as_deref(), Some("green"));
+
+        click_role_label(&mut runtime, "combobox", "Environment label");
+        click_role_label(&mut runtime, "option", "Production");
+        assert_eq!(
+            runtime.state.editor.environment,
+            ProfileEnvironment::Production
+        );
+
+        click_role_label(&mut runtime, "combobox", "Database engine");
+        click_role_label(&mut runtime, "option", "Cloudflare D1");
+        assert_eq!(runtime.state.editor.form.engine, ProfileEngine::D1);
+        assert!(runtime
+            .elements()
+            .iter()
+            .all(|element| element.label.as_deref() != Some("Host")));
+
+        click_role_label(&mut runtime, "combobox", "Database engine");
+        click_role_label(&mut runtime, "option", "MySQL");
+        click_role_label(&mut runtime, "combobox", "TLS mode");
+        click_role_label(&mut runtime, "option", "Disabled");
+        assert_eq!(runtime.state.editor.form.tls_mode, ProfileTlsMode::Disabled);
+
+        runtime.wheel(450.0, 600.0, -1400.0);
+        runtime.frame(1.0 / 60.0);
+        click_role_label(&mut runtime, "radio", "Read/write");
+        runtime.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            runtime.state.editor.form.access_mode,
+            ProfileAccessMode::ReadWrite
+        );
+        click_role_label(&mut runtime, "radio", "Read only");
+        runtime.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            runtime.state.editor.form.access_mode,
+            ProfileAccessMode::ReadOnly
+        );
+    }
+
+    #[test]
+    fn mounted_actions_dispatch_valid_drafts_and_show_validation_for_invalid_ones() {
+        let mut runtime = mounted(ProfileEditorState::default());
+        click_role_label(&mut runtime, "button", "Test Connection");
+        assert!(runtime.state.effects.is_empty());
+        assert_eq!(
+            runtime.state.editor.validation_error.as_deref(),
+            Some("Enter a profile name.")
+        );
+
+        let form = ProfileForm {
+            name: "Local".into(),
+            host: "db.example.test".into(),
+            ..ProfileForm::default()
+        };
+        let mut runtime = mounted(ProfileEditorState::new(form));
+        click_role_label(&mut runtime, "button", "Test Connection");
+        assert_eq!(runtime.state.effects.len(), 1);
+        assert_eq!(runtime.state.effects[0].0, ProfileEditorAction::Test);
+        assert!(runtime.state.effects[0].1.is_some());
+        runtime.update(|state, _| state.editor.status = ProfileEditorStatus::Idle);
+        runtime.frame(1.0 / 60.0);
+        click_role_label(&mut runtime, "button", "Save");
+        assert_eq!(runtime.state.effects.len(), 2);
+        assert_eq!(runtime.state.effects[1].0, ProfileEditorAction::Save);
+        runtime.update(|state, _| state.editor.status = ProfileEditorStatus::Idle);
+        runtime.frame(1.0 / 60.0);
+        click_role_label(&mut runtime, "button", "Cancel");
+        assert_eq!(runtime.state.effects.len(), 3);
+        assert_eq!(runtime.state.effects[2].0, ProfileEditorAction::Cancel);
+        assert!(runtime.state.effects[2].1.is_none());
+    }
 }

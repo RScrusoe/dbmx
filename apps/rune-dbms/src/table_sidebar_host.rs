@@ -876,4 +876,99 @@ mod tests {
             );
         }
     }
+
+    fn isolated_engine() -> (
+        std::path::PathBuf,
+        std::sync::Arc<my_dbms_ffi::ExplorerEngine>,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "mydbms-sidebar-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("isolated engine directory");
+        let engine = my_dbms_ffi::ExplorerEngine::open(
+            dir.join("state.sqlite").to_string_lossy().into_owned(),
+        )
+        .expect("isolated engine opens");
+        (dir, engine)
+    }
+
+    #[test]
+    fn target_needs_a_database_and_a_mounted_tab() {
+        let mut state = state_for(ProfileEngine::MySql);
+        state.database = None;
+        assert!(target(&state, "events").is_none());
+
+        let mut state = state_for(ProfileEngine::MySql);
+        state.tabs = None;
+        assert!(target(&state, "events").is_none());
+    }
+
+    #[test]
+    fn engine_backed_actions_without_a_handle_report_unavailable() {
+        let (dir, engine) = isolated_engine();
+        let mut state = state_for(ProfileEngine::MySql);
+        state.engine = Some(engine);
+        state.pinned_tables = vec![my_dbms_ffi::PinnedTableRecord {
+            profile_id: "p".into(),
+            database_name: "db".into(),
+            table_name: "events".into(),
+        }];
+        ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = None);
+        let picked = host_target(&state);
+        for action in [
+            "copy-create-table-sql",
+            "toggle-pin-table",
+            "forget-saved-filters",
+        ] {
+            dispatch(&mut state, picked.clone(), Some(action), &mut Tx::default());
+            assert_eq!(state.status, "Unavailable: the app is not ready.");
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_backed_actions_dispatch_their_workers_with_a_handle() {
+        let sink = rune::App::new(rune::AppSpec::new(
+            "table sidebar worker sink",
+            (100.0, 100.0),
+            State::default,
+            crate::view,
+        ));
+        let previous = ACTIVE_HANDLE.with(|handle| {
+            let previous = handle.lock().unwrap().clone();
+            *handle.lock().unwrap() = Some(sink.handle());
+            previous
+        });
+        let (dir, engine) = isolated_engine();
+        let mut state = state_for(ProfileEngine::MySql);
+        state.engine = Some(engine);
+        state.tables = vec!["events".into(), "other".into()];
+        let picked = host_target(&state);
+        for action in [
+            "copy-create-table-sql",
+            "toggle-pin-table",
+            "forget-saved-filters",
+        ] {
+            let generation = state.table_sidebar.generation;
+            dispatch(&mut state, picked.clone(), Some(action), &mut Tx::default());
+            assert_eq!(state.table_sidebar.generation, generation.wrapping_add(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = previous);
+        drop(sink);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mounted_clipboard_host_frames_the_plain_tree() {
+        let clipboard = rune::clipboard::memory();
+        let mut runtime = with_clipboard(State::default(), &clipboard);
+        runtime.frame(1.0 / 60.0);
+        let _ = runtime.elements();
+    }
 }

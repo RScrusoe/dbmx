@@ -565,4 +565,32 @@ mod tests {
             "an abandoned worker must never call commit"
         );
     }
+
+    #[test]
+    fn system_dispatch_accepts_a_bounded_no_op_job() {
+        dispatch_job_to_main(Box::new(|| {}));
+    }
+
+    #[test]
+    fn an_abandoned_build_never_runs_its_dispatched_commit() {
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let committed = Arc::new(AtomicBool::new(false));
+        let flag = committed.clone();
+        let result = write_bounded_with(
+            move || {
+                let _ = release_rx.recv();
+                Ok(1u64)
+            },
+            move |_| {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            |job| job(),
+            Duration::from_millis(20),
+        );
+        assert!(result.is_err());
+        let _ = release_tx.send(());
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!committed.load(Ordering::SeqCst));
+    }
 }
