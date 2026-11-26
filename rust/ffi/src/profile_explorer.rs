@@ -482,8 +482,9 @@ impl DatabaseExplorer for ProfileExplorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use my_dbms_connectors::cross_tenant_compare::StructureDifferenceKind;
     use my_dbms_connectors::TableCellValue;
-    use my_dbms_domain::PrimaryKeyValue;
+    use my_dbms_domain::{AccessMode, ConnectionConfig, PrimaryKeyValue, TlsMode};
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -655,5 +656,590 @@ mod tests {
             "D1 must never write a server connection id into the caller's slot"
         );
         assert_eq!(explorer.last_mysql_query_connection_id(), None);
+    }
+
+    /// One fake wrangler whose answer depends on the statement it is given, so
+    /// every D1 dispatch arm can be driven from a single in-memory explorer.
+    const DISPATCH_WRANGLER: &str = r#"#!/bin/sh
+SQL=
+PREV=
+for ARG in "$@"; do
+  case "$PREV" in --command) SQL="$ARG" ;; esac
+  PREV="$ARG"
+done
+case "$SQL" in
+  *pragma_table_info*) printf '%s' '[{"results":[{"name":"id","type":"INTEGER","not_null":1,"pk":1},{"name":"name","type":"TEXT","not_null":0,"pk":0}],"success":true,"meta":{}}]' ;;
+  *pragma_index*) printf '%s' '[{"results":[],"success":true,"meta":{}}]' ;;
+  *COUNT*) printf '%s' '[{"results":[{"row_count":3}],"success":true,"meta":{}}]' ;;
+  *sqlite_master*) printf '%s' '[{"results":[{"name":"shops","sql":"CREATE TABLE shops (id INTEGER)"}],"success":true,"meta":{}}]' ;;
+  *UPDATE*|*DELETE*) printf '%s' '[{"results":[],"success":true,"meta":{"changes":1,"duration":0}}]' ;;
+  *'AS cell'*) printf '%s' '[{"results":[{"cell":"alpha"}],"success":true,"meta":{}}]' ;;
+  *) printf '%s' '[{"results":[{"id":7,"name":"alpha"}],"success":true,"meta":{}}]' ;;
+esac
+"#;
+
+    fn write_dispatch_wrangler(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::write(path, DISPATCH_WRANGLER).expect("write dispatch wrangler");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+            .expect("make dispatch wrangler executable");
+    }
+
+    fn d1_explorer_with_mode(wrangler: &Path, access_mode: AccessMode) -> ProfileExplorer {
+        ProfileExplorer::D1(D1Explorer::new(wrangler, "shop1", None).with_access_mode(access_mode))
+    }
+
+    fn browse(page_size: u32) -> TableBrowseRequest {
+        TableBrowseRequest {
+            offset: 0,
+            page_size,
+            sort: None,
+            filters: Vec::new(),
+            default_sort: None,
+        }
+    }
+
+    fn pk(column: &str, value: &str) -> PrimaryKeyValue {
+        PrimaryKeyValue {
+            column: column.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn d1_trait_methods_dispatch_read_paths_to_the_fake_wrangler() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let wrangler = directory.path().join("wrangler");
+        write_dispatch_wrangler(&wrangler);
+        let explorer = d1_explorer_with_mode(&wrangler, AccessMode::ReadOnly);
+        let runtime = runtime();
+        let db = "shop1";
+
+        runtime
+            .block_on(explorer.test_connection())
+            .expect("test connection");
+
+        let databases = runtime
+            .block_on(explorer.list_databases(Some("shop"), 10))
+            .expect("list databases");
+        assert_eq!(databases.items, [DatabaseName("shop1".to_owned())]);
+        assert!(!databases.has_more);
+        assert_eq!(
+            runtime
+                .block_on(explorer.resolve_database(db))
+                .expect("resolve known database"),
+            Some(DatabaseName("shop1".to_owned()))
+        );
+        assert_eq!(
+            runtime
+                .block_on(explorer.resolve_database("other"))
+                .expect("resolve unknown database"),
+            None
+        );
+
+        let tables = runtime
+            .block_on(explorer.list_tables(db))
+            .expect("list tables");
+        assert_eq!(tables.items, [TableName("shops".to_owned())]);
+
+        let columns = runtime
+            .block_on(explorer.describe_table(db, "shops"))
+            .expect("describe table");
+        assert_eq!(
+            columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            ["id", "name"]
+        );
+
+        let request = browse(25);
+        let page = runtime
+            .block_on(explorer.fetch_page(db, "shops", &request))
+            .expect("fetch page");
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0][0], TableCellValue::SignedInteger(7));
+        assert_eq!(page.offset, 0);
+        assert_eq!(page.page_size, 25);
+
+        let with_columns = runtime
+            .block_on(explorer.fetch_page_with_columns(db, "shops", &columns, &request))
+            .expect("fetch page with columns");
+        assert_eq!(with_columns.rows, page.rows);
+
+        let count = runtime
+            .block_on(explorer.count_rows(db, "shops", &columns, &request))
+            .expect("count rows");
+        assert_eq!(
+            count,
+            TableRowCount {
+                value: 3,
+                is_exact: true
+            }
+        );
+        let estimate = runtime
+            .block_on(explorer.estimate_rows(db, "shops", &columns, &request))
+            .expect("estimate rows");
+        assert_eq!(estimate, count);
+
+        let read_request = CellReadRequest {
+            target_column: "name".to_owned(),
+            primary_key_values: vec![pk("id", "7")],
+        };
+        assert_eq!(
+            runtime
+                .block_on(explorer.read_cell(db, "shops", &read_request))
+                .expect("read cell")
+                .as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(
+            runtime
+                .block_on(explorer.read_cell_with_columns(
+                    db,
+                    "shops",
+                    &columns,
+                    &["id".to_owned()],
+                    &read_request,
+                ))
+                .expect("read cell with columns")
+                .as_deref(),
+            Some("alpha")
+        );
+
+        let sql = runtime
+            .block_on(explorer.create_table_sql(db, "shops"))
+            .expect("create table sql");
+        assert_eq!(sql, "CREATE TABLE shops (id INTEGER)");
+
+        let query = QueryRequest {
+            sql: "SELECT id, name FROM shops".to_owned(),
+            row_limit: 25,
+        };
+        let query_page = runtime
+            .block_on(explorer.execute_query(db, &query))
+            .expect("execute query");
+        assert_eq!(query_page.rows.len(), 1);
+        assert_eq!(
+            query_page
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            ["id", "name"]
+        );
+        let buffered = runtime
+            .block_on(explorer.execute_query_buffered(db, &query, 25))
+            .expect("buffered query");
+        assert_eq!(buffered.rows, query_page.rows);
+
+        let export = runtime
+            .block_on(explorer.fetch_export_page_with_columns(
+                db,
+                "shops",
+                &columns,
+                &["id".to_owned()],
+                &TableExportRequest {
+                    after_primary_key: None,
+                    offset: 0,
+                    page_size: 25,
+                },
+            ))
+            .expect_err("D1 export is unsupported");
+        assert_eq!(
+            export,
+            ConnectorError::UnsupportedOperation {
+                operation: "d1 export"
+            }
+        );
+
+        assert_eq!(
+            runtime
+                .block_on(explorer.describe_primary_key(db, "shops"))
+                .expect("describe primary key"),
+            ["id".to_owned()]
+        );
+        let overview = runtime
+            .block_on(explorer.table_overview(db, "shops"))
+            .expect("table overview");
+        assert_eq!(
+            overview
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            ["id", "name"]
+        );
+        assert_eq!(overview.stats.engine.as_deref(), Some("SQLite"));
+    }
+
+    #[test]
+    fn d1_trait_methods_dispatch_write_paths_to_the_fake_wrangler() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let wrangler = directory.path().join("wrangler");
+        write_dispatch_wrangler(&wrangler);
+        let explorer = d1_explorer_with_mode(&wrangler, AccessMode::ReadWrite);
+        let runtime = runtime();
+        let db = "shop1";
+        let columns = vec![column("id", "INTEGER"), column("name", "TEXT")];
+        let update = CellUpdateRequest {
+            target_column: "name".to_owned(),
+            primary_key_values: vec![pk("id", "7")],
+            new_value: Some("alpha".to_owned()),
+        };
+
+        runtime
+            .block_on(explorer.update_cell(db, "shops", &update))
+            .expect("update cell");
+        runtime
+            .block_on(explorer.update_cell_with_columns(
+                db,
+                "shops",
+                &columns,
+                &["id".to_owned()],
+                &update,
+            ))
+            .expect("update cell with columns");
+
+        let delete = RowDeleteRequest {
+            rows: vec![vec![pk("id", "7")]],
+        };
+        assert_eq!(
+            runtime
+                .block_on(explorer.delete_rows(db, "shops", &delete))
+                .expect("delete rows"),
+            1
+        );
+        assert_eq!(
+            runtime
+                .block_on(explorer.delete_rows_with_columns(
+                    db,
+                    "shops",
+                    &columns,
+                    &["id".to_owned()],
+                    &delete,
+                ))
+                .expect("delete rows with columns"),
+            1
+        );
+    }
+
+    fn live_mysql_explorer(
+        runtime: &tokio::runtime::Runtime,
+        access_mode: AccessMode,
+    ) -> ProfileExplorer {
+        let env_or = |name: &str, fallback: &str| {
+            std::env::var(name).unwrap_or_else(|_| fallback.to_owned())
+        };
+        let port = env_or("MYSQL_TEST_PORT", "13306")
+            .parse()
+            .expect("test port parses");
+        let config = ConnectionConfig {
+            host: env_or("MYSQL_TEST_HOST", "127.0.0.1"),
+            port,
+            username: env_or("MYSQL_TEST_USERNAME", "root"),
+            password: env_or("MYSQL_TEST_PASSWORD", "mydbms-test"),
+            access_mode,
+            tls_mode: TlsMode::Disabled,
+            connect_timeout_secs: None,
+            query_timeout_secs: None,
+        };
+        ProfileExplorer::MySql(
+            runtime
+                .block_on(MySqlExplorer::connect(&config))
+                .expect("live MySQL connects"),
+        )
+    }
+
+    fn live_database() -> String {
+        std::env::var("MYSQL_TEST_DATABASE").unwrap_or_else(|_| "mydbms_it".to_owned())
+    }
+
+    #[test]
+    #[ignore = "requires the live MYSQL_TEST_* fixture database"]
+    fn mysql_inherent_methods_dispatch_to_the_live_connector() {
+        let runtime = runtime();
+        let explorer = live_mysql_explorer(&runtime, AccessMode::ReadWrite);
+        let db = live_database();
+
+        assert_eq!(
+            runtime
+                .block_on(explorer.describe_primary_key(&db, "created_ts"))
+                .expect("describe primary key"),
+            ["id".to_owned()]
+        );
+
+        let overview = runtime
+            .block_on(explorer.table_overview(&db, "created_ts"))
+            .expect("table overview");
+        assert!(overview.columns.iter().any(|column| column.name == "id"));
+        assert_eq!(overview.stats.engine.as_deref(), Some("InnoDB"));
+
+        let scan = runtime
+            .block_on(explorer.scan_schema(&db))
+            .expect("schema scan");
+        assert!(scan.tables_examined >= 10);
+        assert!(scan.rows_examined >= scan.tables_examined);
+        assert!(scan.findings.iter().any(|finding| {
+            finding.check_id == "no-primary-key" && finding.object_name == "no_pk"
+        }));
+
+        let structure = runtime
+            .block_on(explorer.compare_structure(&db, "mydbms_it_extra"))
+            .expect("structure compare");
+        assert!(structure.tables_left > structure.tables_right);
+        assert_eq!(structure.tables_common, 0);
+        assert!(structure.differences.iter().any(|finding| {
+            finding.kind == StructureDifferenceKind::TableOnlyInLeft
+                && finding.table == "created_ts"
+        }));
+        assert!(structure.differences.iter().any(|finding| {
+            finding.kind == StructureDifferenceKind::TableOnlyInRight && finding.table == "lonely"
+        }));
+
+        let rows = runtime
+            .block_on(explorer.compare_table_rows(
+                &db,
+                &db,
+                "created_ts",
+                25,
+                &AtomicBool::new(false),
+            ))
+            .expect("row compare");
+        assert_eq!((rows.left_rows, rows.right_rows), (3, 3));
+        assert_eq!((rows.added, rows.missing, rows.changed), (0, 0, 0));
+        assert!(!rows.key_fallback_used);
+        assert!(!rows.counts_only);
+
+        let keyless = runtime
+            .block_on(explorer.compare_table_rows(&db, &db, "no_pk", 25, &AtomicBool::new(false)))
+            .expect("keyless row compare");
+        assert!(keyless.counts_only);
+        assert!(keyless.key_fallback_used);
+        assert_eq!((keyless.left_rows, keyless.right_rows), (3, 3));
+
+        let cancelled = runtime
+            .block_on(explorer.compare_table_rows(
+                &db,
+                &db,
+                "created_ts",
+                25,
+                &AtomicBool::new(true),
+            ))
+            .expect("cancelled row compare");
+        assert!(cancelled.cancelled);
+        assert_eq!((cancelled.left_rows, cancelled.right_rows), (0, 0));
+
+        let slot = Arc::new(Mutex::new(None));
+        let query = QueryRequest {
+            sql: "SELECT id, label FROM created_ts".to_owned(),
+            row_limit: 25,
+        };
+        let query_page = runtime
+            .block_on(explorer.execute_query_with_connection_id(&db, &query, 25, Some(&slot)))
+            .expect("ad-hoc query");
+        assert_eq!(query_page.rows.len(), 3);
+        let captured = *slot.lock().expect("capture slot lock");
+        assert!(captured.is_some_and(|id| id > 0));
+        assert_eq!(explorer.last_mysql_query_connection_id(), captured);
+
+        let buffered = runtime
+            .block_on(explorer.execute_query_buffered(&db, &query, 25))
+            .expect("buffered ad-hoc query");
+        assert_eq!(buffered.rows, query_page.rows);
+
+        let columns = runtime
+            .block_on(explorer.describe_table(&db, "wide_rows"))
+            .expect("describe wide_rows");
+        let keyset = runtime
+            .block_on(explorer.fetch_keyset_page_with_columns(
+                &db,
+                "wide_rows",
+                &columns,
+                &browse(25),
+                None,
+            ))
+            .expect("keyset page");
+        assert_eq!(keyset.page.rows.len(), 25);
+        assert!(keyset.page.has_more);
+        assert!(keyset.next_primary_key.is_some());
+    }
+
+    #[test]
+    #[ignore = "requires the live MYSQL_TEST_* fixture database"]
+    #[allow(clippy::too_many_lines)]
+    fn mysql_trait_methods_dispatch_to_the_live_connector() {
+        let runtime = runtime();
+        let explorer = live_mysql_explorer(&runtime, AccessMode::ReadWrite);
+        let db = live_database();
+
+        runtime
+            .block_on(explorer.test_connection())
+            .expect("test connection");
+
+        let databases = runtime
+            .block_on(explorer.list_databases(Some(&db), 100))
+            .expect("list databases");
+        assert!(databases.items.contains(&DatabaseName(db.clone())));
+        assert!(!databases.has_more);
+        assert_eq!(
+            runtime
+                .block_on(explorer.resolve_database(&db))
+                .expect("resolve known database"),
+            Some(DatabaseName(db.clone()))
+        );
+        assert_eq!(
+            runtime
+                .block_on(explorer.resolve_database("definitely_no_such_database"))
+                .expect("resolve unknown database"),
+            None
+        );
+
+        let tables = runtime
+            .block_on(explorer.list_tables(&db))
+            .expect("list tables");
+        assert!(tables.items.contains(&TableName("created_ts".to_owned())));
+
+        let columns = runtime
+            .block_on(explorer.describe_table(&db, "created_ts"))
+            .expect("describe table");
+        assert_eq!(
+            columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            ["id", "label", "timecreated", "updated_at"]
+        );
+
+        let request = browse(25);
+        let page = runtime
+            .block_on(explorer.fetch_page(&db, "created_ts", &request))
+            .expect("fetch page");
+        assert_eq!(page.rows.len(), 3);
+        let with_columns = runtime
+            .block_on(explorer.fetch_page_with_columns(&db, "created_ts", &columns, &request))
+            .expect("fetch page with columns");
+        assert_eq!(with_columns.rows, page.rows);
+
+        let export = runtime
+            .block_on(explorer.fetch_export_page_with_columns(
+                &db,
+                "created_ts",
+                &columns,
+                &["id".to_owned()],
+                &TableExportRequest {
+                    after_primary_key: None,
+                    offset: 0,
+                    page_size: 25,
+                },
+            ))
+            .expect("export page");
+        assert_eq!(export.rows.len(), 3);
+        assert!(!export.has_more);
+        assert_eq!(export.next_primary_key, None);
+
+        assert_eq!(
+            runtime
+                .block_on(explorer.count_rows(&db, "created_ts", &columns, &request))
+                .expect("count rows"),
+            TableRowCount {
+                value: 3,
+                is_exact: true
+            }
+        );
+        let estimate = runtime
+            .block_on(explorer.estimate_rows(&db, "created_ts", &columns, &request))
+            .expect("estimate rows");
+        assert_eq!(estimate.value, 0);
+        assert!(!estimate.is_exact);
+
+        let create_sql = runtime
+            .block_on(explorer.create_table_sql(&db, "created_ts"))
+            .expect("create table sql");
+        assert!(create_sql.contains("CREATE TABLE"));
+        assert!(create_sql.contains("created_ts"));
+
+        let read_request = CellReadRequest {
+            target_column: "label".to_owned(),
+            primary_key_values: vec![pk("id", "2")],
+        };
+        assert_eq!(
+            runtime
+                .block_on(explorer.read_cell(&db, "created_ts", &read_request))
+                .expect("read cell")
+                .as_deref(),
+            Some("middle")
+        );
+        assert_eq!(
+            runtime
+                .block_on(explorer.read_cell_with_columns(
+                    &db,
+                    "created_ts",
+                    &columns,
+                    &["id".to_owned()],
+                    &read_request,
+                ))
+                .expect("read cell with columns")
+                .as_deref(),
+            Some("middle")
+        );
+
+        let bad_db = "";
+        let update = CellUpdateRequest {
+            target_column: "label".to_owned(),
+            primary_key_values: vec![pk("id", "2")],
+            new_value: Some("middle".to_owned()),
+        };
+        let invalid = ConnectorError::InvalidIdentifier { kind: "database" };
+        assert_eq!(
+            runtime
+                .block_on(explorer.update_cell(bad_db, "created_ts", &update))
+                .expect_err("update guarded"),
+            invalid
+        );
+        assert_eq!(
+            runtime
+                .block_on(explorer.update_cell_with_columns(
+                    bad_db,
+                    "created_ts",
+                    &columns,
+                    &["id".to_owned()],
+                    &update,
+                ))
+                .expect_err("update with columns guarded"),
+            invalid
+        );
+        let delete = RowDeleteRequest {
+            rows: vec![vec![pk("id", "2")]],
+        };
+        assert_eq!(
+            runtime
+                .block_on(explorer.delete_rows(bad_db, "created_ts", &delete))
+                .expect_err("delete guarded"),
+            invalid
+        );
+        assert_eq!(
+            runtime
+                .block_on(explorer.delete_rows_with_columns(
+                    bad_db,
+                    "created_ts",
+                    &columns,
+                    &["id".to_owned()],
+                    &delete,
+                ))
+                .expect_err("delete with columns guarded"),
+            invalid
+        );
+
+        let query = QueryRequest {
+            sql: "SELECT id, label FROM created_ts".to_owned(),
+            row_limit: 25,
+        };
+        let query_page = runtime
+            .block_on(explorer.execute_query(&db, &query))
+            .expect("execute query");
+        assert_eq!(query_page.rows.len(), 3);
     }
 }

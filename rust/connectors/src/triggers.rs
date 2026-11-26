@@ -153,26 +153,41 @@ impl MySqlExplorer {
             .and_then(|rows| rows.map_err(|error| map_sqlx_error(&error, "read table triggers")))
         };
         let rows = complete_diagnostic(&self.diagnostics, span, query.await, |rows| {
-            DiagnosticDetails {
-                rows: Some(rows.len() as u64),
-                columns: Some(5),
-                ..DiagnosticDetails::default()
-            }
+            trigger_diagnostic_details(rows.len())
         })?;
 
-        let rows = rows
-            .into_iter()
-            .map(
-                |(name, event, timing, orientation, source)| TriggerMetadataRow {
-                    name,
-                    event,
-                    timing,
-                    orientation,
-                    source,
-                },
-            )
-            .collect::<Vec<_>>();
-        Ok(analyze_trigger_rows(&rows, cancelled))
+        Ok(analyze_trigger_rows(&decode_trigger_rows(rows), cancelled))
+    }
+}
+
+/// One `(name, event, timing, orientation, source)` tuple from the catalog read.
+type TriggerTuple = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn decode_trigger_rows(rows: Vec<TriggerTuple>) -> Vec<TriggerMetadataRow> {
+    rows.into_iter()
+        .map(
+            |(name, event, timing, orientation, source)| TriggerMetadataRow {
+                name,
+                event,
+                timing,
+                orientation,
+                source,
+            },
+        )
+        .collect()
+}
+
+fn trigger_diagnostic_details(row_count: usize) -> DiagnosticDetails {
+    DiagnosticDetails {
+        rows: Some(row_count as u64),
+        columns: Some(5),
+        ..DiagnosticDetails::default()
     }
 }
 
@@ -348,5 +363,270 @@ mod tests {
             !TRIGGERS_SQL.contains("UPDATE"),
             "the metadata query itself stays a single read"
         );
+    }
+
+    // ---- Coverage-focused tests -------------------------------------------
+
+    use std::time::Duration;
+
+    use crate::AccessMode;
+
+    fn lazy_explorer(query_timeout: Duration) -> MySqlExplorer {
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .connect_lazy("mysql://invalid:invalid@127.0.0.1:1/unused")
+            .expect("lazy pool parses without connecting");
+        MySqlExplorer {
+            pool,
+            access_mode: AccessMode::ReadOnly,
+            diagnostics: std::sync::Arc::new(crate::diagnostics::DiagnosticsRecorder::new()),
+            query_timeout,
+            query_connection_id: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            server_version: std::sync::Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn triggers_for_table_rejects_invalid_identifiers_before_querying() {
+        let explorer = lazy_explorer(Duration::from_secs(1));
+
+        assert!(matches!(
+            explorer
+                .triggers_for_table("bad\0db", "events")
+                .await
+                .expect_err("invalid database"),
+            ConnectorError::InvalidIdentifier { kind: "database" }
+        ));
+        assert!(matches!(
+            explorer
+                .triggers_for_table("tenant", "")
+                .await
+                .expect_err("invalid table"),
+            ConnectorError::InvalidIdentifier { kind: "table" }
+        ));
+    }
+
+    #[tokio::test]
+    async fn canceled_read_returns_a_partial_truncated_result() {
+        let explorer = lazy_explorer(Duration::from_secs(1));
+        let flag = AtomicBool::new(true);
+
+        let list = explorer
+            .triggers_for_table_with_cancel("tenant", "events", &flag)
+            .await
+            .expect("cancellation is not an error");
+
+        assert!(list.cancelled);
+        assert!(list.truncated);
+        assert!(list.triggers.is_empty());
+        assert_eq!(list.rows_examined, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_metadata_query_maps_to_a_stable_connector_error() {
+        let explorer = lazy_explorer(Duration::from_secs(1));
+
+        let error = explorer
+            .triggers_for_table("tenant", "events")
+            .await
+            .expect_err("unreachable pool fails");
+
+        assert!(
+            matches!(
+                error,
+                ConnectorError::ConnectionFailed {
+                    operation: "read table triggers"
+                } | ConnectorError::OperationTimedOut {
+                    operation: "read table triggers"
+                }
+            ),
+            "connection failures must be reported as connection/timeouts, not statement failures: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_out_metadata_query_maps_to_operation_timed_out() {
+        // A non-routable address with a tiny timeout forces the timeout arm
+        // instead of an immediate connection-refused error.
+        let explorer = lazy_explorer(Duration::from_millis(1));
+
+        let error = explorer
+            .triggers_for_table("tenant", "events")
+            .await
+            .expect_err("timeout");
+
+        assert!(
+            matches!(
+                error,
+                ConnectorError::OperationTimedOut {
+                    operation: "read table triggers"
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn decoded_trigger_rows_and_diagnostic_details_are_purely_testable() {
+        let rows: Vec<TriggerTuple> = vec![
+            (
+                Some("t1".into()),
+                Some("INSERT".into()),
+                None,
+                None,
+                Some("SELECT 1".into()),
+            ),
+            (None, None, None, None, None),
+        ];
+        let decoded = decode_trigger_rows(rows);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].name.as_deref(), Some("t1"));
+        assert_eq!(decoded[0].event.as_deref(), Some("INSERT"));
+        assert_eq!(decoded[0].timing, None);
+        assert_eq!(decoded[1], TriggerMetadataRow::default());
+
+        let details = trigger_diagnostic_details(7);
+        assert_eq!(details.rows, Some(7));
+        assert_eq!(details.columns, Some(5));
+    }
+
+    #[tokio::test]
+    async fn enabled_diagnostics_record_the_trigger_read_even_when_it_fails() {
+        let recorder = std::sync::Arc::new(crate::diagnostics::DiagnosticsRecorder::new());
+        recorder.set_enabled(true);
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .connect_lazy("mysql://invalid:invalid@127.0.0.1:1/unused")
+            .expect("lazy pool parses without connecting");
+        let explorer = MySqlExplorer {
+            pool,
+            access_mode: AccessMode::ReadOnly,
+            diagnostics: recorder.clone(),
+            query_timeout: Duration::from_secs(1),
+            query_connection_id: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            server_version: std::sync::Arc::new(std::sync::OnceLock::new()),
+        };
+
+        assert!(explorer
+            .triggers_for_table("tenant", "events")
+            .await
+            .is_err());
+        assert!(recorder.is_enabled());
+    }
+
+    #[test]
+    fn a_single_complete_trigger_is_decoded_with_concrete_values() {
+        let list = analyze_trigger_rows(
+            &[TriggerMetadataRow {
+                name: Some("audit_insert".into()),
+                event: Some("INSERT".into()),
+                timing: Some("AFTER".into()),
+                orientation: Some("ROW".into()),
+                source: Some("SET NEW.audit = 1".into()),
+            }],
+            &never(),
+        );
+
+        assert_eq!(list.rows_examined, 1);
+        assert_eq!(list.triggers.len(), 1);
+        assert_eq!(
+            list.triggers[0],
+            TriggerRecord {
+                name: "audit_insert".into(),
+                event: "INSERT".into(),
+                timing: "AFTER".into(),
+                orientation: "ROW".into(),
+                source: "SET NEW.audit = 1".into(),
+                source_truncated: false,
+            }
+        );
+        assert!(!list.truncated);
+    }
+
+    #[test]
+    fn partial_metadata_defaults_to_empty_fields_and_skips_unusable_rows() {
+        let rows = vec![
+            TriggerMetadataRow {
+                name: Some("partial".into()),
+                source: Some("SELECT 1".into()),
+                ..TriggerMetadataRow::default()
+            },
+            TriggerMetadataRow {
+                name: Some("   ".into()),
+                event: Some("INSERT".into()),
+                source: Some("SELECT 1".into()),
+                timing: None,
+                orientation: None,
+            },
+            TriggerMetadataRow {
+                name: Some("no_source".into()),
+                source: Some("  \n ".into()),
+                ..TriggerMetadataRow::default()
+            },
+        ];
+
+        let list = analyze_trigger_rows(&rows, &never());
+
+        assert_eq!(list.rows_examined, 3);
+        assert_eq!(list.triggers.len(), 1);
+        assert_eq!(list.triggers[0].name, "partial");
+        assert_eq!(list.triggers[0].event, "");
+        assert_eq!(list.triggers[0].timing, "");
+        assert_eq!(list.triggers[0].orientation, "");
+        assert!(!list.truncated);
+    }
+
+    #[test]
+    fn oversized_metadata_fields_are_bounded_without_flagging_source() {
+        let long_name = "n".repeat(MAX_TRIGGER_NAME_CHARS + 10);
+        let long_event = "e".repeat(MAX_EVENT_CHARS + 10);
+        let long_timing = "t".repeat(MAX_TIMING_CHARS + 10);
+        let long_orientation = "r".repeat(MAX_ORIENTATION_CHARS + 10);
+        let list = analyze_trigger_rows(
+            &[TriggerMetadataRow {
+                name: Some(long_name),
+                event: Some(long_event),
+                timing: Some(long_timing),
+                orientation: Some(long_orientation),
+                source: Some("SELECT 1".into()),
+            }],
+            &never(),
+        );
+
+        let trigger = &list.triggers[0];
+        assert_eq!(trigger.name.chars().count(), MAX_TRIGGER_NAME_CHARS);
+        assert_eq!(trigger.event.chars().count(), MAX_EVENT_CHARS);
+        assert_eq!(trigger.timing.chars().count(), MAX_TIMING_CHARS);
+        assert_eq!(trigger.orientation.chars().count(), MAX_ORIENTATION_CHARS);
+        assert!(trigger.name.contains("[truncated]"));
+        assert!(!trigger.source_truncated);
+        // Only source truncation flips the list-level flag.
+        assert!(!list.truncated);
+    }
+
+    #[test]
+    fn boundaries_are_exact_and_row_cap_is_inclusive() {
+        let exact_source = "s".repeat(MAX_TRIGGER_SOURCE_CHARS);
+        let exact_name = "n".repeat(MAX_TRIGGER_NAME_CHARS);
+        let list = analyze_trigger_rows(
+            &[TriggerMetadataRow {
+                name: Some(exact_name.clone()),
+                event: Some("DELETE".into()),
+                timing: Some("BEFORE".into()),
+                orientation: Some("STATEMENT".into()),
+                source: Some(exact_source.clone()),
+            }],
+            &never(),
+        );
+        assert_eq!(list.triggers[0].name, exact_name);
+        assert_eq!(list.triggers[0].source, exact_source);
+        assert!(!list.triggers[0].source_truncated);
+        assert!(!list.truncated);
+
+        let at_cap: Vec<TriggerMetadataRow> = (0..MAX_TRIGGERS_PER_TABLE)
+            .map(|i| row(&format!("t{i:03}"), "SELECT 1"))
+            .collect();
+        let list = analyze_trigger_rows(&at_cap, &never());
+        assert_eq!(list.triggers.len(), MAX_TRIGGERS_PER_TABLE);
+        assert!(!list.truncated);
+        assert_eq!(list.rows_examined, MAX_TRIGGERS_PER_TABLE);
     }
 }

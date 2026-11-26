@@ -2582,4 +2582,1272 @@ mod tests {
         assert!(count.value >= page.rows.len() as u64);
         assert_eq!(overview.columns.len(), columns.len());
     }
+
+    // ---- Coverage-focused unit tests -------------------------------------
+
+    fn rows_payload(rows: &[serde_json::Value]) -> String {
+        format!(
+            r#"[{{"results":{},"success":true,"meta":{{}}}}]"#,
+            serde_json::Value::Array(rows.to_vec())
+        )
+    }
+
+    /// Fake wrangler that answers by matching substrings of the `--command` SQL.
+    /// Payloads are written to files so JSON never has to survive shell quoting.
+    fn write_scripted_wrangler(wrangler: &Path, responses: &[(String, String)]) -> PathBuf {
+        let root = wrangler.parent().expect("wrangler parent");
+        let capture = wrangler.with_extension("capture");
+        let mut arms = String::new();
+        for (index, (needle, payload)) in responses.iter().enumerate() {
+            let payload_path = root.join(format!("payload-{index}.json"));
+            fs::write(&payload_path, payload).expect("write scripted payload");
+            std::fmt::Write::write_fmt(
+                &mut arms,
+                format_args!("  *'{needle}'*) cat '{}' ;;\n", payload_path.display()),
+            )
+            .expect("write script arm");
+        }
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n\
+             PREV=; SQL=\n\
+             for ARG in \"$@\"; do case \"$PREV\" in --command) SQL=\"$ARG\" ;; esac; PREV=\"$ARG\"; done\n\
+             case \"$SQL\" in\n{}  *) printf '[]' ;;\nesac\n",
+            capture.display(),
+            arms
+        );
+        write_executable(wrangler, &body);
+        capture
+    }
+
+    fn scripted_explorer(
+        label: &str,
+        responses: &[(String, String)],
+    ) -> (PathBuf, D1Explorer, PathBuf) {
+        let root = scratch_dir(label);
+        let wrangler = root.join("wrangler");
+        let capture = write_scripted_wrangler(&wrangler, responses);
+        let explorer =
+            D1Explorer::new(&wrangler, "shop1-prod", None).with_access_mode(AccessMode::ReadWrite);
+        (root, explorer, capture)
+    }
+
+    fn response(needle: &str, payload: String) -> (String, String) {
+        (needle.to_owned(), payload)
+    }
+
+    #[tokio::test]
+    async fn catalog_helpers_filter_search_and_resolve_without_a_round_trip() {
+        let explorer = unreachable_explorer();
+
+        let all = explorer.list_databases(None, 10).await.expect("catalog");
+        assert_eq!(all.items, [DatabaseName("shop1-prod".to_owned())]);
+        assert!(!all.has_more);
+
+        let matched = explorer
+            .list_databases(Some("SHOP1"), 10)
+            .await
+            .expect("case-insensitive match");
+        assert_eq!(matched.items.len(), 1);
+        let unmatched = explorer
+            .list_databases(Some("other"), 10)
+            .await
+            .expect("no match");
+        assert!(unmatched.items.is_empty());
+        let zero = explorer.list_databases(None, 0).await.expect("zero limit");
+        assert!(zero.items.is_empty());
+
+        assert_eq!(
+            explorer
+                .resolve_database("shop1-prod")
+                .await
+                .expect("resolve"),
+            Some(DatabaseName("shop1-prod".to_owned()))
+        );
+        assert_eq!(
+            explorer.resolve_database("other").await.expect("resolve"),
+            None
+        );
+        assert_eq!(
+            d1_working_dir(Path::new("/Users/test")),
+            PathBuf::from("/Users/test/Library/Caches/MyDBMS/wrangler")
+        );
+    }
+
+    #[tokio::test]
+    async fn export_is_an_unsupported_operation_on_d1() {
+        let error = unreachable_explorer()
+            .fetch_export_page_with_columns(
+                "shop1-prod",
+                "shops",
+                &[],
+                &[],
+                &TableExportRequest::default(),
+            )
+            .await
+            .expect_err("export unsupported");
+        assert!(matches!(
+            error,
+            ConnectorError::UnsupportedOperation {
+                operation: "d1 export"
+            }
+        ));
+    }
+
+    #[test]
+    fn columns_from_row_uses_wrangler_key_order() {
+        let row = serde_json::from_str::<D1Row>(r#"{"z":1,"a":2}"#).expect("row");
+        let columns = columns_from_row(&row);
+        assert_eq!(
+            columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["z", "a"]
+        );
+        assert!(columns.iter().all(|c| c.nullable && c.data_type.is_empty()));
+    }
+
+    #[test]
+    fn index_columns_sql_escapes_the_table_literal() {
+        assert_eq!(
+            index_columns_sql("o'brien"),
+            "SELECT il.name AS index_name, il.\"unique\" AS is_unique, il.origin AS origin, \
+             ii.name AS column_name \
+             FROM pragma_index_list('o''brien') AS il \
+             JOIN pragma_index_info(il.name) AS ii \
+             ORDER BY il.name, ii.seqno"
+        );
+    }
+
+    #[test]
+    fn group_index_rows_rejects_rows_missing_required_fields() {
+        let mut missing_name = D1Row::new();
+        missing_name.insert("column_name".to_owned(), Value::from("a"));
+        missing_name.insert("is_unique".to_owned(), Value::from(0));
+        missing_name.insert("origin".to_owned(), Value::from("c"));
+        assert!(matches!(
+            group_index_rows(&[missing_name]).expect_err("no index name"),
+            ConnectorError::DatabaseOperation {
+                operation: "d1 parse"
+            }
+        ));
+
+        let mut missing_unique = D1Row::new();
+        missing_unique.insert("column_name".to_owned(), Value::from("a"));
+        missing_unique.insert("index_name".to_owned(), Value::from("ix"));
+        missing_unique.insert("origin".to_owned(), Value::from("c"));
+        assert!(group_index_rows(&[missing_unique]).is_err());
+
+        let mut missing_origin = D1Row::new();
+        missing_origin.insert("column_name".to_owned(), Value::from("a"));
+        missing_origin.insert("index_name".to_owned(), Value::from("ix"));
+        missing_origin.insert("is_unique".to_owned(), Value::from(0));
+        assert!(group_index_rows(&[missing_origin]).is_err());
+    }
+
+    #[test]
+    fn column_guards_reject_empty_and_unknown_columns() {
+        assert!(matches!(
+            require_columns(&[]).expect_err("empty"),
+            ConnectorError::TableHasNoColumns
+        ));
+        assert!(matches!(
+            require_column(&[text_column("id")], "missing").expect_err("unknown"),
+            ConnectorError::InvalidBrowseRequest
+        ));
+        assert!(require_column(&[text_column("id")], "id").is_ok());
+    }
+
+    #[test]
+    fn identity_error_mapping_preserves_non_browse_errors() {
+        assert_eq!(
+            map_d1_identity_error(
+                ConnectorError::TableHasNoPrimaryKey,
+                ConnectorError::InvalidCellUpdate
+            ),
+            ConnectorError::TableHasNoPrimaryKey
+        );
+        assert_eq!(
+            map_d1_identity_error(
+                ConnectorError::InvalidBrowseRequest,
+                ConnectorError::InvalidCellUpdate
+            ),
+            ConnectorError::InvalidCellUpdate
+        );
+    }
+
+    #[test]
+    fn resolve_sort_prefers_explicit_sort_then_default_sort() {
+        let columns = [text_column("name")];
+        let asc = TableSort {
+            column: "name".to_owned(),
+            direction: SortDirection::Ascending,
+        };
+        let desc = TableSort {
+            column: "name".to_owned(),
+            direction: SortDirection::Descending,
+        };
+        let default_only = TableBrowseRequest {
+            default_sort: Some(asc.clone()),
+            ..browse_request()
+        };
+        assert_eq!(
+            resolve_sort(&default_only, &columns).expect("default"),
+            Some(asc)
+        );
+
+        let both = TableBrowseRequest {
+            sort: Some(desc.clone()),
+            ..default_only
+        };
+        assert_eq!(resolve_sort(&both, &columns).expect("explicit"), Some(desc));
+        assert_eq!(sort_direction_keyword(SortDirection::Ascending), "ASC");
+        assert_eq!(sort_direction_keyword(SortDirection::Descending), "DESC");
+    }
+
+    #[test]
+    fn remaining_filter_operators_render_expected_sql() {
+        let quoted = "\"c\"";
+        let f = |operator, value: Option<&str>| filter("c", operator, value);
+        let between = TableFilter {
+            second_value: Some("9".to_owned()),
+            ..f(FilterOperator::Between, Some("1"))
+        };
+        let cases = [
+            (f(FilterOperator::NotEqual, Some("x")), "\"c\" <> 'x'"),
+            (f(FilterOperator::GreaterThan, Some("3")), "\"c\" > '3'"),
+            (f(FilterOperator::LessThan, Some("3")), "\"c\" < '3'"),
+            (f(FilterOperator::LessOrEqual, Some("3")), "\"c\" <= '3'"),
+            (
+                f(FilterOperator::StartsWith, Some("ab")),
+                "CAST(\"c\" AS TEXT) LIKE 'ab%' ESCAPE '\\'",
+            ),
+            (
+                f(FilterOperator::DoesNotStartWith, Some("ab")),
+                "CAST(\"c\" AS TEXT) NOT LIKE 'ab%' ESCAPE '\\'",
+            ),
+            (
+                f(FilterOperator::EndsWith, Some("ab")),
+                "CAST(\"c\" AS TEXT) LIKE '%ab' ESCAPE '\\'",
+            ),
+            (
+                f(FilterOperator::DoesNotContain, Some("ab")),
+                "CAST(\"c\" AS TEXT) NOT LIKE '%ab%' ESCAPE '\\'",
+            ),
+            (between, "\"c\" BETWEEN '1' AND '9'"),
+            (
+                f(FilterOperator::IsNotEmpty, None),
+                "CAST(\"c\" AS TEXT) <> ''",
+            ),
+            (f(FilterOperator::IsTrue, None), "\"c\" IS TRUE"),
+            (f(FilterOperator::IsFalse, None), "\"c\" IS FALSE"),
+            (f(FilterOperator::IsNotNull, None), "\"c\" IS NOT NULL"),
+            (f(FilterOperator::In, Some("")), "1 = 0"),
+            (
+                f(FilterOperator::NotIn, Some("a, b")),
+                "\"c\" NOT IN ('a', 'b')",
+            ),
+        ];
+        for (filter, expected) in cases {
+            assert_eq!(
+                filter_predicate(&filter, quoted).expect("predicate"),
+                expected,
+                "{filter:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn primary_key_predicate_rejects_values_with_nul_bytes() {
+        let key = vec!["id".to_owned()];
+        let values = [PrimaryKeyValue {
+            column: "id".to_owned(),
+            value: "a\0b".to_owned(),
+        }];
+        assert!(matches!(
+            primary_key_predicate(&key, &values).expect_err("nul"),
+            ConnectorError::InvalidBrowseRequest
+        ));
+    }
+
+    #[test]
+    fn row_cells_default_missing_columns_to_null() {
+        let row = serde_json::from_str::<D1Row>(r#"{"id":1}"#).expect("row");
+        let cells = row_cells(&row, &[text_column("id"), text_column("missing")]);
+        assert_eq!(
+            cells,
+            vec![TableCellValue::SignedInteger(1), TableCellValue::Null]
+        );
+    }
+
+    #[test]
+    fn cell_values_cover_booleans_and_unsigned_integers() {
+        assert_eq!(
+            cell_value(&Value::from(true)),
+            TableCellValue::Boolean(true)
+        );
+        assert_eq!(
+            cell_value(&Value::from(false)),
+            TableCellValue::Boolean(false)
+        );
+        assert_eq!(
+            cell_value(&Value::from(u64::MAX)),
+            TableCellValue::UnsignedInteger(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn cell_text_stringifies_non_string_values() {
+        assert_eq!(
+            cell_text(&Value::from(7)).expect("number"),
+            Some("7".to_owned())
+        );
+        assert_eq!(
+            cell_text(&Value::from(true)).expect("bool"),
+            Some("true".to_owned())
+        );
+    }
+
+    #[test]
+    fn text_preview_keeps_values_at_the_boundary_intact() {
+        let exact = "é".repeat(D1_TEXT_PREVIEW_CHARS);
+        assert_eq!(text_preview(&exact), (exact.clone(), false));
+        let one_over = format!("{exact}x");
+        let (kept, truncated) = text_preview(&one_over);
+        assert!(truncated);
+        assert_eq!(kept, exact);
+    }
+
+    #[test]
+    fn statement_guards_reject_bad_identifiers_nul_and_oversized_sql() {
+        assert!(matches!(
+            validate_table_name("").expect_err("empty"),
+            ConnectorError::InvalidIdentifier { kind: "table" }
+        ));
+        assert!(matches!(
+            validate_table_name(&"x".repeat(D1_IDENTIFIER_BYTES_MAX + 1)).expect_err("long"),
+            ConnectorError::InvalidIdentifier { kind: "table" }
+        ));
+        assert!(validate_table_name(&"x".repeat(D1_IDENTIFIER_BYTES_MAX)).is_ok());
+        assert!(matches!(
+            validate_write_sql("SELECT a\0b").expect_err("nul"),
+            ConnectorError::BoundExceeded {
+                kind: "write statement",
+                ..
+            }
+        ));
+        let oversized = format!("SELECT '{}'", "x".repeat(D1_SQL_BYTES_MAX as usize));
+        assert!(validate_write_sql(&oversized).is_err());
+        assert!(validate_write_sql("SELECT 1").is_ok());
+    }
+
+    #[test]
+    fn statement_output_guards_cover_failure_missing_and_wrong_change_counts() {
+        for (payload, expected) in [
+            (
+                r#"[{"results":[],"success":false}]"#,
+                ConnectorError::DatabaseOperation {
+                    operation: "d1 cell update",
+                },
+            ),
+            (
+                r#"[{"results":[],"success":true,"meta":{}}]"#,
+                parse_error(),
+            ),
+            (
+                r#"[{"results":[],"success":true,"meta":{"changes":2}}]"#,
+                ConnectorError::RowCountMismatch {
+                    expected: 1,
+                    actual: 2,
+                },
+            ),
+        ] {
+            let outputs = parse_statement_outputs(payload).expect("outputs");
+            assert_eq!(
+                require_statement_change(
+                    outputs.into_iter().next().expect("one"),
+                    "d1 cell update"
+                )
+                .expect_err("must fail"),
+                expected
+            );
+        }
+        assert!(matches!(
+            parse_statement_outputs("{not json")
+                .err()
+                .expect("malformed"),
+            ConnectorError::DatabaseOperation {
+                operation: "d1 parse"
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn guard_write_rejects_wrong_database_and_bad_table_with_read_write_access() {
+        let explorer = unreachable_explorer().with_access_mode(AccessMode::ReadWrite);
+        let request = CellUpdateRequest {
+            target_column: "name".to_owned(),
+            primary_key_values: single_row_key("id", "7"),
+            new_value: Some("x".to_owned()),
+        };
+        assert!(matches!(
+            explorer
+                .update_cell_with_columns("other-db", "shops", &[], &[], &request)
+                .await
+                .expect_err("wrong database"),
+            ConnectorError::InvalidIdentifier { kind: "database" }
+        ));
+        assert!(matches!(
+            explorer
+                .update_cell_with_columns("shop1-prod", "", &[], &[], &request)
+                .await
+                .expect_err("bad table"),
+            ConnectorError::InvalidIdentifier { kind: "table" }
+        ));
+    }
+
+    #[tokio::test]
+    async fn describe_primary_key_returns_names_in_key_position_order() {
+        let (root, explorer, _) = scripted_explorer(
+            "describe-pk",
+            &[response(
+                "pragma_table_info",
+                rows_payload(&[
+                    serde_json::json!({"name":"b","type":"TEXT","not_null":0,"pk":2}),
+                    serde_json::json!({"name":"a","type":"INTEGER","not_null":1,"pk":1}),
+                ]),
+            )],
+        );
+
+        let keys = explorer
+            .describe_primary_key("shop1-prod", "shops")
+            .await
+            .expect("primary key");
+        assert_eq!(keys, ["a", "b"]);
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+    }
+
+    #[tokio::test]
+    async fn table_overview_combines_columns_and_grouped_indexes() {
+        let (root, explorer, _) = scripted_explorer(
+            "overview",
+            &[
+                response(
+                    "pragma_table_info",
+                    rows_payload(&[
+                        serde_json::json!({"name":"id","type":"INTEGER","not_null":1,"pk":1}),
+                        serde_json::json!({"name":"name","type":"TEXT","not_null":0,"pk":0}),
+                    ]),
+                ),
+                response(
+                    "pragma_index_list",
+                    rows_payload(&[
+                        serde_json::json!({"index_name":"ix_name","is_unique":1,"origin":"c","column_name":"name"}),
+                        serde_json::json!({"index_name":"pk_auto","is_unique":1,"origin":"pk","column_name":"id"}),
+                    ]),
+                ),
+            ],
+        );
+
+        let overview = explorer
+            .table_overview("shop1-prod", "shops")
+            .await
+            .expect("overview");
+        assert_eq!(overview.columns.len(), 2);
+        assert_eq!(overview.columns[0].column_key, "PRI");
+        assert_eq!(overview.columns[1].column_key, "");
+        assert_eq!(overview.indexes.len(), 2);
+        assert_eq!(overview.indexes[0].columns, ["name"]);
+        assert!(overview.indexes[0].is_unique);
+        assert!(overview.indexes[1].is_primary);
+        assert_eq!(overview.stats.engine.as_deref(), Some("SQLite"));
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+    }
+
+    #[tokio::test]
+    async fn table_overview_rejects_a_table_with_no_columns() {
+        let (root, explorer, _) = scripted_explorer(
+            "overview-empty",
+            &[response("pragma_table_info", rows_payload(&[]))],
+        );
+        assert!(matches!(
+            explorer
+                .table_overview("shop1-prod", "shops")
+                .await
+                .expect_err("no columns"),
+            ConnectorError::TableHasNoColumns
+        ));
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+    }
+
+    #[tokio::test]
+    async fn buffered_query_honours_the_display_cap_and_the_hard_ceiling() {
+        let payload = rows_payload(&[
+            serde_json::json!({"a":1,"b":"one"}),
+            serde_json::json!({"a":2,"b":"two"}),
+            serde_json::json!({"a":3,"b":"three"}),
+        ]);
+        let (root, explorer, _) =
+            scripted_explorer("buffered", &[response("FROM widgets", payload)]);
+        let request = QueryRequest {
+            sql: "SELECT a, b FROM widgets".to_owned(),
+            row_limit: 10,
+        };
+
+        let page = explorer
+            .execute_query_buffered("shop1-prod", &request, 2)
+            .await
+            .expect("buffered page");
+        assert_eq!(page.page_size, 2);
+        assert_eq!(page.rows.len(), 2);
+        assert!(page.has_more);
+        assert_eq!(page.columns.len(), 2);
+
+        let ceiling = explorer
+            .execute_query_buffered("shop1-prod", &request, u32::MAX)
+            .await
+            .expect("bounded cap");
+        assert_eq!(ceiling.page_size, MAX_QUERY_CONTINUATION_ROWS);
+        assert!(!ceiling.has_more);
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+    }
+
+    #[tokio::test]
+    async fn list_tables_caps_the_catalog_and_signals_has_more() {
+        let names: Vec<serde_json::Value> = (0..=D1_CATALOG_TABLES_MAX)
+            .map(|i| serde_json::json!({"name": format!("t{i:04}")}))
+            .collect();
+        let (root, explorer, _) = scripted_explorer(
+            "list-tables",
+            &[response("LIMIT 501", rows_payload(&names))],
+        );
+
+        let catalog = explorer.list_tables("shop1-prod").await.expect("catalog");
+        assert_eq!(catalog.items.len(), D1_CATALOG_TABLES_MAX);
+        assert!(catalog.has_more);
+        assert_eq!(catalog.items[0].0, "t0000");
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+    }
+
+    #[tokio::test]
+    async fn fetch_page_with_columns_applies_filter_sort_and_has_more() {
+        let (root, explorer, capture) = scripted_explorer(
+            "fetch-page",
+            &[response(
+                "SELECT * FROM",
+                rows_payload(&[
+                    serde_json::json!({"name":"a"}),
+                    serde_json::json!({"name":"b"}),
+                ]),
+            )],
+        );
+        let sort = TableSort {
+            column: "name".to_owned(),
+            direction: SortDirection::Ascending,
+        };
+        let request = TableBrowseRequest {
+            offset: 5,
+            page_size: 1,
+            filters: vec![filter("name", FilterOperator::Equal, Some("a"))],
+            sort: Some(sort.clone()),
+            default_sort: None,
+        };
+
+        let page = explorer
+            .fetch_page_with_columns("shop1-prod", "shops", &[text_column("name")], &request)
+            .await
+            .expect("page");
+        assert_eq!(page.rows.len(), 1);
+        assert!(page.has_more);
+        assert_eq!(page.offset, 5);
+        assert_eq!(page.effective_sort, Some(sort));
+
+        let sql = read_capture(&capture);
+        assert!(sql.contains("WHERE \"name\" = 'a'"), "{sql}");
+        assert!(sql.contains("ORDER BY \"name\" ASC, rowid"), "{sql}");
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+    }
+
+    #[tokio::test]
+    async fn fetch_page_uses_described_columns_from_the_schema_call() {
+        let (root, explorer, _) = scripted_explorer(
+            "fetch-page-simple",
+            &[
+                response(
+                    "pragma_table_info",
+                    rows_payload(&[
+                        serde_json::json!({"name":"id","type":"INTEGER","not_null":1,"pk":1}),
+                    ]),
+                ),
+                response(
+                    "SELECT * FROM",
+                    rows_payload(&[serde_json::json!({"id":1})]),
+                ),
+            ],
+        );
+
+        let page = explorer
+            .fetch_page("shop1-prod", "shops", &browse_request())
+            .await
+            .expect("page");
+        assert_eq!(page.columns.len(), 1);
+        assert_eq!(page.columns[0].name, "id");
+        assert_eq!(page.rows[0], vec![TableCellValue::SignedInteger(1)]);
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+    }
+
+    #[tokio::test]
+    async fn count_and_estimate_rows_return_an_exact_count() {
+        let (root, explorer, _) = scripted_explorer(
+            "count",
+            &[response(
+                "COUNT(*)",
+                rows_payload(&[serde_json::json!({"row_count": 42})]),
+            )],
+        );
+
+        let columns = [text_column("name")];
+        let count = explorer
+            .count_rows("shop1-prod", "shops", &columns, &browse_request())
+            .await
+            .expect("count");
+        assert_eq!(
+            count,
+            TableRowCount {
+                value: 42,
+                is_exact: true
+            }
+        );
+        let estimate = explorer
+            .estimate_rows("shop1-prod", "shops", &columns, &browse_request())
+            .await
+            .expect("estimate");
+        assert_eq!(estimate, count);
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+    }
+
+    #[tokio::test]
+    async fn count_rows_rejects_a_missing_or_malformed_count() {
+        let (root, explorer, _) = scripted_explorer(
+            "count-bad",
+            &[response(
+                "COUNT(*)",
+                rows_payload(&[serde_json::json!({"other": 42})]),
+            )],
+        );
+        assert!(matches!(
+            explorer
+                .count_rows(
+                    "shop1-prod",
+                    "shops",
+                    &[text_column("name")],
+                    &browse_request()
+                )
+                .await
+                .expect_err("malformed count"),
+            ConnectorError::DatabaseOperation {
+                operation: "d1 parse"
+            }
+        ));
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+    }
+
+    #[tokio::test]
+    async fn read_cell_returns_text_null_or_a_stable_error() {
+        let (root, explorer, _) = scripted_explorer(
+            "read-cell",
+            &[response(
+                "AS cell",
+                rows_payload(&[serde_json::json!({"cell":"hello"})]),
+            )],
+        );
+        let columns = [text_column("id"), text_column("name")];
+        let key = single_row_key("id", "7");
+        let request = CellReadRequest {
+            target_column: "name".to_owned(),
+            primary_key_values: key.clone(),
+        };
+        assert_eq!(
+            explorer
+                .read_cell_with_columns(
+                    "shop1-prod",
+                    "shops",
+                    &columns,
+                    &["id".to_owned()],
+                    &request
+                )
+                .await
+                .expect("text cell"),
+            Some("hello".to_owned())
+        );
+
+        assert!(matches!(
+            explorer
+                .read_cell_with_columns(
+                    "shop1-prod",
+                    "shops",
+                    &columns,
+                    &["id".to_owned()],
+                    &CellReadRequest {
+                        target_column: "missing".to_owned(),
+                        primary_key_values: key.clone(),
+                    }
+                )
+                .await
+                .expect_err("unknown column"),
+            ConnectorError::InvalidBrowseRequest
+        ));
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+    }
+
+    #[tokio::test]
+    async fn read_cell_reports_a_stable_error_when_no_row_is_returned() {
+        let (root, explorer, _) =
+            scripted_explorer("read-cell-empty", &[response("AS cell", rows_payload(&[]))]);
+        let columns = [text_column("id"), text_column("name")];
+        let error = explorer
+            .read_cell_with_columns(
+                "shop1-prod",
+                "shops",
+                &columns,
+                &["id".to_owned()],
+                &CellReadRequest {
+                    target_column: "name".to_owned(),
+                    primary_key_values: single_row_key("id", "999"),
+                },
+            )
+            .await
+            .expect_err("missing row");
+        assert!(matches!(
+            error,
+            ConnectorError::DatabaseOperation {
+                operation: "d1 read cell"
+            }
+        ));
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+    }
+
+    #[tokio::test]
+    async fn create_table_sql_returns_definition_and_enforces_the_bound() {
+        let definition = "CREATE TABLE shops (id INTEGER PRIMARY KEY)".to_owned();
+        let (root, explorer, _) = scripted_explorer(
+            "create-sql",
+            &[response(
+                "WHERE type IN",
+                rows_payload(&[serde_json::json!({"sql": definition.clone()})]),
+            )],
+        );
+        assert_eq!(
+            explorer
+                .create_table_sql("shop1-prod", "shops")
+                .await
+                .expect("definition"),
+            definition
+        );
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+
+        let oversized = "x".repeat(MAX_CREATE_TABLE_SQL_BYTES as usize + 1);
+        let (root, explorer, _) = scripted_explorer(
+            "create-sql-large",
+            &[response(
+                "WHERE type IN",
+                rows_payload(&[serde_json::json!({"sql": oversized})]),
+            )],
+        );
+        assert!(matches!(
+            explorer
+                .create_table_sql("shop1-prod", "shops")
+                .await
+                .expect_err("oversized definition"),
+            ConnectorError::BoundExceeded {
+                kind: "create table sql",
+                ..
+            }
+        ));
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+    }
+
+    #[tokio::test]
+    async fn execute_query_returns_bounded_rows_and_derived_columns() {
+        let (root, explorer, _) = scripted_explorer(
+            "execute-query",
+            &[response(
+                "FROM widgets",
+                rows_payload(&[
+                    serde_json::json!({"a":1,"b":"one"}),
+                    serde_json::json!({"a":2,"b":"two"}),
+                ]),
+            )],
+        );
+        let page = explorer
+            .execute_query(
+                "shop1-prod",
+                &QueryRequest {
+                    sql: "SELECT a, b FROM widgets".to_owned(),
+                    row_limit: 1,
+                },
+            )
+            .await
+            .expect("query page");
+        assert_eq!(page.columns.len(), 2);
+        assert_eq!(page.rows.len(), 1);
+        assert!(page.has_more);
+        assert_eq!(
+            page.rows[0][1],
+            TableCellValue::Text {
+                value: "one".to_owned(),
+                truncated: false,
+            }
+        );
+        assert_eq!(page.page_size, 1);
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+    }
+
+    #[tokio::test]
+    async fn unexpected_write_output_counts_are_rejected() {
+        let (root, explorer, _) =
+            scripted_explorer("update-shape", &[response("UPDATE ", String::from("[]"))]);
+        let columns = columns_with_descriptions(&[identity_column("id")]);
+        let error = explorer
+            .update_cell_with_columns(
+                "shop1-prod",
+                "shops",
+                &columns,
+                &["id".to_owned()],
+                &CellUpdateRequest {
+                    target_column: "id".to_owned(),
+                    primary_key_values: single_row_key("id", "7"),
+                    new_value: Some("42".to_owned()),
+                },
+            )
+            .await
+            .expect_err("no write output");
+        assert!(matches!(
+            error,
+            ConnectorError::DatabaseOperation {
+                operation: "d1 parse"
+            }
+        ));
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+    }
+
+    #[tokio::test]
+    async fn account_id_is_forwarded_to_the_wrangler_child() {
+        let root = scratch_dir("account-id");
+        let wrangler = root.join("wrangler");
+        write_executable(
+            &wrangler,
+            "#!/bin/sh\n[ \"$CLOUDFLARE_ACCOUNT_ID\" = \"acct-123\" ] || exit 1\n\
+             printf '[{\"success\":true,\"results\":[]}]'\n",
+        );
+        let explorer = D1Explorer::new(&wrangler, "shop1-prod", Some("acct-123".to_owned()));
+
+        explorer.test_connection().await.expect("account id passed");
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+    }
+
+    #[tokio::test]
+    async fn read_cell_uses_described_schema_and_returns_the_full_value() {
+        let (root, explorer, _) = scripted_explorer(
+            "read-cell-wrapper",
+            &[
+                response(
+                    "pragma_table_info",
+                    rows_payload(&[
+                        serde_json::json!({"name":"id","type":"INTEGER","not_null":1,"pk":1}),
+                        serde_json::json!({"name":"note","type":"TEXT","not_null":0,"pk":0}),
+                    ]),
+                ),
+                response(
+                    "AS cell",
+                    rows_payload(&[serde_json::json!({"cell":"full note value"})]),
+                ),
+            ],
+        );
+
+        let value = explorer
+            .read_cell(
+                "shop1-prod",
+                "shops",
+                &CellReadRequest {
+                    target_column: "note".to_owned(),
+                    primary_key_values: single_row_key("id", "7"),
+                },
+            )
+            .await
+            .expect("full cell value");
+        assert_eq!(value, Some("full note value".to_owned()));
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+    }
+
+    #[tokio::test]
+    async fn delete_rows_uses_described_schema_and_reports_the_deleted_count() {
+        let (root, explorer, _) = scripted_explorer(
+            "delete-wrapper",
+            &[
+                response(
+                    "pragma_table_info",
+                    rows_payload(&[
+                        serde_json::json!({"name":"id","type":"INTEGER","not_null":1,"pk":1}),
+                    ]),
+                ),
+                response(
+                    "DELETE FROM",
+                    String::from(r#"[{"results":null,"success":true,"meta":{"changes":1}}]"#),
+                ),
+            ],
+        );
+
+        let deleted = explorer
+            .delete_rows(
+                "shop1-prod",
+                "shops",
+                &RowDeleteRequest {
+                    rows: vec![single_row_key("id", "7")],
+                },
+            )
+            .await
+            .expect("delete count");
+        assert_eq!(deleted, 1);
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn read_entry_points_reject_bad_databases_tables_and_requests() {
+        let explorer = unreachable_explorer();
+        let columns = [text_column("name")];
+        let request = TableBrowseRequest {
+            page_size: 2,
+            ..browse_request()
+        };
+        let query = QueryRequest {
+            sql: "SELECT 1".to_owned(),
+            row_limit: 2,
+        };
+        let cell_read = CellReadRequest {
+            target_column: "name".to_owned(),
+            primary_key_values: single_row_key("id", "7"),
+        };
+
+        assert!(explorer
+            .describe_primary_key("other-db", "shops")
+            .await
+            .is_err());
+        assert!(explorer.table_overview("other-db", "shops").await.is_err());
+        assert!(explorer.table_overview("shop1-prod", "").await.is_err());
+        assert!(explorer.list_tables("other-db").await.is_err());
+        assert!(explorer.describe_table("other-db", "shops").await.is_err());
+        assert!(explorer
+            .fetch_page("other-db", "shops", &request)
+            .await
+            .is_err());
+        assert!(explorer
+            .fetch_page("shop1-prod", "", &request)
+            .await
+            .is_err());
+        assert!(explorer
+            .count_rows("other-db", "shops", &columns, &request)
+            .await
+            .is_err());
+        assert!(explorer
+            .count_rows("shop1-prod", "shops", &[], &request)
+            .await
+            .is_err());
+        assert!(explorer
+            .count_rows(
+                "shop1-prod",
+                "shops",
+                &columns,
+                &TableBrowseRequest {
+                    filters: vec![filter("missing", FilterOperator::Equal, Some("x"))],
+                    ..browse_request()
+                }
+            )
+            .await
+            .is_err());
+        assert!(explorer
+            .create_table_sql("other-db", "shops")
+            .await
+            .is_err());
+        assert!(explorer.create_table_sql("shop1-prod", "").await.is_err());
+        assert!(explorer
+            .read_cell("other-db", "shops", &cell_read)
+            .await
+            .is_err());
+        assert!(explorer
+            .read_cell_with_columns(
+                "shop1-prod",
+                "shops",
+                &columns,
+                &["id".to_owned()],
+                &cell_read
+            )
+            .await
+            .is_err());
+        assert!(explorer
+            .read_cell_with_columns("shop1-prod", "", &columns, &["id".to_owned()], &cell_read)
+            .await
+            .is_err());
+        assert!(explorer
+            .read_cell_with_columns(
+                "shop1-prod",
+                "shops",
+                &columns,
+                &["id".to_owned()],
+                &CellReadRequest {
+                    target_column: "missing".to_owned(),
+                    primary_key_values: single_row_key("id", "7"),
+                }
+            )
+            .await
+            .is_err());
+
+        assert!(explorer.execute_query("other-db", &query).await.is_err());
+        assert!(explorer
+            .execute_query(
+                "shop1-prod",
+                &QueryRequest {
+                    sql: "SELECT 1".to_owned(),
+                    row_limit: MAX_QUERY_ROWS + 1,
+                }
+            )
+            .await
+            .is_err());
+        assert!(explorer
+            .execute_query(
+                "shop1-prod",
+                &QueryRequest {
+                    sql: "DELETE FROM shops".to_owned(),
+                    row_limit: 2,
+                }
+            )
+            .await
+            .is_err());
+        assert!(explorer
+            .execute_query_buffered("other-db", &query, 2)
+            .await
+            .is_err());
+        assert!(explorer
+            .execute_query_buffered(
+                "shop1-prod",
+                &QueryRequest {
+                    sql: "SELECT 1".to_owned(),
+                    row_limit: MAX_QUERY_ROWS + 1,
+                },
+                2
+            )
+            .await
+            .is_err());
+        assert!(explorer
+            .execute_query_buffered(
+                "shop1-prod",
+                &QueryRequest {
+                    sql: "DELETE FROM shops".to_owned(),
+                    row_limit: 2,
+                },
+                2
+            )
+            .await
+            .is_err());
+        assert!(explorer
+            .fetch_page_with_columns("shop1-prod", "shops", &[], &request)
+            .await
+            .is_err());
+        assert!(explorer
+            .fetch_page_with_columns(
+                "shop1-prod",
+                "shops",
+                &columns,
+                &TableBrowseRequest {
+                    page_size: MAX_PAGE_ROWS + 1,
+                    ..browse_request()
+                }
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn write_entry_points_reject_bad_requests_before_a_write() {
+        let explorer = unreachable_explorer().with_access_mode(AccessMode::ReadWrite);
+        let columns = columns_with_descriptions(&[identity_column("id")]);
+        let update = CellUpdateRequest {
+            target_column: "id".to_owned(),
+            primary_key_values: single_row_key("id", "7"),
+            new_value: Some("42".to_owned()),
+        };
+        let delete = RowDeleteRequest {
+            rows: vec![single_row_key("id", "7")],
+        };
+
+        assert!(explorer
+            .delete_rows("other-db", "shops", &delete)
+            .await
+            .is_err());
+        assert!(explorer
+            .delete_rows("shop1-prod", "", &delete)
+            .await
+            .is_err());
+        assert!(explorer
+            .delete_rows_with_columns("other-db", "shops", &columns, &["id".to_owned()], &delete)
+            .await
+            .is_err());
+        assert!(explorer
+            .delete_rows_with_columns("shop1-prod", "", &columns, &["id".to_owned()], &delete)
+            .await
+            .is_err());
+        assert!(explorer
+            .delete_rows_with_columns("shop1-prod", "shops", &[], &["id".to_owned()], &delete)
+            .await
+            .is_err());
+        assert!(explorer
+            .delete_rows_with_columns(
+                "shop1-prod",
+                "shops",
+                &columns,
+                &["id".to_owned()],
+                &RowDeleteRequest { rows: Vec::new() }
+            )
+            .await
+            .is_err());
+
+        assert!(matches!(
+            preview_cell_update_sql("", &columns, &["id".to_owned()], &update)
+                .expect_err("bad table"),
+            ConnectorError::InvalidIdentifier { kind: "table" }
+        ));
+        assert!(matches!(
+            preview_cell_update_sql(
+                "shops",
+                &columns,
+                &["id".to_owned()],
+                &CellUpdateRequest {
+                    target_column: "id".to_owned(),
+                    primary_key_values: single_row_key("id", "a\0b"),
+                    new_value: Some("42".to_owned()),
+                }
+            )
+            .expect_err("nul key"),
+            ConnectorError::InvalidCellUpdate
+        ));
+        assert!(matches!(
+            preview_cell_update_sql(
+                "shops",
+                &columns,
+                &["id".to_owned()],
+                &CellUpdateRequest {
+                    target_column: "id".to_owned(),
+                    primary_key_values: single_row_key("id", "7"),
+                    new_value: Some("a\0b".to_owned()),
+                }
+            )
+            .expect_err("nul value"),
+            ConnectorError::InvalidCellUpdate
+        ));
+        assert!(matches!(
+            preview_row_delete_sql(
+                "shops",
+                &columns,
+                &["id".to_owned()],
+                &RowDeleteRequest {
+                    rows: vec![single_row_key("id", "a\0b")],
+                }
+            )
+            .expect_err("nul key"),
+            ConnectorError::InvalidRowDelete
+        ));
+    }
+
+    #[test]
+    fn literal_bearing_filters_reject_nul_values() {
+        for operator in [
+            FilterOperator::Contains,
+            FilterOperator::DoesNotContain,
+            FilterOperator::StartsWith,
+            FilterOperator::DoesNotStartWith,
+            FilterOperator::EndsWith,
+            FilterOperator::DoesNotEndWith,
+            FilterOperator::Equal,
+            FilterOperator::NotEqual,
+            FilterOperator::GreaterThan,
+            FilterOperator::GreaterOrEqual,
+            FilterOperator::LessThan,
+            FilterOperator::LessOrEqual,
+            FilterOperator::Between,
+            FilterOperator::NotBetween,
+            FilterOperator::In,
+            FilterOperator::NotIn,
+        ] {
+            assert!(
+                matches!(
+                    filter_predicate(&filter("c", operator, Some("a\0b")), "\"c\"")
+                        .expect_err("nul value"),
+                    ConnectorError::InvalidBrowseRequest
+                ),
+                "{operator:?} must reject a NUL value"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_pragma_rows_are_rejected_while_decoding_columns() {
+        let cases = [
+            r#"{"type":"TEXT","not_null":0,"pk":0}"#,
+            r#"{"name":"id","not_null":0,"pk":0}"#,
+            r#"{"name":"id","type":"TEXT","pk":0}"#,
+            r#"{"name":"id","type":"TEXT","not_null":0}"#,
+            r#"{"name":"id","type":"TEXT","not_null":0,"pk":-1}"#,
+        ];
+        for json in cases {
+            let row = serde_json::from_str::<D1Row>(json).expect("row json");
+            assert!(
+                column_from_row(&row).is_err(),
+                "malformed schema row must fail: {json}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_table_sql_reports_a_missing_definition() {
+        let (root, explorer, _) = scripted_explorer(
+            "create-sql-missing",
+            &[response("WHERE type IN", rows_payload(&[]))],
+        );
+        assert!(matches!(
+            explorer
+                .create_table_sql("shop1-prod", "shops")
+                .await
+                .expect_err("no definition"),
+            ConnectorError::DatabaseOperation {
+                operation: "d1 create table"
+            }
+        ));
+        fs::remove_dir_all(&root).expect("remove scratch dir");
+    }
+
+    #[test]
+    fn delete_builders_enforce_column_and_identity_guards() {
+        assert!(matches!(
+            preview_row_delete_sql(
+                "shops",
+                &[],
+                &["id".to_owned()],
+                &RowDeleteRequest {
+                    rows: vec![single_row_key("id", "1")],
+                }
+            )
+            .expect_err("no columns"),
+            ConnectorError::TableHasNoColumns
+        ));
+        assert!(matches!(
+            preview_row_delete_sql(
+                "shops",
+                &columns_with_descriptions(&[identity_column("id")]),
+                &[],
+                &RowDeleteRequest {
+                    rows: vec![single_row_key("id", "1")],
+                }
+            )
+            .expect_err("no primary key"),
+            ConnectorError::TableHasNoPrimaryKey
+        ));
+    }
 }

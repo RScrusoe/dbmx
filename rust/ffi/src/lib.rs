@@ -8007,11 +8007,11 @@ mod tests {
         ProfileTlsMode, QueryContinuationGuard, QueryInput, RecentQuickConnectRecord,
         RecentVisitedTableRecord, RowDeleteInput, RowDeleteRowInput, SqlCompletionKind,
         SqlCompletionRecord, TableBrowseInput, TableBrowsePreferenceRecord, TableColumnRecord,
-        TableFilterInput, TableFilterOperator, TablePageRecord, TableSessionCache, TableSessionKey,
-        TableSortDirection, TableSortInput, UsageEventKind, WriteInvalidation,
-        MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES, MAX_USAGE_BUFFER_EVENTS,
-        MAX_USAGE_FLUSH_ATTEMPTS, SCHEMA_MEMO_MAX_ENTRIES, TABLE_CATALOG_MEMO_MAX_ENTRIES,
-        TABLE_SESSION_CACHE_MAX_BYTES,
+        TableExportInput, TableFilterInput, TableFilterOperator, TablePageRecord,
+        TableSessionCache, TableSessionKey, TableSortDirection, TableSortInput, UsageEventKind,
+        WriteInvalidation, MAX_APP_SETTING_KEY_BYTES, MAX_APP_SETTING_VALUE_BYTES,
+        MAX_USAGE_BUFFER_EVENTS, MAX_USAGE_FLUSH_ATTEMPTS, SCHEMA_MEMO_MAX_ENTRIES,
+        TABLE_CATALOG_MEMO_MAX_ENTRIES, TABLE_SESSION_CACHE_MAX_BYTES,
     };
     use my_dbms_persistence::{CachedTableSchema, ConnectionProfileId, UsageEvent};
     use std::sync::{atomic::Ordering, Arc};
@@ -13862,5 +13862,1185 @@ mod tests {
             SOURCE.matches("catch_export_panic(").count() >= 50,
             "all Result-returning export bodies must be wrapped"
         );
+    }
+
+    #[test]
+    fn engine_open_rejects_blank_and_uncreatable_state_paths() {
+        assert!(matches!(
+            ExplorerEngine::open("   ".to_owned()),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let unreachable = directory.path().join("missing-parent").join("state.sqlite");
+        assert!(matches!(
+            ExplorerEngine::open(unreachable.to_string_lossy().into_owned()),
+            Err(ExplorerError::Persistence)
+        ));
+    }
+
+    #[test]
+    fn timeout_override_dispatch_enforces_bounds_and_round_trips() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine should open");
+
+        assert_eq!(engine.read_connect_timeout_secs().expect("read"), None);
+        assert_eq!(engine.read_query_timeout_secs().expect("read"), None);
+        for invalid in [0, 601, u32::MAX] {
+            assert!(matches!(
+                engine.write_connect_timeout_secs(invalid),
+                Err(ExplorerError::InvalidConnectionTimeout)
+            ));
+            assert!(matches!(
+                engine.write_query_timeout_secs(invalid),
+                Err(ExplorerError::InvalidConnectionTimeout)
+            ));
+        }
+
+        engine
+            .write_connect_timeout_secs(1)
+            .expect("lower bound should be accepted");
+        engine
+            .write_query_timeout_secs(600)
+            .expect("upper bound should be accepted");
+        assert_eq!(engine.read_connect_timeout_secs().expect("read"), Some(1));
+        assert_eq!(engine.read_query_timeout_secs().expect("read"), Some(600));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn malformed_profile_ids_are_rejected_before_any_connection() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine should open");
+        let id = String::new();
+        let db = "tenant_a".to_owned();
+        let table = "orders".to_owned();
+        let browse = browse_input(0, BrowsePageSize::TwentyFive);
+        let export = TableExportInput {
+            after_primary_key: None,
+            offset: 0,
+            page_size: 10,
+        };
+        let query = QueryInput {
+            sql: "SELECT 1".to_owned(),
+            row_limit: 10,
+        };
+        let cell = CellUpdateInput {
+            target_column: "status".to_owned(),
+            primary_key_values: vec![PrimaryKeyValueInput {
+                column: "id".to_owned(),
+                value: "1".to_owned(),
+            }],
+            new_value: Some("shipped".to_owned()),
+        };
+        let read = CellReadInput {
+            target_column: "status".to_owned(),
+            primary_key_values: vec![PrimaryKeyValueInput {
+                column: "id".to_owned(),
+                value: "1".to_owned(),
+            }],
+        };
+        let delete = RowDeleteInput {
+            rows: vec![RowDeleteRowInput {
+                primary_key_values: vec![PrimaryKeyValueInput {
+                    column: "id".to_owned(),
+                    value: "1".to_owned(),
+                }],
+            }],
+        };
+
+        for error in [
+            engine.delete_profile(id.clone()).err(),
+            engine.test_profile(id.clone()).err(),
+            engine.search_databases(id.clone(), None).err(),
+            engine
+                .search_database_catalog(id.clone(), None, false)
+                .err(),
+            engine.resolve_database(id.clone(), db.clone()).err(),
+            engine.list_tables(id.clone(), db.clone()).err(),
+            engine.table_catalog(id.clone(), db.clone(), false).err(),
+            engine
+                .describe_table(id.clone(), db.clone(), table.clone())
+                .err(),
+            engine
+                .table_overview(id.clone(), db.clone(), table.clone())
+                .err(),
+            engine
+                .create_table_sql(id.clone(), db.clone(), table.clone())
+                .err(),
+            engine
+                .complete_sql(id.clone(), db.clone(), "select ".to_owned(), 7, None)
+                .err(),
+            engine
+                .browse_page(id.clone(), db.clone(), table.clone(), browse.clone(), None)
+                .err(),
+            engine
+                .export_table_page(id.clone(), db.clone(), table.clone(), export, None)
+                .err(),
+            engine
+                .estimate_table_rows(id.clone(), db.clone(), table.clone(), browse.clone())
+                .err(),
+            engine
+                .count_table_rows(id.clone(), db.clone(), table.clone(), browse.clone())
+                .err(),
+            engine
+                .browse_page_in_session(
+                    "tab-a".to_owned(),
+                    id.clone(),
+                    db.clone(),
+                    table.clone(),
+                    browse.clone(),
+                    false,
+                    None,
+                )
+                .err(),
+            engine
+                .browse_page_in_session_with_sorts(
+                    "tab-a".to_owned(),
+                    id.clone(),
+                    db.clone(),
+                    table.clone(),
+                    browse.clone(),
+                    Vec::new(),
+                    false,
+                    None,
+                )
+                .err(),
+            engine
+                .browse_first_page(id.clone(), db.clone(), table.clone(), 25)
+                .err(),
+            engine
+                .refresh_table_schema(id.clone(), db.clone(), table.clone())
+                .err(),
+            engine
+                .update_cell(
+                    "tab-a".to_owned(),
+                    id.clone(),
+                    db.clone(),
+                    table.clone(),
+                    cell.clone(),
+                )
+                .err(),
+            engine
+                .read_cell(
+                    "tab-a".to_owned(),
+                    id.clone(),
+                    db.clone(),
+                    table.clone(),
+                    read,
+                )
+                .err(),
+            engine
+                .delete_rows(
+                    "tab-a".to_owned(),
+                    id.clone(),
+                    db.clone(),
+                    table.clone(),
+                    delete.clone(),
+                )
+                .err(),
+            engine
+                .preview_cell_update(
+                    "tab-a".to_owned(),
+                    id.clone(),
+                    db.clone(),
+                    table.clone(),
+                    cell.clone(),
+                )
+                .err(),
+            engine
+                .preview_row_delete(
+                    "tab-a".to_owned(),
+                    id.clone(),
+                    db.clone(),
+                    table.clone(),
+                    delete.clone(),
+                )
+                .err(),
+            engine
+                .update_cell_guarded(
+                    "tab-a".to_owned(),
+                    id.clone(),
+                    db.clone(),
+                    table.clone(),
+                    cell,
+                    None,
+                    false,
+                )
+                .err(),
+            engine.begin_export_snapshot(id.clone()).err(),
+            engine
+                .execute_query(id.clone(), db.clone(), query.clone())
+                .err(),
+            engine
+                .execute_query_with_run_token(id.clone(), db.clone(), query.clone(), 7)
+                .err(),
+            engine
+                .execute_query_continuation(id.clone(), db.clone(), query.clone())
+                .err(),
+            engine
+                .execute_query_continuation_with_run_token(id.clone(), db.clone(), query.clone(), 7)
+                .err(),
+            engine
+                .execute_query_continuation_detailed(id.clone(), db.clone(), query.clone())
+                .err(),
+            engine
+                .execute_query_continuation_detailed_with_run_token(
+                    id.clone(),
+                    db.clone(),
+                    query,
+                    7,
+                )
+                .err(),
+            engine
+                .execute_explain(id.clone(), db.clone(), "SELECT 1".to_owned(), false)
+                .err(),
+            engine.reconnect_profile(id.clone()).err(),
+            engine.mysql_connection_id(id.clone()).err(),
+            engine.mysql_connection_id_for_run(id.clone(), 7).err(),
+            engine.cancel_mysql_query(id.clone(), 7).err(),
+            engine.cancel_mysql_query_for_run(id.clone(), 7).err(),
+            engine
+                .browse_keyset_page_in_session(
+                    "tab-a".to_owned(),
+                    id.clone(),
+                    db.clone(),
+                    table.clone(),
+                    browse,
+                    None,
+                    false,
+                    None,
+                )
+                .err(),
+        ] {
+            assert!(
+                matches!(error, Some(ExplorerError::InvalidProfile)),
+                "every malformed profile id must be refused before a connection: {error:?}"
+            );
+        }
+        assert!(matches!(
+            engine.clear_table_session(String::new()),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            engine.fetch_query_more(0, 0),
+            Err(ExplorerError::InvalidQuery)
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn unknown_profile_is_reported_before_any_database_work() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine should open");
+        let id = "profile-missing".to_owned();
+        let db = "tenant_a".to_owned();
+        let table = "orders".to_owned();
+        let browse = browse_input(0, BrowsePageSize::TwentyFive);
+        let query = QueryInput {
+            sql: "SELECT 1".to_owned(),
+            row_limit: 10,
+        };
+        let cell = CellUpdateInput {
+            target_column: "status".to_owned(),
+            primary_key_values: vec![PrimaryKeyValueInput {
+                column: "id".to_owned(),
+                value: "1".to_owned(),
+            }],
+            new_value: None,
+        };
+
+        for error in [
+            engine.test_profile(id.clone()).err(),
+            engine.search_databases(id.clone(), None).err(),
+            engine.resolve_database(id.clone(), db.clone()).err(),
+            engine.list_tables(id.clone(), db.clone()).err(),
+            engine
+                .describe_table(id.clone(), db.clone(), table.clone())
+                .err(),
+            engine
+                .table_overview(id.clone(), db.clone(), table.clone())
+                .err(),
+            engine
+                .create_table_sql(id.clone(), db.clone(), table.clone())
+                .err(),
+            engine
+                .complete_sql(id.clone(), db.clone(), "select ".to_owned(), 7, None)
+                .err(),
+            engine
+                .browse_page(id.clone(), db.clone(), table.clone(), browse.clone(), None)
+                .err(),
+            engine
+                .estimate_table_rows(id.clone(), db.clone(), table.clone(), browse.clone())
+                .err(),
+            engine
+                .count_table_rows(id.clone(), db.clone(), table.clone(), browse.clone())
+                .err(),
+            engine
+                .export_table_page(
+                    id.clone(),
+                    db.clone(),
+                    table.clone(),
+                    TableExportInput {
+                        after_primary_key: None,
+                        offset: 0,
+                        page_size: 10,
+                    },
+                    None,
+                )
+                .err(),
+            engine
+                .browse_page_in_session(
+                    "tab-a".to_owned(),
+                    id.clone(),
+                    db.clone(),
+                    table.clone(),
+                    browse.clone(),
+                    false,
+                    None,
+                )
+                .err(),
+            engine
+                .browse_first_page(id.clone(), db.clone(), table.clone(), 25)
+                .err(),
+            engine
+                .refresh_table_schema(id.clone(), db.clone(), table.clone())
+                .err(),
+            engine
+                .update_cell_guarded(
+                    "tab-a".to_owned(),
+                    id.clone(),
+                    db.clone(),
+                    table.clone(),
+                    cell,
+                    None,
+                    false,
+                )
+                .err(),
+            engine.begin_export_snapshot(id.clone()).err(),
+            engine
+                .execute_query(id.clone(), db.clone(), query.clone())
+                .err(),
+            engine
+                .execute_query_continuation(id.clone(), db.clone(), query)
+                .err(),
+            engine
+                .execute_explain(id.clone(), db.clone(), "SELECT 1".to_owned(), false)
+                .err(),
+            engine.reconnect_profile(id.clone()).err(),
+            engine
+                .browse_keyset_page_in_session(
+                    "tab-a".to_owned(),
+                    id.clone(),
+                    db.clone(),
+                    table.clone(),
+                    browse,
+                    None,
+                    false,
+                    None,
+                )
+                .err(),
+        ] {
+            assert!(
+                matches!(error, Some(ExplorerError::ProfileNotFound)),
+                "unknown profile must be refused before a connection: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn exported_session_methods_restore_probe_and_clear_without_a_connection() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine should open");
+        let session = "tab-a".to_owned();
+        let profile = "profile-a".to_owned();
+        let db = "tenant_a".to_owned();
+        let table = "orders".to_owned();
+        let key = session_key_parts(&session, &profile, &db, &table);
+        let input = bare_browse_input(0);
+        let page = Arc::new(tiny_page(7));
+        engine
+            .table_sessions
+            .lock()
+            .expect("session cache should unlock")
+            .insert(key.clone(), input.clone(), Arc::clone(&page));
+
+        assert_eq!(
+            engine
+                .probe_table_session(
+                    session.clone(),
+                    profile.clone(),
+                    db.clone(),
+                    table.clone(),
+                    input.clone(),
+                )
+                .expect("probe should succeed"),
+            Some(7)
+        );
+        assert_eq!(
+            engine
+                .probe_table_session(
+                    session.clone(),
+                    profile.clone(),
+                    db.clone(),
+                    table.clone(),
+                    bare_browse_input(25),
+                )
+                .expect("probe should succeed"),
+            None,
+            "a different offset must miss the retained page"
+        );
+        let restored = engine
+            .restore_table_session(session.clone(), profile.clone(), db.clone(), table.clone())
+            .expect("restore should succeed")
+            .expect("cached page should restore");
+        assert_eq!(restored.input, input);
+        assert_eq!(restored.page.schema_generation, 7);
+
+        let hit = engine
+            .browse_page_in_session(
+                session.clone(),
+                profile.clone(),
+                db.clone(),
+                table.clone(),
+                input.clone(),
+                false,
+                Some(7),
+            )
+            .expect("cached browse should succeed");
+        assert_eq!(hit.row_count, 1);
+        assert!(hit.columns.is_none(), "known schema must be omitted");
+        let sorted_hit = engine
+            .browse_page_in_session_with_sorts(
+                session.clone(),
+                profile.clone(),
+                db.clone(),
+                table.clone(),
+                input.clone(),
+                Vec::new(),
+                false,
+                Some(7),
+            )
+            .expect("cached multi-sort browse should succeed");
+        assert_eq!(sorted_hit.schema_generation, 7);
+
+        let keyset_session = "tab-keyset".to_owned();
+        let keyset_key = session_key_parts(&keyset_session, &profile, &db, &table);
+        let cursor = vec![PrimaryKeyValueInput {
+            column: "id".to_owned(),
+            value: "1".to_owned(),
+        }];
+        let next_cursor = vec![PrimaryKeyValueInput {
+            column: "id".to_owned(),
+            value: "2".to_owned(),
+        }];
+        engine
+            .table_sessions
+            .lock()
+            .expect("session cache should unlock")
+            .insert_with_cursor(
+                keyset_key,
+                input.clone(),
+                Some(cursor.clone()),
+                Some(next_cursor.clone()),
+                Arc::clone(&page),
+            );
+        let keyset = engine
+            .browse_keyset_page_in_session(
+                keyset_session.clone(),
+                profile.clone(),
+                db.clone(),
+                table.clone(),
+                input.clone(),
+                Some(cursor),
+                false,
+                Some(7),
+            )
+            .expect("cached keyset page should succeed");
+        assert_eq!(keyset.next_primary_key, Some(next_cursor));
+        assert_eq!(keyset.page.schema_generation, 7);
+
+        engine
+            .clear_table_session(session.clone())
+            .expect("clear should succeed");
+        assert!(engine
+            .restore_table_session(session, profile, db, table)
+            .expect("restore should succeed")
+            .is_none());
+    }
+
+    #[test]
+    fn explain_gate_refuses_analyze_for_non_read_statements() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine should open");
+        assert!(matches!(
+            engine.execute_explain(String::new(), "db".to_owned(), "SELECT 1".to_owned(), false),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            engine.execute_explain(
+                "profile-a".to_owned(),
+                "db".to_owned(),
+                "DELETE FROM orders".to_owned(),
+                true,
+            ),
+            Err(ExplorerError::InvalidQuery)
+        ));
+    }
+
+    #[test]
+    fn render_browse_sql_is_pure_and_rejects_an_empty_schema() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine should open");
+        let columns = fixture_columns()
+            .into_iter()
+            .map(super::column_record)
+            .collect::<Vec<_>>();
+        let sql = engine
+            .render_browse_sql(
+                "tenant_a".to_owned(),
+                "orders".to_owned(),
+                columns,
+                browse_input(25, BrowsePageSize::TwentyFive),
+            )
+            .expect("valid schema should render");
+        assert!(sql.contains("orders"));
+        assert!(sql.contains("25"), "offset must be inlined: {sql}");
+        assert!(matches!(
+            engine.render_browse_sql(
+                "tenant_a".to_owned(),
+                "orders".to_owned(),
+                Vec::new(),
+                TableBrowseInput {
+                    filters: vec![TableFilterInput {
+                        column: "missing".to_owned(),
+                        operator: TableFilterOperator::Equal,
+                        value: Some("x".to_owned()),
+                        second_value: None,
+                    }],
+                    ..browse_input(0, BrowsePageSize::TwentyFive)
+                },
+            ),
+            Err(ExplorerError::Explorer)
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn connector_error_mappers_preserve_redacted_categories() {
+        let timeout = ConnectorError::OperationTimedOut { operation: "query" };
+        let connection = ConnectorError::ConnectionFailed { operation: "query" };
+        let read_only = ConnectorError::ReadOnly;
+        let invalid_identifier = ConnectorError::InvalidIdentifier { kind: "column" };
+        let bound = ConnectorError::BoundExceeded {
+            kind: "rows",
+            maximum: 100,
+        };
+        let mismatch = ConnectorError::RowCountMismatch {
+            expected: 1,
+            actual: 2,
+        };
+        let decode = ConnectorError::CellDecode;
+        let no_columns = ConnectorError::TableHasNoColumns;
+
+        assert!(matches!(
+            super::map_connector_error(&timeout),
+            ExplorerError::OperationTimedOut
+        ));
+        assert!(matches!(
+            super::map_connector_error(&connection),
+            ExplorerError::Connection
+        ));
+        assert!(matches!(
+            super::map_connector_error(&bound),
+            ExplorerError::Explorer
+        ));
+        assert!(matches!(
+            super::map_connector_error(&decode),
+            ExplorerError::Explorer
+        ));
+        assert!(matches!(
+            super::map_connector_error(&no_columns),
+            ExplorerError::Explorer
+        ));
+        assert!(matches!(
+            super::map_connector_error(&ConnectorError::InvalidBrowseRequest),
+            ExplorerError::Explorer
+        ));
+
+        assert!(matches!(
+            super::map_query_error(&connection),
+            ExplorerError::Connection
+        ));
+        assert!(matches!(
+            super::map_query_error(&bound),
+            ExplorerError::InvalidQuery
+        ));
+        assert!(matches!(
+            super::map_query_error(&ConnectorError::InvalidQuery),
+            ExplorerError::InvalidQuery
+        ));
+        assert!(matches!(
+            super::map_query_error(&decode),
+            ExplorerError::QueryDecode
+        ));
+
+        assert!(matches!(
+            super::map_export_error(&timeout),
+            ExplorerError::OperationTimedOut
+        ));
+        assert!(matches!(
+            super::map_export_error(&ConnectorError::InvalidBrowseRequest),
+            ExplorerError::InvalidQuery
+        ));
+        assert!(matches!(
+            super::map_export_error(&no_columns),
+            ExplorerError::QueryDecode
+        ));
+        assert!(matches!(
+            super::map_export_error(&ConnectorError::DatabaseOperation {
+                operation: "export"
+            }),
+            ExplorerError::Explorer
+        ));
+
+        assert!(matches!(
+            super::map_cell_update_error(&read_only),
+            ExplorerError::ReadOnly
+        ));
+        assert!(matches!(
+            super::map_cell_update_error(&invalid_identifier),
+            ExplorerError::InvalidCellUpdate
+        ));
+        assert!(matches!(
+            super::map_cell_update_error(&ConnectorError::TableHasNoPrimaryKey),
+            ExplorerError::InvalidCellUpdate
+        ));
+        assert!(matches!(
+            super::map_cell_update_error(&mismatch),
+            ExplorerError::RowCountMismatch
+        ));
+        assert!(matches!(
+            super::map_cell_update_error(&connection),
+            ExplorerError::Connection
+        ));
+
+        assert!(matches!(
+            super::map_row_delete_error(&read_only),
+            ExplorerError::ReadOnly
+        ));
+        assert!(matches!(
+            super::map_row_delete_error(&ConnectorError::InvalidRowDelete),
+            ExplorerError::InvalidRowDelete
+        ));
+        assert!(matches!(
+            super::map_row_delete_error(&ConnectorError::InvalidIdentifier { kind: "row" }),
+            ExplorerError::InvalidRowDelete
+        ));
+        assert!(matches!(
+            super::map_row_delete_error(&mismatch),
+            ExplorerError::RowCountMismatch
+        ));
+        assert!(matches!(
+            super::map_row_delete_error(&timeout),
+            ExplorerError::OperationTimedOut
+        ));
+
+        assert!(matches!(
+            super::map_connection_error(&timeout),
+            ExplorerError::OperationTimedOut
+        ));
+        assert!(matches!(
+            super::map_connection_error(&ConnectorError::DatabaseOperation { operation: "test" }),
+            ExplorerError::Connection
+        ));
+        assert!(matches!(
+            super::map_connection_error(&read_only),
+            ExplorerError::Connection
+        ));
+    }
+
+    fn live_engine_and_profile() -> (
+        tempfile::TempDir,
+        std::sync::Arc<ExplorerEngine>,
+        String,
+        String,
+    ) {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine should open");
+        let database = std::env::var("MYSQL_TEST_DATABASE").expect("database must be set");
+        let mut profile = input("");
+        profile.host = std::env::var("MYSQL_TEST_HOST").expect("host must be set");
+        profile.port = std::env::var("MYSQL_TEST_PORT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(3306);
+        profile.username = std::env::var("MYSQL_TEST_USERNAME").unwrap_or_default();
+        profile.password = std::env::var("MYSQL_TEST_PASSWORD").unwrap_or_default();
+        profile.tls_mode = ProfileTlsMode::Disabled;
+        profile.access_mode = ProfileAccessMode::ReadWrite;
+        profile.default_database = Some(database.clone());
+        let saved = engine.save_profile(profile).expect("profile should save");
+        (directory, engine, saved.id, database)
+    }
+
+    #[test]
+    #[ignore = "requires the seeded MySQL integration container"]
+    #[allow(clippy::too_many_lines)]
+    fn live_mysql_read_dispatch_covers_export_count_explain_and_browse_sessions() {
+        let (_directory, engine, profile_id, database) = live_engine_and_profile();
+        let table = "composite_pk".to_owned();
+
+        let catalog = engine
+            .table_catalog(profile_id.clone(), database.clone(), false)
+            .expect("table catalog should load");
+        assert!(catalog.tables.contains(&table));
+        let refreshed = engine
+            .search_database_catalog(profile_id.clone(), Some(database.clone()), true)
+            .expect("forced database catalog refresh should succeed");
+        assert!(refreshed.databases.contains(&database));
+
+        let estimate = engine
+            .estimate_table_rows(
+                profile_id.clone(),
+                database.clone(),
+                table.clone(),
+                browse_input(0, BrowsePageSize::TwentyFive),
+            )
+            .expect("optimizer estimate should succeed");
+        assert!(!estimate.is_exact);
+        let exact = engine
+            .count_table_rows(
+                profile_id.clone(),
+                database.clone(),
+                table.clone(),
+                browse_input(0, BrowsePageSize::TwentyFive),
+            )
+            .expect("exact count should succeed");
+        assert_eq!(exact.value, 4);
+
+        let columns = engine
+            .describe_table(profile_id.clone(), database.clone(), table.clone())
+            .expect("schema should load");
+        let sql = engine
+            .render_browse_sql(
+                database.clone(),
+                table.clone(),
+                columns,
+                browse_input(25, BrowsePageSize::TwentyFive),
+            )
+            .expect("browse SQL should render");
+        assert!(sql.contains("composite_pk"));
+
+        let export = TableExportInput {
+            after_primary_key: None,
+            offset: 0,
+            page_size: 25,
+        };
+        assert!(matches!(
+            engine.export_table_page(
+                profile_id.clone(),
+                database.clone(),
+                table.clone(),
+                TableExportInput {
+                    page_size: 10,
+                    ..export.clone()
+                },
+                None,
+            ),
+            Err(ExplorerError::InvalidQuery)
+        ));
+        let first_export = engine
+            .export_table_page(
+                profile_id.clone(),
+                database.clone(),
+                table.clone(),
+                export.clone(),
+                None,
+            )
+            .expect("unbounded-value export page should succeed");
+        assert_eq!(first_export.row_count, 4);
+        assert!(!first_export.has_more);
+        assert!(first_export.next_primary_key.is_none());
+
+        let wide_table = "wide_rows".to_owned();
+        let wide_first = engine
+            .export_table_page(
+                profile_id.clone(),
+                database.clone(),
+                wide_table.clone(),
+                export.clone(),
+                None,
+            )
+            .expect("first wide export page should succeed");
+        assert_eq!(wide_first.row_count, 25);
+        let cursor = wide_first
+            .next_primary_key
+            .clone()
+            .expect("a partial export must hand back a cursor");
+        let wide_second = engine
+            .export_table_page(
+                profile_id.clone(),
+                database.clone(),
+                wide_table,
+                TableExportInput {
+                    after_primary_key: Some(cursor),
+                    offset: 0,
+                    page_size: 25,
+                },
+                None,
+            )
+            .expect("second wide export page should succeed");
+        assert_eq!(wide_second.row_count, 25);
+        assert!(wide_second.has_more);
+
+        if let Some(mut snapshot) = engine
+            .begin_export_snapshot(profile_id.clone())
+            .expect("snapshot request should succeed")
+        {
+            let snapshot_page = engine
+                .export_table_page_in_snapshot(
+                    &mut snapshot,
+                    profile_id.clone(),
+                    database.clone(),
+                    table.clone(),
+                    export,
+                    None,
+                )
+                .expect("snapshot export page should succeed");
+            assert!(
+                snapshot_page.row_count > 0 && snapshot_page.columns.is_some(),
+                "snapshot export must return real rows and columns"
+            );
+            engine.runtime.block_on(async move { drop(snapshot) });
+        }
+
+        let _plain_plan = engine
+            .execute_explain(
+                profile_id.clone(),
+                database.clone(),
+                format!("SELECT * FROM {table}"),
+                false,
+            )
+            .expect("plain EXPLAIN should succeed");
+        let _analyzed_plan = engine
+            .execute_explain(
+                profile_id.clone(),
+                database.clone(),
+                format!("SELECT * FROM {table}"),
+                true,
+            )
+            .expect("EXPLAIN ANALYZE should succeed for a read");
+
+        let session = "live-read-tab".to_owned();
+        let first = engine
+            .browse_page_in_session(
+                session.clone(),
+                profile_id.clone(),
+                database.clone(),
+                table.clone(),
+                browse_input(0, BrowsePageSize::TwentyFive),
+                false,
+                None,
+            )
+            .expect("first session page should succeed");
+        assert_eq!(first.offset, 0);
+        assert_eq!(
+            engine
+                .probe_table_session(
+                    session.clone(),
+                    profile_id.clone(),
+                    database.clone(),
+                    table.clone(),
+                    browse_input(0, BrowsePageSize::TwentyFive),
+                )
+                .expect("probe should succeed"),
+            Some(first.schema_generation)
+        );
+        let restored = engine
+            .restore_table_session(
+                session.clone(),
+                profile_id.clone(),
+                database.clone(),
+                table.clone(),
+            )
+            .expect("restore should succeed")
+            .expect("fetched page should be restored");
+        assert_eq!(restored.input, browse_input(0, BrowsePageSize::TwentyFive));
+
+        let sorted = engine
+            .browse_page_in_session_with_sorts(
+                "live-sorted-tab".to_owned(),
+                profile_id.clone(),
+                database.clone(),
+                table.clone(),
+                browse_input(0, BrowsePageSize::TwentyFive),
+                vec![sort("external_id", false)],
+                false,
+                None,
+            )
+            .expect("multi-sort session page should succeed");
+        assert!(sorted.row_count > 0);
+
+        let keyset = engine
+            .browse_keyset_page_in_session(
+                "live-keyset-tab".to_owned(),
+                profile_id.clone(),
+                database.clone(),
+                "wide_rows".to_owned(),
+                browse_input(0, BrowsePageSize::TwentyFive),
+                None,
+                false,
+                None,
+            )
+            .expect("keyset session page should succeed");
+        assert!(
+            keyset.next_primary_key.is_some(),
+            "keyset cursor missing: rows={} has_more={}",
+            keyset.page.row_count,
+            keyset.page.has_more
+        );
+        engine
+            .clear_table_session(session)
+            .expect("session clear should succeed");
+    }
+
+    #[test]
+    #[ignore = "requires the seeded MySQL integration container"]
+    #[allow(clippy::too_many_lines)]
+    fn live_mysql_write_dispatch_covers_previews_guarded_write_and_delete() {
+        let (_directory, engine, profile_id, database) = live_engine_and_profile();
+        let table = "composite_pk".to_owned();
+        let session = "live-write-tab".to_owned();
+        let target = vec![
+            PrimaryKeyValueInput {
+                column: "tenant_id".to_owned(),
+                value: "1".to_owned(),
+            },
+            PrimaryKeyValueInput {
+                column: "external_id".to_owned(),
+                value: "alpha".to_owned(),
+            },
+        ];
+        let update = CellUpdateInput {
+            target_column: "note".to_owned(),
+            primary_key_values: target.clone(),
+            new_value: Some("first tenant row".to_owned()),
+        };
+        let preview = engine
+            .preview_cell_update(
+                session.clone(),
+                profile_id.clone(),
+                database.clone(),
+                table.clone(),
+                update.clone(),
+            )
+            .expect("update preview should render");
+        assert!(preview.contains("UPDATE"), "unexpected preview: {preview}");
+        assert!(preview.contains("composite_pk"));
+
+        let loaded = engine
+            .read_cell(
+                session.clone(),
+                profile_id.clone(),
+                database.clone(),
+                table.clone(),
+                CellReadInput {
+                    target_column: "note".to_owned(),
+                    primary_key_values: target.clone(),
+                },
+            )
+            .expect("full cell should load")
+            .expect("seeded value should exist");
+        assert_eq!(loaded, "first tenant row");
+
+        let guarded = engine
+            .update_cell_guarded(
+                session.clone(),
+                profile_id.clone(),
+                database.clone(),
+                table.clone(),
+                update.clone(),
+                Some(loaded),
+                false,
+            )
+            .expect("guarded write should succeed");
+        assert!(matches!(guarded, super::GuardedCellWriteOutcome::Written));
+        engine
+            .update_cell(
+                session.clone(),
+                profile_id.clone(),
+                database.clone(),
+                table.clone(),
+                update,
+            )
+            .expect("unguarded write should succeed");
+
+        let doomed = [PrimaryKeyValueInput {
+            column: "tenant_id".to_owned(),
+            value: "2".to_owned(),
+        }];
+        let doomed = [
+            doomed[0].clone(),
+            PrimaryKeyValueInput {
+                column: "external_id".to_owned(),
+                value: "omega".to_owned(),
+            },
+        ];
+        let delete = RowDeleteInput {
+            rows: vec![RowDeleteRowInput {
+                primary_key_values: doomed.to_vec(),
+            }],
+        };
+        let delete_preview = engine
+            .preview_row_delete(
+                session.clone(),
+                profile_id.clone(),
+                database.clone(),
+                table.clone(),
+                delete.clone(),
+            )
+            .expect("delete preview should render");
+        assert_eq!(delete_preview.len(), 1);
+        assert!(delete_preview[0].contains("DELETE FROM"));
+        assert_eq!(
+            engine
+                .delete_rows(
+                    session,
+                    profile_id.clone(),
+                    database.clone(),
+                    table.clone(),
+                    delete.clone(),
+                )
+                .expect("delete should succeed"),
+            1
+        );
+
+        engine
+            .execute_query(
+                profile_id.clone(),
+                database.clone(),
+                QueryInput {
+                    sql: "INSERT INTO composite_pk (tenant_id, external_id, note, score) VALUES (2, 'omega', 'last', 0.00)".to_owned(),
+                    row_limit: 10,
+                },
+            )
+            .expect("write statement should succeed");
+        assert_eq!(
+            engine
+                .count_table_rows(
+                    profile_id,
+                    database,
+                    table,
+                    browse_input(0, BrowsePageSize::TwentyFive),
+                )
+                .expect("restored row count should be exact")
+                .value,
+            4
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the seeded MySQL integration container"]
+    fn live_mysql_query_continuation_dispatch_buffers_and_fetches_more() {
+        let (_directory, engine, profile_id, database) = live_engine_and_profile();
+        let query = QueryInput {
+            sql: "SELECT * FROM wide_rows".to_owned(),
+            row_limit: 5,
+        };
+        let start = engine
+            .execute_query_continuation_detailed(profile_id.clone(), database.clone(), query)
+            .expect("continuation should start");
+        match start {
+            super::QueryContinuationStartOutcome::Started { page, guard }
+            | super::QueryContinuationStartOutcome::EvictedLiveTab { page, guard, .. } => {
+                assert_eq!(page.row_count, 5);
+                let id = guard.id();
+                assert!(matches!(
+                    engine.fetch_query_more_detailed(id, u64::from(page.row_count)),
+                    ContinuationFetchOutcome::Page(_)
+                ));
+                drop(guard);
+                assert!(matches!(
+                    engine.fetch_query_more_detailed(id, u64::from(page.row_count)),
+                    ContinuationFetchOutcome::Unknown
+                ));
+            }
+            super::QueryContinuationStartOutcome::SinglePage { .. } => {
+                panic!("expected a buffered continuation")
+            }
+        }
+
+        let tracked = engine
+            .execute_query_continuation_with_run_token(
+                profile_id.clone(),
+                database.clone(),
+                QueryInput {
+                    sql: "SELECT * FROM wide_rows".to_owned(),
+                    row_limit: 5,
+                },
+                77,
+            )
+            .expect("tracked continuation should start");
+        assert!(tracked.guard.is_some());
+        drop(tracked);
+        assert!(engine
+            .mysql_connection_id_for_run(profile_id.clone(), 77)
+            .is_err());
+        assert!(matches!(
+            engine
+                .cancel_mysql_query_for_run(profile_id, 77)
+                .expect("cancel after completion should be typed"),
+            MysqlCancelOutcome::AlreadyFinished
+        ));
     }
 }

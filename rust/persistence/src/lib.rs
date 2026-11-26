@@ -7868,4 +7868,787 @@ mod tests {
         assert_eq!(store.connection_color_tags().list_all()?.len(), 1);
         Ok(())
     }
+
+    #[test]
+    fn domain_component_and_sqlite_error_conversion_are_stable() {
+        assert_eq!(domain_component(), my_dbms_domain::COMPONENT_NAME);
+        let error = PersistenceError::from(rusqlite::Error::InvalidQuery);
+        assert!(matches!(error, PersistenceError::OperationFailed(_)));
+        assert_eq!(error.to_string(), "persistent state operation failed");
+    }
+
+    #[test]
+    fn data_version_changes_when_another_connection_commits() -> Result<(), PersistenceError> {
+        let directory = tempfile::tempdir().map_err(|_| PersistenceError::InvalidMigrationPlan)?;
+        let path = directory.path().join("state.sqlite");
+        let mut store = PersistentStore::open_file(&path)?;
+        let before = store.data_version()?;
+        let writer = Connection::open(&path).map_err(PersistenceError::OpenFailed)?;
+        writer.execute(
+            "INSERT INTO app_settings(key, value) VALUES ('external.write', '1')",
+            [],
+        )?;
+        let after = store.data_version()?;
+        assert_ne!(
+            before, after,
+            "an external commit must advance data_version"
+        );
+        assert_eq!(
+            store.settings().read(&SettingKey::new("external.write"))?,
+            Some(SettingValue::new("1"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn settings_reject_corrupt_stored_values() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        store.settings().write(
+            &SettingKey::new(DEFAULT_PAGE_SIZE_SETTING_KEY),
+            &SettingValue::new("30"),
+        )?;
+        assert!(matches!(
+            store.settings().read_default_page_size(),
+            Err(PersistenceError::InvalidDefaultPageSize)
+        ));
+        store.settings().write(
+            &SettingKey::new(DEFAULT_PAGE_SIZE_SETTING_KEY),
+            &SettingValue::new("not-a-number"),
+        )?;
+        assert!(matches!(
+            store.settings().read_default_page_size(),
+            Err(PersistenceError::InvalidDefaultPageSize)
+        ));
+
+        for (key, read) in [
+            (CONNECT_TIMEOUT_SETTING_KEY, 0),
+            (QUERY_TIMEOUT_SETTING_KEY, 1),
+        ] {
+            for raw in ["not-a-number", "0", "601"] {
+                store
+                    .settings()
+                    .write(&SettingKey::new(key), &SettingValue::new(raw))?;
+                let result = if read == 0 {
+                    store.settings().read_connect_timeout_secs().map(|_| ())
+                } else {
+                    store.settings().read_query_timeout_secs().map(|_| ())
+                };
+                assert!(
+                    matches!(
+                        result,
+                        Err(PersistenceError::InvalidConnectTimeout
+                            | PersistenceError::InvalidQueryTimeout)
+                    ),
+                    "stored value {raw:?} for {key} must be rejected"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn with_transaction_rolls_back_operation_errors_and_failed_commits(
+    ) -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let operation_error: Result<(), PersistenceError> = store.with_transaction(|transaction| {
+            transaction.execute(
+                "INSERT INTO app_settings(key, value) VALUES ('tx.rollback', 'v')",
+                [],
+            )?;
+            Err(PersistenceError::InvalidMigrationPlan)
+        });
+        assert!(matches!(
+            operation_error,
+            Err(PersistenceError::InvalidMigrationPlan)
+        ));
+        assert_eq!(
+            store.settings().read(&SettingKey::new("tx.rollback"))?,
+            None,
+            "a failed operation must leave no partial write"
+        );
+
+        let commit_error: Result<(), PersistenceError> = store.with_transaction(|transaction| {
+            transaction.execute_batch(
+                "PRAGMA defer_foreign_keys = ON;
+                 INSERT INTO recent_databases(profile_id, database_name, recency)
+                 VALUES ('missing-profile', 'tenant_a', 1);",
+            )?;
+            Ok(())
+        });
+        assert!(
+            matches!(commit_error, Err(PersistenceError::OperationFailed(_))),
+            "a deferred foreign-key violation must surface at commit"
+        );
+        assert!(store
+            .recent_databases()
+            .list(&ConnectionProfileId::new("missing-profile"))?
+            .is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn table_schema_cache_invalidate_database_clears_only_that_database(
+    ) -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+        let schema = columns_only_schema(&[cached_column("id", "bigint", false, "PRI", true)]);
+        store
+            .table_schema_cache()
+            .write(profile.id(), "tenant_a", "orders", &schema)?;
+        store
+            .table_schema_cache()
+            .write(profile.id(), "tenant_b", "orders", &schema)?;
+
+        store
+            .table_schema_cache()
+            .invalidate_database(profile.id(), "tenant_a")?;
+
+        assert_eq!(
+            store
+                .table_schema_cache()
+                .read(profile.id(), "tenant_a", "orders")?,
+            None
+        );
+        assert_eq!(
+            store
+                .table_schema_cache()
+                .read(profile.id(), "tenant_b", "orders")?,
+            Some(schema),
+            "invalidation is scoped to one database"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn usage_kind_storage_mapping_covers_every_variant() {
+        let kinds = [
+            UsageEventKind::BrowsePage,
+            UsageEventKind::TableOpen,
+            UsageEventKind::FilterApply,
+            UsageEventKind::FilterClear,
+            UsageEventKind::SortApply,
+            UsageEventKind::SessionProbe,
+            UsageEventKind::SessionRestore,
+            UsageEventKind::InspectorOpen,
+            UsageEventKind::QueryRun,
+            UsageEventKind::SessionSummary,
+        ];
+        for kind in kinds {
+            assert_eq!(UsageEventKind::from_storage(kind.as_str()), Some(kind));
+        }
+        assert_eq!(UsageEventKind::from_storage("tenant_table"), None);
+
+        let mut oversized = UsageEvent::minimal(1_800_000_000, UsageEventKind::BrowsePage);
+        oversized.duration_ms = Some(3_600_001);
+        assert!(matches!(
+            oversized.validate(),
+            Err(PersistenceError::InvalidUsageEvent)
+        ));
+    }
+
+    #[test]
+    fn usage_flows_reject_unknown_kind_in_a_corrupt_table() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        store.connection().execute_batch(
+            "ALTER TABLE usage_events RENAME TO usage_events_checked;
+             CREATE TABLE usage_events (recorded_at INTEGER NOT NULL, event_kind TEXT NOT NULL);
+             INSERT INTO usage_events VALUES (100, 'unknown_kind');",
+        )?;
+        assert!(matches!(
+            store.usage_events().flow_counts(0),
+            Err(PersistenceError::InvalidUsageEvent)
+        ));
+        Ok(())
+    }
+
+    fn assert_operation_failed(
+        table: &str,
+        operation: impl FnOnce(&mut PersistentStore) -> Result<(), PersistenceError>,
+    ) -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        store
+            .connection()
+            .execute_batch(&format!("DROP TABLE {table};"))?;
+        let error = operation(&mut store).expect_err("a missing table must fail");
+        assert!(
+            matches!(error, PersistenceError::OperationFailed(_)),
+            "{table} produced unexpected error {error:?}"
+        );
+        assert!(
+            !error.to_string().contains(table),
+            "the error must not leak the table name"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn repositories_redact_failures_when_their_tables_are_missing() -> Result<(), PersistenceError>
+    {
+        assert_operation_failed("app_settings", |store| {
+            store.settings().read(&SettingKey::new("k")).map(|_| ())
+        })?;
+        assert_operation_failed("app_settings", |store| {
+            store
+                .settings()
+                .write(&SettingKey::new("k"), &SettingValue::new("v"))
+        })?;
+        assert_operation_failed("app_settings", |store| {
+            store.settings().remove(&SettingKey::new("k")).map(|_| ())
+        })?;
+
+        assert_operation_failed("credentials", |store| {
+            store
+                .credentials()
+                .read(&CredentialProfileId::new("p"))
+                .map(|_| ())
+        })?;
+        assert_operation_failed("credentials", |store| {
+            store
+                .credentials()
+                .create_or_replace(&stored("c", "p", "pw"))
+                .map(|_| ())
+        })?;
+        assert_operation_failed("credentials", |store| {
+            store
+                .credentials()
+                .update(&stored("c", "p", "pw"))
+                .map(|_| ())
+        })?;
+        assert_operation_failed("credentials", |store| {
+            store
+                .credentials()
+                .delete(&CredentialProfileId::new("p"))
+                .map(|_| ())
+        })?;
+
+        let profile = recent_profile("p");
+        let id = ConnectionProfileId::new("p");
+        assert_operation_failed("connection_profiles", |store| {
+            store.connection_profiles().list().map(|_| ())
+        })?;
+        assert_operation_failed("connection_profiles", |store| {
+            store.connection_profiles().read(&id).map(|_| ())
+        })?;
+        assert_operation_failed("connection_profiles", |store| {
+            store
+                .connection_profiles()
+                .save(&profile, &CleartextCredential::new(""))
+        })?;
+        assert_operation_failed("connection_profiles", |store| {
+            store.connection_profiles().delete(&id).map(|_| ())
+        })?;
+
+        assert_operation_failed("recent_databases", |store| {
+            store.recent_databases().record(&id, "db")
+        })?;
+        assert_operation_failed("recent_databases", |store| {
+            store.recent_databases().list(&id).map(|_| ())
+        })?;
+        assert_operation_failed("recent_quick_connects", |store| {
+            store.recent_quick_connects().record(&id, "db", "orders")
+        })?;
+        assert_operation_failed("recent_quick_connects", |store| {
+            store.recent_quick_connects().list().map(|_| ())
+        })?;
+        assert_operation_failed("recent_visited_tables", |store| {
+            store.recent_visited_tables().record(&id, "db", "orders")
+        })?;
+        assert_operation_failed("recent_visited_tables", |store| {
+            store.recent_visited_tables().list().map(|_| ())
+        })?;
+
+        assert_operation_failed("table_browse_preferences", |store| {
+            store
+                .table_browse_preferences()
+                .save(&id, "db", "orders", &[], None)
+        })?;
+        assert_operation_failed("table_browse_preferences", |store| {
+            store
+                .table_browse_preferences()
+                .load(&id, "db", "orders")
+                .map(|_| ())
+        })?;
+        assert_operation_failed("table_schema_cache", |store| {
+            store
+                .table_schema_cache()
+                .read(&id, "db", "orders")
+                .map(|_| ())
+        })?;
+        assert_operation_failed("table_schema_cache", |store| {
+            store.table_schema_cache().write(
+                &id,
+                "db",
+                "orders",
+                &columns_only_schema(&[cached_column("id", "bigint", false, "PRI", true)]),
+            )
+        })?;
+        assert_operation_failed("table_schema_cache", |store| {
+            store
+                .table_schema_cache()
+                .invalidate(&id, "db", "orders")
+                .map(|_| ())
+        })?;
+        assert_operation_failed("table_schema_cache", |store| {
+            store.table_schema_cache().invalidate_profile(&id)
+        })?;
+        assert_operation_failed("table_schema_cache", |store| {
+            store.table_schema_cache().invalidate_database(&id, "db")
+        })?;
+        assert_operation_failed("database_catalog_cache", |store| {
+            store.database_catalog_cache().read(&id).map(|_| ())
+        })?;
+        assert_operation_failed("database_catalog_cache", |store| {
+            store
+                .database_catalog_cache()
+                .write(&id, &names(&["tenant_a"]), false)
+        })?;
+        assert_operation_failed("database_catalog_cache", |store| {
+            store.database_catalog_cache().invalidate(&id).map(|_| ())
+        })?;
+        assert_operation_failed("database_catalog_cache", |store| {
+            store.database_catalog_cache().invalidate_profile(&id)
+        })?;
+        assert_operation_failed("table_catalog_cache", |store| {
+            store.table_catalog_cache().read(&id, "db").map(|_| ())
+        })?;
+        assert_operation_failed("table_catalog_cache", |store| {
+            store
+                .table_catalog_cache()
+                .write(&id, "db", &names(&["orders"]), false)
+        })?;
+        assert_operation_failed("table_catalog_cache", |store| {
+            store
+                .table_catalog_cache()
+                .invalidate(&id, "db")
+                .map(|_| ())
+        })?;
+        assert_operation_failed("table_catalog_cache", |store| {
+            store.table_catalog_cache().invalidate_profile(&id)
+        })?;
+
+        let event = UsageEvent::minimal(1_800_000_000, UsageEventKind::BrowsePage);
+        assert_operation_failed("usage_events", |store| {
+            store.usage_events().record_batch(&[event]).map(|_| ())
+        })?;
+        assert_operation_failed("usage_events", |store| {
+            store.usage_events().flow_counts(0).map(|_| ())
+        })?;
+        assert_operation_failed("usage_events", |store| {
+            store.usage_events().offset_histogram(0).map(|_| ())
+        })?;
+        assert_operation_failed("usage_events", |store| {
+            store
+                .usage_events()
+                .cache_hit_rate(UsageEventKind::BrowsePage, 0)
+                .map(|_| ())
+        })?;
+        assert_operation_failed("usage_events", |store| {
+            store.usage_events().recent_events(10).map(|_| ())
+        })?;
+        assert_operation_failed("usage_events", |store| {
+            store.usage_events().estimated_bytes().map(|_| ())
+        })?;
+        assert_operation_failed("usage_events", |store| {
+            store.usage_events().row_count().map(|_| ())
+        })?;
+        assert_operation_failed("usage_events", |store| {
+            store.usage_events().enforce_retention(0).map(|_| ())
+        })?;
+
+        assert_operation_failed("pinned_tables", |store| {
+            store.pinned_tables().add(&id, "db", "orders")
+        })?;
+        assert_operation_failed("pinned_tables", |store| {
+            store
+                .pinned_tables()
+                .remove(&id, "db", "orders")
+                .map(|_| ())
+        })?;
+        assert_operation_failed("pinned_tables", |store| {
+            store.pinned_tables().list(&id, "db").map(|_| ())
+        })?;
+        assert_operation_failed("saved_snippets", |store| {
+            store.saved_snippets().save("s1", "Q", "SELECT 1;")
+        })?;
+        assert_operation_failed("saved_snippets", |store| {
+            store.saved_snippets().delete("s1").map(|_| ())
+        })?;
+        assert_operation_failed("saved_snippets", |store| {
+            store.saved_snippets().list().map(|_| ())
+        })?;
+        assert_operation_failed("connection_color_tags", |store| {
+            store.connection_color_tags().get(&id).map(|_| ())
+        })?;
+        assert_operation_failed("connection_color_tags", |store| {
+            store.connection_color_tags().set(&id, "red")
+        })?;
+        assert_operation_failed("connection_color_tags", |store| {
+            store.connection_color_tags().remove(&id).map(|_| ())
+        })?;
+        assert_operation_failed("connection_color_tags", |store| {
+            store.connection_color_tags().list_all().map(|_| ())
+        })?;
+        assert_operation_failed("connection_environments", |store| {
+            store.connection_environments().get(&id).map(|_| ())
+        })?;
+        assert_operation_failed("connection_environments", |store| {
+            store.connection_environments().set(&id, "dev")
+        })?;
+        assert_operation_failed("connection_environments", |store| {
+            store.connection_environments().remove(&id).map(|_| ())
+        })?;
+        assert_operation_failed("connection_environments", |store| {
+            store.connection_environments().list_all().map(|_| ())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn json_readers_cover_escapes_surrogates_and_syntax_failures() {
+        assert_eq!(
+            decode_string_list(r#"["a\/b","\b\f"]"#).expect("escapes decode"),
+            ["a/b", "\u{8}\u{c}"]
+        );
+        assert_eq!(
+            decode_string_list(r#"["\uD834\uDD1E"]"#).expect("surrogate pair decodes"),
+            ["\u{1D11E}"]
+        );
+
+        for malformed in [
+            r#"["ab\"#,
+            r#"["\uD834\u0041"]"#,
+            r#"["\uDC00"]"#,
+            r#"["\u12g4"]"#,
+        ] {
+            assert!(
+                decode_string_list(malformed).is_err(),
+                "expected rejection for {malformed:?}"
+            );
+        }
+
+        assert!(
+            parse_table_filters(r#"[{"column":"a","operator":"equal","value":nXLL}]"#).is_err()
+        );
+        assert!(parse_table_filters(r#"[{"column" "a"}]"#).is_err());
+        assert!(parse_table_filters(r#"[{"operator":"equal"}]"#).is_err());
+        assert!(parse_table_filters(
+            r#"[{"column":"a","operator":"equal","value":null,"bogus":1}]"#
+        )
+        .is_err());
+        assert!(parse_table_filters(r#"[{"column":"a" "operator":"equal"}]"#).is_err());
+
+        assert!(parse_cached_table_stats("").is_err());
+        assert!(parse_cached_table_stats(r#"{ "engine" "InnoDB" }"#).is_err());
+        assert!(parse_cached_table_stats(r#"{"engine":nXLL}"#).is_err());
+        assert!(parse_cached_table_stats(r#"{"engine":"InnoDB","estimated_rows":true}"#).is_err());
+        assert!(parse_cached_table_stats(r#"{"engine":"InnoDB","bogus":1}"#).is_err());
+        assert!(parse_cached_table_stats(r#"{"engine":"InnoDB" "collation":null}"#).is_err());
+        assert!(parse_cached_table_stats(r#"{"engine":"InnoDB"}"#).is_err());
+
+        assert!(parse_cached_table_indexes("").is_err());
+        assert!(parse_cached_table_indexes(r#"["not-an-object"]"#).is_err());
+        assert!(parse_cached_table_indexes(r#"[{"name" "idx"}]"#).is_err());
+        assert!(parse_cached_table_indexes(r#"[{"name":"idx","bogus":1}]"#).is_err());
+        assert!(parse_cached_table_indexes(r#"[{"name":"idx" "columns":[]}]"#).is_err());
+        assert!(parse_cached_table_indexes(r#"[{"name":"idx"}"#).is_err());
+        assert!(parse_cached_table_indexes(
+            r#"[{"name":"idx","columns":[],"is_unique":true,"is_primary":false,"index_type":"BTREE","cardinality":null} "x"]"#
+        )
+        .is_err());
+
+        assert!(parse_cached_columns("").is_err());
+        assert!(parse_cached_columns(r#"[{"name" "id"}]"#).is_err());
+        assert!(parse_cached_columns(
+            r#"[{"name":"id","data_type":"int","nullable":trXe,"column_key":"","is_auto_increment":false}]"#
+        )
+        .is_err());
+        assert!(parse_cached_columns(
+            r#"[{"name":"id","data_type":"int","nullable":faXse,"column_key":"","is_auto_increment":false}]"#
+        )
+        .is_err());
+        assert!(parse_cached_columns(
+            r#"[{"name":"id","data_type":"int","nullable":true,"column_key":"","is_auto_increment":false,"bogus":1}]"#
+        )
+        .is_err());
+        assert!(parse_cached_columns(
+            r#"[{"name":"id","data_type":"int","nullable":true,"column_key":"","is_auto_increment":false} "x"]"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn catalog_caches_reject_corrupt_and_wrong_typed_rows() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+        store
+            .database_catalog_cache()
+            .write(profile.id(), &names(&["tenant_a"]), false)?;
+        store
+            .table_catalog_cache()
+            .write(profile.id(), "tenant_a", &names(&["orders"]), false)?;
+
+        store.connection().execute(
+            "UPDATE database_catalog_cache SET databases_json = '[bad'",
+            [],
+        )?;
+        assert!(matches!(
+            store.database_catalog_cache().read(profile.id()),
+            Err(PersistenceError::InvalidDatabaseCatalogCache)
+        ));
+        store.connection().execute(
+            "UPDATE database_catalog_cache SET databases_json = X'0102', has_more = 1",
+            [],
+        )?;
+        assert!(matches!(
+            store.database_catalog_cache().read(profile.id()),
+            Err(PersistenceError::OperationFailed(_))
+        ));
+        store.connection().execute(
+            "UPDATE database_catalog_cache SET databases_json = '[]', has_more = 'yes'",
+            [],
+        )?;
+        assert!(matches!(
+            store.database_catalog_cache().read(profile.id()),
+            Err(PersistenceError::OperationFailed(_))
+        ));
+
+        store
+            .connection()
+            .execute("UPDATE table_catalog_cache SET tables_json = '[bad'", [])?;
+        assert!(matches!(
+            store.table_catalog_cache().read(profile.id(), "tenant_a"),
+            Err(PersistenceError::InvalidTableCatalogCache)
+        ));
+        store.connection().execute(
+            "UPDATE table_catalog_cache SET tables_json = X'0102', has_more = 1",
+            [],
+        )?;
+        assert!(matches!(
+            store.table_catalog_cache().read(profile.id(), "tenant_a"),
+            Err(PersistenceError::OperationFailed(_))
+        ));
+        store.connection().execute(
+            "UPDATE table_catalog_cache SET tables_json = '[]', has_more = 'yes'",
+            [],
+        )?;
+        assert!(matches!(
+            store.table_catalog_cache().read(profile.id(), "tenant_a"),
+            Err(PersistenceError::OperationFailed(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn browse_preference_and_schema_cache_reject_wrong_typed_rows() -> Result<(), PersistenceError>
+    {
+        let mut store = PersistentStore::open_in_memory()?;
+        let profile = recent_profile("profile-a");
+        store
+            .connection_profiles()
+            .save(&profile, &CleartextCredential::new(""))?;
+        store.table_browse_preferences().save(
+            profile.id(),
+            "tenant_a",
+            "orders",
+            &[browse_filter("status", FilterOperator::Equal, Some("open"))],
+            Some(&TableSort {
+                column: "created_at".to_owned(),
+                direction: SortDirection::Ascending,
+            }),
+        )?;
+        store.table_schema_cache().write(
+            profile.id(),
+            "tenant_a",
+            "orders",
+            &columns_only_schema(&[cached_column("id", "bigint", false, "PRI", true)]),
+        )?;
+
+        store.connection().execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE table_browse_preferences SET sort_direction = NULL;
+             PRAGMA ignore_check_constraints = OFF;",
+        )?;
+        assert!(matches!(
+            store
+                .table_browse_preferences()
+                .load(profile.id(), "tenant_a", "orders"),
+            Err(PersistenceError::InvalidTableBrowsePreference)
+        ));
+        store.connection().execute(
+            "UPDATE table_browse_preferences SET filters_json = X'0102', sort_column = 'created_at', sort_direction = 'ascending'",
+            [],
+        )?;
+        assert!(matches!(
+            store
+                .table_browse_preferences()
+                .load(profile.id(), "tenant_a", "orders"),
+            Err(PersistenceError::OperationFailed(_))
+        ));
+
+        store
+            .connection()
+            .execute("UPDATE table_schema_cache SET columns_json = X'0102'", [])?;
+        assert!(matches!(
+            store
+                .table_schema_cache()
+                .read(profile.id(), "tenant_a", "orders"),
+            Err(PersistenceError::OperationFailed(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn profile_rows_with_unknown_enum_values_are_redacted() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        for (column, value) in [
+            ("engine", "oracle"),
+            ("access_mode", "admin"),
+            ("tls_mode", "maybe"),
+        ] {
+            store
+                .connection()
+                .execute_batch("DELETE FROM connection_profiles;")?;
+            store.connection().execute(
+                "INSERT INTO connection_profiles(
+                     profile_id, name, host, port, username, access_mode, tls_mode,
+                     default_database, engine, d1_account_id
+                 ) VALUES ('p', 'P', 'h', 3306, 'u', 'read_only', 'disabled', NULL, 'mysql', NULL)",
+                [],
+            )?;
+            store.connection().execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON;
+                 UPDATE connection_profiles SET {column} = '{value}';
+                 PRAGMA ignore_check_constraints = OFF;"
+            ))?;
+            assert!(
+                matches!(
+                    store
+                        .connection_profiles()
+                        .read(&ConnectionProfileId::new("p")),
+                    Err(PersistenceError::OperationFailed(_))
+                ),
+                "unknown {column} value must not leak"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn usage_event_rows_with_wrong_types_are_redacted() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        store.connection().execute_batch(
+            "ALTER TABLE usage_events RENAME TO usage_events_checked;
+             CREATE TABLE usage_events (
+                 recorded_at INTEGER, event_kind TEXT, offset_bucket INTEGER,
+                 page_size INTEGER, filter_count INTEGER, has_explicit_sort INTEGER,
+                 refresh INTEGER, cache_hit INTEGER, tab_count INTEGER, duration_ms INTEGER,
+                 profile_name TEXT, database_name TEXT, table_name TEXT, sort_column TEXT,
+                 sort_indexed INTEGER, limit_value INTEGER, offset_value INTEGER,
+                 filter_summary TEXT, sql_text TEXT
+             );",
+        )?;
+        let values = [
+            "100",
+            "'browse_page'",
+            "0",
+            "25",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            "NULL",
+            "NULL",
+            "NULL",
+            "NULL",
+            "NULL",
+            "NULL",
+            "NULL",
+            "NULL",
+            "NULL",
+        ];
+        for bad in 0..values.len() {
+            let row: Vec<String> = values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    if index == bad {
+                        "X'0102'".to_owned()
+                    } else {
+                        (*value).to_owned()
+                    }
+                })
+                .collect();
+            store.connection().execute(
+                &format!("INSERT INTO usage_events VALUES ({})", row.join(", ")),
+                [],
+            )?;
+            assert!(
+                matches!(
+                    store.usage_events().recent_events(1),
+                    Err(PersistenceError::OperationFailed(_))
+                ),
+                "wrong type in column {bad} must be redacted"
+            );
+            store.connection().execute("DELETE FROM usage_events", [])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preference_rows_with_wrong_types_are_redacted() -> Result<(), PersistenceError> {
+        let mut store = PersistentStore::open_in_memory()?;
+        let id = ConnectionProfileId::new("p");
+        store
+            .connection()
+            .execute_batch("PRAGMA foreign_keys = OFF;")?;
+
+        store.connection().execute(
+            "INSERT INTO pinned_tables(profile_id, database_name, table_name, position)
+             VALUES ('p', 'db', X'0102', 1)",
+            [],
+        )?;
+        assert!(matches!(
+            store.pinned_tables().list(&id, "db"),
+            Err(PersistenceError::OperationFailed(_))
+        ));
+
+        store.connection().execute(
+            "INSERT INTO saved_snippets(snippet_id, name, sql, created_at)
+             VALUES (X'0102', 'Q', 'SELECT 1;', 1)",
+            [],
+        )?;
+        assert!(matches!(
+            store.saved_snippets().list(),
+            Err(PersistenceError::OperationFailed(_))
+        ));
+
+        store.connection().execute(
+            "INSERT INTO connection_color_tags(profile_id, color) VALUES (X'0102', 'red')",
+            [],
+        )?;
+        assert!(matches!(
+            store.connection_color_tags().list_all(),
+            Err(PersistenceError::OperationFailed(_))
+        ));
+
+        store.connection().execute(
+            "INSERT INTO connection_environments(profile_id, environment)
+             VALUES (X'0102', 'dev')",
+            [],
+        )?;
+        assert!(matches!(
+            store.connection_environments().list_all(),
+            Err(PersistenceError::OperationFailed(_))
+        ));
+        Ok(())
+    }
 }

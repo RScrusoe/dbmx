@@ -1182,4 +1182,540 @@ mod tests {
         assert_eq!(fetches.load(Ordering::Relaxed), 1);
         assert!(!result.truncated);
     }
+
+    #[test]
+    fn column_cap_and_duplicate_columns_are_handled() {
+        let mut rows = (0..(MAX_COMPARE_COLUMNS_PER_TABLE + 6))
+            .map(|index| column_row("t", &format!("c{index:03}"), "int", "NO", "", "1"))
+            .collect::<Vec<_>>();
+        rows.push(column_row("t", "c000", "bigint", "YES", "", "1"));
+        let grouped = group_columns(&rows);
+        assert_eq!(grouped.len(), 1);
+        let columns = &grouped["t"];
+        assert_eq!(columns.len(), MAX_COMPARE_COLUMNS_PER_TABLE);
+        assert_eq!(columns["c000"].column_type, "bigint");
+        assert_eq!(columns["c000"].nullable, "YES");
+        assert!(!columns.contains_key("c069"));
+    }
+
+    #[test]
+    fn column_difference_detail_names_each_disjoint_group() {
+        let left = vec![
+            column_row("t", "left_only", "int", "NO", "", "1"),
+            column_row("t", "changed", "int", "NO", "", "2"),
+        ];
+        let right = vec![
+            column_row("t", "right_only", "int", "NO", "", "1"),
+            column_row("t", "changed", "bigint", "NO", "", "2"),
+        ];
+        let detail = column_difference_detail(
+            group_columns(&left).get("t").expect("left table"),
+            group_columns(&right).get("t").expect("right table"),
+        );
+        assert_eq!(
+            detail,
+            "left only: left_only; right only: right_only; different: changed"
+        );
+        let identical = vec![column_row("t", "id", "int", "NO", "PRI", "1")];
+        let grouped = group_columns(&identical);
+        assert_eq!(column_difference_detail(&grouped["t"], &grouped["t"]), "");
+    }
+
+    #[test]
+    fn metadata_row_cap_marks_truncation_and_ignores_excess_tables() {
+        let rows = (0..(MAX_COMPARE_METADATA_ROWS + 2))
+            .map(|index| column_row(&format!("t{index:05}"), "id", "int", "NO", "PRI", "1"))
+            .collect::<Vec<_>>();
+        let result = analyze_structure(&rows, &[]);
+        assert!(result.truncated);
+        assert_eq!(result.rows_examined, bounded_count(rows.len()));
+        assert_eq!(result.tables_left, bounded_count(MAX_COMPARE_METADATA_ROWS));
+        assert_eq!(result.differences.len(), MAX_COMPARE_FINDINGS);
+    }
+
+    #[test]
+    fn count_decode_covers_every_cell_variant() {
+        assert_eq!(count_from_cell(&TableCellValue::Boolean(true)), 0);
+        assert_eq!(count_from_cell(&TableCellValue::FloatingPoint(1.5)), 0);
+        assert_eq!(count_from_cell(&TableCellValue::Decimal("12".into())), 0);
+        assert_eq!(
+            count_from_cell(&TableCellValue::Bytes {
+                value: vec![1],
+                truncated: false
+            }),
+            0
+        );
+        assert_eq!(
+            count_from_cell(&TableCellValue::Date("2020-01-01".into())),
+            0
+        );
+        assert_eq!(
+            count_from_cell(&TableCellValue::Json {
+                value: "1".into(),
+                truncated: false
+            }),
+            0
+        );
+        assert_eq!(
+            count_from_cell(&TableCellValue::UnsignedInteger(u64::MAX)),
+            u32::MAX
+        );
+        assert_eq!(
+            count_from_cell(&TableCellValue::Text {
+                value: u64::MAX.to_string(),
+                truncated: false
+            }),
+            u32::MAX
+        );
+        assert_eq!(
+            count_from_cell(&TableCellValue::Text {
+                value: "99999999999999999999999".into(),
+                truncated: false
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn cell_identity_covers_every_typed_value() {
+        assert_eq!(cell_identity(&TableCellValue::Null), "<null>");
+        assert_eq!(cell_identity(&TableCellValue::Boolean(false)), "b:false");
+        assert_eq!(cell_identity(&TableCellValue::SignedInteger(-7)), "i:-7");
+        assert_eq!(cell_identity(&TableCellValue::UnsignedInteger(9)), "u:9");
+        assert_eq!(
+            cell_identity(&TableCellValue::FloatingPoint(1.0)),
+            format!("f:{:016x}", 1.0_f64.to_bits())
+        );
+        assert_eq!(
+            cell_identity(&TableCellValue::Decimal("1.20".into())),
+            "d:1.20"
+        );
+        assert_eq!(
+            cell_identity(&TableCellValue::Text {
+                value: "x".into(),
+                truncated: true
+            }),
+            "s:x"
+        );
+        assert_eq!(
+            cell_identity(&TableCellValue::Bytes {
+                value: vec![0x00, 0xff],
+                truncated: false
+            }),
+            "x:00ff"
+        );
+        assert_eq!(
+            cell_identity(&TableCellValue::Date("2020-01-01".into())),
+            "t:2020-01-01"
+        );
+        assert_eq!(
+            cell_identity(&TableCellValue::DateTime("2020-01-01 01:02:03".into())),
+            "t:2020-01-01 01:02:03"
+        );
+        assert_eq!(
+            cell_identity(&TableCellValue::Time("01:02:03".into())),
+            "t:01:02:03"
+        );
+        assert_eq!(
+            cell_identity(&TableCellValue::Json {
+                value: "{}".into(),
+                truncated: false
+            }),
+            "j:{}"
+        );
+    }
+
+    #[test]
+    fn row_fingerprint_preview_and_key_are_bounded() {
+        let columns = vec![
+            ColumnDescription {
+                name: "ID".into(),
+                data_type: "int".into(),
+                nullable: false,
+                column_key: "PRI".into(),
+                is_auto_increment: false,
+            },
+            ColumnDescription {
+                name: "label".into(),
+                data_type: "text".into(),
+                nullable: true,
+                column_key: String::new(),
+                is_auto_increment: false,
+            },
+        ];
+        let values = vec![
+            TableCellValue::SignedInteger(7),
+            TableCellValue::Text {
+                value: "x".repeat(MAX_COMPARE_TEXT_CHARS + 40),
+                truncated: true,
+            },
+        ];
+        let compared = compared_row(&values, &columns, &["id".into()]).expect("row has a key");
+        assert_eq!(
+            compared.key, "i:7",
+            "primary-key names match case-insensitively"
+        );
+        assert!(
+            compared.fingerprint.chars().count() <= MAX_COMPARE_FINGERPRINT_CHARS,
+            "fingerprint must stay bounded"
+        );
+        assert_eq!(compared.preview.chars().count(), MAX_COMPARE_TEXT_CHARS);
+        assert!(compared.preview.ends_with('…'));
+        assert!(compared_row(&values[..1], &columns, &[]).is_none());
+    }
+
+    #[test]
+    fn bounded_text_truncates_on_character_boundaries() {
+        assert_eq!(bounded_text("abc", 3), "abc");
+        let wide = "é".repeat(MAX_COMPARE_TEXT_CHARS + 10);
+        let bounded = bounded_text(&wide, MAX_COMPARE_TEXT_CHARS);
+        assert_eq!(bounded.chars().count(), MAX_COMPARE_TEXT_CHARS);
+        assert!(bounded.ends_with('…'));
+        assert_eq!(bounded_optional(None, 4), None);
+    }
+
+    #[test]
+    fn page_sql_quotes_key_columns_and_clamps_the_limit() {
+        assert_eq!(
+            compare_page_sql("weird names", &["or der".into(), "a`b".into()], 25, 0).unwrap(),
+            "SELECT * FROM `weird names` ORDER BY `or der`, `a``b` LIMIT 25 OFFSET 0"
+        );
+        assert_eq!(
+            compare_page_sql("events", &[], 0, 7).unwrap(),
+            "SELECT * FROM `events` LIMIT 25 OFFSET 7"
+        );
+        assert!(compare_page_sql("", &[], 25, 0).is_err());
+    }
+
+    #[tokio::test]
+    async fn bounded_paging_propagates_fetch_errors() {
+        let token = AtomicBool::new(false);
+        let error = collect_bounded_pages::<u32, _, _>(3, 10, &token, |_| async {
+            Err(ConnectorError::InvalidQuery)
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error, ConnectorError::InvalidQuery);
+    }
+
+    #[tokio::test]
+    async fn bounded_paging_stops_at_the_page_limit_without_truncation() {
+        let token = AtomicBool::new(false);
+        let result = collect_bounded_pages::<u32, _, _>(2, 50, &token, |page| async move {
+            Ok((vec![bounded_count(page)], true))
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.items, vec![0, 1]);
+        assert!(!result.truncated);
+        assert!(!result.cancelled);
+    }
+
+    #[tokio::test]
+    async fn an_exact_item_cap_keeps_all_pages_without_truncation() {
+        let token = AtomicBool::new(false);
+        let result = collect_bounded_pages::<u32, _, _>(3, 3, &token, |_| async {
+            Ok((vec![1, 2, 3], true))
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.items, vec![1, 2, 3]);
+        assert!(!result.truncated);
+    }
+
+    #[tokio::test]
+    async fn cancellation_between_pages_keeps_only_the_completed_page() {
+        let token = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&token);
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::clone(&fetches);
+        let result = collect_bounded_pages::<u32, _, _>(4, 50, &token, |page| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let flag = Arc::clone(&flag);
+            async move {
+                if page == 0 {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                Ok((vec![bounded_count(page)], true))
+            }
+        })
+        .await
+        .unwrap();
+        assert!(result.cancelled);
+        assert_eq!(result.items, vec![0]);
+        assert_eq!(fetches.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use std::{
+        env,
+        sync::atomic::AtomicBool,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use my_dbms_domain::{AccessMode, ConnectionConfig, QueryRequest, TlsMode};
+
+    use super::*;
+    use crate::{DatabaseExplorer, MySqlExplorer};
+
+    const FIXTURE_DB: &str = "mydbms_it";
+    const EXTRA_DB: &str = "mydbms_it_extra";
+
+    fn env_or(name: &str, fallback: &str) -> String {
+        env::var(name).unwrap_or_else(|_| fallback.to_owned())
+    }
+
+    fn live_config() -> ConnectionConfig {
+        ConnectionConfig {
+            host: env_or("MYSQL_TEST_HOST", "127.0.0.1"),
+            port: env::var("MYSQL_TEST_PORT")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(13_306),
+            username: env_or("MYSQL_TEST_USERNAME", "root"),
+            password: env_or("MYSQL_TEST_PASSWORD", "mydbms-test"),
+            access_mode: AccessMode::ReadWrite,
+            tls_mode: TlsMode::Disabled,
+            connect_timeout_secs: None,
+            query_timeout_secs: None,
+        }
+    }
+
+    async fn live_explorer() -> MySqlExplorer {
+        MySqlExplorer::connect(&live_config())
+            .await
+            .expect("seeded MySQL should accept the connection")
+    }
+
+    async fn run_ddl(explorer: &MySqlExplorer, sql: String) {
+        explorer
+            .execute_query(FIXTURE_DB, &QueryRequest { sql, row_limit: 1 })
+            .await
+            .expect("DDL statement should run on the read-write profile");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires seeded live MySQL (MYSQL_TEST_*)"]
+    async fn live_structure_compares_the_two_seeded_databases() {
+        let explorer = live_explorer().await;
+        let comparison = explorer
+            .compare_structure(FIXTURE_DB, EXTRA_DB)
+            .await
+            .expect("structure metadata is readable");
+        assert!(comparison.tables_left >= 15);
+        assert_eq!(comparison.tables_right, 1);
+        assert_eq!(comparison.tables_common, 0);
+        assert!(!comparison.truncated);
+        assert!(comparison.rows_examined > 0);
+        assert!(comparison.differences.iter().any(|finding| {
+            finding.kind == StructureDifferenceKind::TableOnlyInRight && finding.table == "lonely"
+        }));
+        assert!(comparison.differences.iter().any(|finding| {
+            finding.kind == StructureDifferenceKind::TableOnlyInLeft
+                && finding.table == "types_kitchen"
+        }));
+        assert!(comparison
+            .differences
+            .iter()
+            .all(|finding| finding.kind != StructureDifferenceKind::ColumnsDiffer));
+
+        let reversed = explorer
+            .compare_structure(EXTRA_DB, FIXTURE_DB)
+            .await
+            .expect("reverse comparison is readable");
+        assert_eq!(reversed.tables_left, 1);
+        assert_eq!(reversed.tables_common, 0);
+        assert!(reversed.differences.iter().any(|finding| {
+            finding.kind == StructureDifferenceKind::TableOnlyInLeft && finding.table == "lonely"
+        }));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires seeded live MySQL (MYSQL_TEST_*)"]
+    async fn live_compare_rejects_bad_identifiers_and_maps_connection_failures() {
+        let explorer = live_explorer().await;
+        assert_eq!(
+            explorer
+                .compare_structure("", FIXTURE_DB)
+                .await
+                .unwrap_err(),
+            ConnectorError::InvalidIdentifier { kind: "database" }
+        );
+        assert_eq!(
+            explorer
+                .compare_structure(FIXTURE_DB, "")
+                .await
+                .unwrap_err(),
+            ConnectorError::InvalidIdentifier { kind: "database" }
+        );
+        assert_eq!(
+            explorer
+                .compare_table_rows(FIXTURE_DB, FIXTURE_DB, "", 100, &AtomicBool::new(false))
+                .await
+                .unwrap_err(),
+            ConnectorError::InvalidIdentifier { kind: "table" }
+        );
+        explorer.pool_for_test().close().await;
+        assert_eq!(
+            explorer
+                .compare_structure(FIXTURE_DB, EXTRA_DB)
+                .await
+                .unwrap_err(),
+            ConnectorError::ConnectionFailed {
+                operation: "compare structure metadata"
+            }
+        );
+        assert_eq!(
+            explorer
+                .compare_table_rows(
+                    FIXTURE_DB,
+                    FIXTURE_DB,
+                    "created_ts",
+                    100,
+                    &AtomicBool::new(false)
+                )
+                .await
+                .unwrap_err(),
+            ConnectorError::ConnectionFailed {
+                operation: "describe primary key"
+            }
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires seeded live MySQL (MYSQL_TEST_*)"]
+    async fn live_row_compare_uses_shared_key_or_bounded_counts_only() {
+        let explorer = live_explorer().await;
+        let token = AtomicBool::new(false);
+        let identical = explorer
+            .compare_table_rows(FIXTURE_DB, FIXTURE_DB, "created_ts", 100, &token)
+            .await
+            .expect("same-table comparison is readable");
+        assert_eq!((identical.left_rows, identical.right_rows), (3, 3));
+        assert_eq!(
+            (identical.added, identical.missing, identical.changed),
+            (0, 0, 0)
+        );
+        assert!(!identical.key_fallback_used);
+        assert!(!identical.counts_only);
+        assert!(!identical.truncated);
+        assert!(!identical.cancelled);
+        assert!(identical.samples.is_empty());
+
+        let counts_only = explorer
+            .compare_table_rows(FIXTURE_DB, FIXTURE_DB, "no_pk", 100, &token)
+            .await
+            .expect("a missing shared key falls back to counts");
+        assert_eq!((counts_only.left_rows, counts_only.right_rows), (3, 3));
+        assert_eq!(
+            (counts_only.added, counts_only.missing, counts_only.changed),
+            (0, 0, 0)
+        );
+        assert!(counts_only.key_fallback_used);
+        assert!(counts_only.counts_only);
+        assert!(counts_only.truncated);
+        assert!(!counts_only.cancelled);
+        assert!(counts_only.samples.is_empty());
+
+        let cancelled = explorer
+            .compare_table_rows(
+                FIXTURE_DB,
+                FIXTURE_DB,
+                "created_ts",
+                100,
+                &AtomicBool::new(true),
+            )
+            .await
+            .expect("cancellation is a successful empty comparison");
+        assert!(cancelled.cancelled);
+        assert_eq!((cancelled.left_rows, cancelled.right_rows), (0, 0));
+        assert!(!cancelled.counts_only);
+
+        let cancelled_counts = explorer
+            .compare_table_rows(FIXTURE_DB, FIXTURE_DB, "no_pk", 100, &AtomicBool::new(true))
+            .await
+            .expect("cancellation short-circuits the counts-only path");
+        assert!(cancelled_counts.cancelled);
+        assert!(cancelled_counts.counts_only);
+        assert_eq!(
+            (cancelled_counts.left_rows, cancelled_counts.right_rows),
+            (0, 0)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires seeded live MySQL (MYSQL_TEST_*)"]
+    async fn live_row_compare_reports_added_missing_and_changed_across_databases() {
+        let explorer = live_explorer().await;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock is after epoch")
+            .as_nanos();
+        let temporary_db = format!("mydbms_it_cmp_{}_{}", std::process::id(), nanos);
+        assert!(temporary_db.len() <= 64);
+        run_ddl(
+            &explorer,
+            format!("CREATE DATABASE `{temporary_db}` CHARACTER SET utf8mb4"),
+        )
+        .await;
+        run_ddl(
+            &explorer,
+            format!(
+                "CREATE TABLE `{temporary_db}`.`created_ts` (id INT NOT NULL, label VARCHAR(50) NULL, timecreated DATETIME NULL, updated_at DATETIME NULL, PRIMARY KEY (id))"
+            ),
+        )
+        .await;
+        run_ddl(
+            &explorer,
+            format!(
+                "INSERT INTO `{temporary_db}`.`created_ts` (id, label, timecreated, updated_at) VALUES \
+                 (1, 'oldest', '2020-01-01 00:00:00', '2021-01-01 00:00:00'), \
+                 (2, 'CHANGED', '2022-06-15 12:30:00', '2023-01-01 00:00:00'), \
+                 (4, 'new', NULL, NULL)"
+            ),
+        )
+        .await;
+        let token = AtomicBool::new(false);
+        let comparison = explorer
+            .compare_table_rows(FIXTURE_DB, &temporary_db, "created_ts", 100, &token)
+            .await;
+        run_ddl(&explorer, format!("DROP DATABASE `{temporary_db}`")).await;
+        let comparison = comparison.expect("temporary database comparison is readable");
+        assert_eq!((comparison.left_rows, comparison.right_rows), (3, 3));
+        assert_eq!(
+            (comparison.added, comparison.missing, comparison.changed),
+            (1, 1, 1)
+        );
+        assert_eq!(comparison.samples.len(), 3);
+        assert!(comparison
+            .samples
+            .iter()
+            .any(|sample| sample.kind == RowDifferenceKind::Added && sample.key == "i:4"));
+        assert!(comparison
+            .samples
+            .iter()
+            .any(|sample| sample.kind == RowDifferenceKind::Missing && sample.key == "i:3"));
+        assert!(comparison
+            .samples
+            .iter()
+            .any(|sample| sample.kind == RowDifferenceKind::Changed && sample.key == "i:2"));
+        assert!(!comparison.key_fallback_used);
+        assert!(!comparison.counts_only);
+        assert!(!comparison.cancelled);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires seeded live MySQL (MYSQL_TEST_*)"]
+    async fn live_generated_count_sql_reads_the_real_row_count() {
+        let explorer = live_explorer().await;
+        let sql = compare_count_sql("created_ts").expect("valid table");
+        assert!(query_is_read_only(&sql));
+        let page = explorer
+            .execute_query(FIXTURE_DB, &QueryRequest { sql, row_limit: 1 })
+            .await
+            .expect("COUNT(*) is readable");
+        assert_eq!(count_from_cell(page.rows[0].first().expect("one cell")), 3);
+    }
 }

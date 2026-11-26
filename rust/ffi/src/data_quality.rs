@@ -717,4 +717,282 @@ mod tests {
             MysqlCancelOutcome::AlreadyFinished
         );
     }
+
+    #[test]
+    fn a_registered_run_without_a_captured_connection_id_cannot_be_cancelled() {
+        let (_directory, engine, profile_id) = engine_with_mysql_profile();
+        let run_token = 77;
+        let (_slot, _guard) = engine
+            .register_query_run_connection_id(&profile_id, run_token)
+            .expect("a new run always gets a private capture slot");
+
+        assert!(matches!(
+            engine.cancel_data_quality_query(&profile_id, run_token),
+            Err(ExplorerError::InvalidQuery)
+        ));
+    }
+
+    #[test]
+    fn cached_foreign_keys_returns_the_memoized_relations() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let version = engine.current_data_version().expect("store data version");
+        let relations = vec![ForeignKeyDescription {
+            column: "customer_id".to_owned(),
+            referenced_table: "customers".to_owned(),
+            referenced_column: "id".to_owned(),
+        }];
+        {
+            let mut memo = engine.schema_memo.lock().expect("memo lock");
+            memo.insert_foreign_keys(
+                &(
+                    "profile-a".to_owned(),
+                    "tenant_a".to_owned(),
+                    "events".to_owned(),
+                ),
+                Arc::new(relations.clone()),
+                version,
+            );
+        }
+
+        assert_eq!(
+            engine.cached_foreign_keys_for_table("profile-a", "tenant_a", "events"),
+            relations
+        );
+        assert!(engine
+            .cached_foreign_keys_for_table("profile-a", "tenant_a", "other")
+            .is_empty());
+    }
+
+    fn live_engine() -> (tempfile::TempDir, Arc<ExplorerEngine>, String, String) {
+        let env = |name: &str| {
+            std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set by the IT harness"))
+        };
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let database = env("MYSQL_TEST_DATABASE");
+        let profile = engine
+            .save_profile(ConnectionProfileInput {
+                id: "dq-live".to_owned(),
+                name: "IT data quality".to_owned(),
+                host: env("MYSQL_TEST_HOST"),
+                port: env("MYSQL_TEST_PORT").parse().expect("port parses"),
+                username: env("MYSQL_TEST_USERNAME"),
+                password: env("MYSQL_TEST_PASSWORD"),
+                replace_saved_password: true,
+                access_mode: ProfileAccessMode::ReadOnly,
+                tls_mode: ProfileTlsMode::Disabled,
+                default_database: Some(database.clone()),
+                folder: None,
+                engine: ProfileEngine::MySql,
+                d1_account_id: None,
+            })
+            .expect("live MySQL profile saves");
+        (directory, engine, profile.id, database)
+    }
+
+    fn live_columns(
+        engine: &ExplorerEngine,
+        profile_id: &str,
+        database: &str,
+        table: &str,
+    ) -> Vec<TableColumnRecord> {
+        engine
+            .describe_table(profile_id.to_owned(), database.to_owned(), table.to_owned())
+            .expect("live table columns are read from the fixture")
+    }
+
+    #[test]
+    #[ignore = "requires MYSQL_TEST_HOST and MYSQL_TEST_DATABASE"]
+    fn live_profile_computes_every_metric_over_the_registered_run_sample() {
+        let (_directory, engine, profile_id, database) = live_engine();
+        let columns = live_columns(&engine, &profile_id, &database, "no_pk");
+        let cancellation = DataQualityCancellation::new();
+
+        let profile = engine
+            .profile_column_data_quality(
+                &profile_id,
+                &database,
+                "no_pk",
+                "value",
+                &columns,
+                &[],
+                81,
+                &cancellation,
+            )
+            .expect("the live profile succeeds");
+
+        assert_eq!(profile.database, database);
+        assert_eq!(profile.table, "no_pk");
+        assert_eq!(profile.column, "value");
+        assert_eq!(profile.sampled_rows, 3);
+        assert!(profile.exact);
+        assert!(!profile.cancelled);
+        assert!(!profile.truncated);
+        assert!(profile.sample_sql.contains("LIMIT 100000"));
+
+        let metric = |kind: DataQualityMetricKind| {
+            profile
+                .metrics
+                .iter()
+                .find(|metric| metric.kind == kind)
+                .unwrap_or_else(|| panic!("missing metric {}", kind.id()))
+        };
+        assert_eq!(profile.metrics.len(), MAX_PROFILE_METRICS);
+        assert_eq!(metric(DataQualityMetricKind::NullPercent).value, "33.33%");
+        assert_eq!(metric(DataQualityMetricKind::DistinctCount).value, "2");
+        assert_eq!(metric(DataQualityMetricKind::Minimum).value, "1");
+        assert_eq!(metric(DataQualityMetricKind::Maximum).value, "3");
+        assert_eq!(metric(DataQualityMetricKind::Duplicates).value, "0");
+        assert_eq!(metric(DataQualityMetricKind::DuplicateKey).value, "0");
+        assert!(profile.metrics.iter().all(|metric| metric.available));
+        assert!(profile
+            .metrics
+            .iter()
+            .all(|metric| metric.sql.starts_with("SELECT ")));
+    }
+
+    #[test]
+    #[ignore = "requires MYSQL_TEST_HOST and MYSQL_TEST_DATABASE"]
+    fn live_cancelled_profile_reports_cancellation_without_metric_rows() {
+        let (_directory, engine, profile_id, database) = live_engine();
+        let columns = live_columns(&engine, &profile_id, &database, "no_pk");
+        let cancellation = DataQualityCancellation::new();
+        cancellation.cancel();
+
+        let profile = engine
+            .profile_column_data_quality(
+                &profile_id,
+                &database,
+                "no_pk",
+                "value",
+                &columns,
+                &[],
+                82,
+                &cancellation,
+            )
+            .expect("cancellation is a bounded result, not an error");
+
+        assert!(profile.cancelled);
+        assert!(profile.metrics.is_empty());
+        assert_eq!(profile.database, database);
+    }
+
+    #[test]
+    #[ignore = "requires MYSQL_TEST_HOST and MYSQL_TEST_DATABASE"]
+    fn live_orphan_counts_are_exact_over_the_registered_run_sample() {
+        let (_directory, engine, profile_id, database) = live_engine();
+        let columns = live_columns(&engine, &profile_id, &database, "no_pk");
+        let relations = vec![ForeignKeyDescription {
+            column: "value".to_owned(),
+            referenced_table: "no_pk".to_owned(),
+            referenced_column: "label".to_owned(),
+        }];
+        let cancellation = DataQualityCancellation::new();
+
+        let counts = engine
+            .profile_orphan_foreign_keys(
+                &profile_id,
+                &database,
+                "no_pk",
+                "value",
+                &columns,
+                &[],
+                &relations,
+                83,
+                &cancellation,
+            )
+            .expect("the live orphan query succeeds");
+
+        assert_eq!(counts.len(), 1);
+        assert_eq!(counts[0].column, "value");
+        assert_eq!(counts[0].referenced_table, "no_pk");
+        assert_eq!(counts[0].referenced_column, "label");
+        assert_eq!(counts[0].sampled_rows, 2);
+        assert_eq!(counts[0].orphans, 2);
+        assert!(counts[0].exact);
+        assert!(counts[0]
+            .sql
+            .contains(&format!("LEFT JOIN `{database}`.`no_pk` AS parent")));
+    }
+
+    #[test]
+    #[ignore = "requires MYSQL_TEST_HOST and MYSQL_TEST_DATABASE"]
+    fn live_cancelled_orphan_profile_skips_every_relation() {
+        let (_directory, engine, profile_id, database) = live_engine();
+        let columns = live_columns(&engine, &profile_id, &database, "no_pk");
+        let relations = vec![ForeignKeyDescription {
+            column: "value".to_owned(),
+            referenced_table: "no_pk".to_owned(),
+            referenced_column: "label".to_owned(),
+        }];
+        let cancellation = DataQualityCancellation::new();
+        cancellation.cancel();
+
+        let counts = engine
+            .profile_orphan_foreign_keys(
+                &profile_id,
+                &database,
+                "no_pk",
+                "value",
+                &columns,
+                &[],
+                &relations,
+                84,
+                &cancellation,
+            )
+            .expect("cancellation is a bounded result, not an error");
+
+        assert!(counts.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires MYSQL_TEST_HOST and MYSQL_TEST_DATABASE"]
+    fn live_profile_without_a_tracked_run_still_executes() {
+        let (_directory, engine, profile_id, database) = live_engine();
+        let columns = live_columns(&engine, &profile_id, &database, "no_pk");
+        let cancellation = DataQualityCancellation::new();
+        let (_slot, _guard) = engine
+            .register_query_run_connection_id(&profile_id, 85)
+            .expect("a run can be registered");
+        let _poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = engine
+                .query_run_connection_ids
+                .lock()
+                .expect("capture-slot map lock");
+            panic!("poison the capture-slot map for this engine");
+        }));
+
+        let profile = engine
+            .profile_column_data_quality(
+                &profile_id,
+                &database,
+                "no_pk",
+                "value",
+                &columns,
+                &[],
+                85,
+                &cancellation,
+            )
+            .expect("the untracked fallback still profiles from the live database");
+
+        assert_eq!(profile.database, database);
+        assert_eq!(profile.sampled_rows, 3);
+        assert_eq!(profile.metrics.len(), MAX_PROFILE_METRICS);
+        assert!(!profile.cancelled);
+    }
 }

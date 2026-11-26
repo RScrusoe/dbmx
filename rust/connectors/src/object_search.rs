@@ -293,4 +293,255 @@ mod tests {
         assert!(catalog.truncated);
         assert!(catalog.objects.is_empty());
     }
+
+    #[test]
+    fn bounded_fields_are_truncated_within_the_row_cap() {
+        let rows = [ObjectMetadataRow {
+            kind: Some("ROUTINE_KIND_TOO_LONG".into()),
+            schema: Some("s".repeat(MAX_OBJECT_NAME_CHARS + 72)),
+            name: Some("n".repeat(MAX_OBJECT_NAME_CHARS + 72)),
+            owner_table: Some("o".repeat(MAX_OBJECT_NAME_CHARS + 72)),
+        }];
+        let catalog = analyze_object_rows(&rows, &never());
+        assert_eq!(catalog.rows_examined, 1);
+        assert_eq!(catalog.objects.len(), 1);
+        assert!(!catalog.truncated);
+        let object = &catalog.objects[0];
+        assert_eq!(object.kind.chars().count(), MAX_KIND_CHARS);
+        assert!(object.kind.ends_with(TRUNCATION_MARKER));
+        assert_eq!(object.schema.chars().count(), MAX_OBJECT_NAME_CHARS);
+        assert!(object.schema.ends_with(TRUNCATION_MARKER));
+        assert_eq!(object.name.chars().count(), MAX_OBJECT_NAME_CHARS);
+        assert!(object.name.ends_with(TRUNCATION_MARKER));
+        let owner = object.owner_table.as_ref().expect("owner is retained");
+        assert_eq!(owner.chars().count(), MAX_OBJECT_NAME_CHARS);
+        assert!(owner.ends_with(TRUNCATION_MARKER));
+        assert_eq!(object.qualified_name.chars().count(), MAX_QUALIFIED_CHARS);
+        assert!(object.qualified_name.ends_with(TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn missing_blank_and_whitespace_fields_are_skipped() {
+        let rows = vec![
+            ObjectMetadataRow {
+                kind: None,
+                schema: Some("tenant".into()),
+                name: Some("n".into()),
+                ..ObjectMetadataRow::default()
+            },
+            ObjectMetadataRow {
+                kind: Some("TABLE".into()),
+                schema: None,
+                name: Some("n".into()),
+                ..ObjectMetadataRow::default()
+            },
+            ObjectMetadataRow {
+                kind: Some("TABLE".into()),
+                schema: Some("tenant".into()),
+                name: None,
+                ..ObjectMetadataRow::default()
+            },
+            row("   ", "n"),
+            ObjectMetadataRow {
+                kind: Some("TABLE".into()),
+                schema: Some("  ".into()),
+                name: Some("n".into()),
+                ..ObjectMetadataRow::default()
+            },
+            row("TABLE", "   "),
+        ];
+        let catalog = analyze_object_rows(&rows, &never());
+        assert_eq!(catalog.rows_examined, 6);
+        assert!(catalog.objects.is_empty());
+        assert!(!catalog.truncated);
+    }
+
+    #[test]
+    fn blank_trigger_owner_is_reported_as_absent() {
+        let rows = [ObjectMetadataRow {
+            kind: Some("TRIGGER".into()),
+            schema: Some("tenant".into()),
+            name: Some("trg_audit".into()),
+            owner_table: Some("   ".into()),
+        }];
+        let catalog = analyze_object_rows(&rows, &never());
+        assert_eq!(catalog.objects.len(), 1);
+        assert_eq!(catalog.objects[0].owner_table, None);
+        assert_eq!(catalog.objects[0].qualified_name, "`tenant`.`trg_audit`");
+    }
+
+    #[test]
+    fn catalog_preserves_input_order_for_stable_presentation() {
+        let rows = vec![
+            row("VIEW", "z_view"),
+            row("TABLE", "b_table"),
+            row("TABLE", "a_table"),
+        ];
+        let catalog = analyze_object_rows(&rows, &never());
+        let names = catalog
+            .objects
+            .iter()
+            .map(|object| object.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["z_view", "b_table", "a_table"]);
+        assert_eq!(catalog.rows_examined, 3);
+        assert!(!catalog.truncated);
+    }
+
+    #[test]
+    fn bounded_uses_character_counts_and_exact_limits() {
+        assert_eq!(bounded(None, 8), None);
+        assert_eq!(bounded(Some("abcdefgh"), 8).as_deref(), Some("abcdefgh"));
+        assert_eq!(bounded(Some("ééééé"), 5).as_deref(), Some("ééééé"));
+        let truncated = bounded(Some("abcdefghijklmnopqrstu"), 20).expect("value is present");
+        assert_eq!(truncated.chars().count(), 20);
+        assert!(truncated.ends_with(TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn maximum_length_identifier_is_accepted() {
+        assert!(validate_object_request(&"x".repeat(64)).is_ok());
+        assert!(validate_object_request(&"x".repeat(65)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use std::{env, sync::atomic::AtomicBool};
+
+    use my_dbms_domain::{AccessMode, ConnectionConfig, TlsMode};
+
+    use super::*;
+    use crate::MySqlExplorer;
+
+    const FIXTURE_DB: &str = "mydbms_it";
+    const EXTRA_DB: &str = "mydbms_it_extra";
+
+    fn env_or(name: &str, fallback: &str) -> String {
+        env::var(name).unwrap_or_else(|_| fallback.to_owned())
+    }
+
+    fn live_config() -> ConnectionConfig {
+        ConnectionConfig {
+            host: env_or("MYSQL_TEST_HOST", "127.0.0.1"),
+            port: env::var("MYSQL_TEST_PORT")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(13_306),
+            username: env_or("MYSQL_TEST_USERNAME", "root"),
+            password: env_or("MYSQL_TEST_PASSWORD", "mydbms-test"),
+            access_mode: AccessMode::ReadWrite,
+            tls_mode: TlsMode::Disabled,
+            connect_timeout_secs: None,
+            query_timeout_secs: None,
+        }
+    }
+
+    async fn live_explorer() -> MySqlExplorer {
+        MySqlExplorer::connect(&live_config())
+            .await
+            .expect("seeded MySQL should accept the connection")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires seeded live MySQL (MYSQL_TEST_*)"]
+    async fn live_catalog_is_sorted_and_contains_each_seeded_object_kind() {
+        let explorer = live_explorer().await;
+        let catalog = explorer
+            .object_catalog(FIXTURE_DB)
+            .await
+            .expect("seeded database catalog is readable");
+        assert!(catalog.rows_examined > 0);
+        assert!(!catalog.truncated);
+        assert!(!catalog.cancelled);
+        assert!(catalog
+            .objects
+            .iter()
+            .all(|object| object.schema == FIXTURE_DB));
+        assert!(catalog
+            .objects
+            .iter()
+            .any(|object| object.kind == "TABLE" && object.name == "types_kitchen"));
+        assert!(catalog
+            .objects
+            .iter()
+            .any(|object| object.kind == "VIEW" && object.name == "active_types"));
+        let mut expected = catalog.objects.clone();
+        expected.sort_by(|left, right| (&left.kind, &left.name).cmp(&(&right.kind, &right.name)));
+        assert_eq!(catalog.objects, expected, "SQL orders by kind then name");
+        assert!(catalog.objects.iter().all(|object| {
+            object.qualified_name == format!("`{}`.`{}`", object.schema, object.name)
+        }));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires seeded live MySQL (MYSQL_TEST_*)"]
+    async fn live_catalog_is_scoped_to_one_database() {
+        let explorer = live_explorer().await;
+        let extra = explorer
+            .object_catalog(EXTRA_DB)
+            .await
+            .expect("extra database catalog is readable");
+        assert!(extra
+            .objects
+            .iter()
+            .any(|object| object.kind == "TABLE" && object.name == "lonely"));
+        assert!(extra.objects.iter().all(|object| object.schema == EXTRA_DB));
+        assert!(!extra
+            .objects
+            .iter()
+            .any(|object| object.name == "types_kitchen"));
+        assert!(!extra.truncated);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires seeded live MySQL (MYSQL_TEST_*)"]
+    async fn live_non_cancellable_entry_point_matches_cancellable_read() {
+        let explorer = live_explorer().await;
+        let plain = explorer
+            .object_catalog(FIXTURE_DB)
+            .await
+            .expect("plain catalog read");
+        let cancellable = explorer
+            .object_catalog_with_cancel(FIXTURE_DB, &AtomicBool::new(false))
+            .await
+            .expect("cancellable catalog read");
+        assert_eq!(plain, cancellable);
+        assert!(!plain.objects.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires seeded live MySQL (MYSQL_TEST_*)"]
+    async fn live_cancellation_short_circuits_before_the_query() {
+        let explorer = live_explorer().await;
+        let token = AtomicBool::new(true);
+        let catalog = explorer
+            .object_catalog_with_cancel(FIXTURE_DB, &token)
+            .await
+            .expect("cancellation is a successful partial read");
+        assert!(catalog.cancelled);
+        assert!(catalog.truncated);
+        assert_eq!(catalog.rows_examined, 0);
+        assert!(catalog.objects.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires seeded live MySQL (MYSQL_TEST_*)"]
+    async fn live_invalid_identifiers_and_closed_pool_map_to_stable_errors() {
+        let explorer = live_explorer().await;
+        let overlong = "x".repeat(65);
+        for invalid in ["", "bad\0name", &overlong] {
+            assert_eq!(
+                explorer.object_catalog(invalid).await.unwrap_err(),
+                ConnectorError::InvalidIdentifier { kind: "database" }
+            );
+        }
+        explorer.pool_for_test().close().await;
+        assert_eq!(
+            explorer.object_catalog(FIXTURE_DB).await.unwrap_err(),
+            ConnectorError::ConnectionFailed {
+                operation: "read object name catalog"
+            }
+        );
+    }
 }

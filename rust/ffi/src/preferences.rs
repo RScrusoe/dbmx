@@ -474,4 +474,126 @@ mod tests {
             "a display label must not alter the profile record"
         );
     }
+
+    #[test]
+    fn invalid_preference_inputs_map_to_domain_errors() {
+        let (_dir, state) = engine();
+        let id = profile(&state, "valid");
+
+        assert!(matches!(
+            state.pinned_tables(String::new(), "tenant".into()),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            state.add_pinned_table(String::new(), "tenant".into(), "candidates".into()),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            state.remove_pinned_table(id.clone(), " tenant".into(), "candidates".into()),
+            Err(ExplorerError::InvalidProfile)
+        ));
+
+        assert!(matches!(
+            state.save_snippet("s1".into(), " ".into(), "SELECT 1;".into()),
+            Err(ExplorerError::InvalidQuery)
+        ));
+        assert!(matches!(
+            state.delete_snippet(String::new()),
+            Err(ExplorerError::InvalidQuery)
+        ));
+
+        assert!(matches!(
+            state.color_tag(String::new()),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            state.set_color_tag(id.clone(), "chartreuse".into()),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            state.remove_color_tag(String::new()),
+            Err(ExplorerError::InvalidProfile)
+        ));
+
+        assert!(matches!(
+            state.environment_label(String::new()),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            state.set_environment_label(id, "unset".into()),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            state.remove_environment_label(String::new()),
+            Err(ExplorerError::InvalidProfile)
+        ));
+    }
+
+    #[test]
+    fn poisoned_store_lock_maps_every_preference_method_to_persistence() {
+        let (_dir, state) = engine();
+        let id = profile(&state, "poisoned");
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.store.lock().expect("store lock before poisoning");
+            panic!("poison the preference store mutex");
+        }));
+        assert!(state.store.is_poisoned());
+
+        assert!(matches!(
+            state.pinned_tables(id.clone(), "tenant".into()),
+            Err(ExplorerError::Persistence)
+        ));
+        assert!(matches!(
+            state.add_pinned_table(id.clone(), "tenant".into(), "candidates".into()),
+            Err(ExplorerError::Persistence)
+        ));
+        assert!(matches!(
+            state.remove_pinned_table(id.clone(), "tenant".into(), "candidates".into()),
+            Err(ExplorerError::Persistence)
+        ));
+        assert!(matches!(
+            state.saved_snippets(),
+            Err(ExplorerError::Persistence)
+        ));
+        assert!(matches!(
+            state.save_snippet("s1".into(), "Q".into(), "SELECT 1;".into()),
+            Err(ExplorerError::Persistence)
+        ));
+        assert!(matches!(
+            state.delete_snippet("s1".into()),
+            Err(ExplorerError::Persistence)
+        ));
+        assert!(matches!(
+            state.color_tag(id.clone()),
+            Err(ExplorerError::Persistence)
+        ));
+        assert!(matches!(
+            state.set_color_tag(id.clone(), "red".into()),
+            Err(ExplorerError::Persistence)
+        ));
+        assert!(matches!(
+            state.remove_color_tag(id.clone()),
+            Err(ExplorerError::Persistence)
+        ));
+        assert!(matches!(
+            state.all_color_tags(),
+            Err(ExplorerError::Persistence)
+        ));
+        assert!(matches!(
+            state.environment_label(id.clone()),
+            Err(ExplorerError::Persistence)
+        ));
+        assert!(matches!(
+            state.set_environment_label(id.clone(), "dev".into()),
+            Err(ExplorerError::Persistence)
+        ));
+        assert!(matches!(
+            state.remove_environment_label(id.clone()),
+            Err(ExplorerError::Persistence)
+        ));
+        assert!(matches!(
+            state.all_environment_labels(),
+            Err(ExplorerError::Persistence)
+        ));
+    }
 }

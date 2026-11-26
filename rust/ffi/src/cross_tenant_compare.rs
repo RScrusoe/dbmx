@@ -152,7 +152,12 @@ impl ExplorerEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        ConnectionProfileInput, ExplorerEngine, ProfileAccessMode, ProfileEngine, ProfileTlsMode,
+    };
     use my_dbms_connectors::cross_tenant_compare::collect_bounded_pages;
+
+    const EXTRA_DATABASE: &str = "mydbms_it_extra";
 
     #[test]
     fn cancellation_is_shared_and_sticky() {
@@ -231,6 +236,35 @@ mod tests {
     }
 
     #[test]
+    fn fetched_pages_are_bounded_and_report_truncation() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::clone(&fetches);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("test runtime");
+
+        let collection = runtime
+            .block_on(collect_bounded_pages::<u32, _, _>(
+                MAX_COMPARE_PAGES,
+                3,
+                &cancelled,
+                |_page| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    async { Ok((vec![1_u32, 2], true)) }
+                },
+            ))
+            .expect("a non-cancelled page collection is a bounded result");
+
+        assert_eq!(collection.items, vec![1, 2, 1]);
+        assert!(collection.truncated);
+        assert!(!collection.cancelled);
+        assert_eq!(fetches.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
     fn d1_comparison_dispatch_maps_unsupported_and_unknown_profile_stably() {
         let (_directory, engine, profile_id) = d1_engine();
         let cancellation = CompareCancellation::new();
@@ -292,5 +326,153 @@ mod tests {
             }),
             ExplorerError::Explorer
         ));
+    }
+
+    fn live_engine() -> (tempfile::TempDir, Arc<ExplorerEngine>, String, String) {
+        let env = |name: &str| {
+            std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set by the IT harness"))
+        };
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let engine = ExplorerEngine::open(
+            directory
+                .path()
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("engine state should open");
+        let database = env("MYSQL_TEST_DATABASE");
+        let profile = engine
+            .save_profile(ConnectionProfileInput {
+                id: "compare-live".to_owned(),
+                name: "IT compare".to_owned(),
+                host: env("MYSQL_TEST_HOST"),
+                port: env("MYSQL_TEST_PORT").parse().expect("port parses"),
+                username: env("MYSQL_TEST_USERNAME"),
+                password: env("MYSQL_TEST_PASSWORD"),
+                replace_saved_password: true,
+                access_mode: ProfileAccessMode::ReadOnly,
+                tls_mode: ProfileTlsMode::Disabled,
+                default_database: Some(database.clone()),
+                folder: None,
+                engine: ProfileEngine::MySql,
+                d1_account_id: None,
+            })
+            .expect("live MySQL profile saves");
+        (directory, engine, profile.id, database)
+    }
+
+    #[test]
+    #[ignore = "requires MYSQL_TEST_HOST and MYSQL_TEST_DATABASE"]
+    fn live_structure_comparison_reports_each_databases_only_tables() {
+        let (_directory, engine, profile_id, database) = live_engine();
+
+        let structure = engine
+            .compare_structure(&profile_id, &database, EXTRA_DATABASE)
+            .expect("both live databases can be read");
+
+        assert!(structure.tables_left > structure.tables_right);
+        assert_eq!(structure.tables_right, 1);
+        assert_eq!(structure.tables_common, 0);
+        assert!(structure
+            .differences
+            .iter()
+            .any(
+                |difference| difference.kind == StructureDifferenceKind::TableOnlyInLeft
+                    && difference.table == "no_pk"
+            ));
+        assert!(structure
+            .differences
+            .iter()
+            .any(
+                |difference| difference.kind == StructureDifferenceKind::TableOnlyInRight
+                    && difference.table == "lonely"
+            ));
+        assert!(!structure.cancelled);
+    }
+
+    #[test]
+    #[ignore = "requires MYSQL_TEST_HOST and MYSQL_TEST_DATABASE"]
+    fn live_row_comparison_of_the_same_table_has_no_differences() {
+        let (_directory, engine, profile_id, database) = live_engine();
+        let cancellation = CompareCancellation::new();
+
+        let rows = engine
+            .compare_table_rows(
+                &profile_id,
+                &database,
+                &database,
+                "created_ts",
+                25,
+                &cancellation,
+            )
+            .expect("both sides of the same table can be read");
+
+        assert_eq!(rows.table, "created_ts");
+        assert_eq!(rows.left_rows, 3);
+        assert_eq!(rows.right_rows, 3);
+        assert_eq!((rows.added, rows.missing, rows.changed), (0, 0, 0));
+        assert!(!rows.key_fallback_used);
+        assert!(!rows.counts_only);
+        assert!(!rows.cancelled);
+    }
+
+    #[test]
+    #[ignore = "requires MYSQL_TEST_HOST and MYSQL_TEST_DATABASE"]
+    fn live_combined_comparison_without_a_table_skips_the_row_read() {
+        let (_directory, engine, profile_id, database) = live_engine();
+        let cancellation = CompareCancellation::new();
+
+        let comparison = engine
+            .compare_databases(&profile_id, &database, &database, None, 25, &cancellation)
+            .expect("combined structure comparison succeeds");
+
+        assert!(comparison.rows.is_none());
+        assert!(comparison.structure.differences.is_empty());
+        assert!(comparison.structure.tables_common >= 3);
+    }
+
+    #[test]
+    #[ignore = "requires MYSQL_TEST_HOST and MYSQL_TEST_DATABASE"]
+    fn live_combined_comparison_with_a_table_reports_bounded_rows() {
+        let (_directory, engine, profile_id, database) = live_engine();
+        let cancellation = CompareCancellation::new();
+
+        let comparison = engine
+            .compare_databases(
+                &profile_id,
+                &database,
+                &database,
+                Some("created_ts".to_owned()),
+                25,
+                &cancellation,
+            )
+            .expect("combined structure and row comparison succeeds");
+
+        let rows = comparison.rows.expect("the requested table comparison");
+        assert_eq!(rows.table, "created_ts");
+        assert_eq!((rows.left_rows, rows.right_rows), (3, 3));
+        assert_eq!((rows.added, rows.missing, rows.changed), (0, 0, 0));
+        assert!(comparison.structure.differences.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires MYSQL_TEST_HOST and MYSQL_TEST_DATABASE"]
+    fn live_combined_comparison_maps_a_failed_row_read_to_the_stable_error() {
+        let (_directory, engine, profile_id, database) = live_engine();
+        let cancellation = CompareCancellation::new();
+
+        let error = engine
+            .compare_databases(
+                &profile_id,
+                &database,
+                &database,
+                Some("no_such_table".to_owned()),
+                25,
+                &cancellation,
+            )
+            .expect_err("a missing table fails only after structure succeeds");
+
+        assert!(matches!(error, ExplorerError::Explorer), "{error:?}");
     }
 }
