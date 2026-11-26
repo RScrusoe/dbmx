@@ -22,7 +22,7 @@ use my_dbms_ffi::{
 use rune::{col, row, text, Color, Cx, El, ScrollSpec, Span, TextEdit, TextHighlight, TextStyle};
 #[allow(unused_imports)]
 use rune_kit::syntax::{self, Highlighter, SyntaxTheme};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -209,6 +209,25 @@ fn pretty_json(input: &str) -> Option<String> {
     }
     let value: serde_json::Value = serde_json::from_str(input).ok()?;
     serde_json::to_string_pretty(&value).ok()
+}
+
+/// The format toggle is offered only for values that genuinely parse as a JSON
+/// object or array; scalars and ordinary text have no alternate view.
+fn is_json_container(input: &str) -> bool {
+    if input.len() > 16 * 1024 * 1024 {
+        return false;
+    }
+    matches!(
+        serde_json::from_str::<serde_json::Value>(input),
+        Ok(serde_json::Value::Object(_) | serde_json::Value::Array(_))
+    )
+}
+
+/// The two views of one cell value: the exact stored text, or its formatted JSON.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CellValueMode {
+    Text,
+    Json,
 }
 
 fn compact_json(input: &str) -> String {
@@ -451,6 +470,9 @@ pub fn model_from_grid(
 pub struct CellEditorModel {
     pub editor: TextEdit,
     pub find: TextEdit,
+    /// Active view of the value. Only `Text` and `Json` exist.
+    pub display_mode: CellValueMode,
+    raw_text: String,
     pub is_null: bool,
     pub target: Option<CellTarget>,
     pub controller: Option<CellEditorController>,
@@ -577,7 +599,16 @@ impl CellEditorModel {
             CellValue::Null => None,
             CellValue::Text(value) => Some(value.clone()),
         };
-        let editor_text = pretty_json(&raw_editor_text).unwrap_or(raw_editor_text);
+        let display_mode = if is_json_container(&raw_editor_text) {
+            CellValueMode::Json
+        } else {
+            CellValueMode::Text
+        };
+        let editor_text = if display_mode == CellValueMode::Json {
+            pretty_json(&raw_editor_text).unwrap_or_else(|| raw_editor_text.clone())
+        } else {
+            raw_editor_text.clone()
+        };
         let controller = target
             .clone()
             .map(|target| CellEditorController::new(target, initial.clone(), truncated));
@@ -590,6 +621,8 @@ impl CellEditorModel {
             ),
             editor: TextEdit::new(editor_text),
             find: TextEdit::new(""),
+            display_mode,
+            raw_text: raw_editor_text,
             is_null: matches!(initial, CellValue::Null),
             target,
             controller,
@@ -601,7 +634,7 @@ impl CellEditorModel {
             message: if truncated {
                 "Complete value required before editing.".into()
             } else if read_only {
-                "Read-only inspection".into()
+                String::new()
             } else {
                 "Edit the value, then preview the SQL update.".into()
             },
@@ -643,6 +676,8 @@ impl CellEditorModel {
             saving: false,
             closed: false,
             message: "Loading cell value…".into(),
+            display_mode: CellValueMode::Text,
+            raw_text: String::new(),
             error: None,
             confirmation: None,
             loaded_value: None,
@@ -691,7 +726,7 @@ impl CellEditorModel {
         self.message = if truncated {
             "Complete value required before editing.".into()
         } else if self.read_only {
-            "Read-only inspection".into()
+            String::new()
         } else {
             "Edit the value, then preview the SQL update.".into()
         };
@@ -706,6 +741,47 @@ impl CellEditorModel {
 
     pub fn editable(&self) -> bool {
         !self.read_only && !self.truncated && self.target.is_some() && !self.loading && !self.saving
+    }
+
+    /// Only JSON objects and arrays have an alternate view; plain text never does.
+    pub fn has_format_toggle(&self) -> bool {
+        is_json_container(&self.raw_text)
+    }
+
+    /// Switch the view without changing the value. An untouched draft restores
+    /// the exact stored bytes; an edited draft keeps its edits but drops only
+    /// the formatting that the other view added.
+    pub fn set_display_mode(&mut self, mode: CellValueMode) {
+        if mode == self.display_mode || !self.has_format_toggle() {
+            return;
+        }
+        let untouched = self.editor.text
+            == pretty_json(&self.raw_text).unwrap_or_else(|| self.raw_text.clone());
+        let text = match mode {
+            CellValueMode::Text if untouched => self.raw_text.clone(),
+            CellValueMode::Text => compact_json(&self.editor.text),
+            CellValueMode::Json => {
+                pretty_json(&self.editor.text).unwrap_or_else(|| self.editor.text.clone())
+            }
+        };
+        self.editor.replace_text(text);
+        self.display_mode = mode;
+        self.update_match_count();
+    }
+
+    fn install_display_text(&mut self, raw: &str) {
+        self.raw_text = raw.to_owned();
+        self.display_mode = if is_json_container(raw) {
+            CellValueMode::Json
+        } else {
+            CellValueMode::Text
+        };
+        let text = if self.display_mode == CellValueMode::Json {
+            pretty_json(raw).unwrap_or_else(|| raw.to_owned())
+        } else {
+            raw.to_owned()
+        };
+        self.editor = TextEdit::new(text);
     }
 
     pub fn draft_changed(&mut self) {
@@ -829,23 +905,19 @@ pub fn read_completed<H: CellEditorHost>(host: &mut H, result: CellReadResult) {
     let Some(controller) = model.controller.as_mut() else {
         return;
     };
-    match controller.accept_read(result) {
-        Ok(()) => {
-            match controller.value() {
-                CellValue::Null => {
-                    model.is_null = true;
-                    model.editor = TextEdit::new("");
-                }
-                CellValue::Text(value) => {
-                    model.is_null = false;
-                    let text = pretty_json(value).unwrap_or_else(|| value.clone());
-                    model.editor = TextEdit::new(text);
-                }
-            }
-            let loaded = match controller.value() {
-                CellValue::Null => None,
-                CellValue::Text(value) => Some(value.clone()),
-            };
+    let accepted = match controller.accept_read(result) {
+        Ok(()) => Ok(match controller.value() {
+            CellValue::Null => None,
+            CellValue::Text(value) => Some(value.clone()),
+        }),
+        Err(CellEditorError::StaleRequest | CellEditorError::Cancelled) => return,
+        Err(error) => Err(error),
+    };
+    match accepted {
+        Ok(loaded) => {
+            let is_null = loaded.is_none();
+            model.is_null = is_null;
+            model.install_display_text(loaded.as_deref().unwrap_or(""));
             model.loaded_value = loaded;
             model.conflict = None;
             model.pending_auto_copy = if model.has_automatically_copied {
@@ -859,7 +931,6 @@ pub fn read_completed<H: CellEditorHost>(host: &mut H, result: CellReadResult) {
             model.update_match_count();
             model.message = "Complete value loaded".into();
         }
-        Err(CellEditorError::StaleRequest | CellEditorError::Cancelled) => {}
         Err(error) => {
             model.loading = false;
             set_error(model, error);
@@ -1039,11 +1110,10 @@ pub fn guarded_update_completed<H: CellEditorHost>(
 /// compares against the captured original.
 fn install_conflict_value(model: &mut CellEditorModel, value: &CellValue) {
     model.is_null = matches!(value, CellValue::Null);
-    let text = match value {
-        CellValue::Null => String::new(),
-        CellValue::Text(value) => pretty_json(value).unwrap_or_else(|| value.clone()),
-    };
-    model.editor = TextEdit::new(text);
+    match value {
+        CellValue::Null => model.install_display_text(""),
+        CellValue::Text(value) => model.install_display_text(value),
+    }
     model.loaded_value = match value {
         CellValue::Null => None,
         CellValue::Text(value) => Some(value.clone()),
@@ -1160,10 +1230,32 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
         })
         .build(kit);
 
+    let mode_segment = model.has_format_toggle().then(|| {
+        let selected = if model.display_mode == CellValueMode::Json {
+            1
+        } else {
+            0
+        };
+        SegmentedControl::new(&["Text", "JSON"], Some(selected))
+            .label("Value format")
+            .fit()
+            .on_pick(|host: &mut H, index: usize, _: &mut rune::Tx| {
+                host.cell_editor_mut().set_display_mode(if index == 0 {
+                    CellValueMode::Text
+                } else {
+                    CellValueMode::Json
+                });
+            })
+            .build(kit)
+            .key("cell-editor-mode-segmented")
+    });
+
     let mut toolbar = row()
+        .key("cell-editor-toolbar")
         .w_full()
+        .h(28.0)
         .center_y()
-        .gap(8.0)
+        .gap(6.0)
         .child(
             text(
                 model
@@ -1171,11 +1263,78 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                     .as_ref()
                     .map_or("Cell value", |target| target.target_column.as_str()),
             )
+            .key("cell-editor-title")
             .font(TextStyle::new(15.0, 620.0))
-            .color(t.text_base),
+            .color(t.text_base)
+            .max_w(110.0)
+            .shrink()
+            .truncate(),
+        );
+    if let Some(segment) = mode_segment {
+        toolbar = toolbar.child(segment);
+    }
+    toolbar = toolbar
+        .child(copy)
+        .child(
+            text("Find")
+                .key("cell-editor-find-label")
+                .font(TextStyle::new(12.0, 500.0))
+                .color(t.text_muted),
         )
-        .child(rune::spacer().grow(1.0));
-    toolbar = toolbar.child(copy);
+        .child(
+            row()
+                .key("cell-editor-find-field")
+                .grow(1.0)
+                .min_w(72.0)
+                .h(28.0)
+                .center_y()
+                .padding(5.0)
+                .radius(6.0)
+                .fill(t.layer_01)
+                .border(1.0, t.border_muted)
+                .child(
+                    rune::text_input(&model.find, TextStyle::new(12.0, 430.0))
+                        .key("cell-editor-find")
+                        .single_line()
+                        .grow(1.0)
+                        .shrink()
+                        .color(t.text_base)
+                        .placeholder("Find in this value", t.text_faint)
+                        .on_edit(|host: &mut H| &mut host.cell_editor_mut().find)
+                        .on_input_key(cell_editor_input_key::<H>)
+                        .on_input_change(|host: &mut H, _| {
+                            host.cell_editor_mut().update_match_count();
+                        }),
+                ),
+        )
+        .child(
+            text(match_count_label)
+                .key("cell-editor-find-match-count")
+                .font(TextStyle::new(12.0, 430.0).mono())
+                .color(t.text_muted)
+                .w(60.0)
+                .shrink(),
+        )
+        .child(
+            Button::new("Previous")
+                .control_size(ControlSize::Large)
+                .variant(ButtonVariant::Neutral)
+                .disabled(find_disabled)
+                .on_press_tx(|host: &mut H, tx: &mut rune::Tx| {
+                    navigate_match(host.cell_editor_mut(), false, tx);
+                })
+                .build(kit),
+        )
+        .child(
+            Button::new("Next")
+                .control_size(ControlSize::Large)
+                .variant(ButtonVariant::Neutral)
+                .disabled(find_disabled)
+                .on_press_tx(|host: &mut H, tx: &mut rune::Tx| {
+                    navigate_match(host.cell_editor_mut(), true, tx);
+                })
+                .build(kit),
+        );
     if model.loading {
         toolbar = toolbar.child(
             text("Loading complete value…")
@@ -1193,73 +1352,6 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
         .padding(14.0)
         .fill(t.bg_base)
         .child(toolbar)
-        .child(
-            row()
-                .key("cell-editor-find-row")
-                .w_full()
-                .h(28.0)
-                .center_y()
-                .gap(8.0)
-                .child(
-                    text("Find")
-                        .key("cell-editor-find-label")
-                        .font(TextStyle::new(12.0, 500.0))
-                        .color(t.text_muted),
-                )
-                .child(
-                    row()
-                        .key("cell-editor-find-field")
-                        .grow(1.0)
-                        .min_w(100.0)
-                        .h(28.0)
-                        .center_y()
-                        .padding(5.0)
-                        .radius(6.0)
-                        .fill(t.layer_01)
-                        .border(1.0, t.border_muted)
-                        .child(
-                            rune::text_input(&model.find, TextStyle::new(12.0, 430.0))
-                                .key("cell-editor-find")
-                                .single_line()
-                                .grow(1.0)
-                                .shrink()
-                                .color(t.text_base)
-                                .placeholder("Find in this value", t.text_faint)
-                                .on_edit(|host: &mut H| &mut host.cell_editor_mut().find)
-                                .on_input_key(cell_editor_input_key::<H>)
-                                .on_input_change(|host: &mut H, _| {
-                                    host.cell_editor_mut().update_match_count();
-                                }),
-                        ),
-                )
-                .child(
-                    text(match_count_label)
-                        .key("cell-editor-find-match-count")
-                        .font(TextStyle::new(12.0, 430.0).mono())
-                        .color(t.text_muted)
-                        .w(72.0),
-                )
-                .child(
-                    Button::new("Previous")
-                        .control_size(ControlSize::Large)
-                        .variant(ButtonVariant::Neutral)
-                        .disabled(find_disabled)
-                        .on_press_tx(|host: &mut H, tx: &mut rune::Tx| {
-                            navigate_match(host.cell_editor_mut(), false, tx);
-                        })
-                        .build(kit),
-                )
-                .child(
-                    Button::new("Next")
-                        .control_size(ControlSize::Large)
-                        .variant(ButtonVariant::Neutral)
-                        .disabled(find_disabled)
-                        .on_press_tx(|host: &mut H, tx: &mut rune::Tx| {
-                            navigate_match(host.cell_editor_mut(), true, tx);
-                        })
-                        .build(kit),
-                ),
-        )
         .child(
             col()
                 .key("cell-editor-input-frame")
@@ -1339,20 +1431,22 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
         );
     }
 
-    body = body
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(null_toggle)
-                .child(rune::spacer().grow(1.0))
-                .child(preview)
-                .child(confirm)
-                .child(cancel),
-        )
-        .child(
-            text(model.error.as_deref().unwrap_or(&model.message))
+    body = body.child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(null_toggle)
+            .child(rune::spacer().grow(1.0))
+            .child(preview)
+            .child(confirm)
+            .child(cancel),
+    );
+
+    let status = model.error.as_deref().unwrap_or(&model.message).to_owned();
+    if !status.is_empty() {
+        body = body.child(
+            text(status)
                 .key("cell-editor-status")
                 .font(TextStyle::new(12.0, 430.0))
                 .color(if model.error.is_some() {
@@ -1362,6 +1456,7 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                 })
                 .w_full(),
         );
+    }
 
     if let Some(confirmation) = &model.confirmation {
         if let Some(warning) = where_clause_warning(&confirmation.sql) {
@@ -1805,6 +1900,82 @@ mod tests {
         assert_eq!(compact_json(&pretty), r#"{"a":[1,true]}"#);
         assert_eq!(compact_json("ordinary  text"), "ordinary  text");
         assert_eq!(pretty_json("ordinary  text"), None);
+    }
+
+    #[test]
+    fn json_container_toggles_between_text_and_json_without_changing_the_value() {
+        let raw = r#"{"items":[{"name":"synthetic"}],"n":2}"#;
+        let mut model = CellEditorModel::new(None, CellValue::Text(raw.into()), false, true);
+        assert!(model.has_format_toggle());
+        assert_eq!(model.display_mode, CellValueMode::Json);
+        let pretty = model.editor.text.clone();
+        assert!(pretty.contains('\n'));
+
+        model.set_display_mode(CellValueMode::Text);
+        assert_eq!(model.display_mode, CellValueMode::Text);
+        assert_eq!(model.editor.text, compact_json(raw));
+        assert_eq!(model.raw_text, raw);
+
+        model.set_display_mode(CellValueMode::Json);
+        assert_eq!(model.editor.text, pretty);
+        assert_eq!(model.raw_text, raw);
+
+        let mut runtime = rune::Runtime::new(
+            Host { model },
+            editor_test_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("cell-editor-mode-segmented")));
+    }
+
+    #[test]
+    fn scalar_value_has_no_format_toggle() {
+        let model = CellEditorModel::new(
+            None,
+            CellValue::Text("3384364471276985052".into()),
+            false,
+            false,
+        );
+        assert!(!model.has_format_toggle());
+        assert_eq!(model.display_mode, CellValueMode::Text);
+    }
+
+    #[test]
+    fn read_only_modal_has_no_status_line_but_errors_are_still_visible() {
+        let model = CellEditorModel::new(None, CellValue::Text("value".into()), false, true);
+        assert!(model.message.is_empty());
+        let mut runtime = rune::Runtime::new(
+            Host { model },
+            editor_test_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        assert!(!runtime
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("cell-editor-status")));
+
+        let mut errored = CellEditorModel::new(None, CellValue::Text("value".into()), false, true);
+        errored.error = Some("Read failed".into());
+        let mut error_runtime = rune::Runtime::new(
+            Host { model: errored },
+            editor_test_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        error_runtime.frame(0.0);
+        let elements = error_runtime.elements();
+        let status = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("cell-editor-status"))
+            .expect("error status is still shown");
+        assert_eq!(status.text.as_deref(), Some("Read failed"));
     }
 
     #[test]
@@ -2389,7 +2560,7 @@ mod tests {
                     .find(|e| e.key.as_deref() == Some(key))
                     .unwrap()
             };
-            let row = keyed("cell-editor-find-row");
+            let row = keyed("cell-editor-toolbar");
             let label = keyed("cell-editor-find-label");
             let field = keyed("cell-editor-find-field");
             let input = keyed("cell-editor-find");
