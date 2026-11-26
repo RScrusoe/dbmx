@@ -1297,6 +1297,58 @@ mod tests {
     }
 
     #[test]
+    fn browse_scratchpad_capture_rejects_truncated_values_and_accepts_nulls() {
+        let mut state = fixture();
+        let target = menu_target(&state.grid, 0, 1);
+        perform(
+            &mut state,
+            &target,
+            Intent::AddToScratchpad,
+            cell_filter_actions::CanonicalCellValue::Truncated,
+            &mut Tx::default(),
+        );
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Load the complete cell value before capturing it.")
+        );
+
+        state.error = None;
+        perform(
+            &mut state,
+            &target,
+            Intent::AddToScratchpad,
+            cell_filter_actions::CanonicalCellValue::Null,
+            &mut Tx::default(),
+        );
+        assert!(state.error.is_none());
+        assert!(!state.scratchpad.is_empty());
+        assert_eq!(state.status, "Cell added to scratchpad");
+
+        state.error = None;
+        perform(
+            &mut state,
+            &target,
+            Intent::CopyValue,
+            cell_filter_actions::CanonicalCellValue::Truncated,
+            &mut Tx::default(),
+        );
+        assert!(state.error.is_none());
+
+        state.error = None;
+        perform(
+            &mut state,
+            &target,
+            Intent::Filter(FilterOperator::Equal),
+            cell_filter_actions::CanonicalCellValue::Null,
+            &mut Tx::default(),
+        );
+        assert_eq!(
+            state.error.as_deref(),
+            Some("This value cannot be used by that filter.")
+        );
+    }
+
+    #[test]
     fn related_row_jumps_report_missing_target_null_and_truncated_values() {
         let mut state = fixture();
         TEST_RELATED_TABLE.with(|cell| *cell.borrow_mut() = None);

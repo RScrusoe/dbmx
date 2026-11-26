@@ -498,6 +498,142 @@ mod tests {
         assert_eq!(args[1], "/Applications/Editor App.app");
         assert_eq!(args[2], "/tmp/a log.log");
     }
+    #[derive(Clone, Default)]
+    struct FailingFs {
+        create_dir: bool,
+        private_file: bool,
+        rename: bool,
+        list: bool,
+        removed: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    impl LogFileSystem for FailingFs {
+        fn create_dir(&self, _: &Path) -> io::Result<()> {
+            if self.create_dir {
+                Err(io::Error::other("directory failure"))
+            } else {
+                Ok(())
+            }
+        }
+        fn create_private_file(&self, _: &Path) -> io::Result<File> {
+            if self.private_file {
+                Err(io::Error::other("file failure"))
+            } else {
+                OpenOptions::new().write(true).open("/dev/null")
+            }
+        }
+        fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
+            if self.rename {
+                Err(io::Error::other("rename failure"))
+            } else {
+                Ok(())
+            }
+        }
+        fn remove(&self, path: &Path) -> io::Result<()> {
+            self.removed.lock().unwrap().push(path.to_owned());
+            Ok(())
+        }
+        fn list(&self, _: &Path) -> io::Result<Vec<PathBuf>> {
+            if self.list {
+                Err(io::Error::other("list failure"))
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        fn size(&self, _: &Path) -> io::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    #[derive(Clone)]
+    struct FailingProcess;
+    impl LogProcessRunner for FailingProcess {
+        fn run(&self, _: &Path, _: &[OsString], _: Option<&mut File>) -> io::Result<i32> {
+            Err(io::Error::other("process failure"))
+        }
+    }
+
+    #[test]
+    fn create_maps_every_filesystem_and_process_failure_to_redacted_io_errors() {
+        for files in [
+            FailingFs {
+                create_dir: true,
+                ..FailingFs::default()
+            },
+            FailingFs {
+                private_file: true,
+                ..FailingFs::default()
+            },
+        ] {
+            let snapshot = ApplicationLogSnapshot::new(
+                "/private/logs".into(),
+                files,
+                FailingProcess,
+            );
+            assert_eq!(snapshot.create(), Err(ApplicationLogError::Io));
+        }
+
+        let files = FailingFs::default();
+        let removed = files.removed.clone();
+        let snapshot = ApplicationLogSnapshot::new("/private/logs".into(), files.clone(), FailingProcess);
+        assert_eq!(snapshot.create(), Err(ApplicationLogError::Io));
+        assert_eq!(removed.lock().unwrap().len(), 1, "partial file must be cleaned");
+
+        let snapshot = ApplicationLogSnapshot::new(
+            "/private/logs".into(),
+            FailingFs {
+                rename: true,
+                ..FailingFs::default()
+            },
+            Proc(0, Arc::new(Mutex::new(Vec::new()))),
+        );
+        assert_eq!(snapshot.create(), Err(ApplicationLogError::Io));
+
+        let snapshot = ApplicationLogSnapshot::new(
+            "/private/logs".into(),
+            FailingFs {
+                list: true,
+                ..FailingFs::default()
+            },
+            Proc(0, Arc::new(Mutex::new(Vec::new()))),
+        );
+        assert!(
+            snapshot.create().is_ok(),
+            "a failed retention listing must not discard the freshly renamed snapshot"
+        );
+    }
+
+    #[test]
+    fn opening_and_revealing_report_a_failed_open_process() {
+        let (snapshot, _, _) = fixture(9);
+        assert_eq!(
+            snapshot.open(Path::new("/tmp/log.log"), None),
+            Err(ApplicationLogError::UnableToOpen)
+        );
+        assert_eq!(
+            ApplicationLogError::UnableToOpen.to_string(),
+            "The application log snapshot could not be opened."
+        );
+        assert_eq!(
+            ApplicationLogError::Io.to_string(),
+            "The application log snapshot could not be created."
+        );
+        assert_eq!(
+            ApplicationLogError::UnsupportedPlatform.to_string(),
+            "Application log snapshots are supported only on macOS."
+        );
+
+        let snapshot = ApplicationLogSnapshot::new(
+            "/private/logs".into(),
+            FailingFs {
+                create_dir: true,
+                ..FailingFs::default()
+            },
+            Proc(0, Arc::new(Mutex::new(Vec::new()))),
+        );
+        assert_eq!(snapshot.reveal_folder(), Err(ApplicationLogError::Io));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn default_chosen_app_and_reveal_use_open_process_boundary() {

@@ -19753,3 +19753,688 @@ mod palette_catalog_cache_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod frontend_coverage_tests {
+    use super::*;
+    use crate::profile_editor::ProfileEditorHost;
+    use rune::{Env, Runtime};
+    use std::cell::Cell;
+
+    fn escape(state: &mut State, focused: Option<&str>) -> bool {
+        route_escape(state, focused)
+    }
+
+    #[test]
+    fn escape_routes_every_app_owned_layer_in_priority_order() {
+        let mut state = State::default();
+        state.diagnostics.confirmation = Some(diagnostics_host::Confirmation::Clear);
+        assert!(!escape(&mut state, None), "a presented alert owns Escape");
+        state.diagnostics.confirmation = None;
+
+        state.overview.data_quality.open = true;
+        assert!(escape(&mut state, None));
+        assert!(!state.overview.data_quality.open);
+
+        state.compare_open = true;
+        assert!(escape(&mut state, None));
+        assert!(!state.compare_open);
+
+        fixture_profile_editor_scene(&mut state);
+        assert!(escape(&mut state, None));
+        assert!(state.profile_editor.is_none());
+
+        state.database_select_open = true;
+        state.database_chooser_highlight = Some("tenant".into());
+        assert!(escape(&mut state, None));
+        assert!(!state.database_select_open);
+        assert!(state.database_chooser_highlight.is_none());
+
+        state.palette_open = true;
+        assert!(escape(&mut state, None));
+        assert!(!state.palette_open);
+
+        state.query_inspector = Some(query::query_view::QueryInspectorModel {
+            row_index: 0,
+            row_identity: "row".into(),
+            table_key: "key".into(),
+            schema_generation: None,
+            fields: Vec::new(),
+        });
+        assert!(escape(&mut state, None));
+        assert!(state.query_inspector.is_none());
+
+        state.route = Route::Sql;
+        state.query_model.completion.visible = true;
+        assert!(escape(&mut state, None));
+        assert!(!state.query_model.completion.visible);
+
+        state.route = Route::Browse;
+        state.grid_find_visible = true;
+        state.grid_find_text.replace_text("needle".to_owned());
+        assert!(escape(&mut state, None));
+        assert!(!state.grid_find_visible);
+        assert!(state.grid_find_text.text.is_empty());
+
+        state.route = Route::Sql;
+        state.query_find_visible = true;
+        assert!(escape(&mut state, None));
+        assert!(!state.query_find_visible);
+
+        state.scratchpad_ui.clear_confirmation_open = true;
+        assert!(escape(&mut state, None));
+        assert!(!state.scratchpad_ui.clear_confirmation_open);
+
+        state.scratchpad_open = true;
+        assert!(escape(&mut state, None));
+        assert!(!state.scratchpad_open);
+
+        state.inspector = Some(crate::grid::inspector::InspectorRow {
+            row_index: 0,
+            row_identity: "row".into(),
+            cells: Vec::new(),
+        });
+        state.inspector_filter.replace_text("email".to_owned());
+        assert!(escape(&mut state, None));
+        assert!(state.inspector_filter.text.is_empty());
+        assert!(escape(&mut state, None));
+        assert!(state.inspector.is_none());
+
+        state.table_search.replace_text("user".to_owned());
+        state.table_sidebar_highlight = Some("users".into());
+        assert!(escape(&mut state, Some("table-search")));
+        assert!(state.table_search.text.is_empty());
+        assert!(state.table_sidebar_highlight.is_none());
+        state.table_sidebar_highlight = Some("users".into());
+        assert!(escape(&mut state, Some("table-sidebar-list")));
+        assert!(state.table_sidebar_highlight.is_none());
+        assert!(!escape(&mut state, None));
+    }
+
+    #[test]
+    fn escape_without_a_layer_does_nothing() {
+        let mut state = State::default();
+        assert!(!route_escape_with_focus(&mut state, &mut Tx::default()));
+    }
+
+    #[test]
+    fn profile_ids_are_unique_within_one_process() {
+        let mut state = State::default();
+        let first = state.new_profile_id();
+        let second = state.new_profile_id();
+        assert!(first.starts_with("rune-profile-"));
+        assert_ne!(first, second);
+        assert_eq!(state.profile_id_sequence, 2);
+    }
+
+    #[test]
+    fn profile_editor_cancel_and_missing_input_are_local_no_ops() {
+        let mut state = State::default();
+        fixture_profile_editor_scene(&mut state);
+        let before = state.profile_editor_session_id;
+        state.dispatch_profile_editor_action(
+            profile_editor::ProfileEditorAction::Cancel,
+            None,
+            1,
+            &mut Tx::default(),
+        );
+        assert!(state.profile_editor.is_none());
+        assert_ne!(state.profile_editor_session_id, before);
+
+        fixture_profile_editor_scene(&mut state);
+        let before = state.profile_editor_session_id;
+        state.dispatch_profile_editor_action(
+            profile_editor::ProfileEditorAction::Save,
+            None,
+            2,
+            &mut Tx::default(),
+        );
+        assert!(state.profile_editor.is_some());
+        assert_eq!(state.profile_editor_session_id, before);
+
+        let generation = state
+            .profile_editor
+            .as_mut()
+            .expect("fixture editor")
+            .begin(profile_editor::ProfileEditorAction::Save);
+        state.engine = None;
+        state.dispatch_profile_editor_action(
+            profile_editor::ProfileEditorAction::Save,
+            Some(my_dbms_ffi::ConnectionProfileInput {
+                id: "p".into(),
+                name: "n".into(),
+                host: "h".into(),
+                port: 3306,
+                username: "u".into(),
+                password: String::new(),
+                replace_saved_password: false,
+                access_mode: ProfileAccessMode::ReadOnly,
+                tls_mode: my_dbms_ffi::ProfileTlsMode::Disabled,
+                default_database: None,
+                folder: None,
+                engine: my_dbms_ffi::ProfileEngine::MySql,
+                d1_account_id: None,
+            }),
+            generation,
+            &mut Tx::default(),
+        );
+        assert!(state.profile_editor.as_ref().is_some_and(|editor| matches!(
+            &editor.status,
+            profile_editor::ProfileEditorStatus::Failed(message)
+                if message == "Engine unavailable"
+        )));
+    }
+
+    #[test]
+    fn profile_editor_completion_fences_stale_sessions_and_mutations() {
+        let saved = my_dbms_ffi::ConnectionProfileRecord {
+            id: "p".into(),
+            name: "Saved".into(),
+            host: "h".into(),
+            port: 3306,
+            username: "u".into(),
+            access_mode: ProfileAccessMode::ReadOnly,
+            tls_mode: my_dbms_ffi::ProfileTlsMode::Disabled,
+            default_database: None,
+            folder: None,
+            engine: my_dbms_ffi::ProfileEngine::MySql,
+            d1_account_id: None,
+        };
+        let mut state = State::default();
+        fixture_profile_editor_scene(&mut state);
+        let session = state.profile_editor_session_id;
+        let tested_generation = state
+            .profile_editor
+            .as_mut()
+            .expect("fixture editor")
+            .begin(profile_editor::ProfileEditorAction::Test);
+        complete_profile_editor_action(
+            &mut state,
+            session,
+            tested_generation,
+            profile_editor::ProfileEditorAction::Test,
+            None,
+            Ok(engine::ProfileEditorResult::Tested),
+        );
+        assert!(state.profile_editor.as_ref().is_some_and(|editor| matches!(
+            &editor.status,
+            profile_editor::ProfileEditorStatus::Succeeded(message)
+                if message == "Connection succeeded."
+        )));
+
+        complete_profile_editor_action(
+            &mut state,
+            session,
+            1,
+            profile_editor::ProfileEditorAction::Save,
+            Some(("p".into(), 1)),
+            Ok(engine::ProfileEditorResult::Saved(saved.clone())),
+        );
+        assert!(
+            !state.profiles.iter().any(|profile| profile.id == "p"),
+            "an unrecorded mutation cannot upsert"
+        );
+
+        let saved_generation = state
+            .profile_editor
+            .as_mut()
+            .expect("fixture editor")
+            .begin(profile_editor::ProfileEditorAction::Save);
+        let ticket = state.profile_mutations.enqueue("p");
+        let mutation_id = ticket.id();
+        ticket.run_result(|| Ok::<_, ()>(())).unwrap();
+        state.profile_editor_session_id = session.wrapping_add(1);
+        complete_profile_editor_action(
+            &mut state,
+            session,
+            saved_generation,
+            profile_editor::ProfileEditorAction::Save,
+            Some(("p".into(), mutation_id)),
+            Ok(engine::ProfileEditorResult::Saved(saved.clone())),
+        );
+        assert!(state.profiles.iter().any(|profile| profile.id == "p"));
+        assert!(
+            state.profile_editor.is_some(),
+            "a stale session keeps the editor"
+        );
+
+        let current_session = state.profile_editor_session_id;
+        let failed_generation = state
+            .profile_editor
+            .as_mut()
+            .expect("fixture editor")
+            .begin(profile_editor::ProfileEditorAction::Save);
+        complete_profile_editor_action(
+            &mut state,
+            current_session,
+            failed_generation,
+            profile_editor::ProfileEditorAction::Save,
+            None,
+            Err(engine::ProfileActionError {
+                kind: engine::ProfileActionErrorKind::ConnectionFailed,
+            }),
+        );
+        assert!(state.profile_editor.as_ref().is_some_and(|editor| matches!(
+            editor.status,
+            profile_editor::ProfileEditorStatus::Failed(_)
+        )));
+    }
+
+    #[test]
+    fn export_context_identity_detects_every_stale_transition() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        tabs_host::initialize(&mut state, None);
+        state.profile = Some("p".into());
+        state.database = Some("d".into());
+        state.table = Some("t".into());
+        let context = SelectedExportContext::capture(&state);
+        state.export_generation = 7;
+        assert!(export_completion_is_current(
+            &state,
+            7,
+            state.route,
+            &context
+        ));
+        assert!(!export_completion_is_current(
+            &state,
+            6,
+            state.route,
+            &context
+        ));
+        assert!(!export_completion_is_current(
+            &state,
+            7,
+            Route::Sql,
+            &context
+        ));
+        state.table = Some("other".into());
+        assert!(!export_completion_is_current(
+            &state,
+            7,
+            Route::Browse,
+            &context
+        ));
+    }
+
+    #[test]
+    fn export_and_current_view_sql_error_paths_are_secret_free() {
+        let mut state = State::default();
+        let mut tx = Tx::default();
+        fixture_grid_scene(&mut state);
+        state.route = Route::Sql;
+        copy_selected_export(
+            &mut state,
+            &mut tx,
+            grid::TypedExportFormat::InsertSql,
+            false,
+        );
+        assert_eq!(
+            state.selected_export_error.as_deref(),
+            Some("INSERT export is unavailable because query results have no source table")
+        );
+        save_selected_export(
+            &mut state,
+            &mut tx,
+            grid::TypedExportFormat::InsertSql,
+            false,
+        );
+        assert_eq!(
+            state.selected_export_error.as_deref(),
+            Some("INSERT export is unavailable because query results have no source table")
+        );
+        copy_current_view_sql(&mut state, &mut tx);
+
+        state.route = Route::Browse;
+        state.has_page = true;
+        state.selected_export_error = None;
+        copy_current_view_sql(&mut state, &mut tx);
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Current-view SQL is unavailable for this page.")
+        );
+        let mut other = State::default();
+        fixture_grid_scene(&mut other);
+        other.error = Some("Unrelated error".into());
+        set_selected_export_error(&mut other, "Export failed".into());
+        assert_eq!(
+            other.error.as_deref(),
+            Some("Unrelated error\nExport failed")
+        );
+    }
+
+    struct JsonHost {
+        rendered: Cell<usize>,
+    }
+
+    fn json_view(host: &JsonHost, cx: &mut Cx<JsonHost>) -> El {
+        let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+        let value = grid::inspector::json::JsonValue::Object(vec![
+            grid::inspector::json::JsonObjectMember {
+                key: "id".into(),
+                value: grid::inspector::json::JsonValue::Number("7".into()),
+            },
+            grid::inspector::json::JsonObjectMember {
+                key: "flags~1".into(),
+                value: grid::inspector::json::JsonValue::Array(vec![
+                    grid::inspector::json::JsonValue::Boolean(true),
+                    grid::inspector::json::JsonValue::Null,
+                    grid::inspector::json::JsonValue::String("hello".into()),
+                ]),
+            },
+        ]);
+        let mut rendered = host.rendered.get();
+        let el = inspector_json_node(&value, "root", "", 0, &mut rendered, &kit);
+        host.rendered.set(rendered);
+        el
+    }
+
+    #[test]
+    fn legacy_inspector_json_tree_renders_every_leaf_and_stays_bounded() {
+        let mut runtime = Runtime::new(
+            JsonHost {
+                rendered: Cell::new(0),
+            },
+            json_view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        assert_eq!(runtime.state.rendered.get(), 6);
+        let keys: Vec<String> = runtime
+            .elements()
+            .iter()
+            .filter_map(|element| element.key.clone())
+            .collect();
+        assert!(keys.iter().any(|key| key == "row-inspector-json-node-"));
+        assert!(keys
+            .iter()
+            .any(|key| key == "row-inspector-json-node-/flags~01/0"));
+
+        let mut budget = 0usize;
+        let kit = rune_kit::Kit::neutral(true);
+        let nested = grid::inspector::json::JsonValue::Array(
+            (0..2_000)
+                .map(|_| grid::inspector::json::JsonValue::Number("1".into()))
+                .collect(),
+        );
+        let _ = inspector_json_node(&nested, "root", "", 0, &mut budget, &kit);
+        assert_eq!(budget, 1_000, "the legacy renderer stops at its node cap");
+    }
+
+    #[test]
+    fn navigation_helpers_degrade_safely_without_an_engine_or_context() {
+        let mut state = State::default();
+        choose_profile(&mut state, "p".into());
+        assert_eq!(
+            state.database_catalog_error.as_deref(),
+            Some("Database catalog unavailable: engine is not ready.")
+        );
+        state.profile = Some("p".into());
+        choose_database(&mut state, "d".into());
+        assert_eq!(state.status, "Engine unavailable");
+        refresh_table_catalog(&mut state);
+        reload_database_catalog(&mut state);
+        choose_table(&mut state, "events".into(), false);
+        assert_eq!(state.table.as_deref(), Some("events"));
+        persist_database_sort(&mut state, None);
+        schedule_local_sort(&mut state, "email", SortDir::Ascending);
+        schedule_query_local_sort(&mut state, "email", SortDir::Descending);
+        let load = browse::SortPreferenceLoad {
+            profile: "p".into(),
+            database: "d".into(),
+            table: "events".into(),
+            tab_id: "tab".into(),
+            generation: 1,
+            refresh: false,
+        };
+        assert!(!sort_preference_load_current(&state, &load));
+    }
+
+    #[test]
+    fn host_dispatch_paths_without_an_engine_set_redacted_messages() {
+        use query::query_completion::CompletionHost;
+        use query::query_view::QueryConsoleHost;
+        use settings_view::SettingsHost;
+        let mut state = State::default();
+        state.engine = None;
+        state.dispatch_query(query::QueryExecutionRequest {
+            generation: 1,
+            profile_id: "p".into(),
+            database: "d".into(),
+            statements: vec!["SELECT 1".into()],
+            row_limit: 25,
+            token: query::QueryExecutionToken::new(),
+            continuation: None,
+        });
+        state.dispatch_explain(query::ExplainExecutionRequest {
+            generation: 1,
+            profile_id: "p".into(),
+            database: "d".into(),
+            sql: "SELECT 1".into(),
+            analyze: false,
+            token: query::QueryExecutionToken::new(),
+        });
+        state.dispatch_stop_server_query("p".into(), 1);
+        state.dispatch_completion(query::QueryCompletionRequest {
+            generation: 1,
+            profile_id: "p".into(),
+            database: "d".into(),
+            tab_id: "tab".into(),
+            sql: "SELECT".into(),
+            caret_utf8: 6,
+            anchor_utf8: 6,
+            active_table: None,
+            manual: true,
+        });
+        assert_eq!(state.query_model.message, COMPLETION_UNAVAILABLE);
+        state.dispatch_settings(settings_view::SettingsAction::Load { generation: 1 });
+        assert!(state.settings.load_failed);
+    }
+
+    fn selected_export_state() -> State {
+        ACTIVE_HANDLE.with(|handle| *handle.lock().unwrap() = None);
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        tabs_host::initialize(&mut state, None);
+        let id = state
+            .grid
+            .row_identity_at(0)
+            .expect("fixture row")
+            .to_owned();
+        state.grid.table_state_mut().select(id);
+        state
+    }
+
+    #[test]
+    fn selected_copy_uses_the_synchronous_fallback_and_exact_utf8_bytes() {
+        let mut runtime = Runtime::new(
+            selected_export_state(),
+            view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        runtime.update(|state, tx| {
+            copy_selected_export(state, tx, grid::TypedExportFormat::Csv, true)
+        });
+        runtime.frame(0.0);
+        let copied = clipboard.text().unwrap_or_default();
+        assert!(
+            copied.starts_with("1001,"),
+            "unexpected CSV: {:?}",
+            &*copied
+        );
+        assert_eq!(runtime.state.status, "Selected rows copied");
+        assert!(!runtime.state.export_open);
+        assert!(runtime.state.selected_export_error.is_none());
+    }
+
+    #[test]
+    fn selected_save_dialog_covers_success_cancel_and_write_failure() {
+        let dir =
+            std::env::temp_dir().join(format!("mydbms-selected-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut runtime = Runtime::new(
+            selected_export_state(),
+            view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        runtime.update(|state, tx| {
+            save_selected_export(state, tx, grid::TypedExportFormat::Csv, true)
+        });
+        runtime.frame(0.0);
+        let (kind, options) = runtime
+            .file_dialog()
+            .expect("the synchronous fallback opens a Save dialog");
+        assert_eq!(kind, rune::FileDialogKind::Save);
+        assert_eq!(options.file_name.as_deref(), Some("fixture_events.csv"));
+
+        runtime.resolve_file_dialog(None).unwrap();
+        runtime.frame(0.0);
+        assert!(runtime.state.selected_export_error.is_none());
+
+        let destination = dir.join("rows.csv");
+        runtime.update(|state, tx| {
+            save_selected_export(state, tx, grid::TypedExportFormat::Csv, true)
+        });
+        runtime.frame(0.0);
+        runtime
+            .resolve_file_dialog(Some(destination.clone()))
+            .unwrap();
+        runtime.frame(0.0);
+        assert_eq!(runtime.state.status, "Selected rows exported");
+        let written = std::fs::read_to_string(&destination).unwrap();
+        assert!(written.starts_with("1001,"), "unexpected file: {written:?}");
+
+        runtime.update(|state, tx| {
+            save_selected_export(state, tx, grid::TypedExportFormat::Csv, true)
+        });
+        runtime.frame(0.0);
+        runtime.resolve_file_dialog(Some(dir.clone())).unwrap();
+        runtime.frame(0.0);
+        assert_eq!(
+            runtime.state.selected_export_error.as_deref(),
+            Some(EXPORT_WRITE_FAILURE_MESSAGE)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_built_in_debug_scene_builds_without_a_live_connection() {
+        for (name, apply) in APP_SCENES {
+            let mut state = State::default();
+            apply(&mut state);
+            assert!(
+                !state.profiles.is_empty()
+                    || !state.tables.is_empty()
+                    || state.route != Route::Browse,
+                "scene {name} did not install any fixture state"
+            );
+        }
+    }
+
+    #[test]
+    fn global_shortcuts_route_tabs_layers_and_find_without_a_runtime() {
+        use rune::{Key, KeyEvent, Mods};
+        fn key(key: Key, mods: Mods) -> KeyEvent {
+            KeyEvent { key, mods }
+        }
+        fn cmd(ch: char) -> KeyEvent {
+            key(
+                Key::Command(ch),
+                Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            )
+        }
+
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        tabs_host::initialize(&mut state, None);
+        let mut tx = Tx::default();
+
+        assert!(copy_shortcut(&mut state, &cmd('k'), &mut tx));
+        assert!(state.palette_open);
+        state.palette_open = false;
+
+        assert!(copy_shortcut(
+            &mut state,
+            &key(
+                Key::Command('d'),
+                Mods {
+                    cmd: true,
+                    shift: true,
+                    ..Mods::default()
+                }
+            ),
+            &mut tx
+        ));
+        assert_eq!(state.route, Route::Diagnostics);
+        state.route = Route::Browse;
+
+        assert!(copy_shortcut(&mut state, &cmd('t'), &mut tx));
+        assert!(copy_shortcut(&mut state, &cmd('d'), &mut tx));
+        assert!(copy_shortcut(&mut state, &cmd('w'), &mut tx));
+
+        assert!(copy_shortcut(&mut state, &cmd('f'), &mut tx));
+        assert!(state.grid_find_visible);
+        state.grid_find_visible = false;
+        state.grid_find_text.focused = false;
+
+        assert!(copy_shortcut(
+            &mut state,
+            &key(
+                Key::Tab,
+                Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                }
+            ),
+            &mut tx
+        ));
+        assert!(copy_shortcut(
+            &mut state,
+            &key(
+                Key::Command('y'),
+                Mods {
+                    cmd: true,
+                    shift: true,
+                    ..Mods::default()
+                }
+            ),
+            &mut tx
+        ));
+        assert!(state.scratchpad_open);
+        state.scratchpad_open = false;
+
+        assert!(copy_shortcut(&mut state, &cmd('1'), &mut tx));
+        assert!(!copy_shortcut(
+            &mut state,
+            &key(Key::Escape, Mods::default()),
+            &mut tx
+        ));
+    }
+
+    #[test]
+    fn shell_poll_rebuilds_caches_and_arms_timing_without_external_services() {
+        let mut state = connections::fixture_state();
+        fixture_grid_scene(&mut state);
+        tabs_host::initialize(&mut state, None);
+        state.loading = true;
+        state.table_load_started_at = Some(std::time::Duration::from_secs(10));
+        state.has_page = true;
+        state.page_loaded_at = Some(std::time::Duration::from_secs(10));
+        let mut tx = Tx::default();
+        let _ = shell_poll(&mut state, 1_000.0, &mut tx);
+        assert_eq!(state.recent_table_profile_ids.len(), state.profiles.len());
+        state.profiles.clear();
+        let _ = shell_poll(&mut state, 2_000.0, &mut tx);
+        assert!(state.recent_table_profile_ids.is_empty());
+    }
+}

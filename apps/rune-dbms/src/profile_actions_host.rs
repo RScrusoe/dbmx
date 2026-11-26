@@ -190,6 +190,7 @@ mod tests {
     use rune::{Env, Runtime};
     use std::collections::HashSet;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     struct MutationStore {
         profiles: Mutex<HashSet<String>>,
@@ -915,6 +916,364 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mutation_tickets_serialize_work_and_only_success_records_a_latest_id() {
+        let coordinator = Arc::new(ProfileMutationCoordinator::default());
+        let first = coordinator.enqueue("p");
+        let second = coordinator.enqueue("p");
+        let third = coordinator.enqueue("other");
+        assert!(first.id() < second.id());
+        assert_eq!(coordinator.latest_successful("p"), None);
+
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let first_seen = ran.clone();
+        let first_id = first.id();
+        let first_thread = std::thread::spawn(move || {
+            first
+                .run_result(|| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    first_seen.lock().unwrap().push(1);
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+        });
+        let second_seen = ran.clone();
+        second
+            .run_result(|| {
+                second_seen.lock().unwrap().push(2);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        first_thread.join().unwrap();
+        assert_eq!(*ran.lock().unwrap(), vec![1, 2], "FIFO order is preserved");
+        let latest = coordinator
+            .latest_successful("p")
+            .expect("a successful ticket is recorded");
+        assert!(latest >= first_id);
+
+        let failed = coordinator.enqueue("p");
+        assert!(failed.run_result(|| Err::<(), _>("nope")).is_err());
+        assert_eq!(coordinator.latest_successful("p"), Some(latest));
+
+        let queued = coordinator.enqueue("p");
+        let later = coordinator.enqueue("p");
+        drop(later);
+        assert!(queued.run_result(|| Ok::<_, ()>(())).is_ok());
+        assert_eq!(coordinator.latest_successful("other"), None);
+        drop(third);
+    }
+
+    #[test]
+    fn upsert_only_applies_the_latest_successful_mutation() {
+        let mut state = connections::fixture_state();
+        let ticket = state.profile_mutations.enqueue("fixture-profile-02");
+        let mutation_id = ticket.id();
+        let saved = state
+            .profiles
+            .iter()
+            .find(|profile| profile.id == "fixture-profile-02")
+            .cloned()
+            .unwrap();
+        upsert_imported_profile(&mut state, mutation_id, saved.clone());
+        assert!(
+            state
+                .profile_mutations
+                .latest_successful("fixture-profile-02")
+                .is_none(),
+            "an unrun ticket must not authorize an upsert"
+        );
+        ticket.run_result(|| Ok::<_, ()>(())).unwrap();
+        let mut renamed = saved.clone();
+        renamed.name = "Renamed via import".into();
+        upsert_imported_profile(&mut state, mutation_id, renamed);
+        assert!(state
+            .profiles
+            .iter()
+            .any(|profile| profile.name == "Renamed via import"));
+        upsert_imported_profile(&mut state, mutation_id + 1, saved);
+        assert!(state
+            .profiles
+            .iter()
+            .any(|profile| profile.name == "Renamed via import"));
+    }
+
+    #[test]
+    fn ffi_delete_and_reconnect_adapters_redact_engine_errors() {
+        let directory =
+            std::env::temp_dir().join(format!("mydbms-profile-actions-ffi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let engine = ExplorerEngine::open(
+            directory
+                .join("state.sqlite")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("an isolated private state database opens");
+        let delete = FfiDeleteProfileApi::new(engine.clone());
+        assert!(!delete.delete_profile("not-a-profile".into()).unwrap());
+        assert_eq!(
+            delete.delete_profile(String::new()).unwrap_err(),
+            "The operation could not be completed."
+        );
+        let reconnect = FfiReconnectApi::new(engine);
+        assert_eq!(
+            reconnect.reconnect(String::new()).unwrap_err(),
+            "The operation could not be completed."
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[derive(Default)]
+    struct StatusHost {
+        status: Status,
+    }
+
+    fn status_view_fn(host: &StatusHost, cx: &mut rune::Cx<StatusHost>) -> rune::El {
+        let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+        status_view(
+            &State {
+                profile_action_status: host.status.clone(),
+                ..State::default()
+            },
+            &kit,
+        )
+        .unwrap_or_else(rune::el)
+    }
+
+    #[test]
+    fn status_view_maps_every_status_to_a_stable_key() {
+        for (status, key, text) in [
+            (Status::Idle, None, None),
+            (
+                Status::Working("Deleting…".into()),
+                Some("profile-action-status-working"),
+                Some("Deleting…"),
+            ),
+            (
+                Status::Succeeded("Deleted.".into()),
+                Some("profile-action-status-success"),
+                Some("Deleted."),
+            ),
+            (
+                Status::Failed("Nope".into()),
+                Some("profile-action-status-error"),
+                Some("Nope"),
+            ),
+        ] {
+            let mut runtime = Runtime::new(
+                StatusHost { status },
+                status_view_fn,
+                (900.0, 620.0),
+                Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+            assert_eq!(
+                elements.first().and_then(|element| element.key.as_deref()),
+                key,
+                "stable key for mounted status"
+            );
+            assert_eq!(
+                elements.first().and_then(|element| element.text.as_deref()),
+                text
+            );
+        }
+    }
+
+    #[test]
+    fn palette_helpers_ignore_unrelated_destinations_and_layers() {
+        let database = command_palette::Database {
+            profile_id: "p".into(),
+            name: "db".into(),
+        };
+        let table = command_palette::Table {
+            database: database.clone(),
+            name: "t".into(),
+        };
+        for layer in [
+            command_palette::Layer::Default,
+            command_palette::Layer::Connections,
+            command_palette::Layer::RecentTables,
+            command_palette::Layer::Databases,
+            command_palette::Layer::Actions,
+            command_palette::Layer::Objects,
+            command_palette::Layer::BrowseDatabases {
+                profile_id: "other".into(),
+            },
+            command_palette::Layer::BrowseTables {
+                database: command_palette::Database {
+                    profile_id: "other".into(),
+                    name: "db".into(),
+                },
+            },
+        ] {
+            assert!(!palette_layer_uses_profile(&layer, "p"));
+        }
+        assert!(palette_layer_uses_profile(
+            &command_palette::Layer::BrowseDatabases {
+                profile_id: "p".into()
+            },
+            "p"
+        ));
+        assert!(palette_layer_uses_profile(
+            &command_palette::Layer::BrowseTables {
+                database: database.clone()
+            },
+            "p"
+        ));
+        assert!(palette_layer_uses_profile(
+            &command_palette::Layer::Tables {
+                database: database.clone()
+            },
+            "p"
+        ));
+
+        for destination in [
+            command_palette::Destination::Connection(command_palette::Profile {
+                id: "other".into(),
+                name: "n".into(),
+                host: "h".into(),
+                port: 3306,
+                access_mode: "Read only".into(),
+            }),
+            command_palette::Destination::Database(command_palette::Database {
+                profile_id: "other".into(),
+                name: "db".into(),
+            }),
+            command_palette::Destination::Table(command_palette::Table {
+                database: command_palette::Database {
+                    profile_id: "other".into(),
+                    name: "db".into(),
+                },
+                name: "t".into(),
+            }),
+            command_palette::Destination::RecentDestination {
+                table: command_palette::Table {
+                    database: command_palette::Database {
+                        profile_id: "other".into(),
+                        name: "db".into(),
+                    },
+                    name: "t".into(),
+                },
+                context_id: "c".into(),
+            },
+            command_palette::Destination::LoadDatabaseCatalog {
+                profile_id: "other".into(),
+            },
+            command_palette::Destination::LoadTableCatalog(command_palette::Database {
+                profile_id: "other".into(),
+                name: "db".into(),
+            }),
+            command_palette::Destination::SavedSnippet {
+                id: "s".into(),
+                name: "s".into(),
+                sql: "SELECT 1".into(),
+            },
+            command_palette::Destination::Tab {
+                context_id: "c".into(),
+                title: "t".into(),
+            },
+            command_palette::Destination::Action(command_palette::Action::NewTab),
+        ] {
+            assert!(
+                !destination_uses_profile(&destination, "p"),
+                "unrelated destination must stay: {destination:?}"
+            );
+        }
+        assert!(destination_uses_profile(
+            &command_palette::Destination::Database(database.clone()),
+            "p"
+        ));
+        assert!(destination_uses_profile(
+            &command_palette::Destination::Table(table.clone()),
+            "p"
+        ));
+        assert!(destination_uses_profile(
+            &command_palette::Destination::RecentDestination {
+                table,
+                context_id: "c".into()
+            },
+            "p"
+        ));
+        assert!(destination_uses_profile(
+            &command_palette::Destination::LoadDatabaseCatalog {
+                profile_id: "p".into()
+            },
+            "p"
+        ));
+        assert!(destination_uses_profile(
+            &command_palette::Destination::LoadTableCatalog(database),
+            "p"
+        ));
+    }
+
+    #[test]
+    fn reconnect_and_delete_without_an_engine_fail_without_mutating_profiles() {
+        let mut state = connections::fixture_state();
+        state.engine = None;
+        let before = state.profiles.len();
+        request_reconnect(&mut state, "fixture-profile-02", &mut Tx::default());
+        assert_eq!(state.profiles.len(), before);
+        assert!(matches!(state.profile_action_status, Status::Failed(_)));
+        request_delete(&mut state, "fixture-profile-02", &mut Tx::default());
+        assert_eq!(state.profiles.len(), before);
+        assert!(matches!(state.profile_action_status, Status::Failed(_)));
+        assert!(begin_reconnect(&mut state, "missing").is_none());
+        assert!(begin_delete(&mut state, "missing").is_none());
+    }
+
+    #[test]
+    fn completion_is_fenced_by_generation_revision_and_later_success() {
+        let mut state = connections::fixture_state();
+        let reconnect = begin_reconnect(&mut state, "fixture-profile-02").unwrap();
+        let stale = ReconnectToken {
+            display_generation: reconnect.display_generation.wrapping_sub(1),
+            ..reconnect.clone()
+        };
+        complete_reconnect(&mut state, stale, Ok(()));
+        assert!(matches!(state.profile_action_status, Status::Working(_)));
+        complete_reconnect(&mut state, reconnect.clone(), Err("offline".into()));
+        assert_eq!(
+            state.profile_action_status,
+            Status::Failed("offline".into())
+        );
+        complete_reconnect(&mut state, reconnect, Ok(()));
+        assert_eq!(
+            state.profile_action_status,
+            Status::Succeeded("Reconnected Demo cluster 02.".into())
+        );
+
+        let mut state = connections::fixture_state();
+        let before = state.profiles.len();
+        let token = begin_delete(&mut state, "fixture-profile-02").unwrap();
+        let stale_revision = DeleteToken {
+            profile_revision: token.profile_revision.wrapping_add(1),
+            ..token.clone()
+        };
+        complete_delete(&mut state, stale_revision, Ok(true));
+        assert_eq!(
+            state.profiles.len(),
+            before,
+            "a stale revision cannot delete"
+        );
+        let stale_generation = DeleteToken {
+            operation_generation: token.operation_generation.wrapping_sub(1),
+            ..token.clone()
+        };
+        complete_delete(&mut state, stale_generation, Ok(true));
+        assert_eq!(
+            state.profiles.len(),
+            before,
+            "a stale generation cannot delete"
+        );
+        complete_delete(&mut state, token, Ok(true));
+        assert!(!state
+            .profiles
+            .iter()
+            .any(|profile| profile.id == "fixture-profile-02"));
     }
 }
 

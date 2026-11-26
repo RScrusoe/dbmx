@@ -2683,6 +2683,119 @@ mod tests {
     }
 
     #[test]
+    fn palette_catalog_loaders_dispatch_through_an_installed_worker_handle() {
+        use my_dbms_ffi::ExplorerEngine;
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn sink_view(_: &State, _: &mut rune::Cx<State>) -> rune::El {
+            rune::text("palette worker sink")
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "mydbms-rune-palette-worker-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let engine = ExplorerEngine::open(dir.join("state.sqlite").to_string_lossy().into_owned())
+            .expect("local application state opens");
+        let sink = rune::App::new(rune::AppSpec::new(
+            "palette worker sink",
+            (100.0, 100.0),
+            State::default,
+            sink_view,
+        ));
+        let previous = ACTIVE_HANDLE.with(|h| h.lock().unwrap().clone());
+        ACTIVE_HANDLE.with(|h| *h.lock().unwrap() = Some(sink.handle()));
+
+        let mut state = State::default();
+        crate::tabs_host::initialize(&mut state, None);
+        state.engine = Some(engine);
+        state.profile = Some("missing-profile".into());
+        state.database = Some("missing-database".into());
+        state.palette_open = true;
+
+        load_database_catalog(&mut state, "missing-profile".into(), true);
+        assert!(state.palette_loading);
+
+        let database = Database {
+            profile_id: "missing-profile".into(),
+            name: "missing-database".into(),
+        };
+        state.palette_layer = Layer::BrowseTables {
+            database: database.clone(),
+        };
+        state.palette_loading = false;
+        load_table_catalog(&mut state, database, true);
+        assert!(state.palette_loading);
+
+        state.palette_layer = Layer::Objects;
+        state.palette_loading = false;
+        load_object_catalog(&mut state, true);
+        assert!(state.palette_loading);
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        ACTIVE_HANDLE.with(|h| *h.lock().unwrap() = previous);
+        drop(sink);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn palette_actions_and_refresh_dispatch_with_a_complete_context() {
+        let mut state = State::default();
+        crate::tabs_host::initialize(&mut state, None);
+        state.palette_open = true;
+        state.profile = Some("palette-profile".into());
+        state.database = Some("palette_database".into());
+        state.table = Some("palette_table".into());
+        state.has_page = true;
+        state.databases = vec!["palette_database".into()];
+
+        for action in [
+            Action::RefreshPage,
+            Action::ReloadTables,
+            Action::RefreshDatabaseCatalog,
+            Action::OpenSettings,
+            Action::DuplicateTab,
+            Action::NewTab,
+            Action::ExportTable,
+            Action::ProfileColumnData,
+            Action::OpenDiagnostics,
+            Action::RefreshObjectCatalog,
+        ] {
+            state.palette_open = true;
+            CommandPaletteHost::palette_select(&mut state, Item::action(action), true);
+        }
+
+        let database = Database {
+            profile_id: "palette-profile".into(),
+            name: "palette_database".into(),
+        };
+        for layer in [
+            Layer::BrowseDatabases {
+                profile_id: "palette-profile".into(),
+            },
+            Layer::Databases,
+            Layer::BrowseTables {
+                database: database.clone(),
+            },
+            Layer::Tables {
+                database: database.clone(),
+            },
+            Layer::Objects,
+        ] {
+            state.palette_open = true;
+            state.palette_layer = layer.clone();
+            CommandPaletteHost::palette_refresh(&mut state);
+            CommandPaletteHost::palette_query_changed(&mut state);
+        }
+    }
+
+    #[test]
     fn palette_destinations_navigate_databases_tables_and_tabs() {
         let mut state = grid_scene();
         show_palette(&mut state);

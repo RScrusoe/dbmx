@@ -419,6 +419,8 @@ mod tests {
     struct FakeService {
         calls: Mutex<Vec<String>>,
         create_result: Mutex<Option<Result<PathBuf, application_logs::ApplicationLogError>>>,
+        open_result: Mutex<Option<Result<(), application_logs::ApplicationLogError>>>,
+        reveal_result: Mutex<Option<Result<(), application_logs::ApplicationLogError>>>,
     }
 
     impl SnapshotService for FakeService {
@@ -443,12 +445,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("open:{}:{target}", snapshot.display()));
-            Ok(())
+            self.open_result.lock().unwrap().take().unwrap_or(Ok(()))
         }
 
         fn reveal_folder(&self) -> Result<(), application_logs::ApplicationLogError> {
             self.calls.lock().unwrap().push("reveal".into());
-            Ok(())
+            self.reveal_result.lock().unwrap().take().unwrap_or(Ok(()))
         }
     }
 
@@ -722,14 +724,20 @@ mod tests {
     fn every_create_error_variant_is_redacted_without_a_path_or_raw_os_message() {
         use application_logs::ApplicationLogError as Error;
         for (error, expected) in [
-            (Error::CommandFailed(17), "macOS could not read the application log (status 17)."),
+            (
+                Error::CommandFailed(17),
+                "macOS could not read the application log (status 17).",
+            ),
             (Error::Io, SNAPSHOT_FAILED),
             (Error::UnableToOpen, SNAPSHOT_FAILED),
             (Error::UnsupportedPlatform, SNAPSHOT_FAILED),
         ] {
             let redacted = redact_create_error(error.clone());
             assert_eq!(redacted, expected, "unexpected redaction for {error:?}");
-            assert!(!redacted.contains('/'), "path leaked for {error:?}: {redacted}");
+            assert!(
+                !redacted.contains('/'),
+                "path leaked for {error:?}: {redacted}"
+            );
             for raw in [
                 "Permission denied",
                 "No such file",
@@ -755,7 +763,10 @@ mod tests {
             Error::UnsupportedPlatform,
         ] {
             let fake = Arc::new(FakeService::default());
-            fake.create_result.lock().unwrap().replace(Err(error.clone()));
+            fake.create_result
+                .lock()
+                .unwrap()
+                .replace(Err(error.clone()));
             let message = run_effect(
                 fake.as_ref(),
                 Effect::CreateAndOpen {
@@ -763,7 +774,10 @@ mod tests {
                 },
             )
             .expect_err("a failed create must surface a redacted message");
-            assert!(!message.contains('/'), "path leaked for {error:?}: {message}");
+            assert!(
+                !message.contains('/'),
+                "path leaked for {error:?}: {message}"
+            );
             assert!(!message.contains("Editor.app"), "{message}");
             assert!(!message.contains("Permission denied"), "{message}");
         }
@@ -814,5 +828,195 @@ mod tests {
             assert!(tree_json.contains("Open Logs…"));
             assert!(tree_json.contains("application-logs-menu"));
         }
+    }
+
+    #[test]
+    fn chooser_failure_sets_a_redacted_error_and_busy_requests_are_ignored() {
+        let mut state = HostState::new(Arc::new(FakeService::default()));
+        state.open();
+        let token = state.choose_application().expect("chooser token");
+        state.request_default_open();
+        state.request_reveal();
+        assert!(
+            state.effect.is_none(),
+            "a second request while choosing is dropped"
+        );
+        state.chooser_failed(token);
+        assert_eq!(state.status, Status::Idle);
+        assert_eq!(state.error.as_deref(), Some(CHOOSER_FAILED));
+        assert!(!state.error.as_deref().unwrap_or_default().contains('/'));
+
+        let stale = state.choose_application().expect("second chooser token");
+        state.request_reveal();
+        assert!(
+            state.effect.is_none(),
+            "a request during choosing is dropped"
+        );
+        state.chooser_cancelled(stale);
+        state.request_reveal();
+        let second = state.take_effect().expect("reveal queued after failure");
+        assert_eq!(second.1, Effect::RevealFolder);
+        state.open();
+        state.chooser_failed(stale);
+        assert_eq!(
+            state.error.as_deref(),
+            None,
+            "stale chooser failure is fenced"
+        );
+        assert!(
+            state.take_effect().is_none(),
+            "in-flight work is fenced by open"
+        );
+    }
+
+    #[test]
+    fn popup_dismissal_and_dialog_answers_cover_every_chooser_outcome() {
+        let mut runtime = Runtime::new(
+            render_host(),
+            runtime_view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, "application-logs-menu");
+        runtime.resolve_popup(None).unwrap();
+        assert_eq!(runtime.state.logs.status, Status::Idle);
+
+        click(&mut runtime, "application-logs-menu");
+        runtime.resolve_popup(Some("choose")).unwrap();
+        runtime.resolve_file_dialog(None).unwrap();
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.logs.status, Status::Idle);
+        assert!(runtime.state.logs.take_effect().is_none());
+
+        click(&mut runtime, "application-logs-menu");
+        runtime.resolve_popup(Some("choose")).unwrap();
+        runtime
+            .resolve_file_dialog(Some(PathBuf::from("/Applications/Notes.txt")))
+            .unwrap();
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.logs.status, Status::Idle);
+        assert!(runtime.state.logs.take_effect().is_none());
+    }
+
+    struct UnavailableHost {
+        error: Option<String>,
+    }
+    impl Host for UnavailableHost {
+        fn application_logs(&self) -> Option<&HostState> {
+            None
+        }
+        fn application_logs_mut(&mut self) -> Option<&mut HostState> {
+            None
+        }
+        fn application_logs_unavailable_error(&self) -> Option<&str> {
+            self.error.as_deref()
+        }
+    }
+
+    fn unavailable_view(host: &UnavailableHost, cx: &mut Cx<UnavailableHost>) -> El {
+        let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+        view(host, cx, &kit)
+    }
+
+    #[test]
+    fn unavailable_host_renders_a_disabled_control_with_an_optional_error() {
+        for error in [
+            None,
+            Some("App log export is unavailable on this Mac.".to_owned()),
+        ] {
+            let mut runtime = Runtime::new(
+                UnavailableHost { error },
+                unavailable_view,
+                (900.0, 620.0),
+                Env::new(true, 1.0),
+            );
+            runtime.frame(1.0 / 60.0);
+            let elements = runtime.elements();
+            assert!(elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("application-logs-workflow")));
+            assert!(elements
+                .iter()
+                .any(|e| e.label.as_deref() == Some("App logs unavailable")));
+            assert_eq!(
+                elements
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("application-logs-error")),
+                runtime.state.error.is_some(),
+                "the error appears only when the owner supplies one"
+            );
+        }
+    }
+
+    #[derive(Clone)]
+    struct SuccessfulProcess;
+    impl application_logs::LogProcessRunner for SuccessfulProcess {
+        fn run(
+            &self,
+            _: &Path,
+            _: &[std::ffi::OsString],
+            _: Option<&mut std::fs::File>,
+        ) -> std::io::Result<i32> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn concrete_snapshot_service_delegates_create_open_and_reveal() {
+        let directory =
+            std::env::temp_dir().join(format!("mydbms-log-host-service-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let service = application_logs::ApplicationLogSnapshot::new(
+            directory.clone(),
+            application_logs::SystemLogFileSystem,
+            SuccessfulProcess,
+        );
+        let snapshot = SnapshotService::create(&service).expect("snapshot creates");
+        assert!(snapshot.starts_with(&directory));
+        SnapshotService::open(&service, &snapshot, None).expect("default app opens snapshot");
+        SnapshotService::open(
+            &service,
+            &snapshot,
+            Some(Path::new("/Applications/Editor.app")),
+        )
+        .expect("chosen app opens snapshot");
+        SnapshotService::reveal_folder(&service).expect("folder reveals");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn worker_boundary_redacts_open_and_reveal_failures() {
+        let fake = Arc::new(FakeService::default());
+        fake.create_result
+            .lock()
+            .unwrap()
+            .replace(Err(application_logs::ApplicationLogError::Io));
+        let error = run_effect(
+            fake.as_ref(),
+            Effect::CreateAndOpen {
+                application: Some(PathBuf::from("/Applications/Editor.app")),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, SNAPSHOT_FAILED);
+
+        let fake = Arc::new(FakeService::default());
+        fake.open_result
+            .lock()
+            .unwrap()
+            .replace(Err(application_logs::ApplicationLogError::Io));
+        let error =
+            run_effect(fake.as_ref(), Effect::CreateAndOpen { application: None }).unwrap_err();
+        assert_eq!(error, OPEN_FAILED);
+        assert!(!error.contains('/'));
+
+        let fake = Arc::new(FakeService::default());
+        fake.reveal_result
+            .lock()
+            .unwrap()
+            .replace(Err(application_logs::ApplicationLogError::UnableToOpen));
+        let error = run_effect(fake.as_ref(), Effect::RevealFolder).unwrap_err();
+        assert_eq!(error, REVEAL_FAILED);
     }
 }

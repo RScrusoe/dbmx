@@ -622,6 +622,55 @@ mod tests {
     }
 
     #[test]
+    fn setting_values_and_errors_render_the_persisted_spelling() {
+        assert_eq!(StartupMode::Resume.to_string(), "resume");
+        assert_eq!(StartupMode::Fresh.to_string(), "fresh");
+        assert_eq!(StartupMode::parse("resume"), Some(StartupMode::Resume));
+        assert_eq!(StartupMode::parse("fresh"), Some(StartupMode::Fresh));
+        assert_eq!(StartupMode::parse("FRESH"), None);
+
+        assert_eq!(ThemeMode::System.to_string(), "system");
+        assert_eq!(ThemeMode::Light.to_string(), "light");
+        assert_eq!(ThemeMode::Dark.to_string(), "dark");
+
+        assert_eq!(TimestampDisplayMode::Raw.to_string(), "raw");
+        assert_eq!(TimestampDisplayMode::Local.to_string(), "local");
+        assert_eq!(TimestampDisplayMode::Utc.to_string(), "utc");
+        assert_eq!(TimestampDisplayMode::Relative.to_string(), "relative");
+        for value in ["raw", "local", "utc", "relative"] {
+            assert_eq!(
+                TimestampDisplayMode::parse(value).map(TimestampDisplayMode::as_str),
+                Some(value)
+            );
+        }
+        assert_eq!(TimestampDisplayMode::parse("yesterday"), None);
+
+        assert_eq!(
+            SettingsError::InvalidStartupMode("bogus".into()).to_string(),
+            "invalid startup mode: bogus"
+        );
+        assert_eq!(
+            SettingsError::InvalidTimestampMode("bogus".into()).to_string(),
+            "invalid timestamp display mode: bogus"
+        );
+        assert_eq!(
+            SettingsError::InvalidThemeMode("bogus".into()).to_string(),
+            "invalid theme mode: bogus"
+        );
+        assert_eq!(
+            SettingsError::TimeoutOutOfRange(u32::MAX).to_string(),
+            "timeout out of range (1..=600): 4294967295"
+        );
+        assert_eq!(decode_startup_mode(Some("fresh")), Some(StartupMode::Fresh));
+        assert_eq!(decode_theme_mode(Some("dark")), Some(ThemeMode::Dark));
+        assert_eq!(
+            decode_timestamp_mode(Some("utc")),
+            Some(TimestampDisplayMode::Utc)
+        );
+        assert_eq!(decode_timeout(Some("600")), Some(600));
+    }
+
+    #[test]
     fn timeout_saves_wrap_write_errors_in_store_variant_and_validate_before_writing() {
         let store = FailingWriteStore::new();
         let connect_error = save_connect_timeout(&store, 30).unwrap_err();

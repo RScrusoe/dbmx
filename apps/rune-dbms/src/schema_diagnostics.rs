@@ -675,6 +675,139 @@ mod tests {
     }
 
     #[test]
+    fn scan_guards_and_context_mismatch_settle_without_installing_data() {
+        let mut s = State {
+            profile: Some("profile-a".into()),
+            database: Some("tenant_a".into()),
+            ..State::default()
+        };
+        s.overview.scan.loading = true;
+        let generation = s.overview.scan.generation;
+        request(&mut s, ScanIntent::from_user_action());
+        assert_eq!(s.overview.scan.generation, generation);
+        assert!(s.overview.scan.loading);
+
+        s.overview.scan.loading = false;
+        let identity = scan_identity(&s).unwrap();
+        s.overview.scan.identity = Some(identity.clone());
+        s.database = Some("tenant_b".into());
+        complete(
+            &mut s,
+            identity,
+            generation,
+            Ok(SchemaScanRecord {
+                findings: vec![],
+                tables_examined: 1,
+                rows_examined: 1,
+                truncated: false,
+            }),
+        );
+        assert!(!s.overview.scan.loading);
+        assert!(s.overview.scan.data.is_none());
+
+        s.database = Some("tenant_a".into());
+        let identity = scan_identity(&s).unwrap();
+        s.overview.scan.identity = Some(identity.clone());
+        complete(
+            &mut s,
+            identity,
+            generation,
+            Err(ExplorerError::QueryDecode),
+        );
+        assert!(s.overview.scan.error.is_some());
+        assert!(s.overview.scan.data.is_none());
+    }
+
+    #[test]
+    fn trigger_guards_and_error_copy_cover_the_remaining_branches() {
+        let mut s = State {
+            profile: Some("profile-a".into()),
+            database: Some("tenant_a".into()),
+            table: Some("events".into()),
+            ..State::default()
+        };
+        request_triggers(&mut s, TriggerIntent::from_user_action());
+        assert!(s.overview.triggers.error.is_some());
+
+        let generation = s.overview.triggers.generation;
+        s.overview.triggers.loading = true;
+        request_triggers_for_target(
+            &mut s,
+            TriggerIntent::from_user_action(),
+            "profile-a".into(),
+            "tenant_a".into(),
+            "events".into(),
+        );
+        assert_eq!(s.overview.triggers.generation, generation);
+
+        s.overview.triggers.loading = false;
+        let identity = trigger_identity(&s).unwrap();
+        s.overview.triggers.identity = Some(identity.clone());
+        complete_triggers(
+            &mut s,
+            identity,
+            generation,
+            Err(ExplorerError::Persistence),
+        );
+        assert_eq!(
+            s.overview.triggers.error.as_deref(),
+            Some("Application state could not be read. Try again.")
+        );
+    }
+
+    #[test]
+    fn explicit_requests_dispatch_through_an_installed_worker_handle() {
+        use my_dbms_ffi::ExplorerEngine;
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn sink_view(_: &State, _: &mut rune::Cx<State>) -> rune::El {
+            rune::text("schema worker sink")
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "mydbms-rune-schema-worker-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let engine = ExplorerEngine::open(dir.join("state.sqlite").to_string_lossy().into_owned())
+            .expect("local application state opens");
+        let sink = rune::App::new(rune::AppSpec::new(
+            "schema worker sink",
+            (100.0, 100.0),
+            State::default,
+            sink_view,
+        ));
+        let previous = ACTIVE_HANDLE.with(|h| h.lock().unwrap().clone());
+        ACTIVE_HANDLE.with(|h| *h.lock().unwrap() = Some(sink.handle()));
+
+        let mut s = State {
+            profile: Some("missing-profile".into()),
+            database: Some("missing-database".into()),
+            table: Some("missing_table".into()),
+            engine: Some(Arc::clone(&engine)),
+            ..State::default()
+        };
+        request(&mut s, ScanIntent::from_user_action());
+        assert!(s.overview.scan.loading);
+        assert!(s.overview.scan.cancellation.is_some());
+
+        s.overview.triggers.loading = false;
+        request_triggers(&mut s, TriggerIntent::from_user_action());
+        assert!(s.overview.triggers.loading);
+        assert!(s.overview.triggers.cancellation.is_some());
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        ACTIVE_HANDLE.with(|h| *h.lock().unwrap() = previous);
+        drop(sink);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn trigger_errors_map_to_distinct_redacted_messages() {
         let errors = [
             ExplorerError::OperationTimedOut,

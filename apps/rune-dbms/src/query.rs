@@ -2763,3 +2763,431 @@ mod tests {
         assert!(controller.explain_failed_sql().is_none());
     }
 }
+
+#[cfg(test)]
+mod boundary_and_copy_tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn bounded_page(row_count: u32, has_more: bool) -> TablePageRecord {
+        TablePageRecord {
+            columns: None,
+            column_chunks: vec![],
+            offset: 0,
+            page_size: 25,
+            has_more,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: true,
+            row_count,
+            column_count: 0,
+            schema_generation: 0,
+            effective_sort: None,
+        }
+    }
+
+    #[test]
+    fn continuation_failures_and_execution_token_flags_roundtrip() {
+        for failure in [
+            ContinuationFailure::Expired,
+            ContinuationFailure::Unknown,
+            ContinuationFailure::RerunRequired,
+        ] {
+            let token = QueryExecutionToken::new();
+            assert_eq!(token.continuation_failure(), None);
+            token.set_continuation_failure(failure);
+            assert_eq!(token.continuation_failure(), Some(failure));
+            assert!(!failure.message().is_empty());
+            assert!(!failure.message().contains("SELECT"));
+        }
+        let token = QueryExecutionToken::new();
+        assert!(!token.is_cancelled());
+        token.cancel();
+        assert!(token.is_cancelled());
+        assert!(!token.worker_panicked());
+        token.set_worker_panic();
+        assert!(token.worker_panicked());
+        assert!(!token.page_shape_failed());
+        token.set_page_shape_failure();
+        assert!(token.page_shape_failed());
+        assert!(!worker_panic_message().is_empty());
+    }
+
+    #[test]
+    fn run_outcome_helpers_report_every_non_dispatch_branch() {
+        let request = QueryExecutionRequest {
+            generation: 11,
+            profile_id: "profile".into(),
+            database: "tenant".into(),
+            statements: vec!["SELECT 1".into(), "SELECT 2".into()],
+            row_limit: 25,
+            token: QueryExecutionToken::new(),
+            continuation: None,
+        };
+        assert_eq!(request.sent_sql(), "SELECT 1\nSELECT 2");
+
+        let no_statements = RunOutcome::NoStatements;
+        assert!(no_statements.notice().unwrap().contains("Place the caret"));
+        assert!(no_statements.generation().is_none());
+        assert!(no_statements.request().is_none());
+
+        let running = RunOutcome::AlreadyRunning { generation: 4 };
+        assert!(running.notice().unwrap().contains("already running"));
+        assert_eq!(running.generation(), Some(4));
+        assert!(running.request().is_none());
+
+        let fallback = RunOutcome::FellBackToCurrent {
+            generation: 5,
+            request: request.clone(),
+        };
+        assert!(fallback.notice().unwrap().contains("caret"));
+        assert_eq!(fallback.generation(), Some(5));
+        assert_eq!(fallback.request().unwrap().generation, 11);
+
+        let dispatched = RunOutcome::Dispatched(request);
+        assert!(dispatched.notice().is_none());
+        assert_eq!(dispatched.generation(), Some(11));
+        assert!(dispatched.request().is_some());
+    }
+
+    /// Implements only the two required methods so the documented defaults are
+    /// the code under test.
+    struct MinimalApi;
+    impl QueryApi for MinimalApi {
+        fn execute_query(
+            &self,
+            _: String,
+            _: String,
+            input: QueryInput,
+        ) -> Result<TablePageRecord, ExplorerError> {
+            Ok(TablePageRecord {
+                row_count: input.row_limit,
+                ..bounded_page(input.row_limit, false)
+            })
+        }
+        fn complete_sql(
+            &self,
+            _: String,
+            _: String,
+            _: String,
+            _: u64,
+            _: Option<String>,
+        ) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn query_api_defaults_delegate_and_report_unsupported_boundaries() {
+        let api = MinimalApi;
+        let input = QueryInput {
+            sql: "SELECT 1".into(),
+            row_limit: 25,
+        };
+        let continuation = api
+            .execute_query_continuation("p".into(), "d".into(), input.clone())
+            .unwrap();
+        assert!(continuation.guard.is_none());
+        assert_eq!(continuation.page.row_count, 25);
+
+        let with_token = api
+            .execute_query_continuation_with_run_token("p".into(), "d".into(), input.clone(), 7)
+            .unwrap();
+        assert!(with_token.guard.is_none());
+
+        let detailed = api
+            .execute_query_continuation_detailed("p".into(), "d".into(), input.clone())
+            .unwrap();
+        assert!(matches!(
+            detailed,
+            QueryContinuationStartOutcome::SinglePage { .. }
+        ));
+        let detailed_with_token = api
+            .execute_query_continuation_detailed_with_run_token(
+                "p".into(),
+                "d".into(),
+                input.clone(),
+                7,
+            )
+            .unwrap();
+        assert!(matches!(
+            detailed_with_token,
+            QueryContinuationStartOutcome::SinglePage { .. }
+        ));
+
+        assert!(api.fetch_query_more(1, 25).is_err());
+        assert!(matches!(
+            api.fetch_query_more_detailed(1, 25),
+            ContinuationFetchOutcome::Expired
+        ));
+        assert!(api
+            .execute_explain("p".into(), "d".into(), "SELECT 1".into(), false)
+            .is_err());
+    }
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn ffi_query_api_returns_errors_without_a_live_database() {
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "mydbms-rune-query-ffi-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        fs::create_dir_all(&dir.0).unwrap();
+        let engine =
+            ExplorerEngine::open(dir.0.join("state.sqlite").to_string_lossy().into_owned())
+                .expect("local application state opens");
+        let api = FfiQueryApi::new(&engine);
+        let input = QueryInput {
+            sql: "SELECT 1".into(),
+            row_limit: 25,
+        };
+        assert!(api
+            .execute_query("missing".into(), "missing".into(), input.clone())
+            .is_err());
+        assert!(api
+            .execute_query_continuation("missing".into(), "missing".into(), input.clone())
+            .is_err());
+        assert!(api
+            .execute_query_continuation_with_run_token(
+                "missing".into(),
+                "missing".into(),
+                input.clone(),
+                7,
+            )
+            .is_err());
+        assert!(api
+            .execute_query_continuation_detailed("missing".into(), "missing".into(), input.clone())
+            .is_err());
+        assert!(api
+            .execute_query_continuation_detailed_with_run_token(
+                "missing".into(),
+                "missing".into(),
+                input,
+                7,
+            )
+            .is_err());
+        assert!(api.fetch_query_more(7, 25).is_err());
+        let _ = api.fetch_query_more_detailed(7, 25);
+        assert!(api
+            .execute_explain("missing".into(), "missing".into(), "SELECT 1".into(), false)
+            .is_err());
+        assert!(api
+            .complete_sql(
+                "missing".into(),
+                "missing".into(),
+                "SELECT".into(),
+                999,
+                None
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn every_redacted_query_error_has_distinct_actionable_copy() {
+        let errors = [
+            ExplorerError::InvalidProfile,
+            ExplorerError::ProfileNotFound,
+            ExplorerError::Persistence,
+            ExplorerError::Connection,
+            ExplorerError::Explorer,
+            ExplorerError::OperationTimedOut,
+            ExplorerError::Initialization,
+            ExplorerError::ReadOnly,
+            ExplorerError::InvalidCellUpdate,
+            ExplorerError::InvalidRowDelete,
+            ExplorerError::InvalidQuery,
+            ExplorerError::QueryDecode,
+            ExplorerError::RowCountMismatch,
+            ExplorerError::InvalidConnectionTimeout,
+        ];
+        let mut messages = std::collections::HashSet::new();
+        for (index, error) in errors.into_iter().enumerate() {
+            let message = safe_error_message(error, ProfileEngine::MySql);
+            assert!(messages.insert(message.clone()), "error #{index}");
+            assert!(!message.contains("SELECT"));
+            assert!(!message.contains("password"));
+        }
+        assert_ne!(
+            safe_error_message(ExplorerError::Connection, ProfileEngine::D1),
+            safe_error_message(ExplorerError::Connection, ProfileEngine::MySql)
+        );
+        assert_ne!(
+            safe_error_message(ExplorerError::OperationTimedOut, ProfileEngine::D1),
+            safe_error_message(ExplorerError::OperationTimedOut, ProfileEngine::MySql)
+        );
+        assert!(
+            query_error_message(ExplorerError::QueryDecode, None, ProfileEngine::MySql)
+                .contains("display")
+        );
+        assert!(explain_error_message(
+            ExplorerError::OperationTimedOut,
+            None,
+            ProfileEngine::MySql
+        )
+        .contains("timed out"));
+    }
+
+    #[test]
+    fn controller_accessors_settle_and_toggle_without_a_worker() {
+        let mut controller = QueryConsoleController::new();
+        assert_eq!(controller.state(), &QueryConsoleState::Idle);
+        assert_eq!(controller.generation(), 0);
+        assert!(controller.last_dispatched_sql().is_none());
+        assert!(!controller.has_continuation());
+        assert!(controller.continuation_context().is_none());
+        assert!(controller.continuation_id().is_none());
+        assert!(!controller.load_more_in_flight());
+        assert!(!controller.take_load_more_settled());
+        assert!(controller.take_explain_invalidation().is_none());
+        assert!(!controller.is_current_run(0));
+        assert!(!controller.accept_failed_continuation(0));
+
+        controller.set_engine(ProfileEngine::D1);
+        assert_eq!(controller.active_engine(), ProfileEngine::D1);
+        let context = QueryContext {
+            profile_id: "p".into(),
+            database: "d".into(),
+            access_mode: ProfileAccessMode::ReadOnly,
+        };
+        let request = match controller.prepare(&context, "SELECT 1", 0, StatementSelection::All, 25)
+        {
+            PrepareQuery::Dispatch(request) => request,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(controller.generation(), request.generation);
+        assert_eq!(controller.last_dispatched_sql(), Some("SELECT 1"));
+        assert!(controller.is_current_run(request.generation));
+        assert!(!controller.accept_failed_continuation(request.generation + 1));
+
+        controller.load_more_in_flight = true;
+        assert!(controller.load_more_in_flight());
+        assert!(controller.accept_failed_continuation(request.generation));
+        assert!(!controller.load_more_in_flight());
+        controller.cancel();
+
+        let request = match controller.prepare(&context, "SELECT 2", 0, StatementSelection::All, 25)
+        {
+            PrepareQuery::Dispatch(request) => request,
+            other => panic!("unexpected: {other:?}"),
+        };
+        controller.load_more_in_flight = true;
+        controller.settle_unstarted_query("no worker");
+        assert!(controller.take_load_more_settled());
+        assert!(matches!(
+            controller.state(),
+            QueryConsoleState::Failed { .. }
+        ));
+        controller.settle_worker_panic();
+        assert!(matches!(
+            controller.state(),
+            QueryConsoleState::Failed { .. }
+        ));
+
+        assert!(controller.explain_plan().is_none());
+        assert!(!controller.explain_analyze());
+        controller.set_explain_analyze(true);
+        assert!(controller.explain_analyze());
+        assert!(!controller.explain_visible());
+        controller.set_explain_visible(true);
+        assert!(controller.explain_visible());
+        assert!(!controller.explain_running());
+        assert_eq!(controller.explain_sql(), "");
+        controller.settle_unstarted_explain("explain not dispatched");
+        assert_eq!(controller.explain_error(), Some("explain not dispatched"));
+        assert_eq!(controller.explain_failed_sql(), None);
+        controller.dismiss_explain_error();
+        assert!(controller.explain_error().is_none());
+        assert!(controller.explain_failed_sql().is_none());
+        assert!(!controller.explain_expanded(7));
+        controller.toggle_explain_node(7);
+        assert!(controller.explain_expanded(7));
+        let _ = request;
+    }
+
+    #[test]
+    fn guarded_workers_surface_panics_and_cancelled_explain_without_sql() {
+        assert!(catch_worker_panic(|| -> () { panic!("secret SELECT") }).is_err());
+        assert_eq!(catch_worker_panic(|| 7), Ok(7));
+
+        struct PanickingApi;
+        impl QueryApi for PanickingApi {
+            fn execute_query(
+                &self,
+                _: String,
+                _: String,
+                _: QueryInput,
+            ) -> Result<TablePageRecord, ExplorerError> {
+                panic!("secret SELECT")
+            }
+            fn complete_sql(
+                &self,
+                _: String,
+                _: String,
+                _: String,
+                _: u64,
+                _: Option<String>,
+            ) -> Result<Vec<SqlCompletionRecord>, ExplorerError> {
+                Ok(vec![])
+            }
+            fn execute_explain(
+                &self,
+                _: String,
+                _: String,
+                _: String,
+                _: bool,
+            ) -> Result<ExplainPlan, ExplorerError> {
+                panic!("secret SELECT")
+            }
+        }
+        let request = QueryExecutionRequest {
+            generation: 1,
+            profile_id: "p".into(),
+            database: "d".into(),
+            statements: vec!["SELECT 1".into()],
+            row_limit: 25,
+            token: QueryExecutionToken::new(),
+            continuation: None,
+        };
+        let error = execute_request_guarded(&PanickingApi, &request).unwrap_err();
+        assert!(matches!(error, ExplorerError::Explorer));
+        assert!(request.token.worker_panicked());
+
+        let explain = ExplainExecutionRequest {
+            generation: 1,
+            profile_id: "p".into(),
+            database: "d".into(),
+            sql: "SELECT 1".into(),
+            analyze: false,
+            token: QueryExecutionToken::new(),
+        };
+        explain.token.cancel();
+        assert!(execute_explain_request(&MinimalApi, &explain)
+            .unwrap()
+            .is_none());
+
+        let explain = ExplainExecutionRequest {
+            generation: 1,
+            profile_id: "p".into(),
+            database: "d".into(),
+            sql: "SELECT 1".into(),
+            analyze: false,
+            token: QueryExecutionToken::new(),
+        };
+        let error = execute_explain_request_guarded(&PanickingApi, &explain).unwrap_err();
+        assert!(matches!(error, ExplorerError::Explorer));
+        assert!(explain.token.worker_panicked());
+    }
+}

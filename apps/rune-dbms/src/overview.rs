@@ -767,6 +767,7 @@ mod tests {
             Some("utf8mb4 / utf8mb4_0900_ai_ci".into())
         );
         assert_eq!(character_set(None, Some("latin1")), Some("latin1".into()));
+        assert_eq!(character_set(Some("utf8mb4"), None), Some("utf8mb4".into()));
         assert_eq!(character_set(None, None), None);
         assert_eq!(property_value(None), "—");
         assert_eq!(property_value(Some(String::new())), "—");
@@ -1069,6 +1070,149 @@ mod tests {
         assert!(s.overview.error.is_none());
         let texts = rendered_text(s);
         assert!(texts
+            .iter()
+            .any(|text| text.contains("STALE_ENGINE_MARKER")));
+    }
+
+    #[test]
+    fn completion_for_a_changed_context_never_installs_or_spins_forever() {
+        let mut s = installed_state();
+        s.overview.loading = true;
+        let identity = overview_identity(&s).unwrap();
+        let generation = s.overview.generation;
+        s.table = Some("another_table".into());
+
+        let stale_data = s.overview.data.take().unwrap();
+        complete_request(&mut s, identity, generation, Ok(stale_data));
+
+        assert!(!s.overview.loading);
+        assert!(s.overview.data.is_none());
+        assert!(s.overview.error.is_none());
+
+        s.table = Some("table_a".into());
+        s.overview.loading = true;
+        s.overview.identity = overview_identity(&s);
+        let identity = overview_identity(&s).unwrap();
+        complete_request(
+            &mut s,
+            identity,
+            generation,
+            Err(my_dbms_ffi::ExplorerError::Connection),
+        );
+        assert_eq!(
+            s.overview.error.as_deref(),
+            Some("Table metadata could not be loaded. Try Refresh metadata.")
+        );
+        assert!(!s.overview.loading);
+    }
+
+    #[test]
+    fn request_without_a_worker_or_engine_does_not_arm_a_generation() {
+        let mut s = State::default();
+        let generation = s.overview.generation;
+        request(&mut s);
+        assert_eq!(s.route, Route::Overview);
+        assert_eq!(s.overview.generation, generation);
+        assert!(!s.overview.loading);
+
+        let mut s = installed_state();
+        s.engine = None;
+        let generation = s.overview.generation;
+        request(&mut s);
+        assert_eq!(s.overview.generation, generation);
+        assert!(!s.overview.loading);
+    }
+
+    #[test]
+    fn explicit_actions_drive_cancel_scan_and_compare() {
+        let mut s = installed_state();
+        s.overview.loading = true;
+        cancel(&mut s);
+        assert!(!s.overview.loading);
+        assert!(s.overview.data.is_none());
+
+        scan_request(&mut s);
+        assert!(
+            s.overview.scan.unavailable,
+            "no engine is available in the fixture"
+        );
+        compare_request(&mut s);
+        assert_eq!(s.route, Route::Overview);
+    }
+
+    #[test]
+    fn populated_columns_and_indexes_render_every_value_branch() {
+        let mut s = installed_state();
+        let mut data = s.overview.data.take().unwrap();
+        data.stats.engine = Some("InnoDB".into());
+        data.stats.charset = Some("utf8mb4".into());
+        data.stats.comment = Some("A table comment".into());
+        data.stats.auto_increment_next = Some(101);
+        data.stats.data_length = Some(2048);
+        data.stats.index_length = Some(1024);
+        data.columns.push(my_dbms_ffi::TableColumnRecord {
+            name: "id".into(),
+            data_type: "bigint".into(),
+            nullable: false,
+            column_key: "PRI".into(),
+            is_auto_increment: true,
+        });
+        data.columns.push(my_dbms_ffi::TableColumnRecord {
+            name: "notes".into(),
+            data_type: "text".into(),
+            nullable: true,
+            column_key: String::new(),
+            is_auto_increment: false,
+        });
+        data.indexes.push(my_dbms_ffi::TableIndexRecord {
+            name: "PRIMARY".into(),
+            columns: vec!["id".into()],
+            is_unique: true,
+            is_primary: true,
+            index_type: "BTREE".into(),
+            cardinality: Some(9),
+        });
+        data.indexes.push(my_dbms_ffi::TableIndexRecord {
+            name: "ix_notes".into(),
+            columns: vec!["notes".into()],
+            is_unique: false,
+            is_primary: false,
+            index_type: "HASH".into(),
+            cardinality: None,
+        });
+        s.overview.data = Some(data);
+        let texts = rendered_text(s);
+        for expected in [
+            "Auto-increment next",
+            "A table comment",
+            "InnoDB",
+            "utf8mb4",
+            "AUTO",
+            "PRI",
+            "UNIQUE",
+            "HASH",
+            "No indexes were reported",
+        ] {
+            if expected == "No indexes were reported" {
+                assert!(!texts.iter().any(|text| text.contains(expected)));
+            } else {
+                assert!(
+                    texts.iter().any(|text| text.contains(expected)),
+                    "missing {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn error_state_renders_the_redacted_retry_prompt() {
+        let mut s = installed_state();
+        s.overview.data = None;
+        s.overview.error = Some("Table metadata could not be loaded. Try Refresh metadata.".into());
+        let texts = rendered_text(s);
+        assert!(texts.iter().any(|text| text.contains(ERROR_TITLE)));
+        assert!(texts.iter().any(|text| text.contains("Retry")));
+        assert!(!texts
             .iter()
             .any(|text| text.contains("STALE_ENGINE_MARKER")));
     }

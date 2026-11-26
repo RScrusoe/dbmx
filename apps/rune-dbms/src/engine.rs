@@ -1352,6 +1352,217 @@ mod row_delete_api_tests {
             RowDeleteError::ApiFailure.message(),
             "The rows could not be deleted. Refresh the table to check its state, then try again."
         );
+        assert_eq!(
+            RowDeleteError::InvalidTarget.message(),
+            "These rows cannot be safely targeted by primary key."
+        );
         assert!(!RowDeleteError::ApiFailure.message().contains("secret"));
+        assert_eq!(
+            map_row_delete_error(ExplorerError::ReadOnly),
+            RowDeleteError::ReadOnly
+        );
+        assert_eq!(
+            map_row_delete_error(ExplorerError::Connection),
+            RowDeleteError::ApiFailure
+        );
+    }
+}
+
+#[cfg(test)]
+mod ffi_boundary_tests {
+    use super::*;
+    use crate::settings::SettingsStore;
+    use my_dbms_ffi::{BrowsePageSize, ProfileAccessMode, ProfileEngine, ProfileTlsMode};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch_engine() -> (Scratch, Arc<ExplorerEngine>) {
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "mydbms-rune-ffi-errors-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        fs::create_dir_all(&dir.0).unwrap();
+        let engine =
+            ExplorerEngine::open(dir.0.join("state.sqlite").to_string_lossy().into_owned())
+                .expect("local application state opens");
+        (dir, engine)
+    }
+
+    fn profile_input() -> ConnectionProfileInput {
+        ConnectionProfileInput {
+            id: "missing-profile".into(),
+            name: "Missing".into(),
+            host: String::new(),
+            port: 0,
+            username: String::new(),
+            password: String::new(),
+            replace_saved_password: false,
+            access_mode: ProfileAccessMode::ReadOnly,
+            tls_mode: ProfileTlsMode::Preferred,
+            default_database: None,
+            folder: None,
+            engine: ProfileEngine::MySql,
+            d1_account_id: None,
+        }
+    }
+
+    fn browse_request() -> BrowsePageRequest {
+        BrowsePageRequest {
+            profile_id: "missing-profile".into(),
+            database: "missing-database".into(),
+            table: "missing_table".into(),
+            sort: None,
+            offset: 0,
+            page_size: BrowsePageSize::TwentyFive,
+            filters: Vec::new(),
+            refresh: false,
+        }
+    }
+
+    #[test]
+    fn settings_adapter_roundtrips_typed_values_through_local_state() {
+        let (_dir, engine) = scratch_engine();
+        let store = FfiSettingsStore::new(engine);
+        assert!(store.read_app_setting("missing.key").unwrap().is_none());
+        store.write_app_setting("rune.test.key", "value").unwrap();
+        assert_eq!(
+            store.read_app_setting("rune.test.key").unwrap().as_deref(),
+            Some("value")
+        );
+        store.write_connect_timeout_secs(20).unwrap();
+        store.write_query_timeout_secs(90).unwrap();
+        assert_eq!(store.read_connect_timeout_secs().unwrap(), Some(20));
+        assert_eq!(store.read_query_timeout_secs().unwrap(), Some(90));
+    }
+
+    #[test]
+    fn missing_profile_is_a_redacted_error_at_every_ffi_boundary() {
+        let (_dir, engine) = scratch_engine();
+        let editor = FfiProfileEditorApi::new(engine.clone());
+        assert!(editor.test_saved(profile_input()).is_err());
+        assert!(editor.save(profile_input()).is_err());
+
+        let browsing = FfiBrowsePageApi::new(engine.clone());
+        assert!(browse_page_for_session_with(&browsing, "tab-1".into(), browse_request()).is_err());
+        assert!(browse_page_for_session_with_mode(
+            &browsing,
+            "tab-1".into(),
+            browse_request(),
+            None,
+            true
+        )
+        .is_err());
+        let _ = clear_table_session_with(&browsing, "tab-1".into());
+        assert!(database_catalog(engine.clone(), "missing-profile".into()).is_err());
+        assert!(table_catalog(
+            engine.clone(),
+            "missing-profile".into(),
+            "missing-database".into(),
+            false
+        )
+        .is_err());
+        assert!(browse_page_for_session(engine.clone(), "tab-1".into(), browse_request()).is_err());
+        assert!(browse_keyset_page_for_session(
+            engine.clone(),
+            "tab-1".into(),
+            browse_request(),
+            None
+        )
+        .is_err());
+
+        let deleting = FfiRowDeleteApi::new(engine);
+        assert!(preview_row_delete(
+            &deleting,
+            "tab-1".into(),
+            "missing-profile".into(),
+            "missing-database".into(),
+            "missing_table".into(),
+            RowDeleteInput { rows: Vec::new() }
+        )
+        .is_err());
+        assert!(delete_rows(
+            &deleting,
+            "tab-1".into(),
+            "missing-profile".into(),
+            "missing-database".into(),
+            "missing_table".into(),
+            RowDeleteInput { rows: Vec::new() }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn private_state_directory_is_created_with_owner_only_permissions() {
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "mydbms-rune-state-dir-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        let nested = dir.0.join("Library/Application Support/MyDBMS Rune");
+        create_private_state_dir(&nested).unwrap();
+        assert!(nested.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        let blocked = dir.0.join("blocked");
+        fs::write(&blocked, "not a directory").unwrap();
+        assert!(create_private_state_dir(&blocked.join("child")).is_err());
+    }
+
+    #[test]
+    fn save_settings_rejects_invalid_and_missing_timeouts_before_writing() {
+        use crate::settings::{load_settings, AppSettings};
+        let (_dir, engine) = scratch_engine();
+        let store = FfiSettingsStore::new(engine);
+        let invalid = AppSettings {
+            connect_timeout_seconds: Some(0),
+            query_timeout_seconds: Some(30),
+            ..AppSettings::default()
+        };
+        assert_eq!(
+            save_settings(&store, &invalid).unwrap_err(),
+            "Timeouts must be between 1 and 600 seconds."
+        );
+        let missing_connect = AppSettings {
+            connect_timeout_seconds: None,
+            query_timeout_seconds: Some(30),
+            ..AppSettings::default()
+        };
+        assert_eq!(
+            save_settings(&store, &missing_connect).unwrap_err(),
+            "Connection timeout is missing."
+        );
+        let missing_query = AppSettings {
+            connect_timeout_seconds: Some(20),
+            query_timeout_seconds: None,
+            ..AppSettings::default()
+        };
+        assert_eq!(
+            save_settings(&store, &missing_query).unwrap_err(),
+            "Query timeout is missing."
+        );
+        assert!(load_settings(&store)
+            .unwrap()
+            .connect_timeout_seconds
+            .is_none());
     }
 }

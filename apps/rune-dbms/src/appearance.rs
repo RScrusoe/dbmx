@@ -638,6 +638,67 @@ mod tests {
         assert_eq!(*seen.0.lock().unwrap(), ["#111111", "#222222"]);
     }
 
+    thread_local! {
+        static THEME_OBSERVATIONS: std::cell::RefCell<Vec<(bool, bool, bool)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn theme_probe(_: &(), cx: &mut Cx<()>) -> rune::El {
+        THEME_OBSERVATIONS.with(|observed| {
+            observed.borrow_mut().push((
+                effective_dark(cx, ThemeMode::System),
+                effective_dark(cx, ThemeMode::Light),
+                base_kit_for_cx(cx).dark,
+            ));
+        });
+        rune::text("theme")
+    }
+
+    #[test]
+    fn render_time_helpers_follow_the_active_mode_and_system_setting() {
+        let _guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        THEME_OBSERVATIONS.with(|observed| observed.borrow_mut().clear());
+
+        for (mode, expected_system) in [
+            (ThemeMode::System, true),
+            (ThemeMode::Light, false),
+            (ThemeMode::Dark, true),
+        ] {
+            store_active_theme_mode(mode);
+            let mut runtime = rune::Runtime::new(
+                (),
+                theme_probe,
+                (100.0, 100.0),
+                rune::Env::new(expected_system, 1.0),
+            );
+            runtime.frame(0.0);
+            let (system, light, kit_dark) =
+                THEME_OBSERVATIONS.with(|observed| observed.borrow().last().copied().unwrap());
+            assert_eq!(system, expected_system);
+            assert!(!light);
+            assert_eq!(kit_dark, mode.resolve(expected_system));
+        }
+        store_active_theme_mode(ThemeMode::System);
+    }
+
+    #[test]
+    fn accent_preferences_return_the_injected_store_and_flush_a_dead_channel() {
+        let mut preferences = AccentPreferences::new(MemoryStore::default());
+        assert!(preferences.set_hex("#123456"));
+        assert_eq!(
+            preferences
+                .into_store()
+                .0
+                .get(ACCENT_DEFAULTS_KEY)
+                .map(String::as_str),
+            Some("#123456")
+        );
+
+        let (sender, receiver) = std::sync::mpsc::channel::<NativeAccentMessage>();
+        drop(receiver);
+        flush_accent_channel(&sender, std::time::Duration::from_millis(10));
+    }
+
     #[test]
     fn accent_flush_gives_up_when_worker_never_acks() {
         let (tx, rx) = std::sync::mpsc::channel::<NativeAccentMessage>();

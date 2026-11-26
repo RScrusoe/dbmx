@@ -4743,4 +4743,220 @@ mod tests {
             .iter()
             .any(|element| element.text.as_deref() == Some(IDLE_PROMPT)));
     }
+
+    #[test]
+    fn completion_timing_sums_all_three_bounded_page_metrics() {
+        let mut page = result_page(1, false);
+        assert_eq!(
+            completion_message_with_timing("1 statement complete · 1 row".into(), &page),
+            "1 statement complete · 1 row"
+        );
+        page.connection_acquire_ms = 7;
+        page.metadata_ms = 3;
+        page.query_decode_ms = 12;
+        assert_eq!(
+            completion_message_with_timing("done".into(), &page),
+            "done · 22 ms"
+        );
+    }
+
+    #[test]
+    fn activity_spinner_switches_between_a_live_loader_and_a_static_ring() {
+        fn static_view(_: &(), cx: &mut Cx<()>) -> El {
+            activity_spinner(
+                &crate::settings_view::appearance::base_kit_for_cx(cx),
+                true,
+                "activity",
+            )
+        }
+        fn animated_view(_: &(), cx: &mut Cx<()>) -> El {
+            activity_spinner(
+                &crate::settings_view::appearance::base_kit_for_cx(cx),
+                false,
+                "activity",
+            )
+        }
+        let mut static_runtime = Runtime::new((), static_view, (400.0, 300.0), Env::new(true, 1.0));
+        static_runtime.frame(0.0);
+        let static_elements = static_runtime.elements();
+        assert!(static_elements
+            .iter()
+            .any(|element| element.key.as_deref() == Some("activity-static")));
+        assert!(static_elements
+            .iter()
+            .any(|element| element.role == "progressbar"
+                && element.label.as_deref() == Some("Loading")));
+        let mut animated_runtime =
+            Runtime::new((), animated_view, (400.0, 300.0), Env::new(true, 1.0));
+        animated_runtime.frame(0.0);
+        let animated = animated_runtime.elements();
+        assert!(animated
+            .iter()
+            .any(|element| element.key.as_deref() == Some("activity")));
+        assert!(!animated
+            .iter()
+            .any(|element| element.key.as_deref() == Some("activity-static")));
+    }
+
+    #[test]
+    fn editor_revision_tracks_text_and_selection_but_not_unrelated_fields() {
+        let mut editor = TextEdit::new("SELECT 1");
+        let initial = editor_revision(&editor);
+        assert_eq!(editor_revision(&editor), initial);
+        editor.anchor = 1;
+        editor.focus = 4;
+        assert_ne!(editor_revision(&editor), initial);
+        let selected = editor_revision(&editor);
+        editor.text = "SELECT 2".into();
+        assert_ne!(editor_revision(&editor), selected);
+    }
+
+    #[test]
+    fn default_host_hooks_are_inert_for_hosts_without_those_features() {
+        let mut host = FormatHost::default();
+        host.clear_query_result();
+        host.dismiss_completion();
+        host.dispatch_explain(crate::query::ExplainExecutionRequest {
+            generation: 1,
+            profile_id: "p".into(),
+            database: "d".into(),
+            sql: "SELECT 1".into(),
+            analyze: false,
+            token: crate::query::QueryExecutionToken::new(),
+        });
+        host.open_sql_in_new_console_tab("SELECT 1".into());
+        host.dispatch_stop_server_query("p".into(), 1);
+        host.record_query_history(HistoryEntry {
+            sql: "SELECT 1".into(),
+            started_at: Duration::from_millis(1),
+            elapsed_ms: 2,
+            row_count: 1,
+            status: crate::query_history::HistoryStatus::Success,
+            database: "d".into(),
+            profile_id: "p".into(),
+        });
+        assert!(host.query_history().is_none());
+        assert!(!host.query_history_open());
+        host.set_query_history_open(true);
+        assert_eq!(host.save_snippet(SnippetDraft::new("SELECT 1")), Ok(()));
+        let mut tx = Tx::default();
+        assert!(!host.route_editor_escape(&mut tx));
+        assert!(host.model.editor.text.is_empty());
+    }
+
+    #[test]
+    fn server_cancel_completion_handles_every_outcome_and_fences_stale_generations() {
+        for (result, expected) in [
+            (
+                Ok(my_dbms_ffi::MysqlCancelOutcome::PermissionDenied),
+                "Server-side stop is unavailable for this connection.",
+            ),
+            (
+                Err(my_dbms_ffi::ExplorerError::InvalidQuery),
+                "Server-side stop is unavailable for this connection.",
+            ),
+            (
+                Ok(my_dbms_ffi::MysqlCancelOutcome::Killed),
+                "Stop on server was sent.",
+            ),
+            (
+                Ok(my_dbms_ffi::MysqlCancelOutcome::AlreadyFinished),
+                "The query had already finished on the server.",
+            ),
+            (
+                Err(my_dbms_ffi::ExplorerError::Persistence),
+                "Could not stop the query on the server.",
+            ),
+        ] {
+            let mut host = stop_host(my_dbms_ffi::ProfileEngine::MySql);
+            server_cancel_completed(&mut host, 0, "profile-1".into(), result);
+            assert_eq!(host.model.message, expected);
+            assert!(host.model.server_cancel_fence_generation.is_none());
+            assert!(host.model.server_cancel_grace_until.is_none());
+        }
+        let mut host = stop_host(my_dbms_ffi::ProfileEngine::MySql);
+        let stale = host.model.controller.generation().wrapping_add(100);
+        server_cancel_completed(
+            &mut host,
+            stale,
+            "profile-1".into(),
+            Ok(my_dbms_ffi::MysqlCancelOutcome::Killed),
+        );
+        assert_eq!(
+            host.model.message, IDLE_PROMPT,
+            "a stale completion is ignored"
+        );
+    }
+
+    #[test]
+    fn explain_actions_and_plan_toggles_change_only_the_controller_flags() {
+        let mut host = FormatHost::default();
+        run_explain(&mut host);
+        assert_eq!(
+            host.model.error.as_deref(),
+            Some("Choose a connected profile and database first.")
+        );
+
+        let mut host = QueryRunHost {
+            context: Some(QueryContext {
+                profile_id: "p".into(),
+                database: "d".into(),
+                access_mode: ProfileAccessMode::ReadOnly,
+            }),
+            ..QueryRunHost::default()
+        };
+        host.model.editor = TextEdit::new("SELECT 1");
+        toggle_explain_analyze(&mut host);
+        assert!(host.model.controller.explain_analyze());
+        toggle_explain_analyze(&mut host);
+        assert!(!host.model.controller.explain_analyze());
+        toggle_plan_visible(&mut host);
+        assert!(host.model.controller.explain_visible());
+        toggle_plan_visible(&mut host);
+        assert!(!host.model.controller.explain_visible());
+        run_explain(&mut host);
+        assert_eq!(host.model.message, "Building query plan…");
+        assert!(host.model.error.is_none());
+        host.model.controller.set_explain_analyze(true);
+        run_explain(&mut host);
+        assert_eq!(host.model.message, "Analyzing query plan…");
+    }
+
+    #[test]
+    fn completion_label_colors_match_the_native_kind_palette() {
+        let primary = rune::color::hex("#123456").unwrap();
+        for (kind, light, dark) in [
+            (
+                my_dbms_ffi::SqlCompletionKind::Keyword,
+                "#FF2D55",
+                "#FF375F",
+            ),
+            (my_dbms_ffi::SqlCompletionKind::Table, "#007AFF", "#0A84FF"),
+        ] {
+            assert_eq!(
+                completion_label_color(kind, false, primary),
+                rune::color::hex(light).unwrap()
+            );
+            assert_eq!(
+                completion_label_color(kind, true, primary),
+                rune::color::hex(dark).unwrap()
+            );
+        }
+        assert_eq!(
+            completion_label_color(my_dbms_ffi::SqlCompletionKind::Column, true, primary),
+            primary
+        );
+    }
+
+    #[test]
+    fn selected_text_is_clamped_to_the_actual_editor_buffer() {
+        let mut model = QueryConsoleModel::default();
+        model.editor = TextEdit::new("SELECT 1");
+        model.editor.anchor = 2;
+        model.editor.focus = 999;
+        assert_eq!(selected_text(&model), "LECT 1");
+        model.editor.anchor = 0;
+        model.editor.focus = 0;
+        assert_eq!(selected_text(&model), "");
+    }
 }

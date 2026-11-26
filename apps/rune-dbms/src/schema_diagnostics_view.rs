@@ -816,4 +816,223 @@ mod tests {
         assert!(texts.iter().any(|text| text.contains("Copy definition")));
         assert!(!texts.iter().any(|text| text.contains("names only")));
     }
+
+    fn schema_view_fn(state: &State, _: &mut Cx<State>) -> El {
+        view(&state.overview.scan, &Kit::neutral(true))
+    }
+
+    fn schema_texts(scan: ScanState) -> Vec<String> {
+        let state = State {
+            overview: crate::overview::OverviewState {
+                scan,
+                ..crate::overview::OverviewState::default()
+            },
+            ..State::default()
+        };
+        let mut runtime = Runtime::new(state, schema_view_fn, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime
+            .elements()
+            .iter()
+            .filter_map(|element| element.text.as_deref().map(str::to_owned))
+            .collect()
+    }
+
+    fn warning() -> SchemaFindingRecord {
+        SchemaFindingRecord {
+            check_id: "missing-index".into(),
+            severity: SchemaFindingSeverity::Warning,
+            object_name: "events".into(),
+            explanation: "No index on created_at.".into(),
+            suggested_sql: Some("CREATE INDEX ix ON events(created_at)".into()),
+        }
+    }
+
+    #[test]
+    fn schema_view_renders_every_bounded_state() {
+        let loading = schema_texts(ScanState {
+            loading: true,
+            ..ScanState::default()
+        });
+        assert!(loading
+            .iter()
+            .any(|t| t.contains("Scanning schema metadata")));
+
+        let unavailable = schema_texts(ScanState {
+            unavailable: true,
+            ..ScanState::default()
+        });
+        assert!(unavailable
+            .iter()
+            .any(|t| t.contains("Use Scan schema again")));
+
+        let error = schema_texts(ScanState {
+            error: Some("Scan failed".into()),
+            ..ScanState::default()
+        });
+        assert!(error.iter().any(|t| t == "Scan failed"));
+
+        let idle = schema_texts(ScanState::default());
+        assert!(idle.iter().any(|t| t.contains("No scan yet")));
+
+        let empty = schema_texts(ScanState {
+            data: Some(my_dbms_ffi::SchemaScanRecord {
+                findings: Vec::new(),
+                tables_examined: 7,
+                rows_examined: 0,
+                truncated: false,
+            }),
+            ..ScanState::default()
+        });
+        assert!(empty.iter().any(|t| t == "No findings in 7 tables."));
+    }
+
+    #[test]
+    fn schema_view_groups_findings_and_marks_truncation() {
+        let notice = SchemaFindingRecord {
+            check_id: "notice-check".into(),
+            severity: SchemaFindingSeverity::Notice,
+            object_name: "users".into(),
+            explanation: "Notice text".into(),
+            suggested_sql: None,
+        };
+        let texts = schema_texts(ScanState {
+            data: Some(my_dbms_ffi::SchemaScanRecord {
+                findings: vec![warning(), notice],
+                tables_examined: 3,
+                rows_examined: 42,
+                truncated: true,
+            }),
+            ..ScanState::default()
+        });
+        assert!(texts.iter().any(|t| t == "Warnings · 1"));
+        assert!(texts.iter().any(|t| t == "Notices · 1"));
+        assert!(texts.iter().any(|t| t.contains("No index on created_at")));
+        assert!(texts.iter().any(|t| t.contains("Notice text")));
+        assert!(texts.iter().any(|t| t.contains("omitted; the scan")));
+    }
+
+    #[test]
+    fn schema_suggested_sql_copy_button_is_mounted_and_copies_the_ddl() {
+        let state = State {
+            overview: crate::overview::OverviewState {
+                scan: ScanState {
+                    data: Some(my_dbms_ffi::SchemaScanRecord {
+                        findings: vec![warning()],
+                        tables_examined: 1,
+                        rows_examined: 1,
+                        truncated: false,
+                    }),
+                    ..ScanState::default()
+                },
+                ..crate::overview::OverviewState::default()
+            },
+            ..State::default()
+        };
+        assert_eq!(
+            click_and_read(state, schema_view_fn, "schema-scan-copy-0"),
+            "CREATE INDEX ix ON events(created_at)"
+        );
+    }
+
+    #[test]
+    fn trigger_loading_missing_data_and_truncated_source_are_rendered() {
+        let loading = render(TriggerState {
+            loading: true,
+            ..TriggerState::default()
+        });
+        assert!(loading
+            .iter()
+            .any(|t| t.contains("Reading trigger metadata")));
+
+        let no_data = render(TriggerState {
+            identity: Some(("p".into(), "db".into(), "t".into())),
+            ..TriggerState::default()
+        });
+        assert!(no_data
+            .iter()
+            .any(|t| t.contains("No trigger metadata was read")));
+
+        let mut truncated = state_with(vec![TriggerRecord {
+            name: "trg".into(),
+            event: "INSERT".into(),
+            timing: "BEFORE".into(),
+            orientation: "ROW".into(),
+            source: "BEGIN".into(),
+            source_truncated: true,
+        }]);
+        truncated.identity = None;
+        let texts = render(truncated);
+        assert!(texts
+            .iter()
+            .any(|t| t.contains("truncated by the bounded read")));
+        assert!(texts.iter().any(|t| t.contains("trg")));
+    }
+
+    #[test]
+    fn object_source_loading_error_and_invalidation_are_rendered() {
+        let loading = render_object(ObjectSourceState {
+            identity: Some(("p".into(), "db".into())),
+            loading: true,
+            ..ObjectSourceState::default()
+        });
+        assert!(loading.iter().any(|t| t.contains("Reading definition")));
+
+        let error = render_object(ObjectSourceState {
+            identity: Some(("p".into(), "db".into())),
+            error: Some("Definition unavailable".into()),
+            ..ObjectSourceState::default()
+        });
+        assert!(error.iter().any(|t| t == "Definition unavailable"));
+
+        let mut state = ObjectSourceState {
+            identity: Some(("p".into(), "db".into())),
+            kind: "VIEW".into(),
+            schema: "dbo".into(),
+            name: "v".into(),
+            qualified_name: "`db`.`v`".into(),
+            source: Some("CREATE VIEW v AS SELECT 1".into()),
+            error: Some("stale".into()),
+            loading: true,
+            generation: 9,
+        };
+        invalidate_object_source(&mut state);
+        assert_eq!(state.identity, None);
+        assert!(state.kind.is_empty() && state.schema.is_empty());
+        assert!(state.name.is_empty() && state.qualified_name.is_empty());
+        assert!(state.source.is_none() && state.error.is_none());
+        assert!(!state.loading);
+        assert!(render_object(state).is_empty());
+    }
+
+    #[test]
+    fn trigger_and_object_copy_buttons_carry_the_exact_bounded_source() {
+        let mut s = State::default();
+        s.overview.triggers = state_with(vec![TriggerRecord {
+            name: "trg_copy".into(),
+            event: "UPDATE".into(),
+            timing: "AFTER".into(),
+            orientation: "ROW".into(),
+            source: "SET NEW.x = 1".into(),
+            source_truncated: false,
+        }]);
+        assert_eq!(
+            click_and_read(s, trigger_view_fn, "trigger-copy-trg_copy"),
+            "SET NEW.x = 1"
+        );
+
+        let mut s = State::default();
+        s.overview.object_source = ObjectSourceState {
+            identity: Some(("p".into(), "db".into())),
+            kind: "VIEW".into(),
+            name: "v".into(),
+            qualified_name: "`db`.`v`".into(),
+            source: Some("CREATE VIEW v AS SELECT 1".into()),
+            ..ObjectSourceState::default()
+        };
+        assert_eq!(
+            click_and_read(s, object_view_fn, "object-source-copy"),
+            "CREATE VIEW v AS SELECT 1"
+        );
+    }
 }

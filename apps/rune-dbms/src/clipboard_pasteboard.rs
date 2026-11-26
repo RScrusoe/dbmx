@@ -593,4 +593,53 @@ mod tests {
         std::thread::sleep(Duration::from_millis(80));
         assert!(!committed.load(Ordering::SeqCst));
     }
+
+    #[test]
+    fn write_types_stops_at_a_later_refusal_and_keeps_plain_text_last() {
+        struct LateRefusal {
+            seen: RefCell<Vec<PasteboardType>>,
+        }
+        impl PasteboardTypes for LateRefusal {
+            fn set(&self, kind: PasteboardType, _: &str) -> Result<(), String> {
+                self.seen.borrow_mut().push(kind);
+                if kind == PasteboardType::TabularText {
+                    Err("spreadsheet form refused".into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let sink = LateRefusal {
+            seen: RefCell::new(Vec::new()),
+        };
+        assert_eq!(
+            write_types(&forms(), &sink).unwrap_err(),
+            "spreadsheet form refused"
+        );
+        assert_eq!(
+            *sink.seen.borrow(),
+            vec![PasteboardType::Html, PasteboardType::TabularText]
+        );
+        assert!(!sink.seen.borrow().contains(&PasteboardType::String));
+    }
+
+    #[test]
+    fn caller_ack_timeout_is_reported_when_the_dispatch_never_drains_the_job() {
+        let (dispatched_tx, dispatched_rx) = mpsc::channel::<PasteboardJob>();
+        let result = write_bounded_with(
+            || Ok(3u64),
+            |_| Ok(()),
+            move |job| {
+                std::thread::sleep(Duration::from_millis(120));
+                let _ = dispatched_tx.send(job);
+            },
+            Duration::from_millis(20),
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("pasteboard commit"), "error {error}");
+        let job = dispatched_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the worker still dispatched the job");
+        job();
+    }
 }
