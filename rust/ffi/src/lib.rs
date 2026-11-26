@@ -15043,4 +15043,1885 @@ mod tests {
             MysqlCancelOutcome::AlreadyFinished
         ));
     }
+
+    #[test]
+    #[ignore = "requires the seeded MySQL integration container"]
+    fn live_mysql_connection_tests_cover_saved_draft_and_missing_database_paths() {
+        let (_directory, engine, profile_id, database) = live_engine_and_profile();
+        engine
+            .test_profile(profile_id.clone())
+            .expect("saved profile should test");
+        engine
+            .reconnect_profile(profile_id.clone())
+            .expect("reconnect should rebuild the pool");
+
+        let mut live = input("");
+        live.host = std::env::var("MYSQL_TEST_HOST").expect("host must be set");
+        live.port = std::env::var("MYSQL_TEST_PORT")
+            .expect("port must be set")
+            .parse()
+            .expect("port parses");
+        live.username = std::env::var("MYSQL_TEST_USERNAME").unwrap_or_default();
+        live.password = std::env::var("MYSQL_TEST_PASSWORD").unwrap_or_default();
+        live.tls_mode = ProfileTlsMode::Disabled;
+        live.access_mode = ProfileAccessMode::ReadWrite;
+        live.default_database = Some(database.clone());
+        engine
+            .test_connection(live.clone())
+            .expect("draft connection should test");
+        test_draft_connection(live.clone()).expect("free draft connection should test");
+
+        // A saved profile reuses its stored credential when the caller does not
+        // supply a replacement, even if the form carries a stale password.
+        let mut saved_input = live.clone();
+        saved_input.id = profile_id.clone();
+        saved_input.replace_saved_password = false;
+        saved_input.password = "not-the-stored-password".to_owned();
+        engine
+            .test_connection(saved_input)
+            .expect("saved credential should be used");
+
+        let mut missing = live;
+        missing.id = "profile-missing-database".to_owned();
+        missing.default_database = Some("mydbms_it_database_does_not_exist".to_owned());
+        let missing_id = engine
+            .save_profile(missing.clone())
+            .expect("missing-database profile saves")
+            .id;
+        assert!(matches!(
+            engine.test_profile(missing_id.clone()),
+            Err(ExplorerError::Explorer)
+        ));
+        assert!(matches!(
+            engine.test_connection(missing),
+            Err(ExplorerError::Explorer)
+        ));
+
+        // D1 needs no live server to resolve a target; its wrangler probe fails
+        // locally but the connection-test branch itself still runs.
+        let _ = test_draft_connection(d1_input(Some("shop1-prod")));
+    }
+
+    #[test]
+    #[ignore = "requires the seeded MySQL integration container"]
+    #[allow(clippy::too_many_lines)]
+    fn live_mysql_missing_table_errors_keep_their_typed_categories() {
+        let (_directory, engine, profile_id, database) = live_engine_and_profile();
+        let ghost = "mydbms_it_missing_table".to_owned();
+        engine
+            .write_cached_schema(
+                &profile_id,
+                &database,
+                &ghost,
+                &fixture_columns(),
+                None,
+                &[],
+            )
+            .expect("ghost schema should be cached");
+        let target = vec![PrimaryKeyValueInput {
+            column: "id".to_owned(),
+            value: "1".to_owned(),
+        }];
+        let export = TableExportInput {
+            after_primary_key: None,
+            offset: 0,
+            page_size: 10,
+        };
+
+        assert!(engine
+            .estimate_table_rows(
+                profile_id.clone(),
+                database.clone(),
+                ghost.clone(),
+                browse_input(0, BrowsePageSize::TwentyFive),
+            )
+            .is_err());
+        assert!(engine
+            .count_table_rows(
+                profile_id.clone(),
+                database.clone(),
+                ghost.clone(),
+                browse_input(0, BrowsePageSize::TwentyFive),
+            )
+            .is_err());
+        assert!(engine
+            .create_table_sql(profile_id.clone(), database.clone(), ghost.clone())
+            .is_err());
+        let _ = engine.table_overview(profile_id.clone(), database.clone(), ghost.clone());
+        assert!(engine
+            .export_table_page(
+                profile_id.clone(),
+                database.clone(),
+                ghost.clone(),
+                export.clone(),
+                None,
+            )
+            .is_err());
+        assert!(engine
+            .read_cell(
+                "ghost-tab".to_owned(),
+                profile_id.clone(),
+                database.clone(),
+                ghost.clone(),
+                CellReadInput {
+                    target_column: "id".to_owned(),
+                    primary_key_values: target.clone(),
+                },
+            )
+            .is_err());
+        let update = CellUpdateInput {
+            target_column: "id".to_owned(),
+            primary_key_values: target.clone(),
+            new_value: Some("2".to_owned()),
+        };
+        assert!(engine
+            .update_cell(
+                "ghost-tab".to_owned(),
+                profile_id.clone(),
+                database.clone(),
+                ghost.clone(),
+                update.clone(),
+            )
+            .is_err());
+        assert!(engine
+            .preview_cell_update(
+                "ghost-tab".to_owned(),
+                profile_id.clone(),
+                database.clone(),
+                ghost.clone(),
+                update,
+            )
+            .is_err());
+        let delete = RowDeleteInput {
+            rows: vec![RowDeleteRowInput {
+                primary_key_values: target,
+            }],
+        };
+        assert!(engine
+            .delete_rows(
+                "ghost-tab".to_owned(),
+                profile_id.clone(),
+                database.clone(),
+                ghost.clone(),
+                delete.clone(),
+            )
+            .is_err());
+        assert!(engine
+            .preview_row_delete(
+                "ghost-tab".to_owned(),
+                profile_id.clone(),
+                database.clone(),
+                ghost.clone(),
+                delete,
+            )
+            .is_err());
+        assert!(engine
+            .resolve_database(profile_id.clone(), ghost.clone())
+            .expect("resolve should answer")
+            .is_none());
+        if let Some(mut snapshot) = engine
+            .begin_export_snapshot(profile_id.clone())
+            .expect("snapshot should start")
+        {
+            assert!(engine
+                .export_table_page_in_snapshot(
+                    &mut snapshot,
+                    profile_id,
+                    database,
+                    ghost,
+                    export,
+                    None,
+                )
+                .is_err());
+            engine.runtime.block_on(async move { drop(snapshot) });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the seeded MySQL integration container"]
+    #[allow(clippy::too_many_lines)]
+    fn live_mysql_continuation_writes_and_live_tab_eviction_are_typed() {
+        let (_directory, engine, profile_id, database) = live_engine_and_profile();
+
+        // A no-op DDL still takes the whole-database invalidation path without
+        // changing the shared fixture schema other live tests compare.
+        let whole_database = engine
+            .execute_query_continuation_detailed(
+                profile_id.clone(),
+                database.clone(),
+                QueryInput {
+                    sql: "DROP VIEW IF EXISTS mydbms_it_missing_view".to_owned(),
+                    row_limit: 1,
+                },
+            )
+            .expect("DDL should execute through the continuation path");
+        assert!(matches!(
+            whole_database,
+            super::QueryContinuationStartOutcome::SinglePage { .. }
+        ));
+        let tables = engine
+            .execute_query_continuation_detailed(
+                profile_id.clone(),
+                database.clone(),
+                QueryInput {
+                    sql: "UPDATE composite_pk SET note = note WHERE tenant_id = 999".to_owned(),
+                    row_limit: 1,
+                },
+            )
+            .expect("write should execute through the continuation path");
+        assert!(matches!(
+            tables,
+            super::QueryContinuationStartOutcome::SinglePage { .. }
+        ));
+        assert!(engine
+            .execute_query_continuation_detailed(
+                profile_id.clone(),
+                database.clone(),
+                QueryInput {
+                    sql: "ALTER TABLE mydbms_it_missing_table ADD COLUMN note INT".to_owned(),
+                    row_limit: 1,
+                },
+            )
+            .is_err());
+
+        let tracked = engine
+            .execute_query_continuation_detailed_with_run_token(
+                profile_id.clone(),
+                database.clone(),
+                QueryInput {
+                    sql: "SELECT * FROM wide_rows".to_owned(),
+                    row_limit: 2,
+                },
+                303,
+            )
+            .expect("tracked continuation should start");
+        assert!(matches!(
+            tracked,
+            super::QueryContinuationStartOutcome::Started { .. }
+                | super::QueryContinuationStartOutcome::EvictedLiveTab { .. }
+        ));
+        assert!(engine
+            .mysql_connection_id_for_run(profile_id.clone(), 303)
+            .is_err());
+
+        // Fill every continuation slot with a live guard so the next buffer
+        // must sacrifice one and report the eviction rather than silently
+        // invalidating an open console tab.
+        let guards: Vec<QueryContinuationGuard> = (0..7)
+            .map(|_| {
+                let outcome = engine.query_continuations.start_detailed(
+                    continuation_test_page(5),
+                    2,
+                    0,
+                    false,
+                );
+                match outcome {
+                    ContinuationStartOutcome::Buffered { id, .. } => {
+                        QueryContinuationGuard::new(Arc::clone(&engine.query_continuations), id)
+                    }
+                    other => panic!("expected a buffered continuation, got {other:?}"),
+                }
+            })
+            .collect();
+        let evicted = engine
+            .execute_query_continuation_detailed(
+                profile_id.clone(),
+                database.clone(),
+                QueryInput {
+                    sql: "SELECT * FROM wide_rows".to_owned(),
+                    row_limit: 2,
+                },
+            )
+            .expect("continuation should start after eviction");
+        assert!(matches!(
+            evicted,
+            super::QueryContinuationStartOutcome::EvictedLiveTab { .. }
+        ));
+        assert!(matches!(
+            engine.execute_query_continuation(
+                profile_id.clone(),
+                database.clone(),
+                QueryInput {
+                    sql: "SELECT * FROM wide_rows".to_owned(),
+                    row_limit: 2,
+                },
+            ),
+            Ok(super::QueryContinuationStart { guard: Some(_), .. })
+        ));
+        drop(guards);
+    }
+
+    #[test]
+    #[ignore = "requires the seeded MySQL integration container"]
+    #[allow(clippy::too_many_lines)]
+    fn live_mysql_metadata_and_cancel_guards_cover_query_paths() {
+        let (_directory, engine, profile_id, database) = live_engine_and_profile();
+        let ddl = engine
+            .create_table_sql(
+                profile_id.clone(),
+                database.clone(),
+                "composite_pk".to_owned(),
+            )
+            .expect("server DDL should load");
+        assert!(ddl.contains("CREATE TABLE"));
+        let foreign_keys = engine
+            .ensure_foreign_keys(&profile_id, &database, "composite_pk")
+            .expect("foreign keys should load");
+        assert!(foreign_keys.is_empty());
+        assert!(engine
+            .ensure_foreign_keys(&profile_id, &database, "composite_pk")
+            .expect("memoized foreign keys should load")
+            .is_empty());
+
+        // A table without a primary key cannot serve a cell read; the connector
+        // failure must keep its stable typed category across the FFI boundary.
+        assert!(matches!(
+            engine.read_cell(
+                "no-pk-tab".to_owned(),
+                profile_id.clone(),
+                database.clone(),
+                "no_pk".to_owned(),
+                CellReadInput {
+                    target_column: "label".to_owned(),
+                    primary_key_values: Vec::new(),
+                },
+            ),
+            Err(ExplorerError::InvalidCellUpdate)
+        ));
+
+        let mut read_only = input("");
+        read_only.id = "live-read-only".to_owned();
+        read_only.host = std::env::var("MYSQL_TEST_HOST").expect("host must be set");
+        read_only.port = std::env::var("MYSQL_TEST_PORT")
+            .expect("port must be set")
+            .parse()
+            .expect("port parses");
+        read_only.username = std::env::var("MYSQL_TEST_USERNAME").unwrap_or_default();
+        read_only.password = std::env::var("MYSQL_TEST_PASSWORD").unwrap_or_default();
+        read_only.tls_mode = ProfileTlsMode::Disabled;
+        read_only.default_database = Some(database.clone());
+        read_only.access_mode = ProfileAccessMode::ReadOnly;
+        let read_only_id = engine
+            .save_profile(read_only)
+            .expect("read-only profile saves")
+            .id;
+        let denied = engine.execute_query(
+            read_only_id,
+            database.clone(),
+            QueryInput {
+                sql: "DELETE FROM composite_pk WHERE tenant_id = 999".to_owned(),
+                row_limit: 1,
+            },
+        );
+        assert!(denied.is_err(), "read-only profile must refuse a write");
+
+        let tracked = engine
+            .execute_query_with_run_token(
+                profile_id.clone(),
+                database.clone(),
+                QueryInput {
+                    sql: "SELECT 1".to_owned(),
+                    row_limit: 1,
+                },
+                91,
+            )
+            .expect("tracked query should run");
+        assert_eq!(tracked.row_count, 1);
+        assert!(engine
+            .mysql_connection_id_for_run(profile_id.clone(), 91)
+            .is_err());
+        let connection_id = engine
+            .mysql_connection_id(profile_id.clone())
+            .expect("the tracked query should have captured a connection id");
+        let (slot, guard) = engine
+            .register_query_run_connection_id(&profile_id, 92)
+            .expect("run registration should succeed");
+        *slot.lock().expect("capture slot should unlock") = Some(connection_id);
+        let _ = engine
+            .cancel_mysql_query_for_run(profile_id.clone(), 92)
+            .expect("resolved cancellation should be typed");
+        drop(guard);
+        assert!(engine
+            .execute_query(
+                profile_id.clone(),
+                database.clone(),
+                QueryInput {
+                    sql: "ALTER TABLE mydbms_it_missing_table ADD COLUMN note INT".to_owned(),
+                    row_limit: 1,
+                },
+            )
+            .is_err());
+        assert!(matches!(
+            engine.cancel_mysql_query(profile_id.clone(), 0),
+            Err(ExplorerError::InvalidQuery)
+        ));
+        assert!(matches!(
+            engine.cancel_mysql_query_for_run(profile_id.clone(), 91),
+            Ok(MysqlCancelOutcome::AlreadyFinished)
+        ));
+        assert!(matches!(
+            engine.execute_explain(
+                profile_id.clone(),
+                database.clone(),
+                "DELETE FROM composite_pk".to_owned(),
+                true,
+            ),
+            Err(ExplorerError::InvalidQuery)
+        ));
+
+        let d1 = engine
+            .save_profile(d1_input(Some("shop1-prod")))
+            .expect("D1 profile saves");
+        assert!(matches!(
+            engine.cancel_mysql_query(d1.id.clone(), 1),
+            Err(ExplorerError::InvalidQuery)
+        ));
+        assert!(matches!(
+            engine.mysql_connection_id_for_run(d1.id.clone(), 1),
+            Err(ExplorerError::InvalidQuery)
+        ));
+        assert!(matches!(
+            engine.cancel_mysql_query_for_run(d1.id, 1),
+            Err(ExplorerError::InvalidQuery)
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires the seeded MySQL integration container"]
+    #[allow(clippy::too_many_lines)]
+    fn live_mysql_stale_schema_retries_cover_fresh_state_and_cache_evictions() {
+        let (_directory, engine, profile_id, database) = live_engine_and_profile();
+        let table = "composite_pk".to_owned();
+        let stale = vec![ColumnDescription {
+            name: "missing_column".to_owned(),
+            data_type: "varchar(16)".to_owned(),
+            nullable: true,
+            column_key: String::new(),
+            is_auto_increment: false,
+        }];
+
+        engine
+            .invalidate_explorer(&profile_id)
+            .expect("schema memo should be cleared");
+        engine
+            .write_cached_schema(&profile_id, &database, &table, &stale, None, &[])
+            .expect("stale schema should cache");
+        let recovered = engine
+            .browse_page(
+                profile_id.clone(),
+                database.clone(),
+                table.clone(),
+                browse_input(0, BrowsePageSize::TwentyFive),
+                None,
+            )
+            .expect("fresh-state retry should recover from stale columns");
+        assert!(recovered.row_count > 0);
+
+        engine
+            .invalidate_explorer(&profile_id)
+            .expect("schema memo should be cleared again");
+        engine
+            .write_cached_schema(&profile_id, &database, &table, &stale, None, &[])
+            .expect("stale schema should cache again");
+        let sorted = engine
+            .browse_page_in_session_with_sorts(
+                "stale-sorted-tab".to_owned(),
+                profile_id.clone(),
+                database.clone(),
+                table.clone(),
+                browse_input(0, BrowsePageSize::TwentyFive),
+                vec![sort("external_id", false)],
+                false,
+                None,
+            )
+            .expect("sorted fresh-state retry should recover");
+        assert!(sorted.row_count > 0);
+
+        let keyset_table = "wide_rows".to_owned();
+        engine
+            .invalidate_explorer(&profile_id)
+            .expect("schema memo should be cleared again");
+        engine
+            .write_cached_schema(&profile_id, &database, &keyset_table, &stale, None, &[])
+            .expect("stale schema should cache again");
+        let keyset = engine
+            .browse_keyset_page_in_session(
+                "stale-keyset-tab".to_owned(),
+                profile_id.clone(),
+                database.clone(),
+                keyset_table,
+                browse_input(0, BrowsePageSize::TwentyFive),
+                None,
+                false,
+                None,
+            )
+            .expect("keyset fresh-state retry should recover");
+        assert!(keyset.next_primary_key.is_some());
+
+        // A table that really is missing keeps the retry failure typed instead
+        // of deleting the last good cached schema.
+        let ghost = "mydbms_ghost_table".to_owned();
+        engine
+            .write_cached_schema(&profile_id, &database, &ghost, &stale, None, &[])
+            .expect("ghost schema should cache");
+        assert!(engine
+            .browse_page(
+                profile_id.clone(),
+                database.clone(),
+                ghost.clone(),
+                browse_input(0, BrowsePageSize::TwentyFive),
+                None,
+            )
+            .is_err());
+
+        // Pre-fill each session cache with a nearly full synthetic entry so the
+        // next successful fetch reports one eviction through diagnostics.
+        let fill = |session: &str, extra_sorts: Vec<TableSortInput>| {
+            let key = session_key_parts(session, &profile_id, &database, "composite_pk");
+            let mut cache = engine
+                .table_sessions
+                .lock()
+                .expect("table session cache should unlock");
+            if extra_sorts.is_empty() {
+                cache.insert_with_estimated_bytes(
+                    key,
+                    browse_input(0, BrowsePageSize::TwentyFive),
+                    Arc::new(fixture_page(1)),
+                    TABLE_SESSION_CACHE_MAX_BYTES - 1,
+                );
+            } else {
+                cache.insert_with_estimated_bytes_and_sorts(
+                    key,
+                    browse_input(0, BrowsePageSize::TwentyFive),
+                    extra_sorts,
+                    Arc::new(fixture_page(1)),
+                    TABLE_SESSION_CACHE_MAX_BYTES - 1,
+                );
+            }
+        };
+        fill("evict-offset", Vec::new());
+        engine
+            .browse_page_in_session(
+                "evict-offset".to_owned(),
+                profile_id.clone(),
+                database.clone(),
+                table.clone(),
+                browse_input(0, BrowsePageSize::TwentyFive),
+                true,
+                None,
+            )
+            .expect("offset page should fetch after eviction");
+        fill("evict-sorted", vec![sort("external_id", false)]);
+        engine
+            .browse_page_in_session_with_sorts(
+                "evict-sorted".to_owned(),
+                profile_id.clone(),
+                database.clone(),
+                table.clone(),
+                browse_input(0, BrowsePageSize::TwentyFive),
+                vec![sort("external_id", false)],
+                true,
+                None,
+            )
+            .expect("sorted page should fetch after eviction");
+        fill("evict-keyset", Vec::new());
+        engine
+            .browse_keyset_page_in_session(
+                "evict-keyset".to_owned(),
+                profile_id.clone(),
+                database.clone(),
+                table.clone(),
+                browse_input(0, BrowsePageSize::TwentyFive),
+                None,
+                true,
+                None,
+            )
+            .expect("keyset page should fetch after eviction");
+
+        // The second identical request is served from the retained snapshot.
+        engine
+            .browse_page_in_session(
+                "evict-offset".to_owned(),
+                profile_id,
+                database,
+                table,
+                browse_input(0, BrowsePageSize::TwentyFive),
+                false,
+                None,
+            )
+            .expect("cached page should be restored");
+    }
+
+    #[test]
+    fn filter_operator_boundary_mappings_cover_every_variant() {
+        let operators = [
+            TableFilterOperator::Contains,
+            TableFilterOperator::DoesNotContain,
+            TableFilterOperator::StartsWith,
+            TableFilterOperator::DoesNotStartWith,
+            TableFilterOperator::EndsWith,
+            TableFilterOperator::DoesNotEndWith,
+            TableFilterOperator::MatchesRegex,
+            TableFilterOperator::DoesNotMatchRegex,
+            TableFilterOperator::Equal,
+            TableFilterOperator::NotEqual,
+            TableFilterOperator::In,
+            TableFilterOperator::NotIn,
+            TableFilterOperator::GreaterThan,
+            TableFilterOperator::GreaterOrEqual,
+            TableFilterOperator::LessThan,
+            TableFilterOperator::LessOrEqual,
+            TableFilterOperator::Between,
+            TableFilterOperator::NotBetween,
+            TableFilterOperator::IsEmpty,
+            TableFilterOperator::IsNotEmpty,
+            TableFilterOperator::IsTrue,
+            TableFilterOperator::IsFalse,
+            TableFilterOperator::JsonContains,
+            TableFilterOperator::JsonDoesNotContain,
+            TableFilterOperator::HasJsonPath,
+            TableFilterOperator::DoesNotHaveJsonPath,
+            TableFilterOperator::IsNull,
+            TableFilterOperator::IsNotNull,
+        ];
+        for operator in operators {
+            assert_eq!(
+                super::filter_operator_record(table_filter_operator(operator)),
+                operator
+            );
+            assert_eq!(
+                super::filter_operator_name(operator),
+                format!("{operator:?}")
+            );
+        }
+        assert_eq!(browse_page_size_value(BrowsePageSize::OneHundred), 100);
+    }
+
+    #[test]
+    fn stable_error_categories_cover_all_error_and_connector_branches() {
+        let cases = [
+            (ExplorerError::InvalidProfile, "invalid_profile"),
+            (ExplorerError::ProfileNotFound, "profile_not_found"),
+            (ExplorerError::Persistence, "persistence"),
+            (ExplorerError::Connection, "connection"),
+            (ExplorerError::Explorer, "explorer"),
+            (ExplorerError::OperationTimedOut, "timeout"),
+            (ExplorerError::Initialization, "initialization"),
+            (ExplorerError::ReadOnly, "read_only"),
+            (ExplorerError::InvalidCellUpdate, "invalid_cell_update"),
+            (ExplorerError::InvalidRowDelete, "invalid_row_delete"),
+            (ExplorerError::InvalidQuery, "invalid_query"),
+            (ExplorerError::QueryDecode, "query_decode"),
+            (ExplorerError::RowCountMismatch, "row_count_mismatch"),
+            (
+                ExplorerError::InvalidConnectionTimeout,
+                "invalid_connection_timeout",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(explorer_error_kind(&error), expected);
+        }
+
+        let timed_out = ConnectorError::OperationTimedOut { operation: "query" };
+        let connection_failed = ConnectorError::ConnectionFailed { operation: "query" };
+        let other = ConnectorError::UnsupportedOperation { operation: "query" };
+        assert!(matches!(
+            super::map_query_error(&timed_out),
+            ExplorerError::OperationTimedOut
+        ));
+        assert!(matches!(
+            super::map_query_error(&connection_failed),
+            ExplorerError::Connection
+        ));
+        assert!(matches!(
+            super::map_export_error(&timed_out),
+            ExplorerError::OperationTimedOut
+        ));
+        assert!(matches!(
+            super::map_export_error(&connection_failed),
+            ExplorerError::Connection
+        ));
+        assert!(matches!(
+            super::map_query_error(&other),
+            ExplorerError::Explorer
+        ));
+        assert!(matches!(
+            super::map_export_error(&other),
+            ExplorerError::Explorer
+        ));
+        assert!(matches!(
+            super::map_row_delete_error(&other),
+            ExplorerError::Explorer
+        ));
+        assert!(matches!(
+            super::map_cell_update_error(&other),
+            ExplorerError::Explorer
+        ));
+        assert!(matches!(
+            super::map_connection_error(&timed_out),
+            ExplorerError::OperationTimedOut
+        ));
+        assert!(matches!(
+            super::map_connection_error(&connection_failed),
+            ExplorerError::Connection
+        ));
+    }
+
+    #[test]
+    fn diagnostics_signals_preserve_timeout_and_cache_states() {
+        use super::{DiagnosticsEventCacheState, DiagnosticsEventOutcome};
+        use my_dbms_connectors::diagnostics::DiagnosticCacheState;
+
+        let recorder = DiagnosticsRecorder::new();
+        recorder.set_enabled(true);
+        recorder.record_signal(
+            "cache",
+            Some("tenant_a"),
+            Some("orders"),
+            DiagnosticOutcome::Timeout,
+            DiagnosticDetails {
+                cache_state: Some(DiagnosticCacheState::Hit),
+                ..DiagnosticDetails::default()
+            },
+        );
+        recorder.record_signal(
+            "cache",
+            None,
+            None,
+            DiagnosticOutcome::Error,
+            DiagnosticDetails {
+                cache_state: Some(DiagnosticCacheState::Eviction),
+                ..DiagnosticDetails::default()
+            },
+        );
+        let record = super::diagnostics_snapshot_record(recorder.snapshot(10));
+        assert_eq!(record.events.len(), 2);
+        assert_eq!(record.events[0].outcome, DiagnosticsEventOutcome::Timeout);
+        assert_eq!(
+            record.events[0].cache_state,
+            Some(DiagnosticsEventCacheState::Hit)
+        );
+        assert_eq!(
+            record.events[1].cache_state,
+            Some(DiagnosticsEventCacheState::Eviction)
+        );
+    }
+
+    #[test]
+    fn guarded_conflict_preserves_loaded_server_and_mine_values() {
+        let outcome = super::GuardedCellWriteOutcome::from(
+            my_dbms_connectors::GuardedCellUpdateOutcome::Conflict {
+                loaded: Some("loaded".to_owned()),
+                server: Some("server".to_owned()),
+                mine: Some("mine".to_owned()),
+            },
+        );
+        assert_eq!(
+            outcome,
+            super::GuardedCellWriteOutcome::Conflict {
+                loaded: Some("loaded".to_owned()),
+                server: Some("server".to_owned()),
+                mine: Some("mine".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn json_escaping_and_truncation_cover_boundary_characters() {
+        let mut summary = String::new();
+        super::push_escaped_json(&mut summary, "quote\" slash\\ tab\t emoji🚀");
+        assert_eq!(summary, "quote\\\" slash\\\\ tab\\u0009 emoji🚀");
+        assert_eq!(truncate_to("abcdef", 3), "abc");
+        assert_eq!(truncate_to("a🚀b", 2), "a");
+        let mut event = UsageEvent::minimal(0, UsageEventKind::QueryRun);
+        event.profile_name = Some("p".repeat(300));
+        event.sql_text = Some("x".repeat(9000));
+        super::sanitize_usage_event(&mut event);
+        assert_eq!(event.profile_name.as_deref().map(str::len), Some(256));
+        assert_eq!(event.sql_text.as_deref().map(str::len), Some(8192));
+        assert_eq!(
+            super::keyset_domain_cursor(Some(&keyset_cursor("7")))
+                .map(|values| values[0].value.clone()),
+            Some("7".to_owned())
+        );
+        assert_eq!(super::keyset_domain_cursor(None), None);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn navigation_preferences_and_guards_cover_success_and_failure_paths() {
+        let (_directory, engine) = open_usage_engine();
+        assert!(matches!(
+            ExplorerEngine::open(String::new()),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        let profile = engine
+            .save_profile(input("secret-not-logged"))
+            .expect("profile saves");
+        let profile_id = profile.id;
+
+        engine
+            .record_recent_database(profile_id.clone(), "tenant_a".to_owned())
+            .expect("recent database records");
+        assert!(engine
+            .recent_databases(profile_id.clone())
+            .expect("recent databases load")
+            .contains(&"tenant_a".to_owned()));
+        engine
+            .record_recent_quick_connect(
+                profile_id.clone(),
+                "tenant_a".to_owned(),
+                "orders".to_owned(),
+            )
+            .expect("quick connect records");
+        assert_eq!(
+            engine
+                .recent_quick_connects()
+                .expect("quick connects load")
+                .len(),
+            1
+        );
+        engine
+            .record_recent_visited_table(
+                profile_id.clone(),
+                "tenant_a".to_owned(),
+                "orders".to_owned(),
+            )
+            .expect("visited table records");
+        assert_eq!(
+            engine
+                .recent_visited_tables()
+                .expect("visited tables load")
+                .len(),
+            1
+        );
+        let preference = TableBrowsePreferenceRecord {
+            filters: vec![TableFilterInput {
+                column: "id".to_owned(),
+                operator: TableFilterOperator::IsNull,
+                value: None,
+                second_value: None,
+            }],
+            sort: Some(TableSortInput {
+                column: "id".to_owned(),
+                direction: TableSortDirection::Ascending,
+            }),
+        };
+        engine
+            .save_table_browse_preference(
+                profile_id.clone(),
+                "tenant_a".to_owned(),
+                "orders".to_owned(),
+                preference,
+            )
+            .expect("preference saves");
+        let loaded = engine
+            .read_table_browse_preference(
+                profile_id.clone(),
+                "tenant_a".to_owned(),
+                "orders".to_owned(),
+            )
+            .expect("preference loads")
+            .expect("saved preference exists");
+        assert_eq!(loaded.filters[0].operator, TableFilterOperator::IsNull);
+        assert_eq!(loaded.sort.expect("sort saved").column, "id");
+        engine
+            .cleanup_usage_events()
+            .expect("usage cleanup should succeed");
+
+        let ghost = "ghost-profile".to_owned();
+        assert!(matches!(
+            engine.delete_profile(String::new()),
+            Err(ExplorerError::InvalidProfile)
+        ));
+        assert!(matches!(
+            engine.test_profile(ghost.clone()),
+            Err(ExplorerError::ProfileNotFound)
+        ));
+        assert!(matches!(
+            engine.search_databases(ghost.clone(), None),
+            Err(ExplorerError::ProfileNotFound)
+        ));
+        assert!(matches!(
+            engine.search_database_catalog(ghost.clone(), None, false),
+            Err(ExplorerError::ProfileNotFound)
+        ));
+        assert!(matches!(
+            engine.resolve_database(ghost.clone(), "tenant_a".to_owned()),
+            Err(ExplorerError::ProfileNotFound)
+        ));
+        assert!(matches!(
+            engine.recent_databases(ghost.clone()),
+            Err(ExplorerError::ProfileNotFound)
+        ));
+        assert!(matches!(
+            engine.record_recent_database(ghost.clone(), "tenant_a".to_owned()),
+            Err(ExplorerError::ProfileNotFound)
+        ));
+        assert!(matches!(
+            engine.recent_quick_connects(),
+            Ok(ref records) if records.len() == 1
+        ));
+        assert!(matches!(
+            engine.record_recent_quick_connect(
+                ghost.clone(),
+                "tenant_a".to_owned(),
+                "orders".to_owned()
+            ),
+            Err(ExplorerError::ProfileNotFound)
+        ));
+        assert!(matches!(
+            engine.record_recent_visited_table(
+                ghost.clone(),
+                "tenant_a".to_owned(),
+                "orders".to_owned()
+            ),
+            Err(ExplorerError::ProfileNotFound)
+        ));
+        assert!(matches!(
+            engine.read_table_browse_preference(
+                ghost.clone(),
+                "tenant_a".to_owned(),
+                "orders".to_owned()
+            ),
+            Err(ExplorerError::ProfileNotFound)
+        ));
+        assert!(matches!(
+            engine.save_table_browse_preference(
+                ghost,
+                "tenant_a".to_owned(),
+                "orders".to_owned(),
+                TableBrowsePreferenceRecord {
+                    filters: Vec::new(),
+                    sort: None,
+                }
+            ),
+            Err(ExplorerError::ProfileNotFound)
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn exported_session_methods_validate_the_session_before_any_database_work() {
+        let (_directory, engine) = open_usage_engine();
+        let blank = String::new();
+        let database = "tenant_a".to_owned();
+        let table = "orders".to_owned();
+        let update = CellUpdateInput {
+            target_column: "status".to_owned(),
+            primary_key_values: Vec::new(),
+            new_value: None,
+        };
+        let delete = RowDeleteInput { rows: Vec::new() };
+        for result in [
+            engine
+                .browse_page_in_session(
+                    blank.clone(),
+                    blank.clone(),
+                    database.clone(),
+                    table.clone(),
+                    browse_input(0, BrowsePageSize::TwentyFive),
+                    false,
+                    None,
+                )
+                .map(|_| ()),
+            engine
+                .browse_page_in_session_with_sorts(
+                    blank.clone(),
+                    blank.clone(),
+                    database.clone(),
+                    table.clone(),
+                    browse_input(0, BrowsePageSize::TwentyFive),
+                    Vec::new(),
+                    false,
+                    None,
+                )
+                .map(|_| ()),
+            engine
+                .restore_table_session(
+                    blank.clone(),
+                    blank.clone(),
+                    database.clone(),
+                    table.clone(),
+                )
+                .map(|_| ()),
+            engine
+                .probe_table_session(
+                    blank.clone(),
+                    blank.clone(),
+                    database.clone(),
+                    table.clone(),
+                    browse_input(0, BrowsePageSize::TwentyFive),
+                )
+                .map(|_| ()),
+            engine.update_cell(
+                blank.clone(),
+                blank.clone(),
+                database.clone(),
+                table.clone(),
+                update.clone(),
+            ),
+            engine
+                .read_cell(
+                    blank.clone(),
+                    blank.clone(),
+                    database.clone(),
+                    table.clone(),
+                    CellReadInput {
+                        target_column: "status".to_owned(),
+                        primary_key_values: Vec::new(),
+                    },
+                )
+                .map(|_| ()),
+            engine
+                .delete_rows(
+                    blank.clone(),
+                    blank.clone(),
+                    database.clone(),
+                    table.clone(),
+                    delete.clone(),
+                )
+                .map(|_| ()),
+            engine
+                .preview_cell_update(
+                    blank.clone(),
+                    blank.clone(),
+                    database.clone(),
+                    table.clone(),
+                    update.clone(),
+                )
+                .map(|_| ()),
+            engine
+                .preview_row_delete(
+                    blank.clone(),
+                    blank.clone(),
+                    database.clone(),
+                    table.clone(),
+                    delete,
+                )
+                .map(|_| ()),
+            engine
+                .update_cell_guarded(
+                    blank.clone(),
+                    blank.clone(),
+                    database.clone(),
+                    table.clone(),
+                    update,
+                    None,
+                    false,
+                )
+                .map(|_| ()),
+            engine
+                .browse_keyset_page_in_session(
+                    blank.clone(),
+                    blank,
+                    database,
+                    table,
+                    browse_input(0, BrowsePageSize::TwentyFive),
+                    None,
+                    false,
+                    None,
+                )
+                .map(|_| ()),
+        ] {
+            assert!(matches!(result, Err(ExplorerError::InvalidProfile)));
+        }
+    }
+
+    #[test]
+    fn corrupt_state_and_completion_memo_bounds_are_handled() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let state_path = directory.path().join("corrupt.sqlite");
+        std::fs::write(&state_path, b"not a sqlite database").expect("corrupt file writes");
+        assert!(matches!(
+            ExplorerEngine::open(state_path.to_string_lossy().into_owned()),
+            Err(ExplorerError::Persistence)
+        ));
+
+        let (_directory, engine) = open_usage_engine();
+        engine.save_profile(input("pw")).expect("profile saves");
+        engine
+            .write_cached_table_catalog("profile-a", "tenant_a", &[], false)
+            .expect("empty table catalog caches");
+        for index in 0..=super::COMPLETION_MEMO_MAX_ENTRIES {
+            engine
+                .complete_sql(
+                    "profile-a".to_owned(),
+                    "tenant_a".to_owned(),
+                    format!("SELECT {index}"),
+                    0,
+                    None,
+                )
+                .expect("completion should succeed without a catalog");
+        }
+    }
+
+    #[test]
+    fn cache_removal_helpers_drop_only_matching_entries() {
+        let mut memo = super::SchemaMemo::default();
+        let key = (
+            "profile".to_owned(),
+            "tenant_a".to_owned(),
+            "orders".to_owned(),
+        );
+        memo.primary_keys
+            .insert(key.clone(), Arc::new(vec!["id".to_owned()]));
+        memo.primary_key_versions.insert(key.clone(), 1);
+        memo.foreign_keys.insert(key.clone(), Arc::new(Vec::new()));
+        memo.foreign_key_versions.insert(key.clone(), 1);
+        memo.retain_database("profile", "tenant_a");
+        assert!(memo.primary_keys.is_empty());
+        assert!(memo.foreign_keys.is_empty());
+
+        let mut sessions = TableSessionCache::default();
+        for (session, table) in [("a", "orders"), ("b", "orders"), ("c", "other")] {
+            sessions.insert(
+                session_key_parts(session, "profile", "tenant_a", table),
+                bare_browse_input(0),
+                Arc::new(fixture_page(1)),
+            );
+        }
+        sessions.remove_session("a");
+        sessions.remove_table("profile", "tenant_a", "orders");
+        assert_eq!(sessions.entries.len(), 1);
+        sessions.remove_database("profile", "tenant_a");
+        assert!(sessions.entries.is_empty());
+
+        let mut sessions = TableSessionCache::default();
+        sessions.insert(
+            session_key_parts("a", "profile", "tenant_a", "orders"),
+            bare_browse_input(0),
+            Arc::new(fixture_page(1)),
+        );
+        sessions.remove_profile("profile");
+        assert!(sessions.entries.is_empty());
+
+        let null_page = TablePageRecord {
+            column_chunks: vec![ColumnChunk {
+                kind: ColumnKind::Null,
+                null_bitmap: vec![1],
+                int64_values: Vec::new(),
+                float64_values: Vec::new(),
+                string_values: Vec::new(),
+                binary_values: Vec::new(),
+                truncated_bitmap: Vec::new(),
+            }],
+            ..fixture_page(1)
+        };
+        assert!(
+            estimate_table_session_bytes(&plain_key("null"), &bare_browse_input(0), &null_page) > 0
+        );
+    }
+
+    #[test]
+    fn poisoned_internal_locks_return_initialization_or_persistence_errors() {
+        let poison = |field: &str| {
+            let (_directory, engine) = open_usage_engine();
+            match field {
+                "store" => {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _guard = engine.store.lock().expect("store lock");
+                        panic!("poison store");
+                    }));
+                }
+                "explorers" => {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _guard = engine.explorers.lock().expect("explorers lock");
+                        panic!("poison explorers");
+                    }));
+                }
+                "table_sessions" => {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _guard = engine.table_sessions.lock().expect("sessions lock");
+                        panic!("poison sessions");
+                    }));
+                }
+                "schema_memo" => {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _guard = engine.schema_memo.lock().expect("schema memo lock");
+                        panic!("poison schema memo");
+                    }));
+                }
+                "completion_memo" => {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _guard = engine.completion_memo.lock().expect("completion memo lock");
+                        panic!("poison completion memo");
+                    }));
+                }
+                "query_runs" => {
+                    engine.save_profile(input("")).expect("profile saves");
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _guard = engine
+                            .query_run_connection_ids
+                            .lock()
+                            .expect("query run lock");
+                        panic!("poison query runs");
+                    }));
+                }
+                _ => panic!("unknown lock field"),
+            }
+            engine
+        };
+
+        assert!(matches!(
+            poison("store").list_profiles(),
+            Err(ExplorerError::Persistence)
+        ));
+        assert!(matches!(
+            poison("explorers").explorer_for_profile("profile"),
+            Err(ExplorerError::Initialization)
+        ));
+        assert!(matches!(
+            poison("table_sessions").restore_table_session(
+                "tab".to_owned(),
+                "profile".to_owned(),
+                "tenant_a".to_owned(),
+                "orders".to_owned(),
+            ),
+            Err(ExplorerError::Initialization)
+        ));
+        assert!(matches!(
+            poison("schema_memo").ensure_foreign_keys("profile", "tenant_a", "orders"),
+            Err(ExplorerError::Initialization)
+        ));
+        assert!(matches!(
+            poison("completion_memo").complete_sql(
+                "profile".to_owned(),
+                "tenant_a".to_owned(),
+                "SELECT 1".to_owned(),
+                0,
+                None,
+            ),
+            Err(ExplorerError::Initialization)
+        ));
+        assert!(matches!(
+            poison("query_runs").mysql_connection_id_for_run("profile-a".to_owned(), 7),
+            Err(ExplorerError::Initialization)
+        ));
+    }
+
+    #[test]
+    fn all_connector_errors_map_to_stable_lowercase_categories() {
+        let errors = || {
+            [
+                ConnectorError::InvalidIdentifier { kind: "column" },
+                ConnectorError::BoundExceeded {
+                    kind: "rows",
+                    maximum: 100,
+                },
+                ConnectorError::InvalidBrowseRequest,
+                ConnectorError::DatabaseOperation { operation: "query" },
+                ConnectorError::ConnectionFailed { operation: "query" },
+                ConnectorError::OperationTimedOut { operation: "query" },
+                ConnectorError::TableHasNoColumns,
+                ConnectorError::ReadOnly,
+                ConnectorError::InvalidCellUpdate,
+                ConnectorError::InvalidRowDelete,
+                ConnectorError::TableHasNoPrimaryKey,
+                ConnectorError::CellDecode,
+                ConnectorError::InvalidQuery,
+                ConnectorError::UnsupportedOperation { operation: "query" },
+                ConnectorError::RowCountMismatch {
+                    expected: 1,
+                    actual: 2,
+                },
+            ]
+        };
+        for error in errors() {
+            for mapped in [
+                super::map_connector_error(&error),
+                super::map_query_error(&error),
+                super::map_export_error(&error),
+                super::map_cell_update_error(&error),
+                super::map_row_delete_error(&error),
+                super::map_connection_error(&error),
+            ] {
+                let category = explorer_error_kind(&mapped);
+                assert!(category
+                    .chars()
+                    .all(|character| character.is_ascii_lowercase() || character == '_'));
+            }
+        }
+        assert!(super::is_retryable_browse_error(
+            &ConnectorError::DatabaseOperation { operation: "fetch" }
+        ));
+    }
+
+    #[test]
+    fn write_invalidation_and_catalog_rank_use_stable_decisions() {
+        assert_eq!(
+            plan_write_invalidation("SELECT * FROM orders"),
+            WriteInvalidation::NotAWrite
+        );
+        assert_eq!(
+            plan_write_invalidation("UPDATE orders SET status = 'x'"),
+            WriteInvalidation::Tables(vec!["orders".to_owned()])
+        );
+        assert_eq!(
+            plan_write_invalidation("CALL refresh_all()"),
+            WriteInvalidation::WholeDatabase
+        );
+        assert_eq!(
+            plan_failed_statement_metadata_invalidation("SELECT 1"),
+            WriteInvalidation::NotAWrite
+        );
+        assert_eq!(
+            plan_failed_statement_metadata_invalidation("ALTER TABLE orders ADD COLUMN x INT"),
+            WriteInvalidation::Tables(vec!["orders".to_owned()])
+        );
+
+        let catalog = CachedDatabaseCatalog {
+            databases: vec!["tenant_alpha".to_owned(), "alpha_tenant".to_owned()],
+            has_more: false,
+        };
+        assert_eq!(
+            super::filter_database_catalog(&catalog, Some("tenant")),
+            super::DatabaseCatalogRecord {
+                databases: vec!["tenant_alpha".to_owned(), "alpha_tenant".to_owned()],
+                has_more: false,
+            }
+        );
+        assert_eq!(
+            super::catalog_search_rank("tenant_alpha", &["tenant", "alpha"], "tenant"),
+            Some(0)
+        );
+        assert_eq!(
+            super::catalog_search_rank("alpha_tenant", &["tenant", "alpha"], "tenant"),
+            None
+        );
+        assert_eq!(
+            super::catalog_search_rank("tenant", &["missing"], "tenant"),
+            None
+        );
+    }
+
+    #[test]
+    fn cache_fallback_branches_keep_bounded_state_on_degenerate_inputs() {
+        let key = (
+            "profile".to_owned(),
+            "tenant_a".to_owned(),
+            "orders".to_owned(),
+        );
+        let session_key = session_key_parts("tab", "profile", "tenant_a", "orders");
+        let mut memo = super::SchemaMemo::default();
+        for index in 0..SCHEMA_MEMO_MAX_ENTRIES {
+            memo.entries.insert(
+                (
+                    format!("p{index}"),
+                    "tenant_a".to_owned(),
+                    "orders".to_owned(),
+                ),
+                Arc::new(fixture_columns()),
+            );
+        }
+        assert!(!memo.evict_if_full());
+        memo.data_version = 1;
+        memo.primary_keys
+            .insert(key.clone(), Arc::new(vec!["id".to_owned()]));
+        memo.foreign_keys.insert(key.clone(), Arc::new(Vec::new()));
+        assert!(memo.sync_version(2));
+
+        let mut catalogs = super::TableCatalogMemo::default();
+        for index in 0..TABLE_CATALOG_MEMO_MAX_ENTRIES {
+            catalogs.entries.insert(
+                (format!("p{index}"), "tenant_a".to_owned()),
+                Arc::new(catalog_tables(&["orders"])),
+            );
+        }
+        assert!(!catalogs.insert(
+            &("profile".to_owned(), "tenant_a".to_owned()),
+            Arc::new(catalog_tables(&["x"])),
+            1
+        ));
+
+        let mut sessions = TableSessionCache::default();
+        assert_eq!(
+            sessions.insert_with_estimated_bytes(
+                session_key.clone(),
+                bare_browse_input(0),
+                Arc::new(fixture_page(1)),
+                TABLE_SESSION_CACHE_MAX_BYTES + 1,
+            ),
+            0
+        );
+        assert_eq!(
+            sessions.insert_with_cursor(
+                session_key,
+                bare_browse_input(0),
+                None,
+                None,
+                Arc::new(fixture_page(1)),
+            ),
+            0
+        );
+
+        let (_directory, engine) = open_usage_engine();
+        assert!(engine
+            .invalidate_failed_ddl_metadata("profile", "tenant_a", &WriteInvalidation::NotAWrite)
+            .is_ok());
+        let event = UsageEvent::minimal(0, UsageEventKind::QueryRun);
+        assert!(engine.cached_sort_indexed(&event, "profile").is_none());
+        let export = super::TableExportPageRecord {
+            columns: Some(Vec::new()),
+            column_chunks: Vec::new(),
+            page_size: 25,
+            has_more: false,
+            next_primary_key: None,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 1,
+            column_count: 1,
+            schema_generation: 7,
+        };
+        assert!(super::export_page_for_known_schema(export, Some(7))
+            .columns
+            .is_none());
+    }
+
+    #[test]
+    fn d1_previews_and_snapshot_fallback_do_not_require_wrangler() {
+        let (_directory, engine) = open_usage_engine();
+        let saved = engine
+            .save_profile(d1_input(Some("shop1-prod")))
+            .expect("D1 profile saves");
+        let profile_id = saved.id;
+        engine
+            .write_cached_schema(
+                &profile_id,
+                "shop1-prod",
+                "shops",
+                &fixture_columns(),
+                None,
+                &[],
+            )
+            .expect("D1 schema should cache");
+        let key = (
+            profile_id.clone(),
+            "shop1-prod".to_owned(),
+            "shops".to_owned(),
+        );
+        engine
+            .remember_primary_keys(&key, Arc::new(vec!["id".to_owned()]))
+            .expect("primary key should memoize");
+        let update = CellUpdateInput {
+            target_column: "status".to_owned(),
+            primary_key_values: vec![PrimaryKeyValueInput {
+                column: "id".to_owned(),
+                value: "1".to_owned(),
+            }],
+            new_value: Some("D1 preview".to_owned()),
+        };
+        let sql = engine
+            .preview_cell_update(
+                "d1-tab".to_owned(),
+                profile_id.clone(),
+                "shop1-prod".to_owned(),
+                "shops".to_owned(),
+                update,
+            )
+            .expect("D1 update preview should render without wrangler");
+        assert!(sql.contains("UPDATE"));
+        let delete = RowDeleteInput {
+            rows: vec![RowDeleteRowInput {
+                primary_key_values: vec![PrimaryKeyValueInput {
+                    column: "id".to_owned(),
+                    value: "1".to_owned(),
+                }],
+            }],
+        };
+        assert_eq!(
+            engine
+                .preview_row_delete(
+                    "d1-tab".to_owned(),
+                    profile_id.clone(),
+                    "shop1-prod".to_owned(),
+                    "shops".to_owned(),
+                    delete,
+                )
+                .expect("D1 delete preview should render without wrangler")
+                .len(),
+            1
+        );
+        assert!(engine
+            .begin_export_snapshot(profile_id)
+            .expect("D1 snapshot request should not fail")
+            .is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn telemetry_field_expressions_run_when_a_subscriber_is_installed() {
+        tracing::subscriber::with_default(tracing_subscriber::registry(), || {
+            assert!(matches!(
+                ExplorerEngine::open("/definitely/missing/mydbms/state.sqlite".to_owned()),
+                Err(ExplorerError::Persistence)
+            ));
+            assert!(matches!(
+                ExplorerEngine::open(String::new()),
+                Err(ExplorerError::InvalidProfile)
+            ));
+            let (_directory, engine) = open_usage_engine();
+            let saved = engine.save_profile(input("pw")).expect("profile saves");
+            let profile_id = saved.id;
+            engine
+                .record_recent_database(profile_id.clone(), "tenant_a".to_owned())
+                .expect("recent database records");
+            assert_eq!(
+                engine
+                    .recent_databases(profile_id.clone())
+                    .expect("recent databases load")
+                    .len(),
+                1
+            );
+            engine
+                .record_recent_quick_connect(
+                    profile_id.clone(),
+                    "tenant_a".to_owned(),
+                    "orders".to_owned(),
+                )
+                .expect("quick connect records");
+            assert_eq!(
+                engine
+                    .recent_quick_connects()
+                    .expect("quick connects")
+                    .len(),
+                1
+            );
+            engine
+                .record_recent_visited_table(
+                    profile_id.clone(),
+                    "tenant_a".to_owned(),
+                    "orders".to_owned(),
+                )
+                .expect("visited table records");
+            assert_eq!(
+                engine
+                    .recent_visited_tables()
+                    .expect("visited tables")
+                    .len(),
+                1
+            );
+            let preference = TableBrowsePreferenceRecord {
+                filters: Vec::new(),
+                sort: None,
+            };
+            engine
+                .save_table_browse_preference(
+                    profile_id.clone(),
+                    "tenant_a".to_owned(),
+                    "orders".to_owned(),
+                    preference,
+                )
+                .expect("preference saves");
+            assert!(engine
+                .read_table_browse_preference(
+                    profile_id.clone(),
+                    "tenant_a".to_owned(),
+                    "orders".to_owned(),
+                )
+                .expect("preference reads")
+                .is_some());
+            assert!(engine
+                .search_database_catalog(profile_id.clone(), None, false)
+                .is_err());
+            assert!(engine
+                .table_catalog(profile_id.clone(), "tenant_a".to_owned(), false)
+                .is_err());
+            assert!(engine.test_profile("ghost".to_owned()).is_err());
+            assert!(engine
+                .browse_page(
+                    "ghost".to_owned(),
+                    "tenant_a".to_owned(),
+                    "orders".to_owned(),
+                    browse_input(0, BrowsePageSize::TwentyFive),
+                    None,
+                )
+                .is_err());
+            assert!(test_draft_connection(input("pw")).is_err());
+            assert!(engine
+                .complete_sql(
+                    String::new(),
+                    "tenant_a".to_owned(),
+                    "SELECT".to_owned(),
+                    0,
+                    None
+                )
+                .is_err());
+            engine.cleanup_usage_events().expect("cleanup succeeds");
+            engine.flush_usage_buffer();
+            let now = std::time::Instant::now();
+            let catalog = super::DatabaseCatalogRecord {
+                databases: vec!["tenant_a".to_owned()],
+                has_more: false,
+            };
+            super::log_database_catalog_result(&Ok(catalog), now);
+            super::log_database_catalog_result(&Err(ExplorerError::Explorer), now);
+            let tables = super::TableCatalogRecord {
+                tables: vec!["orders".to_owned()],
+                has_more: false,
+            };
+            super::log_table_catalog_result(&Ok(tables), now);
+            super::log_table_catalog_result(&Err(ExplorerError::Explorer), now);
+            super::log_table_page_result(&Ok(fixture_page(1)), now);
+            super::log_table_page_result(&Err(ExplorerError::Explorer), now);
+            super::log_connection_test_result(&Ok(()), now, "draft");
+            super::log_connection_test_result(&Err(ExplorerError::Connection), now, "saved");
+        });
+    }
+
+    #[test]
+    fn unreachable_profiles_keep_connection_failures_typed() {
+        let (_directory, engine) = open_usage_engine();
+        engine
+            .write_connect_timeout_secs(1)
+            .expect("connect timeout should save");
+        let mut bad = input("unused");
+        bad.host = "127.0.0.1".to_owned();
+        bad.port = 1;
+        bad.tls_mode = ProfileTlsMode::Disabled;
+
+        let draft = test_draft_connection(bad.clone());
+        assert!(
+            draft.is_err(),
+            "draft connection to a closed port must fail"
+        );
+        assert!(engine.test_connection(bad.clone()).is_err());
+        let profile_id = engine
+            .save_profile(bad)
+            .expect("unreachable profile saves")
+            .id;
+        assert!(engine.test_profile(profile_id.clone()).is_err());
+        assert!(engine
+            .search_database_catalog(profile_id.clone(), None, true)
+            .is_err());
+        assert!(engine
+            .browse_page(
+                profile_id,
+                "tenant_a".to_owned(),
+                "orders".to_owned(),
+                browse_input(0, BrowsePageSize::TwentyFive),
+                None,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn read_only_profiles_reject_every_write_before_connecting() {
+        let (_directory, engine) = open_usage_engine();
+        let saved = engine.save_profile(input("unused")).expect("profile saves");
+        let update = CellUpdateInput {
+            target_column: "note".to_owned(),
+            primary_key_values: Vec::new(),
+            new_value: Some("x".to_owned()),
+        };
+        let delete = RowDeleteInput { rows: Vec::new() };
+        for result in [
+            engine.update_cell(
+                "tab".to_owned(),
+                saved.id.clone(),
+                "tenant_a".to_owned(),
+                "orders".to_owned(),
+                update.clone(),
+            ),
+            engine
+                .delete_rows(
+                    "tab".to_owned(),
+                    saved.id.clone(),
+                    "tenant_a".to_owned(),
+                    "orders".to_owned(),
+                    delete.clone(),
+                )
+                .map(|_| ()),
+            engine
+                .preview_cell_update(
+                    "tab".to_owned(),
+                    saved.id.clone(),
+                    "tenant_a".to_owned(),
+                    "orders".to_owned(),
+                    update.clone(),
+                )
+                .map(|_| ()),
+            engine
+                .preview_row_delete(
+                    "tab".to_owned(),
+                    saved.id.clone(),
+                    "tenant_a".to_owned(),
+                    "orders".to_owned(),
+                    delete,
+                )
+                .map(|_| ()),
+            engine
+                .update_cell_guarded(
+                    "tab".to_owned(),
+                    saved.id.clone(),
+                    "tenant_a".to_owned(),
+                    "orders".to_owned(),
+                    update,
+                    None,
+                    false,
+                )
+                .map(|_| ()),
+        ] {
+            assert!(matches!(result, Err(ExplorerError::ReadOnly)));
+        }
+    }
+
+    #[test]
+    fn schema_and_catalog_memos_evict_only_the_least_recently_used_entry() {
+        let mut memo = super::SchemaMemo {
+            data_version: 7,
+            ..Default::default()
+        };
+        for index in 0..SCHEMA_MEMO_MAX_ENTRIES {
+            let key = (format!("p{index}"), "tenant_a".to_owned(), "t".to_owned());
+            memo.insert_columns(&key, Arc::new(fixture_columns()), 7);
+        }
+        for index in 0..SCHEMA_MEMO_MAX_ENTRIES {
+            let key = (format!("pk{index}"), "tenant_a".to_owned(), "t".to_owned());
+            memo.insert_primary_keys(&key, Arc::new(vec!["id".to_owned()]), 7);
+        }
+        for index in 0..SCHEMA_MEMO_MAX_ENTRIES {
+            let key = (format!("fk{index}"), "tenant_a".to_owned(), "t".to_owned());
+            memo.insert_foreign_keys(
+                &key,
+                Arc::new(vec![ForeignKeyDescription {
+                    column: "id".to_owned(),
+                    referenced_table: "parent".to_owned(),
+                    referenced_column: "id".to_owned(),
+                }]),
+                7,
+            );
+        }
+        assert!(memo.sync_version(8));
+        assert!(memo.entries.is_empty());
+        assert!(memo.primary_keys.is_empty());
+        assert!(memo.foreign_keys.is_empty());
+        assert!(memo.usage.is_empty());
+
+        let mut catalogs = super::TableCatalogMemo {
+            data_version: 3,
+            ..Default::default()
+        };
+        for index in 0..TABLE_CATALOG_MEMO_MAX_ENTRIES {
+            let key = (format!("p{index}"), "tenant_a".to_owned());
+            catalogs.insert(&key, Arc::new(catalog_tables(&["orders"])), 3);
+        }
+        assert!(catalogs.sync_version(4));
+
+        let mut sessions = TableSessionCache::default();
+        for session in ["a", "b", "c"] {
+            sessions.insert(
+                session_key_parts(session, "profile", "tenant_a", "orders"),
+                bare_browse_input(0),
+                Arc::new(fixture_page(1)),
+            );
+        }
+        sessions.remove_tables("profile", "tenant_a", &["orders".to_owned()]);
+        assert!(sessions.entries.is_empty());
+    }
+
+    #[test]
+    fn binary_and_null_chunks_keep_their_bounded_byte_estimate() {
+        let chunks = column_chunks(vec![vec![
+            my_dbms_connectors::TableCellValue::Null,
+            my_dbms_connectors::TableCellValue::Text {
+                value: "x".to_owned(),
+                truncated: false,
+            },
+        ]]);
+        assert_eq!(chunks[0].kind, ColumnKind::Null);
+        let page = TablePageRecord {
+            columns: None,
+            column_chunks: vec![ColumnChunk {
+                kind: ColumnKind::Bytes,
+                null_bitmap: Vec::new(),
+                int64_values: Vec::new(),
+                float64_values: Vec::new(),
+                string_values: Vec::new(),
+                binary_values: vec![vec![0_u8; 32]],
+                truncated_bitmap: Vec::new(),
+            }],
+            ..fixture_page(1)
+        };
+        let key = plain_key("binary");
+        let bytes = estimate_table_session_bytes(&key, &bare_browse_input(0), &page);
+        assert!(bytes > 32);
+    }
+
+    #[test]
+    fn requeue_stores_the_newest_events_when_the_buffer_is_full() {
+        let (_directory, engine) = open_usage_engine();
+        for _ in 0..MAX_USAGE_BUFFER_EVENTS {
+            engine.buffer_usage(BufferedUsageEvent {
+                event: UsageEvent::minimal(0, UsageEventKind::QueryRun),
+                profile_id: None,
+            });
+        }
+        engine.requeue_usage_events(
+            vec![BufferedUsageEvent {
+                event: UsageEvent::minimal(0, UsageEventKind::QueryRun),
+                profile_id: None,
+            }],
+            1,
+            "persistence",
+        );
+        assert_eq!(usage_buffer_len(&engine), MAX_USAGE_BUFFER_EVENTS);
+        assert_eq!(engine.usage_dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_poisoned_store_requeues_the_pending_usage_batch() {
+        let (_directory, engine) = open_usage_engine();
+        engine.buffer_usage(BufferedUsageEvent {
+            event: UsageEvent::minimal(0, UsageEventKind::QueryRun),
+            profile_id: None,
+        });
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = engine
+                .store
+                .lock()
+                .expect("store should lock before poisoning");
+            panic!("forced store poisoning");
+        }));
+        assert!(poisoned.is_err());
+        engine.flush_usage_buffer();
+        assert_eq!(engine.usage_flush_failures.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn usage_buffer_bounds_and_requeue_failure_counters() {
+        let (_directory, engine) = open_usage_engine();
+        for _ in 0..=MAX_USAGE_BUFFER_EVENTS {
+            engine.buffer_usage(BufferedUsageEvent {
+                event: UsageEvent::minimal(0, UsageEventKind::QueryRun),
+                profile_id: None,
+            });
+        }
+        assert_eq!(usage_buffer_len(&engine), MAX_USAGE_BUFFER_EVENTS);
+        assert_eq!(
+            engine.usage_dropped.load(Ordering::Relaxed),
+            1,
+            "the oldest event is counted once the bounded buffer overflows"
+        );
+        engine
+            .usage_buffer
+            .lock()
+            .expect("usage buffer should unlock")
+            .clear();
+
+        let pending = || {
+            vec![BufferedUsageEvent {
+                event: UsageEvent::minimal(0, UsageEventKind::QueryRun),
+                profile_id: None,
+            }]
+        };
+        engine.requeue_usage_events(pending(), 1, "persistence");
+        engine.requeue_usage_events(pending(), 1, "persistence");
+        assert_eq!(engine.usage_flush_failures.load(Ordering::Relaxed), 2);
+        engine.requeue_usage_events(pending(), 1, "persistence");
+        assert_eq!(engine.usage_dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(engine.usage_flush_failures.load(Ordering::Relaxed), 3);
+    }
 }
