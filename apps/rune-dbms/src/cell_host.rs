@@ -163,11 +163,40 @@ pub(crate) fn open(s: &mut State, row: usize, column: usize) {
         .map(|p| p.access_mode)
         .unwrap_or(ProfileAccessMode::ReadOnly);
     s.cell_editor_session = s.cell_editor_session.wrapping_add(1);
+    let session = s.cell_editor_session;
+    if column >= s.grid.column_metadata().len() || row >= s.grid.row_count() {
+        s.cell_editor = None;
+        return;
+    }
+    let read_only = access == ProfileAccessMode::ReadOnly;
+    let truncated = s.grid.cell_is_truncated(row, column);
+    if truncated {
+        // Mount the modal now; formatting and the full-value read are deferred.
+        let target = target_from_grid(
+            &s.grid,
+            row,
+            column,
+            format!("cell-{session}"),
+            profile,
+            database,
+            table,
+            s.page_generation,
+            access,
+        )
+        .ok();
+        let raw = s.grid.raw_cell_value(row, column).map(str::to_owned);
+        s.cell_editor = Some(CellEditorModel::pending(target, read_only));
+        if let Some(model) = s.cell_editor.as_mut() {
+            model.timestamp_preview = timestamp_preview_for_column(&s.grid, column);
+        }
+        queue_open_hydration(s, session, raw, true);
+        return;
+    }
     s.cell_editor = model_from_grid(
         &s.grid,
         row,
         column,
-        format!("cell-{}", s.cell_editor_session),
+        format!("cell-{session}"),
         profile,
         database,
         table,
@@ -181,7 +210,7 @@ pub(crate) fn open(s: &mut State, row: usize, column: usize) {
     if let Some(request) = s.cell_editor.as_mut().and_then(prepare_open_read) {
         s.dispatch_cell_read(request);
     }
-    queue_open_copy(s.cell_editor_session);
+    queue_open_copy(session);
 }
 
 /// Build the interpreted-local preview renderer for a datetime column. The
@@ -252,10 +281,182 @@ fn queue_open_copy(session: u64) {
     }
 }
 
+/// Formats the deferred page value off the UI thread, then installs it on
+/// Rune's thread. The modal is already mounted when this work starts.
+fn queue_open_hydration(s: &mut State, session: u64, raw: Option<String>, truncated: bool) {
+    let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
+        complete_open(s, session, format_open_value(raw), truncated, None);
+        return;
+    };
+    std::thread::spawn(move || {
+        let value = format_open_value(raw);
+        handle.update(move |s, tx| complete_open(s, session, value, truncated, Some(tx)));
+    });
+}
+
+/// Installs the formatted value only for the exact open that requested it,
+/// preserving the original read/clipboard behavior once hydration lands.
+fn complete_open(
+    s: &mut State,
+    session: u64,
+    value: OpenValue,
+    truncated: bool,
+    tx: Option<&mut Tx>,
+) {
+    if s.cell_editor_session != session {
+        return;
+    }
+    let Some(model) = s.cell_editor.as_mut() else {
+        return;
+    };
+    if !model.is_awaiting_open_value() {
+        return;
+    }
+    model.install_open_value(value, truncated);
+    let request = prepare_open_read(model);
+    let payload = model.take_automatic_copy();
+    if let Some(request) = request {
+        s.dispatch_cell_read(request);
+    }
+    if let Some(payload) = payload {
+        if let Some(tx) = tx {
+            tx.copy(payload);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use my_dbms_ffi::GuardedCellWriteOutcome;
+
+    fn editor_mount_view(state: &State, cx: &mut rune::Cx<State>) -> rune::El {
+        cell_editor_view::view(state, cx, &rune_kit::Kit::neutral(true))
+            .key("cell-editor-modal-content")
+    }
+
+    struct FullReadApi;
+
+    impl CellEditorApi for FullReadApi {
+        fn read_cell(&self, _: &CellTarget) -> Result<Option<String>, CellEditorError> {
+            Ok(Some(r#"{"complete":true}"#.into()))
+        }
+        fn preview_cell_update(
+            &self,
+            _: &CellTarget,
+            _: my_dbms_ffi::CellUpdateInput,
+        ) -> Result<String, CellEditorError> {
+            unreachable!("read-only test")
+        }
+        fn update_cell(
+            &self,
+            _: &CellTarget,
+            _: my_dbms_ffi::CellUpdateInput,
+        ) -> Result<(), CellEditorError> {
+            unreachable!("read-only test")
+        }
+    }
+
+    /// A double click must mount the modal in the same frame, with no engine
+    /// call and no value formatting on the open path. The value appears only
+    /// once the deferred completion is delivered.
+    #[test]
+    fn open_mounts_modal_immediately_and_installs_value_only_on_completion() {
+        let previous = ACTIVE_HANDLE.with(|h| h.lock().unwrap().clone());
+        let sink = App::new(AppSpec::new(
+            "cell host pending-open sink",
+            (100.0, 100.0),
+            State::default,
+            crate::view,
+        ));
+        ACTIVE_HANDLE.with(|h| *h.lock().unwrap() = Some(sink.handle()));
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        assert!(state.engine.is_none(), "no engine to call synchronously");
+        // Row 2 of the payload column is the truncated fixture cell.
+        open(&mut state, 2, 4);
+        let session = state.cell_editor_session;
+        {
+            let model = state.cell_editor.as_ref().unwrap();
+            assert!(model.is_awaiting_open_value());
+            assert!(model.loading);
+            assert!(model.target.is_some());
+            assert_eq!(model.editor.text, "");
+            assert_eq!(model.message, "Loading cell value…");
+        }
+        assert!(
+            state.error.is_none(),
+            "open must not call the engine: {:?}",
+            state.error
+        );
+
+        let mut runtime = rune::Runtime::new(
+            state,
+            editor_mount_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        assert!(elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("cell-editor-modal-content")));
+        assert!(elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("cell-editor-loading")));
+        assert_eq!(runtime.state.cell_editor.as_ref().unwrap().editor.text, "");
+
+        // A stale completion must never install a value into this open.
+        complete_open(
+            &mut runtime.state,
+            session.wrapping_add(1),
+            format_open_value(Some("stale".into())),
+            true,
+            None,
+        );
+        assert_eq!(runtime.state.cell_editor.as_ref().unwrap().editor.text, "");
+
+        // The real deferred formatting completion lands first.
+        let raw = runtime.state.grid.raw_cell_value(2, 4).map(str::to_owned);
+        complete_open(
+            &mut runtime.state,
+            session,
+            format_open_value(raw),
+            true,
+            None,
+        );
+        assert!(!runtime
+            .state
+            .cell_editor
+            .as_ref()
+            .unwrap()
+            .is_awaiting_open_value());
+        assert!(!runtime
+            .state
+            .cell_editor
+            .as_ref()
+            .unwrap()
+            .editor
+            .text
+            .is_empty());
+
+        // The accepted full read then installs the complete formatted value.
+        let request = runtime
+            .state
+            .cell_editor
+            .as_mut()
+            .unwrap()
+            .begin_full_value_read()
+            .unwrap();
+        let result = CellEditorController::run_read(&FullReadApi, request);
+        read_completed(&mut runtime.state, result);
+        let model = runtime.state.cell_editor.as_ref().unwrap();
+        assert_eq!(model.editor.text, "{\n  \"complete\": true\n}");
+        assert!(!model.loading);
+        assert!(!model.is_awaiting_open_value());
+        ACTIVE_HANDLE.with(|h| *h.lock().unwrap() = previous);
+        drop(sink);
+    }
 
     fn model(truncated: bool, read_only: bool) -> CellEditorModel {
         let mut state = State::default();

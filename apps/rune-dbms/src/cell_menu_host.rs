@@ -67,7 +67,7 @@ pub(super) fn dispatch(state: &mut State, target: CellTarget, intent: Intent, tx
         crate::row_delete_host::request(state, &target);
         return;
     }
-    if matches!(target.value, CellValue::Truncated) {
+    if matches!(target.value, CellValue::Truncated) && !matches!(intent, Intent::Open) {
         resolve_truncated(state, target, intent, tab_id, generation);
         return;
     }

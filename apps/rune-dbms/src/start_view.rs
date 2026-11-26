@@ -2,6 +2,12 @@
 use crate::*;
 use rune::color::hex;
 
+fn open_database_chooser(s: &mut State) {
+    s.database_select_open = true;
+    s.database_search.focused = true;
+    s.database_chooser_highlight = s.database.clone();
+}
+
 pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = &app_kit(s, cx.system_dark());
     let background = if k.dark {
@@ -22,7 +28,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .unwrap_or(3);
     let sidebar_max = cx
         .layout_with("start-shell", |rect| sidebar_max_width(rect[2]))
-        .unwrap_or(420.0);
+        .unwrap_or(520.0);
     let chevron = || text("›").font(k.ty.small).color(k.c.text_muted);
     let mut context_controls = row()
         .key("start-context-controls")
@@ -81,28 +87,34 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 )
                 .variant(ButtonVariant::Neutral)
                 .disabled(s.loading || s.databases.is_empty() || s.profile_editor.is_some())
-                .on_press(|s: &mut State| {
-                    s.database_select_open = true;
-                    s.database_search.focused = true;
-                    s.database_chooser_highlight = s.database.clone();
-                })
+                .on_press(open_database_chooser)
                 .build(k)
                 .fill(k.alpha(k.c.bg_accent, 0.12))
                 .radius(6.0)
                 .key("database-select-trigger"),
-            )
-            .child(chevron())
-            .child(
-                text(s.table.as_deref().unwrap_or("Table"))
-                    .role("heading")
-                    .level(1)
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_base)
-                    .truncate_fade()
-                    .max_w(180.0)
-                    .help(table_help)
-                    .key("browse-table-heading"),
             );
+        if let Some(name) = s.database.clone() {
+            context_controls = context_controls.child(
+                Button::new(name)
+                    .variant(ButtonVariant::Ghost)
+                    .help("Change database")
+                    .on_press(open_database_chooser)
+                    .build(k)
+                    .radius(6.0)
+                    .key("database-name-trigger"),
+            );
+        }
+        context_controls = context_controls.child(chevron()).child(
+            text(s.table.as_deref().unwrap_or("Table"))
+                .role("heading")
+                .level(1)
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .truncate_fade()
+                .max_w(180.0)
+                .help(table_help)
+                .key("browse-table-heading"),
+        );
     } else {
         context_controls = context_controls.child(
             text("No connection   No table selected")
@@ -581,14 +593,14 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
 }
 
 fn sidebar_max_width(window_width: f32) -> f32 {
-    (window_width - 367.0).clamp(180.0, 420.0)
+    (window_width - 640.0).clamp(180.0, 520.0)
 }
 
 fn sidebar_width(width: f32, max_width: f32) -> f32 {
     if width.is_finite() && width > 0.0 {
         width.clamp(180.0, max_width)
     } else {
-        260.0_f32.min(max_width)
+        360.0_f32.min(max_width)
     }
 }
 
@@ -1139,6 +1151,54 @@ mod table_sidebar_tests {
     }
 
     #[test]
+    fn database_name_button_opens_chooser_at_the_current_database() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut state = State::default();
+            fixture_grid_scene(&mut state);
+            let mut rt = Runtime::new(state, crate::view, size, Env::new(true, 1.0));
+            rt.frame(0.0);
+            let button = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("database-name-trigger"))
+                .expect("database name button is mounted");
+            assert!(rt
+                .elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("fixture_database")));
+            let (x, y) = (
+                button.rect[0] + button.rect[2] / 2.0,
+                button.rect[1] + button.rect[3] / 2.0,
+            );
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.25);
+            assert!(rt.state.database_select_open, "{size:?}");
+            assert!(rt.state.database_search.focused);
+            assert_eq!(
+                rt.state.database_chooser_highlight.as_deref(),
+                Some("fixture_database")
+            );
+            assert!(rt
+                .elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("database-search")));
+        }
+    }
+
+    #[test]
+    fn database_name_button_is_absent_without_a_selected_database() {
+        let mut state = connections::fixture_state();
+        state.database = None;
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(!rt
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("database-name-trigger")));
+    }
+
+    #[test]
     fn double_press_database_trigger_keeps_chooser_open() {
         for size in [(900.0, 620.0), (1280.0, 800.0)] {
             let mut state = State::default();
@@ -1378,7 +1438,7 @@ mod table_sidebar_tests {
         let c = &kit.c;
         let max_width = cx
             .layout_with("synthetic-shell", |rect| sidebar_max_width(rect[2]))
-            .unwrap_or(420.0);
+            .unwrap_or(520.0);
         row()
             .key("synthetic-shell")
             .w_full()
@@ -1911,15 +1971,49 @@ mod table_sidebar_tests {
         runtime.frame(0.0);
         runtime.pointer_up(x + 100.0, y);
         runtime.frame(0.0);
-        assert_eq!(runtime.state.sidebar_width, 360.0);
+        assert_eq!(runtime.state.sidebar_width, 260.0);
         let panel = rect_for(&runtime, "synthetic-table-sidebar");
         let search = rect_for(&runtime, "table-search");
-        assert!(search[2] > 300.0 && search[0] + search[2] <= panel[0] + panel[2]);
-        assert_eq!(sidebar_width(1.0, 420.0), 180.0);
-        assert_eq!(sidebar_width(900.0, 420.0), 420.0);
-        assert_eq!(sidebar_width(f32::NAN, 420.0), 260.0);
-        assert_eq!(sidebar_max_width(600.0), 233.0);
-        assert_eq!(sidebar_width(420.0, sidebar_max_width(600.0)), 233.0);
+        assert!(search[2] > 180.0 && search[0] + search[2] <= panel[0] + panel[2]);
+        assert_eq!(sidebar_width(1.0, 520.0), 180.0);
+        assert_eq!(sidebar_width(900.0, 520.0), 520.0);
+        assert_eq!(sidebar_width(f32::NAN, 520.0), 360.0);
+        assert_eq!(sidebar_width(f32::NAN, 180.0), 180.0);
+        assert_eq!(sidebar_max_width(600.0), 180.0);
+        assert_eq!(sidebar_max_width(900.0), 260.0);
+        assert_eq!(sidebar_max_width(1280.0), 520.0);
+        assert_eq!(sidebar_width(420.0, sidebar_max_width(600.0)), 180.0);
+    }
+
+    #[test]
+    fn default_sidebar_is_wide_at_full_window_and_stays_narrow_at_minimum() {
+        let mut runtime = Runtime::new(
+            sidebar_state(),
+            sidebar_view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let panel = rect_for(&runtime, "synthetic-table-sidebar");
+        assert!((panel[2] - 360.0).abs() < 1.0, "{panel:?}");
+        assert_eq!(runtime.state.sidebar_width, 0.0);
+
+        runtime.state.sidebar_width = 180.0;
+        runtime.invalidate();
+        for step in 1..=60 {
+            runtime.frame(step as f64 / 60.0);
+        }
+        let narrow = rect_for(&runtime, "synthetic-table-sidebar");
+        assert!((narrow[2] - 180.0).abs() < 1.0, "{narrow:?}");
+
+        let mut narrow_window = Runtime::new(
+            sidebar_state(),
+            sidebar_view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        narrow_window.frame(0.0);
+        assert!((rect_for(&narrow_window, "synthetic-table-sidebar")[2] - 260.0).abs() < 1.0);
     }
 
     #[test]

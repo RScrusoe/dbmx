@@ -474,6 +474,37 @@ pub struct CellEditorModel {
     pub timestamp_preview: Option<TimestampPreview>,
     pending_auto_copy: Option<String>,
     has_automatically_copied: bool,
+    /// True only for the placeholder mounted before value formatting completes.
+    awaiting_open_value: bool,
+}
+
+/// Formatted page value installed after the editor placeholder is mounted.
+/// Formatting is kept separate from mounting so a double click never blocks
+/// the UI thread on JSON parsing or clipboard grapheme counting.
+#[derive(Clone, Debug)]
+pub struct OpenValue {
+    pub is_null: bool,
+    pub raw: String,
+    pub formatted: String,
+}
+
+/// Runs off the UI thread once the editor placeholder is mounted.
+pub fn format_open_value(raw: Option<String>) -> OpenValue {
+    match raw {
+        Some(raw) => {
+            let formatted = pretty_json(&raw).unwrap_or_else(|| raw.clone());
+            OpenValue {
+                is_null: false,
+                raw,
+                formatted,
+            }
+        }
+        None => OpenValue {
+            is_null: true,
+            raw: String::new(),
+            formatted: String::new(),
+        },
+    }
 }
 
 /// Focus the Find field for Cmd+F. The host calls this from its global key
@@ -582,7 +613,88 @@ impl CellEditorModel {
             find_current: 0,
             find_reveal_seq: 0,
             timestamp_preview: None,
+            awaiting_open_value: false,
         }
+    }
+
+    /// Mounts the editor immediately with no FFI call and no value formatting.
+    /// The real page value is installed by `install_open_value` when the
+    /// deferred formatting result arrives, or by `read_completed` for a
+    /// truncated cell's full-value read.
+    pub fn pending(target: Option<CellTarget>, read_only: bool) -> Self {
+        let read_only = read_only
+            || target
+                .as_ref()
+                .is_some_and(|target| target.access_mode == ProfileAccessMode::ReadOnly);
+        let controller = target
+            .clone()
+            .map(|target| CellEditorController::new(target, CellValue::Text(String::new()), false));
+        Self {
+            has_automatically_copied: false,
+            pending_auto_copy: None,
+            editor: TextEdit::new(""),
+            find: TextEdit::new(""),
+            is_null: false,
+            target,
+            controller,
+            read_only,
+            truncated: false,
+            loading: true,
+            saving: false,
+            closed: false,
+            message: "Loading cell value…".into(),
+            error: None,
+            confirmation: None,
+            loaded_value: None,
+            conflict: None,
+            match_count: 0,
+            find_current: 0,
+            find_reveal_seq: 0,
+            timestamp_preview: None,
+            awaiting_open_value: true,
+        }
+    }
+
+    pub fn is_awaiting_open_value(&self) -> bool {
+        self.awaiting_open_value
+    }
+
+    /// Populates a pending placeholder with the formatted page value. Safe to
+    /// call only once; a superseded open (new session) never reaches here.
+    pub fn install_open_value(&mut self, value: OpenValue, truncated: bool) {
+        if !self.awaiting_open_value {
+            return;
+        }
+        self.awaiting_open_value = false;
+        let OpenValue {
+            is_null,
+            raw,
+            formatted,
+        } = value;
+        let initial = if is_null {
+            CellValue::Null
+        } else {
+            CellValue::Text(raw.clone())
+        };
+        self.controller = self
+            .target
+            .clone()
+            .map(|target| CellEditorController::new(target, initial, truncated));
+        self.editor = TextEdit::new(formatted.clone());
+        self.is_null = is_null;
+        self.loaded_value = (!is_null).then_some(raw);
+        self.truncated = truncated;
+        self.pending_auto_copy = automatic_copy_payload(&formatted, truncated, is_null);
+        self.error = None;
+        self.update_match_count();
+        self.loading = false;
+        self.message = if truncated {
+            "Complete value required before editing.".into()
+        } else if self.read_only {
+            "Read-only inspection".into()
+        } else {
+            "Edit the value, then preview the SQL update.".into()
+        };
     }
 
     /// Consumed only when opening or after an accepted complete-value read.
@@ -711,6 +823,9 @@ pub trait CellEditorHost: 'static {
 /// Accept a completed read on the UI thread and install its complete value.
 pub fn read_completed<H: CellEditorHost>(host: &mut H, result: CellReadResult) {
     let model = host.cell_editor_mut();
+    // A full-value read installs the real value; a late placeholder hydration
+    // must never overwrite it.
+    model.awaiting_open_value = false;
     let Some(controller) = model.controller.as_mut() else {
         return;
     };

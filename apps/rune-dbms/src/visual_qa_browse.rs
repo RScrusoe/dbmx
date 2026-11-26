@@ -188,20 +188,46 @@ fn fourth_filter_and_remove_are_reachable_by_wheel_in_full_window() {
             rt.frame(n as f64 / 60.0);
         }
         let elements = rt.elements();
+        let row_viewport = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&format!("filter-row-scroll-{id}")))
+            .unwrap()
+            .rect;
+        let remove_rect = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(&remove_key))
+            .unwrap()
+            .rect;
+        let overflow = remove_rect[0] + remove_rect[2] - (row_viewport[0] + row_viewport[2]) + 10.0;
+        if overflow > 0.0 {
+            rt.wheel_xy(
+                row_viewport[0] + row_viewport[2] - 10.0,
+                row_viewport[1] + row_viewport[3] / 2.0,
+                -overflow,
+                0.0,
+            );
+            rt.frame(0.1);
+        }
+        let elements = rt.elements();
         for key in [&row_key, &remove_key] {
             let node = elements
                 .iter()
                 .find(|e| e.key.as_deref() == Some(key))
                 .unwrap();
             assert!(
-                node.visible[2] + 1.0 >= node.rect[2] && node.visible[3] + 1.0 >= node.rect[3],
-                "{key} clipped at {size:?}: {node:?}"
+                node.visible[3] + 1.0 >= node.rect[3] && node.visible[2] > 0.0,
+                "{key} clipped vertically at {size:?}: {node:?}"
             );
             assert!(
                 node.rect[1] >= viewport[1] - 1.0
                     && node.rect[1] + node.rect[3] <= viewport[1] + viewport[3] + 1.0
             );
         }
+        assert!(
+            row_viewport[0] >= viewport[0] - 1.0
+                && row_viewport[0] + row_viewport[2] <= viewport[0] + viewport[2] + 1.0,
+            "filter row viewport overflows the editor at {size:?}: {row_viewport:?} / {viewport:?}"
+        );
         let after = elements
             .iter()
             .find(|e| e.key.as_deref() == Some(&row_key))

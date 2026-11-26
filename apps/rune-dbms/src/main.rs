@@ -16084,6 +16084,54 @@ mod tests {
     }
 
     #[test]
+    fn mounted_filter_value_field_is_wide_and_sidebar_starts_at_360() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut runtime = Runtime::new(
+                browse_controls_one_filter(),
+                view,
+                size,
+                Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            let rect = |rt: &Runtime<State>, key: &str| -> [f32; 4] {
+                rt.elements()
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key} at {size:?}"))
+                    .rect
+            };
+            let id = runtime.state.filter_editor.rows[0].id;
+            let value_key = format!("filter-value-{id}");
+            let value = rect(&runtime, &value_key);
+            assert!(value[2] >= 320.0, "value field at {size:?}: {value:?}");
+            let viewport = rect(&runtime, &format!("filter-row-scroll-{id}"));
+            assert!(viewport[0] >= 0.0 && viewport[0] + viewport[2] <= size.0 + 1.0);
+            if value[0] + value[2] > viewport[0] + viewport[2] {
+                runtime.wheel_xy(
+                    viewport[0] + 10.0,
+                    viewport[1] + viewport[3] / 2.0,
+                    -(value[0] - viewport[0] - 10.0),
+                    0.0,
+                );
+                runtime.frame(0.1);
+                let visible = rect(&runtime, &value_key);
+                assert!(
+                    visible[0] >= viewport[0] - 0.5
+                        && visible[0] + visible[2] <= viewport[0] + viewport[2] + 1.0,
+                    "value field unreachable at {size:?}: {visible:?} / {viewport:?}"
+                );
+            }
+            if size.0 >= 1280.0 {
+                let sidebar = rect(&runtime, "start-sidebar");
+                assert!(
+                    (sidebar[2] - 360.0).abs() < 1.0,
+                    "sidebar at {size:?}: {sidebar:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn mounted_browse_filter_png_and_tree_fit_narrow_and_wide_windows() {
         use rune::tooling::{headless, Args};
 

@@ -12,6 +12,8 @@ use rune_kit::{Button, ButtonVariant, Checkbox, Kit, Select, SelectAppearance, T
 const COLUMN_SELECT_MIN_WIDTH: f32 = 150.0;
 /// Field inset, gap, chevron cell and trailing padding around the selected label.
 const COLUMN_SELECT_CHROME: f32 = 54.0;
+/// Floor for a filter value field so long IDs and JSON snippets stay readable.
+const FILTER_VALUE_MIN_WIDTH: f32 = 320.0;
 
 fn column_select_width(columns: &[TableColumnRecord], label: TextStyle) -> f32 {
     columns
@@ -342,7 +344,7 @@ pub fn view<H: FilterEditorHost>(
                         "Value"
                     },
                 )
-                .width(Some(160.0))
+                .width(None)
                 .on_edit(move |h: &mut H| {
                     &mut h
                         .filter_editor_mut()
@@ -361,9 +363,17 @@ pub fn view<H: FilterEditorHost>(
                 })
                 .on_submit(move |h: &mut H, _| apply_filter_draft(h))
                 .build(kit)
+                .grow(1.0)
+                .min_w(FILTER_VALUE_MIN_WIDTH)
                 .key(format!("filter-value-{id}"));
             line = if first_row {
-                line.child(rune::el().key("filter-value").child(edit))
+                line.child(
+                    rune::el()
+                        .key("filter-value")
+                        .grow(1.0)
+                        .min_w(FILTER_VALUE_MIN_WIDTH)
+                        .child(edit),
+                )
             } else {
                 line.child(edit)
             };
@@ -371,7 +381,7 @@ pub fn view<H: FilterEditorHost>(
                 let second = TextInput::new(&row_state.second_value_edit)
                     .label("To")
                     .placeholder("To")
-                    .width(Some(160.0))
+                    .width(None)
                     .on_edit(move |h: &mut H| {
                         &mut h
                             .filter_editor_mut()
@@ -390,6 +400,8 @@ pub fn view<H: FilterEditorHost>(
                     })
                     .on_submit(move |h: &mut H, _| apply_filter_draft(h))
                     .build(kit)
+                    .grow(1.0)
+                    .min_w(FILTER_VALUE_MIN_WIDTH)
                     .key(format!("filter-second-value-{id}"));
                 line = line.child(second);
             }
@@ -944,6 +956,20 @@ mod runtime_tests {
             assert!(elements
                 .iter()
                 .any(|e| e.key.as_deref() == Some(format!("filter-second-value-{id}").as_str())));
+            for key in [
+                format!("filter-value-{id}"),
+                format!("filter-second-value-{id}"),
+            ] {
+                let value = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key.as_str()))
+                    .expect(&key);
+                assert!(
+                    value.rect[2] >= FILTER_VALUE_MIN_WIDTH,
+                    "{key} too narrow at {size:?}: {:?}",
+                    value.rect
+                );
+            }
             for key in ["filter-header-scroll", &format!("filter-row-scroll-{id}")] {
                 let e = elements
                     .iter()
@@ -1041,23 +1067,38 @@ mod runtime_tests {
         rt.wheel_xy(145.0, row_y, -(first_x - row[0] - 10.0), 0.0);
         rt.frame(0.1);
         let first = rect(&rt, &first_key);
-        assert!(first[0] >= row[0] && first[0] + first[2] <= row[0] + row[2] + 1.0);
+        assert!(
+            first[0] >= row[0] - 1.0 && first[0] + first[2] >= row[0] + row[2] - 1.0,
+            "first value does not cover the narrow viewport: {first:?} / {row:?}"
+        );
         click(&mut rt, &first_key);
         rt.key(KeyEvent {
             key: Key::Text("1".into()),
             mods: Default::default(),
         });
         rt.frame(0.2);
-        rt.wheel_xy(145.0, row_y, -10_000.0, 0.0);
-        rt.frame(0.1);
         for key in [
-            format!("filter-second-value-{id}"),
             format!("filter-remove-{id}"),
+            format!("filter-second-value-{id}"),
         ] {
             let r = rect(&rt, &key);
+            let center = r[0] + r[2] / 2.0;
+            let delta = if center < row[0] + 20.0 {
+                row[0] + 20.0 - center
+            } else if center > row[0] + row[2] - 20.0 {
+                row[0] + row[2] - 20.0 - center
+            } else {
+                0.0
+            };
+            if delta != 0.0 {
+                rt.wheel_xy(145.0, row_y, delta, 0.0);
+                rt.frame(0.1);
+            }
+            let visible = rect(&rt, &key);
+            let center = visible[0] + visible[2] / 2.0;
             assert!(
-                r[0] >= row[0] && r[0] + r[2] <= row[0] + row[2] + 1.0,
-                "{key}: {r:?}"
+                center >= row[0] && center <= row[0] + row[2] + 1.0,
+                "{key} is unreachable in the narrow viewport: {visible:?} / {row:?}"
             );
         }
         click(&mut rt, &format!("filter-second-value-{id}"));
@@ -1079,7 +1120,19 @@ mod runtime_tests {
         assert!(
             matches!(rt.state.effects.last(), Some(FilterEditorEffect::Apply(v)) if v.len() == 1)
         );
-        click(&mut rt, &format!("filter-remove-{id}"));
+        let remove_key = format!("filter-remove-{id}");
+        let r = rect(&rt, &remove_key);
+        let center = r[0] + r[2] / 2.0;
+        if center < row[0] + 20.0 || center > row[0] + row[2] - 20.0 {
+            let target = if center < row[0] + 20.0 {
+                row[0] + 20.0
+            } else {
+                row[0] + row[2] - 20.0
+            };
+            rt.wheel_xy(145.0, row_y, target - center, 0.0);
+            rt.frame(0.1);
+        }
+        click(&mut rt, &remove_key);
         assert!(
             matches!(rt.state.effects.last(), Some(FilterEditorEffect::Apply(v)) if v.is_empty())
         );
