@@ -2877,6 +2877,26 @@ mod tests {
                 .sqrt()
         };
         let is_strong = |fill: Color| distance(fill, strong) < distance(fill, soft);
+        let luminance = |color: Color| {
+            0.2126 * f64::from(color.r) + 0.7152 * f64::from(color.g) + 0.0722 * f64::from(color.b)
+        };
+        let assert_contrast = |marks: &[rune::ElementInfo]| {
+            for mark in marks {
+                let ink = mark.text_color.expect("find hit paints its own ink");
+                let (lighter, darker) = if luminance(mark.fill) >= luminance(ink) {
+                    (luminance(mark.fill), luminance(ink))
+                } else {
+                    (luminance(ink), luminance(mark.fill))
+                };
+                let ratio = (lighter + 0.05) / (darker + 0.05);
+                assert!(
+                    ratio >= 4.5,
+                    "rendered find hit has {ratio:.2}:1 contrast: {:?} on {:?}",
+                    mark.text_color,
+                    mark.fill
+                );
+            }
+        };
         let settle = |rt: &mut rune::Runtime<Host>| {
             for frame in 1..40 {
                 rt.frame(frame as f64 / 60.0);
@@ -2903,6 +2923,7 @@ mod tests {
             .all(|mark| mark.label.as_deref() == Some("candidate")));
         assert!(is_strong(marked[0].fill), "the current hit is emphasised");
         assert!(marked.iter().skip(1).all(|mark| !is_strong(mark.fill)));
+        assert_contrast(&marked);
         let visible_before = marked[7].visible[3];
         assert!(
             visible_before <= 0.0,
@@ -2918,6 +2939,7 @@ mod tests {
         let marked = marks(&runtime);
         assert!(is_strong(marked[1].fill));
         assert!(!is_strong(marked[0].fill));
+        assert_contrast(&marked);
 
         click_host_button(&mut runtime, "Previous");
         assert_eq!(runtime.state.model.find_current, 0);
@@ -2926,6 +2948,7 @@ mod tests {
         settle(&mut runtime);
         let marked = marks(&runtime);
         assert!(is_strong(marked[7].fill));
+        assert_contrast(&marked);
         assert!(
             marked[7].visible[3] >= 20.0,
             "the viewport followed the wrapped hit: {}",
