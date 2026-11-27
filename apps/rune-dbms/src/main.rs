@@ -496,6 +496,9 @@ struct State {
     sidebar_bypass_target: Option<(String, String, String)>,
     table_sidebar_highlight: Option<String>,
     sidebar_width: f32,
+    cell_editor_width: f32,
+    cell_editor_height: f32,
+    cell_editor_resize_start: Option<(f32, f32)>,
     /// Bounded, process-lifetime toast stack. Supplementary to the footer status.
     toasts: toast_host::Host,
     /// Monotonic write counter per durable browse preference. Process-lifetime
@@ -5759,12 +5762,14 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         );
     }
     if s.cell_editor.is_some() {
+        let (editor_width, editor_height) =
+            cell_editor_size(s.cell_editor_width, s.cell_editor_height);
         let editor = cell_editor_view::view(s, cx, &k)
             .key("cell-editor-modal-content")
-            .w(700.0)
-            .h(500.0)
-            .max_w(760.0)
-            .max_h(560.0)
+            .w(editor_width)
+            .h(editor_height)
+            .max_w(860.0)
+            .max_h(580.0)
             .radius(12.0)
             .border(1.0, k.c.border_muted)
             .fill(k.c.layer_01)
@@ -5774,6 +5779,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 theme::color(theme::PAPER).alpha(0.22),
                 k.c.border_muted,
             )
+            .child(cell_editor_resize_handle(editor_width, editor_height))
             .transition(Transition::scale(0.97).combined(Transition::opacity()))
             .focus_return(if s.route == Route::Sql {
                 "query-grid"
@@ -6460,6 +6466,60 @@ fn inspector_width(width: f32) -> f32 {
     } else {
         280.0
     }
+}
+
+fn cell_editor_size(width: f32, height: f32) -> (f32, f32) {
+    let width = if width.is_finite() && width > 0.0 {
+        width.clamp(520.0, 860.0)
+    } else {
+        700.0
+    };
+    let height = if height.is_finite() && height > 0.0 {
+        height.clamp(380.0, 580.0)
+    } else {
+        500.0
+    };
+    (width, height)
+}
+
+fn cell_editor_resize_handle(width: f32, height: f32) -> El {
+    rune::el()
+        .key("cell-editor-resize-handle")
+        .absolute(width - 18.0, height - 18.0)
+        .w(18.0)
+        .h(18.0)
+        .cursor(Cursor::ResizeColumn)
+        .help("Drag to resize cell details")
+        .child(
+            rune::el()
+                .absolute(5.0, 13.0)
+                .w(10.0)
+                .h(1.0)
+                .fill(theme::color(theme::PAPER).alpha(0.4)),
+        )
+        .child(
+            rune::el()
+                .absolute(13.0, 5.0)
+                .w(1.0)
+                .h(10.0)
+                .fill(theme::color(theme::PAPER).alpha(0.4)),
+        )
+        .on_drag(|s: &mut State, drag: &mut Drag, tx: &mut Tx| {
+            tx.instant();
+            match drag.phase {
+                Phase::Down => {
+                    s.cell_editor_resize_start =
+                        Some(cell_editor_size(s.cell_editor_width, s.cell_editor_height));
+                }
+                Phase::Move => {
+                    if let Some((width, height)) = s.cell_editor_resize_start {
+                        (s.cell_editor_width, s.cell_editor_height) =
+                            cell_editor_size(width + drag.dx, height + drag.dy);
+                    }
+                }
+                Phase::Up => s.cell_editor_resize_start = None,
+            }
+        })
 }
 
 fn inspector_divider(width: f32, kit: &rune_kit::Kit) -> El {
@@ -9881,6 +9941,71 @@ mod tests {
                 .any(|e| e.key.as_deref() == Some("saved-tab-strip")),
             "the old duplicate tab row must not reserve space"
         );
+    }
+
+    #[test]
+    fn cell_editor_modal_is_resizable_by_its_corner_handle() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        cell_host::open(&mut state, 0, 1);
+        let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let rect = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("cell-editor-resize-handle"))
+            .expect("resize handle is mounted")
+            .rect;
+        let modal = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("cell-editor-modal-content"))
+            .expect("modal is mounted")
+            .rect;
+        assert!((modal[2] - 700.0).abs() <= 1.0, "{modal:?}");
+        assert!((modal[3] - 500.0).abs() <= 1.0, "{modal:?}");
+        assert!(
+            (rect[0] + rect[2] - (modal[0] + modal[2])).abs() <= 2.0
+                && (rect[1] + rect[3] - (modal[1] + modal[3])).abs() <= 2.0,
+            "handle must sit on the modal's bottom-right corner: {rect:?} vs {modal:?}"
+        );
+
+        let start_x = rect[0] + rect[2] / 2.0;
+        let start_y = rect[1] + rect[3] / 2.0;
+        rt.pointer_move(start_x, start_y);
+        rt.pointer_down(start_x, start_y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(start_x + 120.0, start_y + 60.0);
+        rt.frame(2.0 / 60.0);
+        rt.pointer_up(start_x + 120.0, start_y + 60.0);
+        rt.frame(3.0 / 60.0);
+
+        assert_eq!(rt.state.cell_editor_width, 820.0);
+        assert_eq!(rt.state.cell_editor_height, 560.0);
+        let resized = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("cell-editor-modal-content"))
+            .expect("modal is still mounted")
+            .rect;
+        assert!((resized[2] - 820.0).abs() <= 1.0, "{resized:?}");
+        assert!((resized[3] - 560.0).abs() <= 1.0, "{resized:?}");
+
+        rt.state.cell_editor_width = 5000.0;
+        rt.state.cell_editor_height = 5000.0;
+        rt.invalidate();
+        for step in 4..=63 {
+            rt.frame(step as f64 / 60.0);
+        }
+        let clamped = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("cell-editor-modal-content"))
+            .expect("modal is still mounted")
+            .rect;
+        assert!((clamped[2] - 860.0).abs() <= 1.0, "{clamped:?}");
+        assert!((clamped[3] - 580.0).abs() <= 1.0, "{clamped:?}");
     }
 
     #[test]

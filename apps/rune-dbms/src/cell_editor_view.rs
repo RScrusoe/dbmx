@@ -2544,6 +2544,78 @@ mod tests {
     }
 
     #[test]
+    fn read_only_modal_has_one_top_row_and_no_bottom_status_row() {
+        for (width, height) in [(900, 620), (1280, 800)] {
+            let mut state = crate::State::default();
+            crate::fixture_grid_scene(&mut state);
+            crate::cell_host::open(&mut state, 0, 4);
+            let editor = state.cell_editor.as_mut().expect("fixture cell editor");
+            editor.read_only = true;
+            editor.message.clear();
+
+            let mut runtime = rune::Runtime::new(
+                state,
+                crate::view,
+                (width as f32, height as f32),
+                rune::Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+
+            assert!(
+                !elements
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("cell-editor-find-row")),
+                "the second top row is still mounted"
+            );
+            assert!(
+                !elements
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("cell-editor-status")),
+                "the bottom status row is still mounted"
+            );
+            assert!(
+                !elements.iter().any(|e| {
+                    e.text.as_deref() == Some("Read-only inspection")
+                        || e.label.as_deref() == Some("Read-only inspection")
+                }),
+                "\"Read-only inspection\" is still rendered"
+            );
+
+            let keyed = |key: &str| {
+                elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key} in the merged toolbar"))
+            };
+            let row = keyed("cell-editor-toolbar");
+            let center = |e: &rune::ElementInfo| e.rect[1] + e.rect[3] / 2.0;
+            let mut top_controls = vec![
+                keyed("cell-editor-title"),
+                keyed("cell-editor-find-label"),
+                keyed("cell-editor-find-field"),
+                keyed("cell-editor-find"),
+                keyed("cell-editor-find-match-count"),
+            ];
+            for name in ["Copy All", "Previous", "Next"] {
+                top_controls.push(
+                    elements
+                        .iter()
+                        .find(|e| e.role == "button" && e.label.as_deref() == Some(name))
+                        .unwrap_or_else(|| panic!("missing {name} in the merged toolbar")),
+                );
+            }
+            for control in top_controls {
+                assert!(
+                    (center(control) - center(row)).abs() <= 2.0,
+                    "{:?} is not on the first toolbar row",
+                    control.key
+                );
+            }
+        }
+    }
+
+    #[test]
     fn populated_find_has_compact_aligned_geometry_in_full_modal() {
         for (width, height) in [(900, 620), (1280, 800)] {
             let mut runtime = rune::Runtime::new(
