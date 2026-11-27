@@ -1873,6 +1873,88 @@ pub fn format_editor<H: QueryConsoleHost>(host: &mut H) {
     });
 }
 
+fn line_range_at(text: &str, caret: usize) -> (usize, usize) {
+    let caret = caret.min(text.len());
+    let start = text[..caret].rfind('\n').map_or(0, |index| index + 1);
+    let end = text[caret..]
+        .find('\n')
+        .map_or(text.len(), |index| caret + index);
+    (start, end)
+}
+
+/// Toggle `--` on the line under the caret, preserving indentation and caret
+/// position relative to the line's text.
+pub(crate) fn toggle_sql_comment(text: &str, caret: usize) -> (String, usize) {
+    let (start, end) = line_range_at(text, caret);
+    let line = &text[start..end];
+    let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let (replacement, caret_shift) = if line[indent_len..].starts_with("--") {
+        let remove = if line[indent_len..].starts_with("-- ") {
+            3
+        } else {
+            2
+        };
+        (
+            line[..indent_len].to_owned() + &line[indent_len + remove..],
+            -(remove as isize),
+        )
+    } else {
+        (
+            format!("{}-- {}", &line[..indent_len], &line[indent_len..]),
+            3,
+        )
+    };
+    let mut output = String::with_capacity(text.len() + 4);
+    output.push_str(&text[..start]);
+    output.push_str(&replacement);
+    output.push_str(&text[end..]);
+    let shifted = (caret as isize + caret_shift).clamp(start as isize, output.len() as isize);
+    (output, shifted as usize)
+}
+
+/// Move the line under the caret up/down, or duplicate it in that direction
+/// (`Shift+Option+Up/Down`). Out-of-range moves are no-ops.
+pub(crate) fn move_sql_line(
+    text: &str,
+    caret: usize,
+    up: bool,
+    duplicate: bool,
+) -> (String, usize) {
+    let caret = caret.min(text.len());
+    let source = text[..caret].bytes().filter(|byte| *byte == b'\n').count();
+    let line_start = text[..caret].rfind('\n').map_or(0, |index| index + 1);
+    let offset = caret - line_start;
+    let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+    let target = if up {
+        source.checked_sub(1)
+    } else if source + 1 < lines.len() {
+        Some(source + 1)
+    } else {
+        None
+    };
+    let Some(target) = target else {
+        return (text.to_owned(), caret);
+    };
+
+    if duplicate {
+        lines.insert(target, lines[source].clone());
+        let prefix: usize = lines.iter().take(target).map(|line| line.len() + 1).sum();
+        return (
+            lines.join("\n"),
+            if up {
+                prefix + offset.min(lines[target].len())
+            } else {
+                caret
+            },
+        );
+    }
+
+    let moving = lines.remove(source);
+    lines.insert(target, moving.clone());
+    let prefix: usize = lines.iter().take(target).map(|line| line.len() + 1).sum();
+    (lines.join("\n"), prefix + offset.min(moving.len()))
+}
+
 /// Route editor keys before native text editing. Command-Return runs the current
 /// statement, Command-Shift-F formats the whole draft; the completion popup gets
 /// first refusal on every other key. Escape cancels a running query only when
@@ -1895,6 +1977,23 @@ fn handle_editor_key<H: QueryConsoleHost + CompletionHost>(
     }
     if event.mods.cmd && event.mods.shift && matches!(&event.key, rune::Key::Command('f')) {
         format_editor(host);
+        return true;
+    }
+    if event.mods.cmd && matches!(&event.key, rune::Key::Command('/')) {
+        let editor = &mut host.query_model_mut().editor;
+        let caret = editor.focus;
+        let (text, caret) = toggle_sql_comment(&editor.text, caret);
+        editor.replace_text(text);
+        editor.set_caret(caret);
+        return true;
+    }
+    if event.mods.alt && !event.mods.cmd && matches!(&event.key, rune::Key::Up | rune::Key::Down) {
+        let up = matches!(&event.key, rune::Key::Up);
+        let editor = &mut host.query_model_mut().editor;
+        let caret = editor.focus;
+        let (text, caret) = move_sql_line(&editor.text, caret, up, event.mods.shift);
+        editor.replace_text(text);
+        editor.set_caret(caret);
         return true;
     }
     let consumed = handle_key(host, event, tx);
@@ -4806,6 +4905,100 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert_eq!(runtime.state.model.row_limit, 500);
         assert!(!runtime.state.model.row_limit_select_open);
+    }
+
+    #[test]
+    fn sql_comment_toggle_preserves_indentation_and_caret() {
+        let source = "  SELECT 1;\n  SELECT 2;";
+        let (commented, caret) = toggle_sql_comment(source, 5);
+        assert_eq!(commented, "  -- SELECT 1;\n  SELECT 2;");
+        assert!(caret >= 8);
+
+        let (restored, _) = toggle_sql_comment(&commented, 8);
+        assert_eq!(restored, source);
+    }
+
+    #[test]
+    fn option_arrows_move_and_duplicate_the_line_under_the_caret() {
+        let source = "SELECT 1;\nSELECT 2;\nSELECT 3;";
+        let (moved, caret) = move_sql_line(source, 12, true, false);
+        assert_eq!(moved, "SELECT 2;\nSELECT 1;\nSELECT 3;");
+        assert!(caret < 12);
+
+        let (moved, caret) = move_sql_line(source, 12, false, false);
+        assert_eq!(moved, "SELECT 1;\nSELECT 3;\nSELECT 2;");
+        assert!(caret > 12);
+
+        let (copied, caret) = move_sql_line(source, 12, true, true);
+        assert_eq!(copied, "SELECT 2;\nSELECT 1;\nSELECT 2;\nSELECT 3;");
+        assert!(caret < 12);
+
+        let (copied, caret) = move_sql_line(source, 12, false, true);
+        assert_eq!(copied, "SELECT 1;\nSELECT 2;\nSELECT 2;\nSELECT 3;");
+        assert_eq!(
+            caret, 12,
+            "duplicate down leaves the caret on the original line"
+        );
+
+        let (same, caret) = move_sql_line("SELECT 1;", 2, true, false);
+        assert_eq!(same, "SELECT 1;");
+        assert_eq!(caret, 2);
+    }
+
+    #[test]
+    fn editor_keybindings_comment_and_reorder_lines_without_running() {
+        use rune::{Key, KeyEvent, Mods};
+        let mut host = QueryRunHost::default();
+        host.context = Some(QueryContext {
+            profile_id: "p".into(),
+            database: "d".into(),
+            access_mode: ProfileAccessMode::ReadWrite,
+        });
+        host.model.editor = TextEdit::new("SELECT 1;\nSELECT 2;");
+        host.model.editor.set_caret(2);
+        let mut tx = Tx::default();
+
+        assert!(handle_editor_key(
+            &mut host,
+            &KeyEvent {
+                key: Key::Command('/'),
+                mods: Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            },
+            &mut tx
+        ));
+        assert_eq!(host.model.editor.text, "-- SELECT 1;\nSELECT 2;");
+
+        assert!(handle_editor_key(
+            &mut host,
+            &KeyEvent {
+                key: Key::Down,
+                mods: Mods {
+                    alt: true,
+                    ..Default::default()
+                },
+            },
+            &mut tx
+        ));
+        assert_eq!(host.model.editor.text, "SELECT 2;\n-- SELECT 1;");
+        host.model.editor.set_caret(2);
+
+        assert!(handle_editor_key(
+            &mut host,
+            &KeyEvent {
+                key: Key::Down,
+                mods: Mods {
+                    alt: true,
+                    shift: true,
+                    ..Default::default()
+                },
+            },
+            &mut tx
+        ));
+        assert_eq!(host.model.editor.text, "SELECT 2;\nSELECT 2;\n-- SELECT 1;");
+        assert!(host.dispatched.is_empty());
     }
 
     #[test]

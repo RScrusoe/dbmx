@@ -150,6 +150,50 @@ fn finish_guarded_update(
     choose_table(s, table, true);
 }
 
+/// Open a read-only detail modal for a query-result cell. The grid holds an
+/// owned, bounded page with no table/PK identity, so this never reads from the
+/// database and can never offer an edit, delete or full-value fetch.
+pub(crate) fn open_query(s: &mut State, row: usize, column: usize) {
+    let (Some(profile), Some(database)) = (s.profile.clone(), s.database.clone()) else {
+        return;
+    };
+    if column >= s.query_grid.column_metadata().len() || row >= s.query_grid.row_count() {
+        s.cell_editor = None;
+        return;
+    }
+    s.cell_editor_session = s.cell_editor_session.wrapping_add(1);
+    let session = s.cell_editor_session;
+    let column_name = s
+        .query_grid
+        .column_metadata()
+        .get(column)
+        .map(|metadata| metadata.name.clone())
+        .unwrap_or_default();
+    let target = CellTarget::new(
+        format!("query-cell-{session}"),
+        profile,
+        database,
+        "query_result".to_owned(),
+        column_name,
+        format!("query-row-{row}"),
+        s.query_generation,
+        ProfileAccessMode::ReadOnly,
+        vec![PrimaryKeyValueInput {
+            column: "__query_row".to_owned(),
+            value: row.to_string(),
+        }],
+    )
+    .ok();
+    let truncated = s.query_grid.cell_is_truncated(row, column);
+    let initial = s
+        .query_grid
+        .raw_cell_value(row, column)
+        .map_or(CellValue::Null, |value| CellValue::Text(value.to_owned()));
+    let mut model = CellEditorModel::new(target, initial, truncated, true);
+    model.timestamp_preview = timestamp_preview_for_column(&s.query_grid, column);
+    s.cell_editor = Some(model);
+}
+
 pub(crate) fn open(s: &mut State, row: usize, column: usize) {
     let (Some(profile), Some(database), Some(table)) =
         (s.profile.clone(), s.database.clone(), s.table.clone())
@@ -328,7 +372,10 @@ fn complete_open(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use my_dbms_ffi::GuardedCellWriteOutcome;
+    use crate::query::query_view::QueryConsoleHost;
+    use my_dbms_ffi::{
+        ColumnChunk, ColumnKind, GuardedCellWriteOutcome, TableColumnRecord, TablePageRecord,
+    };
 
     fn editor_mount_view(state: &State, cx: &mut rune::Cx<State>) -> rune::El {
         cell_editor_view::view(state, cx, &rune_kit::Kit::neutral(true))
@@ -360,6 +407,70 @@ mod tests {
     /// A double click must mount the modal in the same frame, with no engine
     /// call and no value formatting on the open path. The value appears only
     /// once the deferred completion is delivered.
+    #[test]
+    fn open_query_mounts_a_read_only_detail_without_a_database_read() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.route = crate::Route::Sql;
+        let query_page = TablePageRecord {
+            columns: Some(vec![TableColumnRecord {
+                name: "value".into(),
+                data_type: "VARCHAR(32)".into(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            }]),
+            column_chunks: vec![ColumnChunk {
+                kind: ColumnKind::Text,
+                null_bitmap: Vec::new(),
+                int64_values: Vec::new(),
+                float64_values: Vec::new(),
+                string_values: vec!["query-value".into()],
+                binary_values: Vec::new(),
+                truncated_bitmap: Vec::new(),
+            }],
+            offset: 0,
+            page_size: 25,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 1,
+            column_count: 1,
+            schema_generation: 1,
+            effective_sort: None,
+        };
+        state.query_prepared = grid::prepare_page("query:fixture", &query_page, None).ok();
+        state.install_query_page(query_page);
+        state.profile = Some("profile-1".into());
+        state.database = Some("database-1".into());
+        open_query(&mut state, 0, 0);
+
+        let model = state.cell_editor.as_ref().expect("query cell detail modal");
+        assert!(model.read_only);
+        assert!(model.target.is_some());
+        assert!(!model.loading);
+        assert!(!model.truncated);
+        assert_eq!(model.editor.text, "query-value");
+        assert!(model.message.is_empty());
+
+        let mut rt = rune::Runtime::new(
+            state,
+            |state, cx| {
+                cell_editor_view::view(state, cx, &rune_kit::Kit::neutral(true))
+                    .key("cell-editor-modal-content")
+            },
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt
+            .elements()
+            .iter()
+            .any(|element| { element.key.as_deref() == Some("cell-editor-modal-content") }));
+    }
+
     #[test]
     fn open_mounts_modal_immediately_and_installs_value_only_on_completion() {
         let previous = ACTIVE_HANDLE.with(|h| h.lock().unwrap().clone());

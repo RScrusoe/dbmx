@@ -5207,6 +5207,27 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     .radius(8.0)
                     .fill(k.c.layer_01)
                     .child(
+                        Button::new("Copy rows")
+                            .variant(ButtonVariant::Neutral)
+                            .disabled(selected_count == 0)
+                            .on_press_tx(copy_grid_selection)
+                            .build(&k)
+                            .key("query-copy-selected"),
+                    )
+                    .child(
+                        Button::new("Copy SQL")
+                            .variant(ButtonVariant::Neutral)
+                            .disabled(s.query_model.last_run_sql.trim().is_empty())
+                            .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                                let sql = state.query_model.last_run_sql.clone();
+                                tx.copy(sql);
+                                state.status = "SQL copied".into();
+                                state.error = None;
+                            })
+                            .build(&k)
+                            .key("query-copy-sql"),
+                    )
+                    .child(
                         Button::new("Export selected…")
                             .variant(ButtonVariant::Neutral)
                             .disabled(selected_count == 0)
@@ -18282,6 +18303,29 @@ mod query_results_footer_tests {
     }
 
     #[test]
+    fn query_results_footer_offers_copy_rows_copy_sql_and_export() {
+        for size in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut state = State::default();
+            fixture_sql_scene(&mut state);
+            state.query_model.last_run_sql = "SELECT 1".into();
+            let mut rt = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            let elements = rt.elements();
+            for key in [
+                "query-copy-selected",
+                "query-copy-sql",
+                "query-export-open",
+                "query-toggle-scratchpad",
+            ] {
+                assert!(
+                    elements.iter().any(|e| e.key.as_deref() == Some(key)),
+                    "missing {key} in the query results action bar"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn singular_count_and_compact_export_preserve_selection_behavior() {
         for size in [(900.0, 620.0), (1280.0, 800.0)] {
             let mut empty = State::default();
@@ -18307,7 +18351,7 @@ mod query_results_footer_tests {
                 .rect;
             let button = elements
                 .iter()
-                .find(|e| e.key.as_deref() == Some("query-export-open"))
+                .find(|e| e.key.as_deref() == Some("query-copy-selected"))
                 .unwrap()
                 .rect;
             assert!(

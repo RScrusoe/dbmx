@@ -525,9 +525,7 @@ fn perform(
         Intent::Open if !sql_route => {
             cell_host::open(state, target.source_row, target.schema_column)
         }
-        Intent::Open => {
-            state.error = Some("SQL result cells cannot be opened as editable table cells.".into())
-        }
+        Intent::Open => cell_host::open_query(state, target.source_row, target.schema_column),
         Intent::OpenRelatedRow if sql_route => {
             state.error = Some("Foreign-key jumps cannot be applied to SQL result cells.".into());
         }
@@ -637,6 +635,8 @@ mod tests {
     use super::*;
     use crate::cell_editor::{CellEditorApi, CellEditorError};
     use crate::filter_editor::FilterOperator;
+    use crate::query::query_view::QueryConsoleHost;
+    use my_dbms_ffi::{ColumnChunk, ColumnKind, TableColumnRecord, TablePageRecord};
 
     struct FakeApi(Result<Option<String>, CellEditorError>);
 
@@ -663,6 +663,45 @@ mod tests {
         ) -> Result<(), CellEditorError> {
             unreachable!("cell menu only issues reads")
         }
+    }
+
+    fn query_fixture() -> State {
+        let mut state = State::default();
+        state.route = Route::Sql;
+        state.profile = Some("profile-1".into());
+        state.database = Some("database-1".into());
+        let page = TablePageRecord {
+            columns: Some(vec![TableColumnRecord {
+                name: "value".into(),
+                data_type: "VARCHAR(32)".into(),
+                nullable: false,
+                column_key: String::new(),
+                is_auto_increment: false,
+            }]),
+            column_chunks: vec![ColumnChunk {
+                kind: ColumnKind::Text,
+                null_bitmap: Vec::new(),
+                int64_values: Vec::new(),
+                float64_values: Vec::new(),
+                string_values: vec!["query-value".into()],
+                binary_values: Vec::new(),
+                truncated_bitmap: vec![1],
+            }],
+            offset: 0,
+            page_size: 25,
+            has_more: false,
+            connection_acquire_ms: 0,
+            metadata_ms: 0,
+            query_decode_ms: 0,
+            pool_reused: false,
+            row_count: 1,
+            column_count: 1,
+            schema_generation: 1,
+            effective_sort: None,
+        };
+        state.query_prepared = grid::prepare_page("query:fixture", &page, None).ok();
+        state.install_query_page(page);
+        state
     }
 
     fn fixture() -> State {
@@ -1241,9 +1280,8 @@ mod tests {
 
     #[test]
     fn sql_result_intents_report_unusable_actions_and_truncated_previews() {
-        let mut state = fixture();
-        state.route = Route::Sql;
-        let target = menu_target(&state.grid, 2, 4);
+        let mut state = query_fixture();
+        let target = menu_target(&state.query_grid, 0, 0);
 
         perform(
             &mut state,
@@ -1252,10 +1290,13 @@ mod tests {
             canonical(&target.value),
             &mut Tx::default(),
         );
-        assert_eq!(
-            state.error.as_deref(),
-            Some("SQL result cells cannot be opened as editable table cells.")
-        );
+        assert_eq!(state.error.as_deref(), None);
+        let editor = state
+            .cell_editor
+            .as_ref()
+            .expect("read-only query cell detail");
+        assert!(editor.read_only);
+        assert_eq!(editor.editor.text, "query-value");
         perform(
             &mut state,
             &target,
@@ -1269,6 +1310,12 @@ mod tests {
         );
 
         state.error = None;
+        state.cell_editor = None;
+        let truncated_target = CellTarget {
+            value: CellValue::Truncated,
+            ..target
+        };
+        let target = truncated_target;
         perform(
             &mut state,
             &target,
