@@ -1,5 +1,6 @@
 use super::*;
 use crate::cell_editor::PendingCellUpdate;
+use crate::complete_table_export::ExportProgress;
 use crate::complete_table_export_host::ExportContext;
 use rune::TextEdit;
 use std::path::Path;
@@ -217,7 +218,34 @@ fn state_full_table_progress() -> State {
         .destination_selected(token, PathBuf::from("/tmp/synthetic-flow-review.csv"))
         .unwrap();
     state.complete_table_export.begin_worker(token).unwrap();
-    state.complete_table_export.progress(token, 200);
+    state.complete_table_export.progress(
+        token,
+        ExportProgress {
+            rows: 200,
+            ..Default::default()
+        },
+    );
+    state
+}
+
+fn state_full_table_long_running() -> State {
+    let mut state = state_full_table_menu();
+    let token = state.complete_table_export.request().unwrap();
+    let (token, _) = state
+        .complete_table_export
+        .destination_selected(token, PathBuf::from("/tmp/synthetic-flow-review.csv"))
+        .unwrap();
+    state.complete_table_export.begin_worker(token).unwrap();
+    state.complete_table_export.progress(
+        token,
+        ExportProgress {
+            rows: 1_200,
+            pages: 6,
+            elapsed_ms: 6_000,
+        },
+    );
+    state.complete_table_export_ui.started_at =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(6));
     state
 }
 
@@ -229,7 +257,13 @@ fn state_full_table_error() -> State {
         .destination_selected(token, PathBuf::from("/tmp/synthetic-flow-review.csv"))
         .unwrap();
     state.complete_table_export.begin_worker(token).unwrap();
-    state.complete_table_export.progress(token, 200);
+    state.complete_table_export.progress(
+        token,
+        ExportProgress {
+            rows: 200,
+            ..Default::default()
+        },
+    );
     state.complete_table_export.finish(
         token,
         Err(crate::complete_table_export::CompleteTableExportError::WriteFailed),
@@ -241,6 +275,22 @@ fn state_full_table_cancel() -> State {
     let mut state = state_full_table_progress();
     complete_table_export_dispatch::cancel(&mut state);
     state
+}
+
+fn state_full_table_background() -> State {
+    let mut state = state_full_table_progress();
+    state.complete_table_export_ui.started_at =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(42));
+    complete_table_export_dispatch::move_to_background(&mut state);
+    state
+}
+
+#[test]
+fn visual_qa_snapshot_full_table_export_background() {
+    crate::visual_qa_workspace::assert_element_tree_snapshot(
+        "full-table-export-background-snapshot",
+        &crate::visual_qa_workspace::mount_snapshot_runtime(state_full_table_background()),
+    );
 }
 
 #[test]
@@ -276,8 +326,13 @@ fn visual_qa_modals_capture() {
             state_full_table_confirmation,
         ),
         ("full-table-export-progress", state_full_table_progress),
+        (
+            "full-table-export-long-running",
+            state_full_table_long_running,
+        ),
         ("full-table-export-error", state_full_table_error),
         ("full-table-export-cancel", state_full_table_cancel),
+        ("full-table-export-background", state_full_table_background),
     ];
 
     for (width, height) in [(900u32, 620u32), (1280u32, 800u32)] {
@@ -473,7 +528,7 @@ fn visual_qa_modals_capture() {
                             element
                                 .text
                                 .as_deref()
-                                .is_some_and(|text| text.contains("200 rows written"))
+                                .is_some_and(|text| text.contains("200 rows · 0 pages"))
                         })
                         .expect("export progress");
                     assert!(element.rect[2] > 0.0);
@@ -490,9 +545,40 @@ fn visual_qa_modals_capture() {
                         .expect("export error");
                     assert!(element.rect[2] > 0.0);
                 }
+                "full-table-export-long-running" => {
+                    assert!(elements.iter().any(|element| {
+                        element.key.as_deref() == Some("complete-export-background")
+                            && element.label.as_deref() == Some("Move to background")
+                    }));
+                    assert!(elements.iter().any(|element| {
+                        element.key.as_deref() == Some("complete-export-progress-text")
+                            && element.text.as_deref()
+                                == Some("Exporting · 1,200 rows · 6 pages · 0:06")
+                    }));
+                }
                 "full-table-export-cancel" => {
                     assert!(!elements.iter().any(|element| {
                         element.key.as_deref() == Some("complete-table-export-modal")
+                    }));
+                }
+                "full-table-export-background" => {
+                    assert!(elements.iter().any(|element| {
+                        element.key.as_deref() == Some("complete-export-background-indicator")
+                    }));
+                    for key in [
+                        "complete-export-show-progress",
+                        "complete-export-background-cancel",
+                    ] {
+                        assert!(
+                            elements
+                                .iter()
+                                .any(|element| element.key.as_deref() == Some(key)),
+                            "missing {key}"
+                        );
+                    }
+                    assert!(!elements.iter().any(|element| {
+                        element.key.as_deref() == Some("complete-table-export-modal")
+                            || element.key.as_deref() == Some("complete-table-export-modal-layer")
                     }));
                 }
                 _ => {}

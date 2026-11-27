@@ -1,11 +1,38 @@
 //! Mount and dispatch the bounded whole-table export flow in the Rune shell.
 use super::*;
+use complete_table_export::ExportProgress;
 use complete_table_export_host::{Actions, ExportContext, Format, Host, Token};
 use rune::{col, row, text, Cx, El, Tx};
 use rune_kit::{Button, ButtonVariant, Kit};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const BACKGROUND_AFTER: Duration = Duration::from_secs(5);
+
+fn progress_throttle() -> Duration {
+    #[cfg(test)]
+    {
+        Duration::ZERO
+    }
+    #[cfg(not(test))]
+    {
+        Duration::from_millis(250)
+    }
+}
+
+fn elapsed_at_least(last: Instant, now: Instant, minimum: Duration) -> bool {
+    now.saturating_duration_since(last) >= minimum
+}
+
+fn should_report_progress(last: Instant, now: Instant) -> bool {
+    elapsed_at_least(last, now, progress_throttle())
+}
+
+pub(super) fn format_export_elapsed(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
 
 #[derive(Default)]
 pub(super) struct UiState {
@@ -15,10 +42,12 @@ pub(super) struct UiState {
     last_format: Format,
     generation: u64,
     tab_id: Option<String>,
-    owner_table: Option<String>,
+    pub(super) owner_table: Option<String>,
     profile_id: Option<String>,
     database: Option<String>,
     pub(super) table: Option<String>,
+    pub(super) background: bool,
+    pub(super) started_at: Option<Instant>,
     #[cfg(test)]
     pub test_preflight_estimate: Option<Option<u64>>,
 }
@@ -42,7 +71,7 @@ fn context_matches(state: &State) -> bool {
         && active_tab_id(state) == ui.tab_id
         && state.profile == ui.profile_id
         && state.database == ui.database
-        && state.table == ui.owner_table
+        && (ui.background || state.table == ui.owner_table)
 }
 
 pub(super) fn open(state: &mut State) {
@@ -107,6 +136,8 @@ fn close(state: &mut State) {
     state.complete_table_export_ui.open = false;
     state.complete_table_export_ui.preflight = false;
     state.complete_table_export_ui.preflight_error = None;
+    state.complete_table_export_ui.background = false;
+    state.complete_table_export_ui.started_at = None;
     state.complete_table_export_ui.generation =
         state.complete_table_export_ui.generation.wrapping_add(1);
 }
@@ -233,11 +264,26 @@ fn accept_export_callback(state: &mut State, tab_id: &str, token: Token) -> bool
     true
 }
 
-pub(super) fn apply_progress(state: &mut State, tab_id: &str, token: Token, rows: usize) {
+pub(super) fn apply_progress(
+    state: &mut State,
+    tab_id: &str,
+    token: Token,
+    progress: ExportProgress,
+) {
     if !accept_export_callback(state, tab_id, token) {
         return;
     }
-    state.complete_table_export.progress(token, rows);
+    state.complete_table_export.progress(token, progress);
+}
+
+pub(super) fn move_to_background(state: &mut State) {
+    if state.complete_table_export.running_progress().is_some() {
+        state.complete_table_export_ui.background = true;
+    }
+}
+
+pub(super) fn show_progress(state: &mut State) {
+    state.complete_table_export_ui.background = false;
 }
 
 #[cfg(test)]
@@ -259,6 +305,11 @@ fn apply_finish_with_note(
     if !accept_export_callback(state, tab_id, token) {
         return;
     }
+    let was_running = state.complete_table_export.running_progress().is_some();
+    let cancelled = matches!(
+        &result,
+        Err(complete_table_export::CompleteTableExportError::Cancelled)
+    );
     match result {
         Ok((rows, snapshot_unavailable)) => {
             state
@@ -268,6 +319,10 @@ fn apply_finish_with_note(
         Err(error) => state
             .complete_table_export
             .finish_with_note(token, Err(error), false),
+    }
+    state.complete_table_export_ui.background = false;
+    if !was_running || cancelled {
+        close(state);
     }
 }
 
@@ -303,6 +358,16 @@ fn modal_key(state: &mut State, event: &rune::KeyEvent, _tx: &mut Tx) -> bool {
 }
 
 pub(super) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
+    if state.complete_table_export_ui.background {
+        return rune::el();
+    }
+    let can_background = state
+        .complete_table_export_ui
+        .started_at
+        .is_some_and(|started| {
+            Instant::now().saturating_duration_since(started) >= BACKGROUND_AFTER
+        })
+        && state.complete_table_export.running_progress().is_some();
     let content = if let Some(error) = state.complete_table_export_ui.preflight_error.as_deref() {
         let format = state.complete_table_export_ui.last_format;
         col()
@@ -372,6 +437,7 @@ pub(super) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
             Actions {
                 export: Some(begin_preflight),
                 cancel: Some(cancel),
+                background: can_background.then_some(move_to_background as fn(&mut State)),
                 confirm: Some(confirm),
                 dismiss: Some(dismiss),
                 restart: Some(restart),
@@ -449,6 +515,8 @@ impl Host for State {
         let Some(request) = self.complete_table_export.prepare_worker(token) else {
             return;
         };
+        self.complete_table_export_ui.started_at = Some(Instant::now());
+        self.complete_table_export_ui.background = false;
         let Some(engine) = self.engine.clone() else {
             self.complete_table_export.finish(
                 token,
@@ -464,7 +532,24 @@ impl Host for State {
             self.complete_table_export.cancel();
             return;
         };
+        let mut last_report = Instant::now()
+            .checked_sub(progress_throttle())
+            .unwrap_or_else(Instant::now);
+        let report_handle = handle.clone();
+        let report_tab = tab_id.clone();
+        let mut report = move |progress: ExportProgress| {
+            let now = Instant::now();
+            if !should_report_progress(last_report, now) {
+                return;
+            }
+            last_report = now;
+            let tab_id = report_tab.clone();
+            report_handle.update(move |state, _| {
+                apply_progress(state, &tab_id, token, progress);
+            });
+        };
         std::thread::spawn(move || {
+            let report: &mut complete_table_export::Progress = &mut report;
             let result = match catch_unwind(AssertUnwindSafe(|| {
                 complete_table_export_host::run_export_worker_with_outcome(
                     engine,
@@ -472,12 +557,7 @@ impl Host for State {
                     request.format,
                     &path,
                     &request.cancelled,
-                    &mut |rows| {
-                        let tab_id = tab_id.clone();
-                        handle.update(move |state, _| {
-                            apply_progress(state, &tab_id, token, rows);
-                        });
-                    },
+                    report,
                 )
             })) {
                 Ok(result) => result,
@@ -521,6 +601,33 @@ mod tests {
     use super::*;
     use complete_table_export_host::Phase;
     use rune::{Env, Key, KeyEvent, Runtime};
+    use std::sync::atomic::Ordering;
+
+    fn running_export_state() -> (
+        State,
+        Token,
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state);
+        let tab = active_tab_id(&state).expect("export owner tab");
+        let token = state.complete_table_export.request().unwrap();
+        let flag = state.complete_table_export.begin_worker(token).unwrap();
+        (state, token, tab, flag)
+    }
+
+    fn export_runtime(state: State) -> Runtime<State> {
+        let mut runtime = Runtime::new(
+            state,
+            export_runtime_view,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(1.0 / 60.0);
+        runtime
+    }
 
     fn export_runtime_view(state: &State, cx: &mut Cx<State>) -> El {
         let kit = crate::app_kit(state, cx.system_dark());
@@ -586,7 +693,11 @@ mod tests {
         state.complete_table_export.begin_worker(token).unwrap();
         assert_eq!(
             state.complete_table_export.phase(),
-            &Phase::Running { rows: 0 }
+            &Phase::Running {
+                rows: 0,
+                pages: 0,
+                elapsed_ms: 0,
+            }
         );
 
         let mut rt = Runtime::new(
@@ -680,7 +791,15 @@ mod tests {
             Err(complete_table_export::CompleteTableExportError::ReadFailed),
         );
         assert_eq!(state.complete_table_export.phase(), &Phase::Failed);
-        apply_progress(&mut state, &tab, token, 50);
+        apply_progress(
+            &mut state,
+            &tab,
+            token,
+            ExportProgress {
+                rows: 50,
+                ..Default::default()
+            },
+        );
         assert_eq!(
             state.complete_table_export.phase(),
             &Phase::Failed,
@@ -731,13 +850,25 @@ mod tests {
         let new_token = state.complete_table_export.request().unwrap();
         let new_cancel = state.complete_table_export.begin_worker(new_token).unwrap();
         assert!(!accept_export_callback(&mut state, &old_tab, old_token));
-        apply_progress(&mut state, &old_tab, old_token, 200);
+        apply_progress(
+            &mut state,
+            &old_tab,
+            old_token,
+            ExportProgress {
+                rows: 200,
+                ..Default::default()
+            },
+        );
         apply_finish(&mut state, &old_tab, old_token, Ok(200));
         assert!(state.complete_table_export_ui.open);
         assert!(state.complete_table_export.current(new_token));
         assert_eq!(
             state.complete_table_export.phase(),
-            &complete_table_export_host::Phase::Running { rows: 0 }
+            &complete_table_export_host::Phase::Running {
+                rows: 0,
+                pages: 0,
+                elapsed_ms: 0,
+            }
         );
         assert!(!new_cancel.load(std::sync::atomic::Ordering::Acquire));
     }
@@ -1095,5 +1226,210 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         let _ = std::fs::remove_file(&path);
         restore_test_handle(previous, sink);
+    }
+
+    #[test]
+    fn progress_helpers_throttle_only_when_configured_and_format_elapsed_as_minutes() {
+        let base = Instant::now();
+        assert!(!elapsed_at_least(
+            base,
+            base + Duration::from_millis(249),
+            Duration::from_millis(250)
+        ));
+        assert!(elapsed_at_least(
+            base,
+            base + Duration::from_millis(250),
+            Duration::from_millis(250)
+        ));
+        assert!(
+            should_report_progress(base, base + Duration::from_nanos(1)),
+            "test builds keep fake-worker updates deterministic"
+        );
+        assert_eq!(format_export_elapsed(Duration::from_secs(0)), "0:00");
+        assert_eq!(format_export_elapsed(Duration::from_secs(65)), "1:05");
+        assert_eq!(format_export_elapsed(Duration::from_secs(600)), "10:00");
+    }
+
+    #[test]
+    fn worker_start_records_its_clock_and_clears_any_background_state() {
+        let (sink, previous) = install_test_handle();
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.engine = Some(
+            ExplorerEngine::open(
+                std::env::temp_dir()
+                    .join(format!(
+                        "mydbms-export-worker-start-{}.sqlite",
+                        std::process::id()
+                    ))
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .expect("isolated engine"),
+        );
+        open(&mut state);
+        state.complete_table_export_ui.background = true;
+        state.complete_table_export_ui.started_at = Some(Instant::now());
+        let token = state.complete_table_export.request().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "mydbms-export-worker-start-{}.csv",
+            std::process::id()
+        ));
+        state.start_export_worker(token, path.clone());
+        assert!(state.complete_table_export_ui.started_at.is_some());
+        assert!(!state.complete_table_export_ui.background);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let _ = std::fs::remove_file(&path);
+        restore_test_handle(previous, sink);
+    }
+
+    #[test]
+    fn background_action_appears_only_after_five_seconds_of_running() {
+        for (elapsed, expected) in [
+            (Duration::from_secs(4), false),
+            (Duration::from_secs(5), true),
+        ] {
+            let (state, _, _, _) = running_export_state();
+            let mut state = state;
+            state.complete_table_export_ui.started_at =
+                Some(Instant::now().checked_sub(elapsed).unwrap());
+            let elements = export_runtime(state).elements();
+            assert_eq!(
+                elements
+                    .iter()
+                    .any(|element| element.key.as_deref() == Some("complete-export-background")),
+                expected,
+                "background action at {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn background_export_hides_the_modal_and_tolerates_browsing_another_table() {
+        let (mut state, token, tab, flag) = running_export_state();
+        state.complete_table_export_ui.started_at = Some(Instant::now());
+        move_to_background(&mut state);
+        assert!(state.complete_table_export_ui.background);
+        let mut runtime = export_runtime(state);
+        let elements = runtime.elements();
+        assert!(!elements.iter().any(|element| {
+            element.key.as_deref() == Some("complete-table-export-modal")
+                || element.key.as_deref() == Some("complete-table-export-modal-layer")
+        }));
+
+        runtime.state.table = Some("another_table".into());
+        let mut tx = Tx::default();
+        assert!(
+            poll(&mut runtime.state, &mut tx),
+            "poll keeps waking in background"
+        );
+        assert!(runtime.state.complete_table_export_ui.open);
+        assert!(!flag.load(Ordering::Acquire));
+        apply_progress(
+            &mut runtime.state,
+            &tab,
+            token,
+            ExportProgress {
+                rows: 42,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            runtime.state.complete_table_export.phase(),
+            &Phase::Running {
+                rows: 42,
+                pages: 0,
+                elapsed_ms: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn background_export_still_cancels_on_a_tab_change() {
+        let (mut state, token, old_tab, flag) = running_export_state();
+        move_to_background(&mut state);
+        tabs_host::duplicate(&mut state);
+        assert!(!ensure_context(&mut state));
+        assert!(flag.load(Ordering::Acquire));
+        assert!(!state.complete_table_export_ui.open);
+        apply_progress(
+            &mut state,
+            &old_tab,
+            token,
+            ExportProgress {
+                rows: 100,
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.complete_table_export.phase(), &Phase::Idle);
+    }
+
+    #[test]
+    fn show_progress_reopens_the_modal_and_cancel_closes_a_background_export() {
+        let (mut state, _, _, _) = running_export_state();
+        move_to_background(&mut state);
+        show_progress(&mut state);
+        assert!(!state.complete_table_export_ui.background);
+        let elements = export_runtime(state).elements();
+        assert!(elements
+            .iter()
+            .any(|element| element.key.as_deref() == Some("complete-table-export-modal")));
+
+        let (mut state, _, _, second_flag) = running_export_state();
+        move_to_background(&mut state);
+        cancel(&mut state);
+        assert!(!state.complete_table_export_ui.open);
+        assert!(!state.complete_table_export_ui.background);
+        assert!(state.complete_table_export_ui.started_at.is_none());
+        assert!(second_flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn completion_reopens_the_modal_with_the_final_row_count() {
+        let (mut state, token, tab, _) = running_export_state();
+        state.complete_table_export_ui.started_at = Some(Instant::now());
+        move_to_background(&mut state);
+        apply_finish(&mut state, &tab, token, Ok(200));
+        assert!(!state.complete_table_export_ui.background);
+        assert_eq!(
+            state.complete_table_export.phase(),
+            &Phase::Complete { rows: 200 }
+        );
+        let elements = export_runtime(state).elements();
+        assert!(elements.iter().any(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("200 rows"))
+        }));
+    }
+
+    #[test]
+    fn cancelled_finish_closes_the_background_export() {
+        let (mut state, token, tab, _) = running_export_state();
+        move_to_background(&mut state);
+        apply_finish(
+            &mut state,
+            &tab,
+            token,
+            Err(complete_table_export::CompleteTableExportError::Cancelled),
+        );
+        assert!(!state.complete_table_export_ui.open);
+        assert!(!state.complete_table_export_ui.background);
+        assert_eq!(state.complete_table_export.phase(), &Phase::Idle);
+    }
+
+    #[test]
+    fn move_to_background_is_inert_unless_a_worker_is_running() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        open(&mut state);
+        move_to_background(&mut state);
+        assert!(!state.complete_table_export_ui.background);
+
+        let (mut state, token, _, _) = running_export_state();
+        state.complete_table_export.finish(token, Ok(1));
+        move_to_background(&mut state);
+        assert!(!state.complete_table_export_ui.background);
     }
 }

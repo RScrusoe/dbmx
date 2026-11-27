@@ -16,6 +16,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 pub const PAGE_SIZE: u32 = 200;
 pub const LARGE_TABLE_WARNING_THRESHOLD: u64 = 10_000;
@@ -101,7 +102,15 @@ impl std::error::Error for CompleteTableExportError {}
 
 pub type PageLoader<'a> =
     dyn FnMut(&ExportPageRequest) -> Result<CompleteTablePage, PageLoadFailure> + 'a;
-pub type Progress<'a> = dyn FnMut(usize) + 'a;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ExportProgress {
+    pub rows: usize,
+    pub pages: usize,
+    pub elapsed_ms: u64,
+}
+
+pub type Progress = dyn FnMut(ExportProgress);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PageLoadFailure;
@@ -365,7 +374,7 @@ pub fn export(
     destination: &Path,
     cancelled: &AtomicBool,
     load_page: &mut PageLoader<'_>,
-    progress: &mut Progress<'_>,
+    progress: &mut dyn FnMut(ExportProgress),
 ) -> Result<usize, CompleteTableExportError> {
     let partial = partial_path(destination);
     export_with_partial(
@@ -386,7 +395,7 @@ fn export_with_partial(
     partial: &Path,
     cancelled: &AtomicBool,
     load_page: &mut PageLoader<'_>,
-    progress: &mut Progress<'_>,
+    progress: &mut dyn FnMut(ExportProgress),
 ) -> Result<usize, CompleteTableExportError> {
     // Only clean up a file that this invocation created. A name collision
     // must never remove another export's partial file.
@@ -429,7 +438,7 @@ fn export_to_partial<W: Write>(
     file: &mut W,
     cancelled: &AtomicBool,
     load_page: &mut PageLoader<'_>,
-    progress: &mut Progress<'_>,
+    progress: &mut dyn FnMut(ExportProgress),
 ) -> Result<usize, CompleteTableExportError> {
     let body = write_pages(table, format, file, cancelled, load_page, progress);
     let close_result = file
@@ -446,11 +455,13 @@ fn write_pages<W: Write>(
     file: &mut W,
     cancelled: &AtomicBool,
     load_page: &mut PageLoader<'_>,
-    progress: &mut Progress<'_>,
+    progress: &mut dyn FnMut(ExportProgress),
 ) -> Result<usize, CompleteTableExportError> {
+    let started = Instant::now();
     let mut cursor = None;
     let mut offset = 0u64;
     let mut total = 0usize;
+    let mut pages = 0usize;
     let mut columns: Option<Vec<CompleteTableColumn>> = None;
     let mut wrote_json_row = false;
     let mut first_page = true;
@@ -523,7 +534,12 @@ fn write_pages<W: Write>(
         }
         first_page = false;
         total = total.saturating_add(page.rows.len());
-        progress(total);
+        pages = pages.saturating_add(1);
+        progress(ExportProgress {
+            rows: total,
+            pages,
+            elapsed_ms: elapsed_ms(started),
+        });
         if !page.has_more {
             break;
         }
@@ -539,6 +555,10 @@ fn write_pages<W: Write>(
         write_bytes(file, b"]")?;
     }
     Ok(total)
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn validate_page(table: &str, page: &CompleteTablePage) -> Result<(), CompleteTableExportError> {
@@ -1155,6 +1175,7 @@ mod tests {
                 page(vec![], false, false)
             })
         };
+        let mut reports = Vec::new();
         assert_eq!(
             export(
                 "events",
@@ -1162,11 +1183,14 @@ mod tests {
                 &path,
                 &cancelled,
                 &mut loader,
-                &mut |_| {}
+                &mut |report| reports.push(report)
             )
             .unwrap(),
             1
         );
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].rows, 1);
+        assert_eq!(reports[0].pages, 1);
         assert_eq!(fs::read_to_string(&path).unwrap(), "id,name\r\n1,Ada\r\n");
         fs::remove_file(path).unwrap();
     }
@@ -1490,7 +1514,7 @@ mod tests {
             })
         };
         let mut reports = Vec::new();
-        let mut progress = |count| reports.push(count);
+        let mut progress = |report: ExportProgress| reports.push(report);
         assert_eq!(
             export(
                 "events",
@@ -1504,8 +1528,118 @@ mod tests {
             450
         );
         assert_eq!(pages, 3);
-        assert_eq!(reports, [200, 400, 450]);
+        assert_eq!(
+            reports.iter().map(|report| report.rows).collect::<Vec<_>>(),
+            [200, 400, 450]
+        );
+        assert_eq!(
+            reports
+                .iter()
+                .map(|report| report.pages)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert!(reports
+            .windows(2)
+            .all(|window| window[0].elapsed_ms <= window[1].elapsed_ms));
         assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 450);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn progress_is_bounded_cumulative_and_emitted_for_every_written_page() {
+        let path = destination("progress-detail");
+        let cancelled = AtomicBool::new(false);
+        let mut calls = 0;
+        let mut loader = |request: &ExportPageRequest| {
+            calls += 1;
+            assert_eq!(request.page_size, PAGE_SIZE);
+            match calls {
+                1 => {
+                    assert_eq!(request.offset, 0);
+                    assert!(request.after_primary_key.is_none());
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    Ok(page(
+                        vec![
+                            vec![Some("1".into()), Some("a".into())],
+                            vec![Some("2".into()), Some("b".into())],
+                        ],
+                        true,
+                        true,
+                    ))
+                }
+                2 => {
+                    assert_eq!(request.offset, 0);
+                    assert!(request.after_primary_key.is_some());
+                    Ok(page(
+                        vec![vec![Some("3".into()), Some("c".into())]],
+                        true,
+                        false,
+                    ))
+                }
+                3 => {
+                    assert_eq!(request.offset, 1);
+                    assert!(request.after_primary_key.is_none());
+                    Ok(page(
+                        vec![
+                            vec![Some("4".into()), Some("d".into())],
+                            vec![Some("5".into()), Some("e".into())],
+                            vec![Some("6".into()), Some("f".into())],
+                        ],
+                        true,
+                        false,
+                    ))
+                }
+                4 => {
+                    assert_eq!(request.offset, 4);
+                    assert!(request.after_primary_key.is_none());
+                    Ok(page(
+                        vec![vec![Some("7".into()), Some("g".into())]],
+                        false,
+                        false,
+                    ))
+                }
+                _ => unreachable!("the export stops after the terminal page"),
+            }
+        };
+        let mut reports = Vec::new();
+        assert_eq!(
+            export(
+                "events",
+                CompleteTableFormat::Csv,
+                &path,
+                &cancelled,
+                &mut loader,
+                &mut |report: ExportProgress| reports.push(report)
+            )
+            .unwrap(),
+            7
+        );
+        assert_eq!(calls, 4);
+        assert_eq!(
+            reports.iter().map(|report| report.rows).collect::<Vec<_>>(),
+            [2, 3, 6, 7]
+        );
+        assert_eq!(
+            reports
+                .iter()
+                .map(|report| report.pages)
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        assert!(reports[0].elapsed_ms >= 5, "{reports:?}");
+        assert!(
+            reports
+                .windows(2)
+                .all(|window| window[0].elapsed_ms <= window[1].elapsed_ms),
+            "{reports:?}"
+        );
+        assert_eq!(reports.last().unwrap().rows, 7);
+        assert_eq!(reports.last().unwrap().pages, 4);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "id,name\r\n1,a\r\n2,b\r\n3,c\r\n4,d\r\n5,e\r\n6,f\r\n7,g\r\n"
+        );
         fs::remove_file(path).unwrap();
     }
 
@@ -1850,7 +1984,7 @@ mod tests {
                 );
                 Ok(page)
             },
-            &mut |rows| progress_rows.push(rows),
+            &mut |report: ExportProgress| progress_rows.push(report.rows),
         )
         .expect("live export completes");
 
@@ -2018,8 +2152,8 @@ mod tests {
             &destination,
             &cancelled,
             &mut |request| source.load_page(request),
-            &mut |rows| {
-                if rows >= PAGE_SIZE as usize {
+            &mut |report: ExportProgress| {
+                if report.rows >= PAGE_SIZE as usize {
                     cancelled.store(true, Ordering::Relaxed);
                 }
             },

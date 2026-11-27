@@ -5714,6 +5714,51 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             },
         };
         let status_bar_view = status_bar::view(&bar, s, &k);
+        let background_export_indicator = if s.complete_table_export_ui.background {
+            s.complete_table_export.running_progress().map(|progress| {
+                let ui = &s.complete_table_export_ui;
+                let table = ui
+                    .table
+                    .as_deref()
+                    .or(ui.owner_table.as_deref())
+                    .unwrap_or("table");
+                let elapsed = ui
+                    .started_at
+                    .map(|started| started.elapsed())
+                    .unwrap_or_default();
+                row()
+                    .key("complete-export-background-indicator")
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text(format!(
+                            "Exporting {table} · {} rows · {}",
+                            progress.rows,
+                            complete_table_export_dispatch::format_export_elapsed(elapsed)
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                    )
+                    .child(
+                        Button::new("Show progress")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(rune_kit::ControlSize::Small)
+                            .on_press(complete_table_export_dispatch::show_progress)
+                            .build(&k)
+                            .key("complete-export-show-progress"),
+                    )
+                    .child(
+                        Button::new("Cancel")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(rune_kit::ControlSize::Small)
+                            .on_press(complete_table_export_dispatch::cancel)
+                            .build(&k)
+                            .key("complete-export-background-cancel"),
+                    )
+            })
+        } else {
+            None
+        };
         let footer = row()
             .key("browse-status-footer")
             .w_full()
@@ -5726,7 +5771,8 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .child(find_controls)
             .child(copy)
             .child(export)
-            .child(export_full_table)
+            .child(export_full_table);
+        let footer = footer
             .child(
                 Button::new("Copy SQL")
                     .variant(ButtonVariant::Neutral)
@@ -5748,6 +5794,17 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .child(scratchpad_toggle)
             .child(status_bar_view);
         content = content.child(footer);
+        if let Some(indicator) = background_export_indicator {
+            content = content.child(
+                row()
+                    .key("complete-export-background-row")
+                    .w_full()
+                    .h(28.0)
+                    .center_y()
+                    .gap(8.0)
+                    .child(indicator.grow(1.0)),
+            );
+        }
     } else if s.table.is_some() {
         content = content.child(browse_state_view::view(s, &k));
     } else {
@@ -7765,13 +7822,27 @@ mod tests {
             .destination_selected(token, std::path::PathBuf::from("/tmp/synthetic.csv"))
             .unwrap();
         state.complete_table_export.begin_worker(token).unwrap();
-        state.complete_table_export.progress(token, 200);
+        state.complete_table_export.progress(
+            token,
+            complete_table_export::ExportProgress {
+                rows: 200,
+                ..Default::default()
+            },
+        );
         state
     }
 
     fn complete_export_cancelled_state() -> State {
         let mut state = complete_export_progress_state();
         complete_table_export_dispatch::cancel(&mut state);
+        state
+    }
+
+    fn complete_export_background_state() -> State {
+        let mut state = complete_export_progress_state();
+        state.complete_table_export_ui.started_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(42));
+        complete_table_export_dispatch::move_to_background(&mut state);
         state
     }
 
@@ -13409,7 +13480,7 @@ mod tests {
                         element
                             .text
                             .as_deref()
-                            .is_some_and(|text| text.contains("200 rows written"))
+                            .is_some_and(|text| text.contains("200 rows · 0 pages"))
                     }));
                 } else {
                     if cancelled {
@@ -13469,6 +13540,101 @@ mod tests {
                 assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), height);
             }
         }
+    }
+
+    #[test]
+    fn background_export_shows_shell_progress_instead_of_the_modal() {
+        for (width, height) in [(900.0, 620.0), (1280.0, 800.0)] {
+            let mut runtime = Runtime::new(
+                complete_export_background_state(),
+                view,
+                (width, height),
+                Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+            assert!(elements.iter().any(|element| {
+                element.key.as_deref() == Some("complete-export-background-indicator")
+            }));
+            assert!(!elements.iter().any(|element| {
+                element.key.as_deref() == Some("complete-table-export-modal")
+                    || element.key.as_deref() == Some("complete-table-export-modal-layer")
+            }));
+            for key in [
+                "complete-export-show-progress",
+                "complete-export-background-cancel",
+            ] {
+                assert!(
+                    elements
+                        .iter()
+                        .any(|element| element.key.as_deref() == Some(key)),
+                    "missing {key} at {width}×{height}"
+                );
+            }
+            let label = elements
+                .iter()
+                .find(|element| {
+                    element.text.as_deref().is_some_and(|text| {
+                        text.starts_with("Exporting fixture_events · 200 rows · ")
+                    })
+                })
+                .expect("background progress label");
+            let elapsed = label
+                .text
+                .as_deref()
+                .unwrap()
+                .rsplit('·')
+                .next()
+                .unwrap()
+                .trim();
+            assert!(elapsed.contains(':'), "elapsed clock missing: {elapsed:?}");
+        }
+    }
+
+    #[test]
+    fn show_progress_from_the_shell_reopens_the_export_modal() {
+        let mut runtime = Runtime::new(
+            complete_export_background_state(),
+            view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        click_element(&mut runtime, "complete-export-show-progress");
+        runtime.frame(1.0 / 60.0);
+        assert!(!runtime.state.complete_table_export_ui.background);
+        runtime.frame(1.0 / 60.0);
+        let elements = runtime.elements();
+        assert!(elements
+            .iter()
+            .any(|element| element.key.as_deref() == Some("complete-table-export-modal")));
+        assert!(!elements.iter().any(|element| {
+            !element.exiting
+                && element.key.as_deref() == Some("complete-export-background-indicator")
+        }));
+    }
+
+    #[test]
+    fn cancel_from_the_shell_indicator_stops_the_background_export() {
+        let mut runtime = Runtime::new(
+            complete_export_background_state(),
+            view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        click_element(&mut runtime, "complete-export-background-cancel");
+        runtime.frame(1.0 / 60.0);
+        assert!(!runtime.state.complete_table_export_ui.open);
+        assert!(!runtime.state.complete_table_export_ui.background);
+        assert_eq!(
+            runtime.state.complete_table_export.phase(),
+            &complete_table_export_host::Phase::Idle
+        );
+        assert!(!runtime.elements().iter().any(|element| {
+            !element.exiting
+                && element.key.as_deref() == Some("complete-export-background-indicator")
+        }));
     }
 
     #[test]
@@ -13585,14 +13751,22 @@ mod tests {
         let request = state.complete_table_export.prepare_worker(token).unwrap();
         let page_generation = state.page_generation;
 
-        complete_table_export_dispatch::apply_progress(&mut state, &tab_id, token, 200);
+        complete_table_export_dispatch::apply_progress(
+            &mut state,
+            &tab_id,
+            token,
+            complete_table_export::ExportProgress {
+                rows: 200,
+                ..Default::default()
+            },
+        );
         let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         assert!(runtime.elements().iter().any(|element| {
             element
                 .text
                 .as_deref()
-                .is_some_and(|text| text.contains("200 rows written"))
+                .is_some_and(|text| text.contains("200 rows · 0 pages"))
         }));
         assert_eq!(runtime.state.page_generation, page_generation);
         assert_eq!(runtime.state.grid.selected_row_indices(), [1]);
@@ -13679,7 +13853,7 @@ mod tests {
             element
                 .text
                 .as_deref()
-                .is_some_and(|text| text.contains("1 rows written"))
+                .is_some_and(|text| text.contains("1 rows · 1 pages"))
         }));
         assert_eq!(runtime.state.page_generation, page_generation);
         assert_eq!(runtime.state.grid.selected_row_indices(), [1]);

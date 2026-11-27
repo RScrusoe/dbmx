@@ -7,7 +7,7 @@
 
 use crate::complete_table_export::{
     self, CompleteTableExportError, CompleteTableFormat, ExportOutcome, ExportPageRequest,
-    FfiPageSource, LARGE_TABLE_WARNING_THRESHOLD,
+    ExportProgress, FfiPageSource, LARGE_TABLE_WARNING_THRESHOLD,
 };
 use my_dbms_ffi::ExplorerEngine;
 use rune::{col, el, row, text, Cx, El, TextStyle, Tx};
@@ -83,13 +83,26 @@ fn grouped_count(value: u64) -> String {
     out
 }
 
+fn format_elapsed(elapsed_ms: u64) -> String {
+    let seconds = elapsed_ms / 1_000;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Phase {
     Idle,
-    AwaitingLargeTableConfirmation { estimate: u64 },
+    AwaitingLargeTableConfirmation {
+        estimate: u64,
+    },
     ChoosingDestination,
-    Running { rows: usize },
-    Complete { rows: usize },
+    Running {
+        rows: usize,
+        pages: usize,
+        elapsed_ms: u64,
+    },
+    Complete {
+        rows: usize,
+    },
     Failed,
 }
 
@@ -266,7 +279,11 @@ impl HostState {
         }
         let flag = Arc::new(AtomicBool::new(false));
         self.cancel = Some(flag.clone());
-        self.phase = Phase::Running { rows: 0 };
+        self.phase = Phase::Running {
+            rows: 0,
+            pages: 0,
+            elapsed_ms: 0,
+        };
         Some(flag)
     }
     pub fn prepare_worker(&mut self, token: Token) -> Option<WorkerRequest> {
@@ -288,9 +305,27 @@ impl HostState {
         self.pending_destination = None;
         self.destination = None;
     }
-    pub fn progress(&mut self, token: Token, rows: usize) {
+    pub fn progress(&mut self, token: Token, progress: ExportProgress) {
         if self.current(token) && matches!(self.phase, Phase::Running { .. }) {
-            self.phase = Phase::Running { rows };
+            self.phase = Phase::Running {
+                rows: progress.rows,
+                pages: progress.pages,
+                elapsed_ms: progress.elapsed_ms,
+            };
+        }
+    }
+    pub fn running_progress(&self) -> Option<ExportProgress> {
+        match self.phase {
+            Phase::Running {
+                rows,
+                pages,
+                elapsed_ms,
+            } => Some(ExportProgress {
+                rows,
+                pages,
+                elapsed_ms,
+            }),
+            _ => None,
         }
     }
     pub fn finish(&mut self, token: Token, result: Result<usize, CompleteTableExportError>) {
@@ -385,6 +420,8 @@ pub struct WorkerRequest {
 pub struct Actions<H: 'static> {
     pub export: Option<fn(&mut H, &mut Tx, Format)>,
     pub cancel: Option<fn(&mut H)>,
+    /// Offered only while a worker is running; dispatch decides eligibility.
+    pub background: Option<fn(&mut H)>,
     pub confirm: Option<fn(&mut H, &mut Tx)>,
     pub dismiss: Option<fn(&mut H)>,
     /// Distinct from `dismiss`: restarting keeps the dialog open for another export.
@@ -491,7 +528,11 @@ pub fn section<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit, actions: Actions<H>
                 .child(text("Choose where to save the export.").color(kit.c.text_muted))
                 .child(row().w_full().justify_end().child(close))
         }
-        Phase::Running { rows } => {
+        Phase::Running {
+            rows,
+            pages,
+            elapsed_ms,
+        } => {
             body = body.child(
                 row()
                     .w_full()
@@ -504,25 +545,35 @@ pub fn section<H: Host>(host: &H, cx: &mut Cx<H>, kit: &Kit, actions: Actions<H>
                     ))
                     .child(
                         text(format!(
-                            "Exporting · {} rows written",
-                            grouped_count(*rows as u64)
+                            "Exporting · {} rows · {} pages · {}",
+                            grouped_count(*rows as u64),
+                            grouped_count(*pages as u64),
+                            format_elapsed(*elapsed_ms)
                         ))
+                        .key("complete-export-progress-text")
                         .color(kit.c.text_muted),
                     ),
             );
             let cancel = Button::new("Cancel export").variant(ButtonVariant::Neutral);
-            body = body.child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .child(if let Some(f) = actions.cancel {
-                        cancel.on_press(f).build(kit).key("complete-export-cancel")
-                    } else {
-                        cancel.disabled(true).build(kit)
-                    })
-                    .child(el().grow(1.0))
-                    .child(close),
-            );
+            let mut action_row = row()
+                .w_full()
+                .gap(8.0)
+                .child(if let Some(f) = actions.cancel {
+                    cancel.on_press(f).build(kit).key("complete-export-cancel")
+                } else {
+                    cancel.disabled(true).build(kit)
+                });
+            if let Some(f) = actions.background {
+                action_row = action_row.child(
+                    Button::new("Move to background")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(rune_kit::ControlSize::Small)
+                        .on_press(f)
+                        .build(kit)
+                        .key("complete-export-background"),
+                );
+            }
+            body = body.child(action_row.child(el().grow(1.0)).child(close));
         }
         Phase::Complete { rows } => {
             let filename = destination_filename(state).unwrap_or("export file");
@@ -646,7 +697,7 @@ pub fn run_export_worker_with_outcome(
     format: Format,
     path: &Path,
     cancelled: &AtomicBool,
-    progress: &mut dyn FnMut(usize),
+    progress: &mut dyn FnMut(ExportProgress),
 ) -> Result<ExportOutcome, CompleteTableExportError> {
     let mut source = FfiPageSource::with_snapshot(
         &engine,
@@ -678,7 +729,7 @@ pub fn run_export_with_loader(
     path: &Path,
     cancelled: &AtomicBool,
     loader: &mut complete_table_export::PageLoader<'_>,
-    progress: &mut dyn FnMut(usize),
+    progress: &mut dyn FnMut(ExportProgress),
 ) -> Result<usize, CompleteTableExportError> {
     complete_table_export::export(
         table,
@@ -798,8 +849,22 @@ mod tests {
         state.set_context(Some(context(None)));
         let token = state.request().unwrap();
         state.begin_worker(token);
-        state.progress(token, 200);
-        assert_eq!(state.phase, Phase::Running { rows: 200 });
+        state.progress(
+            token,
+            ExportProgress {
+                rows: 200,
+                pages: 2,
+                elapsed_ms: 65_000,
+            },
+        );
+        assert_eq!(
+            state.phase,
+            Phase::Running {
+                rows: 200,
+                pages: 2,
+                elapsed_ms: 65_000,
+            }
+        );
         state.finish(token, Err(CompleteTableExportError::ReadFailed));
         assert_eq!(state.phase, Phase::Failed);
         assert_eq!(
@@ -814,6 +879,7 @@ mod tests {
         started_path: Option<PathBuf>,
         worker_token: Option<Token>,
         cancel_flag: Option<Arc<AtomicBool>>,
+        backgrounded: bool,
     }
 
     impl Host for RuntimeHost {
@@ -873,21 +939,27 @@ mod tests {
     fn restart_action<H: Host>(host: &mut H) {
         host.complete_table_export_mut().close();
     }
+    fn background_action(host: &mut RuntimeHost) {
+        host.backgrounded = true;
+    }
+    fn runtime_actions(background: bool) -> Actions<RuntimeHost> {
+        Actions {
+            export: Some(export_action::<RuntimeHost>),
+            cancel: Some(cancel_action::<RuntimeHost>),
+            background: background.then_some(background_action),
+            confirm: Some(confirm_action::<RuntimeHost>),
+            dismiss: Some(dismiss_action::<RuntimeHost>),
+            restart: Some(restart_action::<RuntimeHost>),
+            close: None,
+        }
+    }
     fn runtime_view(host: &RuntimeHost, cx: &mut Cx<RuntimeHost>) -> El {
         let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
-        section(
-            host,
-            cx,
-            &kit,
-            Actions {
-                export: Some(export_action::<RuntimeHost>),
-                cancel: Some(cancel_action::<RuntimeHost>),
-                confirm: Some(confirm_action::<RuntimeHost>),
-                dismiss: Some(dismiss_action::<RuntimeHost>),
-                restart: Some(restart_action::<RuntimeHost>),
-                close: None,
-            },
-        )
+        section(host, cx, &kit, runtime_actions(true))
+    }
+    fn runtime_view_without_background(host: &RuntimeHost, cx: &mut Cx<RuntimeHost>) -> El {
+        let kit = crate::settings_view::appearance::base_kit_for_cx(cx);
+        section(host, cx, &kit, runtime_actions(false))
     }
 
     fn runtime_host(rows: Option<u64>) -> RuntimeHost {
@@ -899,6 +971,7 @@ mod tests {
             started_path: None,
             worker_token: None,
             cancel_flag: None,
+            backgrounded: false,
         }
     }
 
@@ -949,15 +1022,21 @@ mod tests {
             );
             let token = confirm_rt.state.worker_token.unwrap();
             let mut progress_host = std::mem::replace(&mut confirm_rt.state, runtime_host(None));
-            progress_host.state.progress(token, 200);
+            progress_host.state.progress(
+                token,
+                ExportProgress {
+                    rows: 200,
+                    pages: 2,
+                    elapsed_ms: 5_000,
+                },
+            );
             let request_flag = progress_host.cancel_flag.as_ref().unwrap().clone();
             let mut progress_rt =
                 Runtime::new(progress_host, runtime_view, size, Env::new(true, 1.0));
             progress_rt.frame(1.0 / 60.0);
             assert!(progress_rt.elements().iter().any(|e| {
-                e.text
-                    .as_deref()
-                    .is_some_and(|t| t.contains("200 rows written"))
+                e.key.as_deref() == Some("complete-export-progress-text")
+                    && e.text.as_deref() == Some("Exporting · 200 rows · 2 pages · 0:05")
             }));
             click(&mut progress_rt, "complete-export-cancel");
             assert!(request_flag.load(Ordering::Acquire));
@@ -1012,7 +1091,14 @@ mod tests {
 
             let token = confirm_rt.state.worker_token.unwrap();
             let mut progress_host = std::mem::replace(&mut confirm_rt.state, runtime_host(None));
-            progress_host.state.progress(token, 200);
+            progress_host.state.progress(
+                token,
+                ExportProgress {
+                    rows: 200,
+                    pages: 1,
+                    elapsed_ms: 1_000,
+                },
+            );
             let cancellation = progress_host.cancel_flag.as_ref().unwrap().clone();
             let mut progress_rt =
                 Runtime::new(progress_host, runtime_view, size, Env::new(true, 1.0));
@@ -1172,6 +1258,14 @@ mod tests {
         let mut host = runtime_host(None);
         let token = host.state.request().unwrap();
         host.state.begin_worker(token).unwrap();
+        host.state.progress(
+            token,
+            ExportProgress {
+                rows: 42,
+                pages: 3,
+                elapsed_ms: 125_000,
+            },
+        );
         if let Some(result) = result {
             host.state.finish(token, result);
         }
@@ -1183,20 +1277,26 @@ mod tests {
         let running = running_export_runtime(export_host_with_result(None), false);
         assert!(export_spinner_mounted(&running));
         assert!(running.elements().iter().any(|element| {
-            element
-                .text
-                .as_deref()
-                .is_some_and(|text| text.contains("rows written"))
+            element.key.as_deref() == Some("complete-export-progress-text")
+                && element.text.as_deref() == Some("Exporting · 42 rows · 3 pages · 2:05")
         }));
 
         let complete = running_export_runtime(export_host_with_result(Some(Ok(3))), false);
         assert!(!export_spinner_mounted(&complete));
+        assert!(!complete
+            .elements()
+            .iter()
+            .any(|element| { element.key.as_deref() == Some("complete-export-progress-text") }));
 
         let failed = running_export_runtime(
             export_host_with_result(Some(Err(CompleteTableExportError::ReadFailed))),
             false,
         );
         assert!(!export_spinner_mounted(&failed));
+        assert!(!failed
+            .elements()
+            .iter()
+            .any(|element| { element.key.as_deref() == Some("complete-export-progress-text") }));
     }
 
     #[test]
@@ -1204,6 +1304,14 @@ mod tests {
         let mut host = runtime_host(None);
         let token = host.state.request().unwrap();
         host.state.begin_worker(token).unwrap();
+        host.state.progress(
+            token,
+            ExportProgress {
+                rows: 7,
+                pages: 1,
+                elapsed_ms: 2_000,
+            },
+        );
         let rt = running_export_runtime(host, true);
         let keys: Vec<String> = rt
             .elements()
@@ -1214,6 +1322,128 @@ mod tests {
             .iter()
             .any(|key| key == "complete-export-spinner-static"));
         assert!(!keys.iter().any(|key| key == "complete-export-spinner"));
+        assert!(rt.elements().iter().any(|element| {
+            element.key.as_deref() == Some("complete-export-progress-text")
+                && element.text.as_deref() == Some("Exporting · 7 rows · 1 pages · 0:02")
+        }));
+    }
+
+    #[test]
+    fn running_progress_returns_a_copy_only_while_running() {
+        let mut state = HostState::default();
+        state.set_context(Some(context(None)));
+        assert_eq!(state.running_progress(), None);
+        let token = state.request().unwrap();
+        assert_eq!(state.running_progress(), None);
+        assert!(state.begin_worker(token).is_some());
+        assert_eq!(
+            state.running_progress(),
+            Some(ExportProgress {
+                rows: 0,
+                pages: 0,
+                elapsed_ms: 0,
+            })
+        );
+        let reported = ExportProgress {
+            rows: 1_234,
+            pages: 7,
+            elapsed_ms: 65_000,
+        };
+        state.progress(token, reported);
+        assert_eq!(state.running_progress(), Some(reported));
+        state.finish(token, Ok(1_234));
+        assert_eq!(state.running_progress(), None);
+    }
+
+    #[test]
+    fn stale_and_non_running_progress_is_ignored() {
+        let mut state = HostState::default();
+        state.set_context(Some(context(None)));
+        let token = state.request().unwrap();
+        let ignored = ExportProgress {
+            rows: 99,
+            pages: 9,
+            elapsed_ms: 9_000,
+        };
+        state.progress(token, ignored);
+        assert_eq!(state.phase, Phase::ChoosingDestination);
+        assert_eq!(state.running_progress(), None);
+
+        assert!(state.begin_worker(token).is_some());
+        let accepted = ExportProgress {
+            rows: 5,
+            pages: 2,
+            elapsed_ms: 3_000,
+        };
+        state.progress(token, accepted);
+        assert_eq!(state.running_progress(), Some(accepted));
+
+        state.cancel();
+        state.progress(token, ignored);
+        assert!(state.running_progress().is_none());
+        assert_eq!(state.phase, Phase::Idle);
+
+        let token = state.request().unwrap();
+        assert!(state.begin_worker(token).is_some());
+        state.finish(token, Ok(5));
+        state.progress(token, ignored);
+        assert_eq!(state.phase, Phase::Complete { rows: 5 });
+        assert!(state.running_progress().is_none());
+
+        let token = state.request().unwrap();
+        assert!(state.begin_worker(token).is_some());
+        state.set_context(Some(ExportContext {
+            table: "customers".into(),
+            ..context(None)
+        }));
+        state.progress(token, ignored);
+        assert_eq!(state.phase, Phase::Idle);
+        assert!(state.running_progress().is_none());
+    }
+
+    #[test]
+    fn background_control_follows_callback_presence_and_invokes_it() {
+        let mut host = runtime_host(None);
+        let token = host.state.request().unwrap();
+        host.state.begin_worker(token).unwrap();
+        host.state.progress(
+            token,
+            ExportProgress {
+                rows: 10,
+                pages: 1,
+                elapsed_ms: 1_000,
+            },
+        );
+        let mut rt = running_export_runtime(host, false);
+        assert!(rt.elements().iter().any(|element| {
+            element.key.as_deref() == Some("complete-export-background")
+                && element.label.as_deref() == Some("Move to background")
+        }));
+        assert!(rt
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("complete-export-cancel")));
+        click(&mut rt, "complete-export-background");
+        assert!(rt.state.backgrounded);
+
+        let mut no_background_host = runtime_host(None);
+        let token = no_background_host.state.request().unwrap();
+        no_background_host.state.begin_worker(token).unwrap();
+        let mut no_background_rt = Runtime::new(
+            no_background_host,
+            runtime_view_without_background,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        no_background_rt.frame(1.0 / 60.0);
+        assert!(!no_background_rt
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("complete-export-background")));
+        assert!(no_background_rt
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("complete-export-cancel")));
     }
 
     #[test]
@@ -1248,10 +1478,12 @@ mod tests {
             &destination,
             &AtomicBool::new(false),
             &mut loader,
-            &mut |rows| reports.push(rows),
+            &mut |progress: ExportProgress| reports.push(progress),
         );
         assert_eq!(result, Ok(1));
-        assert_eq!(reports, vec![1]);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].rows, 1);
+        assert_eq!(reports[0].pages, 1);
         assert_eq!(
             std::fs::read_to_string(&destination).unwrap(),
             "name\r\nfixture-value\r\n"
