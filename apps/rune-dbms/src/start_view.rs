@@ -127,64 +127,33 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .gap(1.0)
         .radius(7.0)
         .fill(k.c.layer_02)
-        .child(
-            row()
-                .key("route-browse")
-                .h(25.0)
-                .px(14.0)
-                .center_y()
-                .radius(6.0)
-                .fill(if s.route != Route::Browse {
-                    k.c.layer_02
-                } else {
-                    selected_route_fill
-                })
-                .focusable(true)
-                .role("button")
-                .label("Browse")
-                .child(text("Browse").font(k.ty.small).color(k.c.text_base))
-                .on_press(show_browse),
-        )
-        .child(
-            Button::new("Overview")
-                .variant(ButtonVariant::Ghost)
-                .disabled(s.table.is_none())
-                .on_press(overview::request)
-                .build(k)
-                .fill(if s.route == Route::Overview {
-                    selected_route_fill
-                } else {
-                    k.c.layer_02
-                })
-                .key("route-overview"),
-        )
-        .child(
-            row()
-                .key("route-sql")
-                .h(25.0)
-                .px(10.0)
-                .center_y()
-                .radius(6.0)
-                .fill(if s.route == Route::Sql {
-                    selected_route_fill
-                } else {
-                    k.c.layer_02
-                })
-                .focusable(true)
-                .role("button")
-                .label("Query")
-                .cursor(Cursor::Pointer)
-                .child(
-                    text("Query")
-                        .font(k.ty.small)
-                        .color(if s.route == Route::Sql {
-                            k.c.text_base
-                        } else {
-                            k.c.text_muted
-                        }),
-                )
-                .on_press(show_sql),
-        );
+        .child(route_tab(
+            "route-browse",
+            "Browse",
+            s.route == Route::Browse,
+            true,
+            selected_route_fill,
+            k,
+            Some(show_browse),
+        ))
+        .child(route_tab(
+            "route-overview",
+            "Overview",
+            s.route == Route::Overview,
+            s.table.is_some(),
+            selected_route_fill,
+            k,
+            Some(overview::request),
+        ))
+        .child(route_tab(
+            "route-sql",
+            "Query",
+            s.route == Route::Sql,
+            true,
+            selected_route_fill,
+            k,
+            Some(show_sql),
+        ));
     let context = row()
         .key("start-context-toolbar")
         .w_full()
@@ -592,6 +561,46 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
     );
 }
 
+fn route_tab(
+    key: &'static str,
+    label: &'static str,
+    active: bool,
+    enabled: bool,
+    selected_fill: rune::Color,
+    kit: &rune_kit::Kit,
+    on_press: Option<fn(&mut State)>,
+) -> El {
+    let tab = row()
+        .key(key)
+        .h(25.0)
+        .px(14.0)
+        .center_y()
+        .radius(6.0)
+        .fill(if active {
+            selected_fill
+        } else {
+            kit.c.layer_02
+        })
+        .focusable(true)
+        .role("button")
+        .label(label)
+        .cursor(if enabled {
+            Cursor::Pointer
+        } else {
+            Cursor::NotAllowed
+        })
+        .child(text(label).font(kit.ty.small).color(if enabled {
+            kit.c.text_base
+        } else {
+            kit.c.text_muted
+        }));
+    if enabled {
+        tab.on_press(on_press.expect("enabled route tab has an action"))
+    } else {
+        tab
+    }
+}
+
 fn sidebar_max_width(window_width: f32) -> f32 {
     (window_width - 640.0).clamp(180.0, 520.0)
 }
@@ -967,6 +976,67 @@ mod table_sidebar_tests {
     use rune::{Env, Key, KeyEvent, PopupItem, Runtime};
 
     const RAW_TABLE_NAME: &str = "audit log \"日本語\"";
+
+    #[test]
+    fn route_tabs_share_one_visual_style() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let keys = ["route-browse", "route-overview", "route-sql"];
+        let tabs: Vec<&rune::ElementInfo> = keys
+            .iter()
+            .map(|key| {
+                elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(*key))
+                    .unwrap_or_else(|| panic!("missing {key}"))
+            })
+            .collect();
+        let first = tabs[0];
+        let label_ink = |key: &str, label: &str| {
+            elements
+                .iter()
+                .find(|e| {
+                    e.role == "text"
+                        && e.text.as_deref() == Some(label)
+                        && e.path.contains(&format!("/{key}/"))
+                })
+                .unwrap_or_else(|| panic!("missing {label} label under {key}"))
+                .text_color
+        };
+        for tab in &tabs {
+            assert_eq!(tab.role, "button");
+            assert_eq!(
+                tab.rect[3],
+                first.rect[3],
+                "{} height differs",
+                tab.key.as_deref().unwrap()
+            );
+            assert_eq!(tab.radius, first.radius);
+        }
+        let browse_ink = label_ink("route-browse", "Browse");
+        assert_eq!(label_ink("route-overview", "Overview"), browse_ink);
+        assert_eq!(label_ink("route-sql", "Query"), browse_ink);
+        // The inactive tabs must share the same unselected fill; only the active one is tinted.
+        rt.update(|state, _| state.route = Route::Sql);
+        let mut time = 1.0 / 60.0;
+        for _ in 0..60 {
+            rt.frame(time);
+            time += 1.0 / 60.0;
+        }
+        let elements = rt.elements();
+        let fill = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .fill
+        };
+        assert_eq!(fill("route-browse"), fill("route-overview"));
+        assert_ne!(fill("route-sql"), fill("route-browse"));
+    }
 
     #[test]
     fn route_controls_show_active_route_and_keep_navigation() {

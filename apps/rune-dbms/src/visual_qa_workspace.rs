@@ -599,7 +599,6 @@ fn visual_qa_tree_query_toolbar_has_exactly_its_keyed_controls() {
         controls,
         vec![
             "query-explain",
-            "query-explain-analyze",
             "query-format",
             "query-plan-toggle",
             "query-run-all",

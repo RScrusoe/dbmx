@@ -141,7 +141,6 @@ pub(crate) fn activity_spinner(kit: &Kit, reduced: bool, key: &str) -> El {
 struct ExplainCache {
     revision: Option<u64>,
     sql: Option<String>,
-    analyze_enabled: bool,
 }
 
 fn editor_revision(editor: &TextEdit) -> u64 {
@@ -250,13 +249,9 @@ impl QueryConsoleModel {
             let caret_utf16 = caret_utf16(&self.editor);
             explain_target(&self.editor.text, caret_utf16, StatementSelection::Current)
         };
-        // The Analyze toggle follows the same statement policy the engine
-        // enforces: only policy-classified reads may be analyzed.
-        let analyze_enabled = sql.as_deref().is_some_and(my_dbms_ffi::query_is_read_only);
         *cache = ExplainCache {
             revision: Some(revision),
             sql,
-            analyze_enabled,
         };
     }
 }
@@ -489,9 +484,16 @@ pub fn explain_completed<H: QueryConsoleHost>(
     generation: u64,
     result: Result<my_dbms_ffi::ExplainPlan, my_dbms_ffi::ExplorerError>,
 ) {
-    host.query_model_mut()
-        .controller
-        .accept_explain_result(generation, result);
+    let model = host.query_model_mut();
+    if model.controller.accept_explain_result(generation, result) {
+        // The dispatch path sets a transient loading message. Clear it on
+        // completion so the status row never looks stuck on "Analyzing…".
+        model.message = if model.controller.explain_error().is_some() {
+            "Query plan failed.".into()
+        } else {
+            "Query plan ready.".into()
+        };
+    }
 }
 
 /// Called by the host's server-stop worker on the Rune app thread. Stale
@@ -632,10 +634,7 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
     let all_enabled = current_enabled;
     let selection_enabled = current_enabled && model.editor.anchor != model.editor.focus;
     model.refresh_explain_cache();
-    let (analyze_enabled, explain_available) = {
-        let cache = model.explain_cache.borrow();
-        (cache.analyze_enabled, cache.sql.is_some())
-    };
+    let explain_available = model.explain_cache.borrow().sql.is_some();
     let explain_enabled =
         current_enabled && explain_available && !model.controller.explain_running();
     let run_current = Button::new("Run Statement")
@@ -700,8 +699,8 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
         .on_press(|host: &mut H| format_editor(host))
         .build(kit)
         .key("query-format");
-    let row_limit_options = ROW_LIMITS.map(|limit| limit.to_string());
-    let current_limit = model.row_limit.to_string();
+    let row_limit_options = ROW_LIMITS.map(|limit| format!("Default limit: {limit}"));
+    let current_limit = format!("Default limit: {}", model.row_limit);
     let limit = Select::new("query-row-limit", &row_limit_options)
         .label("Query row limit")
         .current(Some(current_limit.as_str()))
@@ -713,10 +712,12 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
         .on_close(|host: &mut H| host.query_model_mut().row_limit_select_open = false)
         .on_choose(|host: &mut H, choice: &str, _| {
             let model = host.query_model_mut();
-            if let Ok(limit) = choice.parse::<u32>() {
-                if ROW_LIMITS.contains(&limit) {
-                    model.row_limit = limit;
-                }
+            if let Some(limit) = choice
+                .strip_prefix("Default limit: ")
+                .and_then(|value| value.parse::<u32>().ok())
+                .filter(|limit| ROW_LIMITS.contains(limit))
+            {
+                model.row_limit = limit;
             }
             model.row_limit_select_open = false;
         })
@@ -737,20 +738,6 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
         .on_press(|host: &mut H| run_explain(host))
         .build(kit)
         .key("query-explain");
-    let analyze = Button::new(format!(
-        "Analyze {}",
-        if model.controller.explain_analyze() {
-            "on"
-        } else {
-            "off"
-        }
-    ))
-    .variant(ButtonVariant::Neutral)
-    .help("EXPLAIN ANALYZE — read-only statements only, in any profile mode")
-    .disabled(!explain_enabled || !analyze_enabled)
-    .on_press(|host: &mut H| toggle_explain_analyze(host))
-    .build(kit)
-    .key("query-explain-analyze");
     let plan_toggle = Button::new(if model.controller.explain_visible() {
         "Hide plan"
     } else {
@@ -817,13 +804,7 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
         .gap(8.0)
         .child(format)
         .child(explain)
-        .child(analyze)
-        .child(plan_toggle)
-        .child(
-            text(format!("{} rows max", model.row_limit))
-                .font(TextStyle::new(11.0, 450.0))
-                .color(t.text_faint),
-        );
+        .child(plan_toggle);
     // At compact widths the single row clips Explain/Analyze/plan/row-limit.
     // Keep every control mounted by stacking primary and secondary actions.
     let console_width = cx
@@ -1122,11 +1103,45 @@ pub fn result_sql_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
         )
 }
 
-/// Load a historical statement back into the editor without running it.
+/// Insert a historical statement after the statement under the caret, with
+/// exactly one empty line between it and the inserted SQL. Returns the new
+/// caret byte offset so callers can leave the user at the end of the insertion.
+pub(crate) fn history_insert_text(source: &str, caret: usize, sql: &str) -> (String, usize) {
+    let parts = crate::query_statement::statements(source);
+    let caret = caret.min(source.len());
+    let end = parts
+        .iter()
+        .find(|part| caret >= part.byte_range.start && caret < part.byte_range.end)
+        .or_else(|| parts.iter().find(|part| part.byte_range.start >= caret))
+        .map_or(source.len(), |part| part.byte_range.end);
+
+    let before = &source[..end];
+    let after = &source[end..];
+    let mut output = String::with_capacity(source.len() + sql.len() + 4);
+    output.push_str(before);
+    if !before.is_empty() && !output.ends_with("\n\n") {
+        if output.ends_with('\n') {
+            output.push('\n');
+        } else {
+            output.push_str("\n\n");
+        }
+    }
+    let inserted_at = output.len();
+    output.push_str(sql);
+    output.push_str(after);
+    (output, inserted_at + sql.len())
+}
+
+/// Load a historical statement into the editor after the current statement
+/// without running it and without disturbing the rest of the editor's text.
 pub(crate) fn insert_history_sql<H: QueryConsoleHost>(host: &mut H, sql: String) {
-    let mut editor = TextEdit::new(sql);
-    editor.focused = true;
-    host.query_model_mut().editor = editor;
+    let model = host.query_model_mut();
+    let caret = model.editor.focus;
+    let source = model.editor.text.clone();
+    let (text, caret) = history_insert_text(&source, caret, &sql);
+    model.editor.replace_text(text);
+    model.editor.set_caret(caret);
+    model.editor.focused = true;
     host.set_query_history_open(false);
 }
 
@@ -1406,12 +1421,18 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
                         .child(
                             text(preview)
                                 .font(TextStyle::new(12.0, 450.0).mono())
-                                .color(c.text_base),
+                                .color(c.text_base)
+                                .min_w(0.0)
+                                .shrink()
+                                .truncate_fade(),
                         )
                         .child(
                             text(meta)
                                 .font(TextStyle::new(11.0, 430.0))
-                                .color(status_color),
+                                .color(status_color)
+                                .min_w(0.0)
+                                .shrink()
+                                .truncate_fade(),
                         ),
                 )
                 .child(
@@ -1761,13 +1782,6 @@ fn run_explain<H: QueryConsoleHost>(host: &mut H) {
             host.dispatch_explain(request);
         }
     }
-}
-
-fn toggle_explain_analyze<H: QueryConsoleHost>(host: &mut H) {
-    let analyze = !host.query_model().controller.explain_analyze();
-    host.query_model_mut()
-        .controller
-        .set_explain_analyze(analyze);
 }
 
 fn toggle_plan_visible<H: QueryConsoleHost>(host: &mut H) {
@@ -2247,7 +2261,7 @@ mod tests {
     use crate::grid::prepare_page_with_timestamps;
     use crate::settings::TimestampDisplayMode;
     use my_dbms_ffi::{
-        ColumnChunk, ColumnKind, ProfileAccessMode, TableColumnRecord, TablePageRecord,
+        ColumnChunk, ColumnKind, ExplainPlan, ProfileAccessMode, TableColumnRecord, TablePageRecord,
     };
     use rune::{Env, Ime, Runtime};
 
@@ -2711,7 +2725,6 @@ mod tests {
         model.refresh_explain_cache();
         let first = model.explain_cache.borrow().clone();
         assert_eq!(first.sql.as_deref(), Some("SELECT 1"));
-        assert!(first.analyze_enabled);
 
         model.refresh_explain_cache();
         assert_eq!(model.explain_cache.borrow().revision, first.revision);
@@ -2725,7 +2738,6 @@ mod tests {
         let changed = model.explain_cache.borrow().clone();
         assert_ne!(changed.revision, first.revision);
         assert_eq!(changed.sql.as_deref(), Some("DELETE FROM t"));
-        assert!(!changed.analyze_enabled);
     }
 
     #[test]
@@ -3709,13 +3721,79 @@ mod tests {
     }
 
     #[test]
-    fn insert_history_sql_loads_the_editor_without_dispatching() {
+    fn history_insert_text_adds_one_blank_line_after_the_statement_at_the_caret() {
+        let source = "SELECT 1;\nSELECT 2;";
+        let (text, caret) = history_insert_text(source, 3, "SELECT 9;");
+        assert_eq!(text, "SELECT 1;\n\nSELECT 9;\nSELECT 2;");
+        assert_eq!(&text[caret..], "\nSELECT 2;");
+
+        let (text, caret) = history_insert_text("SELECT 1;", 9, "SELECT 9;");
+        assert_eq!(text, "SELECT 1;\n\nSELECT 9;");
+        assert_eq!(caret, text.len());
+
+        let (text, _) = history_insert_text("", 0, "SELECT 9;");
+        assert_eq!(text, "SELECT 9;");
+
+        let source = "SELECT 'é';\nSELECT 2;";
+        let caret = source.find('é').unwrap() + 1;
+        let (text, _) = history_insert_text(source, caret, "SELECT 9;");
+        assert_eq!(text, "SELECT 'é';\n\nSELECT 9;\nSELECT 2;");
+    }
+
+    #[test]
+    fn insert_history_sql_keeps_the_editor_and_places_the_caret_without_dispatching() {
         let mut host = history_host();
+        let mut editor = TextEdit::new("SELECT 1;\nSELECT 2;");
+        editor.set_caret(4);
+        host.model.editor = editor;
         host.set_query_history_open(true);
-        insert_history_sql(&mut host, "SELECT 9".to_owned());
-        assert_eq!(host.model.editor.text, "SELECT 9");
+        insert_history_sql(&mut host, "SELECT 9;".to_owned());
+        assert_eq!(host.model.editor.text, "SELECT 1;\n\nSELECT 9;\nSELECT 2;");
+        assert_eq!(host.model.editor.focus, "SELECT 1;\n\nSELECT 9;".len());
         assert!(host.dispatched.is_empty());
         assert!(!host.query_history_open());
+    }
+
+    #[test]
+    fn history_rows_keep_preview_ink_clear_of_the_action_buttons() {
+        let mut host = history_host();
+        host.history.record(HistoryEntry {
+            sql: "SELECT * FROM a_very_long_table_name WHERE some_column LIKE '%shendage%' AND other_column = 42;".into(),
+            started_at: Duration::from_millis(1),
+            elapsed_ms: 2,
+            row_count: 1,
+            status: HistoryStatus::Success,
+            database: "db_a".into(),
+            profile_id: "p1".into(),
+        });
+        let mut runtime = rune::Runtime::new(
+            host,
+            |host, _cx| history_view(host, &Kit::neutral(true)),
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let insert = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("query-history-insert-0"))
+            .expect("insert button")
+            .rect;
+        let preview = elements
+            .iter()
+            .find(|e| {
+                e.role == "text"
+                    && e.path.contains("query-history-row-0")
+                    && e.text
+                        .as_deref()
+                        .is_some_and(|text| text.starts_with("SELECT"))
+            })
+            .expect("history preview")
+            .rect;
+        assert!(
+            preview[0] + preview[2] <= insert[0],
+            "preview overlaps Insert: {preview:?} vs {insert:?}"
+        );
     }
 
     #[test]
@@ -4697,23 +4775,27 @@ mod tests {
             .expect("row limit select trigger");
         assert_eq!(trigger.label.as_deref(), Some("Query row limit"));
         assert!(runtime.elements().iter().any(|element| {
-            element.key.as_deref() == Some("value") && element.text.as_deref() == Some("50")
+            element.key.as_deref() == Some("value")
+                && element.text.as_deref() == Some("Default limit: 50")
         }));
 
         runtime.update(|host, _| host.model.row_limit_select_open = true);
         runtime.frame(1.0 / 60.0);
         for value in ["25", "50", "100", "200", "500"] {
+            let label = format!("Default limit: {value}");
             assert!(
                 runtime.elements().iter().any(|element| {
-                    element.role == "option" && element.label.as_deref() == Some(value)
+                    element.role == "option" && element.label.as_deref() == Some(&label)
                 }),
-                "row limit option {value} is missing"
+                "row limit option {label} is missing"
             );
         }
         let option = runtime
             .elements()
             .into_iter()
-            .find(|element| element.role == "option" && element.label.as_deref() == Some("500"))
+            .find(|element| {
+                element.role == "option" && element.label.as_deref() == Some("Default limit: 500")
+            })
             .expect("500 option");
         let (x, y) = (
             option.rect[0] + option.rect[2] / 2.0,
@@ -4906,10 +4988,6 @@ mod tests {
             ..QueryRunHost::default()
         };
         host.model.editor = TextEdit::new("SELECT 1");
-        toggle_explain_analyze(&mut host);
-        assert!(host.model.controller.explain_analyze());
-        toggle_explain_analyze(&mut host);
-        assert!(!host.model.controller.explain_analyze());
         toggle_plan_visible(&mut host);
         assert!(host.model.controller.explain_visible());
         toggle_plan_visible(&mut host);
@@ -4917,9 +4995,42 @@ mod tests {
         run_explain(&mut host);
         assert_eq!(host.model.message, "Building query plan…");
         assert!(host.model.error.is_none());
-        host.model.controller.set_explain_analyze(true);
+        assert!(!host.model.controller.explain_analyze());
+    }
+
+    #[test]
+    fn explain_completion_clears_the_loading_message() {
+        let mut host = QueryRunHost::default();
+        host.context = Some(QueryContext {
+            profile_id: "p".into(),
+            database: "d".into(),
+            access_mode: ProfileAccessMode::ReadOnly,
+        });
+        host.model.editor = TextEdit::new("SELECT 1");
         run_explain(&mut host);
-        assert_eq!(host.model.message, "Analyzing query plan…");
+        assert_eq!(host.model.message, "Building query plan…");
+        let generation = host.model.controller.generation();
+        explain_completed(
+            &mut host,
+            generation,
+            Ok(ExplainPlan {
+                root: None,
+                node_count: 0,
+                truncated: false,
+                analyze: false,
+            }),
+        );
+        assert_ne!(host.model.message, "Building query plan…");
+        assert!(!host.model.controller.explain_running());
+
+        run_explain(&mut host);
+        let generation = host.model.controller.generation();
+        explain_completed(
+            &mut host,
+            generation,
+            Err(my_dbms_ffi::ExplorerError::OperationTimedOut),
+        );
+        assert_ne!(host.model.message, "Building query plan…");
     }
 
     #[test]
