@@ -223,6 +223,9 @@ impl TabWorkspace {
         let source = self.active().clone();
         let (id, session) = allocate();
         let mut duplicate = Tab::new(id, session);
+        duplicate.route = source.route.clone();
+        duplicate.sql = source.sql.clone();
+        duplicate.grid_find_text = source.grid_find_text.clone();
         duplicate.identity = TabIdentity {
             profile_id: source.identity.profile_id,
             database: source.identity.database,

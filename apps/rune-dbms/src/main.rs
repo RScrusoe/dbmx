@@ -476,6 +476,9 @@ struct State {
     scratchpad_ui: scratchpad_view::ScratchpadPanelState,
     scratchpad_open: bool,
     export_open: bool,
+    /// True when the export panel was opened for every row in the current
+    /// query result instead of the selected rows.
+    export_all_rows: bool,
     selected_export_error: Option<String>,
     export_include_headers: bool,
     export_generation: u64,
@@ -5215,29 +5218,31 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                             .key("query-copy-selected"),
                     )
                     .child(
-                        Button::new("Copy SQL")
-                            .variant(ButtonVariant::Neutral)
-                            .disabled(s.query_model.last_run_sql.trim().is_empty())
-                            .on_press_tx(|state: &mut State, tx: &mut Tx| {
-                                let sql = state.query_model.last_run_sql.clone();
-                                tx.copy(sql);
-                                state.status = "SQL copied".into();
-                                state.error = None;
-                            })
-                            .build(&k)
-                            .key("query-copy-sql"),
-                    )
-                    .child(
                         Button::new("Export selected…")
                             .variant(ButtonVariant::Neutral)
                             .disabled(selected_count == 0)
                             .on_press(|state: &mut State| {
                                 state.export_open = true;
+                                state.export_all_rows = false;
                                 state.export_include_headers = true;
                                 state.selected_export_error = None;
                             })
                             .build(&k)
                             .key("query-export-open"),
+                    )
+                    .child(
+                        Button::new("Export results…")
+                            .variant(ButtonVariant::Neutral)
+                            .disabled(s.query_grid.row_count() == 0)
+                            .help("Export every row in the current query result")
+                            .on_press(|state: &mut State| {
+                                state.export_open = true;
+                                state.export_all_rows = true;
+                                state.export_include_headers = true;
+                                state.selected_export_error = None;
+                            })
+                            .build(&k)
+                            .key("query-export-results-open"),
                     )
                     .child(
                         Button::new("Scratchpad")
@@ -5530,6 +5535,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .disabled(s.grid.selected_row_indices().is_empty())
             .on_press(|state: &mut State| {
                 state.export_open = true;
+                state.export_all_rows = false;
                 state.export_include_headers = true;
                 state.selected_export_error = None;
             })
@@ -5942,7 +5948,11 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         );
     }
     if s.export_open {
-        let rows = selected_export_count(s);
+        let rows = if s.export_all_rows {
+            grid::GridStateAccess::grid_state(s).row_count()
+        } else {
+            selected_export_count(s)
+        };
         let scope = grid::GridStateAccess::grid_state(s).export_column_scope();
         let column_suffix = scope
             .map(|columns| {
@@ -5954,7 +5964,8 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             })
             .unwrap_or_default();
         let title = text(format!(
-            "Export {rows} selected row{}{column_suffix}",
+            "Export {} {rows} row{}{column_suffix}",
+            if s.export_all_rows { "all" } else { "selected" },
             if rows == 1 { "" } else { "s" }
         ))
         .font(k.ty.body)
@@ -6184,7 +6195,12 @@ fn copy_selected_export(
     } else {
         &state.grid
     };
-    let (page, selected) = match active.selected_export_snapshot(&table) {
+    let snapshot = if state.export_all_rows {
+        active.all_rows_export_snapshot(&table)
+    } else {
+        active.selected_export_snapshot(&table)
+    };
+    let (page, selected) = match snapshot {
         Ok(snapshot) => snapshot,
         Err(error) => {
             set_selected_export_error(state, format!("Could not export selected rows: {error:?}"));
@@ -6412,7 +6428,12 @@ fn save_selected_export(
     } else {
         &state.grid
     };
-    let (page, selected) = match active.selected_export_snapshot(&table) {
+    let snapshot = if state.export_all_rows {
+        active.all_rows_export_snapshot(&table)
+    } else {
+        active.selected_export_snapshot(&table)
+    };
+    let (page, selected) = match snapshot {
         Ok(snapshot) => snapshot,
         Err(error) => {
             set_selected_export_error(state, format!("Could not export selected rows: {error:?}"));
@@ -14268,6 +14289,7 @@ mod tests {
             grid::prepare_page("query:original-tab", &original_page, None).ok();
         runtime.state.install_query_page(original_page);
 
+        let source_sql = runtime.state.query_model.editor.text.clone();
         tabs_host::duplicate(&mut runtime.state);
         let duplicate = runtime.state.tabs.as_ref().unwrap().active();
         assert_ne!(duplicate.id, original_id);
@@ -14275,7 +14297,10 @@ mod tests {
         assert_eq!(duplicate.identity.table.as_deref(), Some("fixture_events"));
         assert!(duplicate.initial_request.is_none());
         assert_eq!(runtime.state.route, Route::Browse);
-        assert!(runtime.state.query_model.editor.text.is_empty());
+        assert_eq!(
+            runtime.state.query_model.editor.text, source_sql,
+            "⌘D deep-copies the source tab's SQL draft"
+        );
         assert_eq!(runtime.state.query_grid.row_count(), 0);
         assert_eq!(runtime.state.browse.offset, 0);
         assert_eq!(
@@ -15864,7 +15889,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             title.text.as_deref(),
-            Some("Export 1 selected row, 1 selected column")
+            Some("Export selected 1 row, 1 selected column")
         );
         runtime.state.grid.clear_column_selection();
         runtime.frame(1.0 / 60.0);
@@ -15873,7 +15898,7 @@ mod tests {
             .into_iter()
             .find(|element| element.key.as_deref() == Some("export-title"))
             .unwrap();
-        assert_eq!(title.text.as_deref(), Some("Export 1 selected row"));
+        assert_eq!(title.text.as_deref(), Some("Export selected 1 row"));
     }
 
     #[test]
@@ -18391,8 +18416,8 @@ mod query_results_footer_tests {
             let elements = rt.elements();
             for key in [
                 "query-copy-selected",
-                "query-copy-sql",
                 "query-export-open",
+                "query-export-results-open",
                 "query-toggle-scratchpad",
             ] {
                 assert!(
@@ -18401,6 +18426,38 @@ mod query_results_footer_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn export_results_button_exports_every_result_row() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        let mut rt = rune::Runtime::new(state, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let rect = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("query-export-results-open"))
+            .expect("export results button")
+            .rect;
+        let (x, y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.export_open);
+        assert!(rt.state.export_all_rows);
+        let title = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("export-title"))
+            .expect("export title")
+            .text
+            .clone();
+        assert_eq!(
+            title.as_deref(),
+            Some("Export all 1 row"),
+            "the whole bounded result is exported, not just a selection"
+        );
     }
 
     #[test]
@@ -20171,8 +20228,8 @@ mod palette_catalog_cache_tests {
                 let elements = rt.elements();
                 let preview = elements
                     .iter()
-                    .find(|element| element.key.as_deref() == Some("query-result-sql"))
-                    .expect("SQL preview")
+                    .find(|element| element.key.as_deref() == Some("query-result-sql-hidden"))
+                    .expect("SQL strip removed")
                     .rect;
                 let header = elements
                     .iter()

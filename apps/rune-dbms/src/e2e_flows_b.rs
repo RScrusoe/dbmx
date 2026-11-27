@@ -430,7 +430,7 @@ fn e2e_selected_export_json_with_save_dialog() {
     assert!(rt.state.export_open);
     assert!(active_key(&rt, "export-title"));
     assert!(active_key(&rt, "export-save-json"));
-    assert!(mounted_text_contains(&rt, "Export 1 selected row"));
+    assert!(mounted_text_contains(&rt, "Export selected 1 row"));
     assert!(has_role(&rt, "button"));
 
     click_key(&mut rt, "export-save-json");
@@ -632,7 +632,7 @@ fn e2e_query_type_cmd_enter_results_inspector() {
     );
     rt.invalidate();
     settle_until(&mut rt, "the installed query result", |rt| {
-        active_key(rt, "query-result-sql") && rt.state.query_grid.row_count() == 1
+        active_key(rt, "query-grid") && rt.state.query_grid.row_count() == 1
     });
     assert!(matches!(
         rt.state.query_model.controller.state(),

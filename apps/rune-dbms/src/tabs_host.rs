@@ -880,6 +880,10 @@ mod tests {
         });
         select(&mut state, "rune-tab-2");
         state.query_model.editor = rune::TextEdit::new("select from second".to_owned());
+        if let Some(tab) = state.tabs.as_mut().map(|tabs| tabs.active_mut()) {
+            tab.route = "sql".to_owned();
+        }
+        state.route = super::super::Route::Sql;
         select(&mut state, "rune-tab-1");
         assert_eq!(active_tab_id(&state), "rune-tab-1");
 
@@ -895,9 +899,18 @@ mod tests {
             assert!(tabs.iter().any(|tab| tab.id == "rune-tab-1"
                 && tab.identity.profile_id.as_deref() == Some("first-profile")));
         }
-        // A duplicate starts with a fresh SQL console, exactly like ⌘D.
-        assert!(state.query_model.editor.text.is_empty());
-        // The clicked tab keeps its own SQL draft; duplicating it did not blank it.
+        // ⌘D deep-copies the tab: the new console keeps the source draft and route.
+        assert_eq!(state.query_model.editor.text, "select from second");
+        assert_eq!(
+            state.route,
+            super::super::Route::Sql,
+            "the duplicate opens in the same route as its source"
+        );
+        // The copy is independent: editing one tab cannot change the other.
+        state
+            .query_model
+            .editor
+            .replace_text("edited in duplicate".to_owned());
         select(&mut state, "rune-tab-2");
         assert_eq!(state.query_model.editor.text, "select from second");
     }

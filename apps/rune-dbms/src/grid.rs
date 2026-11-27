@@ -1092,6 +1092,33 @@ impl GridState {
         clipboard_export::export_typed_page(&page, &selected, format, options)
     }
 
+    /// Capture every row in the bounded page as owned data, for exporting a
+    /// whole query result rather than just the current selection.
+    pub fn all_rows_export_snapshot(
+        &self,
+        table_name: &str,
+    ) -> Result<(TypedExportPage, Vec<usize>), ExportError> {
+        let columns = self
+            .columns
+            .iter()
+            .map(|column| ExportColumn {
+                name: column.name.clone(),
+                data_type: column.data_type.clone(),
+                kind: column.kind,
+                is_primary_key: column.primary_key,
+            })
+            .collect();
+        let rows = self.rows.iter().map(|row| row.raw_values.clone()).collect();
+        let truncated = self.rows.iter().map(|row| row.truncated.clone()).collect();
+        let page = TypedExportPage {
+            table: table_name.to_owned(),
+            columns,
+            rows,
+            truncated,
+        };
+        Ok((page, (0..self.rows.len()).collect()))
+    }
+
     /// Capture the selected rows and all serializer inputs as owned bounded data.
     /// Workers can safely retain this value while the visible page changes.
     pub fn selected_export_snapshot(
@@ -3421,6 +3448,23 @@ mod tests {
                 .unwrap_err(),
             ExportError::InvalidSnapshot
         );
+    }
+
+    #[test]
+    fn all_rows_export_snapshot_selects_every_row() {
+        let mut state = GridState::default();
+        state.install_page(
+            prepare_page(
+                "query:rows",
+                &text_page(&[Some("a"), Some("b"), Some("c")], &[0, 0, 0], 0),
+                None,
+            )
+            .unwrap(),
+        );
+        let (page, selected) = state.all_rows_export_snapshot("query-results").unwrap();
+        assert_eq!(page.table, "query-results");
+        assert_eq!(selected, vec![0, 1, 2]);
+        assert_eq!(page.rows.len(), 3);
     }
 
     #[test]
