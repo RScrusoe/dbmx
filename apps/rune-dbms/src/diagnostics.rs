@@ -1200,7 +1200,7 @@ fn raw_node(node: &ExplainPlanNode, depth: usize) -> serde_json::Value {
 
 /// The typed plan carries no raw server text, so expose a bounded JSON
 /// projection of exactly the fields the engine returned.
-fn raw_plan_json(plan: &ExplainPlan) -> Option<String> {
+pub(crate) fn raw_plan_json(plan: &ExplainPlan) -> Option<String> {
     let root = plan.root.as_ref()?;
     let value = serde_json::json!({
         "analyze": plan.analyze,

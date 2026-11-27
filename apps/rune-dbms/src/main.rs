@@ -5269,6 +5269,18 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         };
         // The plan is a bounded sibling of the results, never a child of the
         // editor column: an overflowing plan must not paint over the grid.
+        let plan_copy = Button::new("Copy prompt for AI")
+            .variant(ButtonVariant::Neutral)
+            .control_size(rune_kit::ControlSize::Small)
+            .help("Copy a dense, secret-free prompt with the SQL, table shape and raw plan")
+            .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                let prompt = query_plan_prompt(state);
+                tx.copy(prompt);
+                state.status = "Query plan prompt copied".into();
+                state.error = None;
+            })
+            .build(&k)
+            .key("query-plan-copy-prompt");
         let plan_present = s.query_model.controller.explain_error().is_some()
             || (s.query_model.controller.explain_plan().is_some()
                 && s.query_model.controller.explain_visible());
@@ -5285,9 +5297,17 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                     col()
                         .key("query-plan-pane")
                         .w_full()
-                        .grow(1.2)
+                        .h(180.0)
+                        .max_h(180.0)
                         .min_h(0.0)
-                        .max_h(240.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .h(24.0)
+                                .center_y()
+                                .justify_end()
+                                .child(plan_copy),
+                        )
                         .child(query::explain_view::plan_view::<State>(s, &k)),
                 )
         } else {
@@ -7289,6 +7309,64 @@ fn flush_on_shutdown() {
         let _ = tabs.join();
         let _ = sidebar.join();
     });
+}
+
+const PLAN_PROMPT_ASK: &str = "Explain this MySQL query plan in detail for a senior engineer who is learning database internals. Be information-dense and concrete: walk through the plan top-down, map each node to the SQL predicates and indexes, explain the access path, join order, filtered fraction, estimated versus actual rows and what cost means here, and call out temp tables, filesort or buffering. Include one worked run-down of the query and 2-3 prioritized, concrete changes with their expected effects. No conceptual fluff and no generic advice; do not invent schema details that are not present in the context.";
+
+/// Bounded, secret-free prompt built only from the visible query context and
+/// the typed plan the engine returned. Raw server text is never invented.
+pub(crate) fn query_plan_prompt(state: &State) -> String {
+    let controller = &state.query_model.controller;
+    let profile = state.profile.as_deref().unwrap_or("unknown profile");
+    let database = state.database.as_deref().unwrap_or("unknown database");
+    let table = state.table.as_deref().unwrap_or("unknown table");
+    let columns = state
+        .query_grid
+        .column_metadata()
+        .iter()
+        .map(|column| {
+            format!(
+                "{} {} {}{}",
+                column.name,
+                column.data_type,
+                if column.nullable { "NULL" } else { "NOT NULL" },
+                if column.column_key == "PRI" {
+                    " PK"
+                } else {
+                    ""
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = controller.explain_sql().trim().to_owned();
+    let plan_summary = controller.explain_plan().map_or_else(
+        || "unavailable".to_owned(),
+        |plan| {
+            format!(
+                "{} nodes, {}truncated",
+                plan.node_count,
+                if plan.truncated { "" } else { "not " }
+            )
+        },
+    );
+    let raw = crate::diagnostics::raw_plan_json(controller.explain_plan().unwrap())
+        .unwrap_or_else(|| "raw plan unavailable".to_owned());
+    crate::ai_context::build_prompt(&crate::ai_context::PromptContext {
+        title: "MySQL query plan review",
+        sql: (!sql.is_empty()).then_some(sql.as_str()),
+        mode: Some("EXPLAIN plan lab"),
+        details: vec![
+            ("engine", format!("{:?}", controller.active_engine())),
+            ("profile", profile.to_owned()),
+            ("database", database.to_owned()),
+            ("table", table.to_owned()),
+            ("result columns", columns),
+            ("plan summary", plan_summary),
+        ],
+        raw: Some(raw.as_str()),
+        ask: PLAN_PROMPT_ASK,
+    })
 }
 
 fn shell_poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
@@ -19453,6 +19531,46 @@ mod query_tab_isolation_tests {
             analyze: false,
         };
         query::query_view::explain_completed(state, request.generation, Ok(plan));
+    }
+
+    #[test]
+    fn query_plan_prompt_carries_sql_table_shape_and_raw_plan() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        state.profile = Some("profile-prompt".into());
+        state.database = Some("db_prompt".into());
+        state.table = Some("bh_candidate".into());
+        state.query_model.last_run_sql = "SELECT * FROM bh_candidate".into();
+        install_plan(&mut state, "db_prompt", "SELECT * FROM bh_candidate");
+        let prompt = query_plan_prompt(&state);
+        assert!(prompt.contains("MySQL query plan review"));
+        assert!(prompt.contains("SELECT * FROM bh_candidate"));
+        assert!(prompt.contains("bh_candidate"));
+        assert!(prompt.contains("db_prompt"));
+        assert!(prompt.contains("result columns"));
+        assert!(prompt.contains("\"root\""));
+        assert!(prompt.contains("senior engineer"));
+        assert!(prompt.len() <= ai_context::MAX_PROMPT_BYTES);
+    }
+
+    #[test]
+    fn query_plan_pane_is_compact_and_offers_a_copy_prompt_button() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        install_plan(&mut state, "db_prompt", "SELECT * FROM bh_candidate");
+        let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let pane = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("query-plan-pane"))
+            .expect("plan pane");
+        assert!((pane.rect[3] - 180.0).abs() <= 1.0, "{:?}", pane.rect);
+        let button = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("query-plan-copy-prompt"))
+            .expect("copy prompt button");
+        assert!(button.rect[3] > 0.0);
     }
 
     #[test]
