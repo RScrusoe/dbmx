@@ -283,19 +283,26 @@ fn find_matches(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
 }
 
 /// The softer wash marks every hit; the stronger one marks the current hit.
-fn find_match_colors(kit: &Kit) -> (Color, Color) {
-    (kit.c.warning.bg, kit.c.warning.fg.alpha(0.55))
+/// Find hits sit on top of syntax colours, so they need their own opaque ink
+/// instead of a translucent wash over pink/green JSON tokens.
+fn find_match_colors(kit: &Kit) -> ((Color, Color), (Color, Color)) {
+    (
+        (kit.c.text_muted, kit.c.bg_base),
+        (kit.c.text_base, kit.c.bg_base),
+    )
 }
 
 fn editor_find_spans(matches: &[std::ops::Range<usize>], current: usize, kit: &Kit) -> Vec<Span> {
-    let (soft, strong) = find_match_colors(kit);
+    let ((soft_bg, soft_fg), (strong_bg, strong_fg)) = find_match_colors(kit);
     matches
         .iter()
         .enumerate()
         .map(|(index, range)| {
-            let span = Span::new(range.start, range.end).bg(soft, 1.0);
+            let span = Span::new(range.start, range.end)
+                .bg(soft_bg, 1.0)
+                .color(soft_fg);
             if index == current {
-                span.bg(strong, 1.5).bold()
+                span.bg(strong_bg, 1.5).color(strong_fg).bold()
             } else {
                 span
             }
@@ -310,14 +317,19 @@ fn editor_find_highlights(
     current: usize,
     kit: &Kit,
 ) -> Vec<TextHighlight> {
-    let (soft, strong) = find_match_colors(kit);
+    let ((soft_bg, soft_fg), (strong_bg, strong_fg)) = find_match_colors(kit);
     matches
         .iter()
         .enumerate()
         .map(|(index, range)| {
-            let mut highlight =
-                TextHighlight::new(range.clone(), if index == current { strong } else { soft })
-                    .key(format!("cell-editor-find-match-{index}"));
+            let (bg, fg) = if index == current {
+                (strong_bg, strong_fg)
+            } else {
+                (soft_bg, soft_fg)
+            };
+            let mut highlight = TextHighlight::new(range.clone(), bg)
+                .color(fg)
+                .key(format!("cell-editor-find-match-{index}"));
             if index == current {
                 highlight = highlight.ring(kit.c.border_focus, 1.0);
             }
@@ -1634,6 +1646,33 @@ mod tests {
     use my_dbms_ffi::CellUpdateInput;
 
     #[test]
+    fn find_match_ink_has_high_contrast_on_both_fills() {
+        let kit = Kit::neutral(true);
+        let ((soft_bg, soft_fg), (strong_bg, strong_fg)) = find_match_colors(&kit);
+        let luminance = |color: Color| {
+            0.2126 * f64::from(color.r) + 0.7152 * f64::from(color.g) + 0.0722 * f64::from(color.b)
+        };
+        let contrast = |a: Color, b: Color| {
+            let (lighter, darker) = if luminance(a) >= luminance(b) {
+                (luminance(a), luminance(b))
+            } else {
+                (luminance(b), luminance(a))
+            };
+            (lighter + 0.05) / (darker + 0.05)
+        };
+        assert!(
+            contrast(soft_bg, soft_fg) >= 4.5,
+            "other find matches must be readable, got {:.2}:1",
+            contrast(soft_bg, soft_fg)
+        );
+        assert!(
+            contrast(strong_bg, strong_fg) >= 4.5,
+            "the current find match must be readable, got {:.2}:1",
+            contrast(strong_bg, strong_fg)
+        );
+    }
+
+    #[test]
     fn loading_complete_value_has_no_manual_load_button() {
         let mut model = CellEditorModel::new(
             Some(target(ProfileAccessMode::ReadWrite)),
@@ -2380,10 +2419,12 @@ mod tests {
         let spans = editor_find_spans(&matches, 1, &kit);
         assert_eq!(spans.len(), matches.len());
         assert!(spans.iter().all(|span| span.bg.is_some()));
-        let (soft, strong) = find_match_colors(&kit);
-        assert_eq!(spans[0].bg, Some(soft));
-        assert_eq!(spans[2].bg, Some(soft));
-        assert_eq!(spans[1].bg, Some(strong));
+        let ((soft_bg, soft_fg), (strong_bg, strong_fg)) = find_match_colors(&kit);
+        assert_eq!(spans[0].bg, Some(soft_bg));
+        assert_eq!(spans[2].bg, Some(soft_bg));
+        assert_eq!(spans[1].bg, Some(strong_bg));
+        assert_eq!(spans[0].color, Some(soft_fg));
+        assert_eq!(spans[1].color, Some(strong_fg));
         assert!(spans[1].weight.is_some(), "the current hit is emphasised");
 
         let highlights = editor_find_highlights(&matches, 1, &kit);
@@ -2829,7 +2870,7 @@ mod tests {
         assert!(editor_spans(&runtime.state.model.editor.text, &kit)
             .iter()
             .any(|span| span.color.is_some()));
-        let (soft, strong) = find_match_colors(&kit);
+        let ((soft, _), (strong, _)) = find_match_colors(&kit);
         let distance = |a: Color, b: Color| -> f64 {
             (((a.r - b.r).powi(2) + (a.g - b.g).powi(2) + (a.b - b.b).powi(2) + (a.a - b.a).powi(2))
                 as f64)
