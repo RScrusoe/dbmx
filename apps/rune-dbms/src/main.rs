@@ -5102,8 +5102,7 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .min_w(0.0)
                 .min_h(0.0)
                 .gap(10.0)
-                .padding(24.0)
-                .center()
+                .padding(16.0)
                 .child(status_view)
         } else {
             let selected_count = s.query_grid.selected_row_indices().len();
@@ -5305,15 +5304,18 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                         .h(180.0)
                         .max_h(180.0)
                         .min_h(0.0)
+                        .child(query::explain_view::plan_view::<State>(s, &k))
                         .child(
                             row()
+                                .key("query-plan-actions")
+                                .absolute(0.0, 0.0)
                                 .w_full()
-                                .h(24.0)
+                                .h(28.0)
                                 .center_y()
+                                .px(10.0)
                                 .justify_end()
                                 .child(plan_copy),
-                        )
-                        .child(query::explain_view::plan_view::<State>(s, &k)),
+                        ),
                 )
         } else {
             // Keep the plan's empty sentinel mounted so callers/tests can still
@@ -7332,7 +7334,7 @@ fn flush_on_shutdown() {
     });
 }
 
-const PLAN_PROMPT_ASK: &str = "Explain this MySQL query plan in detail for a senior engineer who is learning database internals. Be information-dense and concrete: walk through the plan top-down, map each node to the SQL predicates and indexes, explain the access path, join order, filtered fraction, estimated versus actual rows and what cost means here, and call out temp tables, filesort or buffering. Include one worked run-down of the query and 2-3 prioritized, concrete changes with their expected effects. No conceptual fluff and no generic advice; do not invent schema details that are not present in the context.";
+const PLAN_PROMPT_ASK: &str = "Explain this MySQL query plan for a senior engineer who knows the basics and wants database internals, not generic advice. Be information-dense and to the point. Walk the plan top-down node by node; map each node to the SQL predicate, index and storage-engine work it implies; explain the access path, join order, filtered fraction, estimate versus actual rows, what cost actually means here, and any temp table, filesort or buffering. Include one easy-to-follow worked example of how a row moves through the plan. Explain first; do not suggest fixes, recommendations or change lists, and do not add conceptual fluff or trivial questions. If a detail genuinely cannot be established from the supplied CREATE TABLE and plan, you may include a short, exact SQL snippet to verify it, such as EXPLAIN ANALYZE, SHOW STATUS LIKE 'Handler_read_key', or buffer-pool counters, but only when that check is necessary to go deeper, never as premature boilerplate.";
 
 /// Bounded, secret-free prompt built only from the visible query context and
 /// the typed plan the engine returned. Raw server text is never invented.
@@ -7373,6 +7375,16 @@ pub(crate) fn query_plan_prompt(state: &State) -> String {
     );
     let raw = crate::diagnostics::raw_plan_json(controller.explain_plan().unwrap())
         .unwrap_or_else(|| "raw plan unavailable".to_owned());
+    let create_sql = state
+        .engine
+        .as_ref()
+        .and_then(|engine| {
+            engine
+                .create_table_sql(profile.to_owned(), database.to_owned(), table.to_owned())
+                .ok()
+        })
+        .unwrap_or_else(|| "CREATE TABLE unavailable".to_owned());
+    let create_sql: String = create_sql.chars().take(4096).collect();
     crate::ai_context::build_prompt(&crate::ai_context::PromptContext {
         title: "MySQL query plan review",
         sql: (!sql.is_empty()).then_some(sql.as_str()),
@@ -7383,6 +7395,7 @@ pub(crate) fn query_plan_prompt(state: &State) -> String {
             ("database", database.to_owned()),
             ("table", table.to_owned()),
             ("result columns", columns),
+            ("create table", create_sql),
             ("plan summary", plan_summary),
         ],
         raw: Some(raw.as_str()),
@@ -19607,6 +19620,12 @@ mod query_tab_isolation_tests {
         assert!(prompt.contains("result columns"));
         assert!(prompt.contains("\"root\""));
         assert!(prompt.contains("senior engineer"));
+        assert!(
+            prompt.contains("create table:"),
+            "CREATE TABLE context is included"
+        );
+        assert!(!prompt.contains("Prioritized changes"));
+        assert!(!prompt.contains("prioritized"));
         assert!(prompt.len() <= ai_context::MAX_PROMPT_BYTES);
     }
 
@@ -19628,6 +19647,36 @@ mod query_tab_isolation_tests {
             .find(|e| e.key.as_deref() == Some("query-plan-copy-prompt"))
             .expect("copy prompt button");
         assert!(button.rect[3] > 0.0);
+        assert!(
+            button.rect[1] >= pane.rect[1] && button.rect[1] < pane.rect[1] + 40.0,
+            "prompt button must sit inside the plan pane: {:?} vs {:?}",
+            button.rect,
+            pane.rect
+        );
+    }
+
+    #[test]
+    fn empty_query_status_sits_at_the_top_of_the_results_pane() {
+        let mut state = State::default();
+        state.route = Route::Sql;
+        install_plan(&mut state, "db_prompt", "SELECT 1");
+        let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let pane = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("sql-results"))
+            .expect("results pane")
+            .rect;
+        let status = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("query-status-copy"))
+            .expect("status row")
+            .rect;
+        assert!(
+            status[1] <= pane[1] + 64.0,
+            "status must not float in the middle of an empty pane: {status:?} vs {pane:?}"
+        );
     }
 
     #[test]

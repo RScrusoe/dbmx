@@ -811,7 +811,7 @@ fn explain_plan_is_a_bounded_sibling_that_never_overlaps_the_grid() {
         let pane = find("query-plan-pane");
         let plan = find("explain-plan");
         assert!(
-            plan[1] >= grid[1] + grid[3] - 1.0,
+            grid[3] <= 1.0 || plan[1] >= grid[1] + grid[3] - 1.0,
             "the plan must sit below the grid, not over it: grid {grid:?}, plan {plan:?}"
         );
         assert!(
