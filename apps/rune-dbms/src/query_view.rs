@@ -1882,6 +1882,45 @@ fn line_range_at(text: &str, caret: usize) -> (usize, usize) {
     (start, end)
 }
 
+/// Copy (and optionally remove) the selection, or the whole line under the
+/// caret when nothing is selected. This is the SQL editor's Cmd-C/Cmd-X rule.
+pub(crate) fn copy_or_cut_sql(
+    text: &str,
+    anchor: usize,
+    focus: usize,
+    cut: bool,
+) -> (String, String, usize) {
+    let (start, end) = (anchor.min(focus), anchor.max(focus));
+    if start < end {
+        let copied = text[start..end].to_owned();
+        if !cut {
+            return (copied, text.to_owned(), focus);
+        }
+        let mut output = String::with_capacity(text.len());
+        output.push_str(&text[..start]);
+        output.push_str(&text[end..]);
+        let caret = start.min(output.len());
+        return (copied, output, caret);
+    }
+
+    let caret = focus.min(text.len());
+    let (line_start, line_end) = line_range_at(text, caret);
+    let copied = text[line_start..line_end].to_owned();
+    if !cut {
+        return (copied, text.to_owned(), caret);
+    }
+    let remove_end = if text[line_end..].starts_with('\n') {
+        line_end + 1
+    } else {
+        line_end
+    };
+    let mut output = String::with_capacity(text.len());
+    output.push_str(&text[..line_start]);
+    output.push_str(&text[remove_end..]);
+    let caret = line_start.min(output.len());
+    (copied, output, caret)
+}
+
 /// Toggle `--` on the line under the caret, preserving indentation and caret
 /// position relative to the line's text.
 pub(crate) fn toggle_sql_comment(text: &str, caret: usize) -> (String, usize) {
@@ -1977,6 +2016,24 @@ fn handle_editor_key<H: QueryConsoleHost + CompletionHost>(
     }
     if event.mods.cmd && event.mods.shift && matches!(&event.key, rune::Key::Command('f')) {
         format_editor(host);
+        return true;
+    }
+    if event.mods.cmd
+        && !event.mods.shift
+        && !event.mods.alt
+        && matches!(
+            &event.key,
+            rune::Key::Command('c') | rune::Key::Command('x')
+        )
+    {
+        let cut = matches!(&event.key, rune::Key::Command('x'));
+        let editor = &mut host.query_model_mut().editor;
+        let (copied, text, caret) = copy_or_cut_sql(&editor.text, editor.anchor, editor.focus, cut);
+        tx.copy(copied);
+        if cut {
+            editor.replace_text(text);
+            editor.set_caret(caret);
+        }
         return true;
     }
     if event.mods.cmd && matches!(&event.key, rune::Key::Command('/')) {
@@ -4905,6 +4962,61 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert_eq!(runtime.state.model.row_limit, 500);
         assert!(!runtime.state.model.row_limit_select_open);
+    }
+
+    #[test]
+    fn copy_or_cut_sql_uses_selection_or_the_whole_line() {
+        let source = "SELECT 1;\nSELECT 2;";
+        let (copied, unchanged, caret) = copy_or_cut_sql(source, 12, 12, false);
+        assert_eq!(copied, "SELECT 2;");
+        assert_eq!(unchanged, source);
+        assert_eq!(caret, 12);
+
+        let (copied, cut, caret) = copy_or_cut_sql(source, 12, 12, true);
+        assert_eq!(copied, "SELECT 2;");
+        assert_eq!(cut, "SELECT 1;\n");
+        assert_eq!(caret, 10);
+
+        let (copied, cut, caret) = copy_or_cut_sql(source, 0, 9, true);
+        assert_eq!(copied, "SELECT 1;");
+        assert_eq!(cut, "\nSELECT 2;");
+        assert_eq!(caret, 0);
+
+        let (copied, cut, _) = copy_or_cut_sql("SELECT 1;", 4, 4, true);
+        assert_eq!(copied, "SELECT 1;");
+        assert_eq!(cut, "");
+    }
+
+    #[test]
+    fn editor_keybindings_copy_and_cut_lines_and_selections() {
+        use rune::{Key, KeyEvent, Mods};
+        let mut host = QueryRunHost::default();
+        host.model.editor = TextEdit::new("SELECT 1;\nSELECT 2;");
+        host.model.editor.set_caret(12);
+        let mut tx = Tx::default();
+        let chord = |key: char| KeyEvent {
+            key: Key::Command(key),
+            mods: Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        };
+
+        assert!(handle_editor_key(&mut host, &chord('c'), &mut tx));
+        assert_eq!(host.model.editor.text, "SELECT 1;\nSELECT 2;");
+
+        assert!(handle_editor_key(&mut host, &chord('x'), &mut tx));
+        assert_eq!(host.model.editor.text, "SELECT 1;\n");
+        assert_eq!(host.model.editor.focus, 10);
+
+        host.model
+            .editor
+            .replace_text("SELECT 1;\nSELECT 2;".to_owned());
+        host.model.editor.set_selection(0, 9);
+        assert!(handle_editor_key(&mut host, &chord('x'), &mut tx));
+        assert_eq!(host.model.editor.text, "\nSELECT 2;");
+        assert_eq!(host.model.editor.focus, 0);
+        assert!(host.dispatched.is_empty());
     }
 
     #[test]
