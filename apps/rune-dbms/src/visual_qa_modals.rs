@@ -3,7 +3,6 @@ use crate::cell_editor::PendingCellUpdate;
 use crate::complete_table_export::ExportProgress;
 use crate::complete_table_export_host::ExportContext;
 use rune::TextEdit;
-use std::path::Path;
 use std::path::PathBuf;
 
 fn state_cell_editor_plain() -> State {
@@ -297,7 +296,7 @@ fn visual_qa_snapshot_full_table_export_background() {
 fn visual_qa_modals_capture() {
     use rune::tooling::{headless, Args};
 
-    let artifact_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("visual-qa/flow-review");
+    let artifact_dir = crate::visual_qa_workspace::capture_dir().join("flow-review");
     std::fs::create_dir_all(&artifact_dir).unwrap();
 
     let scenarios: &[(&str, fn() -> State)] = &[

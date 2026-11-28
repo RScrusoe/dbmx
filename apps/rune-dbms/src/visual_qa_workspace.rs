@@ -109,12 +109,16 @@ fn tree_diff(expected: &str, actual: &str) -> String {
     diff.join("\n")
 }
 
+pub(crate) fn capture_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("target/visual-qa")
+}
+
 /// Compares the mounted element tree against a committed golden. Rects, opacity
 /// and animation-only fields are deliberately excluded: a key, role, label or
 /// visibility change is the regression this catches.
 pub(crate) fn assert_element_tree_snapshot(name: &str, runtime: &rune::Runtime<State>) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("visual-qa/flow-review")
+        .join("test-fixtures/ui-snapshots")
         .join(format!("{name}.tree.snapshot.txt"));
     let actual = serialize_element_tree(runtime);
     if std::env::var_os("MYDBMS_REBASELINE_TREE").is_some() {
@@ -831,7 +835,7 @@ fn explain_plan_is_a_bounded_sibling_that_never_overlaps_the_grid() {
 fn visual_qa_workspace_capture() {
     use rune::tooling::{headless, Args};
 
-    let artifact_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("visual-qa/flow-review");
+    let artifact_dir = capture_dir().join("flow-review");
     std::fs::create_dir_all(&artifact_dir).unwrap();
 
     let scenarios: &[(&str, fn() -> State)] = &[

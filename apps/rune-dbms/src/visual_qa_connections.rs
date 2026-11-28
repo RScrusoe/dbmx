@@ -1,5 +1,4 @@
 use super::*;
-use std::path::Path;
 use std::sync::Arc;
 
 struct FakeLogService;
@@ -397,7 +396,7 @@ fn state_diagnostics_off() -> State {
 fn visual_qa_connections_capture() {
     use rune::tooling::{headless, Args};
 
-    let artifact_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("visual-qa/flow-review");
+    let artifact_dir = crate::visual_qa_workspace::capture_dir().join("flow-review");
     std::fs::create_dir_all(&artifact_dir).unwrap();
 
     let scenarios: &[(&str, fn() -> State)] = &[

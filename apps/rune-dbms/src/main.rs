@@ -16771,8 +16771,7 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                let artifact_dir =
-                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("visual-qa");
+                let artifact_dir = crate::visual_qa_workspace::capture_dir();
                 std::fs::create_dir_all(&artifact_dir).unwrap();
                 let suffix = format!("{width}x{height}-{filter_rows}filters");
                 std::fs::write(
@@ -17711,7 +17710,7 @@ mod database_chooser_runtime_tests {
     fn mounted_chooser_png_and_accessibility_tree_fit_reference_sizes() {
         use rune::tooling::{headless, Args};
 
-        let artifact_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("visual-qa");
+        let artifact_dir = crate::visual_qa_workspace::capture_dir();
         std::fs::create_dir_all(&artifact_dir).unwrap();
         for (width, height) in [(900u32, 620u32), (1280, 800)] {
             let mut mounted = Runtime::new(

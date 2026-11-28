@@ -261,7 +261,7 @@ fn fourth_filter_and_remove_are_reachable_by_wheel_in_full_window() {
 #[test]
 fn visual_qa_browse_capture() {
     use rune::tooling::{headless, Args};
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("visual-qa/flow-review");
+    let dir = crate::visual_qa_workspace::capture_dir().join("flow-review");
     std::fs::create_dir_all(&dir).unwrap();
     for (slug, init) in [
         ("table-browse", table as fn() -> State),

@@ -14,8 +14,8 @@ grouped connections with Import/Add, saved tab identities, context toolbar, and
 adaptive Quick Connect cards. Import uses a native property-list picker and the
 Swift-compatible parser; database navigation and bounded page loading run on
 workers. Arrow keys move connection focus; Return activates. Recent cards open
-on double-click or keyboard activation. The first-screen Rune PNG/tree captures
-in `visual-qa/connections-*` use synthetic data. Automatic active-tab restoration
+on double-click or keyboard activation. The first-screen Rune PNG and element tree
+captures use synthetic data. Automatic active-tab restoration
 and the cards' default accessibility action remain pending. The database-selected workspace now keeps the same shell and switches the sidebar
 to tables. Overview is mounted with worker-backed metadata; row details can open
 the full-value cell editor with preview/confirmation and worker dispatch. Remaining
@@ -112,26 +112,29 @@ cargo +stable build --manifest-path apps/rune-dbms/Cargo.toml
 cargo +stable run --manifest-path apps/rune-dbms/Cargo.toml
 ```
 
-Rune's documented headless renderer uses the same app/view and renderer. The
-`visual-qa` images and element trees are rendered from the current binary at
-1280×800 and 900×620. Debug scenes use visibly labeled synthetic values and do
-not open the profile store. Browse, SQL, and Settings have dark captures at both
-sizes; their render trees have no warnings or interactive controls outside the
-viewport. SQL and Browse show the active synthetic database and access mode.
+Rune's documented headless renderer uses the same app/view and renderer. Visual QA
+images and element trees go to the ignored `target/visual-qa` directory. The
+tree snapshots used for regression tests live in `test-fixtures/ui-snapshots`.
+The QA scenes render at 1280×800 and 900×620. Debug scenes use visibly labeled
+synthetic values and do not open the profile store. Browse, SQL, and Settings
+have dark captures at both sizes. Their render trees have no warnings or
+interactive controls outside the viewport. SQL and Browse show the active
+synthetic database and access mode.
 Long JSON payload cells clip at their column width.
 
 ```sh
-apps/rune-dbms/target/debug/rune-dbms --snap apps/rune-dbms/visual-qa/startup-empty-dark.png \
-  --tree apps/rune-dbms/visual-qa/startup-empty-dark.tree.json --size 1280x800 --theme dark
+mkdir -p apps/rune-dbms/target/visual-qa
+apps/rune-dbms/target/debug/rune-dbms --snap apps/rune-dbms/target/visual-qa/startup-empty-dark.png \
+  --tree apps/rune-dbms/target/visual-qa/startup-empty-dark.tree.json --size 1280x800 --theme dark
 apps/rune-dbms/target/debug/rune-dbms --scene fixture-grid \
-  --snap apps/rune-dbms/visual-qa/fixture-grid-dark.png \
-  --tree apps/rune-dbms/visual-qa/fixture-grid-dark.tree.json --size 1280x800 --theme dark
+  --snap apps/rune-dbms/target/visual-qa/fixture-grid-dark.png \
+  --tree apps/rune-dbms/target/visual-qa/fixture-grid-dark.tree.json --size 1280x800 --theme dark
 apps/rune-dbms/target/debug/rune-dbms --scene fixture-profile-editor \
-  --snap apps/rune-dbms/visual-qa/profile-editor-dark.png \
-  --tree apps/rune-dbms/visual-qa/profile-editor-dark.tree.json --size 1280x800 --theme dark
+  --snap apps/rune-dbms/target/visual-qa/profile-editor-dark.png \
+  --tree apps/rune-dbms/target/visual-qa/profile-editor-dark.tree.json --size 1280x800 --theme dark
 apps/rune-dbms/target/debug/rune-dbms --scene fixture-sql \
-  --snap apps/rune-dbms/visual-qa/fixture-sql-integrated-dark-900x620.png \
-  --tree apps/rune-dbms/visual-qa/fixture-sql-integrated-dark-900x620.tree.json --size 900x620 --theme dark
+  --snap apps/rune-dbms/target/visual-qa/fixture-sql-integrated-dark-900x620.png \
+  --tree apps/rune-dbms/target/visual-qa/fixture-sql-integrated-dark-900x620.tree.json --size 900x620 --theme dark
 ```
 
 The Rune crates are compiled from the ignored checkout at
