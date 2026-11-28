@@ -157,6 +157,29 @@ class PrepareRuneTests(unittest.TestCase):
         self.assertEqual(conflicted.read_text(), "local conflicting edit\n")
         self.assertEqual(unrelated.read_text(), "unrelated local edit\n")
 
+    def test_upgrades_an_already_patched_table(self):
+        self.init_rune()
+        table = "crates/rune-kit/src/table.rs"
+        path = self.rune / table
+        path.write_text("base table\n")
+        self.git("add", table, cwd=self.rune)
+        self.git("commit", "-qm", "base table", cwd=self.rune)
+        self.assertEqual(self.run_prepare(True).returncode, 0)
+        path.write_text("previous patched table\n")
+
+        self.write_patch("row-highlight-upgrade.patch", table,
+                         "previous patched table\n", "highlighted table\n")
+        self.write_patch("combined-table.patch", table,
+                         "base table\n", "highlighted table\n")
+        patches = self.root / "apps/rune-dbms/patches"
+        header = patches / "header-selection.patch"
+        header.write_text(header.read_text() + (patches / "combined-table.patch").read_text())
+
+        upgraded = self.run_prepare(True)
+        self.assertEqual(upgraded.returncode, 0, upgraded.stderr)
+        self.assertEqual(path.read_text(), "highlighted table\n")
+        self.assertEqual(self.run_prepare(True).returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

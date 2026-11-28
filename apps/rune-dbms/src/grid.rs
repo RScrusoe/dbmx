@@ -134,7 +134,6 @@ struct CellView<'a> {
     value: &'a str,
     is_null: bool,
     changed: bool,
-    added: bool,
     hit: bool,
 }
 
@@ -869,14 +868,12 @@ impl GridState {
                     column,
                 })
         });
-        let added = self.diff_added_rows.contains(&source_row);
         let hit = self.find_hit(source_row, column);
         Some(CellView {
             source_row,
             value,
             is_null,
             changed,
-            added,
             hit,
         })
     }
@@ -1501,6 +1498,16 @@ fn flatten_cell_display(value: &str) -> Cow<'_, str> {
     )
 }
 
+fn refresh_highlight_colors(dark: bool) -> (rune::Color, rune::Color, rune::Color) {
+    let colors = if dark {
+        ["#194632", "#245E41", "#A7F3C2"]
+    } else {
+        ["#D4F2DF", "#A8E7BC", "#0D482A"]
+    };
+    let [row, cell, text] = colors.map(|color| rune::color::hex(color).expect("valid diff color"));
+    (row.alpha(0.94), cell, text)
+}
+
 /// Mount menu surfaces above surrounding toolbars while keeping their point anchors
 /// in the grid's local coordinate system. Existing builders keep local surfaces.
 pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
@@ -1522,16 +1529,14 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
     let cell_text = kit.c.text_base;
     let muted_text = kit.c.text_muted;
     let find_wash = kit.c.text_accent.alpha(0.30);
-    let diff_text = kit.c.success.fg;
-    let diff_wash = diff_text.alpha(0.14);
-    // A wash is a separate fill layer behind the cell content so the fade never
-    // touches text. The diff layer is a rounded badge with a one-shot fade-in.
-    let with_wash = move |base: El, changed: bool, added: bool, hit: bool| {
-        if changed || added {
+    let (new_row_fill, diff_wash, diff_text) = refresh_highlight_colors(kit.dark);
+    // Keep the cell wash behind the value so only the fill animates.
+    let with_wash = move |base: El, changed: bool, hit: bool| {
+        if changed {
             el().w_full()
                 .h_full()
                 .child(
-                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    el().pin(Some(-4.0), Some(2.0), Some(-4.0), Some(2.0))
                         .fill(diff_wash)
                         .radius(3.0)
                         .sequence(rune::Sequence::new(DIFF_WASH_FADE))
@@ -1552,7 +1557,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
         }
     };
     let changed_font = rune::TextStyle {
-        weight: 600.0,
+        weight: 700.0,
         ..cell_font
     };
     let autofit_enabled = on_header_sort.is_some();
@@ -1620,6 +1625,16 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
         .name("Database table rows")
         .row_drag_select(true)
         .zebra(true)
+        .row_highlight(
+            move |state: &S, row| {
+                let grid = state.grid_state();
+                let source_row = grid.visible_source_row(row)?;
+                grid.diff_added_rows
+                    .contains(&source_row)
+                    .then_some(new_row_fill)
+            },
+            DIFF_WASH_FADE,
+        )
         .cell(move |state: &S, row, column_id| {
             let Some(column_index) = state.grid_state().column_indices.get(column_id).copied()
             else {
@@ -1633,7 +1648,6 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                 value,
                 is_null,
                 changed,
-                added,
                 hit,
             } = view;
             let display = flatten_cell_display(value);
@@ -1668,7 +1682,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                             grid.hovered_cell = None;
                         }
                     });
-                Cell::el(with_wash(content, changed, added, hit))
+                Cell::el(with_wash(content, changed, hit))
             } else if is_null {
                 let content = text(value)
                     .font(if changed { changed_font } else { cell_font })
@@ -1677,7 +1691,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                     .shrink()
                     .min_w(0.0);
                 let cell = el().w_full().h_full().center_y().child(content);
-                Cell::el(with_wash(cell, changed, added, hit))
+                Cell::el(with_wash(cell, changed, hit))
             } else {
                 let content = text(value)
                     .font(if changed { changed_font } else { cell_font })
@@ -1686,7 +1700,7 @@ pub fn build_with_header_menu_layer<S: GridStateAccess + 'static>(
                     .shrink()
                     .min_w(0.0);
                 let cell = el().w_full().h_full().center_y().child(content);
-                Cell::el(with_wash(cell, changed, added, hit))
+                Cell::el(with_wash(cell, changed, hit))
             }
         })
         .on_sort(move |state, id, direction, tx| {
@@ -5551,9 +5565,17 @@ mod tests {
                 .text_color
                 .unwrap()
         };
-        let expected = rune_theme_opencode::kit(false).c.success.fg;
+        let (_, _, expected) = refresh_highlight_colors(false);
         assert_eq!(color("first row"), expected);
         assert_ne!(color("second row"), expected);
+        let (row_fill, _, _) = refresh_highlight_colors(false);
+        let elements = runtime.elements();
+        let band = elements.iter().find(|e| e.fill == row_fill).unwrap();
+        let new_row = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some("second row"))
+            .unwrap();
+        assert!((band.rect[1]..band.rect[1] + band.rect[3]).contains(&new_row.rect[1]));
         runtime.update(|state, _| state.grid.reset_diff());
         runtime.frame(1.0);
         assert_ne!(color_after_refresh(&runtime, "first row"), expected);
@@ -5665,16 +5687,18 @@ mod tests {
         let output =
             std::env::temp_dir().join(format!("mydbms-shell-refresh-{}", std::process::id()));
         std::fs::create_dir_all(&output).unwrap();
-        for (width, height) in [(900u32, 620u32), (1280, 800)] {
+        for (width, height, dark) in [(900u32, 620u32, false), (900, 620, true), (1280, 800, true)]
+        {
+            let theme = if dark { "dark" } else { "light" };
             let mut runtime = rune::Runtime::new(
                 fixture(),
                 crate::view,
                 (width as f32, height as f32),
-                rune::Env::new(true, 1.0),
+                rune::Env::new(dark, 1.0),
             );
             runtime.frame(0.0);
             runtime.frame(1.0);
-            let green = crate::app_kit(&runtime.state, true).c.success.fg;
+            let (row_fill, cell_fill, green) = refresh_highlight_colors(dark);
             let elements = runtime.elements();
             let changed = elements
                 .iter()
@@ -5682,10 +5706,11 @@ mod tests {
                 .expect("changed cell rendered");
             assert_eq!(changed.text_color, Some(green));
             assert!(
-                elements.iter().any(|e| e.fill == green.alpha(0.14)),
-                "diff wash rendered"
+                elements.iter().any(|e| e.fill == cell_fill),
+                "stronger changed-cell fill rendered"
             );
-            let path = output.join(format!("{width}x{height}.png"));
+            assert!(elements.iter().any(|e| e.fill == row_fill));
+            let path = output.join(format!("{theme}-{width}x{height}.png"));
             let spec = rune::AppSpec::new(
                 "Full shell refresh",
                 (width as f32, height as f32),
@@ -5699,7 +5724,9 @@ mod tests {
                 "--scale".into(),
                 "1".into(),
                 "--theme".into(),
-                "dark".into(),
+                theme.into(),
+                "--at".into(),
+                "0.25".into(),
             ]);
             headless(rune::App::new(spec).windowless(), args);
             let png = std::fs::read(path).unwrap();
@@ -5711,36 +5738,42 @@ mod tests {
     }
 
     #[test]
-    fn mounted_diff_wash_is_rounded_and_find_wash_uses_distinct_alpha() {
-        let mut state = refresh_visual_state();
-        // "11" hits row 0 / column 0, which carries neither a changed cell nor an
-        // added row, so a find wash and a diff wash mount side by side.
-        state.grid.set_find_query("11".into());
-        let mut runtime = rune::Runtime::new(
-            state,
-            activation_view,
-            (900.0, 620.0),
-            rune::Env::new(false, 1.0),
-        );
-        runtime.frame(0.0);
-        runtime.frame(1.0);
-        let kit = rune_theme_opencode::kit(false);
-        let elements = runtime.elements();
-        let diff_fill = kit.c.success.fg.alpha(0.14);
-        let find_fill = kit.c.text_accent.alpha(0.30);
-        let diff = elements
-            .iter()
-            .find(|e| e.fill == diff_fill)
-            .expect("diff wash is mounted");
-        assert!(
-            diff.radius > 0.0,
-            "diff wash has rounded corners, got radius {}",
-            diff.radius
-        );
-        assert!(
-            elements.iter().any(|e| e.fill == find_fill),
-            "find wash uses the 0.30 alpha distinct from the 0.14 diff wash"
-        );
+    fn mounted_refresh_uses_a_continuous_row_band_and_distinct_cell_and_find_fills() {
+        for dark in [false, true] {
+            let mut state = refresh_visual_state();
+            // Keep both fixture rows visible while testing the find layer.
+            state.grid.set_find_query("row".into());
+            let mut runtime = rune::Runtime::new(
+                state,
+                activation_view,
+                (900.0, 620.0),
+                rune::Env::new(dark, 1.0),
+            );
+            runtime.frame(0.0);
+            runtime.frame(1.0);
+            let kit = rune_theme_opencode::kit(dark);
+            let elements = runtime.elements();
+            let (row_fill, diff_fill, diff_text) = refresh_highlight_colors(dark);
+            let find_fill = kit.c.text_accent.alpha(0.30);
+            let band = elements
+                .iter()
+                .find(|e| e.fill == row_fill)
+                .expect("new row band");
+            let added_row = elements
+                .iter()
+                .find(|e| e.role == "row" && e.rect == band.rect)
+                .expect("the band spans the full row");
+            let row_id = added_row.key.clone().unwrap();
+            assert_eq!(elements.iter().filter(|e| e.fill == diff_fill).count(), 1);
+            assert!(elements.iter().any(|e| e.fill == find_fill));
+            let (a, b) = (diff_fill.luminance(), diff_text.luminance());
+            assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5);
+
+            runtime.update(move |state, _| state.grid.table.select(row_id.clone()));
+            runtime.frame(1.0);
+            assert!(!runtime.elements().iter().any(|e| e.fill == row_fill));
+            assert!(runtime.elements().iter().any(|e| e.fill == diff_fill));
+        }
     }
 
     #[test]

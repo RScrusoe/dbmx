@@ -19,6 +19,17 @@ for patch_name in native-quit-loop.patch sql-gutter-fragments.patch header-selec
     if git -C "$rune_source" apply --reverse --check "$patch_file" 2>/dev/null; then
         continue
     fi
+    # Upgrade checkouts that already have the earlier table patch applied.
+    if [ "$patch_name" = header-selection.patch ]; then
+        upgrade="$project_root/apps/rune-dbms/patches/row-highlight-upgrade.patch"
+        if git -C "$rune_source" apply --check "$upgrade" 2>/dev/null; then
+            git -C "$rune_source" apply "$upgrade"
+            if git -C "$rune_source" apply --reverse --check "$patch_file" 2>/dev/null; then
+                continue
+            fi
+            git -C "$rune_source" apply --reverse "$upgrade"
+        fi
+    fi
     if ! git -C "$rune_source" apply --check "$patch_file"; then
         echo "error: Rune patch $patch_name is missing or conflicts with local edits; checkout preserved" >&2
         exit 1

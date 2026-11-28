@@ -1,0 +1,64 @@
+--- a/crates/rune-kit/src/table.rs
++++ b/crates/rune-kit/src/table.rs
+@@ -472,6 +472,7 @@
+
+ /// Names row `i`.
+ type IdAt<'a> = dyn Fn(usize) -> Cow<'a, str> + 'a;
++type RowHighlightFn<S> = Rc<dyn Fn(&S, usize) -> Option<Color>>;
+ type CellFn<S> = Rc<dyn Fn(&S, usize, &str) -> Cell>;
+ type RowIdFn<S> = for<'a> fn(&'a S, usize) -> Cow<'a, str>;
+
+@@ -483,6 +484,7 @@
+     row_id: RowIdFn<S>,
+     columns: Vec<TableColumn>,
+     cell: Option<CellFn<S>>,
++    row_highlight: Option<(RowHighlightFn<S>, &'static [rune::Beat])>,
+     selected_columns: HashSet<String>,
+     horizontal_scroll: bool,
+     row_drag_select: bool,
+@@ -499,7 +501,7 @@
+     /// `get` and `get_mut` find the [`TableState`]; `len` counts the rows and `row_id` names
+     /// row `i` (in the app's current order) with an id unique among them.
+     pub fn new(get: fn(&S) -> &TableState, get_mut: fn(&mut S) -> &mut TableState, len: fn(&S) -> usize, row_id: RowIdFn<S>) -> Self {
+-        Table { get, get_mut, len, row_id, columns: Vec::new(), cell: None, selected_columns: HashSet::new(), horizontal_scroll: false, row_drag_select: false, on_header_press: None, on_sort: None, on_select: None, on_open: None, zebra: false, style: None, name: None }
++        Table { get, get_mut, len, row_id, columns: Vec::new(), cell: None, row_highlight: None, selected_columns: HashSet::new(), horizontal_scroll: false, row_drag_select: false, on_header_press: None, on_sort: None, on_select: None, on_open: None, zebra: false, style: None, name: None }
+     }
+     pub fn column(mut self, c: TableColumn) -> Self {
+         self.columns.push(c);
+@@ -508,6 +510,11 @@
+     /// What row `i` shows in column `col` (the column's id).
+     pub fn cell(mut self, f: impl Fn(&S, usize, &str) -> Cell + 'static) -> Self {
+         self.cell = Some(Rc::new(f));
++        self
++    }
++    /// Paint an animated band behind the row contents. Selection takes precedence.
++    pub fn row_highlight(mut self, color: impl Fn(&S, usize) -> Option<Color> + 'static, fade: &'static [rune::Beat]) -> Self {
++        self.row_highlight = Some((Rc::new(color), fade));
+         self
+     }
+     /// Scroll the header and vertical body together on the horizontal axis.
+@@ -564,7 +571,7 @@
+
+     /// The table, filling the height its parent gives it.
+     pub fn build(self, s: &S, k: &Kit) -> El {
+-        let Table { get, get_mut, len, row_id, columns, cell, selected_columns, horizontal_scroll, row_drag_select, on_header_press, on_sort, on_select, on_open, zebra, style, name } = self;
++        let Table { get, get_mut, len, row_id, columns, cell, row_highlight, selected_columns, horizontal_scroll, row_drag_select, on_header_press, on_sort, on_select, on_open, zebra, style, name } = self;
+         let style = style.unwrap_or_else(|| TableStyle::from_kit(k));
+         let state = get(s);
+         let count = len(s);
+@@ -597,6 +604,15 @@
+             } else {
+                 r.hover(style.stripe.mix(style.selected, 0.5))
+             };
++            if let Some((color, fade)) = &row_highlight {
++                if let Some(color) = (!selected).then(|| color(s, i)).flatten() {
++                    r = r.child(el()
++                        .key("row-highlight")
++                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
++                        .fill(color)
++                        .sequence(rune::Sequence::new(fade)));
++                }
++            }
+             if st.multi && st.cursor.as_deref() == Some(id.as_ref()) {
+                 r = r.outline(1.0, -1.0, focus);
+             }

@@ -16,26 +16,34 @@
              resize_start: None,
              selected: HashSet::new(),
              cursor: None,
-@@ -295,7 +297,15 @@
-     }
+@@ -296,6 +298,14 @@
      pub fn clear_selection(&mut self) {
          self.selected.clear();
-+    }
+     }
 +    /// The column under a window-point press, using its current scrolled layout.
 +    pub fn header_at(&self, x: f32, y: f32) -> Option<&str> {
 +        self.header_rects.iter().find_map(|(id, r)| {
 +            (x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3])
 +                .then_some(id.as_str())
 +        })
-     }
++    }
 +
      /// Selects `id` and scrolls its row into view.
      pub fn reveal(&mut self, id: impl Into<String>, tx: &mut Tx) {
          let id = id.into();
-@@ -473,6 +483,10 @@
+@@ -462,6 +472,7 @@
+
+ /// Names row `i`.
+ type IdAt<'a> = dyn Fn(usize) -> Cow<'a, str> + 'a;
++type RowHighlightFn<S> = Rc<dyn Fn(&S, usize) -> Option<Color>>;
+ type CellFn<S> = Rc<dyn Fn(&S, usize, &str) -> Cell>;
+ type RowIdFn<S> = for<'a> fn(&'a S, usize) -> Cow<'a, str>;
+
+@@ -473,6 +484,11 @@
      row_id: RowIdFn<S>,
      columns: Vec<TableColumn>,
      cell: Option<CellFn<S>>,
++    row_highlight: Option<(RowHighlightFn<S>, &'static [rune::Beat])>,
 +    selected_columns: HashSet<String>,
 +    horizontal_scroll: bool,
 +    row_drag_select: bool,
@@ -43,19 +51,26 @@
      on_sort: Option<Rc<dyn Fn(&mut S, &str, SortDir, &mut Tx)>>,
      on_select: Option<Rc<dyn Fn(&mut S, &str, &mut Tx)>>,
      on_open: Option<Rc<dyn Fn(&mut S, &str, &mut Tx)>>,
-@@ -485,7 +499,7 @@
+@@ -485,7 +501,7 @@
      /// `get` and `get_mut` find the [`TableState`]; `len` counts the rows and `row_id` names
      /// row `i` (in the app's current order) with an id unique among them.
      pub fn new(get: fn(&S) -> &TableState, get_mut: fn(&mut S) -> &mut TableState, len: fn(&S) -> usize, row_id: RowIdFn<S>) -> Self {
 -        Table { get, get_mut, len, row_id, columns: Vec::new(), cell: None, on_sort: None, on_select: None, on_open: None, zebra: false, style: None, name: None }
-+        Table { get, get_mut, len, row_id, columns: Vec::new(), cell: None, selected_columns: HashSet::new(), horizontal_scroll: false, row_drag_select: false, on_header_press: None, on_sort: None, on_select: None, on_open: None, zebra: false, style: None, name: None }
++        Table { get, get_mut, len, row_id, columns: Vec::new(), cell: None, row_highlight: None, selected_columns: HashSet::new(), horizontal_scroll: false, row_drag_select: false, on_header_press: None, on_sort: None, on_select: None, on_open: None, zebra: false, style: None, name: None }
      }
      pub fn column(mut self, c: TableColumn) -> Self {
          self.columns.push(c);
-@@ -496,6 +510,27 @@
+@@ -494,6 +510,32 @@
+     /// What row `i` shows in column `col` (the column's id).
+     pub fn cell(mut self, f: impl Fn(&S, usize, &str) -> Cell + 'static) -> Self {
          self.cell = Some(Rc::new(f));
-         self
-     }
++        self
++    }
++    /// Paint an animated band behind the row contents. Selection takes precedence.
++    pub fn row_highlight(mut self, color: impl Fn(&S, usize) -> Option<Color> + 'static, fade: &'static [rune::Beat]) -> Self {
++        self.row_highlight = Some((Rc::new(color), fade));
++        self
++    }
 +    /// Scroll the header and vertical body together on the horizontal axis.
 +    pub fn horizontal_scroll(mut self, enabled: bool) -> Self {
 +        self.horizontal_scroll = enabled;
@@ -75,17 +90,15 @@
 +    /// after scrolling. Return true to consume the press.
 +    pub fn on_header_press(mut self, f: impl Fn(&mut S, &str, Option<[f32; 4]>, &mut Tx) -> bool + 'static) -> Self {
 +        self.on_header_press = Some(Rc::new(f));
-+        self
-+    }
+         self
+     }
      /// A sortable column's header was clicked: the table already shows the new sort; reorder
-     /// the rows to match.
-     pub fn on_sort(mut self, f: impl Fn(&mut S, &str, SortDir, &mut Tx) + 'static) -> Self {
-@@ -529,16 +564,17 @@
+@@ -529,16 +571,17 @@
 
      /// The table, filling the height its parent gives it.
      pub fn build(self, s: &S, k: &Kit) -> El {
 -        let Table { get, get_mut, len, row_id, columns, cell, on_sort, on_select, on_open, zebra, style, name } = self;
-+        let Table { get, get_mut, len, row_id, columns, cell, selected_columns, horizontal_scroll, row_drag_select, on_header_press, on_sort, on_select, on_open, zebra, style, name } = self;
++        let Table { get, get_mut, len, row_id, columns, cell, row_highlight, selected_columns, horizontal_scroll, row_drag_select, on_header_press, on_sort, on_select, on_open, zebra, style, name } = self;
          let style = style.unwrap_or_else(|| TableStyle::from_kit(k));
          let state = get(s);
          let count = len(s);
@@ -100,7 +113,21 @@
          let sz = sizes.clone();
          let sel = on_select.clone();
          let open = on_open.clone();
-@@ -566,8 +602,11 @@
+@@ -561,13 +604,25 @@
+             } else {
+                 r.hover(style.stripe.mix(style.selected, 0.5))
+             };
++            if let Some((color, fade)) = &row_highlight {
++                if let Some(color) = (!selected).then(|| color(s, i)).flatten() {
++                    r = r.child(el()
++                        .key("row-highlight")
++                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
++                        .fill(color)
++                        .sequence(rune::Sequence::new(fade)));
++                }
++            }
+             if st.multi && st.cursor.as_deref() == Some(id.as_ref()) {
+                 r = r.outline(1.0, -1.0, focus);
              }
              for (j, c) in cols.iter().enumerate() {
                  let content = cell.as_ref().map_or_else(|| Cell::text(""), |f| f(s, i, &c.id));
@@ -113,7 +140,7 @@
              let sel = sel.clone();
              r = r.on_press_tx(move |s: &mut S, tx: &mut Tx| {
                  let n = len(s);
-@@ -584,6 +623,30 @@
+@@ -584,6 +639,30 @@
                      f(s, &id, tx);
                  }
              });
@@ -144,7 +171,7 @@
              if let Some(f) = open.clone() {
                  r = r.on_double_press_tx(move |s: &mut S, tx: &mut Tx| {
                      if i < len(s) {
-@@ -618,8 +681,8 @@
+@@ -618,8 +697,8 @@
              .key(state.key.clone())
              .role("grid")
              .focusable(true)
@@ -155,7 +182,7 @@
          if let Some(n) = name {
              root = root.label(n);
          }
-@@ -627,7 +690,7 @@
+@@ -627,7 +706,7 @@
          if let Some(id) = &state.cursor {
              root = root.active_descendant(id.clone());
          }
@@ -164,7 +191,7 @@
              .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
                  let n = len(s);
                  let mut st = std::mem::take(get_mut(s));
-@@ -651,9 +714,15 @@
+@@ -651,9 +730,15 @@
                          true
                      }
                  }
@@ -183,7 +210,7 @@
      }
  }
 
-@@ -700,11 +769,12 @@
+@@ -700,11 +785,12 @@
      columns: &Rc<Vec<TableColumn>>,
      sizes: &Rc<Vec<Width>>,
      style: &TableStyle,
@@ -197,7 +224,7 @@
      let mut h = row()
          .key("header")
          .role("row")
-@@ -730,14 +800,22 @@
+@@ -730,14 +816,22 @@
          let mut cell = justify(sized(row().role("columnheader").label(c.title.clone()).sorted(sorted.map(|d| d == SortDir::Ascending)).h_full().px(style.cell_pad).center_y(), c, sizes[j]), c.align)
              .key(c.id.clone())
              .child(inner);
@@ -222,7 +249,7 @@
                  let st = get_mut(s);
                  let dir = st.next_sort(&id);
                  st.set_sort(id.clone(), dir);
-@@ -798,6 +876,85 @@
+@@ -798,6 +892,85 @@
      use super::*;
 
      #[test]
