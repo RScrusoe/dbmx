@@ -265,6 +265,23 @@ fn section_header(
         header
     }
 }
+
+fn access_mode_badge(s: &State, k: &rune_kit::Kit) -> El {
+    let (label, tint) = match row_delete_host::access_mode(s) {
+        ProfileAccessMode::ReadOnly => ("Read-only", k.c.warning.fg),
+        ProfileAccessMode::ReadWrite => ("Read-write", k.c.success.fg),
+    };
+    row()
+        .center_y()
+        .gap(5.0)
+        .padding(5.0)
+        .radius(6.0)
+        .fill(k.alpha(tint, 0.14))
+        .child(text("●").font(k.ty.small).color(tint))
+        .child(text(label).font(k.ty.small).color(tint))
+        .key("overview-access-mode")
+}
+
 pub(crate) fn view(s: &State, k: &rune_kit::Kit) -> El {
     view_body(s, k)
         .child(schema_diagnostics_view::triggers_view(
@@ -316,11 +333,19 @@ fn view_body(s: &State, k: &rune_kit::Kit) -> El {
                                     .key("overview-title"),
                             )
                             .child(
-                                text(s.database.as_deref().unwrap_or(""))
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted)
-                                    .w_full()
-                                    .wrap(),
+                                row()
+                                    .center_y()
+                                    .gap(8.0)
+                                    .flex_wrap()
+                                    .child(
+                                        text(s.database.as_deref().unwrap_or(""))
+                                            .grow(1.0)
+                                            .min_w(0.0)
+                                            .font(k.ty.small)
+                                            .color(k.c.text_muted)
+                                            .wrap_anywhere(),
+                                    )
+                                    .child(access_mode_badge(s, k)),
                             ),
                     ),
             )
@@ -811,6 +836,31 @@ mod tests {
     }
 
     #[test]
+    fn compact_overview_keeps_access_badge_visible_with_a_long_database_name() {
+        let mut s = installed_state();
+        s.database =
+            Some("tenant_with_a_long_database_identifier_that_must_wrap_at_narrow_widths".into());
+        let mut runtime =
+            rune::Runtime::new(s, crate::view, (900.0, 620.0), rune::Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let badge = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("overview-access-mode"))
+            .expect("access mode badge");
+        assert!(
+            badge.rect[2] > 0.0 && badge.rect[3] > 0.0,
+            "badge: {:?}",
+            badge.rect
+        );
+        assert!(
+            badge.rect[0] + badge.rect[2] <= 900.0,
+            "badge must remain inside the compact workspace: {:?}",
+            badge.rect
+        );
+    }
+
+    #[test]
     fn overview_tables_and_property_cards_fit_narrow_content() {
         // A 900-point app window leaves more than this after its sidebar and
         // content padding; fixed table fields therefore cannot force scrolling.
@@ -959,6 +1009,32 @@ mod tests {
         assert!(overview_is_current(&s));
         let texts = rendered_text(s);
         assert!(texts.iter().any(|text| text.contains(LOADING_TITLE)));
+    }
+
+    #[test]
+    fn overview_context_surfaces_the_connection_access_mode() {
+        let read_only = installed_state();
+        let texts = rendered_text(read_only);
+        assert!(texts.iter().any(|text| text == "Read-only"));
+
+        let mut read_write = installed_state();
+        read_write
+            .profiles
+            .push(my_dbms_ffi::ConnectionProfileRecord {
+                id: "profile-a".into(),
+                name: "Fixture connection".into(),
+                host: "fixture.invalid".into(),
+                port: 3306,
+                username: "fixture".into(),
+                access_mode: ProfileAccessMode::ReadWrite,
+                tls_mode: my_dbms_ffi::ProfileTlsMode::Required,
+                default_database: Some("tenant_a".into()),
+                folder: None,
+                engine: my_dbms_ffi::ProfileEngine::MySql,
+                d1_account_id: None,
+            });
+        let texts = rendered_text(read_write);
+        assert!(texts.iter().any(|text| text == "Read-write"));
     }
 
     #[test]

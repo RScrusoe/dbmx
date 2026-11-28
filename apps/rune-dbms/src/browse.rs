@@ -1,6 +1,7 @@
 //! Bounded browse controls and process-only per-table UI state.
 use crate::filter_editor::FilterRowDraft;
 use my_dbms_ffi::{BrowsePageSize, PrimaryKeyValueInput, TableFilterInput, TableSortInput};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -134,7 +135,7 @@ pub fn filter_catalog<'a>(items: &'a [String], query: &str) -> Vec<&'a str> {
         .iter()
         .enumerate()
         .filter_map(|(index, item)| {
-            let lowered_name = item.to_lowercase();
+            let lowered_name = lowered_catalog_name(item);
             let mut cursor = 0;
             let mut first_index = None;
             for token in &tokens {
@@ -143,7 +144,7 @@ pub fn filter_catalog<'a>(items: &'a [String], query: &str) -> Vec<&'a str> {
                 first_index.get_or_insert(found);
                 cursor = found + token.len();
             }
-            let first_index = lowered_name[..first_index?].graphemes(true).count();
+            let first_index = grapheme_distance(&lowered_name, first_index?);
             let prefix_tier = usize::from(!lowered_name.starts_with(lowered_query));
             Some((prefix_tier, first_index, index))
         })
@@ -153,6 +154,35 @@ pub fn filter_catalog<'a>(items: &'a [String], query: &str) -> Vec<&'a str> {
         .into_iter()
         .map(|(_, _, index)| items[index].as_str())
         .collect()
+}
+
+/// Table and database catalogs are overwhelmingly lower-case ASCII identifiers.
+/// Keep those names borrowed during search instead of allocating a folded copy;
+/// retain Unicode lowercasing for mixed-case and non-ASCII names so matching and
+/// ranking stay byte-for-byte compatible with the previous implementation.
+fn lowered_catalog_name(item: &str) -> Cow<'_, str> {
+    if item.is_ascii() {
+        if item.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Cow::Owned(item.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(item)
+        }
+    } else {
+        Cow::Owned(item.to_lowercase())
+    }
+}
+
+fn grapheme_distance(text: &str, byte_index: usize) -> usize {
+    // Unicode grapheme segmentation treats CRLF as one cluster, unlike a
+    // simple byte count. Quoted identifiers can contain it, so only use the
+    // byte fast path when the matched prefix has no CRLF pair.
+    let prefix = &text[..byte_index];
+    let has_crlf = prefix.as_bytes().windows(2).any(|pair| pair == b"\r\n");
+    if text.is_ascii() && !has_crlf {
+        byte_index
+    } else {
+        prefix.graphemes(true).count()
+    }
 }
 
 #[cfg(test)]
@@ -330,6 +360,12 @@ mod tests {
             filter_catalog(&names, "foo"),
             vec!["éfoo", "👩‍💻foo", "aafoo"]
         );
+    }
+
+    #[test]
+    fn catalog_search_keeps_crlf_grapheme_ranking() {
+        let names = vec!["a\r\nfoo".into(), "abfoo".into()];
+        assert_eq!(filter_catalog(&names, "foo"), vec!["a\r\nfoo", "abfoo"]);
     }
 
     #[test]

@@ -880,25 +880,38 @@ fn plan_lab_copy_prompt<H: Host>(h: &mut H, tx: &mut Tx) {
         return;
     };
     let mode = if result.analyze {
-        "EXPLAIN ANALYZE"
+        "EXPLAIN ANALYZE · execution metrics"
     } else {
-        "EXPLAIN"
+        "EXPLAIN · optimizer estimates"
     };
     let mut details = vec![
         ("table", result.table.clone()),
         ("database", result.database.clone()),
         ("engine", result.engine.clone()),
+        ("plan summary", result.summary.headline.clone()),
+        (
+            "plan evidence",
+            if result.raw.is_some() {
+                "Bounded projection of parsed plan operators and metrics"
+            } else {
+                "Parsed plan operators are unavailable"
+            }
+            .into(),
+        ),
     ];
+    if result.plan_truncated {
+        details.push(("coverage", "Engine truncated this plan".into()));
+    }
     if let Some(note) = &result.summary.estimate_vs_actual {
         details.push(("estimate vs actual", note.clone()));
     }
-    let prompt = ai_context::build_prompt(&PromptContext {
+    let prompt = ai_context::build_plan_prompt(&PromptContext {
         title: "Query plan review",
         sql: Some(&result.sql),
         mode: Some(mode),
         details,
         raw: result.raw.as_deref(),
-        ask: "Explain this plan in beginner terms: name the single biggest bottleneck and suggest 2-3 concrete index or query changes. Do not invent schema details.",
+        ask: ai_context::PLAN_REVIEW_ASK,
     });
     tx.copy(prompt);
 }

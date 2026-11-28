@@ -101,6 +101,7 @@ fn measure(columns: usize) -> (f64, f64, usize) {
 }
 
 #[test]
+#[ignore = "reports frame timings; run explicitly with --ignored --nocapture"]
 fn wide_table_build_layout_frame_benchmark() {
     println!(
         "wide-table build+layout frame benchmark: {ROWS} rows, {:?} window, forced view rebuild each frame",

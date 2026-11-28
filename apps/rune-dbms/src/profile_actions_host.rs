@@ -326,6 +326,24 @@ mod tests {
     }
 
     #[test]
+    fn edit_from_action_menu_keeps_color_tag_and_environment() {
+        let mut state = runtime().state;
+        state
+            .color_tags
+            .insert("fixture-profile-02".to_owned(), "blue".to_owned());
+        state
+            .environment_labels
+            .insert("fixture-profile-02".to_owned(), "production".to_owned());
+        edit_profile(&mut state, "fixture-profile-02");
+        let editor = state.profile_editor.as_ref().expect("saved editor");
+        assert_eq!(editor.color_tag.as_deref(), Some("blue"));
+        assert_eq!(
+            editor.environment,
+            profile_form::ProfileEnvironment::Production
+        );
+    }
+
+    #[test]
     fn mounted_delete_action_targets_clicked_profile_without_confirmation() {
         let mut runtime = runtime();
         runtime.frame(0.0);
@@ -1301,10 +1319,7 @@ pub fn edit_profile(state: &mut State, profile_id: &str) {
     state.profile_action_status = Status::Idle;
     state.quick_connect_pending = None;
     next_generation(&mut state.quick_connect_generation);
-    next_generation(&mut state.profile_editor_session_id);
-    state.profile_editor = Some(profile_editor::ProfileEditorState::from_saved_profile(
-        &profile,
-    ));
+    crate::populate_profile_editor(state, &profile);
 }
 
 #[cfg(test)]
@@ -1437,6 +1452,8 @@ pub fn complete_delete(state: &mut State, token: DeleteToken, result: Result<boo
         Ok(_deleted) => {
             clear_deleted_profile_contexts(state, &token.profile_id);
             state.profiles.retain(|p| p.id != token.profile_id);
+            state.color_tags.remove(&token.profile_id);
+            state.environment_labels.remove(&token.profile_id);
             state
                 .quick_connects
                 .retain(|q| q.profile_id != token.profile_id);

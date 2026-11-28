@@ -43,13 +43,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[path = "sql_formatter.rs"]
-mod sql_formatter;
+pub(crate) mod sql_formatter;
 #[path = "sql_gutter.rs"]
 mod sql_gutter;
 #[path = "sql_highlighter.rs"]
 mod sql_highlighter;
 
 const ROW_LIMITS: [u32; 5] = [25, 50, 100, 200, MAX_QUERY_ROWS];
+const EDITOR_TOOLS: [&str; 7] = [
+    "Comment line (⌘/)",
+    "Duplicate line (⇧⌥↓)",
+    "Move line up (⌥↑)",
+    "Move line down (⌥↓)",
+    "Go to line (⌃G)",
+    "Undo (⌘Z)",
+    "Redo (⇧⌘Z)",
+];
 const IDLE_PROMPT: &str = "Write a query and press Command-Return";
 const IDLE_PROMPT_SUGGESTIONS: &str =
     "Suggestions include keywords, tables, and columns of referenced tables.";
@@ -155,9 +164,15 @@ fn editor_revision(editor: &TextEdit) -> u64 {
 /// while switching destinations to preserve the user's draft and caret.
 pub struct QueryConsoleModel {
     pub editor: TextEdit,
+    /// Transient line number entry used by the editor's Go to line field. It
+    /// intentionally stays in the tab model so focus survives a redraw, but
+    /// is never sent to the engine or persisted.
+    pub goto_line: TextEdit,
     pub row_limit: u32,
     /// Open state of the row-limit Select in the console header.
     pub row_limit_select_open: bool,
+    /// Open state of the compact editor-tools menu.
+    pub editor_tools_open: bool,
     /// Set when the installed result has exactly one `result` column.
     pub result_is_status_page: bool,
     /// SQL submitted by the last run. Kept so a cleared editor can still show
@@ -207,8 +222,10 @@ impl Default for QueryConsoleModel {
     fn default() -> Self {
         Self {
             editor: TextEdit::new(""),
+            goto_line: TextEdit::new(""),
             row_limit: 200,
             row_limit_select_open: false,
+            editor_tools_open: false,
             result_is_status_page: false,
             last_run_sql: String::new(),
             last_run_from_selection: false,
@@ -699,6 +716,40 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
         .on_press(|host: &mut H| format_editor(host))
         .build(kit)
         .key("query-format");
+    let editor_tools = Select::new("query-editor-tools", &EDITOR_TOOLS)
+        .label("Editor tools")
+        .placeholder("Edit")
+        .width(106.0)
+        .open(model.editor_tools_open)
+        .on_toggle(|host: &mut H| {
+            let model = host.query_model_mut();
+            model.editor_tools_open = !model.editor_tools_open;
+        })
+        .on_close(|host: &mut H| host.query_model_mut().editor_tools_open = false)
+        .on_choose(|host: &mut H, choice: &str, _| {
+            host.query_model_mut().editor_tools_open = false;
+            apply_editor_tool(host, choice);
+        })
+        .build(kit, &mut layer);
+    let goto_line = TextInput::new(&model.goto_line)
+        .label("Go to line")
+        .placeholder("Line")
+        .width(Some(72.0))
+        .plain()
+        .on_edit(|host: &mut H| &mut host.query_model_mut().goto_line)
+        .on_key(|host: &mut H, event, _| match event.key {
+            Key::Enter => {
+                goto_editor_line(host);
+                true
+            }
+            Key::Escape => {
+                host.query_model_mut().goto_line.replace_text("");
+                true
+            }
+            _ => false,
+        })
+        .build(kit)
+        .key("query-goto-line");
     let row_limit_options = ROW_LIMITS.map(|limit| format!("Default limit: {limit}"));
     let current_limit = format!("Default limit: {}", model.row_limit);
     let limit = Select::new("query-row-limit", &row_limit_options)
@@ -734,6 +785,7 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
     let explain = Button::new("Explain")
         .variant(ButtonVariant::Neutral)
         .help("Show the query plan for the current statement")
+        .shortcut("cmd+option+return")
         .disabled(!explain_enabled)
         .on_press(|host: &mut H| run_explain(host))
         .build(kit)
@@ -803,14 +855,18 @@ fn console_view_inner<H: QueryConsoleHost + CompletionHost>(
         .center_y()
         .gap(8.0)
         .child(format)
+        .child(editor_tools)
+        .child(goto_line)
         .child(explain)
         .child(plan_toggle);
-    // At compact widths the single row clips Explain/Analyze/plan/row-limit.
-    // Keep every control mounted by stacking primary and secondary actions.
+    // At compact widths the single row clips the editor actions and plan
+    // controls even before the window reaches the smallest supported size.
+    // Stack the two action groups early enough that every control remains
+    // inside the viewport at the common 900-point window.
     let console_width = cx
         .layout_size("query-console")
         .map_or(f32::MAX, |size| size[0]);
-    let toolbar = if console_width < 880.0 {
+    let toolbar = if console_width < 1120.0 {
         col()
             .key("query-toolbar")
             .w_full()
@@ -1324,6 +1380,10 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
                 ),
         );
     }
+    let history_busy = matches!(
+        host.query_model().controller.state(),
+        QueryConsoleState::Running { .. }
+    );
     for (index, entry) in entries.iter().enumerate() {
         let preview = entry.preview(72);
         let status_color = match entry.status {
@@ -1376,6 +1436,7 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
                 .child(
                     Button::new("Insert")
                         .variant(ButtonVariant::Ghost)
+                        .disabled(history_busy)
                         .help("Load this SQL into the editor")
                         .on_press(move |host: &mut H| {
                             insert_history_sql(host, insert_sql.to_string())
@@ -1386,6 +1447,7 @@ pub fn history_view<H: QueryConsoleHost>(host: &H, kit: &Kit) -> El {
                 .child(
                     Button::new("Run again")
                         .variant(ButtonVariant::Ghost)
+                        .disabled(history_busy)
                         .help("Validate and run this statement again")
                         .on_press(move |host: &mut H| {
                             rerun_history_sql(host, rerun_sql.to_string())
@@ -1811,6 +1873,103 @@ pub fn format_editor<H: QueryConsoleHost>(host: &mut H) {
     });
 }
 
+/// Replace the editor document while keeping the operation as one native undo
+/// step. `TextEdit::replace_text` is an app-owned reset and intentionally
+/// clears history, so editor commands must use the normal insertion path.
+fn replace_editor_text_undoable(editor: &mut TextEdit, text: String, caret: usize) {
+    if editor.text == text {
+        editor.set_caret(caret.min(editor.text.len()));
+        return;
+    }
+    editor.undo_group(|editor| {
+        editor.set_selection(0, editor.text.len());
+        editor.insert(&text);
+        editor.set_caret(caret.min(editor.text.len()));
+    });
+}
+
+/// Return the byte offset of a 1-based line, including the final empty line
+/// after a trailing newline. Invalid or zero line numbers return `None`.
+pub(crate) fn line_start_for_number(text: &str, line_number: usize) -> Option<usize> {
+    if line_number == 0 {
+        return None;
+    }
+    if line_number == 1 {
+        return Some(0);
+    }
+    text.match_indices('\n')
+        .nth(line_number.saturating_sub(2))
+        .map(|(index, _)| index + 1)
+}
+
+/// Apply the line number field without touching the document's undo history.
+/// The field is cleared only after a valid jump, leaving malformed input visible
+/// so the user can correct it without losing their place.
+pub(crate) fn goto_editor_line<H: QueryConsoleHost>(host: &mut H) {
+    let line = host
+        .query_model()
+        .goto_line
+        .text
+        .trim()
+        .parse::<usize>()
+        .ok();
+    let Some(line) = line else {
+        return;
+    };
+    let Some(caret) = line_start_for_number(&host.query_model().editor.text, line) else {
+        return;
+    };
+    let model = host.query_model_mut();
+    model.editor.set_caret(caret);
+    model.editor.focused = true;
+    // TextEdit.focused is Rune's state-to-runtime focus request. Clear the
+    // transient field's request before asking the editor to win the next
+    // focus sync; otherwise two focused inputs leave the winner dependent on
+    // tree order rather than on the action the user just submitted.
+    model.goto_line.focused = false;
+    model.goto_line.replace_text("");
+}
+
+fn apply_editor_tool<H: QueryConsoleHost>(host: &mut H, choice: &str) {
+    match choice {
+        "Go to line (⌃G)" => focus_goto_line(host),
+        "Undo (⌘Z)" => host.query_model_mut().editor.undo(),
+        "Redo (⇧⌘Z)" => host.query_model_mut().editor.redo(),
+        "Comment line (⌘/)" => {
+            let (text, caret) = {
+                let editor = &host.query_model().editor;
+                toggle_sql_comment(&editor.text, editor.focus)
+            };
+            replace_editor_text_undoable(&mut host.query_model_mut().editor, text, caret);
+        }
+        "Duplicate line (⇧⌥↓)" => {
+            let (text, caret) = {
+                let editor = &host.query_model().editor;
+                move_sql_line(&editor.text, editor.focus, false, true)
+            };
+            replace_editor_text_undoable(&mut host.query_model_mut().editor, text, caret);
+        }
+        "Move line up (⌥↑)" | "Move line down (⌥↓)" => {
+            let up = choice == "Move line up (⌥↑)";
+            let (text, caret) = {
+                let editor = &host.query_model().editor;
+                move_sql_line(&editor.text, editor.focus, up, false)
+            };
+            replace_editor_text_undoable(&mut host.query_model_mut().editor, text, caret);
+        }
+        _ => {}
+    }
+}
+
+/// Move keyboard focus to the compact line-number field and select its old
+/// value so a shortcut or menu action can be followed by immediate typing.
+fn focus_goto_line<H: QueryConsoleHost>(host: &mut H) {
+    let model = host.query_model_mut();
+    model.editor.focused = false;
+    model.goto_line.focused = true;
+    model.goto_line.set_selection(0, model.goto_line.text.len());
+}
+
 fn line_range_at(text: &str, caret: usize) -> (usize, usize) {
     let caret = caret.min(text.len());
     let start = text[..caret].rfind('\n').map_or(0, |index| index + 1);
@@ -1942,6 +2101,26 @@ fn handle_editor_key<H: QueryConsoleHost + CompletionHost>(
     event: &rune::KeyEvent,
     tx: &mut Tx,
 ) -> bool {
+    // Explain gets the Option–Command–Return chord before run chords. Keep it
+    // distinct from plain Command–Return so the existing run behavior remains
+    // unchanged and the button's shortcut is discoverable in the UI.
+    if event.mods.cmd
+        && event.mods.alt
+        && !event.mods.shift
+        && matches!(&event.key, rune::Key::Enter)
+    {
+        run_explain(host);
+        return true;
+    }
+    if event.mods.ctrl
+        && !event.mods.cmd
+        && !event.mods.alt
+        && !event.mods.shift
+        && matches!(&event.key, rune::Key::Text(key) if key.eq_ignore_ascii_case("g"))
+    {
+        focus_goto_line(host);
+        return true;
+    }
     // Check the selection chord before the plain one: Command–Return also
     // matches Command–Shift–Return unless the shift case is handled first.
     if event.mods.cmd && event.mods.shift && matches!(&event.key, rune::Key::Enter) {
@@ -1969,26 +2148,25 @@ fn handle_editor_key<H: QueryConsoleHost + CompletionHost>(
         let (copied, text, caret) = copy_or_cut_sql(&editor.text, editor.anchor, editor.focus, cut);
         tx.copy(copied);
         if cut {
-            editor.replace_text(text);
-            editor.set_caret(caret);
+            replace_editor_text_undoable(editor, text, caret);
         }
         return true;
     }
     if event.mods.cmd && matches!(&event.key, rune::Key::Command('/')) {
-        let editor = &mut host.query_model_mut().editor;
-        let caret = editor.focus;
-        let (text, caret) = toggle_sql_comment(&editor.text, caret);
-        editor.replace_text(text);
-        editor.set_caret(caret);
+        let (text, caret) = {
+            let editor = &host.query_model().editor;
+            toggle_sql_comment(&editor.text, editor.focus)
+        };
+        replace_editor_text_undoable(&mut host.query_model_mut().editor, text, caret);
         return true;
     }
     if event.mods.alt && !event.mods.cmd && matches!(&event.key, rune::Key::Up | rune::Key::Down) {
         let up = matches!(&event.key, rune::Key::Up);
-        let editor = &mut host.query_model_mut().editor;
-        let caret = editor.focus;
-        let (text, caret) = move_sql_line(&editor.text, caret, up, event.mods.shift);
-        editor.replace_text(text);
-        editor.set_caret(caret);
+        let (text, caret) = {
+            let editor = &host.query_model().editor;
+            move_sql_line(&editor.text, editor.focus, up, event.mods.shift)
+        };
+        replace_editor_text_undoable(&mut host.query_model_mut().editor, text, caret);
         return true;
     }
     let consumed = handle_key(host, event, tx);
@@ -2740,6 +2918,7 @@ mod tests {
         model: QueryConsoleModel,
         context: Option<QueryContext>,
         dispatched: Vec<QueryExecutionRequest>,
+        explain_dispatched: Vec<crate::query::ExplainExecutionRequest>,
         installed: Vec<TablePageRecord>,
         installed_as_continuation: Vec<bool>,
         cleared: usize,
@@ -2761,6 +2940,9 @@ mod tests {
         }
         fn dispatch_query(&mut self, request: QueryExecutionRequest) {
             self.dispatched.push(request);
+        }
+        fn dispatch_explain(&mut self, request: crate::query::ExplainExecutionRequest) {
+            self.explain_dispatched.push(request);
         }
         fn stop_query_worker(&mut self, _generation: u64) {}
         fn install_query_page(&mut self, page: TablePageRecord) {
@@ -3122,6 +3304,58 @@ mod tests {
             &mut tx
         ));
         assert_eq!(current_host.dispatched[0].statements, ["SELECT 1"]);
+    }
+
+    #[test]
+    fn explain_chord_dispatches_the_current_statement_without_running_it() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let mut host = host_with_selection("SELECT 1;\nSELECT 2;", "SELECT 2");
+        host.model.editor.set_caret(0);
+        let mut tx = Tx::default();
+        assert!(handle_editor_key(
+            &mut host,
+            &KeyEvent {
+                key: Key::Enter,
+                mods: Mods {
+                    cmd: true,
+                    alt: true,
+                    ..Mods::default()
+                },
+            },
+            &mut tx
+        ));
+        assert_eq!(host.explain_dispatched.len(), 1);
+        assert_eq!(host.explain_dispatched[0].sql, "SELECT 1");
+        assert!(host.dispatched.is_empty(), "Explain must not run SQL");
+    }
+
+    #[test]
+    fn control_g_focuses_and_selects_the_go_to_line_field() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let mut host = QueryRunHost::default();
+        host.model.editor = TextEdit::new("SELECT 1");
+        host.model.editor.focused = true;
+        host.model.goto_line = TextEdit::new("12");
+        let mut tx = Tx::default();
+        assert!(handle_editor_key(
+            &mut host,
+            &KeyEvent {
+                key: Key::Text("g".into()),
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            },
+            &mut tx
+        ));
+        assert!(!host.model.editor.focused);
+        assert!(host.model.goto_line.focused);
+        assert_eq!(
+            (host.model.goto_line.anchor, host.model.goto_line.focus),
+            (0, 2)
+        );
     }
 
     #[test]
@@ -4844,6 +5078,149 @@ mod tests {
 
         let (restored, _) = toggle_sql_comment(&commented, 8);
         assert_eq!(restored, source);
+    }
+
+    #[test]
+    fn line_jump_resolves_one_based_lines_and_keeps_invalid_input() {
+        let source = "SELECT 1;\n\nSELECT 😀;\n";
+        assert_eq!(line_start_for_number(source, 0), None);
+        assert_eq!(line_start_for_number(source, 1), Some(0));
+        assert_eq!(line_start_for_number(source, 2), Some(10));
+        assert_eq!(line_start_for_number(source, 3), Some(11));
+        assert_eq!(line_start_for_number(source, 5), None);
+
+        let mut host = QueryRunHost::default();
+        host.model.editor = TextEdit::new(source);
+        host.model.goto_line = TextEdit::new("3");
+        goto_editor_line(&mut host);
+        assert_eq!(host.model.editor.focus, "SELECT 1;\n\n".len());
+        assert!(host.model.editor.focused);
+        assert!(host.model.goto_line.text.is_empty());
+
+        host.model.goto_line = TextEdit::new("not-a-line");
+        goto_editor_line(&mut host);
+        assert_eq!(host.model.goto_line.text, "not-a-line");
+        assert_eq!(host.model.editor.focus, "SELECT 1;\n\n".len());
+    }
+
+    #[test]
+    fn go_to_line_returns_runtime_focus_to_the_sql_editor() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let mut host = QueryRunHost {
+            context: Some(selection_context()),
+            ..QueryRunHost::default()
+        };
+        host.model.editor = TextEdit::new("SELECT 1;\nSELECT 2;");
+        host.model.goto_line = TextEdit::new("2");
+        host.model.goto_line.focused = true;
+        let mut runtime = query_console_runtime(host, (900.0, 620.0), false);
+        let goto_path = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.focused)
+            .map(|element| element.path)
+            .expect("a focused go-to-line input");
+        assert!(
+            goto_path.contains("query-goto-line"),
+            "the line field should own Enter initially: {goto_path}"
+        );
+
+        runtime.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+
+        let editor = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("sql-editor"))
+            .expect("SQL editor");
+        assert!(editor.focused, "valid jump must move native runtime focus");
+        assert_eq!(runtime.state.model.editor.focus, "SELECT 1;\n".len());
+        assert!(!runtime.state.model.goto_line.focused);
+    }
+
+    #[test]
+    fn control_g_moves_runtime_focus_to_the_go_to_line_field() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let mut host = QueryRunHost::default();
+        host.model.editor = TextEdit::new("SELECT 1");
+        host.model.editor.focused = true;
+        let mut runtime = query_console_runtime(host, (900.0, 620.0), false);
+        assert!(runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.focused)
+            .is_some_and(|element| element.path.contains("sql-editor")));
+
+        runtime.key(KeyEvent {
+            key: Key::Text("g".into()),
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+        let focused_path = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.focused)
+            .map(|element| element.path)
+            .expect("a focused field after Control-G");
+        assert!(focused_path.contains("query-goto-line"), "{focused_path}");
+    }
+
+    #[test]
+    fn editor_toolbar_actions_stay_inside_the_viewport_at_compact_width() {
+        for size in [(620.0, 620.0), (900.0, 620.0)] {
+            let runtime = query_console_runtime(QueryRunHost::default(), size, false);
+            for key in [
+                "query-format",
+                "query-editor-tools-trigger",
+                "query-goto-line",
+                "query-explain",
+                "query-plan-toggle",
+            ] {
+                let element = runtime
+                    .elements()
+                    .into_iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing toolbar element {key} at {size:?}"));
+                assert!(
+                    element.rect[0] >= -0.01
+                        && element.rect[1] >= -0.01
+                        && element.rect[0] + element.rect[2] <= size.0 + 0.01
+                        && element.rect[1] + element.rect[3] <= size.1 + 0.01,
+                    "{key} escapes {size:?}: {:?}",
+                    element.rect
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn editor_transform_tools_are_single_undoable_edits() {
+        let mut host = QueryRunHost::default();
+        host.model.editor = TextEdit::new("SELECT 1;\nSELECT 2;");
+        host.model.editor.set_caret(2);
+
+        apply_editor_tool(&mut host, "Comment line (⌘/)");
+        assert_eq!(host.model.editor.text, "-- SELECT 1;\nSELECT 2;");
+        host.model.editor.undo();
+        assert_eq!(host.model.editor.text, "SELECT 1;\nSELECT 2;");
+
+        apply_editor_tool(&mut host, "Duplicate line (⇧⌥↓)");
+        assert_eq!(host.model.editor.text, "SELECT 1;\nSELECT 1;\nSELECT 2;");
+        host.model.editor.undo();
+        assert_eq!(host.model.editor.text, "SELECT 1;\nSELECT 2;");
+
+        apply_editor_tool(&mut host, "Move line down (⌥↓)");
+        assert_eq!(host.model.editor.text, "SELECT 2;\nSELECT 1;");
+        host.model.editor.undo();
+        assert_eq!(host.model.editor.text, "SELECT 1;\nSELECT 2;");
     }
 
     #[test]

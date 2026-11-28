@@ -60,7 +60,7 @@ pub fn parse_explain_tree_plan(tree: &str, analyze: bool) -> ExplainPlan {
 
         flat.push(FlatNode {
             depth,
-            node: node_from_line(next_id, body),
+            node: node_from_line(next_id, body, analyze),
         });
         next_id += 1;
     }
@@ -110,7 +110,7 @@ fn build_node(flat: &[FlatNode], position: &mut usize, depth: usize) -> Option<E
     Some(node)
 }
 
-fn node_from_line(id: u64, body: &str) -> ExplainPlanNode {
+fn node_from_line(id: u64, body: &str, analyze: bool) -> ExplainPlanNode {
     let cost_at = body.find(COST_MARKER);
     let actual_at = body.find(ACTUAL_MARKER);
     let operation_end = cost_at.or(actual_at).unwrap_or(body.len());
@@ -120,11 +120,15 @@ fn node_from_line(id: u64, body: &str) -> ExplainPlanNode {
     ExplainPlanNode {
         id,
         operation: bounded(&body[..operation_end]),
-        detail: detail_from(body),
+        detail: detail_from(body, analyze),
         estimated_cost: cost_block.and_then(|block| number_after(block, COST_MARKER)),
         estimated_rows: cost_block.and_then(|block| number_after(block, "rows=")),
-        actual_rows: actual_block.and_then(|block| integer_after(block, "rows=")),
-        actual_time_ms: actual_block.and_then(actual_time_ms),
+        actual_rows: analyze
+            .then(|| actual_block.and_then(|block| integer_after(block, "rows=")))
+            .flatten(),
+        actual_time_ms: analyze
+            .then(|| actual_block.and_then(actual_time_ms))
+            .flatten(),
         children: Vec::new(),
     }
 }
@@ -133,38 +137,43 @@ fn node_from_line(id: u64, body: &str) -> ExplainPlanNode {
 /// decimals and signed exponents `MySQL` uses in cost and row estimates.
 fn number_after(text: &str, marker: &str) -> Option<f64> {
     let rest = text.split_once(marker)?.1;
-    let end = rest
-        .find(|character: char| {
-            !(character.is_ascii_digit() || matches!(character, '.' | '-' | '+' | 'e' | 'E'))
-        })
-        .unwrap_or(rest.len());
-    rest[..end].parse::<f64>().ok()
+    numeric_token(rest).and_then(|token| token.parse::<f64>().ok())
 }
 
 fn integer_after(text: &str, marker: &str) -> Option<u64> {
     let rest = text.split_once(marker)?.1;
-    let end = rest
-        .find(|character: char| !character.is_ascii_digit())
-        .unwrap_or(rest.len());
-    rest[..end].parse::<u64>().ok()
+    let token = numeric_token(rest)?;
+    // Actual row counts are non-negative integers in MySQL TREE output. Do not
+    // silently accept a fractional or signed count if a malformed line happens
+    // to contain one.
+    token.strip_prefix('+').unwrap_or(token).parse::<u64>().ok()
 }
 
-/// `actual time=A..B` is reported in seconds; the project model wants the
-/// measured (second) value in milliseconds.
+/// `actual time=A..B` is reported in milliseconds by `MySQL` TREE output. The
+/// model stores milliseconds, so use the second endpoint directly; it is the
+/// time to produce all rows for the iterator.
 fn actual_time_ms(block: &str) -> Option<f64> {
     let rest = block.split_once("actual time=")?.1;
     let (_, measured) = rest.split_once("..")?;
-    let end = measured
-        .find(|character: char| !(character.is_ascii_digit() || character == '.'))
-        .unwrap_or(measured.len());
-    measured[..end]
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .map(|seconds| seconds * 1_000.0)
+    numeric_token(measured)?.parse::<f64>().ok()
 }
 
-fn detail_from(body: &str) -> Option<String> {
+/// Returns the leading numeric token from a metric suffix. `MySQL` normally
+/// emits decimal values, but accepting signs and exponents keeps this parser
+/// tolerant of valid server/version-specific formatting without consuming the
+/// following metric label.
+fn numeric_token(text: &str) -> Option<&str> {
+    let text = text.trim_start();
+    let end = text
+        .find(|character: char| {
+            !(character.is_ascii_digit() || matches!(character, '.' | '-' | '+' | 'e' | 'E'))
+        })
+        .unwrap_or(text.len());
+    let token = text[..end].trim();
+    (!token.is_empty()).then_some(token)
+}
+
+fn detail_from(body: &str, analyze: bool) -> Option<String> {
     let lower = body.to_ascii_lowercase();
     let mut qualifiers: Vec<String> = Vec::new();
     if lower.contains("using filesort") {
@@ -183,6 +192,22 @@ fn detail_from(body: &str) -> Option<String> {
             qualifiers.push("Using join buffer".to_owned());
         } else {
             qualifiers.push(format!("Using join buffer ({buffer})"));
+        }
+    }
+    if analyze {
+        if let Some(actual_at) = body.find(ACTUAL_MARKER) {
+            let actual_block = &body[actual_at..];
+            if let Some(rows) = number_after(actual_block, "rows=") {
+                // MySQL reports actual rows as an average per loop. Keep the
+                // typed u64 field for exact integer values, but retain a
+                // fractional average in detail instead of dropping it.
+                if integer_after(actual_block, "rows=").is_none() {
+                    qualifiers.push(format!("actual rows/loop: {rows}"));
+                }
+            }
+            if let Some(loops) = number_after(actual_block, "loops=") {
+                qualifiers.push(format!("loops: {loops}"));
+            }
         }
     }
     (!qualifiers.is_empty()).then(|| bounded(&qualifiers.join(" · ")))
@@ -220,7 +245,7 @@ mod tests {
         assert_close(root.estimated_cost, 1.75);
         assert_close(root.estimated_rows, 5.0);
         assert_eq!(root.actual_rows, Some(6));
-        assert_close(root.actual_time_ms, 21.0);
+        assert_close(root.actual_time_ms, 0.021);
 
         assert_eq!(root.children.len(), 1);
         let child = &root.children[0];
@@ -229,7 +254,7 @@ mod tests {
         assert_close(child.estimated_cost, 1.75);
         assert_close(child.estimated_rows, 15.0);
         assert_eq!(child.actual_rows, Some(15));
-        assert_close(child.actual_time_ms, 19.0);
+        assert_close(child.actual_time_ms, 0.019);
         assert!(child.children.is_empty());
     }
 
@@ -273,6 +298,20 @@ mod tests {
     }
 
     #[test]
+    fn fractional_rows_and_loops_stay_in_analyze_detail() {
+        let tree = "-> Index lookup on t using idx (id=1)  (cost=1.00 rows=2) (actual time=0.010..0.020 rows=1.5 loops=3)";
+        let analyzed = parse_explain_tree_plan(tree, true);
+        let root = analyzed.root.expect("root");
+        assert_eq!(root.actual_rows, None);
+        let detail = root.detail.expect("analyze detail");
+        assert!(detail.contains("actual rows/loop: 1.5"), "detail: {detail}");
+        assert!(detail.contains("loops: 3"), "detail: {detail}");
+
+        let planned = parse_explain_tree_plan(tree, false);
+        assert!(planned.root.expect("root").detail.is_none());
+    }
+
+    #[test]
     fn malformed_and_partial_lines_are_skipped_without_panicking() {
         let tree = "\
 garbage without arrow\
@@ -300,7 +339,7 @@ garbage without arrow\
         let no_cost = &root.children[2];
         assert_eq!(no_cost.operation, "");
         assert_eq!(no_cost.actual_rows, Some(7));
-        assert_close(no_cost.actual_time_ms, 4.0);
+        assert_close(no_cost.actual_time_ms, 0.004);
     }
 
     #[test]
@@ -311,6 +350,29 @@ garbage without arrow\
             assert_eq!(plan.node_count, 0);
             assert!(!plan.truncated);
         }
+    }
+
+    #[test]
+    fn planned_tree_omits_analyze_only_metrics() {
+        let plan = parse_explain_tree_plan(TWO_NODE_PLAN, false);
+        let root = plan.root.expect("root");
+        assert_eq!(root.estimated_cost, Some(1.75));
+        assert_eq!(root.estimated_rows, Some(5.0));
+        assert_eq!(root.actual_rows, None);
+        assert_eq!(root.actual_time_ms, None);
+        assert_eq!(root.children[0].actual_rows, None);
+        assert_eq!(root.children[0].actual_time_ms, None);
+    }
+
+    #[test]
+    fn actual_time_is_already_milliseconds_and_accepts_exponents() {
+        let tree =
+            "-> Table scan on t  (cost=1e+1 rows=2e2) (actual time=3.2e-2..4.5e-2 rows=2 loops=1)";
+        let root = parse_explain_tree_plan(tree, true).root.expect("root");
+        assert_eq!(root.estimated_cost, Some(10.0));
+        assert_eq!(root.estimated_rows, Some(200.0));
+        assert_eq!(root.actual_rows, Some(2));
+        assert_eq!(root.actual_time_ms, Some(0.045));
     }
 
     #[test]

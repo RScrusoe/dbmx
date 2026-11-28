@@ -55,6 +55,84 @@ pub fn format_sql(input: &str) -> String {
     render(&tokens)
 }
 
+/// Resolve the physical source of a plain, single-table SELECT for optional
+/// plan context. Leave joins, CTEs and nested queries to the plan evidence.
+pub(crate) fn single_select_source(sql: &str, database: &str) -> Option<(String, String)> {
+    if sql.len() > 32 * 1024 {
+        return None;
+    }
+    let tokens = tokenize(sql);
+    if tokens.iter().any(|token| token.text.starts_with("/*!")) {
+        return None;
+    }
+    let mut tokens: Vec<_> = tokens.iter().filter(|token| !token.is_comment()).collect();
+    if tokens
+        .last()
+        .is_some_and(|token| token.kind == Kind::Semicolon)
+    {
+        tokens.pop();
+    }
+    let (start, rest) = tokens.split_first()?;
+    if !start.is_word("SELECT")
+        || rest.iter().any(|token| {
+            token.kind == Kind::Semicolon
+                || ["SELECT", "UNION", "INTERSECT", "EXCEPT"]
+                    .iter()
+                    .any(|word| token.is_word(word))
+        })
+    {
+        return None;
+    }
+    let mut depth = 0usize;
+    let from = rest.iter().position(|token| {
+        match token.kind {
+            Kind::OpenParen => depth += 1,
+            Kind::CloseParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && token.is_word("FROM")
+    })?;
+    let (first, tail) = rest[from + 1..].split_first()?;
+    let identifier = |token: &Token| match token.kind {
+        Kind::Word => Some(token.text.clone()),
+        Kind::QuotedIdent => Some(
+            token
+                .text
+                .strip_prefix('`')?
+                .strip_suffix('`')?
+                .replace("``", "`"),
+        ),
+        _ => None,
+    };
+    let first = identifier(first)?;
+    let (schema, table, tail) = match tail {
+        [dot, name, tail @ ..] if dot.kind == Kind::Dot => (first, identifier(name)?, tail),
+        tail => (database.to_owned(), first, tail),
+    };
+    let starts_clause = |token: &Token| {
+        [
+            "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "FOR", "WINDOW",
+        ]
+        .iter()
+        .any(|word| token.is_word(word))
+    };
+    let tail = match tail {
+        [as_token, alias, tail @ ..] if as_token.is_word("AS") => {
+            identifier(alias)?;
+            tail
+        }
+        [alias, tail @ ..] if !starts_clause(alias) => {
+            identifier(alias)?;
+            tail
+        }
+        tail => tail,
+    };
+    if tail.first().is_some_and(|token| !starts_clause(token)) {
+        return None;
+    }
+    Some((schema, table))
+}
+
 fn is_word_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
 }
@@ -487,6 +565,40 @@ fn render(tokens: &[Token]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_schema_source_resolves_only_unambiguous_single_table_selects() {
+        assert_eq!(
+            single_select_source(
+                "SELECT EXTRACT(YEAR FROM created_at) FROM orders WHERE id = 1",
+                "tenant"
+            ),
+            Some(("tenant".into(), "orders".into()))
+        );
+        assert_eq!(
+            single_select_source(
+                "SELECT o.id FROM `another schema`.`order``items` AS o;",
+                "tenant"
+            ),
+            Some(("another schema".into(), "order`items".into()))
+        );
+        assert_eq!(
+            single_select_source("SELECT o.id FROM orders o WHERE o.id = 1", "tenant"),
+            Some(("tenant".into(), "orders".into()))
+        );
+        for sql in [
+            "SELECT 'FROM orders'",
+            "SELECT * FROM orders JOIN other USING (id)",
+            "SELECT * FROM orders, other",
+            "SELECT * FROM orders WHERE id IN (SELECT id FROM other)",
+            "SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (id INT PATH '$'))",
+            "WITH orders AS (SELECT * FROM other) SELECT * FROM orders",
+            "SELECT * FROM orders /*!80000 JOIN other USING (id) */",
+            "SELECT * FROM orders; SELECT * FROM other",
+        ] {
+            assert!(single_select_source(sql, "tenant").is_none(), "{sql}");
+        }
+    }
 
     fn fmt(sql: &str) -> String {
         format_sql(sql)

@@ -1180,20 +1180,42 @@ pub fn build_plan_lab_result(
     }
 }
 
-fn raw_node(node: &ExplainPlanNode, depth: usize) -> serde_json::Value {
+fn raw_node(
+    node: &ExplainPlanNode,
+    depth: usize,
+    remaining: &mut usize,
+    shorten: bool,
+) -> serde_json::Value {
+    *remaining -= 1;
     let mut children = Vec::new();
     if depth < MAX_RAW_DEPTH {
         for child in node.children.iter().take(MAX_RAW_CHILDREN) {
-            children.push(raw_node(child, depth + 1));
+            if *remaining == 0 {
+                break;
+            }
+            children.push(raw_node(child, depth + 1, remaining, shorten));
         }
     }
+    let excerpt = |text: &str, limit| {
+        if shorten && text.len() > limit {
+            let mut cut = limit;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            format!("{}…", &text[..cut])
+        } else {
+            text.to_owned()
+        }
+    };
+    let omitted_children = node.children.len() - children.len();
     serde_json::json!({
-        "operation": node.operation,
-        "detail": node.detail,
+        "operation": excerpt(&node.operation, 256),
+        "detail": node.detail.as_deref().map(|detail| excerpt(detail, 512)),
         "estimated_cost": node.estimated_cost,
         "estimated_rows": node.estimated_rows,
         "actual_rows": node.actual_rows,
         "actual_time_ms": node.actual_time_ms,
+        "omitted_children": omitted_children,
         "children": children,
     })
 }
@@ -1202,27 +1224,26 @@ fn raw_node(node: &ExplainPlanNode, depth: usize) -> serde_json::Value {
 /// projection of exactly the fields the engine returned.
 pub(crate) fn raw_plan_json(plan: &ExplainPlan) -> Option<String> {
     let root = plan.root.as_ref()?;
-    let value = serde_json::json!({
-        "analyze": plan.analyze,
-        "node_count": plan.node_count,
-        "truncated": plan.truncated,
-        "root": raw_node(root, 0),
-    });
-    let text = serde_json::to_string_pretty(&value).ok()?;
-    Some(bounded_text(text, PLAN_RAW_LIMIT))
-}
-
-fn bounded_text(mut text: String, limit: usize) -> String {
-    if text.len() <= limit {
-        return text;
+    let mut budget = (plan.node_count as usize).clamp(1, MAX_INSIGHT_NODES);
+    let mut shorten = false;
+    loop {
+        let mut remaining = budget;
+        let root = raw_node(root, 0, &mut remaining, shorten);
+        let included = budget - remaining;
+        let value = serde_json::json!({
+            "analyze": plan.analyze,
+            "node_count": plan.node_count,
+            "truncated": plan.truncated,
+            "projection_truncated": included < plan.node_count as usize || shorten,
+            "root": root,
+        });
+        let text = serde_json::to_string_pretty(&value).ok()?;
+        if text.len() <= PLAN_RAW_LIMIT {
+            return Some(text);
+        }
+        budget = (included / 2).max(1);
+        shorten = true;
     }
-    let mut cut = limit;
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    text.truncate(cut);
-    text.push_str("\n…[truncated]…");
-    text
 }
 
 #[cfg(test)]
@@ -1267,6 +1288,32 @@ mod tests {
         assert!(raw.contains("\"operation\": \"TABLE\""));
         assert!(raw.len() <= PLAN_RAW_LIMIT);
         assert!(result.sql.contains("SELECT"));
+    }
+
+    #[test]
+    fn large_projection_is_valid_json_and_counts_omitted_children() {
+        let child = ExplainPlanNode {
+            operation: "🚀".repeat(1_000),
+            detail: Some("\n".repeat(1_000)),
+            ..Default::default()
+        };
+        let plan = ExplainPlan {
+            root: Some(ExplainPlanNode {
+                children: vec![child; 40],
+                ..plan_lab_node()
+            }),
+            node_count: 41,
+            ..plan_lab_plan(false)
+        };
+        let raw = raw_plan_json(&plan).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(raw.len() <= PLAN_RAW_LIMIT);
+        assert_eq!(data["truncated"], false);
+        assert_eq!(data["projection_truncated"], true);
+        let root = &data["root"];
+        let kept = root["children"].as_array().unwrap().len();
+        assert!(kept > 0 && kept < 40);
+        assert_eq!(root["omitted_children"], 40 - kept);
     }
 
     #[test]

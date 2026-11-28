@@ -466,6 +466,7 @@ struct State {
     saved_snippets: Vec<my_dbms_ffi::SavedSnippetRecord>,
     snippet_id_sequence: u64,
     color_tags: HashMap<String, String>,
+    environment_labels: HashMap<String, String>,
     palette_ui: command_palette_view::CommandPaletteViewState,
     palette_layer: command_palette::Layer,
     palette_results: command_palette::RankedResults,
@@ -614,31 +615,19 @@ impl profile_editor::ProfileEditorHost for State {
         std::thread::spawn(move || {
             let tag_engine = engine.clone();
             let api = engine::FfiProfileEditorApi::new(engine);
-            let result = match mutation {
-                Some((_, ticket)) => {
-                    ticket.run_result(|| engine::profile_editor_action(&api, action, input))
-                }
-                None => engine::profile_editor_action(&api, action, input),
-            };
-            let applied_tag = if action == profile_editor::ProfileEditorAction::Save {
-                match &result {
-                    Ok(engine::ProfileEditorResult::Saved(saved)) => {
-                        let persisted = match color_tag.as_deref() {
-                            Some(color) => tag_engine
-                                .set_color_tag(saved.id.clone(), color.to_owned())
-                                .is_ok(),
-                            None => tag_engine.remove_color_tag(saved.id.clone()).is_ok(),
-                        };
-                        persisted.then(|| (saved.id.clone(), color_tag.clone()))
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if action == profile_editor::ProfileEditorAction::Save {
+            let mut applied_tag = None;
+            let mut applied_environment = None;
+            let save_or_test = || {
+                let result = engine::profile_editor_action(&api, action, input);
                 if let Ok(engine::ProfileEditorResult::Saved(saved)) = &result {
-                    let persisted = match environment_token.as_deref() {
+                    let tag_saved = match color_tag.as_deref() {
+                        Some(color) => tag_engine
+                            .set_color_tag(saved.id.clone(), color.to_owned())
+                            .is_ok(),
+                        None => tag_engine.remove_color_tag(saved.id.clone()).is_ok(),
+                    };
+                    applied_tag = tag_saved.then(|| (saved.id.clone(), color_tag));
+                    let label_saved = match environment_token.as_deref() {
                         Some(token) => tag_engine
                             .set_environment_label(saved.id.clone(), token.to_owned())
                             .is_ok(),
@@ -646,19 +635,32 @@ impl profile_editor::ProfileEditorHost for State {
                             .remove_environment_label(saved.id.clone())
                             .is_ok(),
                     };
-                    if persisted {
-                        connections::set_environment_labels(
-                            tag_engine
-                                .all_environment_labels()
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|label| (label.profile_id, label.environment))
-                                .collect(),
-                        );
+                    applied_environment =
+                        label_saved.then(|| (saved.id.clone(), environment_token));
+                }
+                result
+            };
+            let result = match mutation {
+                Some((_, ticket)) => ticket.run_result(save_or_test),
+                None => save_or_test(),
+            };
+            handle.update(move |state, _| {
+                if mutation_generation.as_ref().is_some_and(|(id, mutation)| {
+                    result.is_ok()
+                        && state.profile_mutations.latest_successful(id) != Some(*mutation)
+                }) {
+                    return;
+                }
+                if let Some((id, label)) = applied_environment {
+                    match label {
+                        Some(label) => {
+                            state.environment_labels.insert(id, label);
+                        }
+                        None => {
+                            state.environment_labels.remove(&id);
+                        }
                     }
                 }
-            }
-            handle.update(move |state, _| {
                 if let Some((id, tag)) = applied_tag {
                     match tag {
                         Some(color) => {
@@ -851,12 +853,14 @@ impl query::query_view::QueryConsoleHost for State {
             self.query_model
                 .controller
                 .settle_unstarted_explain("The explain plan could not be started.");
+            self.query_model.message = "Query plan could not be started.".into();
             return;
         };
         let Some(handle) = ACTIVE_HANDLE.with(|h| h.lock().ok().and_then(|h| h.clone())) else {
             self.query_model
                 .controller
                 .settle_unstarted_explain("The explain plan could not be started.");
+            self.query_model.message = "Query plan could not be started.".into();
             return;
         };
         std::thread::spawn(move || {
@@ -933,9 +937,12 @@ impl query::query_view::QueryConsoleHost for State {
             self.query_model.result_rows = self.query_grid.row_count();
         }
         // A continuation refreshes rows in the same result; the user's find
-        // session belongs to that result and must survive the new page.
+        // session belongs to that result and must survive the new page. The
+        // dispatch bumps the host generation, so re-arm the find fence too.
         if !self.query_model.installing_continuation_page {
             close_query_find(self, None);
+        } else if self.query_find_visible {
+            self.query_find_generation = self.query_generation;
         }
         self.query_inspector = None;
         self.query_inspector_filter = TextEdit::default();
@@ -1170,7 +1177,7 @@ const CURRENT_VIEW_SQL_COPY_DETAIL: &str =
 /// user's attention. The footer status set beside it remains the source of truth.
 fn toast_export_succeeded(state: &mut State) {
     state.toasts.push(
-        "Selected rows exported",
+        export_success_status(state, "exported"),
         None,
         browse_refresh_host::monotonic_now(),
     );
@@ -1911,24 +1918,20 @@ fn open_edit_profile(s: &mut State) {
     else {
         return;
     };
-    next_generation(&mut s.profile_editor_session_id);
-    s.profile_editor = Some(profile_editor::ProfileEditorState::from_saved_profile(
-        &profile,
+    populate_profile_editor(s, &profile);
+}
+
+fn populate_profile_editor(state: &mut State, profile: &ConnectionProfileRecord) {
+    next_generation(&mut state.profile_editor_session_id);
+    let mut editor = profile_editor::ProfileEditorState::from_saved_profile(profile);
+    editor.set_color_tag(state.color_tags.get(&profile.id).cloned());
+    editor.set_environment(profile_form::ProfileEnvironment::from_token(
+        state
+            .environment_labels
+            .get(&profile.id)
+            .map(String::as_str),
     ));
-    let tag = match s.engine.as_ref() {
-        Some(engine) => engine.color_tag(profile.id.clone()).ok().flatten(),
-        None => s.color_tags.get(&profile.id).cloned(),
-    };
-    let environment = match s.engine.as_ref() {
-        Some(engine) => engine.environment_label(profile.id.clone()).ok().flatten(),
-        None => connections::environment_label(&profile.id),
-    };
-    if let Some(editor) = s.profile_editor.as_mut() {
-        editor.set_color_tag(tag);
-        editor.set_environment(profile_form::ProfileEnvironment::from_token(
-            environment.as_deref(),
-        ));
-    }
+    state.profile_editor = Some(editor);
 }
 
 fn upsert_profile(profiles: &mut Vec<ConnectionProfileRecord>, saved: ConnectionProfileRecord) {
@@ -2152,6 +2155,10 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64, recent_revisio
                 .read_app_setting(settings::keys::SAVED_SESSION.to_owned())
                 .ok()
                 .flatten();
+            let theme_mode = engine
+                .read_app_setting(settings::keys::THEME_MODE.to_owned())
+                .ok()
+                .flatten();
             let timestamp_mode = engine
                 .read_app_setting(settings::keys::DEFAULT_TIMESTAMP_MODE.to_owned())
                 .ok()
@@ -2169,6 +2176,19 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64, recent_revisio
                         session.clear_missing_profiles(|id| profile_ids.contains(id));
                         Some(session)
                     });
+            let saved_snippets = engine.saved_snippets().unwrap_or_default();
+            let color_tags = engine
+                .all_color_tags()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|tag| (tag.profile_id, tag.color))
+                .collect();
+            let environment_labels = engine
+                .all_environment_labels()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|label| (label.profile_id, label.environment))
+                .collect();
             (
                 engine,
                 profiles,
@@ -2176,6 +2196,10 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64, recent_revisio
                 saved_session,
                 timestamp_mode,
                 recent_tables,
+                theme_mode,
+                saved_snippets,
+                color_tags,
+                environment_labels,
             )
         });
         handle.update(move |state, _| {
@@ -2190,6 +2214,10 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64, recent_revisio
                     saved_session,
                     timestamp_mode,
                     recent_tables,
+                    theme_mode,
+                    saved_snippets,
+                    color_tags,
+                    environment_labels,
                 )) => {
                     if recent_revision == 0
                         && state.recent_table_history_revision == recent_revision
@@ -2203,22 +2231,11 @@ fn start(handle: rune::AppHandle<State>, startup_generation: u64, recent_revisio
                         profiles.len(),
                         if profiles.len() == 1 { "" } else { "s" }
                     );
-                    state.saved_snippets = engine.saved_snippets().unwrap_or_default();
-                    state.color_tags = engine
-                        .all_color_tags()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|tag| (tag.profile_id, tag.color))
-                        .collect();
-                    connections::set_environment_labels(
-                        engine
-                            .all_environment_labels()
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|label| (label.profile_id, label.environment))
-                            .collect(),
-                    );
+                    state.saved_snippets = saved_snippets;
+                    state.color_tags = color_tags;
+                    state.environment_labels = environment_labels;
                     state.engine = Some(engine);
+                    apply_startup_theme(state, theme_mode.as_deref());
                     state.settings.settings.default_timestamp_mode = timestamp_mode;
                     state.profiles = profiles;
                     match quick_connects {
@@ -5276,13 +5293,8 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
         let plan_copy = Button::new("Copy prompt for AI")
             .variant(ButtonVariant::Neutral)
             .control_size(rune_kit::ControlSize::Small)
-            .help("Copy a dense, secret-free prompt with the SQL, table shape and raw plan")
-            .on_press_tx(|state: &mut State, tx: &mut Tx| {
-                let prompt = query_plan_prompt(state);
-                tx.copy(prompt);
-                state.status = "Query plan prompt copied".into();
-                state.error = None;
-            })
+            .help("Copy the redacted SQL and parsed plan evidence for review")
+            .on_press_tx(copy_query_plan_prompt)
             .build(&k)
             .key("query-plan-copy-prompt");
         let plan_present = s.query_model.controller.explain_error().is_some()
@@ -6165,6 +6177,14 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
     content
 }
 
+fn export_rows_label(state: &State) -> &'static str {
+    if state.export_all_rows {
+        "all result rows"
+    } else {
+        "selected rows"
+    }
+}
+
 fn set_selected_export_error(state: &mut State, message: String) {
     if !state.export_open {
         state.error = Some(match state.error.take() {
@@ -6173,6 +6193,15 @@ fn set_selected_export_error(state: &mut State, message: String) {
         });
     }
     state.selected_export_error = Some(message);
+}
+
+fn export_success_status(state: &State, verb: &str) -> String {
+    let rows = if state.export_all_rows {
+        "All result rows"
+    } else {
+        "Selected rows"
+    };
+    format!("{rows} {verb}")
 }
 
 fn copy_selected_export(
@@ -6205,7 +6234,10 @@ fn copy_selected_export(
     let (page, selected) = match snapshot {
         Ok(snapshot) => snapshot,
         Err(error) => {
-            set_selected_export_error(state, format!("Could not export selected rows: {error:?}"));
+            set_selected_export_error(
+                state,
+                format!("Could not export {}: {error:?}", export_rows_label(state)),
+            );
             return;
         }
     };
@@ -6221,12 +6253,12 @@ fn copy_selected_export(
         match grid::GridState::render_export_snapshot(&page, &selected, format, &options) {
             Ok(content) => {
                 tx.copy(content);
-                state.status = "Selected rows copied".into();
+                state.status = export_success_status(state, "copied");
                 state.export_open = false;
             }
             Err(error) => set_selected_export_error(
                 state,
-                format!("Could not export selected rows: {error:?}"),
+                format!("Could not export {}: {error:?}", export_rows_label(state)),
             ),
         }
         return;
@@ -6240,12 +6272,12 @@ fn copy_selected_export(
             match result {
                 Ok(content) => {
                     tx.copy(content);
-                    state.status = "Selected rows copied".into();
+                    state.status = export_success_status(state, "copied");
                     state.export_open = false;
                 }
                 Err(error) => set_selected_export_error(
                     state,
-                    format!("Could not export selected rows: {error:?}"),
+                    format!("Could not export {}: {error:?}", export_rows_label(state)),
                 ),
             }
         });
@@ -6438,7 +6470,10 @@ fn save_selected_export(
     let (page, selected) = match snapshot {
         Ok(snapshot) => snapshot,
         Err(error) => {
-            set_selected_export_error(state, format!("Could not export selected rows: {error:?}"));
+            set_selected_export_error(
+                state,
+                format!("Could not export {}: {error:?}", export_rows_label(state)),
+            );
             return;
         }
     };
@@ -6456,7 +6491,7 @@ fn save_selected_export(
                 Err(error) => {
                     set_selected_export_error(
                         state,
-                        format!("Could not export selected rows: {error:?}"),
+                        format!("Could not export {}: {error:?}", export_rows_label(state)),
                     );
                     return;
                 }
@@ -6469,11 +6504,11 @@ fn save_selected_export(
             grid::TypedExportFormat::Markdown => "md",
         };
         let dialog = FileDialogOptions {
-            title: "Export selected rows".into(),
+            title: format!("Export {}", export_rows_label(state)),
             file_name: Some(format!("{table}.{extension}")),
             ..Default::default()
         }
-        .filter("Selected rows", &[extension]);
+        .filter(export_rows_label(state), &[extension]);
         tx.save_file(dialog, move |state: &mut State, answer, _tx| {
             // Confirmed Save authorizes the captured snapshot independently of
             // subsequent tab navigation. Only tab-local feedback is fenced.
@@ -6483,7 +6518,7 @@ fn save_selected_export(
                     std::fs::write(path, bytes)
                 }) {
                     Ok(()) if current => {
-                        state.status = "Selected rows exported".into();
+                        state.status = export_success_status(state, "exported");
                         state.export_open = false;
                         toast_export_succeeded(state);
                     }
@@ -6514,7 +6549,7 @@ fn save_selected_export(
                 Err(error) => {
                     set_selected_export_error(
                         state,
-                        format!("Could not export selected rows: {error:?}"),
+                        format!("Could not export {}: {error:?}", export_rows_label(state)),
                     );
                     return;
                 }
@@ -6527,11 +6562,11 @@ fn save_selected_export(
                 grid::TypedExportFormat::Markdown => "md",
             };
             let options = FileDialogOptions {
-                title: "Export selected rows".into(),
+                title: format!("Export {}", export_rows_label(state)),
                 file_name: Some(format!("{table}.{extension}")),
                 ..Default::default()
             }
-            .filter("Selected rows", &[extension]);
+            .filter(export_rows_label(state), &[extension]);
             tx.save_file(
                 options,
                 move |state: &mut State, answer, _tx| match answer {
@@ -6550,7 +6585,7 @@ fn save_selected_export(
                                 {
                                     match result {
                                         Ok(()) => {
-                                            state.status = "Selected rows exported".into();
+                                            state.status = export_success_status(state, "exported");
                                             state.export_open = false;
                                             toast_export_succeeded(state);
                                         }
@@ -7334,73 +7369,116 @@ fn flush_on_shutdown() {
     });
 }
 
-const PLAN_PROMPT_ASK: &str = "Explain this MySQL query plan for a senior engineer who knows the basics and wants database internals, not generic advice. Be information-dense and to the point. Walk the plan top-down node by node; map each node to the SQL predicate, index and storage-engine work it implies; explain the access path, join order, filtered fraction, estimate versus actual rows, what cost actually means here, and any temp table, filesort or buffering. Include one easy-to-follow worked example of how a row moves through the plan. Explain first; do not suggest fixes, recommendations or change lists, and do not add conceptual fluff or trivial questions. If a detail genuinely cannot be established from the supplied CREATE TABLE and plan, you may include a short, exact SQL snippet to verify it, such as EXPLAIN ANALYZE, SHOW STATUS LIKE 'Handler_read_key', or buffer-pool counters, but only when that check is necessary to go deeper, never as premature boilerplate.";
-
-/// Bounded, secret-free prompt built only from the visible query context and
-/// the typed plan the engine returned. Raw server text is never invented.
-pub(crate) fn query_plan_prompt(state: &State) -> String {
+/// Compose from the fenced Explain result. The active Browse selection and
+/// outputs of earlier SQL runs are independent of this statement.
+fn query_plan_prompt(state: &State, schema: Option<(String, String, String)>) -> String {
     let controller = &state.query_model.controller;
-    let profile = state.profile.as_deref().unwrap_or("unknown profile");
-    let database = state.database.as_deref().unwrap_or("unknown database");
-    let table = state.table.as_deref().unwrap_or("unknown table");
-    let columns = state
-        .query_grid
-        .column_metadata()
-        .iter()
-        .map(|column| {
-            format!(
-                "{} {} {}{}",
-                column.name,
-                column.data_type,
-                if column.nullable { "NULL" } else { "NOT NULL" },
-                if column.column_key == "PRI" {
-                    " PK"
-                } else {
-                    ""
-                }
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = controller.explain_sql().trim().to_owned();
-    let plan_summary = controller.explain_plan().map_or_else(
+    let plan = controller.explain_plan();
+    let analyze = plan.map_or(controller.explain_analyze(), |plan| plan.analyze);
+    let plan_summary = plan.map_or_else(
         || "unavailable".to_owned(),
         |plan| {
-            format!(
-                "{} nodes, {}truncated",
-                plan.node_count,
-                if plan.truncated { "" } else { "not " }
-            )
+            let mut headline = explain_learning::summarize(plan).headline;
+            if plan.truncated {
+                headline.push_str(" · Engine truncated this plan");
+            }
+            headline
         },
     );
-    let raw = crate::diagnostics::raw_plan_json(controller.explain_plan().unwrap())
-        .unwrap_or_else(|| "raw plan unavailable".to_owned());
-    let create_sql = state
-        .engine
-        .as_ref()
-        .and_then(|engine| {
-            engine
-                .create_table_sql(profile.to_owned(), database.to_owned(), table.to_owned())
-                .ok()
-        })
-        .unwrap_or_else(|| "CREATE TABLE unavailable".to_owned());
-    let create_sql: String = create_sql.chars().take(4096).collect();
-    crate::ai_context::build_prompt(&crate::ai_context::PromptContext {
+    let raw = plan.and_then(crate::diagnostics::raw_plan_json);
+    let mut details = vec![
+        ("engine", format!("{:?}", controller.active_engine())),
+        ("plan summary", plan_summary),
+        (
+            "plan evidence",
+            if raw.is_some() {
+                "Bounded projection of parsed plan operators and metrics"
+            } else {
+                "raw plan unavailable"
+            }
+            .into(),
+        ),
+    ];
+    if let Some(context) = controller.explain_context() {
+        details.push(("database", context.database.clone()));
+    }
+    if let Some(error) = controller.explain_error() {
+        details.push(("explain error", error.to_owned()));
+    }
+    if let Some((database, table, ddl)) = schema {
+        details.push(("schema source", format!("{database}.{table}")));
+        details.push(("create table", ddl));
+    } else {
+        details.push((
+            "schema",
+            "CREATE TABLE and index definitions are unavailable".into(),
+        ));
+    }
+    let sql = controller.explain_sql();
+    crate::ai_context::build_plan_prompt(&crate::ai_context::PromptContext {
         title: "MySQL query plan review",
-        sql: (!sql.is_empty()).then_some(sql.as_str()),
-        mode: Some("EXPLAIN plan lab"),
-        details: vec![
-            ("engine", format!("{:?}", controller.active_engine())),
-            ("profile", profile.to_owned()),
-            ("database", database.to_owned()),
-            ("table", table.to_owned()),
-            ("result columns", columns),
-            ("create table", create_sql),
-            ("plan summary", plan_summary),
-        ],
-        raw: Some(raw.as_str()),
-        ask: PLAN_PROMPT_ASK,
+        sql: (!sql.is_empty()).then_some(sql),
+        mode: Some(if analyze {
+            "EXPLAIN ANALYZE · execution metrics"
+        } else {
+            "EXPLAIN · optimizer estimates"
+        }),
+        details,
+        raw: raw.as_deref(),
+        ask: crate::ai_context::PLAN_REVIEW_ASK,
     })
+}
+
+fn copy_query_plan_prompt(state: &mut State, tx: &mut Tx) {
+    let controller = &state.query_model.controller;
+    let schema_request = controller.explain_plan().and_then(|_| {
+        let context = controller.explain_context()?;
+        let (database, table) = query::query_view::sql_formatter::single_select_source(
+            controller.explain_sql(),
+            &context.database,
+        )?;
+        Some((context.profile_id.clone(), database, table))
+    });
+    let handle = ACTIVE_HANDLE.with(|handle| handle.lock().ok().and_then(|handle| handle.clone()));
+    let (Some((profile, database, table)), Some(engine), Some(handle)) =
+        (schema_request, state.engine.clone(), handle)
+    else {
+        finish_query_plan_copy(state, tx, None);
+        return;
+    };
+    let generation = controller.generation();
+    let tab = tabs_host::active_tab_id(state);
+    state.status = "Reading the query table definition…".into();
+    std::thread::spawn(move || {
+        let schema = engine
+            .create_table_sql(profile, database.clone(), table.clone())
+            .ok()
+            .map(|ddl| (database, table, ddl));
+        handle.update(move |state, tx| {
+            if state.route == Route::Sql
+                && tabs_host::active_tab_id(state) == tab
+                && state.query_model.controller.generation() == generation
+            {
+                finish_query_plan_copy(state, tx, schema);
+            }
+        });
+    });
+}
+
+fn finish_query_plan_copy(
+    state: &mut State,
+    tx: &mut Tx,
+    schema: Option<(String, String, String)>,
+) {
+    tx.copy(query_plan_prompt(state, schema));
+    state.status = "Query plan prompt copied".into();
+    state.error = None;
+}
+
+pub(crate) fn apply_startup_theme(state: &mut State, stored: Option<&str>) {
+    let mode = settings::decode_theme_mode(stored).unwrap_or(settings::ThemeMode::DEFAULT);
+    state.settings.settings.theme_mode = mode;
+    state.settings.theme_input = mode;
 }
 
 fn shell_poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
@@ -11916,6 +11994,22 @@ mod tests {
     }
 
     #[test]
+    fn saved_theme_mode_is_applied_before_the_first_frame() {
+        let mut state = State::default();
+        apply_startup_theme(&mut state, Some("dark"));
+        assert_eq!(
+            state.settings.settings.theme_mode,
+            settings::ThemeMode::Dark
+        );
+        assert_eq!(state.settings.theme_input, settings::ThemeMode::Dark);
+        apply_startup_theme(&mut state, None);
+        assert_eq!(
+            state.settings.settings.theme_mode,
+            settings::ThemeMode::DEFAULT
+        );
+    }
+
+    #[test]
     fn shell_poll_schedules_an_idle_native_wake_for_settings_autosave() {
         let mut state = State::default();
         state.route = Route::Settings;
@@ -15601,7 +15695,7 @@ mod tests {
             "{sql}"
         );
         assert!(
-            sql.contains("LOCATE('O''Reilly\\path', `event`) > 0"),
+            sql.contains("LOCATE('O''Reilly\\\\path', `event`) > 0"),
             "{sql}"
         );
         assert!(
@@ -17548,8 +17642,8 @@ mod database_chooser_runtime_tests {
         assert!(failed
             .elements()
             .iter()
-            .any(|element| { element.key.as_deref() == Some("database-chooser-retry") }));
-        click(&mut failed, "database-chooser-retry");
+            .any(|element| { element.key.as_deref() == Some("database-chooser-reload") }));
+        click(&mut failed, "database-chooser-reload");
         assert_eq!(
             failed.state.database_catalog_error.as_deref(),
             Some("Database catalog unavailable: engine is not ready.")
@@ -18419,7 +18513,7 @@ mod query_results_footer_tests {
     }
 
     #[test]
-    fn query_results_footer_offers_copy_rows_copy_sql_and_export() {
+    fn query_results_footer_offers_copy_rows_export_and_scratchpad() {
         for size in [(900.0, 620.0), (1280.0, 800.0)] {
             let mut state = State::default();
             fixture_sql_scene(&mut state);
@@ -18442,35 +18536,49 @@ mod query_results_footer_tests {
     }
 
     #[test]
-    fn export_results_button_exports_every_result_row() {
-        let mut state = State::default();
-        fixture_sql_scene(&mut state);
+    fn export_results_button_copies_all_rows_even_with_a_selection() {
+        let mut state = four_row_query_scene();
+        let selected = state.query_grid.row_identity_at(1).unwrap().to_owned();
+        state.query_grid.table_state_mut().select(selected);
+        let clipboard = rune::clipboard::memory();
         let mut rt = rune::Runtime::new(state, view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.use_clipboard(&clipboard);
         rt.frame(0.0);
-        let rect = rt
-            .elements()
-            .iter()
-            .find(|e| e.key.as_deref() == Some("query-export-results-open"))
-            .expect("export results button")
-            .rect;
-        let (x, y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
+        let click = |rt: &mut rune::Runtime<State>, key: &str, time| {
+            let [left, top, width, height] = rt
+                .elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .rect;
+            let (x, y) = (left + width / 2.0, top + height / 2.0);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(time);
+        };
+
+        click(&mut rt, "query-export-results-open", 0.1);
         assert!(rt.state.export_open);
         assert!(rt.state.export_all_rows);
-        let title = rt
-            .elements()
-            .iter()
-            .find(|e| e.key.as_deref() == Some("export-title"))
-            .expect("export title")
-            .text
-            .clone();
+        assert!(rt.elements().iter().any(|e| {
+            e.key.as_deref() == Some("export-title")
+                && e.text.as_deref() == Some("Export all 4 rows")
+        }));
+
+        click(&mut rt, "export-copy-csv", 0.2);
+        let csv = clipboard.text().expect("CSV copied");
         assert_eq!(
-            title.as_deref(),
-            Some("Export all 1 row"),
-            "the whole bounded result is exported, not just a selection"
+            csv.lines().collect::<Vec<_>>(),
+            [
+                "email",
+                "a@example.test",
+                "b@example.test",
+                "c@example.test",
+                "d@example.test"
+            ]
         );
+        assert_eq!(rt.state.status, "All result rows copied");
+        assert!(!rt.state.export_open);
     }
 
     #[test]
@@ -19604,29 +19712,75 @@ mod query_tab_isolation_tests {
     }
 
     #[test]
-    fn query_plan_prompt_carries_sql_table_shape_and_raw_plan() {
+    fn query_plan_prompt_uses_explained_statement_and_context() {
         let mut state = State::default();
         fixture_sql_scene(&mut state);
         state.profile = Some("profile-prompt".into());
-        state.database = Some("db_prompt".into());
-        state.table = Some("bh_candidate".into());
-        state.query_model.last_run_sql = "SELECT * FROM bh_candidate".into();
+        state.database = Some("unrelated_browse_db".into());
+        state.table = Some("unrelated_browse_table".into());
+        state.query_model.last_run_sql = "SELECT * FROM unrelated_previous_result".into();
         install_plan(&mut state, "db_prompt", "SELECT * FROM bh_candidate");
-        let prompt = query_plan_prompt(&state);
+        let prompt = query_plan_prompt(&state, None);
         assert!(prompt.contains("MySQL query plan review"));
         assert!(prompt.contains("SELECT * FROM bh_candidate"));
         assert!(prompt.contains("bh_candidate"));
         assert!(prompt.contains("db_prompt"));
-        assert!(prompt.contains("result columns"));
+        assert!(prompt.contains("optimizer estimates"));
+        assert!(prompt.contains("projection of parsed plan"));
+        for unrelated in [
+            "unrelated_browse_db",
+            "unrelated_browse_table",
+            "unrelated_previous_result",
+            "profile-prompt",
+        ] {
+            assert!(!prompt.contains(unrelated), "{prompt}");
+        }
         assert!(prompt.contains("\"root\""));
         assert!(prompt.contains("senior engineer"));
-        assert!(
-            prompt.contains("create table:"),
-            "CREATE TABLE context is included"
-        );
+        assert!(prompt.contains("CREATE TABLE and index definitions are unavailable"));
         assert!(!prompt.contains("Prioritized changes"));
         assert!(!prompt.contains("prioritized"));
         assert!(prompt.len() <= ai_context::MAX_PROMPT_BYTES);
+        let prompt = query_plan_prompt(
+            &state,
+            Some((
+                "db_prompt".into(),
+                "bh_candidate".into(),
+                "CREATE TABLE bh_candidate (id INT PRIMARY KEY)".into(),
+            )),
+        );
+        assert!(prompt.contains("schema source: db_prompt.bh_candidate"));
+        assert!(prompt.contains("CREATE TABLE bh_candidate (id INT PRIMARY KEY)"));
+        assert!(prompt.contains("\"root\""));
+    }
+
+    #[test]
+    fn query_plan_prompt_survives_a_failed_explain_without_a_plan() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        install_plan(&mut state, "db_prompt", "SELECT * FROM bh_candidate");
+        let context = query::QueryContext {
+            profile_id: state.profile.clone().unwrap_or_default(),
+            database: "db_prompt".into(),
+            access_mode: my_dbms_ffi::ProfileAccessMode::ReadOnly,
+        };
+        let request = match state.query_model.controller.prepare_explain(
+            &context,
+            "SELECT * FROM bh_candidate".into(),
+            false,
+        ) {
+            query::PrepareExplain::Dispatch(request) => request,
+            other => panic!("unexpected: {other:?}"),
+        };
+        query::query_view::explain_completed(
+            &mut state,
+            request.generation,
+            Err(my_dbms_ffi::ExplorerError::OperationTimedOut),
+        );
+        assert!(state.query_model.controller.explain_error().is_some());
+        let prompt = query_plan_prompt(&state, None);
+        assert!(prompt.contains("raw plan unavailable"));
+        assert!(prompt.contains("plan summary: unavailable"));
     }
 
     #[test]
@@ -19653,6 +19807,16 @@ mod query_tab_isolation_tests {
             button.rect,
             pane.rect
         );
+        let tree = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("explain-plan-tree"))
+            .expect("plan tree");
+        assert!(
+            tree.rect[1] + tree.rect[3] <= pane.rect[1] + pane.rect[3] + 1.0,
+            "the plan tree must stay inside its bounded pane: {:?} vs {:?}",
+            tree.rect,
+            pane.rect
+        );
     }
 
     #[test]
@@ -19677,6 +19841,22 @@ mod query_tab_isolation_tests {
             status[1] <= pane[1] + 64.0,
             "status must not float in the middle of an empty pane: {status:?} vs {pane:?}"
         );
+    }
+
+    #[test]
+    fn continuation_page_keeps_the_query_find_session_usable() {
+        let mut state = State::default();
+        fixture_sql_scene(&mut state);
+        state.query_find_visible = true;
+        state.query_find_generation = 0;
+        state.query_model.installing_continuation_page = true;
+        install_continuation_result(&mut state, "db_a", "SELECT 1", 42);
+        assert_eq!(
+            state.query_find_generation, state.query_generation,
+            "a continuation must re-arm the find fence for the new generation"
+        );
+        apply_query_find(&mut state, "needle".into());
+        assert_eq!(state.query_grid.find_query(), "needle");
     }
 
     #[test]

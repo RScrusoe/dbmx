@@ -4401,11 +4401,15 @@ impl ExplorerEngine {
         let prefixed =
             build_explain_sql(&sql, analyze).map_err(|()| ExplorerError::InvalidQuery)?;
         let (explorer, _, _) = self.explorer_for_profile(&profile_id)?;
-        let request = QueryRequest {
-            sql: prefixed,
-            row_limit: 1,
-        };
         let page = self.runtime.block_on(async {
+            let sql = if let (true, ProfileExplorer::MySql(explorer)) = (analyze, &explorer) {
+                let version = explorer.server_version().await;
+                explain::build_explain_sql_with_version(&sql, true, version.as_ref())
+                    .map_err(|_| ExplorerError::InvalidQuery)?
+            } else {
+                prefixed
+            };
+            let request = QueryRequest { sql, row_limit: 1 };
             explorer
                 .execute_query(&database, &request)
                 .await

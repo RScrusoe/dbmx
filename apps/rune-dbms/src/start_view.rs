@@ -419,14 +419,7 @@ fn database_chooser(s: &State, k: &rune_kit::Kit, overlays: &mut Vec<El>) {
             col()
                 .gap(8.0)
                 .padding(12.0)
-                .child(text(message).font(k.ty.small).color(k.c.text_muted))
-                .child(
-                    Button::new("Try again")
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(reload_database_catalog)
-                        .build(k)
-                        .key("database-chooser-retry"),
-                ),
+                .child(text(message).font(k.ty.small).color(k.c.danger.fg)),
         );
     } else if names.is_empty() {
         rows = rows.child(

@@ -7,7 +7,7 @@
 
 use super::query_view::{caret_utf16, QueryConsoleHost};
 use super::{explain_target, PrepareExplain, QueryConsoleController, StatementSelection};
-use crate::explain_learning::{node_insight, InsightTone};
+use crate::explain_learning::{evidence_for, node_insight, summarize, InsightTone};
 use my_dbms_ffi::{ExplainPlan, ExplainPlanNode};
 use rune::{col, el, row, text, El, ScrollSpec, TextStyle};
 use rune_kit::{Button, ButtonVariant, Kit};
@@ -192,6 +192,8 @@ fn render_plan<H: QueryConsoleHost>(
     kit: &Kit,
 ) -> El {
     let t = &kit.c;
+    let summary = summarize(plan);
+    let evidence = evidence_for(plan);
     let mut header = row().w_full().center_y().gap(8.0).padding(10.0).child(
         text("Query plan")
             .font(TextStyle::new(13.0, 650.0))
@@ -211,18 +213,63 @@ fn render_plan<H: QueryConsoleHost>(
                 .color(t.text_muted),
         );
     }
-    header = header.child(rune::spacer().grow(1.0)).child(
-        text("cost · rows")
-            .help("cost is the optimizer's relative estimate, not milliseconds; ~rows is its guess; actual is measured only by EXPLAIN ANALYZE")
-            .font(TextStyle::new(10.0, 430.0))
-            .color(t.text_faint),
-    );
+    // The host reserves a compact action strip over the right side of this
+    // pane. Keep the header focused on provenance instead of placing helper
+    // text underneath that Copy prompt button; metric labels below remain
+    // individually discoverable via their help text.
+    header = header.child(rune::spacer().grow(1.0));
+
+    // Establish provenance before the operator tree. This keeps a plausible
+    // estimate from reading like an observed production measurement and gives
+    // the same evidence wording to the inline view and prompt builder.
+    let mut evidence_panel = col()
+        .key("explain-plan-evidence")
+        .w_full()
+        .gap(3.0)
+        .padding(8.0)
+        .radius(6.0)
+        .fill(t.layer_02)
+        .child(
+            text(summary.headline.as_str())
+                .key("explain-plan-summary")
+                .font(TextStyle::new(12.0, 600.0))
+                .color(t.text_base)
+                .wrap_anywhere(),
+        )
+        .child(
+            text(evidence.note())
+                .key("explain-plan-provenance")
+                .help(evidence.note())
+                .font(kit.ty.small)
+                .color(t.text_muted)
+                .wrap_anywhere(),
+        );
+    if let Some(gap) = summary.estimate_vs_actual.as_deref() {
+        evidence_panel = evidence_panel.child(
+            text(gap)
+                .key("explain-plan-estimate-gap")
+                .font(TextStyle::new(11.0, 600.0))
+                .color(t.warning.fg)
+                .wrap_anywhere(),
+        );
+    }
+    if plan.truncated {
+        evidence_panel = evidence_panel.child(
+            text("The engine truncated this bounded plan; conclusions may be incomplete.")
+                .key("explain-plan-truncated")
+                .font(kit.ty.small)
+                .color(t.warning.fg)
+                .wrap_anywhere(),
+        );
+    }
 
     let mut body = col()
         .key("explain-plan-tree")
         .w_full()
+        .h(0.0)
+        .grow(1.0)
         .min_h(0.0)
-        .max_h(240.0)
+        .max_h(140.0)
         .gap(1.0)
         .padding(10.0)
         .scroll(ScrollSpec {
@@ -244,6 +291,7 @@ fn render_plan<H: QueryConsoleHost>(
         .fill(t.layer_01)
         .border(1.0, t.border_muted)
         .child(header)
+        .child(evidence_panel)
         .child(body)
 }
 
@@ -296,45 +344,56 @@ fn append_node<H: QueryConsoleHost>(
         )
     };
 
-    line = line.child(
+    let mut description = col().grow(1.0).min_w(0.0).gap(1.0).child(
         text(&node.operation)
             .font(TextStyle::new(12.0, 600.0))
             .color(t.text_base),
     );
     if let Some(detail) = &node.detail {
-        line = line.child(
+        description = description.child(
             text(detail)
                 .font(TextStyle::new(11.0, 430.0))
-                .color(t.text_muted),
+                .color(t.text_muted)
+                .wrap_anywhere(),
         );
     }
+    line = line.child(description);
     if let Some(cost) = node.estimated_cost {
         line = line.child(
-            text(format!("cost {cost:.2}"))
+            text(format!("cost (estimate) {cost:.2}"))
+                .help("Optimizer cost is a relative planning unit, not elapsed milliseconds")
                 .font(TextStyle::new(10.0, 430.0))
                 .color(t.text_faint),
         );
     }
     if let Some(rows) = node.estimated_rows {
         line = line.child(
-            text(format!("~{rows:.0} rows"))
+            text(format!("rows (estimate) ~{rows:.0}"))
+                .help("Estimated rows are the optimizer's prediction before execution")
                 .font(TextStyle::new(10.0, 430.0))
                 .color(t.text_faint),
         );
     }
-    if let Some(actual) = node.actual_rows {
-        line = line.child(
-            text(format!("{actual} actual"))
-                .font(TextStyle::new(10.0, 500.0))
-                .color(t.text_accent),
-        );
-    }
-    if let Some(ms) = node.actual_time_ms {
-        line = line.child(
-            text(format!("{ms:.3} ms"))
-                .font(TextStyle::new(10.0, 500.0))
-                .color(t.text_accent),
-        );
+    // The connector only populates actual fields for ANALYZE. Keep the guard
+    // here as a second line of defense so malformed or synthetic plans cannot
+    // make a plain EXPLAIN look like it executed the statement.
+    if analyze {
+        if let Some(actual) = node.actual_rows {
+            line = line.child(
+                text(format!("rows (actual) {actual}"))
+                    .help("Measured rows produced by EXPLAIN ANALYZE")
+                    .font(TextStyle::new(10.0, 500.0))
+                    .color(t.text_accent),
+            );
+        }
+        if let Some(ms) = node.actual_time_ms {
+            line = line.child(
+                text(format!("time (actual) {ms:.3} ms"))
+                    .help("Measured elapsed time reported by EXPLAIN ANALYZE")
+                    .font(TextStyle::new(10.0, 500.0))
+                    .color(t.text_accent),
+            );
+        }
     }
     out = out.child(line);
 
@@ -354,6 +413,16 @@ fn append_node<H: QueryConsoleHost>(
                 .pl(indent)
                 .wrap_anywhere(),
         );
+        if let Some(diagnostic) = insight.diagnostic.as_deref() {
+            out = out.child(
+                text(diagnostic)
+                    .key(format!("explain-insight-diagnostic-{}", node.id))
+                    .font(kit.ty.small)
+                    .color(t.text_muted)
+                    .pl(indent)
+                    .wrap_anywhere(),
+            );
+        }
         out = out.child(
             text(format!("Try: {}", insight.next_step))
                 .key(format!("explain-insight-next-{}", node.id))

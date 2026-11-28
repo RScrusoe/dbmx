@@ -1,4 +1,4 @@
--- MyDBMS integration-test fixtures. Idempotent: drops and recreates both
+-- MyDBMS integration-test fixtures. Idempotent: drops and recreates the
 -- fixture databases on every run. Seeded by scripts/test-integration.sh.
 
 SET NAMES utf8mb4;
@@ -307,3 +307,7 @@ CREATE TABLE lonely (
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
 
 INSERT INTO lonely (note) VALUES ('the only table in the extra database'), (NULL);
+
+-- Export races create and drop tables here so catalog fixtures stay static.
+DROP DATABASE IF EXISTS mydbms_export_fixture;
+CREATE DATABASE mydbms_export_fixture CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;

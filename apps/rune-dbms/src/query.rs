@@ -616,6 +616,7 @@ pub(crate) struct QueryControllerSession {
     explain_visible: bool,
     explain_expanded: HashSet<u64>,
     explain_sql: String,
+    explain_context: Option<QueryContext>,
     explain_failed_sql: Option<String>,
     /// Terminal copy for a run that was cancelled by leaving its tab.
     terminal_message: Option<String>,
@@ -656,6 +657,7 @@ pub struct QueryConsoleController {
     /// Exact SQL of the in-flight or last completed Explain. A retry reuses the
     /// statement that actually failed instead of whatever the editor now holds.
     explain_sql: String,
+    explain_context: Option<QueryContext>,
     explain_failed_sql: Option<String>,
     /// Process-lifetime EXPLAIN plan for the most recent Explain action. A rerun,
     /// cancel, or a new Explain clears it; it is never persisted.
@@ -694,6 +696,7 @@ impl QueryConsoleController {
             load_more_settled: false,
             explain_invalidation: None,
             explain_sql: String::new(),
+            explain_context: None,
             explain_failed_sql: None,
             explain_plan: None,
             explain_generation: 0,
@@ -819,6 +822,7 @@ impl QueryConsoleController {
             explain_visible: self.explain_visible,
             explain_expanded: std::mem::take(&mut self.explain_expanded),
             explain_sql: std::mem::take(&mut self.explain_sql),
+            explain_context: self.explain_context.take(),
             explain_failed_sql: self.explain_failed_sql.take(),
             terminal_message: was_running.then(|| TAB_SWITCH_CANCELLED_MESSAGE.to_owned()),
         };
@@ -848,6 +852,7 @@ impl QueryConsoleController {
         self.explain_visible = session.explain_visible;
         self.explain_expanded = session.explain_expanded;
         self.explain_sql = session.explain_sql;
+        self.explain_context = session.explain_context;
         self.explain_failed_sql = session.explain_failed_sql;
         self.explain_running = false;
         self.active_token = None;
@@ -940,6 +945,9 @@ impl QueryConsoleController {
     pub fn explain_sql(&self) -> &str {
         &self.explain_sql
     }
+    pub fn explain_context(&self) -> Option<&QueryContext> {
+        self.explain_context.as_ref()
+    }
     pub fn explain_expanded(&self, id: u64) -> bool {
         self.explain_expanded.contains(&id)
     }
@@ -965,6 +973,7 @@ impl QueryConsoleController {
         self.explain_visible = true;
         self.explain_running = true;
         self.explain_sql = sql.clone();
+        self.explain_context = Some(context.clone());
         self.explain_invalidation = Some(ExplainInvalidation {
             sql: sql.clone(),
             had_result: self.last_loaded_rows > 0 || self.continuation_guard.is_some(),
@@ -1029,6 +1038,7 @@ impl QueryConsoleController {
 
     fn clear_explain(&mut self) {
         self.explain_plan = None;
+        self.explain_context = None;
         self.explain_generation = 0;
         self.explain_token = None;
         self.explain_running = false;

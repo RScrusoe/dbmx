@@ -3,7 +3,7 @@
 use crate::ai_context::{build_prompt, PromptContext};
 use crate::diagnostics::{
     cache_detail, cache_explorer_text, outcomes_detail, CaptureState, Event, Metrics, Model,
-    OPERATION_KIND_LABELS, PlanLabPhase, PlanLabState,
+    PlanLabPhase, PlanLabState, OPERATION_KIND_LABELS,
 };
 use crate::explain_learning::InsightTone;
 use rune::{col, icon, row, spacer, text, El, TextEdit, TextStyle, Tx};
@@ -327,7 +327,7 @@ pub fn view<H: 'static>(
                 .color(k.c.text_muted),
         );
     } else if rows.is_empty() {
-        timeline = timeline.child(text(empty_timeline_message(model)).color(k.c.text_muted));
+        timeline = timeline.child(empty_timeline_view(model, k, &actions));
     }
     let mut event_list = col()
         .w_full()
@@ -339,6 +339,7 @@ pub fn view<H: 'static>(
         let duration_text = model.cached_duration(event);
         let context_text = model.cached_context(event);
         let sql_one_line = model.cached_sql_one_line(event);
+        let triage = event_triage(event, model.filter.slow_threshold_us);
         let mut item = col()
             .w_full()
             .gap(3.0)
@@ -352,6 +353,7 @@ pub fn view<H: 'static>(
             row()
                 .w_full()
                 .gap(8.0)
+                .child(triage_badge(triage, k, format!("diag-event-{id}-triage")))
                 .child(text(&event.operation).font(k.ty.body).color(k.c.text_base))
                 .child(
                     text(duration_text.as_ref())
@@ -431,11 +433,113 @@ pub fn view<H: 'static>(
     root.child(split)
 }
 
+fn empty_timeline_view<H: 'static>(model: &Model, k: &rune_kit::Kit, actions: &Actions<H>) -> El {
+    let (title, icon_tint) = if model.error.is_some() {
+        ("No operations available", k.c.danger.fg)
+    } else if !model.events.is_empty() {
+        ("No matching operations", k.c.text_accent)
+    } else {
+        match model.state {
+            CaptureState::Off => ("Your timeline is ready", k.c.text_accent),
+            CaptureState::Capturing => ("Waiting for the next operation", k.c.text_accent),
+            CaptureState::Paused => ("Capture is paused", k.c.warning.fg),
+        }
+    };
+    let mut card = col()
+        .key("diagnostics-empty-state")
+        .w_full()
+        .gap(8.0)
+        .padding(14.0)
+        .radius(8.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .role("status")
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(icon(&icons::WAVEFORM, 16.0).color(icon_tint))
+                .child(
+                    text(title)
+                        .font(TextStyle::new(14.0, 650.0))
+                        .color(k.c.text_base),
+                ),
+        )
+        .child(
+            text(empty_timeline_message(model))
+                .key("diagnostics-empty-message")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
+        );
+
+    let action = if model.error.is_some() {
+        None
+    } else if !model.events.is_empty() {
+        actions.reset_filters.map(|f| ("Clear filters", f))
+    } else {
+        match model.state {
+            CaptureState::Off => actions.start_after_warning.map(|f| ("Start capture", f)),
+            CaptureState::Paused => actions.resume.map(|f| ("Resume capture", f)),
+            CaptureState::Capturing => None,
+        }
+    };
+    if let Some((label, callback)) = action {
+        card = card.child(
+            Button::new(label)
+                .variant(ButtonVariant::Neutral)
+                .on_press(callback)
+                .build(k)
+                .key("diagnostics-empty-action")
+                .self_start(),
+        );
+    }
+    card
+}
+
+fn event_triage(event: &Event, slow_threshold_us: u64) -> Option<(&'static str, bool)> {
+    if event.outcome.eq_ignore_ascii_case("cancelled")
+        || event.outcome.eq_ignore_ascii_case("canceled")
+    {
+        Some(("Cancelled", false))
+    } else if event.error.is_some() || !event.outcome.eq_ignore_ascii_case("success") {
+        Some(("Error", false))
+    } else if event.duration_us >= slow_threshold_us {
+        Some(("Slow", true))
+    } else {
+        None
+    }
+}
+
+fn triage_badge(triage: Option<(&'static str, bool)>, k: &rune_kit::Kit, key: String) -> El {
+    let Some((label, is_slow)) = triage else {
+        return text("");
+    };
+    let tint = if is_slow {
+        k.c.warning.fg
+    } else if label == "Cancelled" {
+        k.c.warning.fg
+    } else {
+        k.c.danger.fg
+    };
+    text(label)
+        .key(key)
+        .font(k.ty.small)
+        .color(tint)
+        .padding(3.0)
+        .radius(4.0)
+        .fill(k.alpha(tint, 0.14))
+}
+
 /// The full fixed operation-kind set in a stable order, plus the active filter
 /// when it is outside that set so it can always be seen and deselected. Bounded
 /// by the fixed-kind count plus at most one active filter.
 fn operation_filter_names(model: &Model) -> Vec<String> {
-    let mut names: Vec<String> = OPERATION_KIND_LABELS.iter().map(|s| s.to_string()).collect();
+    let mut names: Vec<String> = OPERATION_KIND_LABELS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     if let Some(selected) = model.filter.operation.as_ref() {
         if !names.iter().any(|n| n == selected) {
             names.push(selected.clone());
@@ -635,15 +739,11 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
         .fill(t.layer_01)
         .border(1.0, t.border_muted);
 
-    let mut title = row()
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(
-            text("Query plan lab")
-                .font(TextStyle::new(15.0, 650.0))
-                .color(t.text_base),
-        );
+    let mut title = row().w_full().center_y().gap(8.0).child(
+        text("Query plan lab")
+            .font(TextStyle::new(15.0, 650.0))
+            .color(t.text_base),
+    );
     if let Some(context) = lab.context.as_ref() {
         if !context.database.is_empty() || !context.table.is_empty() {
             title = title.child(
@@ -773,17 +873,28 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
             .scroll(rune::ScrollSpec {
                 stick_bottom: false,
             });
+        body = body
+            .child(
+                text(&result.summary.headline)
+                    .key("plan-lab-summary")
+                    .font(TextStyle::new(13.0, 600.0))
+                    .color(t.text_base)
+                    .wrap_anywhere(),
+            )
+            .child(
+                text(result.summary.evidence.note())
+                    .key("plan-lab-evidence")
+                    .font(k.ty.small)
+                    .color(t.text_muted)
+                    .wrap_anywhere(),
+            );
         body = body.child(
             row()
                 .w_full()
                 .min_w(0.0)
                 .gap(8.0)
                 .items_start()
-                .child(
-                    text("SQL")
-                        .font(k.ty.small)
-                        .color(t.text_faint),
-                )
+                .child(text("SQL").font(k.ty.small).color(t.text_faint))
                 .child(
                     text(&result.sql)
                         .key("plan-lab-sql")
@@ -791,13 +902,6 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
                         .color(t.text_muted)
                         .wrap_anywhere(),
                 ),
-        );
-        body = body.child(
-            text(&result.summary.headline)
-                .key("plan-lab-summary")
-                .font(TextStyle::new(13.0, 600.0))
-                .color(t.text_base)
-                .wrap_anywhere(),
         );
         if let Some(gap) = result.summary.estimate_vs_actual.as_deref() {
             body = body.child(
@@ -821,6 +925,10 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
                 InsightTone::Info => ("info", t.text_accent),
                 InsightTone::Warn => ("warn", t.warning.fg),
                 InsightTone::Bad => ("bad", t.danger.fg),
+            };
+            let guidance = match insight.diagnostic.as_deref() {
+                Some(check) => check.to_owned(),
+                None => format!("Try: {}", insight.next_step),
             };
             body = body.child(
                 col()
@@ -853,7 +961,7 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
                             .wrap_anywhere(),
                     )
                     .child(
-                        text(format!("Try: {}", insight.next_step))
+                        text(guidance)
                             .font(k.ty.small)
                             .color(t.text_accent)
                             .wrap_anywhere(),
@@ -861,11 +969,11 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
             );
         }
         if !result.glossary.is_empty() {
-            let mut glossary = col()
-                .key("plan-lab-glossary")
-                .w_full()
-                .gap(4.0)
-                .child(text("Signals in this plan").font(k.ty.body).color(t.text_base));
+            let mut glossary = col().key("plan-lab-glossary").w_full().gap(4.0).child(
+                text("Signals in this plan")
+                    .font(k.ty.body)
+                    .color(t.text_base),
+            );
             for (term, definition) in &result.glossary {
                 glossary = glossary.child(
                     text(format!("{term}: {definition}"))
@@ -879,9 +987,12 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
         let mut footer = row().gap(8.0).flex_wrap().center_y();
         if result.raw.is_some() {
             let (label, help) = if lab.raw_expanded {
-                ("Hide raw plan", "Collapse the bounded plan data")
+                ("Hide plan JSON", "Collapse the parsed plan data")
             } else {
-                ("View raw plan", "Show the bounded plan data returned by the engine")
+                (
+                    "View plan JSON",
+                    "Show a bounded JSON projection of the parsed plan",
+                )
             };
             let toggle = Button::new(label).variant(ButtonVariant::Ghost).help(help);
             footer = footer.child(if let Some(f) = a.plan_lab_toggle_raw {
@@ -892,7 +1003,7 @@ fn plan_lab_view<H: 'static>(lab: &PlanLabState, k: &rune_kit::Kit, a: &Actions<
         }
         let copy = Button::new("Copy prompt for AI")
             .variant(ButtonVariant::Neutral)
-            .help("Copy a redacted prompt with this SQL and plan");
+            .help("Copy the redacted SQL and parsed plan evidence for review");
         footer = footer.child(if let Some(f) = a.plan_lab_copy_prompt {
             copy.on_press_tx(f).build(k).key("plan-lab-copy-prompt")
         } else {
@@ -964,8 +1075,17 @@ fn detail_view<H: 'static>(m: &Model, e: &Event, k: &rune_kit::Kit, a: Actions<H
                     .center_y()
                     .gap(8.0)
                     .child(text(&e.operation).font(k.ty.small).color(k.c.text_base))
+                    .child(triage_badge(
+                        event_triage(e, m.filter.slow_threshold_us),
+                        k,
+                        "diagnostics-detail-triage".into(),
+                    ))
                     .child(spacer())
-                    .child(text("Scroll for more").font(k.ty.small).color(k.c.text_muted)),
+                    .child(
+                        text("Scroll for more")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    ),
             )
             .child(row().w_full().h(1.0).fill(k.c.border_muted)),
     );
@@ -1057,7 +1177,10 @@ fn detail_view<H: 'static>(m: &Model, e: &Event, k: &rune_kit::Kit, a: Actions<H
     let copy_parameters = Button::new("Copy Parameters").variant(ButtonVariant::Neutral);
     d = d.child(if let Some(f) = a.copy_parameters {
         let id = e.id;
-        copy_parameters.on_press(move |s: &mut H| f(s, id)).build(k).self_start()
+        copy_parameters
+            .on_press(move |s: &mut H| f(s, id))
+            .build(k)
+            .self_start()
     } else {
         copy_parameters.disabled(true).build(k).self_start()
     });
@@ -1268,11 +1391,7 @@ mod tests {
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
-        let keys: Vec<String> = rt
-            .elements()
-            .into_iter()
-            .filter_map(|e| e.key)
-            .collect();
+        let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
         for key in [
             "plan-lab-section",
             "plan-lab-explain",
@@ -1346,12 +1465,7 @@ mod tests {
         lab.cancel();
         assert!(lab.cancel_pending);
 
-        let mut rt = Runtime::new(
-            lab,
-            render_enabled_lab,
-            (900.0, 400.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(lab, render_enabled_lab, (900.0, 400.0), Env::new(true, 1.0));
         rt.frame(0.0);
         let elements = rt.elements();
         let stopping = elements
@@ -1384,7 +1498,10 @@ mod tests {
             !focusable("plan-lab-analyze"),
             "Analyze must stay disabled while the worker is stopping"
         );
-        assert!(!focusable("plan-lab-cancel"), "Cancel was already requested");
+        assert!(
+            !focusable("plan-lab-cancel"),
+            "Cancel was already requested"
+        );
     }
 
     #[test]
@@ -1421,7 +1538,10 @@ mod tests {
     fn narrow_metric_strip_wheel_reveals_final_metric() {
         use rune::{Cx, Env, Runtime};
         fn render(model: &Model, cx: &mut Cx<Model>) -> El {
-            metric_strip(model, &crate::settings_view::appearance::base_kit_for_cx(cx))
+            metric_strip(
+                model,
+                &crate::settings_view::appearance::base_kit_for_cx(cx),
+            )
         }
         let mut rt = Runtime::new(
             Model::default(),
@@ -1457,7 +1577,10 @@ mod tests {
     fn health_and_outcomes_cards_signal_error_status() {
         use rune::{Cx, Env, Runtime};
         fn render(model: &Model, cx: &mut Cx<Model>) -> El {
-            metric_strip(model, &crate::settings_view::appearance::base_kit_for_cx(cx))
+            metric_strip(
+                model,
+                &crate::settings_view::appearance::base_kit_for_cx(cx),
+            )
         }
         let kit = rune_theme_opencode::kit(false);
         let color_of = |rt: &Runtime<Model>, label: &str| {
@@ -1487,7 +1610,10 @@ mod tests {
     fn outcomes_and_cache_cards_show_cancellations_and_cache_bytes() {
         use rune::{Cx, Env, Runtime};
         fn render(model: &Model, cx: &mut Cx<Model>) -> El {
-            metric_strip(model, &crate::settings_view::appearance::base_kit_for_cx(cx))
+            metric_strip(
+                model,
+                &crate::settings_view::appearance::base_kit_for_cx(cx),
+            )
         }
         let mut model = Model::default();
         model.metrics.errors = 2;
@@ -1499,12 +1625,10 @@ mod tests {
         model.metrics.cache_bytes = Some(864);
         let mut rt = Runtime::new(model, render, (1280.0, 100.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        let texts: Vec<String> = rt
-            .elements()
-            .into_iter()
-            .filter_map(|e| e.text)
-            .collect();
-        assert!(texts.iter().any(|t| t == "2 failed · 1 timed out · 3 cancelled"));
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts
+            .iter()
+            .any(|t| t == "2 failed · 1 timed out · 3 cancelled"));
         assert!(texts.iter().any(|t| t == "864 bytes · 6 evictions"));
         assert!(!texts.iter().any(|t| t == "2 failed · 1 timed out"));
     }
@@ -1552,6 +1676,25 @@ mod tests {
             format_event_time(u64::MAX),
             format!("{} ms since epoch", u64::MAX)
         );
+    }
+
+    #[test]
+    fn event_triage_prioritizes_cancelled_error_then_slow() {
+        let mut event = test_event("run query", "SELECT 1");
+        assert_eq!(event_triage(&event, 500_000), None);
+
+        event.duration_us = 500_000;
+        assert_eq!(event_triage(&event, 500_000), Some(("Slow", true)));
+
+        event.outcome = "Cancelled".into();
+        assert_eq!(event_triage(&event, 500_000), Some(("Cancelled", false)));
+
+        event.outcome = "Failure".into();
+        assert_eq!(event_triage(&event, 500_000), Some(("Error", false)));
+
+        event.outcome = "Success".into();
+        event.error = Some("Timeout".into());
+        assert_eq!(event_triage(&event, 500_000), Some(("Error", false)));
     }
 
     fn test_event(operation: &str, sql: &str) -> Event {
@@ -1655,11 +1798,7 @@ mod tests {
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
-        let texts: Vec<String> = rt
-            .elements()
-            .into_iter()
-            .filter_map(|e| e.text)
-            .collect();
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
         assert!(texts.iter().any(|t| t == "EXPLAIN uses stored statistics, which can be stale. ANALYZE runs the SELECT, so it costs real time."));
         assert!(texts.iter().any(|t| t == "It compares the optimizer's guess with the rows the plan actually produced. With LIMIT, a gap can simply mean execution stopped early."));
         assert!(!texts
@@ -1720,7 +1859,11 @@ mod tests {
             "concrete checks",
             "[redacted]",
         ] {
-            assert!(prompt.contains(expected), "missing {expected}: {}", prompt.as_str());
+            assert!(
+                prompt.contains(expected),
+                "missing {expected}: {}",
+                prompt.as_str()
+            );
         }
         assert!(!prompt.contains("supersecret123xyz"));
     }
@@ -1729,7 +1872,10 @@ mod tests {
     fn metric_cards_gloss_p95_cache_misses_and_dropped_events() {
         use rune::{Cx, Env, Runtime};
         fn render(model: &Model, cx: &mut Cx<Model>) -> El {
-            metric_strip(model, &crate::settings_view::appearance::base_kit_for_cx(cx))
+            metric_strip(
+                model,
+                &crate::settings_view::appearance::base_kit_for_cx(cx),
+            )
         }
         let mut rt = Runtime::new(
             Model::default(),
@@ -1738,13 +1884,11 @@ mod tests {
             Env::new(false, 1.0),
         );
         rt.frame(0.0);
-        let help: Vec<String> = rt
-            .elements()
-            .into_iter()
-            .filter_map(|e| e.help)
-            .collect();
-        assert!(help.iter().any(|h| h.contains("half of operations took no longer than this")
-            && h.contains("19 in 20 took no longer than this")));
+        let help: Vec<String> = rt.elements().into_iter().filter_map(|e| e.help).collect();
+        assert!(help.iter().any(
+            |h| h.contains("half of operations took no longer than this")
+                && h.contains("19 in 20 took no longer than this")
+        ));
         assert!(help
             .iter()
             .any(|h| h.contains("a miss means data was fetched from MySQL")));
@@ -1784,9 +1928,15 @@ mod tests {
                 .events
                 .push(test_event(&format!("op-{i:02}"), "SELECT 1"));
         }
-        let fixed: Vec<String> = OPERATION_KIND_LABELS.iter().map(|s| s.to_string()).collect();
+        let fixed: Vec<String> = OPERATION_KIND_LABELS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let names = operation_filter_names(&model);
-        assert_eq!(names, fixed, "stable, bounded order regardless of seen events");
+        assert_eq!(
+            names, fixed,
+            "stable, bounded order regardless of seen events"
+        );
         assert!(!names.iter().any(|n| n.starts_with("op-")));
 
         model.filter.operation = Some("op-14".into());
@@ -1853,6 +2003,25 @@ mod tests {
         let editor = TextEdit::new("");
         let actions = Actions::<Model> {
             start_after_warning: Some(|_: &mut Model| {}),
+            ..Default::default()
+        };
+        view::<Model>(
+            model,
+            &editor,
+            &k,
+            actions,
+            text(""),
+            &PlanLabState::default(),
+        )
+    }
+
+    fn render_full_with_empty_actions(model: &Model, cx: &mut rune::Cx<Model>) -> El {
+        let k = crate::settings_view::appearance::base_kit_for_cx(cx);
+        let editor = TextEdit::new("");
+        let actions = Actions::<Model> {
+            start_after_warning: Some(|model| model.state = CaptureState::Capturing),
+            resume: Some(|model| model.state = CaptureState::Capturing),
+            reset_filters: Some(|model| model.filter.text.clear()),
             ..Default::default()
         };
         view::<Model>(
@@ -1960,6 +2129,74 @@ mod tests {
     }
 
     #[test]
+    fn empty_timeline_card_offers_the_next_relevant_action() {
+        use rune::{Env, Runtime};
+
+        fn press_empty_action(runtime: &mut Runtime<Model>, label: &str) {
+            let action = runtime
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("diagnostics-empty-action"))
+                .expect("empty timeline action");
+            assert_eq!(action.label.as_deref(), Some(label));
+            assert!(action.focusable);
+            let [x, y, width, height] = action.rect;
+            let (x, y) = (x + width / 2.0, y + height / 2.0);
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(1.0 / 60.0);
+        }
+
+        let mut off = Runtime::new(
+            Model::default(),
+            render_full_with_empty_actions,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        off.frame(0.0);
+        let elements = off.elements();
+        assert!(elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("diagnostics-empty-state")));
+        assert!(elements
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Your timeline is ready")));
+        press_empty_action(&mut off, "Start capture");
+        assert_eq!(off.state.state, CaptureState::Capturing);
+
+        let mut paused_model = Model::default();
+        paused_model.state = CaptureState::Paused;
+        let mut paused = Runtime::new(
+            paused_model,
+            render_full_with_empty_actions,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        paused.frame(0.0);
+        press_empty_action(&mut paused, "Resume capture");
+        assert_eq!(paused.state.state, CaptureState::Capturing);
+
+        let mut filtered_model = Model::default();
+        filtered_model
+            .events
+            .push(test_event("run query", "SELECT 1"));
+        filtered_model.filter.text = "never matches".into();
+        let mut filtered = Runtime::new(
+            filtered_model,
+            render_full_with_empty_actions,
+            (900.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        filtered.frame(0.0);
+        assert!(filtered
+            .elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("No matching operations")));
+        press_empty_action(&mut filtered, "Clear filters");
+        assert!(filtered.state.filter.text.is_empty());
+    }
+
+    #[test]
     fn loading_suppresses_both_empty_states() {
         use rune::{Env, Runtime};
         let mut model = Model::default();
@@ -2015,7 +2252,10 @@ mod tests {
     fn metric_copy_uses_singular_and_true_totals() {
         use rune::{Cx, Env, Runtime};
         fn render(model: &Model, cx: &mut Cx<Model>) -> El {
-            metric_strip(model, &crate::settings_view::appearance::base_kit_for_cx(cx))
+            metric_strip(
+                model,
+                &crate::settings_view::appearance::base_kit_for_cx(cx),
+            )
         }
         let mut model = Model::default();
         model.metrics.successes = 1;
@@ -2023,11 +2263,7 @@ mod tests {
         model.events.push(test_event("run query", "SELECT 1"));
         let mut rt = Runtime::new(model, render, (1280.0, 100.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        let texts: Vec<String> = rt
-            .elements()
-            .into_iter()
-            .filter_map(|e| e.text)
-            .collect();
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
         assert!(texts.iter().any(|t| t == "1 success"));
         assert!(!texts.iter().any(|t| t.contains("successes")));
         assert!(texts.iter().any(|t| t == "864 bytes total"));
@@ -2068,17 +2304,51 @@ mod tests {
         model.selected = Some(1);
         let mut rt = Runtime::new(model, render, (900.0, 620.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        let keys: Vec<String> = rt
-            .elements()
-            .into_iter()
-            .filter_map(|e| e.key)
-            .collect();
+        let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
         for key in [
             "diagnostics-detail-header",
             "diagnostics-event-ai-prompt",
             "scroll-bar",
         ] {
             assert!(keys.iter().any(|k| k == key), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn timeline_and_selected_detail_surface_triage_badges() {
+        use rune::{Env, Runtime};
+        let mut model = Model::default();
+        let mut slow = test_event("run query", "SELECT 1");
+        slow.id = 1;
+        slow.duration_us = 500_000;
+        let mut cancelled = test_event("run query", "SELECT 2");
+        cancelled.id = 2;
+        cancelled.outcome = "Cancelled".into();
+        let mut failure = test_event("run query", "SELECT 3");
+        failure.id = 3;
+        failure.outcome = "Failure".into();
+        model.events.extend([slow, cancelled, failure]);
+        model.selected = Some(3);
+
+        let mut rt = Runtime::new(model, render_full, (900.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let elements = rt.elements();
+        for key in [
+            "diag-event-1-triage",
+            "diag-event-2-triage",
+            "diag-event-3-triage",
+            "diagnostics-detail-triage",
+        ] {
+            assert!(
+                elements.iter().any(|e| e.key.as_deref() == Some(key)),
+                "missing triage marker {key}"
+            );
+        }
+        for label in ["Slow", "Cancelled", "Error"] {
+            assert!(
+                elements.iter().any(|e| e.text.as_deref() == Some(label)),
+                "missing triage label {label}"
+            );
         }
     }
 }

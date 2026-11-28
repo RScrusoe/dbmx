@@ -1324,10 +1324,86 @@ fn validate_statement_shape(sql: &str) -> Result<(), ConnectorError> {
 fn validate_read_only_query(sql: &str) -> Result<(), ConnectorError> {
     validate_statement_shape(sql)?;
     let statement = sql.trim().trim_end_matches(';').trim_end();
-    if query_may_write(statement) {
+    if query_may_write(statement) || d1_write_keyword_anywhere(statement) {
         return Err(ConnectorError::InvalidQuery);
     }
     Ok(())
+}
+
+/// D1 runs `SQLite`, where a data-modifying `CTE` can write from inside parentheses.
+/// The shared `MySQL` scan only considers depth-zero statements, so add a strict
+/// token scan here: quoted text and comments are ignored, but any write keyword
+/// anywhere in a `WITH` statement refuses the query.
+fn d1_write_keyword_anywhere(sql: &str) -> bool {
+    const WRITE_WORDS: [&str; 12] = [
+        "insert", "update", "delete", "replace", "create", "drop", "alter", "truncate", "attach",
+        "detach", "vacuum", "reindex",
+    ];
+    let bytes = sql.as_bytes();
+    let mut index = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut line_comment = false;
+    let mut block_comment = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if line_comment {
+            if byte == b'\n' {
+                line_comment = false;
+            }
+            index += 1;
+            continue;
+        }
+        if block_comment {
+            if byte == b'*' && bytes.get(index + 1) == Some(&b'/') {
+                block_comment = false;
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if let Some(mark) = quote {
+            if byte == mark {
+                if bytes.get(index + 1) == Some(&mark) {
+                    index += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'\'' | b'"' | b'`' => quote = Some(byte),
+            b'-' if bytes.get(index + 1) == Some(&b'-') => {
+                line_comment = true;
+                index += 2;
+                continue;
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                block_comment = true;
+                index += 2;
+                continue;
+            }
+            _ if byte.is_ascii_alphabetic() => {
+                let start = index;
+                while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+                    index += 1;
+                }
+                let word = &sql[start..index];
+                if WRITE_WORDS
+                    .iter()
+                    .any(|write| word.eq_ignore_ascii_case(write))
+                {
+                    return true;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    false
 }
 
 /// True when a `;` appears outside quotes and comments, or when a quote is never
@@ -1818,6 +1894,21 @@ mod tests {
         assert!(validate_read_only_query("  select 1;  ").is_ok());
         assert!(validate_read_only_query("WITH c AS (SELECT 1 AS x) SELECT x FROM c").is_ok());
         assert!(validate_read_only_query("SELECT(1)").is_ok());
+    }
+
+    #[test]
+    fn data_modifying_ctes_are_refused_for_d1_read_only_profiles() {
+        assert!(validate_read_only_query(
+            "WITH d AS (DELETE FROM shops RETURNING *) SELECT * FROM d"
+        )
+        .is_err());
+        assert!(validate_read_only_query(
+            "WITH u AS (UPDATE shops SET name='x' RETURNING *) SELECT * FROM u"
+        )
+        .is_err());
+        // Write-looking words inside literals and comments remain harmless.
+        assert!(validate_read_only_query("SELECT 'DELETE FROM shops' AS note").is_ok());
+        assert!(validate_read_only_query("SELECT 1 -- DELETE FROM shops").is_ok());
     }
 
     #[test]

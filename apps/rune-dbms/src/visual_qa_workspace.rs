@@ -598,8 +598,10 @@ fn visual_qa_tree_query_toolbar_has_exactly_its_keyed_controls() {
     assert_eq!(
         controls,
         vec![
+            "query-editor-tools-trigger",
             "query-explain",
             "query-format",
+            "query-goto-line",
             "query-plan-toggle",
             "query-run-all",
             "query-run-current",
@@ -940,9 +942,12 @@ fn visual_qa_workspace_capture() {
                 "database-chooser-error" => {
                     let node = elements
                         .iter()
-                        .find(|e| e.key.as_deref() == Some("database-chooser-retry"))
-                        .expect("database chooser retry");
+                        .find(|e| e.key.as_deref() == Some("database-chooser-reload"))
+                        .expect("single database chooser reload action");
                     assert!(node.rect[2] > 0.0);
+                    assert!(!elements
+                        .iter()
+                        .any(|e| e.key.as_deref() == Some("database-chooser-retry")));
                 }
                 "database-chooser-ready" | "database-chooser-search-results" => {
                     let node = elements

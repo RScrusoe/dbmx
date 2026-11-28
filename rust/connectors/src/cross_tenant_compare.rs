@@ -1504,7 +1504,8 @@ mod live_tests {
             .compare_structure(FIXTURE_DB, EXTRA_DB)
             .await
             .expect("structure metadata is readable");
-        assert!(comparison.tables_left >= 15);
+        // The primary fixture seeds 13 base tables and one view.
+        assert_eq!(comparison.tables_left, 13);
         assert_eq!(comparison.tables_right, 1);
         assert_eq!(comparison.tables_common, 0);
         assert!(!comparison.truncated);

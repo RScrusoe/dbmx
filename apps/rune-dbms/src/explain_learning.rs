@@ -31,7 +31,53 @@ pub struct PlanInsight {
     pub title: String,
     pub meaning: String,
     pub next_step: String,
+    /// A diagnostic-first check to perform before changing schema or query
+    /// shape. Kept separate from `next_step` so existing copy text remains
+    /// stable while the viewer can lead with evidence and conditionals.
+    pub diagnostic: Option<String>,
     pub tone: InsightTone,
+}
+
+/// What kind of evidence a plan contains. Cost and estimated rows always come
+/// from the optimizer; only `EXPLAIN ANALYZE` contributes observed rows/time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanEvidence {
+    /// `EXPLAIN` built a plan without running the statement.
+    OptimizerEstimate,
+    /// `EXPLAIN ANALYZE` ran the statement and attached execution metrics.
+    MeasuredExecution,
+}
+
+impl PlanEvidence {
+    /// Compact copy suitable for a summary line or badge.
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::OptimizerEstimate => "optimizer estimate only",
+            Self::MeasuredExecution => "measured execution",
+        }
+    }
+
+    /// Explicit provenance for a human or an AI reading the bounded plan.
+    pub const fn note(self) -> &'static str {
+        match self {
+            Self::OptimizerEstimate => {
+                "EXPLAIN estimated the plan; the statement was not executed, so actual rows and time are unavailable."
+            }
+            Self::MeasuredExecution => {
+                "EXPLAIN ANALYZE executed the statement: rows and time are measured, while cost and estimated rows remain optimizer estimates."
+            }
+        }
+    }
+}
+
+/// Derive evidence provenance from the typed plan rather than trusting a UI
+/// label. This is intentionally pure so prompt builders and views cannot drift.
+pub fn evidence_for(plan: &ExplainPlan) -> PlanEvidence {
+    if plan.analyze {
+        PlanEvidence::MeasuredExecution
+    } else {
+        PlanEvidence::OptimizerEstimate
+    }
 }
 
 /// Whole-plan counts plus a short estimate-versus-actual note.
@@ -42,6 +88,9 @@ pub struct PlanSummary {
     pub full_scans: usize,
     pub warning_count: usize,
     pub estimate_vs_actual: Option<String>,
+    /// Provenance for every metric in this summary, kept alongside the text so
+    /// downstream prompt builders cannot accidentally call estimates measured.
+    pub evidence: PlanEvidence,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -78,9 +127,32 @@ fn node_text(node: &ExplainPlanNode) -> String {
     let mut text = node.operation.clone();
     text.push(' ');
     if let Some(detail) = &node.detail {
-        text.push_str(detail);
+        // Connector details keep optimizer classification first and attach
+        // predicates/key evidence after a newline. Only the classification
+        // portion is safe for signal detection: a literal such as
+        // `status = 'ALL'` must not become a false full-scan warning.
+        text.push_str(classification_detail(detail));
     }
     text.to_ascii_lowercase()
+}
+
+fn classification_detail(detail: &str) -> &str {
+    let lower = detail.to_ascii_lowercase();
+    [
+        "\n",
+        "attached condition:",
+        "attached_condition:",
+        "index condition:",
+        "index_condition:",
+        "key parts:",
+        "key_parts:",
+        "possible keys:",
+        "possible_keys:",
+    ]
+    .into_iter()
+    .filter_map(|marker| lower.find(marker))
+    .min()
+    .map_or(detail, |end| &detail[..end])
 }
 
 fn has_token(text: &str, token: &str) -> bool {
@@ -89,7 +161,14 @@ fn has_token(text: &str, token: &str) -> bool {
 }
 
 fn full_scan(text: &str) -> bool {
-    text.contains("table scan") || text.contains("full scan") || has_token(text, "all")
+    text.contains("table scan")
+        || text.contains("full scan")
+        || has_delimited_field(text, "all")
+        || text.contains("access_type: all")
+}
+
+fn has_delimited_field(text: &str, expected: &str) -> bool {
+    text.split('·').any(|field| field.trim() == expected)
 }
 
 fn no_key(text: &str) -> bool {
@@ -107,7 +186,11 @@ fn no_key(text: &str) -> bool {
 }
 
 fn index_scan(text: &str) -> bool {
-    text.contains("index scan") || has_token(text, "index")
+    // `Using index` means a covering lookup, not a full index scan. Restrict
+    // the short form to the access-type field emitted by the connector.
+    text.contains("index scan")
+        || has_delimited_field(text, "index")
+        || text.contains("access_type: index")
 }
 
 fn good_lookup(text: &str) -> bool {
@@ -184,7 +267,7 @@ fn zero_actual_note(node: &ExplainPlanNode, analyze: bool) -> Option<String> {
     }
     match (node.estimated_rows, node.actual_rows) {
         (Some(estimated), Some(0)) if estimated >= 100.0 => Some(clamp(format!(
-            "estimate {} vs actual 0",
+            "estimate {} vs actual 0 · actual rows are measured by EXPLAIN ANALYZE",
             compact_number(estimated)
         ))),
         _ => None,
@@ -248,26 +331,33 @@ fn insight_for(signal: Signal, gap: Option<&str>) -> PlanInsight {
         ),
         Signal::NoKey => (
             "No index chosen",
-            "No index was used, so rows are checked one by one".to_owned(),
-            "Index the filtered column; run ANALYZE TABLE if stats are stale.".to_owned(),
+            "No index was chosen for this path, so rows are checked one by one".to_owned(),
+            "Check the filtered/join column's index; run ANALYZE TABLE only if stats are stale, then rerun EXPLAIN."
+                .to_owned(),
             InsightTone::Bad,
         ),
         Signal::HashJoin => (
             "Hash join / join buffer",
-            "The join runs without a usable index on the join key".to_owned(),
-            "Index the inner join key.".to_owned(),
+            "The optimizer chose a join-buffer/hash path for this join key; that may fit the data shape"
+                .to_owned(),
+            "Check indexes and row counts for both join key columns; change only if costly, then rerun EXPLAIN."
+                .to_owned(),
             InsightTone::Warn,
         ),
         Signal::Temporary => (
             "Temporary table",
-            "A temporary result set is built for GROUP BY, ORDER BY or DISTINCT".to_owned(),
-            "Add a composite index matching the grouping and ordering columns.".to_owned(),
+            "A temporary result set is built for GROUP BY, ORDER BY or DISTINCT; this can be expected"
+                .to_owned(),
+            "Check a composite index for equality, then GROUP BY/ORDER BY columns if costly; rerun EXPLAIN."
+                .to_owned(),
             InsightTone::Warn,
         ),
         Signal::Filesort => (
             "Filesort",
-            "An extra sort pass is needed after the rows are read".to_owned(),
-            "Align ORDER BY with an index, or add a composite index.".to_owned(),
+            "An extra sort pass is needed after rows are read; whether it matters depends on row volume"
+                .to_owned(),
+            "Check a composite index for the WHERE prefix and ORDER BY columns if costly; rerun EXPLAIN."
+                .to_owned(),
             InsightTone::Warn,
         ),
         Signal::LowFiltered => (
@@ -278,7 +368,7 @@ fn insight_for(signal: Signal, gap: Option<&str>) -> PlanInsight {
                     format!("About {value}% of scanned rows are expected to pass this condition")
                 },
             ),
-            "If this table is also fully scanned, index the filtered column; otherwise no action."
+            "If fully scanned, index the filtered column; otherwise no action. Rerun EXPLAIN ANALYZE to verify rows."
                 .to_owned(),
             InsightTone::Info,
         ),
@@ -288,13 +378,14 @@ fn insight_for(signal: Signal, gap: Option<&str>) -> PlanInsight {
                 "MySQL's estimate differs sharply from the measured rows".to_owned(),
                 |off| format!("MySQL's estimate was {} off", off),
             ),
-            "ANALYZE TABLE / check skew.".to_owned(),
+            "Run ANALYZE TABLE when permitted, then rerun EXPLAIN ANALYZE; check data skew.".to_owned(),
             InsightTone::Warn,
         ),
         Signal::IndexScan => (
             "Full index scan",
-            "The whole index is scanned instead of only the matching rows".to_owned(),
-            "Narrow the range with a more selective index or condition.".to_owned(),
+            "The optimizer chose to walk the whole index instead of a matching range".to_owned(),
+            "Check for a more selective index or narrower predicate only if costly; rerun EXPLAIN."
+                .to_owned(),
             InsightTone::Warn,
         ),
         Signal::GoodLookup => (
@@ -304,10 +395,34 @@ fn insight_for(signal: Signal, gap: Option<&str>) -> PlanInsight {
             InsightTone::Good,
         ),
     };
+    let diagnostic = match signal {
+        Signal::FullScan => Some(
+            "Check table size and predicate selectivity first; add an index only if this path is costly, then rerun EXPLAIN."
+                .to_owned(),
+        ),
+        Signal::NoKey => Some(
+            "Confirm the filtered or join column and its cardinality before changing indexes; refresh stats only when stale."
+                .to_owned(),
+        ),
+        Signal::HashJoin => Some(
+            "Check row counts and both join-key indexes before changing strategy; a hash path can fit the data shape."
+                .to_owned(),
+        ),
+        Signal::LowFiltered => Some(
+            "Compare the rows scanned with the rows expected to pass. A selective filter can still follow an efficient lookup."
+                .to_owned(),
+        ),
+        Signal::EstimateGap => Some(
+            "Check whether LIMIT stopped the operator early and whether skew or stale statistics could explain the gap."
+                .to_owned(),
+        ),
+        _ => None,
+    };
     PlanInsight {
         title: clamp(title.to_owned()),
         meaning: clamp(meaning),
         next_step: clamp(next_step),
+        diagnostic: diagnostic.map(clamp),
         tone,
     }
 }
@@ -395,8 +510,8 @@ fn estimate_summary(node: &ExplainPlanNode, gap: &str) -> String {
         .map(|rows| rows.to_string())
         .unwrap_or_else(|| "?".to_owned());
     clamp(format!(
-        "estimate {} vs actual {} ({} off)",
-        estimated, actual, gap
+        "estimate {} vs actual {} ({} off) · actual rows are measured by EXPLAIN ANALYZE",
+        estimated, actual, gap,
     ))
 }
 
@@ -427,6 +542,7 @@ pub fn summarize(plan: &ExplainPlan) -> PlanSummary {
     });
 
     let table_count = tables.len();
+    let evidence = evidence_for(plan);
     let headline = format!(
         "{} table{} · {} full scan{} · {} warning{}",
         table_count,
@@ -436,6 +552,7 @@ pub fn summarize(plan: &ExplainPlan) -> PlanSummary {
         warnings,
         if warnings == 1 { "" } else { "s" },
     );
+    let headline = format!("{headline} · {}", evidence.short_label());
 
     PlanSummary {
         headline: clamp(headline),
@@ -443,6 +560,7 @@ pub fn summarize(plan: &ExplainPlan) -> PlanSummary {
         full_scans,
         warning_count: warnings,
         estimate_vs_actual: estimate,
+        evidence,
     }
 }
 
@@ -450,7 +568,7 @@ fn glossary_entry(signal: Signal) -> (String, String) {
     let entry = match signal {
         Signal::FullScan => (
             "Full scan",
-            "MySQL reads every row of the table because no usable index was chosen.",
+            "The optimizer chose to read every row; that can be reasonable for a small or broad result.",
         ),
         Signal::NoKey => (
             "No key",
@@ -458,7 +576,7 @@ fn glossary_entry(signal: Signal) -> (String, String) {
         ),
         Signal::HashJoin => (
             "Hash join / join buffer",
-            "Rows are joined in memory because the join key has no usable index.",
+            "The optimizer chose an in-memory join path; whether it matters depends on row counts and memory.",
         ),
         Signal::Temporary => (
             "Temporary table",
@@ -602,6 +720,22 @@ mod tests {
             node_insight(&node("TABLE", Some("orders · ref · key: none")), false).unwrap();
         assert_eq!(insight.title, "No index chosen");
         assert_eq!(insight.tone, InsightTone::Bad);
+    }
+
+    #[test]
+    fn predicate_and_key_evidence_do_not_become_plan_signals() {
+        // The connector separates classification metadata from attached
+        // predicates/key evidence. Words such as ALL, filesort, and index in
+        // identifiers or SQL literals must not override the ref lookup.
+        for detail in [
+            "orders · ref · idx_orders\nKey parts: index · Possible keys: filesort\nAttached condition: status = 'ALL' AND note = 'filesort'",
+            "orders · ref · idx_orders · attached condition: note = 'no index'",
+        ] {
+            let insight = node_insight(&node("TABLE", Some(detail)), false)
+                .unwrap_or_else(|| panic!("no insight for {detail}"));
+            assert_eq!(insight.title, "Index lookup", "detail: {detail}");
+            assert_eq!(insight.tone, InsightTone::Good, "detail: {detail}");
+        }
     }
 
     #[test]
@@ -784,6 +918,8 @@ mod tests {
         assert_eq!(summary.full_scans, 0);
         assert_eq!(summary.warning_count, 0);
         assert!(summary.estimate_vs_actual.is_none());
+        assert_eq!(summary.evidence, PlanEvidence::OptimizerEstimate);
+        assert!(summary.evidence.note().contains("not executed"));
         assert!(summary.headline.contains("0 tables"));
         assert!(glossary(&plan).is_empty());
         assert!(plan.root.is_none());
@@ -829,8 +965,33 @@ mod tests {
             analyze: true,
         };
         let summary = summarize(&plan);
+        assert_eq!(summary.evidence, PlanEvidence::MeasuredExecution);
+        assert!(summary.headline.contains("measured execution"));
         let note = summary.estimate_vs_actual.unwrap();
         assert!(note.contains("estimate 10 vs actual 200"));
+        assert!(note.contains("measured by EXPLAIN ANALYZE"));
+    }
+
+    #[test]
+    fn evidence_provenance_never_calls_plain_explain_rows_measured() {
+        let plan = ExplainPlan {
+            root: Some(with_rows(
+                node("TABLE", Some("orders · ref · idx_orders")),
+                Some(10.0),
+                Some(12),
+            )),
+            node_count: 1,
+            truncated: false,
+            analyze: false,
+        };
+        let summary = summarize(&plan);
+        assert_eq!(evidence_for(&plan), PlanEvidence::OptimizerEstimate);
+        assert_eq!(summary.evidence.short_label(), "optimizer estimate only");
+        assert!(summary
+            .evidence
+            .note()
+            .contains("actual rows and time are unavailable"));
+        assert!(!summary.headline.contains("measured execution"));
     }
 
     #[test]

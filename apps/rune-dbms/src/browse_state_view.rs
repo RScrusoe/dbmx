@@ -59,7 +59,7 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
             .key("browse-page-state-title"),
     );
 
-    if !loading && !failed && !s.status.trim().is_empty() {
+    if !loading && !failed && !s.status.trim().is_empty() && detail != s.status {
         body = body.child(
             text(s.status.clone())
                 .font(k.ty.small)
@@ -374,6 +374,31 @@ mod tests {
             direction: my_dbms_ffi::TableSortDirection::Descending,
         });
         Host { state }
+    }
+
+    #[test]
+    fn empty_state_does_not_repeat_the_status_line() {
+        let mut state = State::default();
+        state.table = Some("events".into());
+        state.status = "Not connected · choose a connection to continue".into();
+        let mut runtime = Runtime::new(
+            Host { state },
+            runtime_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let copies = runtime
+            .elements()
+            .iter()
+            .filter(|element| {
+                element.text.as_deref() == Some("Not connected · choose a connection to continue")
+            })
+            .count();
+        assert_eq!(
+            copies, 1,
+            "status must appear once, not as subtitle and detail"
+        );
     }
 
     #[test]

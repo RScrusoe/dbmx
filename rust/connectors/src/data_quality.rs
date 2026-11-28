@@ -695,6 +695,21 @@ mod tests {
     }
 
     #[test]
+    fn backslash_filter_values_cannot_escape_the_generated_literal() {
+        let filters = vec![TableFilter {
+            column: "name".into(),
+            operator: FilterOperator::Equal,
+            value: Some("x\\".into()),
+            second_value: None,
+        }];
+        let cols = columns();
+        let context = input("email", &filters, &cols);
+        let sql = sample_select_sql(&context).unwrap();
+        assert!(sql.contains(r"'x\\'"), "backslash must be escaped: {sql}");
+        assert!(query_is_read_only(&sql));
+    }
+
+    #[test]
     fn invalid_context_is_rejected_before_sql() {
         let filters: Vec<TableFilter> = Vec::new();
         let cols = columns();

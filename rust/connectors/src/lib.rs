@@ -3813,6 +3813,11 @@ pub fn ddl_touched_tables(sql: &str) -> Option<Vec<String>> {
 /// truncated rather than rendering an unbounded tree.
 pub const MAX_EXPLAIN_NODES: usize = 256;
 
+/// Keep optimizer-provided labels and predicates bounded before they reach the
+/// UI. The complete EXPLAIN cell is bounded separately, but one JSON property
+/// can otherwise dominate a node's rendered detail.
+const MAX_EXPLAIN_DETAIL_CHARS: usize = 1_024;
+
 /// One node of an EXPLAIN plan. `estimated_*` come from the optimizer;
 /// `actual_*` are present only for `EXPLAIN ANALYZE`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -3981,6 +3986,7 @@ fn describe_explain_node(
 ) -> (String, Option<String>) {
     let operation = explain_operation_label(key_hint);
     let mut qualifiers = Vec::new();
+    let mut evidence = Vec::new();
     for key in ["table_name", "access_type", "key", "id", "select_id"] {
         if let Some(value) = object.get(key) {
             if key == "key"
@@ -4002,6 +4008,12 @@ fn describe_explain_node(
             }
         }
     }
+    if let Some(key_parts) = explain_string_list(object.get("used_key_parts")) {
+        evidence.push(format!("Key parts: {key_parts}"));
+    }
+    if let Some(possible_keys) = explain_string_list(object.get("possible_keys")) {
+        evidence.push(format!("Possible keys: {possible_keys}"));
+    }
     if explain_flag(object.get("using_filesort")) {
         qualifiers.push("Using filesort".to_owned());
     }
@@ -4014,10 +4026,39 @@ fn describe_explain_node(
             qualifiers.push(format!("Using join buffer ({join_buffer})"));
         }
     }
+    if explain_flag(object.get("using_index")) {
+        evidence.push("Using index (covering access)".to_owned());
+    }
+    if explain_flag(object.get("using_index_condition")) {
+        evidence.push("Using index condition pushdown".to_owned());
+    }
+    if let Some(rows) = object
+        .get("rows_examined_per_scan")
+        .and_then(explain_number)
+    {
+        evidence.push(format!("Estimated rows examined per scan: {rows}"));
+    }
+    if let Some(condition) = object.get("attached_condition").and_then(explain_text) {
+        let condition = condition.trim();
+        if !condition.is_empty() {
+            evidence.push(format!("Attached condition: {condition}"));
+        }
+    }
+    if let Some(condition) = object.get("index_condition").and_then(explain_text) {
+        let condition = condition.trim();
+        if !condition.is_empty() {
+            evidence.push(format!("Index condition: {condition}"));
+        }
+    }
     if let Some(filtered) = object.get("filtered").and_then(explain_number) {
         qualifiers.push(format!("filtered: {filtered}%"));
     }
-    let detail = (!qualifiers.is_empty()).then(|| qualifiers.join(" · "));
+    let mut combined = qualifiers.join(" · ");
+    if !evidence.is_empty() {
+        combined.push('\n');
+        combined.push_str(&evidence.join(" · "));
+    }
+    let detail = (!combined.is_empty()).then(|| bounded_explain_detail(&combined));
     (operation, detail)
 }
 
@@ -4041,6 +4082,21 @@ fn explain_text(value: &serde_json::Value) -> Option<String> {
         serde_json::Value::Number(number) => Some(number.to_string()),
         _ => None,
     }
+}
+
+fn explain_string_list(value: Option<&serde_json::Value>) -> Option<String> {
+    let values = value?.as_array()?;
+    let items = values
+        .iter()
+        .filter_map(explain_text)
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>();
+    (!items.is_empty()).then(|| items.join(", "))
+}
+
+fn bounded_explain_detail(value: &str) -> String {
+    value.chars().take(MAX_EXPLAIN_DETAIL_CHARS).collect()
 }
 
 fn explain_number(value: &serde_json::Value) -> Option<f64> {
@@ -5478,7 +5534,11 @@ pub fn render_page_sql(
 /// `NO_BACKSLASH_ESCAPES`: backslashes stay literal, so a value containing `\`
 /// or a real newline is not silently reinterpreted when server mode changes.
 fn mysql_string_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+    // Escape backslashes as well as quotes: under MySQL's default SQL mode a
+    // trailing backslash would otherwise escape the closing quote and let a
+    // filter value change the predicate that is actually executed.
+    let escaped = value.replace('\\', "\\\\").replace('\'', "''");
+    format!("'{escaped}'")
 }
 
 fn inline_query_parameters(sql: &str, literals: &[String]) -> String {
@@ -7585,7 +7645,7 @@ mod tests {
 
         assert_eq!(
             render_page_sql("tenant`archive", "order`items", &columns, &request).unwrap(),
-            "SELECT `id`, `display?``name` FROM `tenant``archive`.`order``items` WHERE LOCATE('O''Reilly\\path\n', `display?``name`) > 0 AND `id` > '7' ORDER BY `order``items`.`display?``name` ASC LIMIT 25 OFFSET 50"
+            "SELECT `id`, `display?``name` FROM `tenant``archive`.`order``items` WHERE LOCATE('O''Reilly\\\\path\n', `display?``name`) > 0 AND `id` > '7' ORDER BY `order``items`.`display?``name` ASC LIMIT 25 OFFSET 50"
         );
     }
 
@@ -10712,6 +10772,105 @@ mod tests {
     }
 
     #[test]
+    fn parse_explain_plan_surfaces_conditions_and_key_parts() {
+        let json = r#"{
+            "query_block": {
+                "table": {
+                    "table_name": "orders",
+                    "access_type": "range",
+                    "possible_keys": ["idx_customer", "idx_created"],
+                    "key": "idx_customer",
+                    "used_key_parts": ["customer_id", "created_at"],
+                    "using_index": true,
+                    "using_index_condition": true,
+                    "attached_condition": "(`orders`.`customer_id` = 7)",
+                    "index_condition": "(`orders`.`created_at` >= '2026-01-01')"
+                }
+            }
+        }"#;
+        let plan = super::parse_explain_plan(json, false).expect("valid JSON plan");
+        let table = &plan.root.expect("root").children[0].children[0];
+        let detail = table.detail.as_deref().expect("table has detail");
+        let (classification, evidence) = detail.split_once('\n').expect("detail separator");
+        assert!(classification.contains("orders · range · idx_customer"));
+        assert!(!classification.contains("Attached condition"));
+        assert!(evidence.contains("Attached condition"));
+        for qualifier in [
+            "Possible keys: idx_customer, idx_created",
+            "Key parts: customer_id, created_at",
+            "Using index",
+            "Using index condition",
+            "Attached condition: (`orders`.`customer_id` = 7)",
+            "Index condition: (`orders`.`created_at` >= '2026-01-01')",
+        ] {
+            assert!(
+                detail.contains(qualifier),
+                "missing {qualifier:?}: {detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_explain_plan_keeps_examined_and_output_estimates_distinct() {
+        let fallback = r#"{
+            "query_block": {
+                "table": {
+                    "table_name": "orders",
+                    "rows_examined_per_scan": 42
+                }
+            }
+        }"#;
+        let plan = super::parse_explain_plan(fallback, false).expect("valid JSON plan");
+        let table = &plan.root.expect("root").children[0].children[0];
+        assert_eq!(table.estimated_rows, None);
+        assert!(table
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Estimated rows examined per scan: 42"));
+
+        // Preserve the existing meaning and precedence when both estimates
+        // are present: rows produced by the join remains the displayed value.
+        let preferred = r#"{
+            "query_block": {
+                "table": {
+                    "table_name": "orders",
+                    "rows_produced_per_join": 7,
+                    "rows_examined_per_scan": 42
+                }
+            }
+        }"#;
+        let plan = super::parse_explain_plan(preferred, false).expect("valid JSON plan");
+        let table = &plan.root.expect("root").children[0].children[0];
+        assert_eq!(table.estimated_rows, Some(7.0));
+        assert!(table
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Estimated rows examined per scan: 42"));
+    }
+
+    #[test]
+    fn parse_explain_plan_bounds_optimizer_detail() {
+        let condition = "x = 1 AND ".repeat(super::MAX_EXPLAIN_DETAIL_CHARS);
+        let json = serde_json::json!({
+            "query_block": {
+                "table": {
+                    "table_name": "orders",
+                    "attached_condition": condition
+                }
+            }
+        })
+        .to_string();
+        let plan = super::parse_explain_plan(&json, false).expect("valid JSON plan");
+        let table = &plan.root.expect("root").children[0].children[0];
+        assert!(table
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.chars().count() <= super::MAX_EXPLAIN_DETAIL_CHARS));
+    }
+
+    #[test]
     fn parse_explain_plan_marks_null_key_as_none_when_access_type_is_present() {
         let json = r#"{
             "query_block": {
@@ -11059,7 +11218,8 @@ mod tests {
         // Quote doubling is valid in every SQL mode; backslashes and real
         // newlines stay literal so `NO_BACKSLASH_ESCAPES` cannot change meaning.
         assert_eq!(super::mysql_string_literal("O'Reilly"), "'O''Reilly'");
-        assert_eq!(super::mysql_string_literal("a\\b\nc"), "'a\\b\nc'");
+        assert_eq!(super::mysql_string_literal("a\\b\nc"), "'a\\\\b\nc'");
+        assert_eq!(super::mysql_string_literal("x\\"), "'x\\\\'");
         assert_eq!(super::mysql_string_literal("plain"), "'plain'");
     }
 
@@ -12447,9 +12607,8 @@ mod tests {
         assert_explicit_overwrite_writes(&fixture).await;
     }
 
-    async fn snapshot_fixture_table(explorer: &MySqlExplorer, table: &str) -> String {
-        let database =
-            std::env::var("MYSQL_TEST_DATABASE").expect("MYSQL_TEST_DATABASE must be set");
+    async fn snapshot_fixture_table(explorer: &MySqlExplorer, table: &str) -> &'static str {
+        let database = "mydbms_export_fixture";
         let mut connection = explorer
             .pool_for_test()
             .acquire()
@@ -12529,7 +12688,7 @@ mod tests {
             let page = explorer
                 .fetch_export_page_in_snapshot(
                     &mut session,
-                    &database,
+                    database,
                     &table,
                     &columns,
                     &[],

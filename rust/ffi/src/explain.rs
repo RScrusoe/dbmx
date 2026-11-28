@@ -27,8 +27,8 @@ pub fn build_explain_sql(sql: &str, analyze: bool) -> Result<String, ()> {
     if analyze && !my_dbms_connectors::query_is_read_only(sql) {
         return Err(());
     }
-    // MySQL rejects FORMAT=JSON/TRADITIONAL on EXPLAIN ANALYZE; TREE format is
-    // always used and returns one Text cell (not JSON). Plain EXPLAIN stays JSON.
+    // Bare ANALYZE keeps compatibility with 8.0.18–20. The version-aware
+    // builder explicitly requests TREE where the syntax is supported.
     Ok(if analyze {
         format!("EXPLAIN ANALYZE {sql}")
     } else {
@@ -63,8 +63,8 @@ impl ExplainSqlVersionError {
 /// Additive, version-aware form of [`build_explain_sql`]. Callers that know the
 /// server version (via `MySqlExplorer::server_version()`) can refuse ANALYZE
 /// on servers older than 8.0.18 with a clear message instead of surfacing a
-/// server syntax error. An unknown version keeps the original behavior, so
-/// existing callers and tests are unaffected.
+/// server syntax error. Modern servers accept an explicit TREE format, which
+/// works even when the server's default `explain_format` is JSON.
 ///
 /// # Errors
 /// Returns `Err` when ANALYZE is requested for a non-read statement or on a
@@ -81,6 +81,14 @@ pub fn build_explain_sql_with_version(
         }
         if version.is_some_and(|version| !version.supports_explain_analyze()) {
             return Err(ExplainSqlVersionError::AnalyzeUnsupported);
+        }
+        let explicit_tree = ServerVersion {
+            major: 8,
+            minor: 0,
+            patch: 21,
+        };
+        if version.is_some_and(|version| *version >= explicit_tree) {
+            return Ok(format!("EXPLAIN ANALYZE FORMAT=TREE {sql}"));
         }
     }
     build_explain_sql(sql, analyze).map_err(|()| ExplainSqlVersionError::NonReadStatement)
@@ -236,6 +244,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn modern_analyze_requests_tree_even_when_server_default_can_be_json() {
+        for version in [version(8, 0, 21), version(8, 4, 0), version(9, 0, 0)] {
+            let sql = build_explain_sql_with_version("SELECT * FROM t", true, Some(&version))
+                .expect("supports explicit TREE");
+            assert_eq!(sql, "EXPLAIN ANALYZE FORMAT=TREE SELECT * FROM t");
+            assert!(my_dbms_connectors::query_is_read_only(&sql));
+        }
+        assert_eq!(
+            build_explain_sql_with_version("SELECT * FROM t", true, Some(&version(8, 0, 20)))
+                .expect("supports bare ANALYZE"),
+            "EXPLAIN ANALYZE SELECT * FROM t"
+        );
+    }
+
     fn page_with_cell(cell: TableCellValue) -> TablePage {
         TablePage {
             columns: Vec::new(),
@@ -281,7 +304,7 @@ mod tests {
         let root = plan.root.unwrap();
         assert_eq!(root.operation, "Filter: (t3.i > 8)");
         assert_eq!(root.actual_rows, Some(6));
-        assert!((root.actual_time_ms.unwrap() - 21.0).abs() < 0.000_001);
+        assert!((root.actual_time_ms.unwrap() - 0.021).abs() < 0.000_001);
         assert_eq!(root.children[0].operation, "Table scan on t3");
         assert_eq!(root.children[0].actual_rows, Some(15));
     }

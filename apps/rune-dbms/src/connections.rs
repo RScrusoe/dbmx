@@ -4,8 +4,7 @@
 //! render current typed state; opening a destination is dispatched by the host.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, OnceLock};
+use std::collections::BTreeMap;
 
 use my_dbms_ffi::{ConnectionProfileRecord, ProfileAccessMode, RecentQuickConnectRecord};
 use rune::{col, el, icon, row, spacer, text, Color, Cursor, El, Key, ScrollSpec, TextStyle};
@@ -124,33 +123,6 @@ pub(crate) fn fixture_state() -> State {
 
 fn color(hex: &str) -> Color {
     rune::color::hex(hex).expect("valid fixed palette color")
-}
-
-/// Process-lifetime display mirror of the durable, Rune-only environment
-/// labels. The host loads it from `ExplorerEngine::all_environment_labels` at
-/// startup and after any profile/label change; it is never a durable cache and
-/// never influences access policy. Absent entries render no badge.
-static ENVIRONMENT_LABELS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-
-fn environment_label_store() -> &'static Mutex<HashMap<String, String>> {
-    ENVIRONMENT_LABELS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Replace the display-only profile-id → environment-token map.
-#[allow(dead_code)] // wiring API: main.rs loads labels from the engine at startup
-pub fn set_environment_labels(labels: HashMap<String, String>) {
-    if let Ok(mut store) = environment_label_store().lock() {
-        *store = labels;
-    }
-}
-
-/// Look up a profile's environment token for badge rendering.
-pub fn environment_label(profile_id: &str) -> Option<String> {
-    environment_label_store()
-        .lock()
-        .ok()?
-        .get(profile_id)
-        .cloned()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -395,15 +367,18 @@ pub fn sidebar(state: &State, kit: &Kit) -> El {
                             .grow(1.0)
                             .min_w(0.0),
                     );
-                if let Some(token) = environment_label(&id) {
-                    if let Some((badge, hex)) = crate::profile_editor::environment_badge(&token) {
-                        profile_row = profile_row.child(
-                            text(badge)
-                                .font(kit.ty.text_xsmall_medium)
-                                .color(color(hex))
-                                .ml(4.0),
-                        );
-                    }
+                if let Some((badge, hex)) = state
+                    .environment_labels
+                    .get(&id)
+                    .and_then(|token| crate::profile_editor::environment_badge(token))
+                {
+                    profile_row = profile_row.child(
+                        text(badge)
+                            .key(format!("profile-environment-{id}"))
+                            .font(kit.ty.text_xsmall_medium)
+                            .color(color(hex))
+                            .ml(4.0),
+                    );
                 }
                 if selected && state.loading {
                     profile_row =
@@ -1081,43 +1056,6 @@ mod tests {
             profile_list_presentation(0, false, true),
             ProfileListPresentation::Error
         );
-    }
-
-    #[test]
-    fn environment_badge_shows_only_when_a_label_is_set() {
-        let id = "badge-regression-profile";
-        set_environment_labels(HashMap::new());
-        assert_eq!(environment_label(id), None);
-        assert_eq!(
-            crate::profile_editor::environment_badge(id),
-            None,
-            "an unlabeled profile renders no badge"
-        );
-
-        let mut labels = HashMap::new();
-        labels.insert(id.to_owned(), "production".to_owned());
-        set_environment_labels(labels);
-        assert_eq!(environment_label(id).as_deref(), Some("production"));
-        assert_eq!(
-            crate::profile_editor::environment_badge(&environment_label(id).unwrap()),
-            Some(("PROD", "#E5484D"))
-        );
-
-        set_environment_labels(HashMap::new());
-        assert_eq!(environment_label(id), None);
-    }
-
-    #[test]
-    fn environment_label_never_changes_profile_access_mode() {
-        let mut record = profile("env-access", "Env access", None);
-        record.access_mode = ProfileAccessMode::ReadWrite;
-        let before = record.access_mode.clone();
-        let mut labels = HashMap::new();
-        labels.insert(record.id.clone(), "production".to_owned());
-        set_environment_labels(labels);
-        assert_eq!(record.access_mode, before);
-        assert!(environment_label(&record.id).is_some());
-        set_environment_labels(HashMap::new());
     }
 
     #[test]

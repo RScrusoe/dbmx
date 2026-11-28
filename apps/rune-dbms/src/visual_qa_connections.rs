@@ -34,6 +34,30 @@ fn visual_qa_snapshot_connections_landing() {
     );
 }
 
+#[test]
+fn environment_badge_is_scoped_to_its_workspace_and_profile() {
+    let mut labeled = state_connections_landing();
+    let profile_id = "fixture-profile-02";
+    let access = labeled.profiles[1].access_mode.clone();
+    labeled
+        .environment_labels
+        .insert(profile_id.into(), "production".into());
+    let labeled = crate::visual_qa_workspace::mount_snapshot_runtime(labeled);
+    let unlabeled = crate::visual_qa_workspace::mount_snapshot_runtime(state_connections_landing());
+
+    let badge_key = format!("profile-environment-{profile_id}");
+    let badge_count = |runtime: &rune::Runtime<State>| {
+        runtime
+            .elements()
+            .iter()
+            .filter(|element| element.key.as_deref() == Some(badge_key.as_str()))
+            .count()
+    };
+    assert_eq!(badge_count(&labeled), 1);
+    assert_eq!(badge_count(&unlabeled), 0);
+    assert_eq!(labeled.state.profiles[1].access_mode, access);
+}
+
 fn state_landing_zero_profiles() -> State {
     let mut state = State::default();
     state.quick_connects_loaded = true;
