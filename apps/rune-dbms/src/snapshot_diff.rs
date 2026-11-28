@@ -95,21 +95,11 @@ impl DiffPage {
             if chunk.null_bitmap.len() < row_count.div_ceil(8) {
                 return None;
             }
-            let non_null_count = (0..row_count)
-                .filter(|&row| !bit(&chunk.null_bitmap, row))
-                .count();
-            if matches!(
-                chunk.kind,
-                ColumnKind::Text | ColumnKind::Json | ColumnKind::Bytes
-            ) && chunk.truncated_bitmap.len() < non_null_count.div_ceil(8)
-            {
-                return None;
-            }
+            // Unlike the null bitmap, the FFI truncation bitmap stops at
+            // the last set bit. Missing bytes mean untruncated values.
+            let mut slot = 0;
             for (row, cells) in rows.iter_mut().enumerate() {
                 let null = bit(&chunk.null_bitmap, row);
-                let slot = (0..row)
-                    .filter(|&prior| !bit(&chunk.null_bitmap, prior))
-                    .count();
                 if null || chunk.kind == ColumnKind::Null {
                     cells.push(RawCell::Null);
                     continue;
@@ -144,6 +134,7 @@ impl DiffPage {
                     }
                 };
                 cells.push(cell);
+                slot += 1;
             }
         }
         if rows.iter().any(|row| row.len() != columns.len()) {
@@ -594,8 +585,8 @@ mod tests {
             column_chunks: vec![
                 ColumnChunk {
                     kind: ColumnKind::SignedInteger,
-                    null_bitmap: vec![0],
-                    int64_values: vec![1, 2],
+                    null_bitmap: vec![0, 0],
+                    int64_values: (1..=10).collect(),
                     float64_values: vec![],
                     string_values: vec![],
                     binary_values: vec![],
@@ -603,10 +594,12 @@ mod tests {
                 },
                 ColumnChunk {
                     kind: ColumnKind::Text,
-                    null_bitmap: vec![0b10],
+                    null_bitmap: vec![0b10, 0],
                     int64_values: vec![],
                     float64_values: vec![],
-                    string_values: vec!["".into()],
+                    string_values: std::iter::once(String::new())
+                        .chain((3..=10).map(|id| format!("value {id}")))
+                        .collect(),
                     binary_values: vec![],
                     truncated_bitmap: vec![1],
                 },
@@ -618,7 +611,7 @@ mod tests {
             metadata_ms: 0,
             query_decode_ms: 0,
             pool_reused: false,
-            row_count: 2,
+            row_count: 10,
             column_count: 2,
             schema_generation: 1,
             effective_sort: None,
@@ -633,5 +626,9 @@ mod tests {
         let decoded = DiffPage::from_record("ctx", request, &columns(), &record).unwrap();
         assert_eq!(decoded.rows[0], row(1, RawCell::Text("".into(), true)));
         assert_eq!(decoded.rows[1], row(2, RawCell::Null));
+        assert_eq!(
+            decoded.rows[9],
+            row(10, RawCell::Text("value 10".into(), false))
+        );
     }
 }

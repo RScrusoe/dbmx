@@ -10450,7 +10450,8 @@ mod tests {
                     float64_values: Vec::new(),
                     string_values: events.iter().map(|(_, event)| (*event).into()).collect(),
                     binary_values: Vec::new(),
-                    truncated_bitmap: vec![0; bitmap_len],
+                    // The FFI omits all trailing zero truncation bits.
+                    truncated_bitmap: Vec::new(),
                 },
             ],
             offset: 0,
