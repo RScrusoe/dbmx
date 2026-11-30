@@ -3040,7 +3040,7 @@ fn request_table_page_inner(
                         database.clone(),
                         table.clone(),
                         diff_request.clone(),
-                        multi_sorts,
+                        multi_sorts.clone(),
                         refresh,
                         None,
                     )
@@ -3070,16 +3070,12 @@ fn request_table_page_inner(
                 let diff_page = snapshot_diff::DiffPage::from_record(
                     presentation_key.clone(),
                     diff_request,
+                    multi_sorts,
                     cached_columns.as_deref().unwrap_or(&[]),
                     &page,
                 );
-                let prepared_diff = diff_page.map(|page| {
-                    let visible = diff_baseline
-                        .as_deref()
-                        .and_then(|previous| snapshot_diff::diff_across_requests(previous, &page))
-                        .map(Arc::new);
-                    (Arc::new(page), diff_baseline.clone(), visible)
-                });
+                let prepared_diff =
+                    diff_page.map(|page| prepare_browse_diff(page, diff_baseline, refresh));
                 Ok((
                     prepared,
                     has_primary_key,
@@ -3244,6 +3240,8 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
                         compared_to,
                         visible,
                     );
+                } else {
+                    s.browse_presentation.forget_baseline(&presentation_key);
                 }
                 if !same_table {
                     for (index, column) in s.grid.column_metadata().iter().enumerate() {
@@ -3356,6 +3354,19 @@ fn complete_table_page(s: &mut State, completion: PageCompletion) {
         }
         s.browse_refresh.complete_current();
     }
+}
+
+fn prepare_browse_diff(
+    page: snapshot_diff::DiffPage,
+    baseline: Option<Arc<snapshot_diff::DiffPage>>,
+    refresh: bool,
+) -> PreparedBrowseDiff {
+    let visible = baseline
+        .as_deref()
+        .filter(|_| refresh)
+        .and_then(|previous| snapshot_diff::diff(previous, &page))
+        .map(Arc::new);
+    (Arc::new(page), baseline, visible)
 }
 
 fn install_browse_diff_prepared(
@@ -10425,7 +10436,7 @@ mod tests {
             schema_generation: 1,
             effective_sort: None,
         };
-        snapshot_diff::DiffPage::from_record(context, request, &columns, &page)
+        snapshot_diff::DiffPage::from_record(context, request, vec![], &columns, &page)
             .expect("valid typed test page")
     }
 
@@ -10518,6 +10529,7 @@ mod tests {
         let before = snapshot_diff::DiffPage::from_record(
             context,
             diff_browse_request(),
+            vec![],
             &diff_columns(),
             &before_record,
         )
@@ -10537,6 +10549,7 @@ mod tests {
         let after = snapshot_diff::DiffPage::from_record(
             context,
             diff_browse_request(),
+            vec![],
             &cached,
             &after_record,
         )
@@ -10572,49 +10585,51 @@ mod tests {
     }
 
     #[test]
-    fn filter_apply_rehighlight_uses_previously_displayed_page() {
+    fn filter_apply_replaces_baseline_before_the_next_identical_refresh() {
         let context = "tab/profile/database/table";
         let mut state = State::default();
-        let before = snapshot_diff::DiffPage::from_record(
-            context,
-            diff_browse_request(),
-            &diff_columns(),
-            &cached_schema_page(&[(1, "old")]),
-        )
-        .unwrap();
+        let mut request = diff_browse_request();
+        let read_page = |request, events: &[(i64, &str)]| {
+            snapshot_diff::DiffPage::from_record(
+                context,
+                request,
+                vec![],
+                &diff_columns(),
+                &cached_schema_page(events),
+            )
+            .unwrap()
+        };
+        let before = read_page(request.clone(), &[(1, "old")]);
         install_browse_diff_prepared(&mut state, context.into(), Arc::new(before), None, None);
 
-        clear_browse_diff(&mut state, context);
-        let baseline = state
-            .browse_presentation
-            .comparison_baseline(context)
-            .unwrap();
-        let mut request = diff_browse_request();
         request.filters.push(my_dbms_ffi::TableFilterInput {
             column: "event".into(),
             operator: my_dbms_ffi::TableFilterOperator::Contains,
             value: Some("new".into()),
             second_value: None,
         });
-        request.offset = 25;
-        let mut current_record = cached_schema_page(&[(1, "new")]);
-        current_record.offset = 25;
-        let current = snapshot_diff::DiffPage::from_record(
-            context,
-            request,
-            &diff_columns(),
-            &current_record,
-        )
-        .unwrap();
-        let visible = snapshot_diff::diff_across_requests(&baseline, &current).map(Arc::new);
-        let visible = visible.expect("filter apply must compare with the retained page");
-        assert_eq!(
-            visible.changed_cells,
-            vec![snapshot_diff::DiffCell { row: 0, column: 1 }]
+        let baseline = state.browse_presentation.comparison_baseline(context);
+        let filtered = read_page(request.clone(), &[(2, "new")]);
+        let (page, compared_to, visible) = prepare_browse_diff(filtered, baseline, true);
+        install_browse_diff_prepared(&mut state, context.into(), page, compared_to, visible);
+        assert!(state.grid.diff().is_none());
+
+        let baseline = state.browse_presentation.comparison_baseline(context);
+        let refreshed = read_page(request, &[(2, "new value"), (3, "new row")]);
+        assert!(
+            prepare_browse_diff(refreshed.clone(), baseline.clone(), false)
+                .2
+                .is_none()
         );
-        state.grid.install_diff(Some(visible));
+        let (page, compared_to, visible) = prepare_browse_diff(refreshed, baseline, true);
+        install_browse_diff_prepared(&mut state, context.into(), page, compared_to, visible);
+        let diff = state
+            .grid
+            .diff()
+            .expect("same-filter refresh highlights changes");
+        assert_eq!(diff.added_rows, vec![1]);
         assert_eq!(
-            state.grid.diff().unwrap().changed_cells,
+            diff.changed_cells,
             vec![snapshot_diff::DiffCell { row: 0, column: 1 }]
         );
     }

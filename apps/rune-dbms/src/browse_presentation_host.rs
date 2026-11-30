@@ -61,6 +61,11 @@ impl BrowsePresentationHost {
         }
     }
 
+    pub fn forget_baseline(&mut self, key: &str) {
+        self.baselines.remove(key);
+        self.order.retain(|item| item != key);
+    }
+
     pub fn reset_tab(&mut self, tab_id: &str) {
         let prefix = format!("{tab_id}:");
         self.baselines.retain(|key, _| !key.starts_with(&prefix));
@@ -87,6 +92,7 @@ mod tests {
                     filters: vec![],
                     default_sort: None,
                 },
+                vec![],
                 &[],
                 &TablePageRecord {
                     columns: Some(vec![TableColumnRecord {

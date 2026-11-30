@@ -6,7 +6,9 @@
 //! does. Clear it when a view is discarded or an explicit UI reset occurs.
 //! Never use this result for exports or edits.
 
-use my_dbms_ffi::{ColumnKind, TableBrowseInput, TableColumnRecord, TablePageRecord};
+use my_dbms_ffi::{
+    ColumnKind, TableBrowseInput, TableColumnRecord, TablePageRecord, TableSortInput,
+};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -58,6 +60,8 @@ pub struct DiffPage {
     /// Stable tab/profile/database/table identity. A table name alone is not enough.
     context: String,
     request: TableBrowseInput,
+    secondary_sorts: Vec<TableSortInput>,
+    effective_sort: Option<TableSortInput>,
     columns: Vec<TableColumnRecord>,
     rows: Vec<Vec<RawCell>>,
 }
@@ -70,6 +74,7 @@ impl DiffPage {
     pub fn from_record(
         context: impl Into<String>,
         request: TableBrowseInput,
+        secondary_sorts: Vec<TableSortInput>,
         cached_columns: &[TableColumnRecord],
         page: &TablePageRecord,
     ) -> Option<Self> {
@@ -143,6 +148,8 @@ impl DiffPage {
         Some(Self {
             context: context.into(),
             request,
+            secondary_sorts,
+            effective_sort: page.effective_sort.clone(),
             columns,
             rows,
         })
@@ -155,43 +162,23 @@ fn bit(bitmap: &[u8], index: usize) -> bool {
         .is_some_and(|byte| byte & (1 << (index % 8)) != 0)
 }
 
-/// Compares only pages with the same tab/table context and complete browse
-/// request (offset, size, filters, sort, and fallback sort).
+/// Compares pages only when the table context, browse controls and schema match.
 pub fn diff(previous: &DiffPage, current: &DiffPage) -> Option<SnapshotDiff> {
-    if previous.request != current.request {
-        return None;
-    }
-    compare_identity(previous, current)
-}
-
-/// Compares the retained page with a refreshed or filter-applied page. Those
-/// pages legitimately carry a different browse request, so request equality is
-/// not required; the table context and column schema still must match. Rows
-/// are paired by primary key, so a genuinely different row set produces added
-/// rows rather than a wall of changed-cell noise.
-pub fn diff_across_requests(previous: &DiffPage, current: &DiffPage) -> Option<SnapshotDiff> {
     if previous.context != current.context
+        || previous.request != current.request
+        || previous.secondary_sorts != current.secondary_sorts
+        || previous.effective_sort != current.effective_sort
         || previous.columns.len() != current.columns.len()
         || previous
             .columns
             .iter()
-            .zip(current.columns.iter())
+            .zip(&current.columns)
             .any(|(old, new)| {
                 old.name != new.name
                     || old.data_type != new.data_type
                     || old.column_key != new.column_key
             })
     {
-        return None;
-    }
-    if previous.request == current.request {
-        return diff(previous, current);
-    }
-    compare_identity(previous, current)
-}
-
-fn compare_identity(previous: &DiffPage, current: &DiffPage) -> Option<SnapshotDiff> {
-    if previous.context != current.context {
         return None;
     }
     let primary_keys: Vec<_> = current
@@ -317,7 +304,7 @@ impl DiffBaseline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use my_dbms_ffi::{BrowsePageSize, TableSortDirection, TableSortInput};
+    use my_dbms_ffi::{BrowsePageSize, TableSortDirection};
 
     fn columns() -> Vec<TableColumnRecord> {
         vec![
@@ -347,6 +334,8 @@ mod tests {
                 filters: vec![],
                 default_sort: None,
             },
+            secondary_sorts: vec![],
+            effective_sort: None,
             columns: columns(),
             rows,
         }
@@ -381,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn primary_key_and_schema_changes_match_swift_row_classification() {
+    fn primary_key_changes_highlight_and_schema_changes_reset_the_baseline() {
         let old = page("x", vec![row(1, RawCell::Text("old".into(), false))]);
         let changed_key = page("x", vec![row(9, RawCell::Text("old".into(), false))]);
         assert_eq!(diff(&old, &changed_key).unwrap().added_rows, vec![0]);
@@ -401,9 +390,7 @@ mod tests {
             column_key: "".into(),
             is_auto_increment: false,
         });
-        let changed = diff(&old, &changed_schema).unwrap();
-        assert_eq!(changed.added_rows, vec![0]);
-        assert!(changed.changed_cells.is_empty());
+        assert!(diff(&old, &changed_schema).is_none());
     }
 
     #[test]
@@ -416,39 +403,45 @@ mod tests {
     }
 
     #[test]
-    fn filter_and_offset_changes_still_highlight_by_stable_row_identity() {
-        let old = page("ctx", vec![row(1, RawCell::Text("old".into(), false))]);
-        let mut new = page(
-            "ctx",
-            vec![
-                row(1, RawCell::Text("new".into(), false)),
-                row(2, RawCell::Null),
-            ],
-        );
-        new.request.filters.push(my_dbms_ffi::TableFilterInput {
+    fn each_browse_control_change_prevents_highlights() {
+        let old = page("ctx", vec![row(1, RawCell::Null)]);
+        let mut next = page("ctx", vec![row(2, RawCell::Null)]);
+        let sort = TableSortInput {
             column: "value".into(),
-            operator: my_dbms_ffi::TableFilterOperator::Contains,
-            value: Some("new".into()),
-            second_value: None,
-        });
-        new.request.offset = 25;
-        assert!(
-            diff(&old, &new).is_none(),
-            "strict diff still honors request"
-        );
-        let across = diff_across_requests(&old, &new).unwrap();
-        assert_eq!(across.added_rows, vec![1]);
-        assert_eq!(across.changed_cells, vec![DiffCell { row: 0, column: 1 }]);
-
-        let mut other_table = new.clone();
-        other_table.context = "other".into();
-        assert!(diff_across_requests(&old, &other_table).is_none());
-        other_table.context = "ctx".into();
-        other_table.columns[1].data_type = "BLOB".into();
-        assert!(
-            diff_across_requests(&old, &other_table).is_none(),
-            "a changed schema must not produce false-positive highlights"
-        );
+            direction: TableSortDirection::Descending,
+        };
+        for request in [
+            TableBrowseInput {
+                offset: 25,
+                ..old.request.clone()
+            },
+            TableBrowseInput {
+                page_size: BrowsePageSize::Fifty,
+                ..old.request.clone()
+            },
+            TableBrowseInput {
+                sort: Some(sort.clone()),
+                ..old.request.clone()
+            },
+            TableBrowseInput {
+                filters: vec![my_dbms_ffi::TableFilterInput {
+                    column: "value".into(),
+                    operator: my_dbms_ffi::TableFilterOperator::Contains,
+                    value: Some("new".into()),
+                    second_value: None,
+                }],
+                ..old.request.clone()
+            },
+        ] {
+            next.request = request;
+            assert!(diff(&old, &next).is_none());
+        }
+        next.request = old.request.clone();
+        next.secondary_sorts.push(sort.clone());
+        assert!(diff(&old, &next).is_none());
+        next.secondary_sorts.clear();
+        next.effective_sort = Some(sort);
+        assert!(diff(&old, &next).is_none());
     }
 
     #[test]
@@ -571,6 +564,7 @@ mod tests {
                 filters: vec![],
                 default_sort: None
             },
+            vec![],
             &columns(),
             &record
         )
@@ -623,7 +617,7 @@ mod tests {
             filters: vec![],
             default_sort: None,
         };
-        let decoded = DiffPage::from_record("ctx", request, &columns(), &record).unwrap();
+        let decoded = DiffPage::from_record("ctx", request, vec![], &columns(), &record).unwrap();
         assert_eq!(decoded.rows[0], row(1, RawCell::Text("".into(), true)));
         assert_eq!(decoded.rows[1], row(2, RawCell::Null));
         assert_eq!(
