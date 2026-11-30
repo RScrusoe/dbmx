@@ -2655,13 +2655,6 @@ fn reset_row_detail_state(s: &mut State) {
     s.inspector_filter.replace_text(String::new());
 }
 
-/// Cmd+R is the Apply button: both call the same shared decision so an
-/// invalid draft keeps the applied filters and validation on screen while
-/// still requesting a fresh page.
-fn apply_filter_draft(s: &mut State) {
-    filter_editor_view::apply_filter_draft(s);
-}
-
 fn choose_table(s: &mut State, name: String, refresh: bool) {
     s.auto_refresh_pending = None;
     s.table_sidebar_highlight = None;
@@ -3791,13 +3784,6 @@ fn filter_editor_focused(s: &State) -> bool {
             .any(|row| row.value_edit.focused || row.second_value_edit.focused)
 }
 
-/// Cmd+R means "apply the filter draft", so a filter value or a find-in-results
-/// field must not swallow it. Sidebar/database searches and unrelated inputs
-/// keep their own shortcuts.
-fn apply_filter_shortcut_focus_allowed(s: &State) -> bool {
-    filter_editor_focused(s) || s.grid_find_text.focused || s.query_find_text.focused
-}
-
 fn text_input_owns_focus(s: &State, tx: &Tx) -> bool {
     let focused_key = tx.focused();
     let key_is_text_input = focused_key.is_some_and(|key| {
@@ -4012,17 +3998,16 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         overview::invalidate_overview(s);
         return true;
     }
-    let typing_in_text_input = text_input_owns_focus(s, tx);
     if event.is_command('r')
         && !event.mods.shift
         && s.route == Route::Browse
         && s.table.is_some()
         && !modal_open
-        && (!typing_in_text_input || apply_filter_shortcut_focus_allowed(s))
     {
-        apply_filter_draft(s);
+        filter_editor_view::apply_filter_draft(s);
         return true;
     }
+    let typing_in_text_input = text_input_owns_focus(s, tx);
     if s.route == Route::Sql
         && event.mods.cmd
         && matches!(event.key, rune::Key::Enter)
@@ -13368,21 +13353,63 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_command_r_in_unrelated_text_input_does_not_refresh() {
-        let mut state = State::default();
-        fixture_grid_scene(&mut state);
-        state.engine = Some(isolated_test_engine("command-r-unrelated-input"));
-        let before = state.page_generation;
-        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
-        runtime.on_key = Some(copy_shortcut);
-        runtime.frame(0.0);
-        click_element(&mut runtime, "table-search");
-        assert!(runtime.state.table_search.focused);
-        assert!(!filter_editor_focused(&runtime.state));
+    fn mounted_command_r_from_table_search_matches_apply_filters_click() {
+        for by_button in [true, false] {
+            let mut state = State::default();
+            fixture_grid_scene(&mut state);
+            state.engine = Some(isolated_test_engine("command-r-table-search"));
+            state.browse.offset = 25;
+            state.filter_editor.restore(
+                &state.grid.column_metadata(),
+                &[],
+                &[filter_editor::FilterRowDraft {
+                    enabled: true,
+                    column: "event".into(),
+                    operator: filter_editor::FilterOperator::Contains,
+                    value: "invoice".into(),
+                    second_value: String::new(),
+                }],
+            );
+            let before = state.page_generation;
+            let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+            runtime.on_key = Some(copy_shortcut);
+            runtime.frame(0.0);
+            click_element(&mut runtime, "table-search");
+            type_into(&mut runtime, "orders");
+            assert!(runtime.state.table_search.focused);
 
-        command(&mut runtime, 'r');
+            if by_button {
+                click_element(&mut runtime, "filter-editor-apply");
+            } else {
+                runtime.key(KeyEvent {
+                    key: Key::Command('r'),
+                    mods: rune::Mods {
+                        cmd: true,
+                        logo: true,
+                        ..Default::default()
+                    },
+                });
+                runtime.frame(1.0 / 60.0);
+                assert!(runtime.state.table_search.focused);
+            }
 
-        assert_eq!(runtime.state.page_generation, before);
+            assert_eq!(
+                runtime.state.page_generation,
+                before + 1,
+                "button: {by_button}"
+            );
+            assert_eq!(runtime.state.browse.offset, 0);
+            assert_eq!(runtime.state.browse.filters.len(), 1);
+            assert_eq!(
+                runtime.state.browse.filters[0].value.as_deref(),
+                Some("invoice")
+            );
+            assert_eq!(
+                runtime.state.filter_editor.applied,
+                runtime.state.browse.filters
+            );
+            assert_eq!(runtime.state.table_search.text, "orders");
+        }
     }
 
     #[test]
