@@ -1314,8 +1314,11 @@ pub fn view<H: CellEditorHost>(host: &H, cx: &mut Cx<H>, kit: &Kit) -> El {
                         .placeholder("Find in this value", t.text_faint)
                         .on_edit(|host: &mut H| &mut host.cell_editor_mut().find)
                         .on_input_key(cell_editor_input_key::<H>)
-                        .on_input_change(|host: &mut H, _| {
-                            host.cell_editor_mut().update_match_count();
+                        .on_input_change(|host: &mut H, tx| {
+                            let model = host.cell_editor_mut();
+                            model.find_current = 0;
+                            model.update_match_count();
+                            reveal_current_find(model, tx);
                         }),
                 ),
         )
@@ -2528,6 +2531,52 @@ mod tests {
             .find(|e| e.key.as_deref() == Some("cell-editor-find-match-count"))
             .expect("match count label");
         assert_eq!(label.text.as_deref(), Some("2 matches"));
+    }
+
+    #[test]
+    fn typing_in_find_reveals_first_offscreen_match_without_moving_focus() {
+        let value = format!(
+            "{}needle\n{}needle\n",
+            "zzz\n".repeat(60),
+            "zzz\n".repeat(60)
+        );
+        let model = CellEditorModel::new(None, CellValue::Text(value.clone()), false, true);
+        let mut runtime = rune::Runtime::new(
+            Host { model },
+            editor_test_view,
+            (900.0, 620.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let element = |rt: &rune::Runtime<Host>, key| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+        };
+        let text_top_before = element(&runtime, "cell-editor-text").rect[1];
+        let find = element(&runtime, "cell-editor-find").rect;
+        let point = (find[0] + 5.0, find[1] + 5.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        for character in "needle".chars() {
+            runtime.key(rune::KeyEvent {
+                key: rune::Key::Text(character.to_string()),
+                mods: Default::default(),
+            });
+        }
+        for frame in 2..40 {
+            runtime.frame(frame as f64 / 60.0);
+        }
+
+        assert_eq!(runtime.state.model.match_count, 2);
+        assert_eq!(runtime.state.model.find_current, 0);
+        assert!(element(&runtime, "cell-editor-text").rect[1] < text_top_before);
+        let first = element(&runtime, "cell-editor-find-match-0");
+        assert!((first.visible[3] - first.rect[3]).abs() < 1.0, "{first:?}");
+        assert!(element(&runtime, "cell-editor-find").focused);
+        assert_eq!(runtime.state.model.editor.text, value);
     }
 
     #[test]
