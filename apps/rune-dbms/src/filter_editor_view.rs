@@ -5,7 +5,9 @@ use super::filter_editor::{
     available_operators, FilterEditorEffect, FilterEditorModel, FilterOperator,
 };
 use my_dbms_ffi::TableColumnRecord;
-use rune::{col, el, row, spacer, text, Cx, El, LoopSpec, ScrollSpec, TextStyle};
+use rune::{
+    col, el, row, spacer, text, Cx, El, Key, KeyEvent, LoopSpec, ScrollSpec, TextStyle, Tx,
+};
 use rune_kit::{Button, ButtonVariant, Checkbox, Kit, Select, SelectAppearance, TextInput};
 
 /// The column select never gets narrower than this, nor than its longest option.
@@ -91,6 +93,59 @@ fn focus_value_field(row: &mut super::filter_editor::FilterRow) {
     edit.focused = true;
     edit.anchor = edit.text.len();
     edit.focus = edit.text.len();
+}
+
+fn open_operator<H: FilterEditorHost>(h: &mut H, id: u64, tx: &Tx) -> bool {
+    let Some(row) = h
+        .filter_editor_mut()
+        .row_mut(id)
+        .filter(|r| !r.column.is_empty())
+    else {
+        return false;
+    };
+    if !tx.key_repeat() {
+        row.operator_open = true;
+    }
+    true
+}
+
+fn operator_focus_chord(event: &KeyEvent) -> bool {
+    let mods = event.mods;
+    event.key == Key::Tab && mods.ctrl && mods.shift && !mods.alt && !mods.cmd && !mods.logo
+}
+
+fn value_shortcut<H: FilterEditorHost>(
+    h: &mut H,
+    id: u64,
+    second_value: bool,
+    event: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    let mods = event.mods;
+    if operator_focus_chord(event) {
+        if !tx.key_repeat() {
+            // Reuse Rune's focus traversal. "To" passes the "From" input first.
+            let backwards = KeyEvent {
+                key: Key::Tab,
+                mods: rune::Mods {
+                    shift: true,
+                    ..Default::default()
+                },
+            };
+            if second_value {
+                tx.send_key(backwards.clone());
+            }
+            tx.send_key(backwards);
+        }
+        return true;
+    }
+    event.key == Key::Down
+        && mods.alt
+        && !mods.ctrl
+        && !mods.shift
+        && !mods.cmd
+        && !mods.logo
+        && open_operator(h, id, tx)
 }
 
 pub trait FilterEditorHost: 'static {
@@ -259,7 +314,19 @@ pub fn view<H: FilterEditorHost>(
                 }
                 h.filter_column_select_open_changed(false);
             })
-            .build(kit, overlays);
+            .build(kit, overlays)
+            .on_key(move |h: &mut H, event, tx| {
+                if event.key != Key::Enter || event.mods != Default::default() {
+                    return false;
+                }
+                if !tx.key_repeat() {
+                    if let Some(row) = h.filter_editor_mut().row_mut(id) {
+                        row.column_open = true;
+                    }
+                    h.filter_column_select_open_changed(true);
+                }
+                true
+            });
         let operators = available_operators(columns.iter().find(|c| c.name == row_state.column));
         let op_labels = operators.iter().map(|op| op.label()).collect::<Vec<_>>();
         let operator_select = Select::new(format!("filter-operator-{id}"), &op_labels)
@@ -288,7 +355,18 @@ pub fn view<H: FilterEditorHost>(
                     r.operator_open = false;
                 }
             })
-            .build(kit, overlays);
+            .build(kit, overlays)
+            .help("Change operator · ⌥↓ from the value field")
+            // Return opens the focused picker and makes it a regular Tab stop.
+            .on_key(move |h: &mut H, event, tx| {
+                if tx.key_repeat() && operator_focus_chord(event) {
+                    return true;
+                }
+                if event.key != Key::Enter || event.mods != Default::default() {
+                    return false;
+                }
+                open_operator(h, id, tx)
+            });
 
         let column_select = if first_row {
             rune::el().key("filter-column-trigger").child(column_select)
@@ -361,6 +439,7 @@ pub fn view<H: FilterEditorHost>(
                     h.filter_editor_mut().edit_value(id, false, value.clone());
                     h.filter_value_changed(&value);
                 })
+                .on_key(move |h: &mut H, event, tx| value_shortcut(h, id, false, event, tx))
                 .on_submit(move |h: &mut H, _| apply_filter_draft(h))
                 .build(kit)
                 .grow(1.0)
@@ -398,6 +477,7 @@ pub fn view<H: FilterEditorHost>(
                         h.filter_editor_mut().edit_value(id, true, value.clone());
                         h.filter_value_changed(&value);
                     })
+                    .on_key(move |h: &mut H, event, tx| value_shortcut(h, id, true, event, tx))
                     .on_submit(move |h: &mut H, _| apply_filter_draft(h))
                     .build(kit)
                     .grow(1.0)
@@ -852,6 +932,84 @@ mod runtime_tests {
             "{:?}",
             rt.state.effects
         );
+    }
+
+    #[test]
+    fn runtime_filter_value_operator_shortcuts_and_mouse_choice_follow_row_order() {
+        let mut host = synthetic_host();
+        host.model.rows.truncate(1);
+        let id = host.model.rows[0].id;
+        let mut rt = Runtime::new(host, runtime_view, (1200.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let operator = format!("filter-operator-{id}-trigger");
+        let value = format!("filter-value-{id}");
+        let second = format!("filter-second-value-{id}");
+        let press = |rt: &mut Runtime<Host>, key, mods| {
+            rt.key(KeyEvent { key, mods });
+            rt.frame(1.0 / 60.0);
+        };
+        let focused_in = |rt: &Runtime<Host>, key: &str| {
+            rt.elements()
+                .iter()
+                .any(|e| e.focused && e.path.split('/').any(|part| part == key))
+        };
+        let backwards = rune::Mods {
+            shift: true,
+            ..Default::default()
+        };
+
+        click(&mut rt, &value);
+        assert!(focused_in(&rt, &value));
+        press(&mut rt, Key::Tab, backwards);
+        assert!(focused_in(&rt, &operator));
+        press(&mut rt, Key::Tab, backwards);
+        assert!(focused_in(&rt, &format!("filter-column-{id}-trigger")));
+        press(&mut rt, Key::Tab, Default::default());
+        assert!(focused_in(&rt, &operator));
+        press(&mut rt, Key::Enter, Default::default());
+        assert!(focused_in(&rt, "listbox"));
+        press(&mut rt, Key::Escape, Default::default());
+        assert!(focused_in(&rt, &operator));
+        press(&mut rt, Key::Tab, Default::default());
+        assert!(focused_in(&rt, &value));
+
+        let control_backwards = rune::Mods {
+            ctrl: true,
+            ..backwards
+        };
+        press(&mut rt, Key::Tab, control_backwards);
+        rt.frame(1.0 / 60.0);
+        assert!(focused_in(&rt, &operator));
+        click(&mut rt, &second);
+        press(&mut rt, Key::Tab, control_backwards);
+        rt.frame(1.0 / 60.0);
+        assert!(focused_in(&rt, &operator));
+        click(&mut rt, &second);
+        assert!(focused_in(&rt, &second));
+        press(
+            &mut rt,
+            Key::Down,
+            rune::Mods {
+                alt: true,
+                ..Default::default()
+            },
+        );
+        assert!(focused_in(&rt, "listbox"));
+        // Rune's first arrow reveals the focused option after pointer input.
+        press(&mut rt, Key::Up, Default::default());
+        press(&mut rt, Key::Up, Default::default());
+        press(&mut rt, Key::Enter, Default::default());
+        assert_eq!(rt.state.model.rows[0].operator, FilterOperator::LessOrEqual);
+        assert!(focused_in(&rt, &operator));
+
+        click(&mut rt, &operator);
+        press(&mut rt, Key::Home, Default::default());
+        click(&mut rt, "option0");
+        assert_eq!(rt.state.model.rows[0].operator, FilterOperator::Equal);
+        assert!(focused_in(&rt, &operator));
+        press(&mut rt, Key::Tab, Default::default());
+        assert!(focused_in(&rt, &value));
+        assert!(rt.state.effects.is_empty());
     }
 
     #[test]

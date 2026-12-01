@@ -3865,6 +3865,14 @@ fn any_overlay_open(s: &State) -> bool {
         || s.diagnostics.confirmation.is_some()
 }
 
+fn filter_picker_open(s: &State) -> bool {
+    s.route == Route::Browse
+        && s.filter_editor
+            .rows
+            .iter()
+            .any(|row| row.column_open || row.operator_open)
+}
+
 /// Row-detail arrows are claimed before Rune's focus traversal: the shell's
 /// root element calls this from its own `on_key`. The global `on_key` calls it
 /// too for keys that arrive with no focused element. Every text field, search
@@ -4035,6 +4043,18 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
+    // Command-L is the quick path back to the mounted table catalog.
+    // Keep it Browse-only so existing route-specific chords remain intact.
+    if event.is_command('l')
+        && !event.mods.shift
+        && s.route == Route::Browse
+        && s.database.is_some()
+        && !modal_open
+        && !filter_picker_open(s)
+    {
+        s.table_search.focused = true;
+        return true;
+    }
     // TablePlus-style page navigation; only the table route, never behind a
     // modal or while typing.
     if s.route == Route::Browse
@@ -4079,7 +4099,11 @@ fn copy_shortcut(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
-    if event.mods.ctrl && matches!(event.key, rune::Key::Tab) && !modal_open {
+    if event.mods.ctrl
+        && matches!(event.key, rune::Key::Tab)
+        && !modal_open
+        && !filter_picker_open(s)
+    {
         s.auto_refresh_pending = None;
         tabs_host::switch_by_cycle(s, !event.mods.shift);
         overview::invalidate_overview(s);
@@ -13316,6 +13340,46 @@ mod tests {
         assert!(runtime.state.table_search.focused);
         assert!(!runtime.state.grid_find_text.focused);
         assert!(!runtime.state.grid_find_visible);
+    }
+
+    #[test]
+    fn mounted_command_l_focuses_table_search_and_selects_with_existing_path() {
+        let mut state = State::default();
+        fixture_grid_scene(&mut state);
+        state.tables.extend(["customers".into(), "orders".into()]);
+        state.table_search.replace_text("");
+        let mut runtime = Runtime::new(state, view, (900.0, 620.0), Env::new(true, 1.0));
+        runtime.on_key = Some(copy_shortcut);
+        runtime.frame(0.0);
+
+        runtime.key(KeyEvent {
+            key: Key::Command('l'),
+            mods: rune::Mods {
+                cmd: true,
+                logo: true,
+                ..Default::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.table_search.focused);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|e| e.focused && e.path.contains("/table-search/")));
+
+        type_into(&mut runtime, "orders");
+        assert_eq!(runtime.state.table_search.text, "orders");
+        runtime.key(KeyEvent {
+            key: Key::Down,
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        runtime.key(KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.table.as_deref(), Some("orders"));
     }
 
     #[test]

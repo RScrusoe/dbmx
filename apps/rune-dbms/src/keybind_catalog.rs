@@ -343,6 +343,30 @@ pub static CATALOG: &[Keybind] = &[
         probe: "is_command('f')",
     },
     Keybind {
+        action: "Focus table search",
+        chords: &[Chord::cmd("l")],
+        route: Route::TableBrowse,
+        detail: "Focus the table catalog search so arrows and Enter can choose a table.",
+        source: "main.rs",
+        probe: "s.table_search.focused = true",
+    },
+    Keybind {
+        action: "Focus filter operator",
+        chords: &[Chord::ctrl_shift("tab")],
+        route: Route::TableBrowse,
+        detail: "Move from either filter value field to its operator.",
+        source: "filter_editor_view.rs",
+        probe: "operator_focus_chord(event)",
+    },
+    Keybind {
+        action: "Open filter operator",
+        chords: &[Chord { alt: true, ..Chord::plain("down") }],
+        route: Route::TableBrowse,
+        detail: "Open the operator list from a filter value.",
+        source: "filter_editor_view.rs",
+        probe: "&& open_operator(h, id, tx)",
+    },
+    Keybind {
         action: "Next page",
         chords: &[Chord::cmd("right")],
         route: Route::TableBrowse,
@@ -644,6 +668,7 @@ mod tests {
             "cross_tenant_compare_view.rs" => include_str!("cross_tenant_compare_view.rs"),
             "toast_host.rs" => include_str!("toast_host.rs"),
             "cell_editor_view.rs" => include_str!("cell_editor_view.rs"),
+            "filter_editor_view.rs" => include_str!("filter_editor_view.rs"),
             other => panic!("catalog references unknown source file: {other}"),
         }
     }
