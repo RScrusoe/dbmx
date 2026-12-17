@@ -3844,6 +3844,53 @@ mod tests {
     }
 
     #[test]
+    fn typing_in_the_cell_value_and_enter_keeps_it_multiline() {
+        use rune::{Key, KeyEvent};
+
+        let model = CellEditorModel::new(
+            Some(target(ProfileAccessMode::ReadWrite)),
+            CellValue::Text("a".into()),
+            false,
+            false,
+        );
+        let mut rt = rune::Runtime::new(
+            Host { model },
+            editor_test_view,
+            (700.0, 500.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let input = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("cell-editor-text"))
+            .expect("mounted cell value editor");
+        let point = (input.rect[0] + 20.0, input.rect[1] + 10.0);
+        rt.pointer_down(point.0, point.1);
+        rt.pointer_up(point.0, point.1);
+        rt.frame(1.0 / 60.0);
+
+        rt.key(KeyEvent {
+            key: Key::Text("b".into()),
+            mods: Default::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.model.editor.text, "ab");
+
+        // Enter is a newline in the multiline value editor, never "save".
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.model.editor.text, "ab\n",
+            "Enter must insert a newline in the cell editor"
+        );
+        assert!(rt.state.model.confirmation.is_none());
+    }
+
+    #[test]
     fn editing_invalidates_confirmation_and_cancel_closes_session() {
         let mut model = CellEditorModel::new(
             Some(target(ProfileAccessMode::ReadWrite)),

@@ -53,6 +53,8 @@ mod filter_host;
 #[allow(unused_mut)]
 mod inspector_acceptance_tests;
 mod inspector_dispatch;
+#[cfg(test)]
+mod interaction_audit;
 mod keybind_catalog;
 mod local_page_sort;
 mod navigation_host;
@@ -5640,7 +5642,16 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
                 .on_drag(|s: &mut State, drag: &mut Drag, tx: &mut Tx| {
                     tx.instant();
                     match drag.phase {
-                        Phase::Down => drag.data = s.query_plan_height,
+                        // The pane renders at the product default when no height
+                        // was stored yet, so the drag must start from what the
+                        // user sees, not from 0.
+                        Phase::Down => {
+                            drag.data = if s.query_plan_height > 0.0 {
+                                s.query_plan_height
+                            } else {
+                                theme::size::query_plan_default
+                            }
+                        }
                         Phase::Move => {
                             s.query_plan_height = (drag.data - drag.dy)
                                 .clamp(theme::size::query_plan_min, theme::size::query_plan_max)
@@ -6066,6 +6077,9 @@ fn workspace_content(s: &State, cx: &mut Cx<State>, overlays: &mut Vec<El>) -> E
             .help(auto_paused.clone().unwrap_or_else(|| {
                 "Refresh this table automatically every 5, 10, or 30 seconds".into()
             }))
+            .on_press(|state: &mut State| {
+                state.auto_refresh_menu_open = !state.auto_refresh_menu_open
+            })
             .build(&k)
             .key("browse-auto-refresh");
         let mut auto_menu = Menu::new("browse-auto-refresh-menu")

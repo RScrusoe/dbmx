@@ -1005,6 +1005,10 @@ fn input<S: ProfileEditorHost>(
         .disabled(disabled)
         .on_edit(bind)
         .on_change(|s: &mut S, _| s.profile_editor_mut().sync_form_after_edit())
+        // Return is the dialog's default action (Save), like AppKit's default
+        // button. dispatch() validates first, so an incomplete form only shows
+        // its validation message and never saves.
+        .on_submit(|s: &mut S, tx: &mut Tx| dispatch(s, ProfileEditorAction::Save, tx))
         .build(kit)
 }
 
@@ -1701,6 +1705,7 @@ mod tests {
     struct TestHost {
         editor: ProfileEditorState,
         effects: Vec<(ProfileEditorAction, Option<ConnectionProfileInput>, u64)>,
+        dismissed: bool,
     }
 
     impl ProfileEditorHost for TestHost {
@@ -1721,6 +1726,9 @@ mod tests {
             _: &mut Tx,
         ) {
             self.effects.push((action, input, generation));
+        }
+        fn dismiss_profile_editor(&mut self) {
+            self.dismissed = true;
         }
     }
 
@@ -1875,6 +1883,168 @@ mod tests {
             runtime.state.editor.form.access_mode,
             ProfileAccessMode::ReadOnly
         );
+    }
+
+    #[test]
+    fn mounted_connection_dialog_tabs_through_fields_to_the_footer() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let form = ProfileForm {
+            name: "Local".into(),
+            host: "db.example.test".into(),
+            ..ProfileForm::default()
+        };
+        let mut runtime = mounted(ProfileEditorState::new(form));
+        let name = runtime
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.path.ends_with("/value/input") && e.label.as_deref() == Some("Profile name")
+            })
+            .expect("name field");
+        let point = (name.rect[0] + 5.0, name.rect[1] + 5.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+
+        let mut visited = Vec::new();
+        for _ in 0..40 {
+            runtime.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
+            runtime.frame(1.0 / 60.0);
+            let focused = runtime
+                .elements()
+                .into_iter()
+                .find(|e| e.focused)
+                .expect("focus stays trapped inside the dialog");
+            let label = focused
+                .label
+                .clone()
+                .or(focused.text.clone())
+                .unwrap_or_else(|| focused.role.to_owned());
+            visited.push(label.clone());
+            if label == "Save" {
+                break;
+            }
+        }
+        assert!(
+            visited.len() >= 5,
+            "Tab must walk the fields before the footer: {visited:?}"
+        );
+        assert_eq!(
+            visited.last().map(String::as_str),
+            Some("Save"),
+            "Tab reaches the footer Save action: {visited:?}"
+        );
+
+        runtime.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        runtime.frame(1.0 / 60.0);
+        let focused = runtime.elements().into_iter().find(|e| e.focused);
+        assert!(
+            focused.and_then(|e| e.label).as_deref() != Some("Save"),
+            "Shift-Tab moves focus backwards"
+        );
+    }
+
+    #[test]
+    fn mounted_connection_dialog_enter_saves_valid_and_validates_invalid() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let enter = |rt: &mut rune::Runtime<TestHost>| {
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        };
+        let click_field = |rt: &mut rune::Runtime<TestHost>| {
+            let field = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.role == "textbox" && e.path.ends_with("/value/input"))
+                .expect("a text field");
+            let point = (field.rect[0] + 5.0, field.rect[1] + 5.0);
+            rt.pointer_down(point.0, point.1);
+            rt.pointer_up(point.0, point.1);
+            rt.frame(1.0 / 60.0);
+        };
+
+        let form = ProfileForm {
+            name: "Local".into(),
+            host: "db.example.test".into(),
+            ..ProfileForm::default()
+        };
+        let mut runtime = mounted(ProfileEditorState::new(form));
+        click_field(&mut runtime);
+        enter(&mut runtime);
+        assert_eq!(runtime.state.effects.len(), 1);
+        assert_eq!(runtime.state.effects[0].0, ProfileEditorAction::Save);
+        assert!(runtime.state.effects[0].1.is_some());
+
+        // An incomplete form validates instead of saving.
+        let mut runtime = mounted(ProfileEditorState::default());
+        click_field(&mut runtime);
+        enter(&mut runtime);
+        assert!(runtime.state.effects.is_empty());
+        assert_eq!(
+            runtime.state.editor.validation_error.as_deref(),
+            Some("Enter a profile name.")
+        );
+    }
+
+    #[test]
+    fn mounted_connection_dialog_password_is_masked_but_editable() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let form = ProfileForm {
+            name: "Local".into(),
+            host: "db.example.test".into(),
+            ..ProfileForm::default()
+        };
+        let mut runtime = mounted(ProfileEditorState::new(form));
+        let password = runtime
+            .elements()
+            .into_iter()
+            .find(|e| e.path.ends_with("/value/input") && e.label.as_deref() == Some("Password"))
+            .expect("password field");
+        assert!(
+            password.text.is_none(),
+            "a secure field must never expose its value in the tree"
+        );
+        let point = (password.rect[0] + 5.0, password.rect[1] + 5.0);
+        runtime.pointer_down(point.0, point.1);
+        runtime.pointer_up(point.0, point.1);
+        runtime.frame(1.0 / 60.0);
+        for ch in "s3cret".chars() {
+            runtime.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            runtime.frame(1.0 / 60.0);
+        }
+        assert_eq!(runtime.state.editor.password.text, "s3cret");
+        assert_eq!(runtime.state.editor.form.password.as_str(), "s3cret");
+    }
+
+    #[test]
+    fn mounted_connection_dialog_escape_requests_dismissal() {
+        use rune::{Key, KeyEvent, Mods};
+
+        let mut runtime = mounted(ProfileEditorState::default());
+        runtime.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.dismissed, "Escape must dismiss the dialog");
     }
 
     #[test]

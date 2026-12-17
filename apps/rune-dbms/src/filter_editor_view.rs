@@ -133,6 +133,15 @@ fn value_shortcut<H: FilterEditorHost>(
         tx.blur();
         return true;
     }
+    // The global Command-Backspace "clear all filters" chord cannot win while a
+    // filter value field owns focus: Rune's text editor consumes the key first
+    // (delete to line start). Claim it here so the documented chord works from
+    // inside the field, exactly as Command-R applies the draft there.
+    if event.key == Key::Backspace && mods.cmd && !mods.shift && !mods.alt && !mods.ctrl {
+        clear_applied_filters(h);
+        h.set_filter_editor_expanded(false);
+        return true;
+    }
     if operator_focus_chord(event) {
         if !tx.key_repeat() {
             // Reuse Rune's focus traversal. "To" passes the "From" input first.
